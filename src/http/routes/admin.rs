@@ -2494,6 +2494,25 @@ async fn send_message(
     let (channel_type, recipients) =
         resolve_channel_type_and_members(&state, request.channel_id).await?;
 
+    // Delegation can only target the existing assistant/owner direct. Keep the
+    // original service notice key even when a retry uses a different sender.
+    let delegated = if let Some(key) = request.dedup_key.as_deref().filter(|s| s.starts_with("service-notice:")) {
+        let owner = recipients.iter().copied().find(|id| *id != request.sender_id)
+            .ok_or_else(|| ServerError::Validation("missing direct recipient".into()))?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM privchat_channels c JOIN privchat_users u ON u.user_id=$2
+             WHERE c.channel_id=$1 AND c.channel_type=0 AND u.user_type=3 AND
+             ((c.direct_user1_id=$2 AND c.direct_user2_id=$3) OR (c.direct_user2_id=$2 AND c.direct_user1_id=$3)))")
+            .bind(request.channel_id as i64).bind(request.sender_id as i64).bind(owner as i64)
+            .fetch_one(state.channel_service.pool()).await
+            .map_err(|e| ServerError::Database(e.to_string()))?;
+        if !valid || recipients.len() != 2 || !recipients.contains(&request.sender_id)
+            || !key.starts_with(&format!("service-notice:{}:{owner}:workspace:", crate::config::SYSTEM_USER_ID)) {
+            return Err(ServerError::Validation("invalid delegated notice".into()));
+        }
+        Some(owner)
+    } else { None };
+
     let result = state
         .message_service
         .send_message(crate::service::ServerSendMessageRequest {
@@ -2518,6 +2537,23 @@ async fn send_message(
                 Err(error) => ServerError::Internal(format!("发送消息失败: {}", error)),
             }
         })?;
+
+    if let (true, Some(owner), Some(bus)) = (result.inserted, delegated, crate::handler::send_message_handler::get_global_event_bus()) {
+        let event = crate::domain::events::DomainEvent::MessageCommitted {
+            message_id: result.message_id,
+            conversation_id: request.channel_id,
+            sender_id: request.sender_id,
+            recipient_id: owner,
+            content_preview: "你有一条新的服务通知".to_owned(),
+            channel_type: channel_type.into(),
+            message_type: message_type.as_str().to_string(),
+            timestamp: result.created_at / 1000,
+            device_id: None,
+        };
+        if let Err(error) = bus.publish(event) {
+            tracing::warn!(%error, "delegated push event not queued");
+        }
+    }
 
     info!(
         "管理端发送消息成功: channel_id={}, sender_id={}, message_id={}, pts={}",
