@@ -2118,6 +2118,7 @@ async fn send_system_message(
 #[derive(Debug, serde::Deserialize)]
 struct SendSystemMessageToUserRequest {
     user_id: u64,
+    dedup_key: Option<String>,
     content: String,
     message_type: Option<String>,
     metadata: Option<serde_json::Value>,
@@ -2144,6 +2145,12 @@ async fn send_system_message_to_user(
         .ensure_direct_channel_for_admin(sender_id, request.user_id)
         .await?;
 
+    let dedup_key = request.dedup_key.as_ref().map(|key| {
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|c| c.is_ascii_alphanumeric() || b":-_".contains(&c)) {
+            return Err(ServerError::Validation("invalid system message dedup_key".into()));
+        }
+        Ok(format!("service-notice:{sender_id}:{}:{key}", request.user_id))
+    }).transpose()?;
     let message_type = parse_content_message_type(request.message_type.as_deref())?;
     let metadata = request
         .metadata
@@ -2159,11 +2166,32 @@ async fn send_system_message_to_user(
             metadata,
             channel_type: privchat_protocol::protocol::ChannelType::Direct.as_wire(),
             recipient_user_ids: vec![sender_id, request.user_id],
-            dedup_key: None,
+            dedup_key,
             attachment_refs_override: None,
         })
         .await
         .map_err(|e| ServerError::Internal(format!("发送系统消息失败: {}", e)))?;
+
+    // Service messages bypass SendMessageHandler. Publish only after the first durable
+    // insert, leaving mute, device presence and privacy decisions to PushPlanner.
+    if result.inserted && request.dedup_key.is_some() {
+        if let Some(bus) = crate::handler::send_message_handler::get_global_event_bus() {
+            let event = crate::domain::events::DomainEvent::MessageCommitted {
+                message_id: result.message_id,
+                conversation_id: channel_id,
+                sender_id,
+                recipient_id: request.user_id,
+                content_preview: "你有一条新的服务通知".to_owned(),
+                channel_type: privchat_protocol::protocol::ChannelType::Direct.as_wire().into(),
+                message_type: message_type.as_str().to_string(),
+                timestamp: result.created_at / 1000,
+                device_id: None,
+            };
+            if let Err(error) = bus.publish(event) {
+                tracing::warn!(%error, "service notification push event not queued");
+            }
+        }
+    }
 
     Ok(ApiEnvelope::ok(serde_json::json!({
         "success": true,
