@@ -19,7 +19,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
-MODULE_PRIVCHAT="$WORKSPACE_ROOT/neton-application-module-privchat"
+MODULE_PRIVCHAT="$WORKSPACE_ROOT/../neton-application/neton-application-module-privchat"
 
 OS_TARGET="${OS_TARGET:-macosArm64}"
 # Only macosArm64 is wired up in :smoke:; extend per platform if needed.
