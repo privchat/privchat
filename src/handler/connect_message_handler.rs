@@ -521,7 +521,7 @@ impl ConnectMessageHandler {
 
         // 3. 提取设备信息
         let device_info = &connect_request.device_info;
-        let device_type = format!("{:?}", device_info.device_type).to_lowercase();
+        let device_type = device_info.device_type.as_str().to_owned();
 
         // 4. 获取 IP 地址（从上下文中）
         let ip_address = context.remote_addr.ip().to_string();
@@ -652,18 +652,7 @@ impl ConnectMessageHandler {
             .await
             .map_err(|e| anyhow::anyhow!("get_or_create system channel failed: {}", e))?;
 
-        // 用 device_type 映射成友好的端类型，而不是 device_name（Web 上报的 device_name
-        // 可能是宿主系统 "macos"，会让用户误以为有 macOS 客户端登录）。
-        use privchat_protocol::protocol::DeviceType;
-        let device_label = match connect_request.device_info.device_type {
-            DeviceType::iOS => "iPhone",
-            DeviceType::Android => "Android",
-            DeviceType::Web => "Web 端",
-            DeviceType::MacOS => "macOS 客户端",
-            DeviceType::Windows => "Windows 客户端",
-            DeviceType::Linux => "Linux 客户端",
-            _ => "新", // Unknown / IoT / 未来新增
-        };
+        let device_label = login_device_label(connect_request.device_info.device_type);
         let content = format!("您的账号在 {} 登录了。", device_label);
 
         message_service
@@ -685,10 +674,37 @@ impl ConnectMessageHandler {
     }
 }
 
+// Use the protocol type, never a host name supplied by the client.
+fn login_device_label(kind: privchat_protocol::protocol::DeviceType) -> &'static str {
+    use privchat_protocol::protocol::DeviceType;
+    match kind {
+        DeviceType::iOS => "iPhone",
+        DeviceType::Android => "Android",
+        DeviceType::Web => "Web 端",
+        DeviceType::MacOS => "macOS 客户端",
+        DeviceType::Windows => "Windows 客户端",
+        DeviceType::Linux => "Linux 客户端",
+        DeviceType::HarmonyOS => "HarmonyOS 客户端",
+        _ => "新", // Unknown / IoT / 未来新增
+    }
+}
+
 #[cfg(test)]
 mod device_id_gate_tests {
     use super::*;
     use privchat_protocol::protocol::AuthorizationRequest;
+
+    #[test]
+    fn harmony_login_notice_uses_wire_type_not_linux_host_name() {
+        use privchat_protocol::protocol::DeviceType;
+        let mut request = AuthorizationRequest::new();
+        request.device_info.device_type = DeviceType::HarmonyOS;
+        request.device_info.device_name = "linux".into();
+        let bytes = privchat_protocol::encode_message(&request).unwrap();
+        let decoded: AuthorizationRequest = privchat_protocol::decode_message(&bytes).unwrap();
+        assert_eq!(login_device_label(decoded.device_info.device_type), "HarmonyOS 客户端");
+        assert_eq!(login_device_label(DeviceType::Linux), "Linux 客户端");
+    }
 
     fn decoded_request(device_id: &str) -> AuthorizationRequest {
         // Round-trip through the wire codec exactly like `handle` does.

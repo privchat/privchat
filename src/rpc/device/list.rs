@@ -43,6 +43,7 @@ fn device_type_label(raw: &str) -> &'static str {
         "macos" => "macOS",
         "web" => "Web",
         "linux" => "Linux",
+        "ohos" | "harmonyos" => "HarmonyOS",
         "desktop" => "Desktop",
         "mobile" => "Mobile",
         _ => "Unknown",
@@ -52,6 +53,8 @@ fn device_type_label(raw: &str) -> &'static str {
 fn app_display_name(app_id: &str, device_type: &str, app_version: Option<&str>) -> String {
     let base = if app_id.contains("android") {
         "PrivChat Android"
+    } else if app_id.contains("ohos") {
+        "PrivChat HarmonyOS"
     } else if app_id.contains("ios") {
         "PrivChat iOS"
     } else if app_id.contains("windows") {
@@ -63,6 +66,7 @@ fn app_display_name(app_id: &str, device_type: &str, app_version: Option<&str>) 
     } else {
         match device_type_label(device_type) {
             "Android" => "PrivChat Android",
+            "HarmonyOS" => "PrivChat HarmonyOS",
             "iOS" => "PrivChat iOS",
             "Windows" => "PrivChat Windows",
             "macOS" => "PrivChat macOS",

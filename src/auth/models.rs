@@ -94,6 +94,8 @@ pub enum DeviceType {
     Windows,
     #[serde(rename = "linux")]
     Linux,
+    #[serde(rename = "ohos")]
+    HarmonyOS,
     #[serde(rename = "mobile")]
     Mobile,
     #[serde(rename = "desktop")]
@@ -112,6 +114,7 @@ impl DeviceType {
             "macos" => Self::MacOS,
             "windows" => Self::Windows,
             "linux" => Self::Linux,
+            "ohos" | "harmonyos" | "com.privchat.ohos" => Self::HarmonyOS,
             "mobile" => Self::Mobile,
             "desktop" => Self::Desktop,
             "web" => Self::Web,

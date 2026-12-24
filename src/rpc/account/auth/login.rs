@@ -112,6 +112,19 @@ pub async fn handle(
         .map_err(|e| RpcError::internal(format!("查询设备失败: {}", e)))?
     {
         Some((_, version)) => {
+            // Old OHOS installs retain the same UUID. Correct only platform metadata.
+            if device_type_str == "ohos" {
+                let uuid = crate::auth::parse_device_id(device_id)
+                    .map_err(|_| RpcError::internal("Invalid device ID".to_string()))?;
+                sqlx::query(
+                    "UPDATE privchat_devices SET device_type='ohos' WHERE user_id=$1 AND device_id=$2 AND device_type IN ('linux', 'unknown')",
+                )
+                .bind(user_id as i64)
+                .bind(uuid)
+                .execute(services.device_manager_db.pool())
+                .await
+                .map_err(|e| RpcError::internal(format!("更新设备类型失败: {}", e)))?;
+            }
             tracing::debug!(
                 "✅ 设备已存在: device_id={}, session_version={}",
                 device_id,
@@ -133,14 +146,7 @@ pub async fn handle(
                     os_version: "Unknown".to_string(),
                     app_version: "1.0.0".to_string(),
                 },
-                device_type: match device_type_str {
-                    "ios" => crate::auth::DeviceType::IOS,
-                    "android" => crate::auth::DeviceType::Android,
-                    "web" => crate::auth::DeviceType::Web,
-                    "macos" => crate::auth::DeviceType::MacOS,
-                    "windows" => crate::auth::DeviceType::Windows,
-                    _ => crate::auth::DeviceType::Unknown,
-                },
+                device_type: crate::auth::DeviceType::from_str(device_type_str),
                 token_jti: String::new(),
                 session_version: 1, // 新设备，版本号为 1
                 session_state: crate::auth::SessionState::Active,

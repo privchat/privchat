@@ -692,6 +692,7 @@ impl TwoLevelCache<u64, crate::infra::UserOnlineStatus> for UserStatusCacheAdapt
                         "Windows" => privchat_protocol::DeviceType::Windows,
                         "Linux" | "FreeBSD" | "Unix" => privchat_protocol::DeviceType::Linux,
                         "Tablet" => privchat_protocol::DeviceType::Android, // 平板归类为 Android
+                        "HarmonyOS" | "ohos" => privchat_protocol::DeviceType::HarmonyOS,
                         "IoT" => privchat_protocol::DeviceType::IoT,
                         _ => privchat_protocol::DeviceType::Unknown,
                     };

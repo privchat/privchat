@@ -54,7 +54,7 @@ impl TokenAuth {
     /// 验证设备类型
     pub fn validate_device_type(&self, device_type: &str) -> Result<(), ServerError> {
         match device_type {
-            "ios" | "android" | "web" | "desktop" | "other" => Ok(()),
+            "ios" | "android" | "ohos" | "web" | "desktop" | "other" => Ok(()),
             _ => Err(ServerError::InvalidDeviceType),
         }
     }

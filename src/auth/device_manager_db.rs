@@ -461,6 +461,8 @@ impl DeviceManagerDb {
             VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, $8)
             ON CONFLICT (user_id, device_id)
             DO UPDATE SET
+                device_type = CASE WHEN EXCLUDED.device_type = 'ohos' THEN 'ohos'
+                                   ELSE privchat_devices.device_type END,
                 device_name = EXCLUDED.device_name,
                 device_model = EXCLUDED.device_model,
                 os_version = EXCLUDED.os_version,
@@ -778,6 +780,7 @@ impl DeviceType {
             "macos" => Self::MacOS,
             "windows" => Self::Windows,
             "linux" => Self::Linux,
+            "ohos" | "harmonyos" => Self::HarmonyOS,
             "mobile" => Self::Mobile,
             "desktop" => Self::Desktop,
             "web" => Self::Web,
@@ -792,6 +795,7 @@ impl DeviceType {
             Self::MacOS => "macos",
             Self::Windows => "windows",
             Self::Linux => "linux",
+            Self::HarmonyOS => "ohos",
             Self::Mobile => "mobile",
             Self::Desktop => "desktop",
             Self::Web => "web",

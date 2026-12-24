@@ -121,14 +121,7 @@ pub async fn handle(
             os_version: "Unknown".to_string(),
             app_version: "1.0.0".to_string(),
         },
-        device_type: match device_type_str.as_ref() {
-            "ios" => crate::auth::DeviceType::IOS,
-            "android" => crate::auth::DeviceType::Android,
-            "web" => crate::auth::DeviceType::Web,
-            "macos" => crate::auth::DeviceType::MacOS,
-            "windows" => crate::auth::DeviceType::Windows,
-            _ => crate::auth::DeviceType::Unknown,
-        },
+        device_type: crate::auth::DeviceType::from_str(device_type_str),
         token_jti: String::new(), // 稍后设置
         session_version: 1,       // 新设备，版本号为 1
         session_state: crate::auth::SessionState::Active,
