@@ -112,11 +112,31 @@ pub struct SendAuthorizationDeps {
     pub privacy_service: Arc<PrivacyService>,
 }
 
-/// 判定 `sender_id` 能否向 `channel` 写入一条消息。
+/// 判定 `sender_id` 能否向 `channel` 写入一条消息。Raft 模式下群发言策略拒绝须按序确认。
 ///
-/// `Ok(())` = 放行。副作用只有一个：临时禁言到期时异步懒清理 DB/缓存，
+/// `Ok(())` = 放行。临时禁言到期时异步懒清理 DB/缓存，
 /// 与历史行为一致（此处持成员引用，不能同步取写锁）。
 pub async fn authorize_send_to_channel(
+    deps: &SendAuthorizationDeps,
+    channel: &Channel,
+    sender_id: u64,
+) -> Result<(), SendRefusal> {
+    let result = evaluate_send_policy(deps, channel, sender_id).await;
+    if crate::regional::enabled() && channel.channel_type == ChannelType::Group
+        && matches!(&result, Err(SendRefusal::MemberMuted(_) | SendRefusal::GroupAllMuted
+            | SendRefusal::ChannelForbidsPosting | SendRefusal::RoleCannotSend))
+    {
+        if let Err(error) = crate::regional::confirm_group_refusal(
+            deps.channel_service.pool(), channel.id, sender_id,
+        ).await {
+            tracing::warn!(%error, channel_id=channel.id, "cannot confirm group refusal");
+            return Err(SendRefusal::PolicyUnavailable);
+        }
+    }
+    result
+}
+
+async fn evaluate_send_policy(
     deps: &SendAuthorizationDeps,
     channel: &Channel,
     sender_id: u64,
@@ -137,11 +157,12 @@ pub async fn authorize_send_to_channel(
                     crate::model::channel::mute_reject_message(member.mute_until, now),
                 ));
             }
+            let expected = member.mute_until.ok_or(SendRefusal::PolicyUnavailable)?.timestamp_millis();
             let channel_service = deps.channel_service.clone();
             let (lazy_channel_id, lazy_uid) = (channel.id, sender_id);
             tokio::spawn(async move {
                 if let Err(e) = channel_service
-                    .set_member_muted(&lazy_channel_id, &lazy_uid, false, None)
+                    .expire_member_mute(lazy_channel_id, lazy_uid, expected)
                     .await
                 {
                     tracing::warn!(

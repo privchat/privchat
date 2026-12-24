@@ -443,6 +443,19 @@ impl SyncService {
         sender_id: u64,  // 从 JWT token 中提取
         device_id: &str, // 从认证会话提取（CODEX-8：幂等命名空间的 device 维度，服务端权威）
     ) -> Result<ClientSubmitResponse> {
+        self.submit_with_session(req, sender_id, device_id, None).await
+    }
+
+    pub(crate) async fn submit_with_session(
+        &self,
+        req: ClientSubmitRequest,
+        sender_id: u64,
+        device_id: &str,
+        version: Option<i64>,
+    ) -> Result<ClientSubmitResponse> {
+        if crate::regional::enabled() && version.is_none() {
+            return Err(crate::error::ServerError::Unauthorized("Authenticated session required".into()));
+        }
         debug!(
             "收到客户端提交: local_message_id={}, channel_id={}, channel_type={}",
             req.local_message_id, req.channel_id, req.channel_type
@@ -459,9 +472,16 @@ impl SyncService {
                 .await?
             {
                 if crate::regional::enabled() {
+                    let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
+                    let version = version.ok_or_else(|| crate::error::ServerError::Unauthorized(
+                        "Authenticated session required".into()))?;
+                    crate::regional::DeviceFence { device: device_id, version }
+                        .check_receipt(self.message_repository.pool(), sender_id).await?;
                     let prior = self.message_repository.find_message_by_client_registry(
                         sender_id, device_id, req.local_message_id).await?;
-                    if !prior.is_some_and(|m| m.channel_id == req.channel_id) {
+                    if !prior.is_some_and(|m| m.channel_id == req.channel_id
+                        && Some(m.message_id) == existing.server_msg_id
+                        && m.pts.and_then(|p| u64::try_from(p).ok()) == existing.pts) {
                         return Err(crate::error::ServerError::Validation("client claim conflict".into()));
                     }
                 }
@@ -474,35 +494,18 @@ impl SyncService {
         // TODO: 实现权限检查
         // self.validate_permission(req.channel_id, sender_id).await?;
 
-        // 3. 获取服务器当前 pts（先查缓存，再查数据库）⭐
-        let cached = if crate::regional::enabled() { None } else {
-            self.cache.get_pts_from_cache(req.channel_id).await?
+        // Raft allocates exactly one PTS under the channel guard. Its
+        // predecessor is authoritative even if another writer committed
+        // between authentication and proposal. Never cache a pre-write head.
+        let previous = if crate::regional::enabled() {
+            None
+        } else if let Some(cached) = self.cache.get_pts_from_cache(req.channel_id).await? {
+            Some(cached)
+        } else {
+            let pts = self.pts_dao.get_current_pts(req.channel_id).await?;
+            self.cache.cache_pts(req.channel_id, pts).await?;
+            Some(pts)
         };
-        let server_pts = match cached {
-            Some(cached_pts) => {
-                debug!("✅ pts 缓存命中: {}", cached_pts);
-                cached_pts
-            }
-            None => {
-                let db_pts = self.pts_dao.get_current_pts(req.channel_id).await?;
-                // 更新缓存
-                self.cache.cache_pts(req.channel_id, db_pts).await?;
-                db_pts
-            }
-        };
-
-        // 4. 检测间隙 ⭐
-        let has_gap = req.last_pts < server_pts.saturating_sub(1);
-
-        if has_gap {
-            warn!(
-                "检测到 pts 间隙: channel_id={}, client_pts={}, server_pts={}, gap={}",
-                req.channel_id,
-                req.last_pts,
-                server_pts,
-                server_pts - req.last_pts
-            );
-        }
 
         // 6. 生成 server_msg_id（使用 snowflake）并构造权威消息投影。
         let server_msg_id = self.generate_msg_id().await;
@@ -518,7 +521,7 @@ impl SyncService {
             })?;
         let tx_result = self
             .message_repository
-            .create_message_and_commit_atomic(AtomicMessageCommitRequest {
+            .commit_with_device(AtomicMessageCommitRequest {
                 message,
                 dedup_key: None,
                 client_registry_claim: Some(ClientRegistryClaim {
@@ -529,16 +532,17 @@ impl SyncService {
                 channel_type: i16::from(req.channel_type),
                 event: canonical_event,
                 sender_username: None,
-            })
-            .await
-            .map_err(|error| {
-                crate::error::ServerError::Database(format!(
-                    "atomic sync/submit commit failed: {error}"
-                ))
-            })?;
+            }, version.map(|version| crate::regional::DeviceFence { device: device_id, version }))
+            .await?;
 
         let message = tx_result.message;
         let new_pts = message.pts.unwrap_or(0).max(0) as u64;
+        let (server_pts, has_gap) =
+            submit_watermark(previous, new_pts, tx_result.inserted, req.last_pts);
+        if has_gap {
+            warn!("检测到 pts 间隙: channel_id={}, client_pts={}, server_pts={}, gap={}",
+                  req.channel_id, req.last_pts, server_pts, server_pts - req.last_pts);
+        }
         if !tx_result.inserted {
             return Ok(ClientSubmitResponse {
                 decision: ServerDecision::Accepted,
@@ -632,6 +636,45 @@ impl SyncService {
         load_difference_page(&self.pts_dao, &self.commit_dao, &self.cache, &req).await
     }
 
+    pub(crate) async fn handle_difference_with_tail(
+        &self,
+        req: GetDifferenceRequest,
+        tail: Option<crate::regional::DifferenceTail>,
+    ) -> Result<GetDifferenceResponse> {
+        let Some(tail) = tail else {
+            return self.handle_get_difference(req).await;
+        };
+        use crate::error::ServerError;
+        let target = tail.target;
+        let limit = req.limit.unwrap_or(100).clamp(1, 100);
+        let mut commits = self
+            .commit_dao
+            .query_page(
+                req.channel_id,
+                req.last_pts,
+                limit + 1,
+                Some((target, tail.commits)),
+            )
+            .await?;
+        let end = continuous_page_end(&req, &commits);
+        if end.is_none() || req.last_pts > target || (commits.is_empty() && req.last_pts < target) {
+            tracing::error!(
+                channel_id = req.channel_id,
+                "conflicting or incomplete journal difference"
+            );
+            return Err(ServerError::ServiceUnavailable(
+                "inconsistent timeline".into(),
+            ));
+        }
+        commits.truncate(limit as usize);
+        let end = commits.last().map_or(req.last_pts, |c| c.pts);
+        Ok(GetDifferenceResponse {
+            commits,
+            current_pts: target.max(end),
+            has_more: end < target,
+        })
+    }
+
     /// 处理获取频道 pts 请求 ⭐
     ///
     /// RPC: sync/get_channel_pts
@@ -707,6 +750,21 @@ impl SyncService {
             avatar_url: None,
         })
     }
+}
+
+fn submit_watermark(
+    previous: Option<u64>,
+    assigned: u64,
+    inserted: bool,
+    client_pts: u64,
+) -> (u64, bool) {
+    let head = match previous {
+        Some(standalone) => standalone,
+        None if inserted => assigned.saturating_sub(1),
+        // A duplicate racing the registry lookup uses the original receipt.
+        None => return (assigned, false),
+    };
+    (head, client_pts < head.saturating_sub(1))
 }
 
 fn continuous_page_end(req: &GetDifferenceRequest, commits: &[ServerCommit]) -> Option<u64> {
@@ -787,6 +845,17 @@ mod tests {
 
     use super::{merge_unread_increment, UnreadIncrement};
     use std::collections::HashMap;
+
+    #[test]
+    fn submit_gap_uses_the_head_before_allocation_and_preserves_retries() {
+        use super::submit_watermark;
+        assert_eq!(submit_watermark(None, 1, true, 0), (0, false));
+        assert_eq!(submit_watermark(None, 42, true, 40), (41, false));
+        assert_eq!(submit_watermark(None, 42, true, 39), (41, true));
+        assert_eq!(submit_watermark(None, 42, false, 0), (42, false));
+        assert_eq!(submit_watermark(Some(40), 42, true, 39), (40, false));
+        assert_eq!(submit_watermark(Some(44), 42, false, 40), (44, true));
+    }
 
     #[test]
     fn unread_batch_merges_by_channel_and_user_without_losing_counts() {

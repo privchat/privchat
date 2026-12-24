@@ -51,7 +51,7 @@ pub async fn handle(
     services: RpcServiceContext,
     ctx: crate::rpc::RpcContext,
 ) -> RpcResult<Value> {
-    tracing::debug!("🔧 处理 扫码加群 请求: {:?}", body);
+    tracing::debug!("处理扫码加群请求");
 
     let request: GroupQRCodeJoinRequest = serde_json::from_value(body)
         .map_err(|e| RpcError::validation(format!("Invalid request: {}", e)))?;
@@ -73,11 +73,7 @@ pub async fn handle(
             .map_err(|e| RpcError::internal(format!("查询群二维码失败: {}", e)))?
             .ok_or_else(|| RpcError::not_found("二维码无效或已被旋转".to_string()))? as u64;
 
-    tracing::debug!(
-        "✅ 二维码反查成功: qr_key={}, group_id={}",
-        qr_key,
-        group_id
-    );
+    tracing::debug!(group_id, "二维码反查成功");
 
     // 2. 入群资格校验（CHANNEL_SPEC §10.5）：System User 禁入群 → 21001；
     //    私人助理与不存在的用户同一"不存在"回包；同时完成用户存在性校验。
@@ -115,6 +111,21 @@ pub async fn handle(
         .map(|s| s.require_approval)
         .unwrap_or(false);
 
+    let need_approval = if crate::regional::enabled() {
+        match services
+            .channel_service
+            .get_group_policy(group_id)
+            .await
+            .map_err(|e| RpcError::internal(e.to_string()))?
+            .map(|p| p.join_policy)
+        {
+            Some(1) => true,
+            Some(2) => false,
+            _ => return Err(RpcError::forbidden("群组不允许扫码加入")),
+        }
+    } else {
+        need_approval
+    };
     if need_approval {
         tracing::debug!(
             "⏰ 扫码加群需要审批: user_id={}, group_id={}",
@@ -144,16 +155,29 @@ pub async fn handle(
             "expires_at": join_request.expires_at.map(|dt| dt.timestamp_millis()),
         }))
     } else {
-        services
-            .channel_service
-            .join_channel(
-                group_id,
-                user_id,
-                Some(crate::model::channel::MemberRole::Member),
-            )
-            .await
-            .map_err(|e| RpcError::internal(format!("加入群组失败: {}", e)))?;
-
+        if crate::regional::enabled() {
+            services
+                .channel_service
+                .regional_membership(
+                    group_id,
+                    user_id,
+                    crate::regional::membership::Change::QrJoin {
+                        key: qr_key.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+        } else {
+            services
+                .channel_service
+                .join_channel(
+                    group_id,
+                    user_id,
+                    Some(crate::model::channel::MemberRole::Member),
+                )
+                .await
+                .map_err(|e| RpcError::internal(format!("加入群组失败: {}", e)))?;
+        }
         tracing::debug!(
             "✅ 扫码加群成功: user_id={}, group_id={}",
             user_id,

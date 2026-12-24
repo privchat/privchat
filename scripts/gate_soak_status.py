@@ -1,22 +1,110 @@
-"""Print a snapshot of the two 24-hour capacity logs without reading user data."""
+"""Print a snapshot of local capacity logs without reading user data."""
 import json
 import sys
 import time
 from pathlib import Path
 
+def batch_evidence(rows):
+    """Check direct PG and voter reads against each fixed post-batch target."""
+    previous = {}
+    maximum = 0
+    for batch, row in enumerate(rows, 1):
+        try:
+            audit = row["raft_audit"]
+            sample = row["projection_sample"]
+            target = audit["target"]
+            count = len(target)
+            if count not in (1, 2, 4, 8, 16) or set(audit["applied"]) != {"1", "2", "3"}:
+                raise ValueError
+            if not -1 <= sample["sample_age_s"] <= 5 or not 0 <= audit["elapsed_ms"] <= 20000:
+                raise ValueError
+            if set(sample["groups"]) != {str(g) for g in range(count)}:
+                raise ValueError
+            for g, value in enumerate(target):
+                metrics = sample["groups"][str(g)]
+                if not value <= metrics["persisted_index"] <= metrics["applied_index"] <= metrics["committed_index"]:
+                    raise ValueError
+            positions = dict(audit["applied"], pg=audit["persisted"], target=target)
+            for name, vector in positions.items():
+                prior = previous.get(name, [0]*count)
+                if (not isinstance(vector,list) or len(vector)!=count or len(prior)!=count
+                        or any(type(n) is not int or n<=0 or n<target[g] or n<prior[g]
+                               for g,n in enumerate(vector))):
+                    raise ValueError
+            previous = positions
+            maximum = max(maximum, audit["elapsed_ms"])
+        except (KeyError, TypeError, ValueError, IndexError):
+            return f"INVALID Raft audit batch {batch}", 1
+    return f"max batch audit {maximum} ms", 0
+
+
 def status(path):
+    if not path.is_file():
+        return "MISSING", 1
     lines = path.read_text().splitlines()
+    is_raft = path.name == "raft.log"
+    seconds, raft = 86400, False
+    declared = False
+    for line in lines:
+        if line.startswith("soak_seconds "):
+            fields = line.split()
+            if (declared or len(fields) != 4 or fields[2] != "raft"
+                    or fields[3] != str(int(is_raft)) or not fields[1].isdecimal()
+                    or int(fields[1]) < 1):
+                return "INVALID soak configuration", 1
+            declared = True
+            _, value, _, mode = fields
+            seconds, raft = int(value), bool(int(mode))
+    expected = (seconds + 59) // 60 + 1
     rows = [json.loads(line) for line in lines if line.startswith("{") and line.endswith("}")]
+    if not rows and any(line.startswith("Traceback") for line in lines):
+        return "FAILED before first sample", 1
     if not rows:
-        return "STARTING" if time.time()-path.stat().st_mtime < 180 else "NO SAMPLES", 2
+        if time.time()-path.stat().st_mtime >= 180:
+            return "NO SAMPLES", 1
+        return "STARTING", 2
+    if is_raft and not declared:
+        return "MISSING Raft configuration", 1
+    if len(rows) > expected or any(row.get("worker") != 0 or row.get("round") != i
+                                   for i, row in enumerate(rows, 1)):
+        return "INVALID batch sequence", 1
     latest = rows[-1]
-    summary = (f"{len(rows)}/1441 batches, {len(rows)*100} verified messages, "
+    summary = (f"{len(rows)}/{expected} batches, {len(rows)*100} verified messages, "
                f"RSS MiB {[round(k/1024,1) for k in latest['rss_kib']]}, "
                f"last batch P99 {latest['p99_ms']:.1f} ms")
+    if "load_1m" in latest and "driver_rss_kib" in latest:
+        summary += (f", host load {latest['load_1m']:.2f}, "
+                    f"SDK RSS MiB {latest['driver_rss_kib']/1024:.1f}")
     if any(line.startswith("Traceback") for line in lines):
         return "FAILED "+summary, 1
-    if lines[-1].startswith("PASS drained"):
-        if [r["round"] for r in rows] != list(range(1,1442)):
+    if raft:
+        summary += (f", journal MiB {latest['raft_journal_bytes']/1048576:.1f}, "
+                    f"segments {latest['raft_segments']}")
+        headers = [line for line in lines if line.startswith("raft_batch_audit")]
+        if headers or any("raft_audit" in row for row in rows):
+            if headers != ["raft_batch_audit v1"]:
+                return "INVALID Raft audit header", 1
+            audit, code = batch_evidence(rows)
+            if code:
+                return audit, code
+            summary += ", "+audit
+        else:
+            summary += ", legacy final-only verification"
+    done = lines[-1] == "PASS raft verified" if raft else lines[-1].startswith("PASS drained")
+    if done:
+        if raft and not (lines[-3].startswith("PASS drained rss_KiB ")
+                         and lines[-2].startswith("identical applied prefixes across all voters through [")):
+            return "MISSING drain or quorum verification "+summary, 1
+        if raft and headers:
+            try:
+                final = json.loads(lines[-2].split(" through ", 1)[1])
+                persisted = latest["raft_audit"]["persisted"]
+                if (not isinstance(final, list) or len(final)!=len(persisted)
+                        or any(type(n) is not int or n<p for n,p in zip(final,persisted))):
+                    raise ValueError
+            except (IndexError, ValueError):
+                return "INVALID final Raft prefix "+summary, 1
+        if len(rows) != expected:
             return "INCOMPLETE "+summary, 1
         return "PASSED "+summary, 0
     if time.time()-latest["ts"] > 180:
@@ -26,7 +114,10 @@ def status(path):
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
     codes = []
-    for mode in ("monolith","multi"):
+    modes = ("raft",) if (directory/"raft.log").exists() and not (directory/"monolith.log").exists() else ("monolith","multi")
+    if modes != ("raft",) and (directory/"raft.log").exists():
+        modes += ("raft",)
+    for mode in modes:
         message, code = status(directory/(mode+".log"))
         print(mode,message)
         codes.append(code)

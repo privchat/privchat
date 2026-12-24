@@ -1,0 +1,102 @@
+//! Exercise audit replay with synthetic records in two isolated databases.
+mod common;
+#[path = "common/recording_authority.rs"]
+mod recording;
+use anyhow::Result;
+#[path = "common/regional_device.rs"]
+mod devices;
+use devices::{fixture, sample, USER};
+use privchat::{auth::DeviceManagerDb, regional};
+use recording::{project, Recorder};
+use sqlx::PgPool;
+use std::sync::{Arc, Mutex};
+
+use privchat::repository::{CreateLoginLogRequest, LoginLogRepository};
+async fn rows(pool: &PgPool) -> Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT to_jsonb(l)::text FROM privchat_login_logs l ORDER BY log_id")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+#[tokio::test]
+async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
+    let (_a, src) = fixture("audit_source").await?;
+    let (_b, dst) = fixture("audit_restore").await?;
+    let recorder = Arc::new(Recorder {
+        pool: src.clone(),
+        log: Mutex::new(vec![]),
+    });
+    regional::install(recorder.clone())?;
+    let device = sample();
+    DeviceManagerDb::new(Arc::new(src.clone()))
+        .register_or_update_device(&device)
+        .await?;
+    let logs = LoginLogRepository::new(Arc::new(src.clone()));
+    let mut req = CreateLoginLogRequest {
+        user_id: USER as i64,
+        device_id: privchat::auth::parse_device_id(&device.device_id)?,
+        token_jti: "audit-id-1".into(),
+        token_created_at: 123,
+        device_type: "linux".into(),
+        device_name: Some("fixture".into()),
+        device_model: None,
+        os_version: None,
+        app_id: "fixture".into(),
+        app_version: None,
+        ip_address: "192.0.2.1".into(),
+        user_agent: None,
+        login_method: "connect".into(),
+        auth_source: None,
+        status: 0,
+        risk_score: 5,
+        is_new_device: false,
+        is_new_location: false,
+        risk_factors: None,
+        metadata: None,
+    };
+    sqlx::query("ALTER TABLE privchat_login_logs ADD CONSTRAINT reject_audit CHECK(false)")
+        .execute(&src)
+        .await?;
+    assert!(logs.create(req.clone()).await.is_err());
+    assert!(!logs.is_token_logged(&req.token_jti).await?);
+    assert!(rows(&src).await?.is_empty());
+    assert_eq!(recorder.log.lock().unwrap().len(), 1);
+    sqlx::query("ALTER TABLE privchat_login_logs DROP CONSTRAINT reject_audit")
+        .execute(&src)
+        .await?;
+    let (a, b) = tokio::try_join!(logs.create(req.clone()), logs.create(req.clone()))?;
+    assert_eq!(a.log_id, b.log_id);
+    assert!(a.is_new_device);
+    let mut mismatch = req.clone();
+    mismatch.device_id = privchat::auth::parse_device_id(&sample().device_id)?;
+    assert!(logs.create(mismatch).await.is_err());
+    logs.mark_notification_sent(a.log_id, "push", 200).await?;
+    logs.mark_notification_sent(a.log_id, "push", 200).await?;
+    assert!(logs
+        .mark_notification_sent(a.log_id, "chat", 201)
+        .await
+        .is_err());
+    req.token_jti = "audit-id-2".into();
+    req.risk_factors = Some(vec!["fixture".into()]);
+    assert!(!logs.create(req).await?.is_new_device);
+    let journal = recorder.log.lock().unwrap().clone();
+    assert_eq!(journal.len(), 4);
+    assert!(project(&dst, &journal[1]).await.is_err());
+    project(&dst, &journal[0]).await?;
+    assert!(project(&dst, &journal[2]).await.is_err());
+    for entry in &journal[1..] {
+        project(&dst, entry).await?;
+    }
+    for entry in &journal[1..] {
+        project(&dst, entry).await?;
+    }
+    assert_eq!(rows(&src).await?, rows(&dst).await?);
+    assert_eq!(rows(&dst).await?.len(), 2);
+    sqlx::query("UPDATE privchat_login_logs SET risk_score=80 WHERE log_id=$1")
+        .bind(a.log_id)
+        .execute(&dst)
+        .await?;
+    assert!(project(&dst, &journal[1]).await.is_err());
+    Ok(())
+}

@@ -160,10 +160,13 @@ pub struct MessageDeliveryReceiptRecord {
 /// - revoked 仍算数：撤回只清内容，消息仍占时间线位置；
 /// - 只在真的更靠前时才写。`privchat_channels` 上有 BEFORE UPDATE 触发器会重分配
 ///   sync_version，无谓的写会让该频道所有在线成员重新同步一遍。
-pub(crate) const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = r#"
+macro_rules! advance_channel_head {
+    ($extra:literal) => {
+        concat!(r#"
     UPDATE privchat_channels
     SET server_latest_message_pts = $2,
         server_latest_message_id  = $3
+    "#, $extra, r#"
     WHERE channel_id = $1
       AND (server_latest_message_pts, server_latest_message_id)
           IS DISTINCT FROM ($2, $3)
@@ -171,7 +174,16 @@ pub(crate) const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = r#"
             COALESCE(server_latest_message_pts, -1),
             COALESCE(server_latest_message_id, -1)
           )
-"#;
+"#)
+    };
+}
+pub(crate) const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = advance_channel_head!("");
+// The projector advances exactly one contiguous PTS at a time. Include the
+// legacy fields in the same UPDATE so retries never bump the count or version.
+pub(crate) const PROJECT_CHANNEL_MESSAGE_HEAD_SQL: &str = advance_channel_head!(
+    ", last_message_id = $3, last_message_at = $4, message_count = COALESCE(message_count, 0) + 1,
+       updated_at = GREATEST(updated_at, $4)"
+);
 
 const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
             SELECT
@@ -454,8 +466,16 @@ impl PgMessageRepository {
         &self,
         request: AtomicMessageCommitRequest,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
+        self.commit_with_device(request, None).await
+    }
+
+    pub(crate) async fn commit_with_device(
+        &self,
+        request: AtomicMessageCommitRequest,
+        fence: Option<crate::regional::DeviceFence<'_>>,
+    ) -> Result<AtomicMessageCommitResult, DatabaseError> {
         if crate::regional::enabled() && request.attachment_refs.is_empty() {
-            return self.propose_message(request).await;
+            return self.propose_message(request, fence).await;
         }
         let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
         let mut tx = self
@@ -464,6 +484,11 @@ impl PgMessageRepository {
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to begin message tx: {e}")))?;
         let channel_id = request.message.channel_id;
+        if crate::regional::enabled() {
+            tx = crate::regional::authorize_proposal(
+                tx, channel_id as i64, request.message.sender_id, request.channel_type as u8, fence,
+            ).await?.0;
+        }
         let result = self.create_message_in_transaction(&mut tx, request).await?;
         if crate::regional::enabled() && result.message.channel_id != channel_id {
             return Err(DatabaseError::Validation("client claim conflict".into()));
@@ -2722,6 +2747,27 @@ mod atomic_dispatch_tests {
             read_channel_head(&repo, CH as u64).await,
             (Some(11), Some(102)),
         );
+
+        // A replayed or delayed callback cannot count a message twice, move
+        // either head backwards, or assign another entity sync version.
+        let mut version = None;
+        for (pts, id, at, changed) in [
+            (12_i64, 103_i64, 500_i64, 1),
+            (12, 103, 600, 0),
+            (11, 102, 700, 0),
+        ] {
+            let result = sqlx::query(PROJECT_CHANNEL_MESSAGE_HEAD_SQL)
+                .bind(CH).bind(pts).bind(id).bind(at)
+                .execute(repo.pool()).await.unwrap();
+            assert_eq!(result.rows_affected(), changed);
+            let row: (i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT last_message_id,last_message_at,message_count,sync_version
+                 FROM privchat_channels WHERE channel_id=$1",
+            ).bind(CH).fetch_one(repo.pool()).await.unwrap();
+            assert_eq!((row.0, row.1, row.2), (103, 500, 1));
+            assert_eq!(row.3, *version.get_or_insert(row.3));
+            assert_eq!(read_channel_head(&repo, CH as u64).await, (Some(12), Some(103)));
+        }
 
         let _ = sqlx::query("DELETE FROM privchat_channels WHERE channel_id = $1")
             .bind(CH)

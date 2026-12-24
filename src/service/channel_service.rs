@@ -24,6 +24,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use crate::error::{Result, ServerError};
+use crate::regional::{self,membership::Change};
 use crate::model::channel::{
     Channel, ChannelListResponse, ChannelResponse, ChannelStatus, ChannelType,
     CreateChannelRequest, MemberRole,
@@ -618,7 +619,7 @@ impl ChannelService {
 
     /// 把单个用户加入群（INSERT 或复活）；不重算 member_count。
     /// 想要立刻反映在 `privchat_groups.member_count` 上，调用方需配合 [recompute_group_member_count_in_tx]。
-    async fn upsert_one_member_in_tx(
+    pub(crate) async fn upsert_one_member_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         group_id: u64,
         user_id: u64,
@@ -653,7 +654,7 @@ impl ChannelService {
 
     /// 标记一个活跃成员为已离开（left_at = now）。如果该成员已不活跃则什么都不做。
     /// 不重算 member_count，调用方负责。
-    async fn mark_one_member_left_in_tx(
+    pub(crate) async fn mark_one_member_left_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         group_id: u64,
         user_id: u64,
@@ -697,7 +698,7 @@ impl ChannelService {
     }
 
     /// 把 `privchat_groups.member_count` 重新刷成 `group_members WHERE left_at IS NULL` 的真实数量。
-    async fn recompute_group_member_count_in_tx(
+    pub(crate) async fn recompute_group_member_count_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         group_id: u64,
         now_ms: i64,
@@ -723,6 +724,19 @@ impl ChannelService {
 
     /// 解散群组（管理 API）
     pub async fn dissolve_group_admin(&self, group_id: u64) -> Result<()> {
+        if regional::enabled() {
+            regional::barrier().await.map_err(regional::failure)?;
+            let owner: Option<i64> = sqlx::query_scalar(
+                "SELECT owner_id FROM privchat_groups WHERE group_id=$1",
+            )
+            .bind(group_id as i64)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(|e| ServerError::Database(e.to_string()))?;
+            let owner = owner.ok_or_else(|| ServerError::NotFound(format!("群组 {} 不存在", group_id)))?;
+            self.regional_membership(group_id, owner as u64, Change::AdminDissolve).await?;
+            return Ok(());
+        }
         let mut tx = self
             .pool()
             .begin()
@@ -1223,6 +1237,7 @@ impl ChannelService {
         }
 
         // admin 特有：跳过 pending 流程，直接 upsert 双向 status=1
+        let mut pair = crate::regional::relationship::PairWrite::begin(self.pool(), user1_id, user2_id).await?;
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
             r#"
@@ -1240,10 +1255,11 @@ impl ChannelService {
         .bind(user1_id as i64)
         .bind(user2_id as i64)
         .bind(now)
-        .execute(self.pool())
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| ServerError::Database(format!("写入好友关系失败: {}", e)))?;
 
+        pair.commit().await?;
         // direct channel 建立 + 完整 side-effect 编排收敛到主路径
         let (channel_id, created) = self
             .get_or_create_direct_channel(user1_id, user2_id, None, None)
@@ -1331,8 +1347,53 @@ impl ChannelService {
         Ok((items, total))
     }
 
+    /// Serialize authorization with sends. Never expose a speculative cache
+    /// mutation or hold a channel cache lock over a quorum round.
+    pub(crate) async fn regional_membership(
+        &self, channel: u64, user: u64, change: Change,
+    ) -> Result<bool> {
+        if let Change::Policy { max_members: Some(limit), .. } = &change {
+            if *limit <= 0 || *limit as usize > self.config.max_group_members {
+                return Err(ServerError::Validation("Maximum group members limit exceeded".into()));
+            }
+        }
+        let _order = regional::order().await.map_err(regional::failure)?;
+        let mut tx = self.pool().begin().await.map_err(regional::failure)?;
+        let Some(command) = regional::membership::Membership::plan(
+            &mut tx, channel as i64, user as i64, change.clone(),
+        ).await.map_err(regional::failure)? else { return Ok(false) };
+        let image = regional::Image::Membership(command);
+        image.persist(&mut tx).await.map_err(regional::failure)?;
+        tx.rollback().await.map_err(regional::failure)?;
+        image.submit_projected().await.map_err(regional::proposal_failure)?;
+        // Evict both role and permission projections together, including
+        // the previous owner on transfer. Reads hydrate from committed rows.
+        self.channels.write().await.remove(&channel);
+        let mut index = self.user_channels.write().await;
+        match change {
+            Change::QrJoin { .. } | Change::Join { .. } | Change::Approve { .. } => {
+                let list = index.entry(user).or_default();
+                if !list.contains(&channel) { list.push(channel); }
+            }
+            Change::AdminDissolve => {
+                for list in index.values_mut() { list.retain(|id| *id != channel); }
+            }
+            Change::Leave => {
+                if let Some(list) = index.get_mut(&user) { list.retain(|id| *id != channel); }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
     /// 移除群组成员（管理 API）
     pub async fn remove_member_admin(&self, group_id: u64, user_id: u64) -> Result<()> {
+        if regional::enabled() {
+            if !self.regional_membership(group_id, user_id, Change::Leave).await? {
+                return Err(ServerError::NotFound("inactive group member".into()));
+            }
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let mut tx = self
             .pool()
@@ -1369,6 +1430,12 @@ impl ChannelService {
     /// 1. 在事务里 upsert `privchat_group_members` + 重算 `privchat_groups.member_count`
     /// 2. 同步内存 cache（仅当 channel 已 load 进 cache）
     pub async fn add_member_admin(&self, group_id: u64, user_id: u64) -> Result<()> {
+        if regional::enabled() {
+            if !self.regional_membership(group_id, user_id, Change::Join { role: 2, inviter: None }).await? {
+                return Err(ServerError::Validation("already a group member".into()));
+            }
+            return Ok(());
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let mut tx = self
             .pool()
@@ -1428,6 +1495,9 @@ impl ChannelService {
         user_id: u64,
         role: MemberRole,
     ) -> Result<()> {
+        if regional::enabled() {
+            return self.regional_membership(group_id, user_id, Change::Role { role: role.to_i16(), operator: None }).await.map(|_| ());
+        }
         if role == MemberRole::Owner {
             return Err(ServerError::Validation(
                 "禁止通过此接口将成员设为 Owner（请走转让群主流程）".to_string(),
@@ -1516,6 +1586,9 @@ impl ChannelService {
         expected_current_owner: u64,
         new_owner_id: u64,
     ) -> Result<()> {
+        if regional::enabled() {
+            return self.regional_membership(group_id, new_owner_id, Change::Transfer { previous: expected_current_owner as i64 }).await.map(|_| ());
+        }
         if expected_current_owner == new_owner_id {
             return Err(ServerError::Validation("不能把群主转让给自己".to_string()));
         }
@@ -1641,6 +1714,29 @@ impl ChannelService {
 
         tracing::info!("✅ 验证通过");
 
+        if crate::regional::enabled() && request.channel_type == ChannelType::Group {
+            let _guard = crate::regional::order()
+                .await
+                .map_err(crate::regional::failure)?;
+            let capacity = request.max_members.unwrap_or(self.config.max_group_members);
+            let id = crate::regional::create_group::CreateGroup::commit(
+                self.pool(),
+                creator_id,
+                &request,
+                capacity,
+            )
+            .await
+            .map_err(crate::regional::failure)?;
+            let mut channel = self.get_channel(&id).await?;
+            channel.metadata.max_members = Some(capacity);
+            channel.metadata.is_public = request.is_public.unwrap_or(false);
+            self.update_user_channel_index(&channel).await;
+            return Ok(ChannelResponse {
+                channel,
+                success: true,
+                error: None,
+            });
+        }
         let mut channel = match request.channel_type {
             ChannelType::Direct => {
                 // 私聊必须有且仅有一个目标用户
@@ -1923,6 +2019,26 @@ impl ChannelService {
         creator_id: u64,
         request: CreateChannelRequest,
     ) -> Result<ChannelResponse> {
+        if crate::regional::enabled() {
+            // A cache miss must never synthesize a second channel from a send.
+            crate::regional::barrier()
+                .await
+                .map_err(crate::regional::failure)?;
+            let channel = self
+                .channel_repository
+                .find_by_id(channel_id)
+                .await
+                .map_err(crate::regional::failure)?
+                .ok_or_else(|| ServerError::NotFound("unknown regional channel".into()))?;
+            if channel.channel_type != request.channel_type {
+                return Err(ServerError::Validation("channel type mismatch".into()));
+            }
+            return Ok(ChannelResponse {
+                channel: self.get_channel(&channel_id).await?,
+                success: true,
+                error: None,
+            });
+        }
         // ✨ 修复：检查会话是否已存在（内存和数据库）
         {
             let channels = self.channels.read().await;
@@ -2173,10 +2289,54 @@ impl ChannelService {
         })
     }
 
+    /// Only for the shared send policy. Never cache or fan out from this
+    /// partial group. The proposal rechecks authorization and loads recipients.
+    pub(crate) async fn channel_for_submit(
+        &self,
+        channel_id: u64,
+        sender: u64,
+    ) -> Result<Option<Channel>> {
+        if !regional::enabled() {
+            return Ok(self.get_channel_opt(channel_id).await);
+        }
+        let unavailable = || ServerError::ServiceUnavailable("send policy unavailable".into());
+        let Some(mut channel) = self.channel_repository.find_by_id(channel_id)
+            .await.map_err(|_| unavailable())? else {
+            return Ok(None);
+        };
+        if channel.channel_type == ChannelType::Group {
+            let group = channel.group_id.ok_or_else(unavailable)?;
+            let row = sqlx::query_as::<_, (i16, serde_json::Value, Option<i64>, i64)>(
+                "SELECT m.role, COALESCE(p.permissions,'{}'::jsonb),
+                        GREATEST(m.mute_until,p.mute_until), p.joined_at
+                 FROM privchat_group_members m
+                 JOIN privchat_channel_participants p ON p.user_id=m.user_id
+                 WHERE m.group_id=$1 AND m.user_id=$2 AND p.channel_id=$3
+                   AND m.left_at IS NULL AND p.left_at IS NULL",
+            )
+            .bind(group as i64)
+            .bind(sender as i64)
+            .bind(channel_id as i64)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(|_| unavailable())?;
+            if let Some((role, permissions, mute_until, joined_at)) = row {
+                let member = crate::model::ChannelParticipant::from_db_row(
+                    channel_id as i64, sender as i64, role, None, permissions,
+                    mute_until, joined_at, None,
+                ).to_channel_member();
+                channel.members.insert(sender, member);
+            }
+        } else if channel.channel_type != ChannelType::Direct {
+            return Ok(self.get_channel_opt(channel_id).await);
+        }
+        Ok(Some(channel))
+    }
+
     /// 获取会话（返回 Option，用于可选场景）
     pub async fn get_channel_opt(&self, channel_id: u64) -> Option<Channel> {
-        // 先从内存缓存获取
-        {
+        // Remote applies and replay do not pass through this process's cache.
+        if !regional::enabled() {
             let channels = self.channels.read().await;
             if let Some(conv) = channels.get(&channel_id) {
                 return Some(conv.clone());
@@ -2211,9 +2371,9 @@ impl ChannelService {
                 // 全部丢失——重启后禁言直接失效（安全语义破坏）。从各自 DB 真源补齐。
                 if conv_with_members.channel_type == ChannelType::Group {
                     let group_id = conv_with_members.group_id.unwrap_or(channel_id);
-                    match sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, bool, i16, bool, bool, bool)>(
+                    match sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, bool, i16, bool, bool, bool, i64, Option<i32>, Option<String>)>(
                         "SELECT name, description, avatar_url, allow_search, join_policy, allow_member_invite, \
-                                allow_member_add_friend, all_muted \
+                                allow_member_add_friend, all_muted, owner_id, max_members, settings->>'announcement' \
                          FROM privchat_groups WHERE group_id = $1",
                     )
                     .bind(group_id as i64)
@@ -2229,13 +2389,20 @@ impl ChannelService {
                             allow_member_invite,
                             allow_member_add_friend,
                             all_muted,
+                            owner_id,
+                            max_members,
+                            announcement,
                         ))) => {
+                            conv_with_members.metadata.announcement = announcement;
+                            conv_with_members.creator_id = owner_id as u64;
+                            conv_with_members.metadata.max_members = max_members.and_then(|v| usize::try_from(v).ok());
                             conv_with_members.metadata.name = name;
                             conv_with_members.metadata.description = description;
                             conv_with_members.metadata.avatar_url = avatar_url;
                             let settings = conv_with_members.settings.get_or_insert_with(
                                 crate::model::channel::ChannelSettings::default,
                             );
+                            settings.max_members = max_members.and_then(|v| u32::try_from(v).ok());
                             settings.is_muted = all_muted;
                             settings.allow_search = allow_search;
                             settings.join_policy = join_policy.clamp(0, 2) as u8;
@@ -2937,6 +3104,15 @@ impl ChannelService {
         user_id: u64,
         role: Option<MemberRole>,
     ) -> Result<bool> {
+        if regional::enabled() {
+            let group = self.get_channel(&channel_id).await?;
+            if group.channel_type == ChannelType::Group {
+                if !group.is_active() || !group.metadata.allow_invite { return Ok(false); }
+                return self.regional_membership(channel_id, user_id, Change::Join {
+                    role: role.unwrap_or(MemberRole::Member).to_i16(), inviter: None,
+                }).await;
+            }
+        }
         let mut channels = self.channels.write().await;
 
         let channel = match channels.get_mut(&channel_id) {
@@ -3012,6 +3188,11 @@ impl ChannelService {
         handler_id: u64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool> {
+        if regional::enabled() {
+            return self.regional_membership(group_id, user_id, Change::Approve {
+                request: request_id.to_owned(), handler: handler_id as i64, at: now,
+            }).await;
+        }
         let now_ms = now.timestamp_millis();
         let mut tx = self
             .pool()
@@ -3073,6 +3254,9 @@ impl ChannelService {
 
     /// 离开会话
     pub async fn leave_channel(&self, channel_id: u64, user_id: u64) -> Result<bool> {
+        if regional::enabled() && self.get_channel(&channel_id).await?.channel_type == ChannelType::Group {
+            return self.regional_membership(channel_id, user_id, Change::Leave).await;
+        }
         let mut channels = self.channels.write().await;
 
         let channel = match channels.get_mut(&channel_id) {
@@ -3161,6 +3345,11 @@ impl ChannelService {
         target_user_id: u64,
         new_role: MemberRole,
     ) -> Result<bool> {
+        if regional::enabled() && self.get_channel(&channel_id).await?.channel_type == ChannelType::Group {
+            return self.regional_membership(channel_id, target_user_id, Change::Role {
+                role: new_role.to_i16(), operator: Some(operator_id as i64),
+            }).await;
+        }
         let mut channels = self.channels.write().await;
 
         if let Some(channel) = channels.get_mut(&channel_id) {
@@ -3226,6 +3415,11 @@ impl ChannelService {
 
     /// 更新最后消息
     pub async fn update_last_message(&self, channel_id: u64, message_id: u64) -> Result<bool> {
+        // Raft writes both heads and the count in the projection transaction.
+        // A delayed callback must never overwrite them from a cached Channel.
+        if regional::enabled() {
+            return Ok(false);
+        }
         let mut updated_channel = {
             let mut channels = self.channels.write().await;
 
@@ -3922,6 +4116,43 @@ impl ChannelService {
         }
     }
 
+    pub(crate) async fn expire_member_mute(
+        &self, channel: u64, user: u64, expected: i64,
+    ) -> Result<()> {
+        if regional::enabled() {
+            return self.regional_membership(channel, user, Change::ExpireMute { expected }).await.map(|_| ());
+        }
+        // Hold the cache lock only after the conditional write. A concurrent
+        // renewal can replace this cache entry before we reacquire the lock.
+        let now = chrono::Utc::now().timestamp_millis();
+        let changed = sqlx::query("UPDATE privchat_group_members SET mute_until=NULL,updated_at=$4
+            WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL AND mute_until=$3 AND mute_until<=$4")
+            .bind(channel as i64).bind(user as i64).bind(expected).bind(now)
+            .execute(self.pool()).await.map_err(regional::failure)?;
+        if changed.rows_affected() == 1 {
+            let mut channels = self.channels.write().await;
+            if let Some(m) = channels.get_mut(&channel).and_then(|c| c.members.get_mut(&user)) {
+                if m.mute_until.map(|t| t.timestamp_millis()) == Some(expected) {
+                    m.mute_until = None;
+                    m.is_muted = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn moderate_member(
+        &self, channel: u64, user: u64, operator: u64,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<()> {
+        if regional::enabled() {
+            return self.regional_membership(channel, user, Change::Moderate {
+                operator: operator as i64, until: until.map(|t| t.timestamp_millis()),
+            }).await.map(|_| ());
+        }
+        self.set_member_muted(&channel, &user, until.is_some(), until).await
+    }
+
     /// 设置成员禁言状态
     pub async fn set_member_muted(
         &self,
@@ -3945,15 +4176,8 @@ impl ChannelService {
         } else {
             None
         };
-        if crate::regional::enabled() {
-            let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
-            let channel = *channel_id as i64;
-            let user = *user_id as i64;
-            sqlx::query("SELECT 1 FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL")
-                .bind(channel).bind(user).fetch_one(self.pool()).await.map_err(crate::regional::failure)?;
-            crate::regional::Image::Mute { channel, user, until: mute_until_ms, ts: chrono::Utc::now().timestamp_millis() }
-                .submit().await.map_err(crate::regional::failure)?;
-            crate::regional::barrier().await.map_err(crate::regional::failure)?;
+        if regional::enabled() {
+            return Err(ServerError::Validation("regional mute requires a moderator".into()));
         } else {
             sqlx::query(
                 r#"
@@ -4088,6 +4312,9 @@ impl ChannelService {
         description: Option<String>,
         avatar_url: Option<String>,
     ) -> Result<bool> {
+        if regional::enabled() {
+            return Err(ServerError::Validation("regional group profile requires an operator".into()));
+        }
         let result = sqlx::query(
             "UPDATE privchat_groups SET \
              name = COALESCE($2, name), description = COALESCE($3, description), \
@@ -4141,6 +4368,10 @@ impl ChannelService {
 
     /// 设置频道全员禁言
     pub async fn set_channel_all_muted(&self, channel_id: &u64, muted: bool) -> Result<()> {
+        self.set_channel_all_muted_by(0, channel_id, muted).await
+    }
+
+    pub(crate) async fn set_channel_all_muted_by(&self, operator_id: u64, channel_id: &u64, muted: bool) -> Result<()> {
         // 存在性校验（内存 miss 时顺带触发 hydration）
         if self.get_channel_opt(*channel_id).await.is_none() {
             return Err(ServerError::NotFound(format!(
@@ -4150,7 +4381,7 @@ impl ChannelService {
         }
         // P1-16：先落库（真源）。send 校验与重启恢复都读 privchat_groups.all_muted，
         // 此前只写内存导致 mute-all 跨重启失效。channel_id == group_id（005 id 统一）。
-        self.update_group_policy(*channel_id, None, None, None, None, Some(muted), None, None)
+        self.update_group_policy_by(*channel_id, operator_id, true, None, None, None, None, Some(muted), None, None)
             .await?;
         self.sync_all_muted_cache(channel_id, muted).await;
         Ok(())
@@ -4345,6 +4576,33 @@ impl ChannelService {
         allow_member_post: Option<bool>,
         forbid_forward: Option<bool>,
     ) -> Result<()> {
+        self.update_group_policy_by(group_id, 0, false, allow_search, join_policy,
+            allow_member_invite, allow_member_add_friend, all_muted, allow_member_post, forbid_forward).await
+    }
+
+    pub(crate) async fn update_group_policy_by(
+        &self,
+        group_id: u64,
+        operator_id: u64,
+        mute_only: bool,
+        allow_search: Option<bool>,
+        join_policy: Option<i16>,
+        allow_member_invite: Option<bool>,
+        allow_member_add_friend: Option<bool>,
+        all_muted: Option<bool>,
+        allow_member_post: Option<bool>,
+        forbid_forward: Option<bool>,
+    ) -> Result<()> {
+        if regional::enabled() {
+            if operator_id == 0 {
+                return Err(ServerError::Validation("regional group policy requires an operator".into()));
+            }
+            return self.regional_membership(group_id, operator_id, Change::Policy {
+                allow_search, join_policy, allow_member_invite, allow_member_add_friend,
+                all_muted, allow_member_post, forbid_forward, mute_only,
+                description: None, announcement: None, max_members: None,
+            }).await.map(|_| ());
+        }
         sqlx::query(
             "UPDATE privchat_groups SET \
              allow_search = COALESCE($2, allow_search), \

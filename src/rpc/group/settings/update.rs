@@ -84,6 +84,14 @@ pub async fn handle(
     let allow_member_add_friend = patch.allow_member_add_friend;
     let allow_search = patch.allow_search;
     let join_policy = patch.join_policy;
+    let stored_policy = if crate::regional::enabled() {
+        if join_policy.is_some_and(|p| p > 2) {
+            return Err(RpcError::validation("invalid join policy"));
+        }
+        join_policy.or_else(|| join_need_approval.map(|v| if v { 1 } else { 2 }))
+    } else {
+        join_policy
+    };
     let allow_member_post = patch.allow_member_post;
     let forbid_forward = patch.forbid_forward;
     let max_members = patch.max_members;
@@ -113,27 +121,63 @@ pub async fn handle(
     };
 
     if allow_search.is_some()
-        || join_policy.is_some()
+        || stored_policy.is_some()
         || member_can_invite.is_some()
         || allow_member_add_friend.is_some()
         || all_muted.is_some()
         || allow_member_post.is_some()
         || forbid_forward.is_some()
+        || (crate::regional::enabled()
+            && (announcement.is_some() || description.is_some() || max_members.is_some()))
     {
-        services
-            .channel_service
-            .update_group_policy(
-                group_id,
-                allow_search,
-                join_policy.map(|v| v as i16),
-                member_can_invite,
-                allow_member_add_friend,
-                all_muted,
-                allow_member_post,
-                forbid_forward,
-            )
-            .await
-            .map_err(|e| RpcError::internal(format!("群设置落库失败: {}", e)))?;
+        if crate::regional::enabled() {
+            let limit = max_members
+                .map(|n| {
+                    i32::try_from(n)
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| RpcError::validation("invalid member limit"))
+                })
+                .transpose()?;
+            services
+                .channel_service
+                .regional_membership(
+                    group_id,
+                    operator_id,
+                    crate::regional::membership::Change::Policy {
+                        allow_search,
+                        join_policy: stored_policy.map(i16::from),
+                        allow_member_invite: member_can_invite,
+                        allow_member_add_friend,
+                        all_muted,
+                        allow_member_post,
+                        forbid_forward,
+                        mute_only: false,
+                        description: description.clone(),
+                        announcement: announcement.clone(),
+                        max_members: limit,
+                    },
+                )
+                .await
+                .map_err(|e| RpcError::internal(format!("群设置提交失败: {e}")))?;
+        } else {
+            services
+                .channel_service
+                .update_group_policy_by(
+                    group_id,
+                    operator_id,
+                    false,
+                    allow_search,
+                    stored_policy.map(|v| v as i16),
+                    member_can_invite,
+                    allow_member_add_friend,
+                    all_muted,
+                    allow_member_post,
+                    forbid_forward,
+                )
+                .await
+                .map_err(|e| RpcError::internal(format!("群设置落库失败: {}", e)))?;
+        }
         if allow_member_post.is_some() {
             update_count_policy += 1;
         }
@@ -175,31 +219,38 @@ pub async fn handle(
 
     // 4.1. 更新描述
     if let Some(desc) = description {
-        let changed = services
-            .channel_service
-            .update_channel_metadata(
-                &group_id,
-                None, // name不变
-                Some(desc),
-                None, // avatar_url不变
-            )
-            .await
-            .map_err(|e| RpcError::internal(format!("更新群描述失败: {}", e)))?;
+        let changed = if crate::regional::enabled() {
+            channel.metadata.description.as_ref() != Some(&desc)
+        } else {
+            services
+                .channel_service
+                .update_channel_metadata(
+                    &group_id,
+                    None, // name不变
+                    Some(desc),
+                    None, // avatar_url不变
+                )
+                .await
+                .map_err(|e| RpcError::internal(format!("更新群描述失败: {}", e)))?
+        };
         if changed {
             update_count += 1;
             let publisher = crate::service::EntityInvalidationPublisher::new(
                 services.connection_manager.clone(),
             );
-            if let Err(error) = publisher.publish_to_users(
-                channel.members.keys().copied(),
-                vec![privchat_protocol::EntityInvalidation {
-                    entity_type: "group".to_string(),
-                    entity_id: Some(channel.group_id.unwrap_or(group_id).to_string()),
-                    scope: None,
-                    target_version: 0,
-                    mutation_hint: privchat_protocol::EntityMutationHint::Upsert,
-                }],
-            ).await {
+            if let Err(error) = publisher
+                .publish_to_users(
+                    channel.members.keys().copied(),
+                    vec![privchat_protocol::EntityInvalidation {
+                        entity_type: "group".to_string(),
+                        entity_id: Some(channel.group_id.unwrap_or(group_id).to_string()),
+                        scope: None,
+                        target_version: 0,
+                        mutation_hint: privchat_protocol::EntityMutationHint::Upsert,
+                    }],
+                )
+                .await
+            {
                 tracing::warn!(group_id, %error, "group profile committed; invalidation failed");
             }
         }
@@ -208,91 +259,110 @@ pub async fn handle(
 
     // 4.2. 更新群公告
     if let Some(ann) = announcement {
-        services
-            .channel_service
-            .set_channel_announcement(&group_id, Some(ann))
-            .await
-            .map_err(|e| RpcError::internal(format!("更新群公告失败: {}", e)))?;
+        if !crate::regional::enabled() {
+            services
+                .channel_service
+                .set_channel_announcement(&group_id, Some(ann))
+                .await
+                .map_err(|e| RpcError::internal(format!("更新群公告失败: {}", e)))?;
+        }
         update_count += 1;
         tracing::debug!("✅ 更新群公告成功");
     }
 
-    // 4.3. 全员禁言：**只刷缓存**。
-    //
-    // 🔴 上面的 5.0 已经把它连同其它策略项一次写进了 privchat_groups。
-    // 这里再调 `set_channel_all_muted` 会发第二条 UPDATE，把同一次操作变成两次写、
-    // 两次 sync_version 推进——相关用户白白多走一轮增量同步。
-    if let Some(muted) = all_muted {
-        services
-            .channel_service
-            .sync_all_muted_cache(&group_id, muted)
-            .await;
-        update_count += 1;
-        tracing::debug!("✅ 更新全员禁言成功: {}", muted);
-    }
+    if crate::regional::enabled() {
+        // The quorum write evicted the stale snapshot. Never overwrite a
+        // newer policy with cache setters from an earlier RPC.
+        update_count += [
+            all_muted,
+            join_need_approval,
+            member_can_invite,
+            allow_member_add_friend,
+            allow_search,
+        ]
+        .into_iter()
+        .flatten()
+        .count() as i32
+            + i32::from(join_policy.is_some());
+    } else {
+        // 4.3. 全员禁言：**只刷缓存**。
+        //
+        // 🔴 上面的 5.0 已经把它连同其它策略项一次写进了 privchat_groups。
+        // 这里再调 `set_channel_all_muted` 会发第二条 UPDATE，把同一次操作变成两次写、
+        // 两次 sync_version 推进——相关用户白白多走一轮增量同步。
+        if let Some(muted) = all_muted {
+            services
+                .channel_service
+                .sync_all_muted_cache(&group_id, muted)
+                .await;
+            update_count += 1;
+            tracing::debug!("✅ 更新全员禁言成功: {}", muted);
+        }
 
-    // 4.4. 更新加群审批
-    if let Some(approval) = join_need_approval {
-        services
-            .channel_service
-            .set_channel_join_approval(&group_id, approval)
-            .await
-            .map_err(|e| RpcError::internal(format!("更新加群审批失败: {}", e)))?;
-        update_count += 1;
-        tracing::debug!("✅ 更新加群审批成功: {}", approval);
-    }
+        // 4.4. 更新加群审批
+        if let Some(approval) = join_need_approval {
+            services
+                .channel_service
+                .set_channel_join_approval(&group_id, approval)
+                .await
+                .map_err(|e| RpcError::internal(format!("更新加群审批失败: {}", e)))?;
+            update_count += 1;
+            tracing::debug!("✅ 更新加群审批成功: {}", approval);
+        }
 
-    // 4.5. 更新成员邀请权限
-    if let Some(invite) = member_can_invite {
-        services
-            .channel_service
-            .set_channel_member_invite(&group_id, invite)
-            .await
-            .map_err(|e| RpcError::internal(format!("更新成员邀请权限失败: {}", e)))?;
-        update_count += 1;
-        tracing::debug!("✅ 更新成员邀请权限成功: {}", invite);
-    }
+        // 4.5. 更新成员邀请权限
+        if let Some(invite) = member_can_invite {
+            services
+                .channel_service
+                .set_channel_member_invite(&group_id, invite)
+                .await
+                .map_err(|e| RpcError::internal(format!("更新成员邀请权限失败: {}", e)))?;
+            update_count += 1;
+            tracing::debug!("✅ 更新成员邀请权限成功: {}", invite);
+        }
 
-    // 4.5.1. 更新"群成员私自加好友"开关（P0-5）
-    if let Some(allow) = allow_member_add_friend {
-        services
-            .channel_service
-            .set_channel_allow_member_add_friend(&group_id, allow)
-            .await
-            .map_err(|e| RpcError::internal(format!("更新加好友权限失败: {}", e)))?;
-        update_count += 1;
-        tracing::debug!("✅ 更新群成员加好友权限成功: {}", allow);
-    }
+        // 4.5.1. 更新"群成员私自加好友"开关（P0-5）
+        if let Some(allow) = allow_member_add_friend {
+            services
+                .channel_service
+                .set_channel_allow_member_add_friend(&group_id, allow)
+                .await
+                .map_err(|e| RpcError::internal(format!("更新加好友权限失败: {}", e)))?;
+            update_count += 1;
+            tracing::debug!("✅ 更新群成员加好友权限成功: {}", allow);
+        }
 
-    // 4.5.2. 更新"群可被搜索"开关（P0-4）
-    if let Some(allow) = allow_search {
-        services
-            .channel_service
-            .set_channel_allow_search(&group_id, allow)
-            .await
-            .map_err(|e| RpcError::internal(format!("更新群搜索开关失败: {}", e)))?;
-        update_count += 1;
-        tracing::debug!("✅ 更新群可被搜索成功: {}", allow);
-    }
+        // 4.5.2. 更新"群可被搜索"开关（P0-4）
+        if let Some(allow) = allow_search {
+            services
+                .channel_service
+                .set_channel_allow_search(&group_id, allow)
+                .await
+                .map_err(|e| RpcError::internal(format!("更新群搜索开关失败: {}", e)))?;
+            update_count += 1;
+            tracing::debug!("✅ 更新群可被搜索成功: {}", allow);
+        }
 
-    // 4.5.3. 更新"加入策略"（P0-4）
-    if let Some(policy) = join_policy {
-        services
-            .channel_service
-            .set_channel_join_policy(&group_id, policy)
-            .await
-            .map_err(|e| RpcError::internal(format!("更新加入策略失败: {}", e)))?;
-        update_count += 1;
-        tracing::debug!("✅ 更新加入策略成功: {}", policy);
+        // 4.5.3. 更新"加入策略"（P0-4）
+        if let Some(policy) = join_policy {
+            services
+                .channel_service
+                .set_channel_join_policy(&group_id, policy)
+                .await
+                .map_err(|e| RpcError::internal(format!("更新加入策略失败: {}", e)))?;
+            update_count += 1;
+            tracing::debug!("✅ 更新加入策略成功: {}", policy);
+        }
     }
-
     // 4.6. 更新成员上限
     if let Some(max) = max_members {
-        services
-            .channel_service
-            .set_channel_max_members(&group_id, max)
-            .await
-            .map_err(|e| RpcError::internal(format!("更新成员上限失败: {}", e)))?;
+        if !crate::regional::enabled() {
+            services
+                .channel_service
+                .set_channel_max_members(&group_id, max)
+                .await
+                .map_err(|e| RpcError::internal(format!("更新成员上限失败: {}", e)))?;
+        }
         update_count += 1;
         tracing::debug!("✅ 更新成员上限成功: {}", max);
     }
@@ -346,9 +416,16 @@ mod tests {
     fn only_the_owner_may_change_group_settings() {
         let channel = group();
 
-        assert!(authorize_settings_update(&channel, OWNER).is_ok(), "群主可改");
+        assert!(
+            authorize_settings_update(&channel, OWNER).is_ok(),
+            "群主可改"
+        );
 
-        for (uid, who) in [(ADMIN, "管理员"), (MEMBER, "普通成员"), (OUTSIDER, "非成员")] {
+        for (uid, who) in [
+            (ADMIN, "管理员"),
+            (MEMBER, "普通成员"),
+            (OUTSIDER, "非成员"),
+        ] {
             let err = authorize_settings_update(&channel, uid)
                 .expect_err(&format!("{who}不该能改群设置"));
             assert_eq!(err.code, ErrorCode::PermissionDenied, "{who}");

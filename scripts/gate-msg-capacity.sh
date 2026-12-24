@@ -3,10 +3,62 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-short}" in
+    phase3-build)
+        profile=${PRIVCHAT_CAPACITY_BUILD:-phase3}
+        [[ "$profile" =~ ^phase3(-[a-z0-9]+)*$ ]] || { echo "invalid phase3 build name" >&2; exit 2; }
+        cargo build --locked --release --target-dir "target/$profile" -p privchat -p privchat-msg -p privchat-gate --bins --example capacity_ping
+        (cd ../privchat-sdk && cargo build --locked --release --target-dir "target/$profile" -p privchat-sdk --example accounts)
+        ;;
     build)
         cargo build --release --workspace
         cargo build --release --example capacity_ping
         (cd ../privchat-sdk && cargo build --release -p privchat-sdk --example accounts)
+        ;;
+    raft-build)
+        cargo build --locked --release --target-dir target/raft -p privchat -p privchat-msg -p privchat-gate --bins --example capacity_ping
+        (cd ../privchat-sdk && cargo build --locked --release --target-dir target/raft -p privchat-sdk --example accounts)
+        ;;
+    raft-burst)
+        rounds=${2:-1}
+        [[ "$rounds" =~ ^[1-9][0-9]?$ ]] || { echo "rounds must be 1..99" >&2; exit 2; }
+        failures=0
+        for ((r=1; r<=rounds; r++)); do
+            for groups in 1 4; do
+                flags=(--raft-groups "$groups")
+                if [[ "$groups" == 4 ]]; then flags+=(--spread-burst); fi
+                echo "Raft burst round $r/$rounds groups=$groups"
+                if bash scripts/gate-msg-e2e.sh multi --raft-release "${flags[@]}" --acceptance burst; then
+                    continue
+                else
+                    code=$?
+                    if ((code >= 128)); then exit "$code"; fi
+                    failures=$((failures + 1))
+                fi
+            done
+        done
+        echo "Raft burst failures $failures/$((2 * rounds))"
+        test "$failures" -eq 0
+        ;;
+    raft-short)
+        failures=0
+        for test in connections group link; do
+            # Bash 3.2 treats empty arrays as unset under nounset.
+            flags=(--raft-release --raft-groups "${2:-2}" --capacity "$test")
+            if [[ "$test" == group ]]; then flags+=(--groups 4); fi
+            if bash scripts/gate-msg-e2e.sh multi "${flags[@]}"; then
+                continue
+            else
+                code=$?
+                if ((code >= 128)); then exit "$code"; fi
+                echo "Raft capacity $test failed (exit $code)" >&2
+                failures=$((failures + 1))
+            fi
+        done
+        echo "Raft capacity failures $failures/3"
+        test "$failures" -eq 0
+        ;;
+    raft-soak)
+        exec bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups "${3:-2}" --capacity soak --seconds "${2:-86400}"
         ;;
     short)
         for mode in monolith multi; do
@@ -19,5 +71,5 @@ case "${1:-short}" in
         mode=${2:?expected monolith or multi}
         exec bash scripts/gate-msg-e2e.sh "$mode" --capacity soak --seconds "${3:-86400}"
         ;;
-    *) echo "usage: $0 build|short|soak <monolith|multi> [seconds]" >&2; exit 2 ;;
+    *) echo "usage: $0 phase3-build|build|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-short [groups] | raft-soak [seconds] [groups]" >&2; exit 2 ;;
 esac

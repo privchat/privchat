@@ -71,6 +71,31 @@ pub async fn handle(
     let mut new_qr_key: Option<String> = None;
     for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
         let candidate = generate_qr_key();
+        if crate::regional::enabled() {
+            let used: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups WHERE qr_key=$1)")
+                    .bind(&candidate)
+                    .fetch_one(services.channel_service.pool())
+                    .await
+                    .map_err(|_| RpcError::internal("二维码查重失败"))?;
+            if used {
+                continue;
+            }
+            services
+                .channel_service
+                .regional_membership(
+                    group_id,
+                    operator_id,
+                    crate::regional::membership::Change::RotateQr {
+                        previous: old_qr_key.clone(),
+                        next: candidate.clone(),
+                    },
+                )
+                .await
+                .map_err(|_| RpcError::internal("群二维码更新未确认，请重新读取"))?;
+            new_qr_key = Some(candidate);
+            break;
+        }
         let attempt = sqlx::query(
             "UPDATE privchat_groups SET qr_key = $1, updated_at = $2 WHERE group_id = $3",
         )
@@ -102,12 +127,7 @@ pub async fn handle(
         ))
     })?;
 
-    tracing::debug!(
-        "✅ 群二维码已旋转: group_id={}, old={}, new={}",
-        group_id,
-        old_qr_key,
-        new_qr_key
-    );
+    tracing::debug!(group_id, "群二维码已旋转");
 
     let qr_code = build_qr_url(
         &services.config.qr_base_url,

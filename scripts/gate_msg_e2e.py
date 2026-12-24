@@ -2,7 +2,7 @@
 import sqlite3
 import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 
 parser = argparse.ArgumentParser()
 parser.add_argument("mode", choices=["monolith", "multi"])
@@ -11,33 +11,75 @@ parser.add_argument("--phases", default="phase1,phase2,phase3,phase4,phase5,phas
 parser.add_argument("--proxy",choices=["v1","v2","xff"])
 parser.add_argument("--restart", action="store_true")
 parser.add_argument("--db-tests",action="store_true")
-parser.add_argument("--acceptance", choices=["load", "crash", "gate", "stall", "burst", "interrupt"])
+parser.add_argument("--acceptance", choices=["load", "crash", "gate", "stall", "burst", "migrate", "interrupt"])
 parser.add_argument("--capacity", choices=["connections","link","group","soak"])
 parser.add_argument("--groups", type=int, default=1, choices=range(1,9))
+parser.add_argument("--group-rounds",type=int,help="consecutive batches of 100 messages per group (default 10)")
+parser.add_argument("--accounts-binary",type=Path,help="local SDK accounts executable for group and soak comparisons")
 parser.add_argument("--seconds", type=int, default=86400)
 parser.add_argument("--raft-groups",type=int,choices=[1,2,4,8,16],default=1)
+parser.add_argument("--spread-burst", action="store_true", help="require four distinct initial Raft groups for the four SDK senders")
+parser.add_argument("--archive-stall",action="store_true",help="make archive storage available only during a stalled projection")
+parser.add_argument("--archive-restore",action="store_true")
 parser.add_argument("--replace-leader", action="store_true")
 parser.add_argument("--replace-voter", action="store_true")
 parser.add_argument("--restart-all", action="store_true")
+parser.add_argument("--membership-client",type=Path)
+fault=parser.add_mutually_exclusive_group()
+fault.add_argument("--projector-exit",action="store_true")
+fault.add_argument("--cursor-fence",action="store_true")
+parser.add_argument("--drop-first-snapshot",action="store_true")
+parser.add_argument("--partition-fixture",type=Path,help="Msg test executable for group-specific partition injection")
+parser.add_argument("--shard-failover", action="store_true")
 parser.add_argument("--pg-failover", action="store_true")
+parser.add_argument("--projection-timeout", action="store_true")
+parser.add_argument("--lost-commit-receipt",action="store_true",
+                    help="stop the writer during synchronous COMMIT after standby flush")
 parser.add_argument("--quorum-loss", action="store_true")
 parser.add_argument("--raft", action="store_true")
 parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
 args = parser.parse_args()
+if args.projector_exit or args.cursor_fence:
+    if (bool(args.partition_fixture)!=args.projector_exit or args.raft_groups!=2 or args.membership_client or args.replace_leader
+            or args.replace_voter or args.restart or args.acceptance or args.pg_failover or args.capacity
+            or args.restart_all or args.shard_failover or args.quorum_loss or args.drop_first_snapshot):
+        parser.error("use an isolated two-group projection fault, with a fixture binary only for --projector-exit")
+elif args.drop_first_snapshot:
+    if not args.partition_fixture or not args.replace_leader or args.raft_groups!=2 or args.membership_client:
+        parser.error("snapshot loss requires two-group leader replacement with a fixture binary")
+elif args.partition_fixture and (not args.membership_client or args.raft_groups!=2):
+    parser.error("partition fixture requires the two-group membership driver")
+if args.archive_restore and args.acceptance!="migrate": parser.error("archive restore requires --acceptance migrate")
 if args.replace_leader: args.replace_voter=True
 if args.raft_release or args.raft_groups>1 or args.replace_voter: args.raft = True
+if args.archive_stall and (not args.raft or args.raft_groups!=1 or args.acceptance!="interrupt"):
+    parser.error("--archive-stall requires --raft --acceptance interrupt and a single group")
 if args.replace_voter:
     if args.acceptance or args.pg_failover or args.restart or args.quorum_loss:
         parser.error("replace-voter is an isolated recovery scenario")
     args.restart_all=True
-if (args.pg_failover or args.restart_all) and (not args.raft or args.acceptance or args.restart or args.proxy or args.quorum_loss or (args.pg_failover and args.restart_all)):
+if args.projection_timeout and (args.acceptance!="interrupt" or not args.raft or args.raft_groups!=1
+                                or args.pg_failover or args.archive_stall):
+    parser.error("--projection-timeout requires single-group --raft --acceptance interrupt in isolation")
+pending_promotion = args.pg_failover and args.acceptance=="interrupt"
+if args.lost_commit_receipt and (not (pending_promotion or args.projection_timeout) or args.archive_stall):
+    parser.error("--lost-commit-receipt requires --acceptance interrupt with --pg-failover or --projection-timeout without archive stall")
+if (args.pg_failover or args.restart_all) and (not args.raft or (args.acceptance and not pending_promotion) or args.restart or args.proxy or args.quorum_loss or (args.pg_failover and args.restart_all)):
     parser.error("choose one isolated Raft failover smoke test")
+if args.shard_failover and (args.raft_groups!=2 or args.acceptance or args.pg_failover or args.restart_all or args.restart or args.quorum_loss):
+    parser.error("--shard-failover requires an isolated two-group smoke test")
 if args.raft and not __debug__:
     parser.error("Raft verification requires Python assertions")
 if args.quorum_loss and (not args.raft or args.acceptance or args.restart):
     parser.error("--quorum-loss requires a Raft smoke test")
-if args.raft and (args.mode != "multi" or args.capacity):
-    parser.error("--raft requires multi without --capacity")
+if args.raft and args.mode!="multi":
+    parser.error("--raft requires multi")
+if args.raft and args.capacity and (not args.raft_release or args.replace_voter or args.restart_all or args.pg_failover or args.quorum_loss or args.shard_failover or args.membership_client):
+    parser.error("Raft capacity requires an isolated --raft-release run")
+if args.group_rounds is not None and (args.capacity!="group" or args.group_rounds < 1):
+    parser.error("--group-rounds requires --capacity group and a positive batch count")
+if args.accounts_binary and args.capacity not in ("group","soak"):
+    parser.error("--accounts-binary requires --capacity group or soak")
 if args.groups > 1 and args.capacity != "group":
     parser.error("--groups requires --capacity group")
 if args.capacity:
@@ -50,7 +92,10 @@ if args.capacity:
     signal.signal(signal.SIGTERM, stop_capacity)
     from gate_capacity import Capacity, Link
     link = None
+if args.spread_burst and (args.raft_groups != 4 or args.acceptance not in ("burst","migrate")):
+    parser.error("--spread-burst requires four groups and burst or migrate")
 if args.acceptance:
+    if args.acceptance=="migrate" and args.raft_groups<2: parser.error("migration requires multiple groups")
     if not __debug__ or args.transport != "tcp" or args.proxy or args.restart:
         parser.error("acceptance requires direct TCP and enabled assertions")
     if args.acceptance == "gate" and args.mode != "multi":
@@ -67,8 +112,22 @@ if args.proxy:
         proxy_env["PRIVCHAT_TCP_PROXY"]="proxy_"+args.proxy
 root = Path(__file__).resolve().parents[1]
 profile = "raft/release" if args.raft_release else ("release" if args.capacity else "debug")
+if (args.capacity or args.raft_release) and os.environ.get("PRIVCHAT_CAPACITY_BUILD"):
+    import re
+    build=os.environ["PRIVCHAT_CAPACITY_BUILD"]
+    if not re.fullmatch(r"phase3(-[a-z0-9]+)*",build):
+        parser.error("invalid phase3 build name")
+    profile=build+"/release"
+    print("isolated",build,"release",flush=True)
 binary = root / "target" / profile
 sdk = root.parent / "privchat-sdk/target" / profile / "examples/accounts"
+if args.accounts_binary:
+    sdk=args.accounts_binary.resolve(strict=True)
+    print("SDK accounts SHA256",hashlib.sha256(sdk.read_bytes()).hexdigest(),flush=True)
+if args.membership_client:
+    if not args.raft or args.acceptance or args.restart_all or args.pg_failover or args.shard_failover or args.quorum_loss:
+        parser.error("membership client requires an isolated Raft run")
+    sdk=args.membership_client
 assert args.capacity in ("connections","link") or sdk.is_file(), "build SDK accounts example first"
 host = "127.0.0.1"
 env = {k: os.environ[k] for k in ["PATH","HOME","TMPDIR","LANG"] if k in os.environ}
@@ -131,7 +190,12 @@ with ExitStack() as stack:
         # Only the restart driver spawns its own SDK processes. Reap them on
         # failure as well, before deleting their local stores.
         group = name == "driver.log"
-        child = subprocess.Popen(cmd,cwd=tmp,env={**env,**extra},stdout=log,stderr=log,
+        # Migration diagnostics use stderr. Concurrent tracing on stdout can
+        # otherwise split a single handoff line between formatted fields.
+        output = log
+        if args.acceptance == "migrate" and name.startswith("raft-"):
+            output = stack.enter_context((tmp/(name+".stdout")).open("w"))
+        child = subprocess.Popen(cmd,cwd=tmp,env={**env,**extra},stdout=output,stderr=log,
                                  start_new_session=group)
         def stop():
             if group and child.poll() is None:
@@ -184,9 +248,55 @@ with ExitStack() as stack:
     run(binary/"privchat","migrate")
     if args.raft:
         def sql(statement):
-            return subprocess.check_output(["psql",db["DATABASE_URL"],"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
+            url=f"postgres://fixture@{host}:{pg}/postgres" if args.capacity else db["DATABASE_URL"]
+            return subprocess.check_output(["psql",url,"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
                                            cwd=tmp,env=env,text=True,timeout=10).strip()
-    if args.pg_failover:
+    def auth_call(op, payload, reject=False, *, bump=None, unavailable=False):
+        # Use only this process's ephemeral loopback fixture. Never print
+        # response bodies or pass any credential on a command line.
+        from http.client import HTTPConnection
+        conn=HTTPConnection(host,admin,timeout=12)
+        try:
+            endpoint="/api/service/auth/"+op if bump is None else f"/api/service/users/{bump}/sessions/bump"
+            conn.request("POST",endpoint,json.dumps(payload),
+                {"Content-Type":"application/json","X-Service-Key":db["SERVICE_MASTER_KEY"]})
+            response=conn.getresponse()
+            raw=response.read()
+            if unavailable:
+                assert response.status==503,("expected quorum barrier refusal",response.status)
+                return
+            result=json.loads(raw)
+            if reject:
+                assert response.status==401 and result["code"]!=0,(op,response.status,result["code"])
+                return
+            assert response.status==200 and result["code"]==0,(op,response.status,result["code"])
+            return result["data"]
+        finally:
+            conn.close()
+
+    def prepare_refresh():
+        uid=int(sql("SELECT min(user_id) FROM privchat_users WHERE user_id>=100000000"))
+        def issue():
+            issued=auth_call("issue",dict(user_id=uid,device_info=dict(app_id="ios",
+                device_name="fixture",device_model="fixture",os_version="1",app_version="1")))
+            return {field:issued[field] for field in ("refresh_token","device_id")}
+        active,revoked=issue(),issue()
+        assert auth_call("refresh",active)["refresh_token"]==active["refresh_token"]
+        for n in (1,0):
+            assert auth_call("revoke",dict(refresh_token=revoked["refresh_token"]))["revoked_count"]==n
+        auth_call("refresh",revoked,True)
+        state=f"""SELECT md5(to_jsonb(r)::text),h.operation_id FROM privchat_refresh_tokens r
+            JOIN privchat_refresh_heads h USING(user_id) WHERE user_id={uid} ORDER BY jti"""
+        expected=sql(state)
+        assert len(expected.splitlines())>=2
+        def verify():
+            assert sql(state)==expected
+            auth_call("refresh",revoked,True)
+            assert auth_call("refresh",active)["refresh_token"]==active["refresh_token"]
+            print("verified refresh metadata, durable revocation and active renewal",flush=True)
+        return verify
+
+    if args.pg_failover or args.lost_commit_receipt:
         standby, pg_front = port(), port()
         run("pg_basebackup","-D","standby","-R","-X","stream","-c","fast","-U","fixture","-h",host,"-p",str(pg))
         replica=start("standby.log",["postgres","-D","standby","-k",str(tmp),"-h",host,"-p",str(standby)],{})
@@ -200,10 +310,46 @@ with ExitStack() as stack:
         writer = [pg]
         threading.Thread(target=balance,args=(endpoint,writer,[]),daemon=True).start()
         db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg_front}/postgres"
+        def direct(statement):
+            return subprocess.check_output(["psql","-XAt","-v","ON_ERROR_STOP=1",
+                    "-U","fixture","-h",host,"-p",str(standby),"-d","postgres","-c",statement],
+                    cwd=tmp,env=env,text=True,timeout=10).strip()
+        def promote(before_route=None):
+            # Fence the old primary and keep clients off the promoted DB
+            # while verifying what survived physical replication alone.
+            run("pg_ctl","-D","pg","-m","immediate","-w","stop")
+            postgres.wait(timeout=10)
+            if args.lost_commit_receipt:
+                direct("SELECT pg_wal_replay_resume()")
+            run("pg_ctl","-D","standby","-w","promote")
+            assert direct("SELECT pg_is_in_recovery()")=="f"
+            if before_route:
+                before_route(direct)
+            writer[0]=standby
+            assert sql("SELECT pg_is_in_recovery()")=="f"
+
     if args.db_tests:
         test_env={**env,**db,"PRIVCHAT_TEST_DATABASE_URL":db["DATABASE_URL"],"PRIVCHAT_TEST_REDIS_URL":db["REDIS_URL"]}
-        for case in [["--lib","atomic_commit_freezes_group_recipients_and_outbox","--","--nocapture"],["--lib","redis_leases_fail_closed_and_discover_remote_owner","--","--ignored"],["--test","assistant_direct_test"]]:
-            run_test=subprocess.run(["cargo","test","--locked","-p","privchat",*case],env=test_env,cwd=root,check=False,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        if os.environ.get("PROTOC"): test_env["PROTOC"]=os.environ["PROTOC"]
+        ignored = [
+            "regional_proposal_rechecks_policy_in_postgres",
+            "regional_relationship_replay_in_postgres",
+            "regional_create_group_replay_in_postgres",
+            "regional_difference_overlap_in_postgres",
+            "regional_membership_replay_in_postgres",
+            "redis_leases_fail_closed_and_discover_remote_owner",
+        ]
+        cases = [("privchat", ["--lib", name, "--", "--ignored"]) for name in ignored]
+        cases.extend([
+            ("privchat", ["--lib", "atomic_commit_freezes_group_recipients_and_outbox", "--", "--nocapture"]),
+            ("privchat", ["--test", "assistant_direct_test"]),
+            ("privchat", ["--test", "regional_assistant", "--test", "regional_account",
+                          "--test", "regional_group_profile", "--test", "regional_push",
+                          "--test", "regional_device", "--test", "regional_login", "--test", "regional_refresh"]),
+            ("privchat-msg", ["lost_commit_receipt_publishes_prefix_before_blocked_suffix", "--", "--ignored"]),
+        ])
+        for package, case in cases:
+            run_test=subprocess.run(["cargo","test","--locked","-p",package,*case],env=test_env,cwd=root,check=False,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
             assert run_test.returncode == 0, run_test.stdout[-2400:]
             assert "running 0 tests" not in run_test.stdout and "skip atomic" not in run_test.stdout
             print(run_test.stdout.split("test result:")[-1].strip())
@@ -242,18 +388,32 @@ with ExitStack() as stack:
             if args.replace_voter:
                 seeds.append(f"{host}:{port()}")
                 peers.append(dict(id=4,region="local",msg=seeds[-1],addr=f"{host}:{port()}",pin=pin,spare=True))
+            archive_config = ""
+            if args.replace_voter or args.archive_restore or args.archive_stall:
+                archive_config='archive_dir="archive"\ncheckpoint_entries=4\n'
+            elif args.capacity in ("group","soak"):
+                archive_config='archive_dir="archive"\ncheckpoint_entries=512\n'
             credentials = {str(p["id"]): secrets.token_hex(32) for p in peers}
-            (tmp/"archive").mkdir()
+            if not args.archive_stall: (tmp/"archive").mkdir()
+            sample_raft = args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
+            if sample_raft: (tmp/"metrics").mkdir()
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
                 initial = not path.exists()
                 path.write_text(f'groups={args.raft_groups}\ncluster="fixture"\nregion="local"\nnode_id={i}\ndir="node-{i}"\n' +
-                    ('archive_dir="archive"\n'+"checkpoint_entries=4\n" if args.replace_voter else "") +
+                    archive_config +
+                    ('[pressure]\nprojection_timeout_seconds=16\n' if args.projection_timeout else '') +
                     "".join("[[peers]]\n"+"".join(f"{k}={json.dumps(v)}\n" for k,v in p.items()) for p in peers))
-                voters[i] = start(f"raft-{i}.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
-                    {**db, "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
+                node_cmd=[binary/"privchat-msg","--config-file","config.toml",*extra_args]
+                if args.partition_fixture:
+                    node_cmd=[args.partition_fixture.resolve(),"--ignored","--exact","partition_fixture_node","--nocapture"]
+                voters[i] = start(f"raft-{i}.log",node_cmd,
+                    {**db, **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
+                     **({"PRIVCHAT_SNAPSHOT_LOSS_FIXTURE":"1"} if args.drop_first_snapshot else {}),
+                     **({"PRIVCHAT_PARTITION_FIXTURE":"1"} if args.partition_fixture else {}), "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
                      "PRIVCHAT_RAFT_CONFIG":str(path), "PRIVCHAT_RAFT_KEYS":json.dumps(credentials),
+                     **({"PRIVCHAT_RAFT_METRICS_DIR":str(tmp/"metrics")} if sample_raft else {}),
                      "PRIVCHAT_RAFT_BOOTSTRAP":str(int(initial))})
             def start_msg():
                 if not voters:
@@ -273,11 +433,11 @@ with ExitStack() as stack:
         children.append(server)
         targets=[]
         if args.capacity == "link":
-            link = Link(stack, msg)
+            link = Link(stack, int(seeds[args.leader-1].split(":")[1]) if args.raft else msg)
         for node,key in keys.items():
             t,w = port(),port()
             seed = link.port if args.capacity == "link" and not targets else msg
-            config=dict(node_id=node,seeds=seeds if args.raft else [f"{host}:{seed}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
+            config=dict(node_id=node,seeds=seeds if args.raft and not (args.capacity=="link" and not targets) else [f"{host}:{seed}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
                         quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=12000 if args.capacity else 32 if args.acceptance else 50)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],{**proxy_env,"PRIVCHAT_GATE_SECRET":key})
@@ -314,13 +474,42 @@ with ExitStack() as stack:
                 archive=(tmp/"archive"/(cert[-32:].hex()+".raft")).read_bytes()
                 assert hashlib.sha256(archive).digest()==cert[-32:]
                 _,identity,first,last=json.loads(archive[4:4+int.from_bytes(archive[:4],"big")])
-                assert identity.encode()==cert[:-32] and 0<first<=last<=prefix
+                assert identity.encode()==cert[:-48] and 0<first<=last<=prefix
             for idx, data in conn.execute("SELECT idx,data FROM log WHERE idx<=? ORDER BY idx",(prefix,)):
                 digest.update(idx.to_bytes(8,"big"))
                 digest.update(data)
             return digest.digest()
         finally:
             conn.close()
+
+    def audit_batch(sample):
+        # Freeze a finite target after the message SQL checks. Checkpoints
+        # may advance independently while the other voters catch up.
+        from gate_msg_acceptance import until
+        start=time.monotonic()
+        groups=range(args.raft_groups)
+        target=[journal(args.leader,group=g) for g in groups]
+        assert min(target)>0
+        def observed():
+            assert all(v.poll() is None for v in voters.values())
+            metrics=sample()
+            if not -1 <= metrics.get("sample_age_s",99) <= 5:
+                return False
+            for g,n in enumerate(target):
+                row=metrics.get("groups",{}).get(str(g),{})
+                if row.get("persisted_index",0)<n:
+                    return False
+                assert row["persisted_index"]<=row["applied_index"]<=row["committed_index"]
+            persisted=list(map(int,sql("SELECT persisted FROM privchat_raft_cursor ORDER BY slot").splitlines()))
+            assert len(persisted)==len(target)
+            applied={str(i):[journal(i,group=g) for g in groups] for i in voters}
+            if any(v[g]<target[g] for v in [persisted,*applied.values()] for g in groups):
+                return False
+            return dict(target=target,persisted=persisted,applied=applied,
+                        elapsed_ms=round((time.monotonic()-start)*1000)),metrics
+        result=until(observed,20)
+        assert result[0]["elapsed_ms"]<=20000
+        return result
 
     def verify_voters():
         from gate_msg_acceptance import until
@@ -368,20 +557,590 @@ with ExitStack() as stack:
             threading.Thread(target=balance,args=(listener,targets,hits),daemon=True).start()
     sdk_env=dict(PRIVCHAT_TEST_TRANSPORT=args.transport,PRIVCHAT_TCP_PORT=str(tcp),PRIVCHAT_QUIC_PORT=str(tcp),
                  PRIVCHAT_WS_PORT=str(ws),PRIVCHAT_WS_PATH="/gate",PRIVCHAT_SPKI_PINS=pin,PRIVCHAT_PHASES=args.phases)
+    if args.raft:
+        assert sql("SELECT count(*) FROM privchat_users WHERE user_id=1 AND user_type=1")=="1"
     if args.capacity:
         Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
-                 targets, link, f"postgres://fixture@{host}:{pg}/postgres").run(args.capacity, args.seconds, args.groups)
+                 targets, link, f"postgres://fixture@{host}:{pg}/postgres", voters if args.raft else None,
+                 args.leader if args.raft else None,audit_batch).run(
+                     args.capacity, args.seconds, args.groups, args.group_rounds or 10,
+                     verify=verify_voters if args.raft else None)
+        if args.raft:
+            print("PASS raft verified",flush=True)
         raise SystemExit(0)
     if args.acceptance:
         from gate_msg_acceptance import Acceptance
-        Acceptance(tmp, db, args, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)},
-                   children, targets, hits, start, start_msg, port, up, balance).run()
+        capacity_error = Acceptance(tmp, db, args, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)},
+                   children, targets, hits, start, start_msg, port, up, balance,
+                   promote if pending_promotion else None,
+                   direct if args.lost_commit_receipt else None).run()
         if args.raft: verify_voters()
+        if args.acceptance=="migrate":
+            from gate_msg_acceptance import until
+            routes="SELECT partition_id,owner_group,epoch,previous_group,source_index FROM privchat_raft_routes WHERE epoch>0"
+            before=sql(routes)
+            assert before and len(before.splitlines())==1
+            def stop_all():
+                for v in voters.values():
+                    v.kill()
+                for v in voters.values():
+                    v.wait(timeout=10)
+            history="""SELECT c.id,c.channel_id,c.pts,c.server_msg_id,o.event_id
+                FROM privchat_commit_log c JOIN privchat_messages m ON m.message_id=c.server_msg_id AND m.pts=c.pts
+                JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
+                WHERE c.content->>'content' LIKE 'gate-load-%' ORDER BY c.id"""
+            heads="""SELECT c.channel_id,c.last_message_id,c.last_message_at,c.message_count,
+                    c.server_latest_message_pts,c.server_latest_message_id
+                FROM privchat_channels c JOIN (
+                    SELECT DISTINCT ON(channel_id) channel_id,message_id,pts,created_at,
+                        count(*) OVER (PARTITION BY channel_id) AS total
+                    FROM privchat_messages ORDER BY channel_id,pts DESC,message_id DESC
+                ) m USING(channel_id)
+                WHERE (c.last_message_id,c.last_message_at,c.message_count,
+                       c.server_latest_message_pts,c.server_latest_message_id)
+                    =(m.message_id,m.created_at,m.total,m.pts,m.message_id)
+                ORDER BY c.channel_id"""
+            head_rows=sql(heads)
+            assert len(head_rows.splitlines())==int(sql("SELECT count(DISTINCT channel_id) FROM privchat_messages")),head_rows
+            original=sql(history)
+            assert len(original.splitlines())==400
+            if args.archive_restore:
+                verify_refresh=prepare_refresh()
+                accounts="""SELECT user_id,md5(to_jsonb(u)::text) FROM privchat_users u
+                    WHERE user_id>=100000000 ORDER BY user_id"""
+                push_state="""SELECT p.user_id,p.version,p.updated_at,d.id,d.push_revision,d.locale,
+                        d.push_sound,d.vendor,d.apns_armed,d.created_at,d.updated_at
+                    FROM privchat_user_settings p JOIN privchat_user_devices d USING(user_id)
+                    WHERE p.setting_key='notifications.push' AND p.value_json @> '{"globalMute":true,"showPreview":false}'
+                    AND d.locale='zh-Hans' AND NOT d.push_sound AND NOT d.apns_armed ORDER BY p.user_id"""
+                devices="""SELECT user_id,md5((to_jsonb(d)-'last_ip'-'last_active_at'-'updated_at')::text)
+                    FROM privchat_devices d WHERE user_id>=100000000 ORDER BY user_id,device_id"""
+                audit="""SELECT log_id,md5(to_jsonb(l)::text) FROM privchat_login_logs l
+                    WHERE user_id>=100000000 ORDER BY log_id"""
+                audit_rows=sql(audit)
+                assert len(audit_rows.splitlines())>=12
+                assert sql("""SELECT count(DISTINCT user_id)=12 AND count(*)=count(DISTINCT token_jti)
+                    FROM privchat_login_logs WHERE user_id>=100000000""")=="t"
+                device_rows=sql(devices)
+                assert len(device_rows.splitlines())>=12
+                logout_count="""SELECT count(*) FROM privchat_devices WHERE user_id>=100000000
+                    AND session_version>1 AND kicked_reason='user_logout'"""
+                assert sql(logout_count)=="4"
+                push_rows=sql(push_state)
+                assert len(push_rows.splitlines())==4
+                account_rows=sql(accounts)
+                assert len(account_rows.splitlines())==12
+                assert sql("SELECT count(*) FROM privchat_users WHERE privacy_settings->>'allow_receive_message_from_non_friend'='false' AND user_id>=100000000")=="4"
+                expected={tuple(map(int,(tmp/f"burst-{i}"/"cursor").read_text().split("|"))) for i in range(4)}
+                assert len(expected)==4
+                ids=",".join(str(ch) for _,ch,_ in expected)
+                read_state=f"""SELECT r.user_id,r.channel_id,r.last_read_pts,r.sync_version,r.updated_at,u.unread_count
+                    FROM privchat_channel_read_cursor r JOIN privchat_user_channels u USING(user_id,channel_id)
+                    WHERE r.channel_id IN ({ids}) ORDER BY r.channel_id,r.user_id"""
+                created={int((tmp/f"burst-{i}"/"created-group").read_text()) for i in range(4)}
+                assert len(created)==4
+                groups=",".join(map(str,created))
+                group_state=f"""SELECT g.group_id,g.name,g.owner_id,g.description,g.member_count,g.created_at,
+                    g.sync_version,g.updated_at,g.settings,g.max_members,g.allow_search,
+                    md5(g.qr_key),c.membership_version,m.user_id,m.role,m.sync_version,
+                    p.role,p.joined_at,i.joined_pts,u.unread_count
+                    FROM privchat_groups g JOIN privchat_channels c ON c.channel_id=g.group_id AND c.group_id=g.group_id
+                    JOIN privchat_group_members m ON m.group_id=g.group_id
+                    JOIN privchat_channel_participants p ON p.channel_id=c.channel_id AND p.user_id=m.user_id
+                    JOIN privchat_user_channels u ON u.channel_id=c.channel_id AND u.user_id=m.user_id
+                    JOIN privchat_channel_membership_interval i ON i.channel_id=c.channel_id AND i.user_id=m.user_id
+                    WHERE g.group_id IN ({groups}) AND g.name='archive-group' AND g.member_count=2
+                    AND g.settings->>'announcement'='archive announcement' AND g.max_members=37
+                    AND g.description='archive description' AND NOT g.allow_search
+                    AND m.role=p.role AND i.joined_pts=0 AND i.left_pts IS NULL
+                    ORDER BY g.group_id,m.user_id"""
+                group_rows=sql(group_state)
+                assert len(group_rows.splitlines())==8
+                direct_ids={int((tmp/f"burst-{i}"/"created-direct").read_text()) for i in range(4)}
+                assert len(direct_ids)==4 and not created.intersection(direct_ids)
+                direct_state=f"""SELECT c.channel_id,c.direct_user1_id,c.direct_user2_id,c.created_at,
+                    c.sync_version,p.user_id,p.joined_at,u.sync_version FROM privchat_channels c
+                    JOIN privchat_channel_participants p USING(channel_id)
+                    JOIN privchat_user_channels u USING(channel_id,user_id)
+                    WHERE channel_id IN ({','.join(map(str,direct_ids))}) AND c.channel_type=0
+                    AND c.create_source='archive-pair' AND c.direct_user1_id<c.direct_user2_id
+                    AND p.role=2 AND p.user_id IN (c.direct_user1_id,c.direct_user2_id)
+                    ORDER BY c.channel_id,p.user_id"""
+                pairs=[tuple(map(int,(tmp/f"burst-{i}"/"deleted-friends").read_text().split(","))) for i in range(4)]
+                pair_keys=",".join(f"({a},{b}),({b},{a})" for a,b in pairs)
+                friends=f"""SELECT user_id,friend_id,status,source,source_id,created_at,updated_at,sync_version,alias
+                    FROM privchat_friendships WHERE (user_id,friend_id) IN ({pair_keys}) AND status=2 ORDER BY user_id,friend_id"""
+                tombstones=sql(friends)
+                assert len(tombstones.splitlines())==8
+                direct_rows=sql(direct_state)
+                assert len(direct_rows.splitlines())==8
+                cursors=sql(read_state)
+                assert {tuple(map(int,line.split("|")[:3])) for line in cursors.splitlines()}==expected
+                assert all(line.endswith("|0") for line in cursors.splitlines())
+            stop_all()
+            if args.archive_restore:
+                assert len(list((tmp/"archive").glob("*.raft")))>=2
+                sql("CREATE DATABASE restored TEMPLATE template0")
+                db["DATABASE_URL"]=db["DATABASE_URL"].rsplit("/",1)[0]+"/restored"
+                run("pg_restore","--exit-on-error","-d",db["DATABASE_URL"],"base.dump")
+                assert not sql(history) and not sql(routes) and not sql(read_state) and not sql(group_state) and not sql(direct_state)
+                assert not sql(friends) and not sql(accounts) and not sql(push_state) and not sql(devices)
+                db["PRIVCHAT_RAFT_RECOVER_ARCHIVE"]="1"
+                # Fail the cursor update after applying business rows, inside
+                # the same transaction. A sequence records attempts even on rollback.
+                assert sql("SELECT current_database()")=="restored"
+                positions_query="SELECT persisted FROM privchat_raft_cursor ORDER BY slot"
+                base_positions=list(map(int,sql(positions_query).splitlines()))
+                sql("""CREATE SEQUENCE projection_fault_count;
+                    CREATE TABLE projection_fault(hold boolean NOT NULL);
+                    INSERT INTO projection_fault VALUES(true);
+                    CREATE FUNCTION block_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                      IF NEW.slot=2 AND NEW.persisted>OLD.persisted AND
+                         (SELECT hold FROM projection_fault) THEN
+                        PERFORM nextval('projection_fault_count');
+                        RAISE EXCEPTION 'fixture: waiting for projection dependency';
+                      END IF;
+                      RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER replay_dependency BEFORE UPDATE OF persisted ON privchat_raft_cursor
+                    FOR EACH ROW EXECUTE FUNCTION block_projection()""")
+            for i in voters: launch(i)
+            if args.archive_restore:
+                def held_projection():
+                    assert all(v.poll() is None for v in voters.values())
+                    assert not any(up(int(seed.rsplit(":",1)[1])) for seed in seeds)
+                    state=list(map(int,sql(positions_query).splitlines()))
+                    assert state[1]==base_positions[1],(state,base_positions)
+                    attempts=int(sql("SELECT last_value FROM projection_fault_count"))
+                    return state if attempts>=2 and state[0]>base_positions[0] else None
+                held=until(held_projection,30)
+                print("archive replay held group 1 while group 0 advanced",base_positions,"->",held,flush=True)
+                assert sql("UPDATE projection_fault SET hold=false")=="UPDATE 1"
+            children[0]=start_msg()
+            if args.archive_restore:
+                assert int(sql(positions_query).splitlines()[1])>held[1]
+                sql("""DROP TRIGGER replay_dependency ON privchat_raft_cursor;
+                       DROP FUNCTION block_projection(); DROP TABLE projection_fault;
+                       DROP SEQUENCE projection_fault_count""")
+            assert sql(routes)==before
+            assert sql(history)==original
+            assert sql(heads)==head_rows
+            print("restored exact channel counts, legacy timestamps and PTS heads",flush=True)
+            if args.archive_restore:
+                assert "verified archive group=" in (tmp/f"raft-{args.leader}.log").read_text()
+                assert sql("SELECT nextval('privchat_commit_log_id_seq')>max(id) FROM privchat_commit_log")=="t"
+                verify_refresh()
+                assert sql(group_state)==group_rows
+                assert sql("SELECT nextval('privchat_group_sync_version_seq')>max(sync_version) FROM privchat_groups")=="t"
+                print("recovered four group policies, announcements, member limits and exact versions",flush=True)
+                assert sql(accounts)==account_rows
+                assert sql(audit)==audit_rows
+                assert sql("SELECT nextval('privchat_login_logs_log_id_seq')>max(log_id) FROM privchat_login_logs")=="t"
+                print("recovered login audit rows with original IDs and timestamps",len(audit_rows.splitlines()),flush=True)
+                assert sql(devices)==device_rows and sql(logout_count)=="4"
+                print("recovered device identities, session states and versions",len(device_rows.splitlines()),flush=True)
+                assert sql(push_state)==push_rows
+                assert sql("SELECT nextval('privchat_user_devices_id_seq')>max(id) FROM privchat_user_devices")=="t"
+                print("recovered push preferences and device settings for four accounts",flush=True)
+                for seq,field in [("privchat_users_user_id_seq","user_id"),("privchat_user_entity_sync_version_seq","sync_version")]:
+                    assert sql(f"SELECT nextval('{seq}')>max({field}) FROM privchat_users")=="t"
+                print("recovered twelve users and privacy changes from pre-registration backup",flush=True)
+                assert sql(friends)==tombstones
+                assert sql("SELECT nextval('privchat_friend_sync_version_seq')>max(sync_version) FROM privchat_friendships")=="t"
+                print("recovered eight friendship tombstones with original sync versions",flush=True)
+                assert sql(direct_state)==direct_rows
+                print("recovered four Direct channels and eight participants",flush=True)
+                assert sql("SELECT nextval('privchat_channels_channel_id_seq')>max(channel_id) FROM privchat_channels")=="t"
+                print("recovered four group creations and eight membership projections",flush=True)
+                assert sql(read_state)==cursors
+                assert sql("SELECT nextval('privchat_channel_read_cursor_sync_version_seq')>max(sync_version) FROM privchat_channel_read_cursor")=="t"
+                print("restored PG backup and replayed archived messages, PTS, routes, outbox, cursor versions and unread counts",flush=True)
+            verify_voters()
+            stop_all()
+            sql("ALTER TABLE privchat_raft_routes RENAME TO unavailable_routes")
+            for i in voters: launch(i)
+            until(lambda:any("partition directory lost" in (tmp/f"raft-{i}.log").read_text() for i in voters),30)
+            assert not any(up(int(seed.split(":")[1])) for seed in seeds)
+            print("cold restart preserved mapping, missing directory refused")
+        if capacity_error:
+            raise SystemExit(capacity_error)
+        print("PASS", flush=True)
         raise SystemExit(0)
     if args.replace_voter:
         old = next(i for i in voters if i!=args.leader)
         voters[old].kill()
         voters[old].wait(timeout=10)
+    if args.membership_client:
+        from gate_msg_acceptance import until
+        def verify_snapshot_pressure():
+            if not args.partition_fixture:
+                return
+            sampled_after=time.time()
+            def saturated():
+                for voter in voters:
+                    path=tmp/"metrics"/f"privchat_raft.fixture.local.{voter}.prom"
+                    if not path.is_file() or path.stat().st_mtime<=sampled_after:
+                        return False
+                    lines=path.read_text().splitlines()
+                    for direction in ("send","receive"):
+                        for lane in ("control","log","snapshot"):
+                            label=f'direction="{direction}",lane="{lane}"'
+                            values=[int(row.split()[-1]) for row in lines
+                                    if row.startswith("privchat_raft_transport_available_bytes{") and label in row]
+                            if len(values)!=1 or (values[0]==0)!=(lane=="snapshot"):
+                                return False
+                return True
+            until(saturated,10)
+            print("all voters: snapshot budgets exhausted, control and log budgets available",flush=True)
+        verify_snapshot_pressure()
+        if args.partition_fixture:
+            (tmp/"drop-apply-receipt").touch()
+        driver=start("membership.log",[sdk],sdk_env)
+        def pending_ready():
+            if driver.poll() is not None:
+                raise RuntimeError((tmp/"membership.log").read_text()[-1200:])
+            return (tmp/"pending-application").exists()
+        until(pending_ready,100)
+        verify_voters()
+        verify_snapshot_pressure()
+        previous=args.leader
+        remote=[i for i in voters if i!=previous and
+                f"shard accepted group=1 leader={i} coordinator={previous} " in (tmp/f"raft-{i}.log").read_text()]
+        assert remote,"membership test requires a remote shard leader"
+        pending="SELECT request_id FROM privchat_group_join_requests WHERE status=0"
+        read_group,reader,partial=map(int,(tmp/"partial-read").read_text().split("|"))
+        cursor_query=f"""SELECT r.last_read_pts,r.sync_version,u.unread_count FROM privchat_channel_read_cursor r
+            JOIN privchat_user_channels u USING(user_id,channel_id) WHERE r.channel_id={read_group} AND r.user_id={reader}"""
+        read_before=sql(cursor_query)
+        saved,version,unread=map(int,read_before.split("|"))
+        assert saved==partial and unread==1 and version>0,read_before
+        login_state="""SELECT log_id,md5(to_jsonb(l)::text) FROM privchat_login_logs l
+            WHERE user_id>=100000000 ORDER BY log_id"""
+        verify_refresh=prepare_refresh()
+        original_logins=sql(login_state)
+        assert len(original_logins.splitlines())==3
+        original=sql(pending)
+        assert original and original==(tmp/"pending-application").read_text()
+        if args.partition_fixture:
+            # Only the remote shard leader loses its disk probe. Validate
+            # the actual admin request, the authenticated negative receipt
+            # and the absence of any append before killing the coordinator.
+            from http.client import HTTPConnection
+            rejection_marker=tmp/"fail-shard-disk-probe"
+            shard_state=f"""SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot;
+                SELECT membership_version FROM privchat_channels WHERE channel_id={read_group}"""
+            before_refusal=sql(shard_state)
+            assert sql(f"SELECT count(*) FROM privchat_groups WHERE group_id={read_group}")=="1"
+            rejection_marker.touch()
+            conn=HTTPConnection(host,admin,timeout=10)
+            try:
+                conn.request("DELETE",f"/api/service/groups/{read_group}",
+                             headers={"X-Service-Key":db["SERVICE_MASTER_KEY"]})
+                response=conn.getresponse()
+                assert response.status==503,("expected explicit shard refusal",response.status)
+                response.read()
+                # ReadIndex must remain available while writes are refused.
+                conn.request("GET",f"/api/service/groups/{read_group}",
+                             headers={"X-Service-Key":db["SERVICE_MASTER_KEY"]})
+                response=conn.getresponse()
+                assert response.status==200 and json.loads(response.read())["data"]["group_id"]==read_group
+            finally:
+                conn.close()
+                rejection_marker.unlink(missing_ok=True)
+            def observed_refusal():
+                path=tmp/"metrics"/f"privchat_raft.fixture.local.{previous}.prom"
+                if not path.is_file(): return False
+                return any(line.startswith("privchat_raft_shard_refusals_total{")
+                           and 'group="1"' in line and line.endswith(" 1")
+                           for line in path.read_text().splitlines())
+            until(observed_refusal,5)
+            assert server.poll() is None and sql(shard_state)==before_refusal
+            assert sql(pending)==original and sql(cursor_query)==read_before
+            verify_voters()
+            print("remote shard refused before Raft, coordinator retained its term and original group",flush=True)
+        offsets={node:(tmp/(node+".log")).stat().st_size for node in keys}
+        server.kill()
+        assert server.wait(timeout=10)==-signal.SIGKILL
+        server=children[0]=start_msg()
+        assert args.leader!=previous and sql(pending)==original
+        assert sql(cursor_query)==read_before
+        verify_refresh()
+        for node in keys:
+            until(lambda: f"registered at {seeds[args.leader-1]}".encode() in (tmp/(node+".log")).read_bytes()[offsets[node]:])
+        # Keep a consistent backup with an outstanding request. Replay must
+        # cover approval and subsequent writes as well as the final deletion.
+        run("pg_dump","-Fc","-f","before-approval.dump",db["DATABASE_URL"])
+        (tmp/"pending-resume").touch()
+        until(lambda: driver.poll() is not None or (tmp/"fence-user").exists(),100)
+        assert driver.poll() is None,(tmp/"membership.log").read_text()[-1200:]
+        fenced=int((tmp/"fence-user").read_text())
+        version_sql=f"SELECT session_version FROM privchat_devices WHERE user_id={fenced}"
+        original_version=int(sql(version_sql))
+        coordinator_term=sql("SELECT term FROM privchat_raft_cursor WHERE slot=1")
+        if args.partition_fixture:
+            # First disconnect only the coordinator from group 1. The other
+            # two replicas can still elect a leader. Then split all three.
+            cut=tmp/"isolate-shard"
+            def topology(mode, since):
+                leaders={}
+                for voter in voters:
+                    path=tmp/"metrics"/f"privchat_raft.fixture.local.{voter}.prom"
+                    if not path.exists() or path.stat().st_mtime <= since:
+                        return False
+                    gauges={int(line.split('group="')[1].split('"')[0]):int(line.split()[-1])
+                            for line in path.read_text().splitlines()
+                            if line.startswith("privchat_raft_leader_id{")}
+                    if gauges.get(0)!=args.leader:
+                        return False
+                    leaders[voter]=gauges[1]
+                if mode=="all":
+                    return set(leaders.values())=={0}
+                if mode and leaders.pop(args.leader)!=0:
+                    return False
+                return len(set(leaders.values()))==1 and next(iter(leaders.values())) in leaders
+
+            for mode in (str(args.leader),"all"):
+                cut.write_text(mode)
+                time_cut=time.time()
+                try:
+                    until(lambda:any(tmp.glob(f"dropped-{mode}-*")),5)
+                    until(lambda:topology(mode,time_cut),8)
+                    auth_call("",{},bump=fenced,unavailable=True)
+                    assert int(sql(version_sql))==original_version
+                    assert server.poll() is None
+                    assert sql("SELECT term FROM privchat_raft_cursor WHERE slot=1")==coordinator_term
+                    print("global revocation refused with group 1 isolated",mode,flush=True)
+                finally:
+                    cut.unlink(missing_ok=True)
+                healed=time.time()
+                until(lambda:topology(None,healed),8)
+                verify_voters()
+        (tmp/"quorum-restored").touch()
+        until(lambda: driver.poll() is not None or (tmp/"sessions-active").exists(),30)
+        assert driver.poll() is None,"SDK did not regain authenticated group reads before revocation"
+        assert int(sql(version_sql))==original_version
+        result=auth_call("",dict(reason="regional fixture"),bump=fenced)
+        assert result["devices_affected"]==1 and int(sql(version_sql))==original_version+1
+        assert sql("SELECT term FROM privchat_raft_cursor WHERE slot=1")==coordinator_term
+        verify_voters()
+        (tmp/"fence-ready").touch()
+        code=driver.wait(timeout=100)
+        output=(tmp/"membership.log").read_text()
+        assert code==0,output[-1500:]
+        if args.partition_fixture:
+            assert not (tmp/"drop-apply-receipt").exists()
+            assert sql("SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='after-rejoin'")=="1"
+            print("lost apply receipt recovered with the original key and one commit")
+        assert sql(login_state)==original_logins
+        print("three reauthenticated devices retained their original login audits")
+        print("pending application retained across coordinator failover",previous,"->",args.leader)
+        group,member=map(int,next(line for line in output.splitlines() if line.startswith("verified membership ")).split()[2:])
+        verify_voters()
+        assert sql(f"""SELECT c.message_count=(SELECT count(*) FROM privchat_messages WHERE channel_id={group})
+                 AND c.last_message_id=c.server_latest_message_id AND c.last_message_at=m.created_at
+                 FROM privchat_channels c JOIN privchat_messages m ON m.message_id=c.last_message_id
+                 WHERE c.channel_id={group}""")=="t"
+        assert sql(f"SELECT role FROM privchat_group_members WHERE group_id={group} AND user_id={member} AND left_at IS NULL")=="2"
+        assert sql(f"SELECT count(*),count(left_pts) FROM privchat_channel_membership_interval WHERE channel_id={group} AND user_id={member}")=="2|1"
+        assert sql(f"SELECT count(*) FROM privchat_commit_log WHERE channel_id={group} AND content->>'content' IN ('forbidden-after-departure','forbidden-during-mute','forbidden-personal-mute','forbidden-after-session-change')")=="0"
+        assert sql(f"SELECT count(*) FROM privchat_commit_log WHERE channel_id={group} AND content->>'content' IN ('before-departure','after-rejoin')")=="2"
+        assert sql(f"SELECT all_muted FROM privchat_groups WHERE group_id={group}")=="f"
+        assert sql(f"SELECT count(*) FROM privchat_commit_log WHERE channel_id={group} AND content->>'content'='after-personal-unmute'")=="1"
+        assert sql(f"SELECT count(*)=count(DISTINCT pts) AND max(pts)-min(pts)+1=count(*) FROM privchat_commit_log WHERE channel_id={group}")=="t"
+        from gate_msg_acceptance import channel_partition
+        expected_group=channel_partition(group)%args.raft_groups
+        assert expected_group==1
+        saved,advanced,unread=map(int,sql(cursor_query).split("|"))
+        assert saved==int((tmp/"full-read").read_text()) and advanced>version and unread==0
+        assert fenced==member and int(sql(f"SELECT current_pts FROM privchat_channel_pts WHERE channel_id={group}"))==saved
+        print("stale device version refused on existing connection without allocating PTS")
+        direct,left,right=map(int,(tmp/"direct-pair").read_text().split("|"))
+        assert sql(f"""SELECT count(*) FROM privchat_channels c
+            JOIN privchat_channel_participants p USING(channel_id)
+            JOIN privchat_user_channels u USING(channel_id,user_id)
+            WHERE c.channel_id={direct} AND c.channel_type=0 AND c.direct_user1_id={left}
+            AND c.direct_user2_id={right} AND c.create_source='regional_pair' AND p.user_id IN ({left},{right})""")=="2"
+        lo,hi=map(int,(tmp/"friend-pair").read_text().split("|"))
+        assert sql(f"SELECT count(*) FROM privchat_friendships WHERE (user_id,friend_id) IN (({lo},{hi}),({hi},{lo})) AND status=2")=="2"
+        pair_groups=[]
+        profile_commands=0
+        combined_settings=0
+        direct_creates=0
+        cursor_commands=[]
+        creates=0
+        accepted=policies=moderation=refusals=applications=approvals=rotations=0
+        for file in (tmp/f"node-{args.leader}").rglob("raft.sqlite"):
+            with sqlite3.connect(f"file:{file}?mode=ro",uri=True) as conn:
+                for data, in conn.execute("SELECT data FROM log WHERE idx<=(SELECT applied FROM state)"):
+                    if b'"Relationship":' in data and f'"pair":[{lo},{hi}]'.encode() in data:
+                        pair_groups.append(file.parent.name)
+                    if b'"CreateDirect":' in data and f'"channel":{direct},'.encode() in data:
+                        direct_creates+=1
+                        owner=0 if file.parent.name.startswith("node-") else int(file.parent.name.split("-")[-1])
+                        assert owner==channel_partition(direct)%args.raft_groups
+                    if f'"channel":{group},'.encode() not in data:
+                        continue
+                    if b'"GroupProfile":' in data:
+                        assert file.parent.name.endswith("-1")
+                        profile_commands+=1
+                    if b'"CreateGroup":' in data:
+                        assert file.parent.name.endswith("-1"),file
+                        creates+=1
+                    if b'"ReadCursor":' in data and f'"reader":{reader},'.encode() in data:
+                        assert file.parent.name.endswith("-1"),file
+                        cursor_commands.append(data)
+                    if b'"SendDenied":' in data or b'"Membership":' in data:
+                        owner=0 if file.parent.name.startswith("node-") else int(file.parent.name.split("-")[-1])
+                        assert owner==expected_group,(owner,expected_group)
+                    if b'"SendDenied":' in data:
+                        refusals+=1
+                    if b'"Membership":' in data:
+                        accepted+=1
+                        rotations+=int(b'"RotateQr":' in data)
+                        applications+=int(b'"Application":' in data)
+                        approvals+=int(b'"Approve":' in data)
+                        policies+=int(b'"Policy":' in data)
+                        if b'"Policy":' in data:
+                            assert b'must roll back' not in data
+                            if b'regional announcement' in data:
+                                assert b'"max_members":37' in data and b'settings description' in data
+                                assert b'"join_policy":1' in data
+                                combined_settings+=1
+                        moderation+=int(b'"Moderate":' in data)
+        assert len(pair_groups)==3 and len(set(pair_groups))==1,pair_groups
+        print("verified reciprocal friendship across election, pending rejection, recall and deletion")
+        assert direct_creates==1,direct_creates
+        print("verified concurrent reverse Direct creation and failover retry")
+        assert creates==1,creates
+        assert profile_commands==2,profile_commands
+        assert sql(f"SELECT name,description,settings->>'announcement',max_members FROM privchat_groups WHERE group_id={group}")=="regional renamed|settings description|regional announcement|37"
+        assert sql(f"SELECT count(*) FROM privchat_commit_log WHERE channel_id={group} AND content::text LIKE '%system.group_name_changed%'")=="1"
+        print("verified one description edit and one atomic rename through failover")
+        assert reader in (lo,hi)
+        applicant=hi if reader==lo else lo
+        assert sql(f"SELECT user_id FROM privchat_channel_membership_interval WHERE channel_id={group} AND joined_pts=0 AND left_pts IS NULL")==str(reader)
+        assert sql(f"SELECT left_pts FROM privchat_channel_membership_interval WHERE channel_id={group} AND joined_pts=0 AND user_id={applicant}")==str(saved)
+        assert len(cursor_commands)==2,len(cursor_commands)
+        print("verified partial read, cursor version across failover, stale retry and full read")
+        assert refusals>=2,refusals
+        assert moderation==2,moderation
+        assert policies==3 and combined_settings==1,(policies,combined_settings)
+        print("verified single owner settings command and member read after failover")
+        assert sql(f"SELECT count(*),count(*) FILTER(WHERE status=1),count(*) FILTER(WHERE status=2 AND reject_reason='retry') FROM privchat_group_join_requests WHERE group_id={group} AND user_id={member}")=="2|1|1"
+        assert rotations==1,rotations
+        assert applications==4 and approvals==1,(applications,approvals)
+        assert accepted>=8,accepted
+        print("verified committed membership commands",accepted,"refusals",refusals,"group",expected_group,"remote leaders",remote,"continuous PTS, departure and rejoin")
+        from http.client import HTTPConnection
+        outstanding=(tmp/"outstanding-application").read_text()
+        assert sql(pending)==outstanding
+        def group_call(target=None,expected_status=200):
+            conn=HTTPConnection(host,admin,timeout=12)
+            try:
+                endpoint="/api/service/groups"
+                headers={"X-Service-Key":db["SERVICE_MASTER_KEY"],"Content-Type":"application/json"}
+                if target is None:
+                    body=json.dumps(dict(owner_id=reader,name="recovery probe",member_ids=[applicant]))
+                    conn.request("POST",endpoint,body,headers)
+                else:
+                    conn.request("DELETE",f"{endpoint}/{target}",headers=headers)
+                response=conn.getresponse()
+                assert response.status==expected_status,(expected_status,response.status)
+                if expected_status==200:
+                    result=json.loads(response.read())["data"]
+                    assert result["success"]
+                    return int(result["group_id"])
+            finally:
+                conn.close()
+
+        def versions(channel):
+            values=sql(f"""SELECT g.group_id,g.sync_version,
+                (SELECT max(sync_version) FROM privchat_group_members WHERE group_id={channel}),
+                greatest(c.sync_version,(SELECT max(sync_version) FROM privchat_user_channels WHERE channel_id={channel}))
+                FROM privchat_groups g JOIN privchat_channels c ON g.group_id=c.channel_id
+                WHERE g.group_id={channel}""")
+            return list(map(int,values.split("|")))
+
+        existing=versions(group)
+        assert group_call(group)==group
+        group_call(group,404)
+        # Neither the backup nor any surviving row carries this group's ID.
+        # A repair based solely on max(channel_id) would reuse it.
+        transient=group_call()
+        retired=versions(transient)
+        assert transient>group and group_call(transient)==transient
+        floors=[max(a,b) for a,b in zip(existing,retired)]
+        def check_retired():
+            assert sql(f"SELECT count(*) FROM privchat_channels WHERE channel_id={transient}")=="0"
+            high=list(map(int,sql("""SELECT max(channel_id),max(group_version),max(member_version),
+                max(entity_version) FROM privchat_raft_retired""").split("|")))
+            assert all(a>=b for a,b in zip(high,floors)),(high,floors)
+        check_retired()
+        verify_voters()
+        def check_dissolved():
+            assert sql(f"SELECT count(*) FROM privchat_group_join_requests WHERE group_id={group} AND status=0")=="0"
+            assert sql(f"SELECT request_id FROM privchat_group_join_requests WHERE group_id={group} AND status=3 AND expires_at<=updated_at")==outstanding
+            assert sql(f"SELECT count(*) FROM privchat_group_join_requests WHERE group_id={group} AND status IN (1,2)")=="2"
+            for table,key in (("groups","group_id"),("group_members","group_id"),("channels","channel_id"),
+                              ("channel_participants","channel_id"),("user_channels","channel_id")):
+                assert sql(f"SELECT count(*) FROM privchat_{table} WHERE {key}={group}")=="0",table
+            assert sql(f"SELECT count(*) FROM privchat_channel_membership_interval WHERE channel_id={group} AND left_pts IS NULL")=="0"
+        check_dissolved()
+        for voter in voters:
+            matches=[]
+            for file in (tmp/f"node-{voter}").rglob("raft.sqlite"):
+                with sqlite3.connect(f"file:{file}?mode=ro",uri=True) as conn:
+                    for data, in conn.execute("SELECT data FROM log WHERE idx<=(SELECT applied FROM state)"):
+                        if b'"AdminDissolve"' in data and f'"channel":{group},'.encode() in data:
+                            matches.append(file.parent.name)
+            assert len(matches)==1 and matches[0].endswith("-1"),matches
+        print("verified one applied group dissolution on shard 1 per voter and retry returned 404")
+        def durable_state():
+            queries=[
+                version_sql,
+                f"SELECT request_id,status,handler_id,updated_at,expires_at FROM privchat_group_join_requests WHERE group_id={group} ORDER BY request_id",
+                f"SELECT user_id,joined_pts,left_pts FROM privchat_channel_membership_interval WHERE channel_id={group} ORDER BY user_id,joined_pts",
+                f"SELECT pts,server_msg_id,md5(content::text) FROM privchat_commit_log WHERE channel_id={group} ORDER BY pts",
+                f"SELECT current_pts FROM privchat_channel_pts WHERE channel_id={group}",
+                login_state,
+            ]
+            return [sql(q) for q in queries]
+        expected_state=durable_state()
+        positions="SELECT persisted FROM privchat_raft_cursor ORDER BY slot"
+        before_restart=list(map(int,sql(positions).splitlines()))
+        for child in voters.values():
+            child.kill()
+        for child in voters.values():
+            assert child.wait(timeout=10)==-signal.SIGKILL
+        run("createdb","-h",host,"-p",str(pg),"-U","fixture","recovery")
+        db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg}/recovery"
+        run("pg_restore","--exit-on-error","-d",db["DATABASE_URL"],"before-approval.dump")
+        assert sql(pending)==original and int(sql(version_sql))==original_version
+        assert sql(f"SELECT count(*) FROM privchat_groups WHERE group_id={group}")=="1"
+        assert int(sql(positions).splitlines()[expected_group]) < before_restart[expected_group]
+        for i in list(voters):
+            launch(i)
+        server=children[0]=start_msg()
+        verify_voters()
+        after_restart=list(map(int,sql(positions).splitlines()))
+        assert len(after_restart)==len(before_restart)==args.raft_groups
+        assert all(a>=b for a,b in zip(after_restart,before_restart))
+        check_dissolved()
+        recovered=durable_state()
+        assert recovered==expected_state,[i for i,pair in enumerate(zip(recovered,expected_state)) if pair[0]!=pair[1]]
+        check_retired()
+        fresh=group_call()
+        actual=versions(fresh)
+        assert all(a>b for a,b in zip(actual,floors)),(actual,floors)
+        assert int(sql(f"SELECT min(sync_version) FROM privchat_group_members WHERE group_id={fresh}"))>floors[2]
+        assert int(sql(f"SELECT min(sync_version) FROM privchat_user_channels WHERE channel_id={fresh}"))>floors[3]
+        assert int(sql(f"SELECT sync_version FROM privchat_channels WHERE channel_id={fresh}"))>floors[3]
+        verify_voters()
+        verify_snapshot_pressure()
+        print("verified PostgreSQL restore from pending approval through revocation and dissolution")
+        print("verified new channel ID and sync versions above retired rows",floors,"->",actual)
+        raise SystemExit(0)
     result=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
     output=result.stdout.decode(errors="replace")
     count = len(args.phases.split(","))
@@ -425,7 +1184,17 @@ with ExitStack() as stack:
         except TimeoutError:
             for i in voters: print(i,(tmp/f"raft-{i}.log").read_text()[-950:])
             raise
-        assert "installed checkpoint" in (tmp/"raft-4.log").read_text()
+        learner=(tmp/"raft-4.log").read_text()
+        assert "installed checkpoint" in learner
+        if args.drop_first_snapshot:
+            for g in range(args.raft_groups):
+                marker=f"fixture dropped snapshot group={g} from="
+                assert learner.count(marker)==1,(g,learner[-400:])
+                after=learner.split(marker)[1]
+                leader=int(after.splitlines()[0])
+                assert any("installed checkpoint" in line and f"group={g}" in line for line in after.splitlines())
+                assert f"snapshot timeout group={g} peer=4 " in (tmp/f"raft-{leader}.log").read_text()
+                print(f"snapshot loss recovered group={g} sender={leader} learner=4")
         if voters[old].poll() is None:
             voters[old].kill()
             voters[old].wait(timeout=10)
@@ -434,39 +1203,192 @@ with ExitStack() as stack:
             server=children[0]=start_msg()
             assert args.leader in target
         print("learner caught up and joint consensus completed",target,flush=True)
-    if args.pg_failover or args.restart_all:
+    if args.shard_failover:
         from gate_msg_acceptance import until
+        verify_voters()
+        coordinator=args.leader
+        remote=[i for i in voters if i!=coordinator and
+                f"shard accepted group=1 leader={i} coordinator={coordinator} " in (tmp/f"raft-{i}.log").read_text()]
+        assert len(remote)==1, "no independently serving group 1 leader"
+        victim=remote[0]
+        current="SELECT persisted FROM privchat_raft_cursor WHERE slot=2"
+        before=int(sql(current))
+        term=sql("SELECT term FROM privchat_raft_cursor WHERE slot=1")
+        rows="SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id"
+        old=sql(rows).splitlines()
+        assert old
+        voters[victim].kill()
+        assert voters[victim].wait(timeout=10)==-signal.SIGKILL
+        until(lambda:int(sql(current))>before,20)
+        elected=int(sql(current))
+        assert server.poll() is None and up(int(seeds[coordinator-1].split(":")[1]))
+        again=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+        assert again.returncode==0 and expected.issubset(again.stdout.decode(errors="replace").splitlines()),again.stdout[-700:]
+        assert int(sql(current))>elected and sql("SELECT term FROM privchat_raft_cursor WHERE slot=1")==term
+        assert sql(rows).splitlines()[:len(old)]==old
+        assert all((tmp/(node+".log")).read_text().count("registered at")==1 for node in keys)
+        launch(victim)
+        print("independent shard failover",victim,"coordinator unchanged",coordinator,"no Gate reconnect",flush=True)
+    if args.pg_failover or args.restart_all or args.projector_exit or args.cursor_fence:
+        from gate_msg_acceptance import until
+        verify_refresh=prepare_refresh()
         verify_voters()
         before=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
         rows=sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")
         assert rows
-        if args.restart_all:
+        pair_state="""SELECT user_id,friend_id,status,sync_version,updated_at FROM privchat_friendships
+                      ORDER BY user_id,friend_id"""
+        original_pairs=sql(pair_state)
+        # Leader replacement may already have caused several registrations.
+        # Only accept a new handshake to the actual post-restart coordinator.
+        marks={node:(tmp/(node+".log")).stat().st_size for node in keys}
+        if args.projector_exit or args.cursor_fence:
+            old=args.leader
+            if args.cursor_fence:
+                # This is the isolated fixture database only. Never advance a
+                # real installation's term by hand.
+                initial=before.splitlines()[1]
+                fenced=sql("UPDATE privchat_raft_cursor SET term=term+1 WHERE slot=2 RETURNING term,persisted").splitlines()[0]
+                t,pos=map(int,initial.split("|"))
+                assert fenced==f"{t+1}|{pos}"
+                before=before.splitlines()[0]+"\n"+fenced
+                until(lambda:"projection fenced group=1" in (tmp/f"raft-{old}.log").read_text(),12)
+                print("idle group detected replaced PostgreSQL term",flush=True)
+            else:
+                (tmp/f"node-{old}"/"stop-projector").touch()
+            until(lambda:"projector stopped for group=1" in (tmp/f"raft-{old}.log").read_text(),10)
+            until(lambda:"retiring regional writer" in (tmp/f"raft-{old}.log").read_text(),10)
+            until(lambda:not up(int(seeds[old-1].split(":")[1])),10)
+        elif args.restart_all:
             for child in voters.values():
                 child.kill()
             for child in voters.values():
                 assert child.wait(timeout=10) == -signal.SIGKILL
+            # Simulate loss of the derived lookup index on every offline
+            # voter. Leave the authoritative timeline and log untouched.
+            journals=[path for i in voters for path in (tmp/f"node-{i}").rglob("raft.sqlite")]
+            assert len(journals)==len(voters)*args.raft_groups
+            for path in journals:
+                with closing(sqlite3.connect(f"file:{path}?mode=rw",uri=True)) as offline_db:
+                    offline_db.execute("DROP INDEX timeline_by_channel_index")
+                    offline_db.commit()
+            if not args.replace_voter:
+                # Reuse the actual voter disks with a newly migrated database.
+                # The original baseline remains untouched for the recovery pass.
+                original_url=db["DATABASE_URL"]
+                sql("CREATE DATABASE wrong_empty_baseline")
+                db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg}/wrong_empty_baseline"
+                run(binary/"privchat","migrate")
+                def empty_baseline():
+                    return sql("""SELECT to_regclass('public.privchat_raft_cursor') IS NULL,
+                        to_regclass('public.privchat_raft_routes') IS NULL,
+                        to_regclass('public.privchat_raft_retired') IS NULL,
+                        (SELECT count(*) FROM privchat_commit_log),
+                        (SELECT count(*) FROM privchat_messages)""")
+                assert empty_baseline()=="t|t|t|0|0"
+                for i in voters:
+                    launch(i)
+                until(lambda:any("missing PostgreSQL baseline for existing Raft history" in
+                    (tmp/f"raft-{i}.log").read_text() for i in voters),30)
+                assert not any(up(int(seed.split(":")[1])) for seed in seeds)
+                for child in voters.values():
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=10)
+                assert empty_baseline()=="t|t|t|0|0"
+                # An orphaned metadata table must also block a mistaken
+                # downgrade to standalone Msg. Only touch the disposable DB.
+                for table in ("privchat_raft_retired","privchat_raft_routes"):
+                    sql(f"CREATE TABLE {table}(slot smallint)")
+                    standalone=subprocess.run([binary/"privchat-msg","--config-file","config.toml"],
+                        cwd=tmp,env={**env,**db,"PRIVCHAT_MSG_BIND":seeds[0],
+                        "PRIVCHAT_GATE_KEYS":json.dumps(keys)},stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,timeout=20)
+                    assert standalone.returncode!=0 and b"Raft database requires regional Msg" in standalone.stdout
+                    sql(f"DROP TABLE {table}")
+                print("standalone Msg rejected each orphaned Raft metadata table",flush=True)
+                db["DATABASE_URL"]=original_url
+                assert sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")==before
+                print("cold restart refused empty PostgreSQL before creating cursors or replaying messages",flush=True)
+                # Keep the slot, writer generation and index intact. A
+                # mismatched log term in the last slot must roll back the
+                # generation change for every earlier slot.
+                cursor_ids="SELECT slot,term,persisted,persisted_term FROM privchat_raft_cursor ORDER BY slot"
+                valid=sql(cursor_ids)
+                assert all(int(line.split("|")[-1])>0 for line in valid.splitlines())
+                sql(f"UPDATE privchat_raft_cursor SET persisted_term=persisted_term+1 WHERE slot={args.raft_groups}")
+                mismatch=sql(cursor_ids)
+                for i in voters:
+                    launch(i)
+                until(lambda:any(f"PostgreSQL log term mismatch at group={args.raft_groups-1} " in
+                    (tmp/f"raft-{i}.log").read_text() for i in voters),30)
+                assert not any(up(int(seed.split(":")[1])) for seed in seeds)
+                for child in voters.values():
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=10)
+                assert sql(cursor_ids)==mismatch
+                sql(f"UPDATE privchat_raft_cursor SET persisted_term=persisted_term-1 WHERE slot={args.raft_groups}")
+                assert sql(cursor_ids)==valid
+                print("wrong log term rejected without partial generation changes",flush=True)
+                # Also exercise migration from the pre-log-term cursor format.
+                sql("ALTER TABLE privchat_raft_cursor DROP COLUMN persisted_term")
             # The existing configs force bootstrap=0 on every restart.
             for i in list(voters):
                 launch(i)
         else:
-            # Fence the old primary before redirecting a single connection.
-            run("pg_ctl","-D","pg","-m","immediate","-w","stop")
-            postgres.wait(timeout=10)
-            run("pg_ctl","-D","standby","-w","promote")
-            writer[0]=standby
-            assert sql("SELECT pg_is_in_recovery()")=="f"
+            promote()
             until(lambda: server.poll() is not None)
         server=children[0]=start_msg()
+        if args.restart_all:
+            def indexed(path):
+                with closing(sqlite3.connect(f"file:{path}?mode=ro",uri=True)) as db:
+                    cols=[row[2] for row in db.execute("PRAGMA index_info(timeline_by_channel_index)")]
+                    if cols!=["channel","idx","pts"]: return False
+                    plan=db.execute("EXPLAIN QUERY PLAN SELECT pts FROM timeline INDEXED BY timeline_by_channel_index WHERE channel=? AND idx>? ORDER BY idx LIMIT 1",(1,0))
+                    return any("SEARCH timeline USING COVERING INDEX timeline_by_channel_index" in row[3] for row in plan)
+            until(lambda: all(indexed(path) for path in journals))
+            print("verified rebuilt covering indexes", len(journals))
+            if not args.replace_voter:
+                for line in sql(cursor_ids).splitlines():
+                    slot,_,index,entry_term=map(int,line.split("|"))
+                    directory=tmp/f"node-{args.leader}"
+                    if slot>1:
+                        directory/=f"group-{slot-1}"
+                    with closing(sqlite3.connect(f"file:{directory}/raft.sqlite?mode=ro",uri=True)) as journal_db:
+                        assert journal_db.execute("SELECT term FROM log WHERE idx=?",(index,)).fetchone()==(entry_term,)
+                print("upgraded PG log IDs match retained entries",flush=True)
         after=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
         assert all(a>b for a,b in zip(map(int,after.replace("|"," ").split()),map(int,before.replace("|"," ").split())))
         assert sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")==rows
+        assert sql(pair_state)==original_pairs
+        verify_refresh()
+        print("verified original friendship states and sync versions",len(original_pairs.splitlines()))
         for i,node in enumerate(keys):
-            wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
+            registered=f"registered at {seeds[args.leader-1]}".encode()
+            wait(children[i+1],node+".log",lambda: registered in (tmp/(node+".log")).read_bytes()[marks[node]:])
         again=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
         assert again.returncode==0 and expected.issubset(again.stdout.decode(errors="replace").splitlines()),again.stdout[-700:]
         assert int(sql("SELECT count(*) FROM privchat_commit_log"))>len(rows.splitlines())
-        print("all voters restarted" if args.restart_all else "synchronous PostgreSQL promotion",before,"->",after,"verified original commits and new writes")
+        scenario=("cursor fence" if args.cursor_fence else "projector exit" if args.projector_exit
+                  else "all voters restarted" if args.restart_all else "synchronous PostgreSQL promotion")
+        print(scenario,before,"->",after,"verified original commits and new writes")
     if args.raft: verify_voters()
+    if args.restart_all and not args.replace_voter:
+        # Corrupt only this disposable fixture after the successful restart.
+        # Model-level inference for reserved IDs must not hide a wrong DB type.
+        for child in voters.values():
+            child.kill()
+        for child in voters.values():
+            child.wait(timeout=10)
+        assert sql("UPDATE privchat_users SET user_type=0 WHERE user_id=1 RETURNING user_id").splitlines()[0]=="1"
+        for i in voters:
+            launch(i)
+        until(lambda: any("system user ID occupied by a non-system account" in
+              (tmp/f"raft-{i}.log").read_text() for i in voters),30)
+        assert not any(up(int(seed.split(":")[1])) for seed in seeds)
+        assert sql("SELECT user_type FROM privchat_users WHERE user_id=1")=="0"
+        print("cold restart refused conflicting system account before Gate ingress")
     if args.replace_voter:
         # In this disposable fixture only, roll one cursor behind its snapshot.
         # A leader must fail closed without fencing or replaying other groups.

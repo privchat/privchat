@@ -502,7 +502,7 @@ impl PrivacyService {
     /// 回落默认等于把用户的限制悄悄关掉（默认允许非好友消息）。
     /// 未知字段忽略：滚动升级期间新版本会写老版本不认识的键，
     /// 拒绝未知字段会让老实例把整行判脏、进而拒发消息。
-    fn settings_from_stored(
+    pub(crate) fn settings_from_stored(
         user_id: u64,
         stored: Option<serde_json::Value>,
     ) -> Result<UserPrivacySettings> {
@@ -547,10 +547,7 @@ impl PrivacyService {
 
         let patch = updates.to_patch_json();
 
-        let mut tx = self
-            .channel_service
-            .pool()
-            .begin()
+        let mut write = crate::regional::account::Write::begin(self.channel_service.pool(), Some(user_id as i64))
             .await
             .map_err(|e| ServerError::Database(format!("开启隐私设置事务失败: {e}")))?;
 
@@ -563,12 +560,12 @@ impl PrivacyService {
         )
         .bind(user_id as i64)
         .bind(&patch)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *write.tx)
         .await
         .map_err(|e| ServerError::Database(format!("写入隐私设置失败: {e}")))?;
 
         let Some((stored,)) = updated else {
-            tx.rollback().await.ok();
+            write.tx.rollback().await.ok();
             return Err(ServerError::NotFound(format!("用户 {user_id} 不存在")));
         };
 
@@ -576,11 +573,11 @@ impl PrivacyService {
         let mut settings = match Self::settings_from_stored(user_id, Some(stored)) {
             Ok(settings) => settings,
             Err(e) => {
-                tx.rollback().await.ok();
+                write.tx.rollback().await.ok();
                 return Err(e);
             }
         };
-        tx.commit()
+        write.commit(user_id as i64)
             .await
             .map_err(|e| ServerError::Database(format!("提交隐私设置失败: {e}")))?;
 

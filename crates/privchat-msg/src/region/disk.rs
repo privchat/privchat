@@ -6,7 +6,27 @@ use raft::{prelude::*, GetEntriesContext, Storage, StorageError};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
+use super::shard;
+
+// Keep pressure sampling off the full suffix, even when PG is stalled.
+// Marks are disposable, local to the writer connection and never archived.
+const BYTE_STRIDE: u64 = 64;
+const BYTE_RANGE: &str = "SELECT COALESCE(sum(length(data)),0) FROM log WHERE idx>?1 AND idx<=?2";
+
+fn byte_range(db: &Connection, after: u64, through: u64) -> Result<u64> {
+    Ok(db
+        .prepare_cached(BYTE_RANGE)?
+        .query_row([after, through], |r| r.get(0))?)
+}
+
+fn byte_mark(db: &Connection, index: u64) -> Result<u64> {
+    Ok(db
+        .prepare_cached("SELECT total FROM temp.byte_marks WHERE idx=?")?
+        .query_row([index], |r| r.get(0))?)
+}
+
 pub struct Disk {
+    pub owner: shard::Binding,
     db: Connection,
     pub members: ConfState,
     pub anchor: Snapshot,
@@ -14,6 +34,9 @@ pub struct Disk {
     last: u64,
     pub hard: HardState,
     pub applied: u64,
+    // The applied prefix is immutable. A new election may change hard.term
+    // long before the first entry in that term has been applied.
+    applied_term: u64,
     _lock: std::fs::File,
 }
 
@@ -37,11 +60,8 @@ impl Disk {
             let n: i64 = db.query_row("SELECT count(*) FROM state WHERE id=1", [], |r| r.get(0))?;
             ensure!(n == 1, "journal missing identity");
             let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            ensure!(
-                version == 0 || version == 1,
-                "unrecognized voter journal version"
-            );
-            if version == 1 {
+            ensure!(version <= 3, "unrecognized voter journal version");
+            if version >= 1 {
                 let n: i64 =
                     db.query_row("SELECT count(*) FROM raft_meta WHERE id=1", [], |r| {
                         r.get(0)
@@ -54,10 +74,19 @@ impl Disk {
             CREATE TABLE IF NOT EXISTS raft_meta(id INTEGER PRIMARY KEY, members BLOB NOT NULL,anchor BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY,identity TEXT NOT NULL, hard BLOB NOT NULL, applied INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS log(idx INTEGER PRIMARY KEY,term INTEGER NOT NULL, data BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS head_versions(channel INTEGER PRIMARY KEY,epoch INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS heads(channel INTEGER PRIMARY KEY,pts INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS timeline(channel INTEGER,pts INTEGER,idx INTEGER UNIQUE,PRIMARY KEY(channel,pts));")?;
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        ensure!(
+            mode.eq_ignore_ascii_case("wal"),
+            "voter requires SQLite WAL"
+        );
         let tx = db.transaction()?;
-        tx.execute("INSERT OR IGNORE INTO state VALUES(1,?,x'',0)", [identity])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO state(id,identity,hard,applied) VALUES(1,?,x'',0)",
+            [identity],
+        )?;
         let (saved, raw, applied): (String, Vec<u8>, u64) = tx.query_row(
             "SELECT identity,hard,applied FROM state WHERE id=1",
             [],
@@ -67,7 +96,27 @@ impl Disk {
             identity == saved,
             "refusing different cluster, voter set or node identity on an existing journal"
         );
-        tx.execute_batch("PRAGMA user_version=1")?;
+        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v < 2 {
+            tx.execute_batch("ALTER TABLE state ADD COLUMN coordinator BLOB NOT NULL DEFAULT x'00000000000000000000000000000000'; PRAGMA user_version=2;")?;
+        }
+        // Older journals did not classify pending authorization changes.
+        // Require projection through the entire old prefix on upgrade.
+        if v < 3 {
+            tx.execute_batch(
+                "ALTER TABLE state ADD COLUMN read_floor INTEGER NOT NULL DEFAULT 0;
+                UPDATE state SET read_floor=applied;
+                PRAGMA user_version=3;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS timeline_by_channel_index ON timeline(channel,idx,pts)",
+        )?;
+        let owner = shard::decode(&tx.query_row(
+            "SELECT coordinator FROM state WHERE id=1",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?)?;
         let hard = HardState::decode(raw.as_slice())?;
         let cluster = identity
             .rsplit_once('/')
@@ -104,9 +153,29 @@ impl Disk {
                 && hard.commit <= last,
             "incomplete durable Raft prefix"
         );
+        tx.execute_batch(
+            "CREATE TEMP TABLE byte_marks(idx INTEGER PRIMARY KEY,total INTEGER NOT NULL)",
+        )?;
+        if last / BYTE_STRIDE > floor / BYTE_STRIDE {
+            tx.execute(
+                "INSERT INTO temp.byte_marks
+                 SELECT idx,total FROM (
+                    SELECT idx,sum(length(data)) OVER (ORDER BY idx ROWS UNBOUNDED PRECEDING) AS total
+                    FROM log
+                 ) WHERE idx % ?1 = 0",
+                [BYTE_STRIDE],
+            )?;
+        }
+        let applied_term = if applied == floor {
+            anchor.get_metadata().term
+        } else {
+            tx.query_row("SELECT term FROM log WHERE idx=?", [applied], |r| r.get(0))?
+        };
         tx.commit()?;
         Ok(Self {
+            applied_term,
             db,
+            owner,
             anchor,
             cluster,
             members,
@@ -122,18 +191,28 @@ impl Disk {
             m.index > 0
                 && m.term > 0
                 && !m.get_conf_state().voters.is_empty()
-                && s.data.len() == cluster.len() + 32
+                && (s.data.len() == cluster.len() + 32 || s.data.len() == cluster.len() + 48)
                 && s.data.starts_with(cluster.as_bytes()),
             "invalid PostgreSQL checkpoint"
         );
         Ok(())
     }
     pub fn pending_bytes(&self, pos: u64) -> Result<u64> {
-        Ok(self.db.query_row(
-            "SELECT COALESCE(sum(length(data)),0) FROM log WHERE idx>?",
-            [pos],
-            |r| r.get(0),
-        )?)
+        let start = pos.max(self.floor());
+        if start >= self.last {
+            return Ok(0);
+        }
+        let first = (start / BYTE_STRIDE + 1) * BYTE_STRIDE;
+        let last = self.last / BYTE_STRIDE * BYTE_STRIDE;
+        if last <= first {
+            return byte_range(&self.db, start, self.last);
+        }
+        // Only differences between retained marks matter. Compaction can
+        // remove their common prefix without rewriting any later marks.
+        let middle = byte_mark(&self.db, last)?
+            .checked_sub(byte_mark(&self.db, first)?)
+            .ok_or_else(|| anyhow::anyhow!("regressing Raft byte marks"))?;
+        Ok(byte_range(&self.db, start, first)? + middle + byte_range(&self.db, last, self.last)?)
     }
     pub fn can_archive(&self, pos: u64) -> Result<bool> {
         if pos <= self.floor() || pos > self.applied || self.applied - pos > 64 {
@@ -148,6 +227,7 @@ impl Disk {
             let e = Entry::decode(data.as_slice())?;
             if e.get_entry_type() != EntryType::EntryNormal
                 || e.context.starts_with(super::CHECKPOINT)
+                || e.context.starts_with(shard::BIND)
             {
                 return Ok(false);
             }
@@ -166,20 +246,33 @@ impl Disk {
             m.index > self.hard.commit && hs.term >= self.hard.term && hs.term >= m.term,
             "stale snapshot"
         );
+        let owner = if s.data.len() == self.cluster.len() + 48 {
+            shard::decode(&s.data[self.cluster.len()..self.cluster.len() + 16])?
+        } else {
+            (0, 0)
+        };
+        ensure!(
+            owner == self.owner || owner.0 > self.owner.0,
+            "stale snapshot binding"
+        );
         hs.commit = m.index;
         let cs = m.get_conf_state().clone();
         let tx = self.db.transaction()?;
-        tx.execute_batch("DELETE FROM log; DELETE FROM timeline; DELETE FROM heads;")?;
+        tx.execute_batch(
+            "DELETE FROM log; DELETE FROM temp.byte_marks; DELETE FROM head_versions; DELETE FROM timeline; DELETE FROM heads;",
+        )?;
         tx.execute(
             "UPDATE raft_meta SET members=?,anchor=? WHERE id=1",
             params![cs.encode_to_vec(), s.encode_to_vec()],
         )?;
         tx.execute(
-            "UPDATE state SET hard=?,applied=? WHERE id=1",
-            params![hs.encode_to_vec(), m.index],
+            "UPDATE state SET hard=?1,applied=?2,read_floor=?2,coordinator=?3 WHERE id=1",
+            params![hs.encode_to_vec(), m.index, shard::encode(owner)],
         )?;
         tx.commit()?;
+        self.owner = owner;
         self.applied = m.index;
+        self.applied_term = m.term;
         self.last = m.index;
         self.members = cs;
         self.hard = hs;
@@ -198,6 +291,45 @@ impl Disk {
     fn apply(&mut self, entries: &[Entry]) -> Result<()> {
         self.flush(&[], None, entries)
     }
+    // A commit-only Ready may be recovered from a previously FULL-synced
+    // log after a fresh quorum confirms the prefix. Never infer commitment
+    // from the presence of an entry, even on a previously serving voter.
+    pub(super) fn save_ready(
+        &mut self,
+        must_sync: bool,
+        entries: &[Entry],
+        hs: Option<HardState>,
+        applied: &[Entry],
+        configs: &std::collections::BTreeMap<u64, ConfState>,
+    ) -> Result<bool> {
+        let replayable = !must_sync
+            && entries.is_empty()
+            && configs.is_empty()
+            && hs.as_ref().is_none_or(|h| {
+                h.term == self.hard.term && h.vote == self.hard.vote && h.commit <= self.last
+            })
+            && !applied.is_empty()
+            && applied.iter().all(|e| {
+                e.index <= self.last
+                    && e.get_entry_type() == EntryType::EntryNormal
+                    && !e.data.is_empty()
+                    && shard::Ticket::unpack(&e.context)
+                        .is_ok_and(|(_, ctx)| super::routes::epoch(ctx).is_ok())
+            });
+        if !replayable {
+            self.save(entries, hs, applied, configs)?;
+            return Ok(false);
+        }
+        // Exclusive connection. Keep the cursor and every derived index in
+        // one atomic WAL transaction. Restore FULL even on validation errors,
+        // and fail the voter before any response if either operation fails.
+        self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
+        let saved = self.save(entries, hs, applied, configs);
+        self.db.execute_batch("PRAGMA synchronous=FULL")?;
+        saved?;
+        Ok(true)
+    }
+
     pub fn save(
         &mut self,
         entries: &[Entry],
@@ -214,7 +346,10 @@ impl Disk {
                 e.index > self.hard.commit && e.index <= self.last + 1,
                 "invalid suffix replacement"
             );
-            tx.execute("DELETE FROM log WHERE idx>=?", [e.index])?;
+            if e.index <= self.last {
+                tx.execute("DELETE FROM log WHERE idx>=?", [e.index])?;
+                tx.execute("DELETE FROM temp.byte_marks WHERE idx>=?", [e.index])?;
+            }
             self.last = e.index - 1;
             for e in entries {
                 ensure!(
@@ -229,6 +364,16 @@ impl Disk {
                     "INSERT INTO log VALUES(?,?,?)",
                     params![e.index, e.term, e.encode_to_vec()],
                 )?;
+                if e.index % BYTE_STRIDE == 0 {
+                    let previous = e.index - BYTE_STRIDE;
+                    let base = if previous > self.anchor.get_metadata().index {
+                        byte_mark(&tx, previous)?
+                    } else {
+                        0
+                    };
+                    let total = base + byte_range(&tx, previous, e.index)?;
+                    tx.execute("INSERT INTO temp.byte_marks VALUES(?,?)", [e.index, total])?;
+                }
                 self.last = e.index;
             }
         }
@@ -244,12 +389,40 @@ impl Disk {
             tx.commit()?;
             return Ok(());
         }
+        let mut floor = 0;
         for e in applied {
             ensure!(
                 e.index == self.applied + 1 && e.index <= self.hard.commit,
                 "non-contiguous apply"
             );
-            if e.get_entry_type() == EntryType::EntryConfChangeV2 {
+            let (ticket, ctx) = shard::Ticket::unpack(&e.context)?;
+            if let Some(t) = ticket {
+                ensure!(
+                    t.owner == self.owner && t.term == e.term,
+                    "unfenced shard command"
+                );
+            }
+            // Only ordinary messages, empty Raft no-ops and checkpoints
+            // covering a persisted prefix may bypass the SQL read barrier.
+            if e.get_entry_type() != EntryType::EntryNormal
+                || (e.data.is_empty()
+                    && !ctx.is_empty()
+                    && !e.context.starts_with(super::CHECKPOINT))
+            {
+                floor = e.index;
+            }
+            if let Some(data) = e.context.strip_prefix(shard::BIND) {
+                let owner = shard::decode(data)?;
+                ensure!(
+                    owner.0 > self.owner.0 && owner.1 > 0 && e.data.is_empty(),
+                    "stale coordinator"
+                );
+                tx.execute(
+                    "UPDATE state SET coordinator=? WHERE id=1",
+                    [shard::encode(owner)],
+                )?;
+                self.owner = owner;
+            } else if e.get_entry_type() == EntryType::EntryConfChangeV2 {
                 let cs = configs
                     .get(&e.index)
                     .ok_or_else(|| anyhow::anyhow!("missing applied membership"))?;
@@ -274,7 +447,12 @@ impl Disk {
                     tx.query_row("SELECT term FROM log WHERE idx=?", [index], |r| r.get(0))?
                 };
                 self.anchor = Snapshot {
-                    data: [self.cluster.as_bytes(), &cert[8..]].concat(),
+                    data: [
+                        self.cluster.as_bytes(),
+                        &shard::encode(self.owner),
+                        &cert[8..],
+                    ]
+                    .concat(),
                     metadata: Some(SnapshotMetadata {
                         index,
                         term,
@@ -286,15 +464,37 @@ impl Disk {
                     [self.anchor.encode_to_vec()],
                 )?;
                 tx.execute("DELETE FROM log WHERE idx<=?", [index])?;
+                tx.execute("DELETE FROM temp.byte_marks WHERE idx<=?", [index])?;
                 tx.execute("DELETE FROM timeline WHERE idx<=?", [index])?;
-                tx.execute_batch("DELETE FROM heads; INSERT INTO heads SELECT channel,max(pts) FROM timeline GROUP BY channel;")?;
+                tx.execute_batch("DELETE FROM heads; DELETE FROM head_versions WHERE channel NOT IN (SELECT channel FROM timeline); INSERT INTO heads SELECT channel,max(pts) FROM timeline GROUP BY channel;")?;
             } else if !e.data.is_empty() {
                 let image: privchat::regional::Image = serde_json::from_slice(&e.data)?;
                 image.validate()?;
+                if !matches!(&image,privchat::regional::Image::V1(event) if event.message.is_some() && event.revoke.is_none() && event.rename.is_none())
+                {
+                    floor = e.index;
+                }
                 let Some((id, pts)) = image.position() else {
                     self.applied = e.index;
                     continue;
                 };
+                let epoch = super::routes::epoch(ctx)?;
+                let prev: i64 = tx
+                    .query_row(
+                        "SELECT epoch FROM head_versions WHERE channel=?",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                ensure!(epoch >= prev, "partition epoch regressed");
+                if epoch > prev {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO head_versions VALUES(?,?)",
+                        params![id, epoch],
+                    )?;
+                    tx.execute("DELETE FROM heads WHERE channel=?", [id])?;
+                }
                 let last: Option<i64> = tx
                     .query_row("SELECT pts FROM heads WHERE channel=?", [id], |r| r.get(0))
                     .optional()?;
@@ -311,8 +511,12 @@ impl Disk {
             }
             self.applied = e.index;
         }
-        tx.execute("UPDATE state SET applied=? WHERE id=1", [self.applied])?;
+        tx.execute(
+            "UPDATE state SET applied=?,read_floor=max(read_floor,?) WHERE id=1",
+            [self.applied, floor],
+        )?;
         tx.commit()?;
+        self.applied_term = applied.last().expect("nonempty applied batch").term;
         Ok(())
     }
 }
@@ -336,6 +540,9 @@ impl Storage for Disk {
         }
         if i > self.last {
             return Err(StorageError::Unavailable.into());
+        }
+        if i == self.applied {
+            return Ok(self.applied_term);
         }
         self.db
             .query_row("SELECT term FROM log WHERE idx=?", [i], |r| r.get(0))
@@ -426,6 +633,145 @@ mod tests {
     }
 
     #[test]
+    fn only_replayable_apply_can_skip_sync_and_errors_restore_full() -> Result<()> {
+        let f = Fixture::new();
+        let mut d = f.open();
+        let cfg = Default::default();
+        let entries = [entry(1, 1), entry(2, 1), entry(3, 1)];
+        let mut h = HardState {
+            term: 1,
+            vote: 1,
+            ..Default::default()
+        };
+        assert!(!d.save_ready(false, &entries, Some(h.clone()), &[], &cfg)?);
+        h.commit = 1;
+        assert!(!d.save_ready(true, &[], Some(h.clone()), &entries[..1], &cfg)?);
+        h.term = 2;
+        h.vote = 2;
+        h.commit = 2;
+        assert!(!d.save_ready(false, &[], Some(h.clone()), &entries[1..2], &cfg)?);
+        h.commit = 3;
+        d.db.execute_batch("CREATE TEMP TRIGGER fail_apply BEFORE UPDATE OF applied ON state BEGIN SELECT RAISE(ABORT,'injected'); END;")?;
+        assert!(d
+            .save_ready(false, &[], Some(h), &entries[2..], &cfg)
+            .is_err());
+        assert_eq!(
+            d.db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u64>(0))?,
+            2
+        );
+        drop(d);
+        let mut d = f.open();
+        assert_eq!(
+            (d.hard.term, d.hard.vote, d.hard.commit, d.applied),
+            (2, 2, 2, 2)
+        );
+        let mut h = d.hard.clone();
+        h.commit = 3;
+        assert!(d.save_ready(false, &[], Some(h), &entries[2..], &cfg)?);
+        assert_eq!(
+            d.db.query_row("PRAGMA synchronous", [], |r| r.get::<_, u64>(0))?,
+            2
+        );
+        assert_eq!(
+            d.db.query_row("PRAGMA fullfsync", [], |r| r.get::<_, u64>(0))?,
+            1
+        );
+        Ok(())
+    }
+
+    fn verify_bytes(disk: &Disk) -> Result<()> {
+        for pos in [
+            0,
+            1,
+            63,
+            64,
+            65,
+            128,
+            129,
+            191,
+            192,
+            255,
+            256,
+            257,
+            disk.floor(),
+            disk.last - 1,
+            disk.last,
+            disk.last + 1,
+        ] {
+            let expected: u64 = disk.db.query_row(
+                "SELECT coalesce(sum(length(data)),0) FROM log WHERE idx>?",
+                [pos],
+                |r| r.get(0),
+            )?;
+            assert_eq!(disk.pending_bytes(pos)?, expected, "pending after {pos}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn byte_marks_track_conflicts_compaction_reopen_and_snapshot() -> Result<()> {
+        let file = Fixture::new();
+        let mut disk = file.open();
+        let mut log: Vec<_> = (1..=512).map(|i| entry(i, 1)).collect();
+        disk.persist(&log, None)?;
+        verify_bytes(&disk)?;
+        // Replace entries on both sides of an exact block boundary with
+        // different encoded lengths, dropping the old uncommitted tail.
+        log.truncate(126);
+        log.extend((127..=395).map(|i| entry(i, 2)));
+        log[169].data.clear();
+        log[169].context = [super::super::CHECKPOINT, &135u64.to_be_bytes(), &[42; 32]].concat();
+        let hs = HardState {
+            term: 2,
+            vote: 1,
+            commit: 395,
+        };
+        disk.persist(&log[126..], Some(hs.clone()))?;
+        verify_bytes(&disk)?;
+        disk.apply(&log)?;
+        assert_eq!(disk.floor(), 135);
+        verify_bytes(&disk)?;
+        drop(disk);
+        let disk = file.open();
+        verify_bytes(&disk)?;
+
+        let target = Fixture::new();
+        let mut peer = target.open();
+        peer.persist(&(1..=512).map(|i| entry(i, 1)).collect::<Vec<_>>(), None)?;
+        peer.install(disk.snapshot(135, 2)?, hs.clone())?;
+        assert_eq!(peer.pending_bytes(0)?, 0);
+        peer.flush(&log[135..], Some(hs), &log[135..])?;
+        verify_bytes(&peer)
+    }
+
+    #[test]
+    fn pending_byte_scan_is_bounded_by_two_partial_blocks() -> Result<()> {
+        use rusqlite::StatementStatus::VmStep;
+        let file = Fixture::new();
+        let mut disk = file.open();
+        let mut entries: Vec<_> = (1..=8191).map(|i| entry(i, 1)).collect();
+        for e in &mut entries {
+            e.context = vec![1; (e.index % 251) as usize];
+        }
+        disk.persist(&entries, None)?;
+        verify_bytes(&disk)?;
+        let steps = |pos| -> Result<i32> {
+            disk.db.prepare_cached(BYTE_RANGE)?.reset_status(VmStep);
+            let n = disk.pending_bytes(pos)?;
+            assert!(n > 0);
+            Ok(disk.db.prepare_cached(BYTE_RANGE)?.get_status(VmStep))
+        };
+        let near = steps(8192 - 256)?;
+        let far = steps(0)?;
+        assert!(
+            near > 0 && far <= near + 10,
+            "VM steps near={near} far={far}"
+        );
+        println!("pending range SQLite VM steps: near={near} far={far}");
+        Ok(())
+    }
+
+    #[test]
     fn committed_before_apply_recovers_without_pts() {
         let file = Fixture::new();
         {
@@ -468,6 +814,9 @@ mod tests {
         drop(d);
         let d = file.open();
         assert_eq!((d.hard.commit, d.applied), (2, 1));
+        assert_eq!(d.term(d.applied).unwrap(), 1);
+        assert_eq!(d.applied_term, 1);
+        assert_eq!(d.hard.term, 2);
         assert_eq!(
             d.entries(1, 3, Some(0), GetEntriesContext::empty(false))
                 .unwrap()
@@ -529,8 +878,10 @@ mod tests {
         let target = Fixture::new();
         let mut peer = target.open();
         peer.install(s.clone(), hs.clone()).unwrap();
+        assert_eq!(peer.applied_term, 1);
         assert!(peer.install(s, hs.clone()).is_err());
         peer.flush(&entries[1..], Some(hs), &entries[1..]).unwrap();
         assert_eq!((peer.floor(), peer.applied), (1, 3));
+        assert_eq!(peer.applied_term, 2);
     }
 }

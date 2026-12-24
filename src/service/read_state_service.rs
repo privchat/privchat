@@ -170,6 +170,9 @@ impl ReadStateService {
         read_pts: u64,
         client_visible_pts: Option<u64>,
     ) -> Result<ReadPtsUpdateResult> {
+        let guard = crate::regional::order()
+            .await
+            .map_err(crate::regional::failure)?;
         // 以 privchat_channel_pts.current_pts 为 pts 的唯一权威来源（与 sync/get_channel_pts、
         // sync/submit 的分配器一致），privchat_messages 只是下游投影，允许异步落地。
         // 用投影表校验会出现 current_pts 先行、MAX(pts) 尚未落库的瞬时越界，从而误拒合法的 markRead。
@@ -219,6 +222,63 @@ impl ReadStateService {
             });
         }
 
+        let upserted = if guard.is_some() {
+            let (previous_pts, unread) = crate::regional::read_cursor::ReadCursor::advance(
+                self.pool.as_ref(),
+                reader_id,
+                channel_id,
+                effective_read_pts,
+            )
+            .await
+            .map_err(crate::regional::failure)?;
+            let last_read_pts = previous_pts.max(effective_read_pts);
+            self.channel_service
+                .mark_read_pts(&reader_id, &channel_id, last_read_pts)
+                .await?;
+            if let Some(count) = unread {
+                self.unread_count_service
+                    .set(reader_id, channel_id, count)
+                    .await
+                    .map_err(|e| {
+                        ServerError::Internal(format!("更新 unread_count cache 失败: {e}"))
+                    })?;
+            }
+            UpsertCursorResult {
+                previous_pts,
+                last_read_pts,
+                advanced: unread.is_some(),
+            }
+        } else {
+            let new_last_read_pts = self
+                .channel_service
+                .mark_read_pts(&reader_id, &channel_id, effective_read_pts)
+                .await?
+                .ok_or_else(|| ServerError::Validation("用户不在该频道".to_string()))?;
+            let upserted = upsert_channel_read_cursor_row(
+                self.pool.as_ref(),
+                reader_id,
+                channel_id,
+                new_last_read_pts,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                ServerError::Database(format!("更新 privchat_channel_read_cursor 失败: {}", e))
+            })?;
+
+            self.channel_service
+                .clear_user_channel_unread(reader_id, channel_id)
+                .await?;
+            self.unread_count_service
+                .clear_channel(reader_id, channel_id)
+                .await
+                .map_err(|e| {
+                    ServerError::Internal(format!("清理 unread_count cache 失败: {}", e))
+                })?;
+
+            upserted
+        };
+        drop(guard);
         // 因果对齐：客户端已读 effective_read_pts ⇒ 已收到 effective_read_pts。
         // 若 tracker 因 try_advance gap 落后于真实送达，这里强制对齐。
         if let Some(tracker) = &self.delivery_tracker {
@@ -229,31 +289,6 @@ impl ReadStateService {
                     .await;
             }
         }
-
-        let new_last_read_pts = self
-            .channel_service
-            .mark_read_pts(&reader_id, &channel_id, effective_read_pts)
-            .await?
-            .ok_or_else(|| ServerError::Validation("用户不在该频道".to_string()))?;
-        let upserted = upsert_channel_read_cursor_row(
-            self.pool.as_ref(),
-            reader_id,
-            channel_id,
-            new_last_read_pts,
-            None,
-        )
-        .await
-        .map_err(|e| {
-            ServerError::Database(format!("更新 privchat_channel_read_cursor 失败: {}", e))
-        })?;
-
-        self.channel_service
-            .clear_user_channel_unread(reader_id, channel_id)
-            .await?;
-        self.unread_count_service
-            .clear_channel(reader_id, channel_id)
-            .await
-            .map_err(|e| ServerError::Internal(format!("清理 unread_count cache 失败: {}", e)))?;
 
         let advanced = upserted.advanced;
         if advanced {

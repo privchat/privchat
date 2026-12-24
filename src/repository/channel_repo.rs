@@ -282,6 +282,18 @@ impl ChannelRepository for PgChannelRepository {
             (user2_id, user1_id)
         };
 
+        if crate::regional::enabled() {
+            let (id, created) = crate::regional::direct::CreateDirect::get_or_create(
+                self.pool.as_ref(), left, right, source, source_id,
+            )
+            .await
+            .map_err(|e| DatabaseError::Database(format!("regional direct channel: {e}")))?;
+            let channel = self.find_by_id(id).await?.ok_or_else(|| {
+                DatabaseError::NotFound("missing projected direct channel".to_string())
+            })?;
+            return Ok((channel, created));
+        }
+
         let mut tx = self
             .pool
             .begin()

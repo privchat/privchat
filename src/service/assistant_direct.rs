@@ -84,16 +84,17 @@ pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, b
         ));
     }
     let db = |e| ServerError::Database(format!("assistant Direct: {e}"));
-    let mut tx = pool.begin().await.map_err(db)?;
+    let mut write = crate::regional::relationship::PairWrite::begin_assistant(pool, owner, assistant).await?;
+    let tx = &mut write.tx;
     // Serialize all provisions of this assistant, not just the requested pair.
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(assistant as i64)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
     let users: Vec<(i64, i16, i16)> = sqlx::query_as(
         "SELECT user_id,user_type,status FROM privchat_users WHERE user_id IN ($1,$2) ORDER BY user_id FOR UPDATE")
-        .bind(owner as i64).bind(assistant as i64).fetch_all(&mut *tx).await.map_err(db)?;
+        .bind(owner as i64).bind(assistant as i64).fetch_all(&mut **tx).await.map_err(db)?;
     if !users.contains(&(owner as i64, 0, 0)) || !users.contains(&(assistant as i64, 3, 0)) {
         return Err(ServerError::Authorization(
             "active human owner and type3 assistant required".into(),
@@ -110,7 +111,7 @@ pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, b
          ) FOR UPDATE OF c",
     )
     .bind(assistant as i64)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await
     .map_err(db)?;
     if existing
@@ -130,7 +131,7 @@ pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, b
         .bind(row.0)
         .bind(SOURCE)
         .bind(owner.to_string())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
         row.0
@@ -140,7 +141,7 @@ pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, b
             VALUES (0,$1,$2,$3,$4,$5,$5) RETURNING channel_id")
             .bind(owner.min(assistant) as i64).bind(owner.max(assistant) as i64)
             .bind(SOURCE).bind(owner.to_string()).bind(chrono::Utc::now().timestamp_millis())
-            .fetch_one(&mut *tx).await.map_err(db)?
+            .fetch_one(&mut **tx).await.map_err(db)?
     };
     for (user, friend) in [(owner, assistant), (assistant, owner)] {
         sqlx::query("INSERT INTO privchat_friendships
@@ -151,13 +152,13 @@ pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, b
             WHERE privchat_friendships.status<>1 OR privchat_friendships.source IS DISTINCT FROM EXCLUDED.source
                 OR privchat_friendships.source_id IS DISTINCT FROM EXCLUDED.source_id")
             .bind(user as i64).bind(friend as i64).bind(SOURCE).bind(owner.to_string())
-            .bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await.map_err(db)?;
+            .bind(chrono::Utc::now().timestamp_millis()).execute(&mut **tx).await.map_err(db)?;
     }
     // Legacy blocks cannot be reintroduced through the public service. Repair only this verified pair.
     sqlx::query("DELETE FROM privchat_blacklist WHERE (user_id=$1 AND blocked_user_id=$2)
         OR (user_id=$2 AND blocked_user_id=$1)")
-        .bind(owner as i64).bind(assistant as i64).execute(&mut *tx).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
+        .bind(owner as i64).bind(assistant as i64).execute(&mut **tx).await.map_err(db)?;
+    write.commit_assistant(owner, id).await?;
     Ok((id as u64, created))
 }
 

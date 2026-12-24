@@ -3,6 +3,7 @@ import concurrent.futures
 import errno
 import itertools
 import json
+import os
 import re
 import shutil
 import socket
@@ -12,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from gate_msg_acceptance import until
+from gate_msg_acceptance import actor_sample, until
 
 
 class Link:
@@ -65,9 +66,19 @@ class Link:
 
 
 class Capacity:
-    def __init__(self, tmp, binary, sdk, env, children, targets, link, url):
+    def __init__(self, tmp, binary, sdk, env, children, targets, link, url, voters=None, leader=None, audit=None):
         self.tmp, self.sdk, self.env, self.children = tmp, sdk, env, children
         self.targets, self.link, self.url = targets, link, url
+        self.raft=bool(voters)
+        self.audit=audit
+        self.leader=leader
+        self.monitored=list(children)
+        self.leader_log="mono.log" if len(targets)==1 else "msg.log"
+        if voters:
+            assert children[0] is voters[leader]
+            self.leader_log=f"raft-{leader}.log"
+            self.monitored.extend(v for i,v in sorted(voters.items()) if i!=leader)
+            print("RSS order: coordinator, gates, other Msg nodes by ID",flush=True)
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.ctx.check_hostname = False
         self.ctx.load_verify_locations(str(tmp/"certs/server.crt"))
@@ -77,9 +88,45 @@ class Capacity:
         # Keep the OS ephemeral pool free for the SDK, database and other apps.
         self.ports = itertools.cycle(range(18000, 45000))
 
+    def raft_sample(self):
+        # Correlate latency with each projection without reading application data.
+        path=self.tmp/"metrics"/f"privchat_raft.fixture.local.{self.leader}.prom"
+        if not path.exists():
+            return {"sample_missing":True}
+        groups={}
+        sample={}
+        for line in path.read_text().splitlines():
+            match=re.fullmatch(r'privchat_raft_(\w+)\{([^}]+)\} (\d+)',line)
+            if not match: continue
+            key,labels,value=match.groups()
+            if key=="sample_timestamp_seconds":
+                sample["sample_age_s"]=round(time.time()-int(value),2)
+            elif key=="transport_refusals_total":
+                direction=re.search(r'direction="(send|receive)"',labels)
+                group=re.search(r'group="(\d+)"',labels)
+                if direction and group:
+                    groups.setdefault(group[1],{})[f"transport_{direction[1]}_refusals_total"]=int(value)
+            elif key=="transport_available_bytes":
+                direction=re.search(r'direction="(send|receive)"',labels)
+                lane=re.search(r'lane="(control|log|snapshot)"',labels)
+                if direction and lane:
+                    budgets=sample.setdefault("transport_available_bytes",{})
+                    budgets.setdefault(direction[1],{})[lane[1]]=int(value)
+            elif re.fullmatch(r"(read_index|projection_wait|proposal)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)",key):
+                group=re.search(r'group="(\d+)"',labels)
+                if group: groups.setdefault(group[1],{})[key]=int(value)
+            elif key in ("leader_id","term","pending_entries","pending_bytes","oldest_seconds","inflight_reads",
+                         "projection_failures_total","projection_deadlines_total","projection_consecutive_failures",
+                         "headroom_rejections_total","shard_refusals_total","shard_queue_refusals_total","snapshot_timeouts_total","snapshots_inflight","stall_seconds",
+                         "hot_page_bytes","journal_read_slots_used","inflight_writes","throttled","projection_warning","disk_throttled","disk_warning","disk_probe_ok","committed_index","applied_index","persisted_index"):
+                group=re.search(r'group="(\d+)"',labels)
+                if group: groups.setdefault(group[1],{})[key]=int(value)
+        sample["groups"]=groups
+        return sample
+
     def rss(self):
-        assert all(p.poll() is None for p in self.children)
-        return [int(subprocess.check_output(["ps","-o","rss=","-p",str(p.pid)])) for p in self.children]
+        assert all(p.poll() is None for p in self.monitored)
+        return [int(subprocess.check_output(["ps","-o","rss=","-p",str(p.pid)])) for p in self.monitored]
 
     def stats(self, name):
         with (self.tmp/name).open("rb") as f:
@@ -88,7 +135,7 @@ class Capacity:
         return [int(x) for x in re.findall(rb"=(\d+)", lines[-1])] if lines else []
 
     def backend(self):
-        return self.stats("mono.log" if len(self.targets)==1 else "msg.log")
+        return self.stats(self.leader_log)
 
     def connect(self, port):
         with socket.socket() as raw:
@@ -137,7 +184,16 @@ class Capacity:
             a = len(self.sockets)
             self.sockets.extend(pool.map(self.connect,
                 [self.targets[i%len(self.targets)] for i in range(a,min(a+128,count))]))
-        until(lambda: self.backend()[:1]==[count], 12)
+        try:
+            until(lambda: self.backend()[:1]==[count], 12)
+        except TimeoutError:
+            print("ramp timeout",count,"backend",self.backend(),
+                  "gates",[self.stats(f"gate-{i}.log") for i in range(len(self.children)-1)],
+                  "exit codes",[p.poll() for p in self.monitored],flush=True)
+            for i in range(len(self.children)-1):
+                log=(self.tmp/f"gate-{i}.log").read_text()
+                print("gate",i,"registrations",log.count("registered at"),flush=True)
+            raise
         print("connected", count, "ramp_s", round(time.monotonic()-started,2), "rss_KiB", self.rss(), flush=True)
 
     def connections(self, pool):
@@ -180,7 +236,10 @@ class Capacity:
         try:
             for conn in self.sockets:
                 conn.sendall(self.frame)
-            until(lambda:self.stats("gate-0.log")[1:2]==[2048], 6)
+            # Do not release the relay until the 152 rejected sessions have
+            # left Gate as well. An in-flight peak alone can precede admission
+            # of the last requests in the burst.
+            until(lambda:self.stats("gate-0.log")[:2]==[2048,2048], 6)
             with self.connect(self.targets[1]) as healthy:
                 assert self.ping(healthy)
         finally:
@@ -190,9 +249,12 @@ class Capacity:
                 return self.receive(s)
             except (EOFError, ConnectionResetError, ssl.SSLEOFError):
                 return False
-        ok = sum(pool.map(response,self.sockets))
-        print("peak=2048 responses",ok,"closed",2200-ok,flush=True)
-        assert ok == 2048
+            except socket.timeout:
+                return None
+        outcomes=list(pool.map(response,self.sockets))
+        ok, closed, expired = (outcomes.count(value) for value in (True,False,None))
+        print("peak=2048 responses",ok,"closed",closed,"timed_out",expired,flush=True)
+        assert (ok,closed,expired)==(2048,152,0)
         until(lambda:self.stats("gate-0.log")[1:]==[0,0])
         self.close()
         until(lambda:self.backend()==[0,0,0])
@@ -216,9 +278,14 @@ class Capacity:
             s.close()
         self.sockets.clear()
 
-    def run(self, kind, seconds, groups):
+    def run(self, kind, seconds, groups, group_rounds=10, verify=None):
+        latency_errors = []
         if kind in ("connections", "link"):
             self.frame = bytes.fromhex(subprocess.check_output([self.encoder], text=True))
+        if kind=="soak": print("soak_seconds", seconds, "raft", int(self.raft), flush=True)
+        if kind=="soak" and self.raft:
+            assert self.audit is not None
+            print("raft_batch_audit v1",flush=True)
         print(kind, "listeners",len(self.targets),"initial_rss_KiB",self.rss(),flush=True)
         try:
             with concurrent.futures.ThreadPoolExecutor(32) as pool:
@@ -227,11 +294,36 @@ class Capacity:
                 elif kind == "link":
                     self.pressure(pool)
                 else:
-                    jobs = [pool.submit(self.groups, seconds if kind=="soak" else 0, j)
+                    jobs = [pool.submit(self.groups, seconds if kind=="soak" else 0, j, group_rounds)
                             for j in range(groups)]
+                    concurrent.futures.wait(jobs)
+                    failures = [(i, job.exception()) for i, job in enumerate(jobs) if job.exception()]
+                    if failures:
+                        for i, error in failures:
+                            print("group failed", i, type(error).__name__, flush=True)
+                        raise failures[0][1]
                     results = [job.result() for job in jobs]
+                    # Preserve correctness evidence even if a completed group
+                    # missed its latency objective. Never retry or drop samples.
+                    latency_errors = [
+                        f"group {worker} P99 {result[3]:.3f} ms exceeds limit"
+                        for worker, result in enumerate(results) if result[3] >= 1000
+                    ]
+                    for error in latency_errors:
+                        print("capacity failed",error,flush=True)
                     elapsed = max(x[1] for x in results) - min(x[0] for x in results)
                     print("groups",groups,"verified messages/s",round(sum(x[2] for x in results)/elapsed,2))
+        except Exception:
+            # Preserve only aggregate counters before tearing down the isolated stack.
+            print("capacity failure",kind,"load",os.getloadavg(),"sockets",len(self.sockets),
+                  "exits",[p.poll() for p in self.monitored],"backend",self.backend(),flush=True)
+            for i in range(len(self.children)-1):
+                name=f"gate-{i}.log"
+                with (self.tmp/name).open("rb") as log:
+                    registrations=sum(b"registered at" in line for line in log)
+                print("gate",i,"registrations",registrations,"drain",self.stats(name),flush=True)
+            if self.raft: print("raft",self.raft_sample(),flush=True)
+            raise
         finally:
             self.close()
         time.sleep(2)
@@ -239,19 +331,24 @@ class Capacity:
         for i in range(len(self.children)-1):
             until(lambda:self.stats(f"gate-{i}.log")==[0,0,0],30)
         print("PASS drained rss_KiB",self.rss(),flush=True)
+        if verify is not None:
+            verify()
+        if latency_errors:
+            raise AssertionError(", ".join(latency_errors))
 
-    def groups(self, seconds, worker):
-        rounds = (seconds+59)//60+1 if seconds else 10
+    def groups(self, seconds, worker, group_rounds):
+        rounds = (seconds+59)//60+1 if seconds else group_rounds
         d = self.tmp/f"group-{worker}"
         d.mkdir()
         log = self.tmp/f"driver-{worker}.log"
         env = {**self.env, "PRIVCHAT_HOST":"127.0.0.1", "PRIVCHAT_PHASES":"phase1",
-               "PRIVCHAT_GROUP_DIR":str(d), "PRIVCHAT_GROUP_ROUNDS":str(rounds)}
+               "PRIVCHAT_RPC_TIMING":"1", "PRIVCHAT_GROUP_DIR":str(d), "PRIVCHAT_GROUP_ROUNDS":str(rounds)}
         if seconds:
             env["PRIVCHAT_GROUP_SOAK"] = "1"
         samples = []
         delay = []
         last = None
+        log_offset = 0
         started = time.monotonic()
         with log.open("w") as stream, subprocess.Popen([self.sdk], cwd=self.tmp,env=env,
                 stdout=stream,stderr=stream) as driver:
@@ -262,7 +359,19 @@ class Capacity:
                         if not marker.exists() and driver.poll() is not None:
                             raise RuntimeError(log.read_text()[-900:])
                         return marker.exists()
-                    until(done,180)
+                    try:
+                        until(done,180)
+                    except (TimeoutError, RuntimeError):
+                        # Preserve only numeric progress and fixed fixture labels.
+                        # The temporary driver directory is deleted during teardown.
+                        with log.open("rb") as f:
+                            f.seek(max(0, f.seek(0, 2)-65536))
+                            progress = re.findall(
+                                rb"^soak batch=%d (?:stage=submit|sender=(?:alice|bob|charlie|member3) acks=\d+|reader=\d+ stage=verify)$" % i,
+                                f.read(), re.MULTILINE)
+                        print("capacity timeout or exit", worker, i+1, "load", os.getloadavg(),
+                              "exit", driver.poll(), "progress", [p.decode() for p in progress[-29:]], flush=True)
+                        raise
                     channel,submit_ms,verify_ms,rows = json.loads(marker.read_text())
                     if i==0:
                         first = time.monotonic()-verify_ms/1000
@@ -280,31 +389,57 @@ class Capacity:
                         ORDER BY c.pts"""
                     got = subprocess.check_output(["psql","-XAt",self.url,"-c",query],env=self.env,
                                                   cwd=d,text=True,timeout=15).splitlines()
-                    assert got == [f"{mid}|{pts}" for mid,pts,_ in rows]
+                    assert got == [f"{mid}|{pts}" for mid,pts,*_ in rows]
                     lat = sorted(r[2]/1000 for r in rows)
                     delay.extend(lat)
                     rss = self.rss()
                     samples.append(rss)
-                    print(json.dumps(dict(worker=worker,round=i+1,ts=time.time(),submit_ms=submit_ms,
+                    extra={"load_1m":round(os.getloadavg()[0],2)}
+                    # Keep diagnostics bounded; a noisy SDK log must not inflate
+                    # process memory. Missing samples are visible via count.
+                    actor,log_offset=actor_sample(log,log_offset)
+                    extra.update(actor)
+                    if all(len(row)==5 for row in rows):
+                        for field,idx in [("get_pts",3),("submit_rpc",4)]:
+                            durations=sorted(row[idx]/1000 for row in rows)
+                            extra[field+"_p99_ms"]=durations[98]
+                            extra[field+"_max_ms"]=durations[-1]
+                        slow=max(rows,key=lambda row:row[2])
+                        extra["slowest_ms"]=[slow[idx]/1000 for idx in (2,3,4)]
+                    if seconds:
+                        extra["driver_rss_kib"]=int(subprocess.run(
+                            ["ps","-o","rss=","-p",str(driver.pid)],capture_output=True,
+                            text=True).stdout.strip() or 0)
+                    if self.raft:
+                        if seconds:
+                            extra["raft_audit"],extra["projection_sample"]=self.audit(self.raft_sample)
+                        else:
+                            extra["projection_sample"]=self.raft_sample()
+                        extra["raft_journal_bytes"]=sum(f.stat().st_size for f in self.tmp.glob("node-*/**/raft.sqlite*") if f.is_file())
+                        extra["raft_segments"]=sum(1 for _ in (self.tmp/"archive").glob("*.raft"))
+                    print(json.dumps(dict(**extra, worker=worker,round=i+1,ts=time.time(),submit_ms=submit_ms,
                         verified_ms=verify_ms,p99_ms=lat[98],rss_kib=rss,
                         disk_free_gib=shutil.disk_usage(d).free>>30)),flush=True)
                     if shutil.disk_usage(d).free < 20<<30 or sum(rss)>8*1024*1024:
                         raise RuntimeError("local resource safety stop")
                     marker.unlink()
-                assert driver.wait(timeout=60)==0
+                delay.sort()
+                p50,p95,p99 = [delay[len(delay)*p//100-1] for p in (50,95,99)]
+                print("group",len(delay),"verified receiver rows",len(delay)*8,
+                      "p50/p95/p99_ms",p50,p95,p99,"worker",worker,flush=True)
+                status = driver.wait(timeout=60)
+                if status:
+                    print("group driver exit",worker,status,flush=True)
+                    raise RuntimeError(f"group {worker} driver exit {status}")
             finally:
                 if driver.poll() is None:
                     driver.kill()
         if seconds:
             assert time.monotonic()-started >= seconds
-        delay.sort()
-        print("group",len(delay),"verified receiver rows",len(delay)*8,
-              "p50/p95/p99_ms",*[delay[len(delay)*p//100-1] for p in (50,95,99)],flush=True)
-        assert delay[len(delay)*99//100-1]<1000
         if seconds>=86400:
             import statistics
             for series in zip(*samples):
                 growth = statistics.median(series[-60:])-statistics.median(series[60:120])
                 print("RSS growth after warmup KiB",growth,flush=True)
                 assert growth < 256*1024
-        return first, end, len(delay)
+        return first, end, len(delay), p99

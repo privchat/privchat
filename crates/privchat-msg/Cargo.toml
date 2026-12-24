@@ -13,6 +13,7 @@ prost = "0.11"
 slog = "2"
 rusqlite = {version="0.32",features=["bundled"]}
 fs2 = "0.4"
+futures = "0.3"
 async-trait = "0.1"
 bytes = "1"
 msgtrans = {path="../../../msgtrans/crates/msgtrans"}

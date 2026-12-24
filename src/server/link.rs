@@ -315,7 +315,20 @@ impl Ingress {
                 info.peer_addr = o.peer;
             }
         }
-        crate::regional::barrier().await?;
+        // The session binding above still applies to heartbeats. A Pong only
+        // reports liveness, never a business read position or a write ACK.
+        // These exact routes establish their own quorum view before authorization.
+        let own_view = crate::regional::enabled()
+            && p.biz_type() == super::MessageType::RpcRequest as u8
+            && privchat_protocol::decode_message::<privchat_protocol::RpcRequest>(p.payload())
+                .is_ok_and(|request| {
+                    request.route == privchat_protocol::rpc::routes::sync::GET_DIFFERENCE
+                        || request.route == privchat_protocol::rpc::routes::sync::GET_CHANNEL_PTS
+                        || request.route == privchat_protocol::rpc::routes::sync::BATCH_GET_CHANNEL_PTS
+                });
+        if !own_view && p.biz_type() != super::MessageType::PingRequest as u8 {
+            crate::regional::barrier().await?;
+        }
         self.backend
             .handle_inbound(id, p.biz_type(), p.payload().clone(), reply)
             .await;

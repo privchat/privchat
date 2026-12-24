@@ -1,16 +1,49 @@
 //! Optional native regional consensus. Only the standalone Msg binary installs
 //! an authority. The ordinary server and Gate do not link a Raft implementation.
+pub(crate) mod account;
+pub(crate) mod application;
+pub mod create_group;
+pub(crate) mod device;
+pub mod direct;
+pub(crate) mod login;
+pub(crate) mod membership;
+pub(crate) mod profile;
+pub(crate) mod push;
+pub mod read_cursor;
+pub(crate) mod refresh;
+pub mod relationship;
+mod send_policy;
 use anyhow::{ensure, Context, Result};
+pub(crate) use send_policy::DeviceFence;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
+// A page may contain only a prefix of the journal. The high watermark
+// belongs to the quorum view, never to the last row returned to this caller.
+pub struct DifferenceTail {
+    pub target: u64,
+    pub commits: Vec<Value>,
+    pub reservation: tokio::sync::OwnedSemaphorePermit,
+}
+
 #[async_trait::async_trait]
 pub trait Authority: Send + Sync {
     async fn replicate(&self, data: Vec<u8>) -> Result<()>;
     async fn barrier(&self) -> Result<()>;
+    // Implementations with a durable proposal index can wait directly on that
+    // group. Test and alternate authorities can use the full barrier.
+    async fn replicate_projected(&self, data: Vec<u8>) -> Result<()> {
+        self.replicate(data).await?;
+        self.barrier().await
+    }
+    async fn difference_tail(&self, channel: u64, after: u64) -> Result<Option<DifferenceTail>> {
+        let _ = (channel, after);
+        self.barrier().await?;
+        Ok(None)
+    }
 }
 
 static ACTIVE: OnceLock<Arc<dyn Authority>> = OnceLock::new();
@@ -25,6 +58,59 @@ pub fn install(a: Arc<dyn Authority>) -> Result<()> {
 pub fn enabled() -> bool {
     ACTIVE.get().is_some()
 }
+/// Only a definitive refusal before Raft may carry this error. A lost
+/// receipt cannot be interpreted as proof that the command was rejected.
+#[derive(Debug, thiserror::Error)]
+#[error("proposal rejected before Raft: {0}")]
+pub struct AdmissionRejected(pub &'static str);
+
+/// The proposal crossed the admission boundary. A timeout or missing reply
+/// says nothing about commitment. Only a durable claim permits safe retry.
+#[derive(Debug, thiserror::Error)]
+#[error("unconfirmed proposal: outcome unknown")]
+pub struct ProposalUnconfirmed;
+
+fn message_proposal_failure(e: anyhow::Error, keyed: bool) -> crate::error::ServerError {
+    if keyed && e.is::<ProposalUnconfirmed>() {
+        return crate::error::ServerError::ServiceUnavailable(
+            "message outcome unknown; retry with the original idempotency key".into(),
+        );
+    }
+    proposal_failure(e)
+}
+
+#[test]
+fn retry_unconfirmed_message_only_with_durable_claim() {
+    use crate::error::ServerError;
+    assert!(matches!(
+        message_proposal_failure(
+            anyhow::Error::new(ProposalUnconfirmed).context("send"),
+            true
+        ),
+        ServerError::ServiceUnavailable(_)
+    ));
+    assert!(matches!(
+        message_proposal_failure(ProposalUnconfirmed.into(), false),
+        ServerError::Database(_)
+    ));
+    assert!(matches!(
+        message_proposal_failure(AdmissionRejected("pressure").into(), false),
+        ServerError::ServiceUnavailable(_)
+    ));
+    assert!(matches!(
+        message_proposal_failure(anyhow::anyhow!("other failure"), true),
+        ServerError::Database(_)
+    ));
+}
+
+pub(crate) fn proposal_failure(e: anyhow::Error) -> crate::error::ServerError {
+    if e.is::<AdmissionRejected>() {
+        crate::error::ServerError::ServiceUnavailable(e.to_string())
+    } else {
+        failure(e)
+    }
+}
+
 pub fn failure(e: impl std::fmt::Display) -> crate::error::ServerError {
     crate::error::ServerError::Database(format!("regional commit unavailable: {e}"))
 }
@@ -34,11 +120,31 @@ pub async fn barrier() -> Result<()> {
     }
     Ok(())
 }
+/// Batch heads require one quorum vector and one SQL snapshot across groups.
+pub(crate) async fn projected_view() -> Result<RwLockReadGuard<'static, ()>> {
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.read()).await?;
+    barrier().await?;
+    Ok(guard)
+}
+// Keep membership and complex operations stable through authorization and page construction.
+pub(crate) async fn difference_view(
+    channel: u64,
+    after: u64,
+) -> Result<(Option<RwLockReadGuard<'static, ()>>, Option<DifferenceTail>)> {
+    let Some(authority) = ACTIVE.get() else {
+        return Ok((None, None));
+    };
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.read()).await?;
+    let tail = authority.difference_tail(channel, after).await?;
+    Ok((Some(guard), tail))
+}
 pub(crate) async fn order() -> Result<Option<tokio::sync::RwLockWriteGuard<'static, ()>>> {
     if !enabled() {
         return Ok(None);
     }
-    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.write()).await?;
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.write())
+        .await
+        .context("regional write lock timed out")?;
     barrier().await?;
     Ok(Some(guard))
 }
@@ -85,11 +191,29 @@ async fn message_order(r: &AtomicMessageCommitRequest) -> Result<MessageGuards> 
 #[derive(Serialize, Deserialize)]
 pub enum Image {
     V1(Box<Event>),
+    ReadCursor(read_cursor::ReadCursor),
+    CreateGroup(Box<create_group::CreateGroup>),
+    GroupProfile(Box<profile::GroupProfile>),
+    Push(Box<push::Push>),
+    Account(Box<account::Account>),
+    Refresh(Box<refresh::Refresh>),
+    LoginAudit(login::LoginAudit),
+    Device(Box<device::DeviceChange>),
+    Relationship(Box<relationship::Relationship>),
+    CreateDirect(direct::CreateDirect),
+    Membership(membership::Membership),
     Mute {
         channel: i64,
         user: i64,
         until: Option<i64>,
         ts: i64,
+    },
+    // A business refusal belongs to the same partition as the send, even
+    // though it has no timeline position. Rejected remains the legacy no-op.
+    SendDenied {
+        channel: i64,
+        sender: i64,
+        membership_version: i64,
     },
     Rejected,
 }
@@ -106,13 +230,106 @@ pub struct Event {
     pub rename: Option<(String, Option<String>, i64)>,
 }
 impl Image {
+    /// Called only by the regional projector, before cascading deletes.
+    /// The slot cursor and its retired IDs must commit atomically.
+    pub async fn record_retired_ids(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        slot: i16,
+    ) -> Result<()> {
+        let (channel, group, member, entity, device) = match self {
+            Self::Membership(m) => {
+                let Some(v) = m.retired_versions(tx).await? else {
+                    return Ok(());
+                };
+                (m.channel, v.group, v.member, v.entity, 0)
+            }
+            Self::Push(command) => match command.as_ref() {
+                push::Push::Device {
+                    previous: Some((id, _)),
+                    next: None,
+                    ..
+                } => (0, 0, 0, 0, *id),
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let updated = sqlx::query(
+            "UPDATE public.privchat_raft_retired SET
+                channel_id=GREATEST(channel_id,$2),
+                group_version=GREATEST(group_version,$3),
+                member_version=GREATEST(member_version,$4),
+                entity_version=GREATEST(entity_version,$5),
+                device_id=GREATEST(device_id,$6)
+             WHERE slot=$1",
+        )
+        .bind(slot)
+        .bind(channel)
+        .bind(group)
+        .bind(member)
+        .bind(entity)
+        .bind(device)
+        .execute(&mut **tx)
+        .await?;
+        ensure!(
+            updated.rows_affected() == 1,
+            "missing retired sequence floors"
+        );
+        Ok(())
+    }
+
     pub fn position(&self) -> Option<(i64, i64)> {
         match self {
+            Self::GroupProfile(p) => p.position(),
             Self::V1(e) => Some((e.commit["channel_id"].as_i64()?, e.commit["pts"].as_i64()?)),
             _ => None,
         }
     }
     pub fn validate(&self) -> Result<()> {
+        if let Self::GroupProfile(p) = self {
+            return p.validate();
+        }
+        if let Self::Push(p) = self {
+            return p.validate();
+        }
+        if let Self::Refresh(r) = self {
+            return r.validate();
+        }
+        if let Self::LoginAudit(log) = self {
+            return log.validate();
+        }
+        if let Self::Device(d) = self {
+            return d.validate();
+        }
+        if let Self::Account(a) = self {
+            return a.validate();
+        }
+        if let Self::Relationship(r) = self {
+            return r.validate();
+        }
+        if let Self::CreateDirect(direct) = self {
+            return direct.validate();
+        }
+        if let Self::CreateGroup(group) = self {
+            return group.validate();
+        }
+        if let Self::ReadCursor(change) = self {
+            return change.validate();
+        }
+        if let Self::SendDenied {
+            channel,
+            sender,
+            membership_version,
+        } = self
+        {
+            ensure!(
+                *channel > 0 && *sender > 0 && *membership_version >= 0,
+                "invalid send refusal"
+            );
+        }
+        if let Self::Membership(change) = self {
+            return change.validate();
+        }
         if let Self::V1(e) = self {
             let (ch, pts) = self.position().context("missing timeline identity")?;
             ensure!(
@@ -160,6 +377,14 @@ impl Image {
         }
         Ok(())
     }
+    pub(crate) async fn submit_projected(&self) -> Result<()> {
+        self.validate()?;
+        ACTIVE
+            .get()
+            .context("no authority")?
+            .replicate_projected(serde_json::to_vec(self)?)
+            .await
+    }
     pub(crate) async fn submit(&self) -> Result<()> {
         self.validate()?;
         ACTIVE
@@ -171,7 +396,18 @@ impl Image {
     pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         self.validate()?;
         match self {
-            Self::Rejected => Ok(()),
+            Self::SendDenied { .. } | Self::Rejected => Ok(()),
+            Self::Membership(change) => change.persist(tx).await,
+            Self::GroupProfile(p) => p.persist(tx).await,
+            Self::Push(p) => p.persist(tx).await,
+            Self::Account(a) => a.persist(tx).await,
+            Self::Refresh(r) => r.persist(tx).await,
+            Self::LoginAudit(log) => log.persist(tx).await,
+            Self::Device(d) => d.persist(tx).await,
+            Self::Relationship(r) => r.persist(tx).await,
+            Self::CreateDirect(direct) => direct.persist(tx).await,
+            Self::CreateGroup(group) => group.persist(tx).await,
+            Self::ReadCursor(change) => change.persist(tx).await,
             Self::Mute {
                 channel,
                 user,
@@ -276,10 +512,11 @@ impl Event {
                 ensure!(changed.rows_affected() == 1, "attachment ownership changed");
                 insert!("privchat_message_file_refs", f);
             }
-            sqlx::query(crate::repository::message_repo::ADVANCE_CHANNEL_MESSAGE_HEAD_SQL)
+            sqlx::query(crate::repository::message_repo::PROJECT_CHANNEL_MESSAGE_HEAD_SQL)
                 .bind(ch)
                 .bind(pts)
                 .bind(mid)
+                .bind(m["created_at"].as_i64().context("missing message time")?)
                 .execute(&mut **tx)
                 .await?;
         }
@@ -317,12 +554,129 @@ use privchat_protocol::{
 };
 use serde_json::json;
 
+// Recheck after acquiring the ordering guards. The RPC may have passed
+// authorization just before a policy change or member demotion.
+async fn group_post_allowed(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    sender: i64,
+    now: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT g.status=0 AND COALESCE(m.mute_until,0)<=$3
+            AND (m.role IN (0,1) OR (m.role=2 AND NOT g.all_muted AND g.allow_member_post))
+            AND COALESCE(m.permissions->>'can_send_message','true')='true'
+         FROM privchat_groups g JOIN privchat_group_members m ON m.group_id=g.group_id
+         WHERE g.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF g,m",
+    )
+    .bind(channel)
+    .bind(sender)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(false))
+}
+
+/// Order permission refusals with grants and revocations. Only authenticated
+/// group members reach this path. A stale cache refusal is retriable.
+pub(crate) async fn confirm_group_refusal(
+    pool: &sqlx::PgPool,
+    channel: u64,
+    sender: u64,
+) -> Result<()> {
+    let _guards = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let shared = ORDER.read().await;
+        let channel_lock = CHANNELS[channel as usize % CHANNELS.len()].lock().await;
+        (shared, channel_lock)
+    })
+    .await?;
+    barrier().await?;
+    let (channel, sender) = (i64::try_from(channel)?, i64::try_from(sender)?);
+    let mut tx = pool.begin().await?;
+    let membership_version = sqlx::query_scalar::<_, i64>(
+        "SELECT c.membership_version FROM privchat_channels c JOIN privchat_group_members m
+         ON m.group_id=c.channel_id WHERE c.channel_id=$1 AND c.channel_type=1
+         AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF c,m",
+    )
+    .bind(channel)
+    .bind(sender)
+    .fetch_one(&mut *tx)
+    .await?;
+    ensure!(
+        !group_post_allowed(
+            &mut tx,
+            channel,
+            sender,
+            chrono::Utc::now().timestamp_millis()
+        )
+        .await?,
+        "stale group refusal"
+    );
+    tx.rollback().await?;
+    Image::SendDenied {
+        channel,
+        sender,
+        membership_version,
+    }
+    .submit()
+    .await
+}
+
+/// Both proposal paths hold ORDER until the apply receipt.
+pub(crate) async fn authorize_proposal<'db>(
+    mut tx: Transaction<'db, Postgres>,
+    ch: i64,
+    sender_id: u64,
+    wire_type: u8,
+    fence: Option<DeviceFence<'_>>,
+) -> crate::error::Result<(Transaction<'db, Postgres>, i16, i64, Vec<i64>)> {
+    if let Some(fence) = fence {
+        fence.check(&mut tx, sender_id).await?;
+    }
+    let (ty,version,a,b):(i16,i64,Option<i64>,Option<i64>)=sqlx::query_as(
+            "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE")
+            .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
+    if crate::model::channel::ChannelType::from_wire_u8(wire_type).map(|t| t.to_i16()) != Some(ty) {
+        return Err(failure("channel type mismatch"));
+    }
+    let mut recipients:Vec<i64>=match ty {
+            0=>[a,b].into_iter().flatten().collect(),
+            1=>sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
+                .bind(ch).fetch_all(&mut *tx).await.map_err(failure)?,
+            _=>sqlx::query_scalar("SELECT user_id FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
+                .bind(ch).fetch_all(&mut *tx).await.map_err(failure)?,
+        };
+    recipients.dedup();
+    if !crate::config::is_system_user(sender_id) {
+        let sender = sender_id as i64;
+        if !send_policy::allowed(&mut tx, ch, sender, ty, &recipients)
+            .await
+            .map_err(failure)?
+        {
+            drop(tx);
+            Image::SendDenied {
+                channel: ch,
+                sender,
+                membership_version: version,
+            }
+            .submit()
+            .await
+            .map_err(failure)?;
+            return Err(crate::error::ServerError::Validation(
+                "sender not allowed".into(),
+            ));
+        }
+    }
+    Ok((tx, ty, version, recipients))
+}
+
 impl PgMessageRepository {
     // Caller holds ORDER through the apply receipt. No business INSERT/UPDATE
     // on the proposal path. Sequence allocation may leave unused event IDs.
     pub(crate) async fn propose_message(
         &self,
         r: AtomicMessageCommitRequest,
+        fence: Option<DeviceFence<'_>>,
     ) -> crate::error::Result<AtomicMessageCommitResult> {
         let _guards = message_order(&r).await.map_err(failure)?;
         let mut m = r.message;
@@ -337,6 +691,9 @@ impl PgMessageRepository {
             _ => None,
         };
         if let Some(message) = duplicate {
+            if let Some(fence) = fence {
+                fence.check_receipt(self.pool(), m.sender_id).await?;
+            }
             if message.channel_id != m.channel_id || message.sender_id != m.sender_id {
                 return Err(crate::error::ServerError::Validation(
                     "client claim belongs to another timeline".into(),
@@ -359,37 +716,11 @@ impl PgMessageRepository {
             .to_legacy_commit(m.channel_id, r.channel_type as u8)
             .map_err(failure)?;
         let canonical = r.event.encode_fb().map_err(failure)?;
-        let mut tx = self.pool().begin().await.map_err(failure)?;
+        let tx = self.pool().begin().await.map_err(failure)?;
         let ch = m.channel_id as i64;
-        let (ty,version,a,b):(i16,i64,Option<i64>,Option<i64>)=sqlx::query_as(
-            "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE")
-            .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
-        if crate::model::channel::ChannelType::from_wire_u8(r.channel_type as u8)
-            .map(|t| t.to_i16())
-            != Some(ty)
-        {
-            return Err(failure("channel type mismatch"));
-        }
+        let (mut tx, ty, version, recipients) =
+            authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence).await?;
         let now = chrono::Utc::now().timestamp_millis();
-        let mut recipients:Vec<i64>=match ty {
-            0=>[a,b].into_iter().flatten().collect(),
-            1=>sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
-                .bind(ch).fetch_all(&mut *tx).await.map_err(failure)?,
-            _=>sqlx::query_scalar("SELECT user_id FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
-                .bind(ch).fetch_all(&mut *tx).await.map_err(failure)?,
-        };
-        recipients.dedup();
-        if !crate::config::is_system_user(m.sender_id) {
-            let sender = m.sender_id as i64;
-            if !recipients.contains(&sender) || (ty==1 && !sqlx::query_scalar::<_,bool>(
-                "SELECT g.status=0 AND COALESCE(m.mute_until,0)<=$3 AND (NOT g.all_muted OR m.role IN (0,1))
-                FROM privchat_groups g JOIN privchat_group_members m ON m.group_id=g.group_id
-                WHERE g.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF g")
-                .bind(ch).bind(sender).bind(now).fetch_one(&mut *tx).await.map_err(failure)?){
-                Image::Rejected.submit().await.map_err(failure)?;
-                return Err(crate::error::ServerError::Validation("sender not allowed".into()))
-            }
-        }
         let (pts,id):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1),0)+1,nextval('privchat_commit_log_id_seq')")
             .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
         m.pts = Some(pts);
@@ -426,6 +757,7 @@ impl PgMessageRepository {
         let dedup = r
             .dedup_key
             .map(|key| json!({"dedup_key":key,"message_id":mid,"created_at":now}));
+        let keyed = registry.is_some() || dedup.is_some();
         let outbox = json!({"event_id":id,"channel_id":ch,"channel_type":ty,"pts":pts,"sender_id":sender,
             "event_kind":1,"membership_version":version,"status":0,"created_at":now});
         Image::V1(Box::new(Event {
@@ -441,7 +773,7 @@ impl PgMessageRepository {
         }))
         .submit()
         .await
-        .map_err(failure)?;
+        .map_err(|e| message_proposal_failure(e, keyed))?;
         drop(tx);
         Ok(AtomicMessageCommitResult {
             message: m,

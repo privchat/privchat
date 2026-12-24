@@ -82,6 +82,9 @@ pub async fn handle(
                 Ok(Some(t)) if helpers::is_unreachable_user_type(t) => {
                     unreachable_members.insert(uid);
                 }
+                Ok(None) if crate::regional::enabled() => {
+                    unreachable_members.insert(uid);
+                }
                 Ok(_) => {}
                 Err(e) => {
                     tracing::error!("校验 initial_members user_type 失败 uid={}: {}", uid, e);
@@ -136,6 +139,16 @@ pub async fn handle(
             // ✨ 创建数据库会话（channel_service 会在内部创建群组记录）
             use crate::model::channel::{ChannelType, CreateChannelRequest};
 
+            let mut seen = std::collections::HashSet::new();
+            let initial_members: Vec<u64> = request
+                .member_ids
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+                .filter(|uid| *uid != creator_id && seen.insert(*uid))
+                .collect();
+
             let create_request = CreateChannelRequest {
                 channel_type: ChannelType::Group,
                 name: Some(name.to_string()),
@@ -144,7 +157,15 @@ pub async fn handle(
                 } else {
                     Some(description.to_string())
                 },
-                member_ids: vec![], // 初始成员只有创建者，已在 Channel::new_group 中添加
+                member_ids: if crate::regional::enabled() {
+                    initial_members
+                        .iter()
+                        .copied()
+                        .filter(|uid| !unreachable_members.contains(uid))
+                        .collect()
+                } else {
+                    vec![]
+                },
                 is_public: Some(false),
                 max_members: None,
             };
@@ -194,15 +215,6 @@ pub async fn handle(
                     // 把请求中的初始成员（除创建者自己外）逐个加进群——一次性批量加，
                     // 完成后发**一条**邀请系统消息（参考微信：无"X 创建了群聊"提示，直接
                     // "X 邀请 Y、Z 加入了群聊"）。
-                    let initial_members: Vec<u64> = request
-                        .member_ids
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .iter()
-                        .copied()
-                        .filter(|uid| *uid != creator_id)
-                        .collect();
-
                     // 🔴 谁真的进群了，要以写入结果为准，不能以请求为准。
                     //
                     // 这两次写入任何一次失败，这个人就没有进群（第二次失败时他还会卡在
@@ -218,6 +230,10 @@ pub async fn handle(
                     for &uid in &initial_members {
                         if unreachable_members.contains(&uid) {
                             failed_members.push(uid);
+                            continue;
+                        }
+                        if crate::regional::enabled() {
+                            joined_members.push(uid);
                             continue;
                         }
                         let participant = services

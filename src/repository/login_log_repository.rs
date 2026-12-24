@@ -139,6 +139,17 @@ impl LoginLogRepository {
 
     /// 创建登录日志
     pub async fn create(&self, req: CreateLoginLogRequest) -> Result<LoginLog> {
+        Ok(self.create_once(req).await?.0)
+    }
+
+    pub(crate) async fn create_once(&self, req: CreateLoginLogRequest) -> Result<(LoginLog, bool)> {
+        if crate::regional::enabled() {
+            let result = crate::regional::login::create(&self.db_pool, req).await?;
+            self.token_logged_cache
+                .insert(result.0.token_jti.clone(), true)
+                .await;
+            return Ok(result);
+        }
         let risk_factors_json = req
             .risk_factors
             .as_ref()
@@ -199,7 +210,7 @@ impl LoginLogRepository {
             .insert(record.token_jti.clone(), true)
             .await;
 
-        Ok(record)
+        Ok((record, true))
     }
 
     /// 同一 user × device 是否已经登录过其他 token（用于判定是否首次设备登录）。
@@ -429,6 +440,9 @@ impl LoginLogRepository {
         method: &str,
         sent_at: i64,
     ) -> Result<()> {
+        if crate::regional::enabled() {
+            return crate::regional::login::notify(&self.db_pool, log_id, method, sent_at).await;
+        }
         sqlx::query!(
             r#"
             UPDATE privchat_login_logs

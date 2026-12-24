@@ -20,6 +20,7 @@
 //! 表结构见 `migrations/012_group_join_requests.sql`。
 
 use crate::error::{Result, ServerError};
+use crate::regional::{self, application::Application};
 use crate::service::approval_service::{JoinMethod, JoinRequest, JoinRequestStatus};
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -106,8 +107,59 @@ impl ApprovalRepository {
         Self { pool }
     }
 
+    pub(crate) async fn regional_create(&self, req: &JoinRequest) -> Result<JoinRequest> {
+        let _guard = regional::order().await.map_err(regional::failure)?;
+        if let JoinMethod::QRCode { qr_code_id } = &req.method {
+            let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups WHERE group_id=$1 AND status=0 AND join_policy=1 AND qr_key=$2)")
+                .bind(req.group_id as i64).bind(qr_code_id).fetch_one(self.pool.as_ref()).await.map_err(regional::failure)?;
+            if !current {
+                return Err(ServerError::Validation("群二维码或策略已变更".into()));
+            }
+        }
+        let now = Utc::now();
+        if req.expires_at.is_some_and(|end| end < now) {
+            return Err(ServerError::Validation("入群申请已过期".into()));
+        }
+        if let Some(row)=sqlx::query_as::<_,JoinRequestRow>(
+            "SELECT * FROM privchat_group_join_requests WHERE group_id=$1 AND user_id=$2 AND status=0")
+            .bind(req.group_id as i64).bind(req.user_id as i64).fetch_optional(self.pool.as_ref()).await.map_err(regional::failure)? {
+            let existing=JoinRequest::from(row);
+            if existing.expires_at.is_none_or(|end|end>=now) { return Ok(existing); }
+            Application::Expire{ request:existing.request_id, at:now }
+                .commit(&self.pool,req.group_id,req.user_id).await.map_err(regional::failure)?;
+        }
+        Application::Create(Box::new(req.clone()))
+            .commit(&self.pool, req.group_id, req.user_id)
+            .await
+            .map_err(regional::failure)?;
+        Ok(req.clone())
+    }
+
+    pub(crate) async fn user_history(&self, user: u64) -> Result<Vec<JoinRequest>> {
+        let rows = sqlx::query_as::<_, JoinRequestRow>(
+            "SELECT * FROM privchat_group_join_requests WHERE user_id=$1 ORDER BY created_at DESC",
+        )
+        .bind(user as i64)
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(regional::failure)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    pub(crate) async fn expired_ids(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT request_id FROM privchat_group_join_requests WHERE status=0 AND expires_at<$1 ORDER BY expires_at LIMIT 128")
+            .bind(now).fetch_all(self.pool.as_ref()).await.map_err(regional::failure)
+    }
+
     /// 插入一条新申请（创建时 status=Pending）。
     pub async fn insert(&self, req: &JoinRequest) -> Result<()> {
+        if regional::enabled() {
+            let actual = self.regional_create(req).await?;
+            if actual.request_id != req.request_id {
+                return Err(ServerError::Validation("pending request exists".into()));
+            }
+            return Ok(());
+        }
         let (method_type, method_ref) = method_to_columns(&req.method);
         sqlx::query(
             r#"
@@ -145,6 +197,23 @@ impl ApprovalRepository {
         reject_reason: Option<&str>,
         updated_at: DateTime<Utc>,
     ) -> Result<()> {
+        if regional::enabled() {
+            if !self
+                .update_status_cas_pending(
+                    request_id,
+                    status,
+                    handler_id,
+                    reject_reason,
+                    updated_at,
+                )
+                .await?
+            {
+                return Err(ServerError::Validation(
+                    "request is no longer pending".into(),
+                ));
+            }
+            return Ok(());
+        }
         sqlx::query(
             r#"
             UPDATE privchat_group_join_requests
@@ -173,6 +242,36 @@ impl ApprovalRepository {
         reject_reason: Option<&str>,
         updated_at: DateTime<Utc>,
     ) -> Result<bool> {
+        if regional::enabled() {
+            let _guard = regional::order().await.map_err(regional::failure)?;
+            let Some(current) = self.get(request_id).await? else {
+                return Ok(false);
+            };
+            if current.status != JoinRequestStatus::Pending {
+                return Ok(false);
+            }
+            let request = request_id.to_owned();
+            let at = updated_at;
+            let command = match (status, handler_id) {
+                (JoinRequestStatus::Rejected, Some(handler)) => Application::Reject {
+                    request,
+                    handler: handler as i64,
+                    reason: reject_reason.map(str::to_owned),
+                    at,
+                },
+                (JoinRequestStatus::Expired, None) => Application::Expire { request, at },
+                _ => {
+                    return Err(ServerError::Validation(
+                        "approval requires atomic membership change".into(),
+                    ))
+                }
+            };
+            command
+                .commit(&self.pool, current.group_id, current.user_id)
+                .await
+                .map_err(regional::failure)?;
+            return Ok(true);
+        }
         let res = sqlx::query(
             r#"
             UPDATE privchat_group_join_requests

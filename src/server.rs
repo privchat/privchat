@@ -336,6 +336,35 @@ pub struct ChatServer {
 }
 
 impl ChatServer {
+    async fn ensure_system_user(repository: &UserRepository, pool: &sqlx::PgPool) -> Result<(), ServerError> {
+        let id = crate::config::SYSTEM_USER_ID;
+        // User::from_db_row infers a role for reserved IDs. Check the actual
+        // stored type before allowing this account to send system notices.
+        let stored: Option<i16> = sqlx::query_scalar(
+            "SELECT COALESCE(user_type,0::smallint) FROM privchat_users WHERE user_id=$1",
+        )
+        .bind(id as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ServerError::Database(e.to_string()))?;
+        if let Some(kind) = stored {
+            if kind != 1 {
+                return Err(ServerError::Internal(
+                    "system user ID occupied by a non-system account".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let definition = crate::config::get_system_user(id)
+            .ok_or_else(|| ServerError::Internal("系统用户定义不存在".into()))?;
+        let mut user = crate::model::user::User::new(id, "system".into());
+        user.display_name = Some(definition.display_name.clone());
+        user.user_type = 1;
+        user.password_hash = None;
+        repository.create_with_id(&user).await.map_err(|e| ServerError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
@@ -384,7 +413,9 @@ impl ChatServer {
         info!("📦 初始化 Repository 层...");
         let pool = Arc::new(database.pool().clone());
         if !crate::regional::enabled() && sqlx::query_scalar::<_, bool>(
-            "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL"
+            "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL
+                OR to_regclass('public.privchat_raft_routes') IS NOT NULL
+                OR to_regclass('public.privchat_raft_retired') IS NOT NULL"
         ).fetch_one(pool.as_ref()).await.map_err(crate::regional::failure)? {
             return Err(ServerError::Internal("Raft database requires regional Msg".into()));
         }
@@ -393,61 +424,12 @@ impl ChatServer {
         let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));
         info!("✅ Repository 层初始化完成");
 
-        // 🤖 系统消息功能状态
-        if config.system_message.enabled {
-            info!(
-                "🤖 系统消息功能已启用（user_id={} 为系统用户，客户端本地化显示）",
-                crate::config::SYSTEM_USER_ID
-            );
-
-            // 🔧 确保系统用户存在于数据库中（用于外键约束）
-            info!("🔧 检查系统用户是否存在...");
-            match user_repository
-                .find_by_id(crate::config::SYSTEM_USER_ID)
-                .await
-            {
-                Ok(Some(_)) => {
-                    info!(
-                        "✅ 系统用户已存在: user_id={}",
-                        crate::config::SYSTEM_USER_ID
-                    );
-                }
-                Ok(None) => {
-                    info!("⚠️ 系统用户不存在，正在创建...");
-                    // 创建系统用户记录
-                    let system_user_def = crate::config::get_system_user(
-                        crate::config::SYSTEM_USER_ID,
-                    )
-                    .ok_or_else(|| ServerError::Internal("系统用户定义不存在".to_string()))?;
-
-                    let mut system_user = crate::model::user::User::new(
-                        crate::config::SYSTEM_USER_ID,
-                        "system".to_string(), // 固定用户名(用户可见,保留字已挡普通注册)
-                    );
-                    system_user.display_name = Some(system_user_def.display_name.clone());
-                    system_user.user_type = 1; // 系统用户类型
-                                               // 系统用户不需要密码
-                    system_user.password_hash = None;
-
-                    match user_repository.create_with_id(&system_user).await {
-                        Ok(_) => {
-                            info!(
-                                "✅ 系统用户创建成功: user_id={}, display_name={}",
-                                crate::config::SYSTEM_USER_ID,
-                                system_user_def.display_name
-                            );
-                        }
-                        Err(e) => {
-                            warn!("⚠️ 系统用户创建失败: {}，可能会影响系统消息功能", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("⚠️ 检查系统用户时出错: {}，跳过创建", e);
-                }
+        // In regional mode the projector and directory start only after
+        // ChatServer::new has acquired the PostgreSQL single-writer lock.
+        if config.system_message.enabled && !crate::regional::enabled() {
+            if let Err(error) = Self::ensure_system_user(&user_repository, &pool).await {
+                warn!("系统用户初始化失败: {error}");
             }
-        } else {
-            info!("ℹ️ 系统消息功能已禁用");
         }
 
         let token_auth = Arc::new(TokenAuth::new());
@@ -1809,6 +1791,11 @@ impl ChatServer {
             return Err(ServerError::Internal(
                 "require named Gate credentials of at least 32 bytes".into(),
             ));
+        }
+        // All replay and route initialization is complete here. A missing
+        // system sender would permanently block projection of group notices.
+        if crate::regional::enabled() {
+            Self::ensure_system_user(&self.user_repository, self.database.pool()).await?;
         }
         self.run_role(Some((bind, keys))).await
     }

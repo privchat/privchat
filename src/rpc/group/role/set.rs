@@ -75,14 +75,15 @@ pub async fn handle(
     }
 
     // 调用 Channel 服务设置角色
-    match services
-        .channel_service
-        // 🔴 走落库版本：原来用的是只改内存缓存的 `set_member_role`，
-        // 角色重启即回退，而鉴权在别处读的是 DB 真源——两边说的不是一件事。
-        // 这个版本还会拒绝把成员改成 Owner / 改动现任 Owner（那要走转让流程）。
-        .set_member_role_admin(group_id, user_id, target_role)
-        .await
-    {
+    let result = if crate::regional::enabled() {
+        services.channel_service.regional_membership(group_id, user_id,
+            crate::regional::membership::Change::Role {
+                role: target_role.to_i16(), operator: Some(operator_id as i64),
+            }).await.map(|_| ())
+    } else {
+        services.channel_service.set_member_role_admin(group_id, user_id, target_role).await
+    };
+    match result {
         Ok(()) => {
             tracing::debug!(
                 "✅ 成功设置成员角色: group={}, user={}, role={}",

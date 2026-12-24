@@ -66,7 +66,7 @@ pub async fn handle(
 
     match services
         .channel_service
-        .set_member_muted(&group_id, &user_id, false, None)
+        .moderate_member(group_id, user_id, operator_id, None)
         .await
     {
         Ok(()) => {

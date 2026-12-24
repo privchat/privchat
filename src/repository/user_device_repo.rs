@@ -17,6 +17,7 @@
 
 use crate::error::{Result, ServerError};
 use crate::push::types::PushVendor;
+use crate::regional::push::Write as PushWrite;
 use sqlx::PgPool;
 
 /// 用户设备信息（用于推送）
@@ -144,10 +145,12 @@ impl UserDeviceRepository {
         device_id: &str,
         stale_token: &str,
     ) -> Result<()> {
+        let mut write = PushWrite::begin(&self.pool, user_id, Some(device_id)).await?;
         let result = sqlx::query(
             r#"
             UPDATE privchat_user_devices
-            SET push_token = NULL,
+            SET push_revision = push_revision + 1,
+                push_token = NULL,
                 apns_armed = false,
                 updated_at = NOW()
             WHERE user_id = $1 AND device_id = $2 AND push_token = $3
@@ -156,10 +159,11 @@ impl UserDeviceRepository {
         .bind(user_id as i64)
         .bind(device_id)
         .bind(stale_token)
-        .execute(&self.pool)
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| ServerError::Database(format!("清理失效 push token 失败: {}", e)))?;
 
+        write.commit().await?;
         if result.rows_affected() > 0 {
             tracing::info!(
                 "已清理失效 push token: user={} device={}",
@@ -258,6 +262,7 @@ impl UserDeviceRepository {
         show_preview: Option<bool>,
         global_mute: Option<bool>,
     ) -> Result<PushPreference> {
+        let mut write = PushWrite::begin(&self.pool, user_id, None).await?;
         let defaults = PushPreference::default();
         let base = serde_json::json!({
             "showPreview": defaults.show_preview,
@@ -291,10 +296,11 @@ impl UserDeviceRepository {
         .bind(PUSH_PREFERENCE_KEY)
         .bind(&base)
         .bind(&patch)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *write.tx)
         .await
         .map_err(|e| ServerError::Database(format!("保存推送偏好失败: {}", e)))?;
 
+        write.commit().await?;
         Ok(PushPreference::from_json(Some(&merged)))
     }
 
@@ -481,8 +487,9 @@ impl UserDeviceRepository {
         locale: Option<&str>,
         push_sound: Option<bool>,
     ) -> Result<()> {
+        let mut write = PushWrite::begin(&self.pool, user_id, Some(device_id)).await?;
         let platform = self
-            .query_platform(user_id, device_id)
+            .query_platform(&mut write.tx, user_id, device_id)
             .await?
             .unwrap_or_else(|| "unknown".to_string());
         let token = push_token.map(|it| it.trim()).filter(|it| !it.is_empty());
@@ -495,6 +502,7 @@ impl UserDeviceRepository {
             VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, true), NOW())
             ON CONFLICT (user_id, device_id)
             DO UPDATE SET
+                push_revision = privchat_user_devices.push_revision + 1,
                 platform = EXCLUDED.platform,
                 vendor = EXCLUDED.vendor,
                 push_token = COALESCE(EXCLUDED.push_token, privchat_user_devices.push_token),
@@ -514,14 +522,15 @@ impl UserDeviceRepository {
         .bind(apns_armed)
         .bind(locale.map(str::trim).filter(|it| !it.is_empty()))
         .bind(push_sound)
-        .execute(&self.pool)
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| ServerError::Database(format!("更新设备推送状态失败: {}", e)))?;
 
+        write.commit().await?;
         Ok(())
     }
 
-    async fn query_platform(&self, user_id: u64, device_id: &str) -> Result<Option<String>> {
+    async fn query_platform(&self, tx: &mut sqlx::Transaction<'_,sqlx::Postgres>, user_id: u64, device_id: &str) -> Result<Option<String>> {
         let row = sqlx::query_scalar::<_, String>(
             r#"
             SELECT platform
@@ -531,7 +540,7 @@ impl UserDeviceRepository {
         )
         .bind(user_id as i64)
         .bind(device_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|e| ServerError::Database(format!("查询设备平台失败: {}", e)))?;
 
@@ -548,7 +557,7 @@ impl UserDeviceRepository {
         )
         .bind(user_id as i64)
         .bind(device_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|e| ServerError::Database(format!("查询认证设备平台失败: {}", e)))?;
 
@@ -677,12 +686,14 @@ impl UserDeviceRepository {
         vendor: &str,
         push_token: &str,
     ) -> Result<()> {
+        let mut write = PushWrite::begin(&self.pool, user_id, Some(device_id)).await?;
         sqlx::query(
             r#"
             INSERT INTO privchat_user_devices (user_id, device_id, platform, vendor, push_token)
             VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT (user_id, device_id)
             DO UPDATE SET
+                push_revision = privchat_user_devices.push_revision + 1,
                 platform = EXCLUDED.platform,
                 vendor = EXCLUDED.vendor,
                 push_token = EXCLUDED.push_token,
@@ -694,15 +705,17 @@ impl UserDeviceRepository {
         .bind(platform)
         .bind(vendor)
         .bind(push_token)
-        .execute(&self.pool)
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| ServerError::Database(format!("注册设备失败: {}", e)))?;
 
+        write.commit().await?;
         Ok(())
     }
 
     /// 注销设备
     pub async fn unregister_device(&self, user_id: u64, device_id: &str) -> Result<()> {
+        let mut write = PushWrite::begin(&self.pool, user_id, Some(device_id)).await?;
         sqlx::query(
             r#"
             DELETE FROM privchat_user_devices
@@ -711,10 +724,11 @@ impl UserDeviceRepository {
         )
         .bind(user_id as i64)
         .bind(device_id)
-        .execute(&self.pool)
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| ServerError::Database(format!("注销设备失败: {}", e)))?;
 
+        write.commit().await?;
         Ok(())
     }
 }

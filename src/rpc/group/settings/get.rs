@@ -67,6 +67,30 @@ pub async fn handle(
     // 从 ctx 获取当前用户 ID
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
 
+    if crate::regional::enabled() {
+        // One snapshot for membership, policy and profile, even if a stale
+        // channel cache is still held by an earlier request.
+        let settings = sqlx::query_scalar::<_, sqlx::types::Json<GroupSettingsData>>(
+            "SELECT jsonb_build_object(
+                'join_need_approval',g.join_policy=1,'member_can_invite',g.allow_member_invite,
+                'allow_member_add_friend',g.allow_member_add_friend,'allow_search',g.allow_search,
+                'join_policy',g.join_policy,'all_muted',g.all_muted,'allow_member_post',g.allow_member_post,
+                'forbid_forward',g.forbid_forward,'max_members',COALESCE(g.max_members,500),
+                'announcement',g.settings->>'announcement','description',g.description,
+                'created_at',g.created_at,'updated_at',g.updated_at)
+             FROM privchat_groups g JOIN privchat_group_members m USING(group_id)
+             WHERE g.group_id=$1 AND g.status=0 AND m.user_id=$2 AND m.left_at IS NULL",
+        ).bind(group_id as i64).bind(user_id as i64)
+            .fetch_optional(services.channel_service.pool()).await
+            .map_err(|e| RpcError::internal(format!("查询群设置失败: {e}")))?
+            .ok_or_else(|| RpcError::forbidden("您不是有效群成员"))?;
+        return serde_json::to_value(GroupSettingsGetResponse {
+            group_id,
+            settings: settings.0,
+        })
+        .map_err(|e| RpcError::internal(e.to_string()));
+    }
+
     // 1. 获取群组信息
     let channel = services
         .channel_service

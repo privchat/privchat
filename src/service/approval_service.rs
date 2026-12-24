@@ -89,6 +89,11 @@ impl ApprovalService {
     /// 启动恢复（#72A）：从 DB 加载所有 pending 申请进缓存 + 重建索引。
     /// server 每次启动调用一次；无 pending 时 no-op。
     pub async fn load_pending(&self) -> Result<usize> {
+        // Recovery can advance PostgreSQL after the server is constructed.
+        // Regional reads use the projected rows instead of a startup snapshot.
+        if crate::regional::enabled() {
+            return Ok(0);
+        }
         let pending = self.repo.load_all_pending().await?;
         let n = pending.len();
         let mut jr = self.join_requests.write().await;
@@ -135,7 +140,13 @@ impl ApprovalService {
 
         let request_id = Uuid::new_v4().to_string();
         let created_at = Utc::now();
-        let expires_at = expire_hours.map(|hours| created_at + Duration::hours(hours));
+        let expires_at = expire_hours
+            .map(|hours| {
+                Duration::try_hours(hours)
+                    .and_then(|v| created_at.checked_add_signed(v))
+                    .ok_or_else(|| ServerError::Validation("invalid expiration".into()))
+            })
+            .transpose()?;
 
         let request = JoinRequest {
             request_id: request_id.clone(),
@@ -152,6 +163,9 @@ impl ApprovalService {
         };
 
         // #72A：DB-first —— 先落库（真实数据源），失败则不进缓存，保证一致。
+        if crate::regional::enabled() {
+            return self.repo.regional_create(&request).await;
+        }
         self.repo.insert(&request).await?;
 
         // 存储请求（缓存）
@@ -186,6 +200,9 @@ impl ApprovalService {
     /// #72A.1：从 DB 回灌单条申请到内存缓存。approve 的 DB 状态变更在 channel_service 的原子事务内
     /// 完成（CAS + 入群同事务），本方法把最新状态同步回 ApprovalService 缓存，保持 list 一致。
     pub async fn reload_request(&self, request_id: &str) -> Result<Option<JoinRequest>> {
+        if crate::regional::enabled() {
+            return self.get_request(request_id).await;
+        }
         let fresh = self.repo.get(request_id).await?;
         let mut guard = self.join_requests.write().await;
         match &fresh {
@@ -201,11 +218,26 @@ impl ApprovalService {
 
     /// 获取单个加群请求
     pub async fn get_request(&self, request_id: &str) -> Result<Option<JoinRequest>> {
+        if crate::regional::enabled() {
+            crate::regional::barrier()
+                .await
+                .map_err(crate::regional::failure)?;
+            return self.repo.get(request_id).await;
+        }
         Ok(self.join_requests.read().await.get(request_id).cloned())
     }
 
     /// 获取群组的所有待审批请求
     pub async fn get_pending_requests_by_group(&self, group_id: u64) -> Result<Vec<JoinRequest>> {
+        if crate::regional::enabled() {
+            crate::regional::barrier()
+                .await
+                .map_err(crate::regional::failure)?;
+            let mut pending = self.repo.list_pending_by_group(group_id).await?;
+            let now = Utc::now();
+            pending.retain(|r| r.expires_at.is_none_or(|e| e >= now));
+            return Ok(pending);
+        }
         let request_ids = self
             .group_requests_index
             .read()
@@ -241,6 +273,12 @@ impl ApprovalService {
 
     /// 获取用户的加群请求历史
     pub async fn get_requests_by_user(&self, user_id: u64) -> Result<Vec<JoinRequest>> {
+        if crate::regional::enabled() {
+            crate::regional::barrier()
+                .await
+                .map_err(crate::regional::failure)?;
+            return self.repo.user_history(user_id).await;
+        }
         let request_ids = self
             .user_requests_index
             .read()
@@ -333,6 +371,25 @@ impl ApprovalService {
         handler_id: UserId,
         reason: Option<String>,
     ) -> Result<JoinRequest> {
+        if crate::regional::enabled() {
+            crate::regional::barrier()
+                .await
+                .map_err(crate::regional::failure)?;
+            self.repo
+                .update_status(
+                    request_id,
+                    JoinRequestStatus::Rejected,
+                    Some(handler_id),
+                    reason.as_deref(),
+                    Utc::now(),
+                )
+                .await?;
+            return self
+                .repo
+                .get(request_id)
+                .await?
+                .ok_or_else(|| ServerError::NotFound("加群请求不存在".into()));
+        }
         let mut requests_guard = self.join_requests.write().await;
 
         if requests_guard.get(request_id).is_none() {
@@ -379,6 +436,23 @@ impl ApprovalService {
 
     /// 清理过期请求（#72A：过期状态也落库）。
     pub async fn cleanup_expired_requests(&self) -> Result<usize> {
+        if crate::regional::enabled() {
+            crate::regional::barrier()
+                .await
+                .map_err(crate::regional::failure)?;
+            let now = Utc::now();
+            let mut count = 0;
+            for id in self.repo.expired_ids(now).await? {
+                if self
+                    .repo
+                    .update_status_cas_pending(&id, JoinRequestStatus::Expired, None, None, now)
+                    .await?
+                {
+                    count += 1;
+                }
+            }
+            return Ok(count);
+        }
         let now = Utc::now();
         // 只读收集需要过期的 request_id。
         let ids: Vec<String> = {

@@ -76,7 +76,17 @@ pub async fn register_routes(services: RpcServiceContext) {
     GLOBAL_RPC_ROUTER
         .register(routes::sync::GET_DIFFERENCE, move |body, ctx| {
             let services = services_clone.clone();
-            async move { handle_get_difference_rpc(body, services, ctx).await }
+            async move {
+                let page = handle_get_difference_rpc(body, services, ctx);
+                if !crate::regional::enabled() {
+                    return page.await;
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(6), page)
+                    .await
+                    .map_err(|_| RpcError::from(crate::error::ServerError::ServiceUnavailable(
+                        "difference deadline exceeded".into(),
+                    )))?
+            }
         })
         .await;
 
@@ -110,6 +120,70 @@ pub async fn register_routes(services: RpcServiceContext) {
     tracing::debug!("📋 Sync 系统路由注册完成 (get_channel_pts, get_difference, submit, batch_get_channel_pts, session_ready)");
 }
 
+// Read membership and persisted heads in one SQL snapshot under the caller's
+// quorum view. Missing PTS means an empty channel, missing membership omits it.
+async fn visible_heads(
+    services: &RpcServiceContext,
+    ids: &[i64],
+    user_id: u64,
+) -> RpcResult<std::collections::HashMap<i64, i64>> {
+    let rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT c.channel_id, COALESCE(p.current_pts, 0)
+         FROM privchat_channels c LEFT JOIN privchat_channel_pts p USING(channel_id)
+         WHERE c.channel_id=ANY($1) AND
+         ((c.channel_type=0 AND $2 IN (c.direct_user1_id,c.direct_user2_id)) OR
+         (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members m
+          WHERE m.group_id=c.group_id AND m.user_id=$2 AND m.left_at IS NULL)))",
+    )
+    .bind(ids)
+    .bind(user_id as i64)
+    .fetch_all(services.channel_service.pool())
+    .await
+    .map_err(view_unavailable)?;
+    Ok(rows.into_iter().collect())
+}
+
+fn view_unavailable(e: impl std::fmt::Display) -> RpcError {
+    warn!(error=%e,"difference view unavailable");
+    RpcError::from(crate::error::ServerError::ServiceUnavailable(
+        "difference view unavailable".into(),
+    ))
+}
+
+struct AuthorizedView {
+    _guard: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
+    tail: Option<crate::regional::DifferenceTail>,
+    head: Option<u64>,
+}
+
+// Keep the guard through response construction, including any tail merge.
+async fn authorized_view(
+    services: &RpcServiceContext,
+    channel_id: u64,
+    user_id: u64,
+    after: u64,
+) -> RpcResult<AuthorizedView> {
+    let (guard, tail) = crate::regional::difference_view(channel_id, after)
+        .await
+        .map_err(view_unavailable)?;
+    let head = if guard.is_some() {
+        let id = channel_id as i64;
+        let heads = visible_heads(services, &[id], user_id).await?;
+        let pts = heads.get(&id)
+            .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", channel_id)))?;
+        Some(tail.as_ref().map_or(*pts as u64, |page| page.target))
+    } else {
+        crate::rpc::ensure_channel_visible(
+            services.channel_service.as_ref(),
+            channel_id,
+            user_id,
+        )
+        .await?;
+        None
+    };
+    Ok(AuthorizedView { _guard: guard, tail, head })
+}
+
 /// RPC 处理函数：获取频道 pts
 async fn handle_get_channel_pts_rpc(
     body: Value,
@@ -124,12 +198,13 @@ async fn handle_get_channel_pts_rpc(
     // 成员鉴权：pts 水位也是会话内信息，非成员不得查（与 get_difference 一致，
     // 非成员/频道不存在统一 not_found）。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
-    crate::rpc::ensure_channel_visible(
-        services.channel_service.as_ref(),
-        request.channel_id,
-        user_id,
-    )
-    .await?;
+    // A cursor beyond the head requests only the quorum-visible high watermark.
+    let view = authorized_view(&services, request.channel_id, user_id, u64::MAX).await?;
+    if let Some(current_pts) = view.head {
+        return serde_json::to_value(privchat_protocol::rpc::sync::GetChannelPtsResponse {
+            current_pts,
+        }).map_err(|e| RpcError::internal(e.to_string()));
+    }
 
     let response = services
         .sync_service
@@ -160,12 +235,7 @@ async fn handle_get_difference_rpc(
     // 成员校验：非成员/频道不存在统一 not_found（被踢用户的 stale resume 会在
     // 此处正确终止该频道的同步）。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
-    crate::rpc::ensure_channel_visible(
-        services.channel_service.as_ref(),
-        request.channel_id,
-        user_id,
-    )
-    .await?;
+    let view = authorized_view(&services, request.channel_id, user_id, request.last_pts).await?;
 
     tracing::debug!(
         "收到差异拉取请求: channel_id={}, channel_type={}, last_pts={}, limit={:?}",
@@ -178,7 +248,7 @@ async fn handle_get_difference_rpc(
     // 使用 SyncService 处理差异拉取
     let response = services
         .sync_service
-        .handle_get_difference(request)
+        .handle_difference_with_tail(request, view.tail)
         .await
         .map_err(|e| {
             error!("SyncService.handle_get_difference 失败: {}", e);
@@ -235,8 +305,9 @@ async fn handle_submit_rpc(
     {
         let channel = services
             .channel_service
-            .get_channel_opt(channel_id)
+            .channel_for_submit(channel_id, sender_id)
             .await
+            .map_err(RpcError::from)?
             .ok_or_else(|| RpcError::validation(format!("频道不存在: {}", channel_id)))?;
 
         let deps = crate::service::send_authorization::SendAuthorizationDeps {
@@ -258,24 +329,47 @@ async fn handle_submit_rpc(
     // device_id 来自认证会话（CODEX-8 幂等命名空间维度，服务端权威）。认证的 sync/submit 必然带
     // device；缺失即异常会话 —— fail closed 拒绝（否则所有异常会话落入同一空 device 命名空间）。
     let device_id = resolve_session_device_id(ctx.device_id.clone())?;
+    let version = if crate::regional::enabled() {
+        let required = || RpcError::unauthorized("Authenticated session required");
+        let raw = ctx.session_id.as_deref().ok_or_else(required)?;
+        let id = raw.strip_prefix("session-").unwrap_or(raw)
+            .parse::<u64>().map_err(|_| required())?;
+        let info = services.auth_session_manager
+            .get_session_info(&msgtrans::SessionId::from(id)).await
+            .filter(|s| s.user_id == sender_id.to_string() && s.device_id == device_id)
+            .ok_or_else(required)?;
+        Some(info.jwt_claims.session_version)
+    } else {
+        None
+    };
     let response = services
         .sync_service
-        .handle_client_submit(request, sender_id, &device_id)
+        .submit_with_session(request, sender_id, &device_id, version)
         .await
         .map_err(|e| {
+            if matches!(e, crate::error::ServerError::Unauthorized(_)) {
+                return RpcError::unauthorized("Authenticated session required");
+            }
+            if matches!(e, crate::error::ServerError::ServiceUnavailable(_)) {
+                return RpcError::from(e);
+            }
             error!("SyncService.handle_client_submit 失败: {}", e);
             RpcError::internal(format!("提交失败: {}", e))
         })?;
 
     if crate::regional::enabled() {
-        let receipt = response.clone();
-        tokio::spawn(async move {
-            if crate::regional::barrier().await.is_ok() {
-                if let Err(e) = project_submit_to_message_views(&services, &request_for_projection, sender_id, &receipt).await {
-                    warn!("async view update failed: {e}");
+        // Message views are already part of the replicated event. Only the
+        // optional external event needs a post-projection lookup.
+        if services.server_event_client.is_some() {
+            let receipt = response.clone();
+            tokio::spawn(async move {
+                if crate::regional::barrier().await.is_ok() {
+                    if let Err(e) = project_submit_to_message_views(&services, &request_for_projection, sender_id, &receipt).await {
+                        warn!("async view update failed: {e}");
+                    }
                 }
-            }
-        });
+            });
+        }
     } else if let Err(e) =
         project_submit_to_message_views(&services, &request_for_projection, sender_id, &response)
             .await
@@ -312,6 +406,21 @@ async fn handle_batch_get_channel_pts_rpc(
     // 成员鉴权：批量语义下逐个过滤（只返回用户有权访问的频道的 pts），而非整体拒绝——
     // 混合成员/非成员时成员频道正常返回，非成员/不存在的频道静默剔除，不泄露 pts 水位。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
+    if crate::regional::enabled() {
+        use privchat_protocol::rpc::sync::{BatchGetChannelPtsResponse, ChannelPtsInfo};
+        let _guard = crate::regional::projected_view().await.map_err(view_unavailable)?;
+        let ids: Vec<_> = request.channels.iter().map(|ch| ch.channel_id as i64).collect();
+        let heads = visible_heads(&services, &ids, user_id).await?;
+        let channel_pts_map = request.channels.into_iter().filter_map(|ch| {
+            Some(ChannelPtsInfo {
+                channel_id: ch.channel_id,
+                channel_type: ch.channel_type,
+                current_pts: *heads.get(&(ch.channel_id as i64))? as u64,
+            })
+        }).collect();
+        return serde_json::to_value(BatchGetChannelPtsResponse { channel_pts_map })
+            .map_err(|e| RpcError::internal(e.to_string()));
+    }
     let mut allowed = Vec::with_capacity(request.channels.len());
     for ch in request.channels.drain(..) {
         if crate::rpc::ensure_channel_visible(

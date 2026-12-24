@@ -78,9 +78,8 @@ impl BlacklistService {
             ));
         }
 
-        let mut tx = self.pool.begin().await
-            .map_err(|e| crate::error::ServerError::Database(format!("写入黑名单失败: {e}")))?;
-        crate::service::assistant_direct::guard_relationship_removal(&mut tx, user_id, blocked_user_id).await?;
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, blocked_user_id).await?;
+        crate::service::assistant_direct::guard_relationship_removal(&mut pair.tx, user_id, blocked_user_id).await?;
         sqlx::query(
             r#"
             INSERT INTO privchat_blacklist (user_id, blocked_user_id, reason, created_at)
@@ -91,10 +90,10 @@ impl BlacklistService {
         .bind(user_id as i64)
         .bind(blocked_user_id as i64)
         .bind(reason.as_deref())
-        .execute(&mut *tx)
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| crate::error::ServerError::Database(format!("写入黑名单失败: {e}")))?;
-        tx.commit().await.map_err(|e| crate::error::ServerError::Database(format!("写入黑名单失败: {e}")))?;
+        pair.commit().await?;
 
         info!("✅ 用户 {} 已将 {} 加入黑名单", user_id, blocked_user_id);
         Ok(BlacklistEntry {
@@ -114,14 +113,16 @@ impl BlacklistService {
     /// # Returns
     /// 是否成功移除
     pub async fn remove_from_blacklist(&self, user_id: u64, blocked_user_id: u64) -> Result<bool> {
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, blocked_user_id).await?;
         let result = sqlx::query(
             "DELETE FROM privchat_blacklist WHERE user_id = $1 AND blocked_user_id = $2",
         )
         .bind(user_id as i64)
         .bind(blocked_user_id as i64)
-        .execute(self.pool.as_ref())
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| crate::error::ServerError::Database(format!("移除黑名单失败: {e}")))?;
+        pair.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 

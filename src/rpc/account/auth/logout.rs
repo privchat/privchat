@@ -40,6 +40,30 @@ pub async fn handle(
         .ok_or_else(|| RpcError::unauthorized("missing session_id".to_string()))?;
     let session_id = parse_session_id(session_id_raw)?;
 
+    // Keep the binding until the logout is durable. A failed proposal must
+    // not be reported as success or prevent a retry on this connection.
+    let regional = crate::regional::enabled();
+    if regional {
+        let session = services
+            .auth_session_manager
+            .get_session_info(&session_id)
+            .await
+            .filter(|s| {
+                s.user_id == user_id.to_string()
+                    && ctx.device_id.as_deref() == Some(s.device_id.as_str())
+            })
+            .ok_or_else(|| RpcError::unauthorized("Authenticated session required"))?;
+        services
+            .device_manager_db
+            .logout_session(
+                user_id,
+                &session.device_id,
+                session.jwt_claims.session_version,
+            )
+            .await
+            .map_err(RpcError::from)?;
+    }
+
     let removed = services
         .connection_manager
         .unregister_connection(session_id)
@@ -79,7 +103,7 @@ pub async fn handle(
         .await;
 
     // 递增会话版本号（AUTH_SPEC 2.5：主动登出应递增 session_version）
-    if let Some(device_id) = cleanup_device_id {
+    if let Some(device_id) = cleanup_device_id.filter(|_| !regional) {
         if let Err(e) = services
             .device_manager_db
             .increment_session_version(user_id, &device_id, "user_logout")

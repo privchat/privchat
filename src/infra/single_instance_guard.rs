@@ -30,6 +30,21 @@ pub struct SingleInstanceGuard {
     monitor: JoinHandle<()>,
 }
 
+// Inspect the existing exclusive bigint lock without incrementing its
+// session acquisition count. A successful ping alone cannot prove ownership.
+async fn owns_lock(connection: &mut PgConnection, key: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks
+         WHERE locktype='advisory' AND pid=pg_backend_pid() AND granted
+         AND mode='ExclusiveLock' AND objsubid=1
+         AND classid::bigint=$1 AND objid::bigint=$2)",
+    )
+    .bind((key as u64 >> 32) as i64)
+    .bind(key & 0xffff_ffff)
+    .fetch_one(connection)
+    .await
+}
+
 impl SingleInstanceGuard {
     pub async fn acquire(
         database_url: &str,
@@ -55,15 +70,19 @@ impl SingleInstanceGuard {
         let monitor = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let ping_result = {
+                let result = tokio::time::timeout(Duration::from_secs(5), async {
                     let mut connection = monitor_connection.lock().await;
                     match connection.as_mut() {
-                        Some(connection) => connection.ping().await,
-                        None => return,
+                        Some(connection) => owns_lock(connection, lock_key).await,
+                        None => Ok(false),
                     }
-                };
-                if let Err(error) = ping_result {
-                    error!(%error, "single-instance advisory lock connection lost; terminating");
+                })
+                .await;
+                if !matches!(result, Ok(Ok(true))) {
+                    error!(
+                        ?result,
+                        "cannot confirm single-instance advisory lock; terminating"
+                    );
                     // Continuing after losing the session-level lock would
                     // permit a second instance to run the dispatch worker.
                     std::process::exit(1);
@@ -115,6 +134,23 @@ mod tests {
         .await
         .expect("replacement acquisition must not hang")
         .expect("replacement acquires the lock after the first process exits");
+        // Exercise a live but unlocked connection without triggering the
+        // process-wide failure handler in the unit-test process.
+        replacement.monitor.abort();
+        {
+            let mut guard = replacement.connection.lock().await;
+            let connection = guard.as_mut().unwrap();
+            assert!(owns_lock(connection, key).await.unwrap());
+            assert!(!owns_lock(connection, key ^ 1).await.unwrap());
+            assert!(
+                sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+                    .bind(key)
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap()
+            );
+            assert!(!owns_lock(connection, key).await.unwrap());
+        }
         drop(replacement);
     }
 }

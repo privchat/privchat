@@ -96,21 +96,30 @@ pub async fn handle(
         _ => crate::model::channel::MemberRole::Member,
     };
 
-    // ✨ 先添加到数据库的参与者表（通过 channel_service）
-    if let Err(e) = services
-        .channel_service
-        .add_participant(group_id, user_id, member_role)
-        .await
-    {
-        tracing::warn!("⚠️ 添加参与者到数据库失败: {}，继续添加到频道", e);
-    }
+    let added = if crate::regional::enabled() {
+        services.channel_service.regional_membership(group_id, user_id,
+            crate::regional::membership::Change::Join {
+                role: member_role.to_i16(), inviter: Some(inviter_id as i64),
+            }).await.and_then(|inserted| {
+                if inserted { Ok(()) } else { Err(crate::error::ServerError::Validation("already a group member".into())) }
+            })
+    } else {
+        // ✨ 先添加到数据库的参与者表（通过 channel_service）
+        if let Err(e) = services
+            .channel_service
+            .add_participant(group_id, user_id, member_role)
+            .await
+        {
+            tracing::warn!("⚠️ 添加参与者到数据库失败: {}，继续添加到频道", e);
+        }
 
-    // 添加成员到群组频道（内存）
-    match services
-        .channel_service
-        .add_member_to_group(group_id, user_id)
-        .await
-    {
+        // 添加成员到群组频道（内存）
+        services
+            .channel_service
+            .add_member_to_group(group_id, user_id)
+            .await
+    };
+    match added {
         Ok(_) => {
             tracing::debug!("✅ 成功添加成员 {} 到群组 {}", user_id, group_id);
 
@@ -127,7 +136,7 @@ pub async fn handle(
                 }
             };
 
-            if member_role != crate::model::channel::MemberRole::Member {
+            if !crate::regional::enabled() && member_role != crate::model::channel::MemberRole::Member {
                 match services
                     .channel_service
                     .set_member_role(&group_id, &user_id, channel_role)

@@ -29,3 +29,29 @@ async fn main() -> Result<()> {
     ChatServer::new(cfg).await?.run_msg(bind, gates).await?;
     Ok(())
 }
+
+// Only the test executable has an injectable group partition. No production
+// binary accepts a fault-control path or polls the fixture directory.
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "subprocess of the isolated SDK membership fixture"]
+async fn partition_fixture_node() -> Result<()> {
+    if std::env::var("PRIVCHAT_PARTITION_FIXTURE").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let mut config = ServerConfig::from_toml_file("config.toml")?;
+    config.merge_from_env()?;
+    ensure!(
+        config
+            .database_url
+            .starts_with("postgres://fixture@127.0.0.1:"),
+        "expected local fixture database"
+    );
+    region::run(
+        std::env::var("PRIVCHAT_RAFT_CONFIG")?,
+        config,
+        std::env::var("PRIVCHAT_MSG_BIND")?,
+        serde_json::from_str(&std::env::var("PRIVCHAT_GATE_KEYS")?)?,
+    )
+    .await
+}

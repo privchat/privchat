@@ -874,6 +874,7 @@ async fn dissolve_group(
         .await
         .map_err(|e| match e {
             ServerError::NotFound(msg) => ServerError::NotFound(msg),
+            ServerError::ServiceUnavailable(_) => e,
             _ => ServerError::Database(format!("解散群组失败: {}", e)),
         })?;
 
@@ -2621,7 +2622,11 @@ async fn create_group(
                 channel_type: crate::model::channel::ChannelType::Group,
                 name: Some(name.clone()),
                 description: request.description.clone(),
-                member_ids: vec![],
+                member_ids: if crate::regional::enabled() {
+                    initial_members.clone()
+                } else {
+                    vec![]
+                },
                 is_public: Some(false),
                 max_members: None,
             },
@@ -2645,19 +2650,20 @@ async fn create_group(
         .create_group_chat_with_id(owner_id, name.clone(), group_id)
         .await?;
 
-    // 3. 逐个加入初始成员
-    for &uid in &initial_members {
-        state
-            .channel_service
-            .add_participant(group_id, uid, crate::model::channel::MemberRole::Member)
-            .await
-            .map_err(|e| ServerError::Database(format!("初始成员 {} 入库失败: {}", uid, e)))?;
-        state
-            .channel_service
-            .add_member_to_group(group_id, uid)
-            .await?;
+    // Raft creates the initial members atomically with the group.
+    if !crate::regional::enabled() {
+        for &uid in &initial_members {
+            state
+                .channel_service
+                .add_participant(group_id, uid, crate::model::channel::MemberRole::Member)
+                .await
+                .map_err(|e| ServerError::Database(format!("初始成员 {} 入库失败: {}", uid, e)))?;
+            state
+                .channel_service
+                .add_member_to_group(group_id, uid)
+                .await?;
+        }
     }
-
     info!(
         "✅ service 建群成功: group_id={}, owner={}, name={}, members={:?}",
         group_id, owner_id, name, initial_members

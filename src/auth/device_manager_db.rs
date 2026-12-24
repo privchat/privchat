@@ -149,6 +149,7 @@ impl DeviceManagerDb {
         current_device_id: &str,
         reason: &str,
     ) -> Result<Vec<KickedDevice>> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
         let current_device_uuid = parse_device_id(current_device_id)?;
 
         info!(
@@ -172,7 +173,7 @@ impl DeviceManagerDb {
             user_id as i64,
             current_device_uuid,
         )
-        .fetch_all(&*self.db_pool)
+        .fetch_all(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("查询设备失败: {}", e)))?;
 
@@ -211,9 +212,10 @@ impl DeviceManagerDb {
             user_id as i64,
             &kicked_device_ids,
         )
-        .execute(&*self.db_pool)
+        .execute(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("更新设备状态失败: {}", e)))?;
+        edit.finish().await?;
 
         info!(
             "✅ 已更新 {} 个设备状态: user={}",
@@ -244,6 +246,7 @@ impl DeviceManagerDb {
         kicked_by_device_id: Option<&str>,
         reason: &str,
     ) -> Result<()> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
         let target_uuid = parse_device_id(target_device_id)?;
 
         let kicked_by_uuid = kicked_by_device_id.map(parse_device_id).transpose()?;
@@ -271,9 +274,10 @@ impl DeviceManagerDb {
             user_id as i64,
             target_uuid,
         )
-        .fetch_optional(&*self.db_pool)
+        .fetch_optional(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("踢出设备失败: {}", e)))?;
+        edit.finish().await?;
 
         match result {
             Some(_) => {
@@ -294,6 +298,7 @@ impl DeviceManagerDb {
         device_id: &str,
         reason: &str,
     ) -> Result<i64> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
         let device_uuid = parse_device_id(device_id)?;
 
         let now = chrono::Utc::now().timestamp_millis();
@@ -313,9 +318,10 @@ impl DeviceManagerDb {
             user_id as i64,
             device_uuid,
         )
-        .fetch_one(&*self.db_pool)
+        .fetch_one(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("递增版本失败: {}", e)))?;
+        edit.finish().await?;
 
         info!(
             "✅ 会话版本已递增: user={}, device={}, new_version={}, reason={}",
@@ -323,6 +329,41 @@ impl DeviceManagerDb {
         );
 
         Ok(result.session_version)
+    }
+
+    /// A delayed logout must not invalidate a newer login on the same device.
+    pub async fn logout_session(
+        &self,
+        user_id: u64,
+        device_id: &str,
+        version: i64,
+    ) -> Result<()> {
+        let id = parse_device_id(device_id)?;
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
+        let current: i64 = sqlx::query_scalar(
+            "SELECT session_version FROM privchat_devices
+             WHERE user_id=$1 AND device_id=$2 FOR UPDATE",
+        )
+        .bind(user_id as i64)
+        .bind(id)
+        .fetch_one(&mut *edit.tx)
+        .await
+        .map_err(|e| ServerError::Database(format!("logout version lookup: {e}")))?;
+        if version <= 0 || current < version {
+            return Err(ServerError::Unauthorized("invalid session version".into()));
+        }
+        if current == version {
+            sqlx::query(
+                "UPDATE privchat_devices SET session_version=session_version+1,
+                 kicked_reason='user_logout' WHERE user_id=$1 AND device_id=$2",
+            )
+            .bind(user_id as i64)
+            .bind(id)
+            .execute(&mut *edit.tx)
+            .await
+            .map_err(|e| ServerError::Database(format!("logout version update: {e}")))?;
+        }
+        edit.finish().await
     }
 
     /// v1.2 新增：bump 用户全部设备的 session_version（不改 session_state）。
@@ -333,6 +374,7 @@ impl DeviceManagerDb {
     ///
     /// 仅 bump `session_state = 0 (Active)` 的设备；已被 Kicked / Revoked 的设备不受影响。
     pub async fn bump_user_sessions(&self, user_id: u64) -> Result<usize> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
         let now = chrono::Utc::now().timestamp_millis();
 
         let result = sqlx::query!(
@@ -346,9 +388,10 @@ impl DeviceManagerDb {
             now,
             user_id as i64,
         )
-        .execute(&*self.db_pool)
+        .execute(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("bump session 失败: {}", e)))?;
+        edit.finish().await?;
 
         let count = result.rows_affected() as usize;
         info!(
@@ -361,6 +404,7 @@ impl DeviceManagerDb {
 
     /// 撤销所有设备（用于密码修改、账号注销等）
     pub async fn revoke_all_devices(&self, user_id: u64, reason: &str) -> Result<usize> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
         let now = chrono::Utc::now().timestamp_millis();
 
         let result = sqlx::query!(
@@ -378,9 +422,10 @@ impl DeviceManagerDb {
             reason,
             user_id as i64,
         )
-        .execute(&*self.db_pool)
+        .execute(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("撤销设备失败: {}", e)))?;
+        edit.finish().await?;
 
         let count = result.rows_affected() as usize;
 
@@ -406,6 +451,7 @@ impl DeviceManagerDb {
     /// 被踢或被撤销的设备就此永久报废。要再加恢复入口时，从这里接。
     #[allow(dead_code)]
     pub async fn reactivate_device(&self, user_id: u64, device_id: &str) -> Result<()> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
         let device_uuid = parse_device_id(device_id)?;
 
         let now = chrono::Utc::now().timestamp_millis();
@@ -425,9 +471,10 @@ impl DeviceManagerDb {
             user_id as i64,
             device_uuid,
         )
-        .execute(&*self.db_pool)
+        .execute(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("重新激活设备失败: {}", e)))?;
+        edit.finish().await?;
 
         info!("✅ 设备已重新激活: user={}, device={}", user_id, device_id);
 
@@ -447,6 +494,7 @@ impl DeviceManagerDb {
     ///
     /// `(xmax = 0)` 是 PostgreSQL `INSERT ... ON CONFLICT` 中区分新行和更新行的常用技巧。
     pub async fn register_or_update_device(&self, device: &Device) -> Result<(bool, i64)> {
+        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, device.user_id).await?;
         let device_uuid = parse_device_id(&device.device_id)?;
 
         let now = chrono::Utc::now();
@@ -522,9 +570,20 @@ impl DeviceManagerDb {
             now.timestamp_millis(),
             device.ip_address,
         )
-        .fetch_one(&*self.db_pool)
+        .fetch_one(&mut *edit.tx)
         .await
         .map_err(|e| ServerError::Database(format!("注册设备失败: {}", e)))?;
+        edit.finish().await?;
+        if crate::regional::enabled() {
+            // Observation only. Never replay an old IP or overwrite a newer login.
+            if let Err(error) = sqlx::query("UPDATE privchat_devices SET last_active_at=$1,last_ip=$2
+                WHERE user_id=$3 AND device_id=$4 AND session_version=$5 AND session_state=0
+                AND (last_active_at IS NULL OR last_active_at <= $1)")
+                .bind(now.timestamp_millis()).bind(&device.ip_address).bind(device.user_id as i64)
+                .bind(device_uuid).bind(row.session_version).execute(&*self.db_pool).await {
+                warn!("device activity update failed: {error}");
+            }
+        }
 
         let created = row.created.unwrap_or(false);
         let session_version = row.session_version;

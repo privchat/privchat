@@ -16,6 +16,10 @@
 //! - revoke 路径：[`Self::revoke_by_jti`] / [`Self::revoke_by_token_hash`] /
 //!   [`Self::revoke_by_user_device`] 都只修改 `revoked_at` + `revoke_reason`，行不删
 
+use crate::regional::{
+    self,
+    refresh::{self, Mutation, Target},
+};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -80,6 +84,21 @@ impl RefreshTokenRepository {
         created_at_ms: i64,
     ) -> Result<()> {
         let token_hash = hash_refresh_token(token);
+        if regional::enabled() {
+            return refresh::issue(
+                &self.pool,
+                i64::try_from(user_id)?,
+                created_at_ms,
+                Mutation::Issue {
+                    jti: jti.into(),
+                    device: device_id.into(),
+                    hash: token_hash,
+                    session: session_version,
+                    expires: expires_at_ms,
+                },
+            )
+            .await;
+        }
         sqlx::query(
             r#"
             INSERT INTO privchat_refresh_tokens
@@ -118,6 +137,9 @@ impl RefreshTokenRepository {
 
     /// 标记 refresh 已使用（`last_used_at = now_ms`）；非 rotation 路径下用。
     pub async fn touch_last_used(&self, jti: &str, now_ms: i64) -> Result<()> {
+        if regional::enabled() {
+            return refresh::touch(&self.pool, jti, now_ms).await;
+        }
         sqlx::query("UPDATE privchat_refresh_tokens SET last_used_at = $1 WHERE jti = $2")
             .bind(now_ms)
             .bind(jti)
@@ -128,6 +150,9 @@ impl RefreshTokenRepository {
 
     /// 按 `jti` revoke。返回受影响行数（0 = miss / 已 revoke 不重复改）。
     pub async fn revoke_by_jti(&self, jti: &str, reason: &str, now_ms: i64) -> Result<u64> {
+        if regional::enabled() {
+            return refresh::revoke(&self.pool, Target::Id(jti), reason, now_ms).await;
+        }
         let res = sqlx::query(
             r#"
             UPDATE privchat_refresh_tokens
@@ -150,6 +175,9 @@ impl RefreshTokenRepository {
         reason: &str,
         now_ms: i64,
     ) -> Result<u64> {
+        if regional::enabled() {
+            return refresh::revoke(&self.pool, Target::Hash(token_hash), reason, now_ms).await;
+        }
         let res = sqlx::query(
             r#"
             UPDATE privchat_refresh_tokens
@@ -173,6 +201,15 @@ impl RefreshTokenRepository {
         reason: &str,
         now_ms: i64,
     ) -> Result<u64> {
+        if regional::enabled() {
+            return refresh::revoke(
+                &self.pool,
+                Target::User(i64::try_from(user_id)?, Some(device_id)),
+                reason,
+                now_ms,
+            )
+            .await;
+        }
         let res = sqlx::query(
             r#"
             UPDATE privchat_refresh_tokens
@@ -191,6 +228,15 @@ impl RefreshTokenRepository {
 
     /// 按 `user_id` revoke 全部活跃 refresh 记录（配合 `bumpSessions` 用）。
     pub async fn revoke_by_user(&self, user_id: u64, reason: &str, now_ms: i64) -> Result<u64> {
+        if regional::enabled() {
+            return refresh::revoke(
+                &self.pool,
+                Target::User(i64::try_from(user_id)?, None),
+                reason,
+                now_ms,
+            )
+            .await;
+        }
         let res = sqlx::query(
             r#"
             UPDATE privchat_refresh_tokens

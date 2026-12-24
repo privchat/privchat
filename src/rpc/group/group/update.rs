@@ -53,7 +53,13 @@ async fn update_profile_with_rename(
     // Capture the rename under the same row lock as the committed mutation.
     let renamed = name != old.0;
     let changed = renamed || description != old.1;
-    let (updated_at, mut sync_version) = if changed {
+    if changed && crate::regional::enabled() {
+        sqlx::query("SAVEPOINT profile_write")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+    }
+    let (updated_at, sync_version) = if changed {
         sqlx::query_as::<_, (i64, i64)>(
             "UPDATE privchat_groups SET name=$2, description=$3, updated_at=now_millis() \
              WHERE group_id=$1 RETURNING updated_at, sync_version",
@@ -67,7 +73,7 @@ async fn update_profile_with_rename(
     } else {
         (old.2, old.3)
     };
-    if renamed {
+    let notice = if renamed {
         let operator_name: Option<String> = sqlx::query_scalar(
             "SELECT COALESCE(display_name, username) FROM privchat_users WHERE user_id=$1",
         )
@@ -87,16 +93,38 @@ async fn update_profile_with_rename(
         .await
         .map_err(|error| RpcError::internal(format!("Group rename notice failed: {error}")))?;
         if crate::regional::enabled() {
-            let image = crate::regional::Event::capture(&mut tx, id as i64, None,
-                Some((name.clone(), description.clone(), updated_at))).await.map_err(regional_error)?;
-            image.submit().await.map_err(regional_error)?;
-            drop(tx);
-            crate::regional::barrier().await.map_err(regional_error)?;
-            sync_version = sqlx::query_scalar("SELECT sync_version FROM privchat_groups WHERE group_id=$1")
-                .bind(request.group_id as i64).fetch_one(pool).await.map_err(db_error)?;
+            Some(Box::new(
+                crate::regional::Event::capture(&mut tx, id as i64, None, None)
+                    .await
+                    .map_err(regional_error)?,
+            ))
         } else {
-            tx.commit().await.map_err(db_error)?;
+            None
         }
+    } else {
+        None
+    };
+    if changed && crate::regional::enabled() {
+        let image = crate::regional::Image::GroupProfile(Box::new(
+            crate::regional::profile::GroupProfile {
+                channel: request.group_id as i64,
+                operator: operator as i64,
+                previous_name: old.0,
+                previous_description: old.1,
+                name: name.clone(),
+                description: description.clone(),
+                updated_at,
+                sync_version,
+                notice,
+            },
+        ));
+        sqlx::query("ROLLBACK TO SAVEPOINT profile_write")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        image.persist(&mut tx).await.map_err(regional_error)?;
+        tx.rollback().await.map_err(db_error)?;
+        image.submit_projected().await.map_err(regional_error)?;
     } else {
         tx.commit().await.map_err(db_error)?;
     }

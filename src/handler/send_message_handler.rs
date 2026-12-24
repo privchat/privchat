@@ -271,8 +271,9 @@ impl MessageHandler for SendMessageHandler {
         let session = self
             .auth_session_manager
             .get_session_info(&context.session_id)
-            .await
-            .map(|s| (s.user_id, s.device_id));
+            .await;
+        let version = session.as_ref().map(|s| s.jwt_claims.session_version);
+        let session = session.map(|s| (s.user_id, s.device_id));
         let (from_uid, sender_device_id) =
             match Self::resolve_authenticated_sender(session, send_message_request.from_uid) {
                 Ok(v) => v,
@@ -1157,7 +1158,7 @@ impl MessageHandler for SendMessageHandler {
             .map_err(|error| ServerError::Protocol(format!("构造兼容消息投影失败: {error}")))?;
         let tx_result = match self
             .message_repository
-            .create_message_and_commit_atomic(AtomicMessageCommitRequest {
+            .commit_with_device(AtomicMessageCommitRequest {
                 message,
                 // None（local_message_id=0）时事务内不 claim dedup key，退化为无幂等发送。
                 // Both wire submission paths share a durable client claim in Raft mode.
@@ -1171,7 +1172,10 @@ impl MessageHandler for SendMessageHandler {
                 channel_type: channel_type_code as i16,
                 event: canonical_event,
                 sender_username: None,
-            })
+            }, version.map(|version| crate::regional::DeviceFence {
+                device: &sender_device_id,
+                version,
+            }))
             .await
         {
             Ok(result) => result,

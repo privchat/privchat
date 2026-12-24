@@ -41,12 +41,18 @@ pub async fn handle(
     let mute_duration = request.mute_duration;
 
     // 计算禁言到期时间
-    let mute_until = if mute_duration > 0 {
-        Some(chrono::Utc::now() + chrono::Duration::seconds(mute_duration as i64))
+    let invalid_duration = || RpcError::validation("禁言时长超出范围".to_string());
+    let duration = if mute_duration > 0 {
+        i64::try_from(mute_duration)
+            .ok()
+            .and_then(chrono::Duration::try_seconds)
+            .ok_or_else(invalid_duration)?
     } else {
-        // 0 表示永久禁言
-        Some(chrono::Utc::now() + chrono::Duration::days(365 * 100))
+        chrono::Duration::days(365 * 100)
     };
+    let mute_until = chrono::Utc::now()
+        .checked_add_signed(duration)
+        .ok_or_else(invalid_duration)?;
 
     // 调用 Channel 服务禁言成员
     // 权限矩阵（MEMBER_MUTE）：群主>管理员>成员；不能操作自己/群主。
@@ -75,7 +81,7 @@ pub async fn handle(
 
     match services
         .channel_service
-        .set_member_muted(&group_id, &user_id, true, mute_until)
+        .moderate_member(group_id, user_id, operator_id, Some(mute_until))
         .await
     {
         Ok(()) => {
@@ -87,8 +93,7 @@ pub async fn handle(
             );
             // 返回禁言到期时间戳（毫秒），0 表示永久禁言
             let muted_until_ts = if mute_duration > 0 {
-                (chrono::Utc::now() + chrono::Duration::seconds(mute_duration as i64))
-                    .timestamp_millis() as u64
+                mute_until.timestamp_millis() as u64
             } else {
                 0 // 永久禁言
             };

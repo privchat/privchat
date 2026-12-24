@@ -18,6 +18,7 @@
 //! 用户仓库 - PostgreSQL 实现
 
 use crate::error::DatabaseError;
+use crate::regional::account::{db_error, Write as AccountWrite};
 use crate::model::user::User;
 use crate::rpc::qr::{generate_qr_key, is_qr_key_unique_violation, QR_KEY_MAX_GENERATION_RETRIES};
 use sqlx::PgPool;
@@ -417,6 +418,7 @@ impl UserRepository {
         let mut last_err: Option<sqlx::Error> = None;
         for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
             let qr_key = generate_qr_key();
+            let mut write = AccountWrite::begin(&self.pool, None).await.map_err(db_error)?;
             let attempt = sqlx::query!(
                 r#"
                 INSERT INTO privchat_users (
@@ -443,11 +445,12 @@ impl UserRepository {
                 business_system_id,
                 qr_key,
             )
-            .fetch_one(self.pool.as_ref())
+            .fetch_one(&mut *write.tx)
             .await;
 
             match attempt {
                 Ok(row) => {
+                    write.commit(row.user_id).await.map_err(db_error)?;
                     let mut created_user = user.clone();
                     created_user.id = row.user_id as u64;
                     return Ok(created_user);
@@ -554,6 +557,7 @@ impl UserRepository {
         let mut last_err: Option<sqlx::Error> = None;
         for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
             let qr_key = generate_qr_key();
+            let mut write = AccountWrite::begin(&self.pool, None).await.map_err(db_error)?;
             let attempt = sqlx::query!(
                 r#"
                 INSERT INTO privchat_users (
@@ -581,11 +585,12 @@ impl UserRepository {
                 business_system_id,
                 qr_key,
             )
-            .fetch_one(self.pool.as_ref())
+            .fetch_one(&mut *write.tx)
             .await;
 
             match attempt {
                 Ok(row) => {
+                    write.commit(row.user_id).await.map_err(db_error)?;
                     let mut created_user = user.clone();
                     created_user.id = row.user_id as u64;
                     return Ok(created_user);
@@ -627,6 +632,7 @@ impl UserRepository {
             business_system_id,
         ) = user.to_db_values();
 
+        let mut write = AccountWrite::begin(&self.pool, Some(user_id)).await.map_err(db_error)?;
         let rows_affected = sqlx::query!(
             r#"
             UPDATE privchat_users
@@ -660,7 +666,7 @@ impl UserRepository {
             last_active_at,
             business_system_id,
         )
-        .execute(self.pool.as_ref())
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| {
             // PostgreSQL 23505 = unique_violation：转 DuplicateEntry，让 service 层透传成 409
@@ -679,6 +685,7 @@ impl UserRepository {
             return Err(DatabaseError::NotFound("User not found".to_string()));
         }
 
+        write.commit(user_id).await.map_err(db_error)?;
         Ok(user.clone())
     }
 
@@ -690,6 +697,7 @@ impl UserRepository {
     ) -> Result<(), DatabaseError> {
         let now = chrono::Utc::now().timestamp_millis();
 
+        let mut write = AccountWrite::begin(&self.pool, Some(user_id as i64)).await.map_err(db_error)?;
         let rows_affected = sqlx::query(
             r#"
             UPDATE privchat_users
@@ -699,7 +707,7 @@ impl UserRepository {
         )
         .bind(user_id as i64)
         .bind(now)
-        .execute(self.pool.as_ref())
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| DatabaseError::Database(format!("Failed to update last login: {}", e)))?;
 
@@ -707,6 +715,7 @@ impl UserRepository {
             return Err(DatabaseError::NotFound("User not found".to_string()));
         }
 
+        write.commit(user_id as i64).await.map_err(db_error)?;
         Ok(())
     }
 
@@ -1068,6 +1077,7 @@ impl UserRepository {
     /// 注意：这里使用软删除，将用户状态设置为禁用
     pub async fn delete(&self, user_id: u64) -> Result<(), DatabaseError> {
         // 使用软删除：将用户状态设置为禁用（status = 2）
+        let mut write = AccountWrite::begin(&self.pool, Some(user_id as i64)).await.map_err(db_error)?;
         sqlx::query!(
             r#"
             UPDATE privchat_users
@@ -1077,10 +1087,11 @@ impl UserRepository {
             chrono::Utc::now().timestamp_millis(),
             user_id as i64,
         )
-        .execute(self.pool.as_ref())
+        .execute(&mut *write.tx)
         .await
         .map_err(|e| DatabaseError::Database(format!("Failed to delete user: {}", e)))?;
 
+        write.commit(user_id as i64).await.map_err(db_error)?;
         Ok(())
     }
 }

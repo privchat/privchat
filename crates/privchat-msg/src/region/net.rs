@@ -1,4 +1,4 @@
-use super::{byte_budget, Budget, Config, Permit};
+use super::{Budget, Config, Permit};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use msgtrans::*;
@@ -7,11 +7,220 @@ use raft::prelude::{Message, MessageType::*};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::mpsc::{self, Sender};
 
+// Separate TCP connections prevent a snapshot or a slow AppendEntries
+// stream from occupying the heartbeat queue. The wire format is unchanged.
+pub(super) const CONTROL: usize = 0;
+pub(super) const LOG: usize = 1;
+pub(super) const SNAPSHOT: usize = 2;
+pub(super) type Lanes<T> = [T; 3];
+pub(super) type Links = Lanes<Sender<(Bytes, Transfer)>>;
+type Inbound = (usize, Message, Transfer);
+
+const BYTES: Lanes<usize> = [4 << 20, 52 << 20, 8 << 20];
+const SEND: Lanes<usize> = [32, 16, 4];
+const RECEIVE: Lanes<usize> = [64, 128, 8];
+pub(super) type Transfer = (Permit, Option<(Permit, Permit)>);
+
+// A hot group can burst up to half the lane. Reserve outbound slots
+// per destination so one disconnected peer cannot consume another's slots.
+pub(super) struct Limits {
+    pub(super) total: Lanes<Budget>,
+    groups: Vec<Lanes<Budget>>,
+    slots: BTreeMap<u64, Vec<Lanes<Budget>>>,
+    refusals: Vec<std::sync::atomic::AtomicU64>,
+}
+
+impl Limits {
+    pub(super) fn new(groups: usize, peers: Option<impl Iterator<Item = u64>>) -> Arc<Self> {
+        let lanes = |counts: Lanes<usize>| counts.map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
+        let per_group =
+            |counts: Lanes<usize>| (0..groups).map(|_| lanes(counts.map(|n| n / 2))).collect();
+        let mut slots = BTreeMap::new();
+        if groups > 1 {
+            if let Some(ids) = peers {
+                for id in ids {
+                    slots.insert(id, per_group(SEND));
+                }
+            } else {
+                slots.insert(0, per_group(RECEIVE));
+            }
+        }
+        Arc::new(Self {
+            total: lanes(BYTES),
+            groups: per_group(BYTES),
+            slots,
+            refusals: (0..groups).map(|_| Default::default()).collect(),
+        })
+    }
+
+    pub(super) fn refused(&self, group: usize) -> u64 {
+        self.refusals[group].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn reserve(
+        &self,
+        group: usize,
+        peer: u64,
+        class: usize,
+        len: usize,
+    ) -> Option<Transfer> {
+        let take = || {
+            let local = if self.groups.len() > 1 {
+                let slots = self.slots.get(&peer)?[group][class]
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()?;
+                let bytes = self.groups[group][class]
+                    .clone()
+                    .try_acquire_many_owned(len as u32)
+                    .ok()?;
+                Some((slots, bytes))
+            } else {
+                None
+            };
+            let total = self.total[class]
+                .clone()
+                .try_acquire_many_owned(len as u32)
+                .ok()?;
+            Some((total, local))
+        };
+        let permit = take();
+        if permit.is_none() {
+            self.refusals[group].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        permit
+    }
+}
+
+pub(super) fn lane(m: &Message) -> usize {
+    match m.get_msg_type() {
+        MsgSnapshot => SNAPSHOT,
+        MsgAppend => LOG,
+        MsgPropose if !m.entries.is_empty() => LOG,
+        _ if m.encoded_len() > 64 * 1024 => LOG,
+        _ => CONTROL,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Idle {
+    Follower {
+        term: u64,
+        leader: u64,
+        pending_end: Option<u64>,
+    },
+    ShardLeader {
+        coordinator: u64,
+    },
+}
+impl Idle {
+    fn accepts(self, msg: &Message) -> bool {
+        match self {
+            Self::Follower {
+                term,
+                leader,
+                pending_end,
+            } => {
+                // A commit-only append can unblock an already durable prefix.
+                // Exclude probes and stale or speculative positions. RawNode
+                // still verifies the preceding term and index before apply.
+                msg.get_msg_type() == MsgAppend
+                    && msg.term == term
+                    && msg.from == leader
+                    && (!msg.entries.is_empty()
+                        || (pending_end == Some(msg.index)
+                            && msg.index == msg.commit
+                            && msg.log_term == term))
+            }
+            Self::ShardLeader { coordinator } => {
+                msg.get_msg_type() == MsgPropose
+                    && !msg.reject
+                    && msg.term == 0
+                    && msg.from == coordinator
+                    && !msg.entries.is_empty()
+                    && msg.entries.len() <= 32
+                    && msg.entries.iter().all(|e| !e.data.is_empty())
+            }
+        }
+    }
+}
+
+pub(super) struct Inbox {
+    lanes: Lanes<mpsc::Receiver<Inbound>>,
+    pending: Lanes<Option<Inbound>>,
+}
+pub(super) fn inbox() -> (Lanes<Sender<Inbound>>, Inbox) {
+    let (control, c) = mpsc::channel(RECEIVE[CONTROL]);
+    let (log, l) = mpsc::channel(RECEIVE[LOG]);
+    let (snapshot, s) = mpsc::channel(RECEIVE[SNAPSHOT]);
+    (
+        [control, log, snapshot],
+        Inbox {
+            lanes: [c, l, s],
+            pending: [None, None, None],
+        },
+    )
+}
+impl Inbox {
+    pub(super) async fn recv(&mut self) -> Option<Inbound> {
+        // Keep lookahead in the lane's own select branch. An endless stream
+        // of duplicate-group appends cannot take priority over heartbeats.
+        async fn take(
+            pending: &mut Option<Inbound>,
+            rx: &mut mpsc::Receiver<Inbound>,
+        ) -> Option<Inbound> {
+            match pending.take() {
+                Some(frame) => Some(frame),
+                None => rx.recv().await,
+            }
+        }
+        let [control, log, snapshot] = &mut self.lanes;
+        let [c, l, s] = &mut self.pending;
+        tokio::select! {
+            m=take(c,control)=>m,
+            m=take(l,log)=>m,
+            m=take(s,snapshot)=>m,
+        }
+    }
+    // Only take data for an idle group. Proposal tickets, authority and
+    // backpressure are still checked by receive_shard. Never bypass FIFO. A
+    // cancelled receive must leave both the message and its permits intact.
+    pub(super) async fn idle_frame(&mut self, eligible: &[Option<Idle>; 16]) -> Option<Inbound> {
+        let next = match self.pending[LOG].take() {
+            Some(frame) => frame,
+            None => self.lanes[LOG].recv().await?,
+        };
+        let msg = &next.1;
+        if eligible[next.0].is_some_and(|idle| idle.accepts(msg)) {
+            return Some(next);
+        }
+        self.pending[LOG] = Some(next);
+        None
+    }
+
+    // Only drain an already queued prefix of independent replication traffic.
+    // Never wait to form a batch or pass an earlier frame in the same lane.
+    pub(super) fn next_replication(&mut self, class: usize, seen: u64) -> Option<Inbound> {
+        if self.pending[class].is_some() || seen.count_ones() >= 4 {
+            return None;
+        }
+        let next = self.lanes[class].try_recv().ok()?;
+        if next.0 == 0
+            || seen & (1 << next.0) != 0
+            || !matches!(next.1.get_msg_type(), MsgAppend | MsgAppendResponse)
+        {
+            self.pending[class] = Some(next);
+            return None;
+        }
+        Some(next)
+    }
+}
+
 struct Listener {
-    budget: Budget,
+    budget: Arc<Limits>,
     id: u64,
     headers: BTreeMap<u64, Bytes>,
-    inbound: Sender<(usize, Message, Permit)>,
+    inbound: Lanes<Sender<Inbound>>,
     groups: usize,
 }
 #[async_trait::async_trait]
@@ -39,13 +248,6 @@ impl SessionHandler for Listener {
         } else {
             0
         };
-        let Ok(permit) = self
-            .budget
-            .clone()
-            .try_acquire_many_owned(data.len() as u32)
-        else {
-            return;
-        };
         let Ok(m) = Message::decode(data) else {
             return;
         };
@@ -63,23 +265,30 @@ impl SessionHandler for Listener {
                     | MsgRequestPreVote
                     | MsgRequestPreVoteResponse
                     | MsgTimeoutNow
+                    | MsgReadIndex
+                    | MsgPropose
                     | MsgReadIndexResp
             )
         {
             return;
         }
+        let class = lane(&m);
+        let Some(permit) = self.budget.reserve(group, 0, class, p.payload().len()) else {
+            return;
+        };
         // Only Raft's own persisted responses count. A separate transport
         // receipt would serialize each peer stream behind an extra RTT.
-        let _ = self.inbound.send((group, m, permit)).await;
+        let _ = self.inbound[class].send((group, m, permit)).await;
     }
 }
 
 pub async fn serve(
     c: &Config,
     cfg: &privchat::config::ServerConfig,
-    tx: Sender<(usize, Message, Permit)>,
-    failures: Sender<u64>,
-) -> Result<BTreeMap<u64, Sender<(Bytes, Permit)>>> {
+    tx: Lanes<Sender<Inbound>>,
+    budget: Arc<Limits>,
+    failures: Sender<(usize, u64)>,
+) -> Result<BTreeMap<u64, Links>> {
     let keys: BTreeMap<String, String> =
         serde_json::from_str(&std::env::var("PRIVCHAT_RAFT_KEYS")?)
             .context("invalid Raft credentials")?;
@@ -119,7 +328,7 @@ pub async fn serve(
             .protocol(proto)
             .max_connections(4 * c.peers.len())
             .build(Arc::new(Listener {
-                budget: byte_budget(),
+                budget,
                 id: c.node_id,
                 headers,
                 inbound: tx,
@@ -137,49 +346,249 @@ pub async fn serve(
         if peer.id == c.node_id {
             continue;
         }
-        let (send, mut receive) = mpsc::channel::<(Bytes, Permit)>(16);
-        output.insert(peer.id, send);
-        let header = header.clone();
-        let lost = failures.clone();
-        let id = peer.id;
-        let proto = TcpClientConfig::new(&peer.addr)?
-            .server_name("privchat-raft")
-            .spki_pins([peer.pin.clone()])
-            .connect_timeout(Duration::from_millis(600));
-        tokio::spawn(async move {
-            let mut active: Option<TransportClient> = None;
-            while let Some((data, _permit)) = receive.recv().await {
-                if active.is_none() {
-                    let Ok(mut client) = TransportClientBuilder::new()
-                        .protocol(proto.clone())
-                        .build()
-                        .await
-                    else {
-                        break;
+        let mut links = Vec::with_capacity(3);
+        for (class, slots) in SEND.into_iter().enumerate() {
+            let (send, mut receive) = mpsc::channel::<(Bytes, Transfer)>(slots);
+            links.push(send);
+            let multi = c.groups > 1;
+            let header = header.clone();
+            let lost = failures.clone();
+            let id = peer.id;
+            let proto = TcpClientConfig::new(&peer.addr)?
+                .server_name("privchat-raft")
+                .spki_pins([peer.pin.clone()])
+                .connect_timeout(Duration::from_millis(600));
+            tokio::spawn(async move {
+                let mut active: Option<TransportClient> = None;
+                while let Some((data, _permit)) = receive.recv().await {
+                    let group = if multi { data[0] as usize } else { 0 };
+                    // Snapshot errors lack attempt IDs. A delayed error must
+                    // not abort a newer transfer. The leader times these out.
+                    let failed = || {
+                        if class != SNAPSHOT {
+                            let _ = lost.try_send((group, id));
+                        }
                     };
-                    if !matches!(
-                        tokio::time::timeout(Duration::from_secs(1), client.connect()).await,
-                        Ok(Ok(_))
-                    ) {
-                        let _ = lost.try_send(id);
-                        let _ = client.shutdown().await;
-                        continue;
+                    if active.is_none() {
+                        let Ok(mut client) = TransportClientBuilder::new()
+                            .protocol(proto.clone())
+                            .build()
+                            .await
+                        else {
+                            failed();
+                            continue;
+                        };
+                        if !matches!(
+                            tokio::time::timeout(Duration::from_secs(1), client.connect()).await,
+                            Ok(Ok(_))
+                        ) {
+                            failed();
+                            retire(client).await;
+                            continue;
+                        }
+                        active = Some(client);
                     }
-                    active = Some(client);
+                    let send = active
+                        .as_ref()
+                        .unwrap()
+                        .send_with_options(data, SendOptions::new().ext_header(header.clone()));
+                    if !matches!(
+                        tokio::time::timeout(Duration::from_millis(750), send).await,
+                        Ok(Ok(()))
+                    ) {
+                        failed();
+                        retire(active.take().unwrap()).await;
+                    }
                 }
-                let send = active
-                    .as_ref()
-                    .unwrap()
-                    .send_with_options(data, SendOptions::new().ext_header(header.clone()));
-                if !matches!(
-                    tokio::time::timeout(Duration::from_millis(750), send).await,
-                    Ok(Ok(()))
-                ) {
-                    let _ = lost.try_send(id);
-                    let _ = active.take().unwrap().shutdown().await;
-                }
-            }
-        });
+            });
+        }
+        output.insert(
+            peer.id,
+            links
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid Raft lane count"))?,
+        );
     }
     Ok(output)
+}
+
+#[cfg(test)]
+pub(super) fn hold_snapshot_slots<T>(queue: &Sender<T>) -> Vec<mpsc::OwnedPermit<T>> {
+    let held = (0..queue.max_capacity())
+        .map(|_| {
+            queue
+                .clone()
+                .try_reserve_owned()
+                .expect("fixture snapshot lane must be empty")
+        })
+        .collect();
+    assert_eq!(queue.capacity(), 0);
+    held
+}
+
+// msgtrans owns teardown after shutdown starts. Bound how long a lane
+// holds its byte permit and stalls reconnect waiting for the old socket.
+async fn retire(client: TransportClient) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), client.shutdown()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_group_cannot_take_the_last_peer_slots_or_lane_bytes() {
+        for class in [CONTROL, LOG, SNAPSHOT] {
+            let limits = Limits::new(16, Some([2, 3].into_iter()));
+            let held: Vec<_> = (0..SEND[class] / 2)
+                .map(|_| limits.reserve(0, 2, class, 1).unwrap())
+                .collect();
+            assert!(limits.reserve(0, 2, class, 1).is_none());
+            assert!(limits.reserve(0, 3, class, 1).is_some());
+            assert!(limits.reserve(15, 2, class, 1).is_some());
+            drop(held);
+            let inbound = Limits::new(2, None::<std::iter::Empty<u64>>);
+            let size = if class == CONTROL {
+                64 * 1024
+            } else {
+                super::super::FRAME_LIMIT
+            };
+            let held: Vec<_> = (0..BYTES[class] / 2 / size)
+                .map(|_| inbound.reserve(0, 0, class, size).unwrap())
+                .collect();
+            assert!(inbound.reserve(0, 0, class, 1).is_none());
+            assert_eq!(inbound.refused(0), 1);
+            assert_eq!(inbound.total[class].available_permits(), BYTES[class] / 2);
+            assert!(inbound.reserve(1, 0, class, size).is_some());
+            drop(held);
+            assert_eq!(inbound.total[class].available_permits(), BYTES[class]);
+            assert_eq!(
+                inbound.slots[&0][0][class].available_permits(),
+                RECEIVE[class] / 2
+            );
+            let single = Limits::new(1, Some([2].into_iter()));
+            assert!(single.reserve(0, 2, class, BYTES[class]).is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn lookahead_preserves_lane_order_and_reservations() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(8, None::<std::iter::Empty<u64>>);
+    for (index, group) in [1, 2, 2, 0, 3, 4, 5, 6, 7].into_iter().enumerate() {
+        let mut m = Message::default();
+        m.set_msg_type(MsgAppend);
+        m.index = index as u64;
+        let permit = budget.reserve(group, 0, LOG, 1).unwrap();
+        tx[LOG].try_send((group, m, permit)).unwrap();
+    }
+    for expected in [vec![0, 1], vec![2], vec![3], vec![4, 5, 6, 7], vec![8]] {
+        let mut seen = 0;
+        let mut frame = rx.recv().await;
+        let mut actual = Vec::new();
+        while let Some((group, m, _)) = frame.take() {
+            actual.push(m.index);
+            if group != 0 {
+                seen |= 1 << group;
+                frame = rx.next_replication(LOG, seen);
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(budget.total[LOG].available_permits(), BYTES[LOG]);
+}
+
+#[tokio::test]
+async fn overlapping_append_requires_exact_idle_follower_binding() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(4, None::<std::iter::Empty<u64>>);
+    let mut eligible = [None; 16];
+    eligible[2] = Some(Idle::Follower {
+        term: 5,
+        leader: 3,
+        pending_end: Some(9),
+    });
+    for (group, term, from, kind, data) in [
+        (0, 5, 3, MsgAppend, true),
+        (2, 6, 3, MsgAppend, true),
+        (2, 5, 1, MsgAppend, true),
+        (2, 5, 3, MsgPropose, true),
+        (2, 5, 3, MsgAppend, false),
+    ] {
+        let mut m = Message {
+            term,
+            from,
+            ..Default::default()
+        };
+        m.set_msg_type(kind);
+        if data {
+            m.entries.push(Default::default());
+        }
+        let permit = budget.reserve(group, 0, LOG, 1).unwrap();
+        tx[LOG].try_send((group, m.clone(), permit)).unwrap();
+        assert!(rx.idle_frame(&eligible).await.is_none());
+        assert_eq!(budget.total[LOG].available_permits(), BYTES[LOG] - 1);
+        assert_eq!(rx.recv().await.unwrap().1, m);
+    }
+    assert_eq!(budget.total[LOG].available_permits(), BYTES[LOG]);
+}
+
+#[test]
+fn commit_only_overlap_requires_exact_pending_end() {
+    for (end, index, commit, log_term, accepted) in [
+        (None, 9, 9, 5, false),
+        (Some(9), 9, 8, 5, false),
+        (Some(9), 8, 8, 5, false),
+        (Some(9), 9, 10, 5, false),
+        (Some(9), 9, 9, 4, false),
+        (Some(9), 9, 9, 5, true),
+    ] {
+        let idle = Idle::Follower {
+            term: 5,
+            leader: 3,
+            pending_end: end,
+        };
+        let mut m = Message {
+            term: 5,
+            from: 3,
+            index,
+            commit,
+            log_term,
+            ..Default::default()
+        };
+        m.set_msg_type(MsgAppend);
+        assert_eq!(idle.accepts(&m), accepted);
+        m.from = 1;
+        assert!(!idle.accepts(&m));
+        m.from = 3;
+        m.term = 6;
+        assert!(!idle.accepts(&m));
+    }
+}
+
+#[test]
+fn overlapping_forward_excludes_control_frames_and_foreign_coordinators() {
+    let idle = Idle::ShardLeader { coordinator: 3 };
+    let mut msg = Message {
+        from: 3,
+        ..Default::default()
+    };
+    msg.set_msg_type(MsgPropose);
+    assert!(!idle.accepts(&msg));
+    msg.entries.push(Default::default());
+    assert!(!idle.accepts(&msg));
+    msg.entries[0].data = vec![1];
+    assert!(idle.accepts(&msg));
+    msg.from = 1;
+    assert!(!idle.accepts(&msg));
+    msg.from = 3;
+    msg.reject = true;
+    assert!(!idle.accepts(&msg));
+    msg.reject = false;
+    msg.term = 4;
+    assert!(!idle.accepts(&msg));
+    msg.term = 0;
+    msg.entries.push(Default::default());
+    assert!(!idle.accepts(&msg));
 }

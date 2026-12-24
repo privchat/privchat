@@ -64,6 +64,15 @@ pub async fn backfill_from_entries(
     entries: Vec<(u64, serde_json::Value)>,
     dry_run: bool,
 ) -> Result<PrivacyBackfillReport> {
+    // The offline CLI has no authority. Out-of-band updates would advance
+    // sync_version without a matching predecessor in the account log.
+    if !dry_run && sqlx::query_scalar::<_, bool>(
+        "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL
+            OR to_regclass('public.privchat_raft_routes') IS NOT NULL
+            OR to_regclass('public.privchat_raft_retired') IS NOT NULL"
+    ).fetch_one(pool).await? {
+        anyhow::bail!("regional database requires privacy updates through Msg");
+    }
     let mut report = PrivacyBackfillReport {
         scanned: entries.len(),
         ..Default::default()

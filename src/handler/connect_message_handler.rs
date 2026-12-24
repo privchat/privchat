@@ -176,10 +176,7 @@ impl MessageHandler for ConnectMessageHandler {
 
         // 3. 检查 token 是否被撤销
         if self.token_revocation_service.is_revoked(&claims.jti).await {
-            warn!(
-                "❌ ConnectMessageHandler: Token 已被撤销 (jti: {})",
-                claims.jti
-            );
+            warn!("ConnectMessageHandler: Token 已被撤销");
             return self
                 .create_error_response(ErrorCode::TokenRevoked, "Token 已被撤销，请重新登录");
         }
@@ -253,6 +250,26 @@ impl MessageHandler for ConnectMessageHandler {
                 return self.create_error_response(ErrorCode::InternalError, "设备会话验证失败");
             }
         }
+
+        // Publish neither a session nor presence until the first-use audit
+        // is durable. A retry after a lost response reuses the same audit.
+        let regional_login = if crate::regional::enabled() {
+            match self
+                .record_login_log(user_id, &device_id, &claims, &connect_request, &context)
+                .await
+            {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    warn!(user_id, "regional login audit unavailable");
+                    return self.create_error_response(
+                        ErrorCode::InternalError,
+                        "登录记录暂不可用，请重试",
+                    );
+                }
+            }
+        } else {
+            None
+        };
 
         // 🔐 4.5. 绑定认证会话（用于后续 RPC 权限控制）
         // client_pts 初始化为 0，推送离线消息后更新
@@ -357,14 +374,18 @@ impl MessageHandler for ConnectMessageHandler {
 
         // 7. ✨ 记录登录日志（仅首次 token 认证时记录）
         // 这将记录：token 首次使用时间、设备信息、IP、风险评分等
-        let (first_token_auth, first_device_login) = match self
-            .record_login_log(user_id, &device_id, &claims, &connect_request, &context)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("⚠️ ConnectMessageHandler: 记录登录日志失败: {}", e);
-                (false, false)
+        let (first_token_auth, first_device_login) = if let Some(result) = regional_login {
+            result
+        } else {
+            match self
+                .record_login_log(user_id, &device_id, &claims, &connect_request, &context)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!("⚠️ ConnectMessageHandler: 记录登录日志失败: {}", e);
+                    (false, false)
+                }
             }
         };
 
@@ -496,15 +517,14 @@ impl ConnectMessageHandler {
 
         // 1. 检查 token 是否已被记录（防止重复记录）
         let token_jti = &claims.jti;
-        if self.login_log_repository.is_token_logged(token_jti).await? {
-            debug!("📝 Token {} 已记录，跳过", token_jti);
+        if !crate::regional::enabled()
+            && self.login_log_repository.is_token_logged(token_jti).await?
+        {
+            debug!(user_id, "login audit already recorded");
             return Ok((false, false));
         }
 
-        info!(
-            "📝 记录登录日志: user={}, device={}, token={}",
-            user_id, device_id, token_jti
-        );
+        debug!(user_id, "checking login audit");
 
         // 2. 解析设备 ID
         let device_uuid = crate::auth::parse_device_id(device_id)
@@ -512,12 +532,13 @@ impl ConnectMessageHandler {
 
         // 2.1 在写入当前条目之前先查 (user, device) 是否有过历史记录——这样查询
         // 不会算上即将写入的这一条。refresh 时该值为 true（已存在），用于跳过提醒。
-        let device_already_logged = self
-            .login_log_repository
-            .has_prior_device_login(user_id as i64, device_uuid)
-            .await
-            .unwrap_or(false);
-        let first_device_login = !device_already_logged;
+        // Regional creation determines this under the same barrier as the insert.
+        let first_device_login = !crate::regional::enabled()
+            && !self
+                .login_log_repository
+                .has_prior_device_login(user_id as i64, device_uuid)
+                .await
+                .unwrap_or(false);
 
         // 3. 提取设备信息
         let device_info = &connect_request.device_info;
@@ -561,6 +582,14 @@ impl ConnectMessageHandler {
             },
             metadata: None,
         };
+
+        if crate::regional::enabled() {
+            let (log, created) = self.login_log_repository.create_once(log_request).await?;
+            if created && log.is_suspicious() {
+                warn!(user_id, risk_score, "suspicious login recorded");
+            }
+            return Ok((created, created && log.is_new_device));
+        }
 
         // 7. 保存登录日志（spawn 到后台，不阻塞认证响应）
         let log_repo = self.login_log_repository.clone();

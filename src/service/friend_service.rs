@@ -116,7 +116,8 @@ impl FriendService {
             ));
         }
 
-        if self.is_friend(from_user_id, to_user_id).await {
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, from_user_id, to_user_id).await?;
+        if pair.friends().await? {
             return Err(ServerError::Duplicate("Already friends".to_string()));
         }
 
@@ -146,10 +147,11 @@ impl FriendService {
         .bind(source_id_str)
         .bind(message)
         .bind(now)
-        .execute(self.pool.as_ref())
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| ServerError::Database(format!("Failed to save friend request: {}", e)))?;
 
+        pair.commit().await?;
         info!("✅ 好友请求已发送: {} -> {}", from_user_id, to_user_id);
         Ok(now as u64)
     }
@@ -176,6 +178,7 @@ impl FriendService {
     pub async fn reject_friend_request(&self, user_id: u64, from_user_id: u64) -> Result<bool> {
         info!("🛑 用户 {} 拒绝来自 {} 的好友申请", user_id, from_user_id);
 
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, from_user_id).await?;
         let now = chrono::Utc::now().timestamp_millis();
         let affected = sqlx::query(
             r#"
@@ -189,11 +192,12 @@ impl FriendService {
         .bind(from_user_id as i64)
         .bind(user_id as i64)
         .bind(now)
-        .execute(self.pool.as_ref())
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| ServerError::Database(format!("Failed to reject friend request: {}", e)))?
         .rows_affected();
 
+        pair.commit().await?;
         Ok(affected > 0)
     }
 
@@ -211,6 +215,7 @@ impl FriendService {
             requester_id, target_user_id
         );
 
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, requester_id, target_user_id).await?;
         let now = chrono::Utc::now().timestamp_millis();
         let affected = sqlx::query(
             r#"
@@ -224,11 +229,12 @@ impl FriendService {
         .bind(requester_id as i64)
         .bind(target_user_id as i64)
         .bind(now)
-        .execute(self.pool.as_ref())
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| ServerError::Database(format!("Failed to recall friend request: {}", e)))?
         .rows_affected();
 
+        pair.commit().await?;
         Ok(affected > 0)
     }
 
@@ -270,15 +276,11 @@ impl FriendService {
     ) -> Result<AcceptFriendRequestResult> {
         info!("✅ 用户 {} 接受来自 {} 的好友请求", user_id, from_user_id);
 
-        if self.is_friend(user_id, from_user_id).await {
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, from_user_id).await?;
+        if pair.friends().await? {
             info!("ℹ️ 用户 {} 与 {} 已是好友", user_id, from_user_id);
             return Ok(AcceptFriendRequestResult::AlreadyFriends);
         }
-
-        let mut tx =
-            self.pool.begin().await.map_err(|e| {
-                ServerError::Database(format!("Failed to begin transaction: {}", e))
-            })?;
 
         let pending_row = sqlx::query_as::<_, (Option<String>, Option<String>)>(
             r#"
@@ -292,7 +294,7 @@ impl FriendService {
         )
         .bind(from_user_id as i64)
         .bind(user_id as i64)
-        .fetch_optional(tx.as_mut())
+        .fetch_optional(pair.tx.as_mut())
         .await
         .map_err(|e| ServerError::Database(format!("Failed to query pending request: {}", e)))?;
 
@@ -311,7 +313,7 @@ impl FriendService {
             .bind(from_user_id as i64)
             .bind(user_id as i64)
             .bind(now)
-            .execute(tx.as_mut())
+            .execute(pair.tx.as_mut())
             .await
             .map_err(|e| {
                 ServerError::Database(format!("Failed to update request status: {}", e))
@@ -335,20 +337,18 @@ impl FriendService {
             .bind(source_str.clone())
             .bind(source_id_str.clone())
             .bind(now)
-            .execute(tx.as_mut())
+            .execute(pair.tx.as_mut())
             .await
             .map_err(|e| ServerError::Database(format!("Failed to upsert reciprocal friendship: {}", e)))?;
 
-            tx.commit().await.map_err(|e| {
-                ServerError::Database(format!("Failed to commit transaction: {}", e))
-            })?;
+            pair.commit().await?;
 
             let source = source_from_strings(source_str, source_id_str);
             info!("✅ 好友关系已建立: {} <-> {}", user_id, from_user_id);
             Ok(AcceptFriendRequestResult::Accepted(source))
         } else {
             // 兜底二次检查，避免并发下把“已是好友”误判为过期
-            if self.is_friend(user_id, from_user_id).await {
+            if pair.friends().await? {
                 info!(
                     "ℹ️ 用户 {} 与 {} 已是好友（并发兜底）",
                     user_id, from_user_id
@@ -389,9 +389,8 @@ impl FriendService {
     pub async fn remove_friend(&self, user_id: u64, friend_id: u64) -> Result<()> {
         info!("🗑️ 用户 {} 删除好友 {}", user_id, friend_id);
 
-        let db = |e| ServerError::Database(format!("Failed to remove friendship: {e}"));
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        crate::service::assistant_direct::guard_relationship_removal(&mut tx, user_id, friend_id).await?;
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, friend_id).await?;
+        crate::service::assistant_direct::guard_relationship_removal(&mut pair.tx, user_id, friend_id).await?;
 
         sqlx::query(
             r#"
@@ -405,11 +404,11 @@ impl FriendService {
         .bind(user_id as i64)
         .bind(friend_id as i64)
         .bind(chrono::Utc::now().timestamp_millis())
-        .execute(&mut *tx)
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| ServerError::Database(format!("Failed to remove friendship: {}", e)))?;
 
-        tx.commit().await.map_err(db)?;
+        pair.commit().await?;
 
         info!("✅ 好友关系已删除: {} <-> {}", user_id, friend_id);
         Ok(())
@@ -510,7 +509,8 @@ impl FriendService {
         alias: Option<String>,
     ) -> Result<bool> {
         // 先检查好友关系
-        let is_friend = self.is_friend(user_id, friend_id).await;
+        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, friend_id).await?;
+        let is_friend = pair.friends().await?;
         if !is_friend {
             return Err(ServerError::Validation(
                 "不是好友关系，无法设置备注".to_string(),
@@ -529,10 +529,11 @@ impl FriendService {
         .bind(user_id as i64)
         .bind(friend_id as i64)
         .bind(&alias_val)
-        .execute(self.pool.as_ref())
+        .execute(&mut *pair.tx)
         .await
         .map_err(|e| ServerError::Database(format!("Failed to set alias: {}", e)))?;
 
+        pair.commit().await?;
         tracing::info!(
             "✅ 设置好友备注: user_id={}, friend_id={}, alias={:?}",
             user_id,

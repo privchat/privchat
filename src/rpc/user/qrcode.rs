@@ -67,30 +67,42 @@ pub async fn refresh(
 ) -> RpcResult<Value> {
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
 
-    let old_qr_key: String =
-        sqlx::query_scalar::<_, String>("SELECT qr_key FROM privchat_users WHERE user_id = $1")
-            .bind(user_id as i64)
-            .fetch_optional(services.channel_service.pool())
-            .await
-            .map_err(|e| RpcError::internal(format!("读取旧 qr_key 失败: {}", e)))?
-            .ok_or_else(|| RpcError::not_found("用户不存在".to_string()))?;
-
     let mut last_err: Option<sqlx::Error> = None;
-    let mut new_qr_key: Option<String> = None;
+    let mut rotated = None;
     for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
         let candidate = generate_qr_key();
+        let mut write = crate::regional::account::Write::begin(
+            services.channel_service.pool(),
+            Some(user_id as i64),
+        )
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+        let previous: String =
+            sqlx::query_scalar("SELECT qr_key FROM privchat_users WHERE user_id=$1 FOR UPDATE")
+                .bind(user_id as i64)
+                .fetch_optional(&mut *write.tx)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .ok_or_else(|| RpcError::not_found("用户不存在".to_string()))?;
         let attempt = sqlx::query(
             "UPDATE privchat_users SET qr_key = $1, updated_at = $2 WHERE user_id = $3",
         )
         .bind(&candidate)
         .bind(chrono::Utc::now().timestamp_millis())
         .bind(user_id as i64)
-        .execute(services.channel_service.pool())
+        .execute(&mut *write.tx)
         .await;
 
         match attempt {
-            Ok(_) => {
-                new_qr_key = Some(candidate);
+            Ok(result) => {
+                if result.rows_affected() != 1 {
+                    return Err(RpcError::not_found("用户不存在".to_string()));
+                }
+                write
+                    .commit(user_id as i64)
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+                rotated = Some((previous, candidate));
                 break;
             }
             Err(e) if is_qr_key_unique_violation(&e) => {
@@ -103,7 +115,7 @@ pub async fn refresh(
         }
     }
 
-    let new_qr_key = new_qr_key.ok_or_else(|| {
+    let (old_qr_key, new_qr_key) = rotated.ok_or_else(|| {
         RpcError::internal(format!(
             "qr_key UNIQUE 冲突重试 {} 次仍失败: {:?}",
             QR_KEY_MAX_GENERATION_RETRIES, last_err

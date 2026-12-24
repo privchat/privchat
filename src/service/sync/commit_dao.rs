@@ -337,6 +337,16 @@ impl CommitLogDao {
         last_pts: u64,
         limit: u32,
     ) -> Result<Vec<ServerCommit>> {
+        self.query_page(channel_id, last_pts, limit, None).await
+    }
+
+    pub(super) async fn query_page(
+        &self,
+        channel_id: u64,
+        last_pts: u64,
+        limit: u32,
+        tail: Option<(u64, Vec<serde_json::Value>)>,
+    ) -> Result<Vec<ServerCommit>> {
         use privchat_protocol::rpc::sync::SenderInfo;
 
         debug!(
@@ -361,30 +371,50 @@ impl CommitLogDao {
             canonical_event: Option<Vec<u8>>,
         }
 
-        let rows = sqlx::query_as::<_, CommitRow>(
-            r#"
-            SELECT 
-                id, pts, server_msg_id, local_message_id, channel_id, channel_type,
+        // Decode PostgreSQL bytea and nullable fields exactly as in the normal projection.
+        // UNION collapses identical rows when the projector catches up mid-read.
+        const STORED: &str =
+            "SELECT id, pts, server_msg_id, local_message_id, channel_id, channel_type,
                 message_type, content, server_timestamp, sender_id, sender_username,
-                event_schema_version, canonical_event
-            FROM privchat_commit_log
-            WHERE channel_id = $1 AND pts > $2
-            ORDER BY pts ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(last_pts as i64)
-        .bind(limit as i64)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(|e| {
+                event_schema_version, canonical_event FROM privchat_commit_log
+                WHERE channel_id=$1 AND pts>$2 ORDER BY pts LIMIT $3";
+        const MERGED: &str = "WITH events AS (
+                (SELECT * FROM privchat_commit_log
+                 WHERE channel_id=$1 AND pts>$2 AND pts<=$5 ORDER BY pts LIMIT $3)
+                UNION
+                SELECT * FROM jsonb_populate_recordset(NULL::privchat_commit_log,$4::jsonb)
+                WHERE channel_id=$1 AND pts>$2 AND pts<=$5
+            ), page AS (
+                SELECT *,sum(pg_column_size(events)) OVER (ORDER BY pts) AS bytes
+                FROM events ORDER BY pts LIMIT $3
+            )
+            SELECT id, pts, server_msg_id, local_message_id, channel_id, channel_type,
+                message_type, content, server_timestamp, sender_id, sender_username,
+                event_schema_version, canonical_event FROM page WHERE bytes<=2097152 ORDER BY pts";
+        let merged = tail.is_some();
+        let mut query = sqlx::query_as::<_, CommitRow>(if merged { MERGED } else { STORED })
+            .bind(channel_id as i64)
+            .bind(last_pts as i64)
+            .bind(limit as i64);
+        if let Some((target, records)) = tail {
+            query = query
+                .bind(serde_json::Value::Array(records))
+                .bind(target as i64);
+        }
+        let rows = query.fetch_all(self.db.pool()).await.map_err(|e| {
             error!(
                 "查询 Commits 失败: channel_id={}, last_pts={}, error={}",
                 channel_id, last_pts, e
             );
             crate::error::ServerError::Database(format!("Failed to query commits: {}", e))
         })?;
+
+        if merged && rows.windows(2).any(|pair| pair[0].pts == pair[1].pts) {
+            error!(channel_id, "Raft and PostgreSQL disagree at the same PTS");
+            return Err(crate::error::ServerError::ServiceUnavailable(
+                "conflicting timeline events".into(),
+            ));
+        }
 
         let commits: Vec<ServerCommit> = rows
             .into_iter()
@@ -531,4 +561,56 @@ mod tests {
     async fn test_save_and_query_commits() {
         // 测试保存和查询 Commits
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires a disposable, migrated PRIVCHAT_TEST_DATABASE_URL"]
+async fn regional_difference_overlap_in_postgres() -> anyhow::Result<()> {
+    let config=crate::config::DatabaseConfig{max_connections:1,min_connections:1,..Default::default()};
+    let db=Arc::new(Database::new_with_config(&std::env::var("PRIVCHAT_TEST_DATABASE_URL")?,&config).await?);
+    // A session-private relation with production types; never insert fixture data into the business table.
+    sqlx::query("CREATE TEMP TABLE privchat_commit_log AS SELECT * FROM public.privchat_commit_log WITH NO DATA")
+        .execute(db.pool()).await?;
+    sqlx::query("INSERT INTO privchat_commit_log(id,pts,server_msg_id,channel_id,channel_type,message_type,content,server_timestamp,sender_id,canonical_event)
+        SELECT i,i,i,7,1,'text','{}',100,2,decode('deadbeef','hex') FROM generate_series(99,102) i")
+        .execute(db.pool()).await?;
+    let row:serde_json::Value=sqlx::query_scalar("SELECT to_jsonb(c) FROM privchat_commit_log c WHERE pts=100")
+        .fetch_one(db.pool()).await?;
+    let dao=CommitLogDao::new(db.clone());
+    let commits=dao.query_page(7,98,10,Some((101,vec![row.clone()]))).await?;
+    assert_eq!(commits.iter().map(|c|c.pts).collect::<Vec<_>>(),[99,100,101]);
+    assert_eq!(commits[1].canonical_event.as_deref(),Some(&[0xde,0xad,0xbe,0xef][..]));
+    let mut conflict=row;
+    conflict["content"]=serde_json::json!({"content":"different"});
+    let error=dao.query_page(7,98,10,Some((101,vec![conflict]))).await.unwrap_err();
+    assert!(matches!(error,crate::error::ServerError::ServiceUnavailable(_)));
+    // Pin a read view at 96 while the projector advances between loading
+    // each journal page and reading PostgreSQL. The final SQL prefix runs
+    // past the pinned view. Never expose that newer suffix.
+    sqlx::query("CREATE TEMP TABLE hot_events AS SELECT * FROM privchat_commit_log WITH NO DATA")
+        .execute(db.pool()).await?;
+    sqlx::query("INSERT INTO hot_events(id,pts,server_msg_id,channel_id,channel_type,message_type,content,server_timestamp,sender_id,canonical_event)
+        SELECT i,i,i,8,1,'text',jsonb_build_object('payload',repeat('x',49152)),100,2,decode('deadbeef','hex')
+        FROM generate_series(1,104) i").execute(db.pool()).await?;
+    let mut cursor=0u64;
+    let mut projected=0i64;
+    for next in [16i64,48,64,80,104] {
+        let tail:Vec<serde_json::Value>=sqlx::query_scalar(
+            "SELECT to_jsonb(h) FROM hot_events h WHERE pts>$1 AND pts<=96 ORDER BY pts LIMIT 32")
+            .bind(projected.max(cursor as i64)).fetch_all(db.pool()).await?;
+        sqlx::query("INSERT INTO privchat_commit_log SELECT * FROM hot_events WHERE pts>$1 AND pts<=$2")
+            .bind(projected).bind(next).execute(db.pool()).await?;
+        projected=next;
+        let page=dao.query_page(8,cursor,24,Some((96,tail))).await?;
+        assert_eq!(page.len(),(96-cursor).min(24) as usize);
+        for commit in page.into_iter().take(23) {
+            cursor+=1;
+            assert_eq!((commit.pts,commit.server_msg_id),(cursor,cursor));
+            assert_eq!(commit.content["payload"].as_str().unwrap().len(),49152);
+        }
+    }
+    assert_eq!(cursor,96);
+    assert!(dao.query_page(8,96,24,Some((96,vec![]))).await?.is_empty());
+    Ok(())
 }

@@ -92,7 +92,7 @@ pub async fn handle(
     // 3. 设置全员禁言
     services
         .channel_service
-        .set_channel_all_muted(&group_id, muted)
+        .set_channel_all_muted_by(operator_id, &group_id, muted)
         .await
         .map_err(|e| RpcError::internal(format!("设置全员禁言失败: {}", e)))?;
 
