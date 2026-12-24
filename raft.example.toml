@@ -4,6 +4,12 @@ cluster = "chat-local-001"
 region = "local"
 node_id = 1
 dir = "./state/raft-1"
+# Immutable at bootstrap. Valid group counts are 1, 2, 4, 8, 16.
+groups = 1
+# Pre-provision a private durable shared directory to enable compaction.
+# archive_dir = "/mnt/privchat-archive"
+checkpoint_entries = 8192
+# Add spare = true under an extra [[peers]] table for a non-voting standby.
 
 [[peers]]
 id = 1

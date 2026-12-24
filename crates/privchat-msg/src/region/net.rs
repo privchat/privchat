@@ -1,4 +1,4 @@
-use super::Config;
+use super::{byte_budget, Budget, Config, Permit};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use msgtrans::*;
@@ -8,9 +8,11 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::mpsc::{self, Sender};
 
 struct Listener {
+    budget: Budget,
     id: u64,
     headers: BTreeMap<u64, Bytes>,
-    inbound: Sender<Message>,
+    inbound: Sender<(usize, Message, Permit)>,
+    groups: usize,
 }
 #[async_trait::async_trait]
 impl SessionHandler for Listener {
@@ -24,14 +26,35 @@ impl SessionHandler for Listener {
         if p.payload().len() > super::FRAME_LIMIT {
             return;
         }
-        let Ok(m) = Message::decode(p.payload().as_ref()) else {
+        let mut data = &p.payload()[..];
+        let group = if self.groups > 1 {
+            let Some((&id, tail)) = data.split_first() else {
+                return;
+            };
+            if id as usize >= self.groups {
+                return;
+            }
+            data = tail;
+            id as usize
+        } else {
+            0
+        };
+        let Ok(permit) = self
+            .budget
+            .clone()
+            .try_acquire_many_owned(data.len() as u32)
+        else {
+            return;
+        };
+        let Ok(m) = Message::decode(data) else {
             return;
         };
         if m.to != self.id
             || m.from != from
             || !matches!(
                 m.get_msg_type(),
-                MsgAppend
+                MsgSnapshot
+                    | MsgAppend
                     | MsgAppendResponse
                     | MsgRequestVote
                     | MsgRequestVoteResponse
@@ -47,16 +70,16 @@ impl SessionHandler for Listener {
         }
         // Only Raft's own persisted responses count. A separate transport
         // receipt would serialize each peer stream behind an extra RTT.
-        let _ = self.inbound.send(m).await;
+        let _ = self.inbound.send((group, m, permit)).await;
     }
 }
 
 pub async fn serve(
     c: &Config,
     cfg: &privchat::config::ServerConfig,
-    tx: Sender<Message>,
+    tx: Sender<(usize, Message, Permit)>,
     failures: Sender<u64>,
-) -> Result<BTreeMap<u64, Sender<Bytes>>> {
+) -> Result<BTreeMap<u64, Sender<(Bytes, Permit)>>> {
     let keys: BTreeMap<String, String> =
         serde_json::from_str(&std::env::var("PRIVCHAT_RAFT_KEYS")?)
             .context("invalid Raft credentials")?;
@@ -96,9 +119,11 @@ pub async fn serve(
             .protocol(proto)
             .max_connections(4 * c.peers.len())
             .build(Arc::new(Listener {
+                budget: byte_budget(),
                 id: c.node_id,
                 headers,
                 inbound: tx,
+                groups: c.groups,
             }))
             .await?,
     );
@@ -112,7 +137,7 @@ pub async fn serve(
         if peer.id == c.node_id {
             continue;
         }
-        let (send, mut receive) = mpsc::channel::<Bytes>(16);
+        let (send, mut receive) = mpsc::channel::<(Bytes, Permit)>(16);
         output.insert(peer.id, send);
         let header = header.clone();
         let lost = failures.clone();
@@ -123,7 +148,7 @@ pub async fn serve(
             .connect_timeout(Duration::from_millis(600));
         tokio::spawn(async move {
             let mut active: Option<TransportClient> = None;
-            while let Some(data) = receive.recv().await {
+            while let Some((data, _permit)) = receive.recv().await {
                 if active.is_none() {
                     let Ok(mut client) = TransportClientBuilder::new()
                         .protocol(proto.clone())

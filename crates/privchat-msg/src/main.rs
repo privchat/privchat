@@ -22,7 +22,8 @@ async fn main() -> Result<()> {
         std::env::var("PRIVCHAT_CLUSTER_MODE").unwrap_or_else(|_| "single".into()) == "single",
         "native Msg uses single-writer mode, incompatible with Redis multi"
     );
-    if let Ok(file) = std::env::var("PRIVCHAT_RAFT_CONFIG") {
+    if std::env::var_os("PRIVCHAT_RAFT_CONFIG").is_some() {
+        let file = std::env::var("PRIVCHAT_RAFT_CONFIG")?;
         return region::run(file, cfg, bind, gates).await;
     }
     ChatServer::new(cfg).await?.run_msg(bind, gates).await?;

@@ -1,5 +1,5 @@
-//! The durable Raft log doubles as the replay source. Never truncate a committed
-//! prefix merely because the local projection caught up.
+//! The retained suffix is replayable from a PG-backed Raft checkpoint.
+//! Only an ordered leader checkpoint certifies an already durable prefix.
 use anyhow::{ensure, Result};
 use prost::Message as _;
 use raft::{prelude::*, GetEntriesContext, Storage, StorageError};
@@ -8,7 +8,9 @@ use std::path::Path;
 
 pub struct Disk {
     db: Connection,
-    members: ConfState,
+    pub members: ConfState,
+    pub anchor: Snapshot,
+    cluster: String,
     last: u64,
     pub hard: HardState,
     pub applied: u64,
@@ -29,9 +31,27 @@ impl Disk {
             .write(true)
             .open(dir.join("owner"))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
+        let existing = path.exists();
         let mut db = Connection::open(path)?;
+        if existing {
+            let n: i64 = db.query_row("SELECT count(*) FROM state WHERE id=1", [], |r| r.get(0))?;
+            ensure!(n == 1, "journal missing identity");
+            let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            ensure!(
+                version == 0 || version == 1,
+                "unrecognized voter journal version"
+            );
+            if version == 1 {
+                let n: i64 =
+                    db.query_row("SELECT count(*) FROM raft_meta WHERE id=1", [], |r| {
+                        r.get(0)
+                    })?;
+                ensure!(n == 1, "missing voting configuration");
+            }
+        }
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             PRAGMA fullfsync=ON; PRAGMA busy_timeout=5000;
+            CREATE TABLE IF NOT EXISTS raft_meta(id INTEGER PRIMARY KEY, members BLOB NOT NULL,anchor BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY,identity TEXT NOT NULL, hard BLOB NOT NULL, applied INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS log(idx INTEGER PRIMARY KEY,term INTEGER NOT NULL, data BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS heads(channel INTEGER PRIMARY KEY,pts INTEGER NOT NULL);
@@ -47,26 +67,128 @@ impl Disk {
             identity == saved,
             "refusing different cluster, voter set or node identity on an existing journal"
         );
+        tx.execute_batch("PRAGMA user_version=1")?;
         let hard = HardState::decode(raw.as_slice())?;
-        let (last, count): (u64, u64) =
-            tx.query_row("SELECT coalesce(max(idx),0),count(*) FROM log", [], |r| {
+        let cluster = identity
+            .rsplit_once('/')
+            .map(|v| v.0)
+            .unwrap_or(identity)
+            .to_string();
+        let mut members = ConfState::default();
+        members.set_voters(voters);
+        tx.execute(
+            "INSERT OR IGNORE INTO raft_meta VALUES(1,?,x'')",
+            [members.encode_to_vec()],
+        )?;
+        let (cs, snap): (Vec<u8>, Vec<u8>) =
+            tx.query_row("SELECT members,anchor FROM raft_meta WHERE id=1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?;
+        let members = ConfState::decode(cs.as_slice())?;
+        ensure!(!members.voters.is_empty(), "missing voter set");
+        let anchor = Snapshot::decode(snap.as_slice())?;
+        let floor = anchor.get_metadata().index;
+        if floor != 0 {
+            Self::validate_snapshot(&anchor, &cluster)?;
+        }
+        let (first, last, count): (Option<u64>, Option<u64>, u64) =
+            tx.query_row("SELECT min(idx),max(idx),count(*) FROM log", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        let last = last.unwrap_or(floor);
         ensure!(
-            last == count && applied <= hard.commit && hard.commit <= last,
+            first.is_none_or(|v| v == floor + 1)
+                && last == floor + count
+                && floor <= applied
+                && applied <= hard.commit
+                && hard.commit <= last,
             "incomplete durable Raft prefix"
         );
         tx.commit()?;
-        let mut members = ConfState::default();
-        members.set_voters(voters);
         Ok(Self {
             db,
+            anchor,
+            cluster,
             members,
             last,
             hard,
             applied,
             _lock: lock,
         })
+    }
+    fn validate_snapshot(s: &Snapshot, cluster: &str) -> Result<()> {
+        let m = s.get_metadata();
+        ensure!(
+            m.index > 0
+                && m.term > 0
+                && !m.get_conf_state().voters.is_empty()
+                && s.data.len() == cluster.len() + 32
+                && s.data.starts_with(cluster.as_bytes()),
+            "invalid PostgreSQL checkpoint"
+        );
+        Ok(())
+    }
+    pub fn pending_bytes(&self, pos: u64) -> Result<u64> {
+        Ok(self.db.query_row(
+            "SELECT COALESCE(sum(length(data)),0) FROM log WHERE idx>?",
+            [pos],
+            |r| r.get(0),
+        )?)
+    }
+    pub fn can_archive(&self, pos: u64) -> Result<bool> {
+        if pos <= self.floor() || pos > self.applied || self.applied - pos > 64 {
+            return Ok(false);
+        }
+        let mut stmt = self
+            .db
+            .prepare("SELECT data FROM log WHERE idx>? AND idx<=?")?;
+        let mut rows = stmt.query([pos, self.applied])?;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(0)?;
+            let e = Entry::decode(data.as_slice())?;
+            if e.get_entry_type() != EntryType::EntryNormal
+                || e.context.starts_with(super::CHECKPOINT)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    pub fn floor(&self) -> u64 {
+        self.anchor.get_metadata().index
+    }
+    // Never acknowledge installation before the journal, hard state and
+    // membership are durable together. A new leader checks PG before serving.
+    pub fn install(&mut self, s: Snapshot, mut hs: HardState) -> Result<()> {
+        Self::validate_snapshot(&s, &self.cluster)?;
+        let m = s.get_metadata();
+        ensure!(
+            m.index > self.hard.commit && hs.term >= self.hard.term && hs.term >= m.term,
+            "stale snapshot"
+        );
+        hs.commit = m.index;
+        let cs = m.get_conf_state().clone();
+        let tx = self.db.transaction()?;
+        tx.execute_batch("DELETE FROM log; DELETE FROM timeline; DELETE FROM heads;")?;
+        tx.execute(
+            "UPDATE raft_meta SET members=?,anchor=? WHERE id=1",
+            params![cs.encode_to_vec(), s.encode_to_vec()],
+        )?;
+        tx.execute(
+            "UPDATE state SET hard=?,applied=? WHERE id=1",
+            params![hs.encode_to_vec(), m.index],
+        )?;
+        tx.commit()?;
+        self.applied = m.index;
+        self.last = m.index;
+        self.members = cs;
+        self.hard = hs;
+        self.anchor = s;
+        Ok(())
+    }
+    #[cfg(test)]
+    fn flush(&mut self, entries: &[Entry], hs: Option<HardState>, applied: &[Entry]) -> Result<()> {
+        self.save(entries, hs, applied, &std::collections::BTreeMap::new())
     }
     #[cfg(test)]
     fn persist(&mut self, entries: &[Entry], hs: Option<HardState>) -> Result<()> {
@@ -76,11 +198,12 @@ impl Disk {
     fn apply(&mut self, entries: &[Entry]) -> Result<()> {
         self.flush(&[], None, entries)
     }
-    pub fn flush(
+    pub fn save(
         &mut self,
         entries: &[Entry],
         hs: Option<HardState>,
         applied: &[Entry],
+        configs: &std::collections::BTreeMap<u64, ConfState>,
     ) -> Result<()> {
         if entries.is_empty() && hs.is_none() && applied.is_empty() {
             return Ok(());
@@ -95,7 +218,11 @@ impl Disk {
             self.last = e.index - 1;
             for e in entries {
                 ensure!(
-                    e.index == self.last + 1 && e.get_entry_type() == EntryType::EntryNormal,
+                    e.index == self.last + 1
+                        && matches!(
+                            e.get_entry_type(),
+                            EntryType::EntryNormal | EntryType::EntryConfChangeV2
+                        ),
                     "invalid log entry"
                 );
                 tx.execute(
@@ -122,7 +249,46 @@ impl Disk {
                 e.index == self.applied + 1 && e.index <= self.hard.commit,
                 "non-contiguous apply"
             );
-            if !e.data.is_empty() {
+            if e.get_entry_type() == EntryType::EntryConfChangeV2 {
+                let cs = configs
+                    .get(&e.index)
+                    .ok_or_else(|| anyhow::anyhow!("missing applied membership"))?;
+                self.members = cs.clone();
+                tx.execute(
+                    "UPDATE raft_meta SET members=? WHERE id=1",
+                    [cs.encode_to_vec()],
+                )?;
+            } else if let Some(cert) = e.context.strip_prefix(super::CHECKPOINT) {
+                ensure!(
+                    e.data.is_empty() && cert.len() == 40,
+                    "invalid checkpoint entry"
+                );
+                let index = u64::from_be_bytes(cert[..8].try_into()?);
+                ensure!(
+                    index > 0 && index < e.index && index >= self.anchor.get_metadata().index,
+                    "invalid checkpoint range"
+                );
+                let term = if self.anchor.get_metadata().index == index {
+                    self.anchor.get_metadata().term
+                } else {
+                    tx.query_row("SELECT term FROM log WHERE idx=?", [index], |r| r.get(0))?
+                };
+                self.anchor = Snapshot {
+                    data: [self.cluster.as_bytes(), &cert[8..]].concat(),
+                    metadata: Some(SnapshotMetadata {
+                        index,
+                        term,
+                        conf_state: Some(self.members.clone()),
+                    }),
+                };
+                tx.execute(
+                    "UPDATE raft_meta SET anchor=? WHERE id=1",
+                    [self.anchor.encode_to_vec()],
+                )?;
+                tx.execute("DELETE FROM log WHERE idx<=?", [index])?;
+                tx.execute("DELETE FROM timeline WHERE idx<=?", [index])?;
+                tx.execute_batch("DELETE FROM heads; INSERT INTO heads SELECT channel,max(pts) FROM timeline GROUP BY channel;")?;
+            } else if !e.data.is_empty() {
                 let image: privchat::regional::Image = serde_json::from_slice(&e.data)?;
                 image.validate()?;
                 let Some((id, pts)) = image.position() else {
@@ -156,14 +322,17 @@ impl Storage for Disk {
         Ok(RaftState::new(self.hard.clone(), self.members.clone()))
     }
     fn first_index(&self) -> raft::Result<u64> {
-        Ok(1)
+        Ok(self.floor() + 1)
     }
     fn last_index(&self) -> raft::Result<u64> {
         Ok(self.last)
     }
     fn term(&self, i: u64) -> raft::Result<u64> {
-        if i == 0 {
-            return Ok(0);
+        if i < self.floor() {
+            return Err(StorageError::Compacted.into());
+        }
+        if i == self.floor() {
+            return Ok(self.anchor.get_metadata().term);
         }
         if i > self.last {
             return Err(StorageError::Unavailable.into());
@@ -179,7 +348,7 @@ impl Storage for Disk {
         limit: impl Into<Option<u64>>,
         _: GetEntriesContext,
     ) -> raft::Result<Vec<Entry>> {
-        if low < 1 {
+        if low <= self.floor() {
             return Err(StorageError::Compacted.into());
         }
         if high > self.last + 1 {
@@ -203,7 +372,16 @@ impl Storage for Disk {
         }
         Ok(out)
     }
-    fn snapshot(&self, _: u64, _: u64) -> raft::Result<Snapshot> {
+    fn snapshot(&self, request: u64, to: u64) -> raft::Result<Snapshot> {
+        let cs = self.anchor.get_metadata().get_conf_state();
+        if self.floor() > 0
+            && self.floor() >= request
+            && (cs.voters.contains(&to)
+                || cs.learners.contains(&to)
+                || cs.voters_outgoing.contains(&to))
+        {
+            return Ok(self.anchor.clone());
+        }
         Err(StorageError::SnapshotTemporarilyUnavailable.into())
     }
 }
@@ -314,5 +492,45 @@ mod tests {
         disk.db.execute("DELETE FROM log WHERE idx=1", []).unwrap();
         drop(disk);
         assert!(Disk::open(&file.0, "group/1", vec![1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn missing_membership_must_not_bootstrap_old_voters() {
+        let file = Fixture::new();
+        file.open().db.execute("DELETE FROM raft_meta", []).unwrap();
+        assert!(Disk::open(&file.0, "group/1", vec![1, 2, 3]).is_err());
+    }
+    #[test]
+    fn delayed_checkpoint_retains_concurrent_suffix_and_installs() {
+        let file = Fixture::new();
+        let mut d = file.open();
+        let mut marker = entry(3, 2);
+        marker.data.clear();
+        marker.context = [super::super::CHECKPOINT, &1u64.to_be_bytes(), &[42; 32]].concat();
+        let entries = [entry(1, 1), entry(2, 2), marker];
+        let hs = HardState {
+            term: 2,
+            vote: 1,
+            commit: 3,
+        };
+        d.flush(&entries, Some(hs.clone()), &entries).unwrap();
+        drop(d);
+        let d = file.open();
+        assert_eq!(
+            (
+                d.first_index().unwrap(),
+                d.term(1).unwrap(),
+                d.last_index().unwrap()
+            ),
+            (2, 1, 3)
+        );
+        assert!(d.snapshot(1, 9).is_err());
+        let s = d.snapshot(1, 2).unwrap();
+        let target = Fixture::new();
+        let mut peer = target.open();
+        peer.install(s.clone(), hs.clone()).unwrap();
+        assert!(peer.install(s, hs.clone()).is_err());
+        peer.flush(&entries[1..], Some(hs), &entries[1..]).unwrap();
+        assert_eq!((peer.floor(), peer.applied), (1, 3));
     }
 }

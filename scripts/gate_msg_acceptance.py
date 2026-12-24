@@ -124,7 +124,7 @@ class Acceptance:
         if paused:
             def applied():
                 count = 0
-                for path in d.glob("node-*/raft.sqlite"):
+                for path in d.glob("node-*/**/raft.sqlite"):
                     with ExitStack() as stack:
                         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
                         stack.callback(db.close)
@@ -396,6 +396,11 @@ class Acceptance:
             assert not self.sql(query)
             assert self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}") == "PgSleep"
             print("SDK received ACK before PostgreSQL COMMIT",flush=True)
+            log=d/f"raft-{self.args.leader}.log"
+            until(lambda: "throttled=true" in log.read_text(),18)
+            assert not self.sql(query)
+            assert self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}")=="PgSleep"
+            print("stalled projector triggered backpressure before failover",flush=True)
         self.children[0].kill()
         assert self.children[0].wait(timeout=8) == -signal.SIGKILL
         # A sleeping SQL statement can outlive its client. Abort this exact

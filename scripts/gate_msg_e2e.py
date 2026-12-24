@@ -15,13 +15,21 @@ parser.add_argument("--acceptance", choices=["load", "crash", "gate", "stall", "
 parser.add_argument("--capacity", choices=["connections","link","group","soak"])
 parser.add_argument("--groups", type=int, default=1, choices=range(1,9))
 parser.add_argument("--seconds", type=int, default=86400)
+parser.add_argument("--raft-groups",type=int,choices=[1,2,4,8,16],default=1)
+parser.add_argument("--replace-leader", action="store_true")
+parser.add_argument("--replace-voter", action="store_true")
 parser.add_argument("--restart-all", action="store_true")
 parser.add_argument("--pg-failover", action="store_true")
 parser.add_argument("--quorum-loss", action="store_true")
 parser.add_argument("--raft", action="store_true")
 parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
 args = parser.parse_args()
-if args.raft_release: args.raft = True
+if args.replace_leader: args.replace_voter=True
+if args.raft_release or args.raft_groups>1 or args.replace_voter: args.raft = True
+if args.replace_voter:
+    if args.acceptance or args.pg_failover or args.restart or args.quorum_loss:
+        parser.error("replace-voter is an isolated recovery scenario")
+    args.restart_all=True
 if (args.pg_failover or args.restart_all) and (not args.raft or args.acceptance or args.restart or args.proxy or args.quorum_loss or (args.pg_failover and args.restart_all)):
     parser.error("choose one isolated Raft failover smoke test")
 if args.raft and not __debug__:
@@ -231,12 +239,17 @@ with ExitStack() as stack:
             seeds += [f"{host}:{port()}" for _ in range(2)]
             peers = [dict(id=i+1, region="local", msg=seed, addr=f"{host}:{port()}", pin=pin)
                      for i,seed in enumerate(seeds)]
+            if args.replace_voter:
+                seeds.append(f"{host}:{port()}")
+                peers.append(dict(id=4,region="local",msg=seeds[-1],addr=f"{host}:{port()}",pin=pin,spare=True))
             credentials = {str(p["id"]): secrets.token_hex(32) for p in peers}
+            (tmp/"archive").mkdir()
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
                 initial = not path.exists()
-                path.write_text(f'cluster="fixture"\nregion="local"\nnode_id={i}\ndir="node-{i}"\n' +
+                path.write_text(f'groups={args.raft_groups}\ncluster="fixture"\nregion="local"\nnode_id={i}\ndir="node-{i}"\n' +
+                    ('archive_dir="archive"\n'+"checkpoint_entries=4\n" if args.replace_voter else "") +
                     "".join("[[peers]]\n"+"".join(f"{k}={json.dumps(v)}\n" for k,v in p.items()) for p in peers))
                 voters[i] = start(f"raft-{i}.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
                     {**db, "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
@@ -280,15 +293,28 @@ with ExitStack() as stack:
                 wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
         if args.transport=="quic":
             tcp=targets[0]
-    def journal(i, prefix=None):
-        conn = sqlite3.connect(f"file:{tmp}/node-{i}/raft.sqlite?mode=ro", uri=True)
+    def journal(i, prefix=None, group=0):
+        directory = tmp/f"node-{i}"
+        if group: directory = directory/f"group-{group}"
+        conn = sqlite3.connect(f"file:{directory}/raft.sqlite?mode=ro", uri=True)
         try:
+            conn.execute("BEGIN")
             applied = conn.execute("SELECT applied FROM state").fetchone()[0]
             if prefix is None:
                 return applied
             if applied < prefix:
                 return None
             digest = hashlib.sha256()
+            anchor = conn.execute("SELECT anchor FROM raft_meta").fetchone()[0]
+            if anchor:
+                # Snapshot.data is field 1, shorter than 128 bytes in this fixture.
+                assert anchor[0]==10 and 32 < anchor[1] < 128
+                cert=anchor[2:2+anchor[1]]
+                digest.update(cert)
+                archive=(tmp/"archive"/(cert[-32:].hex()+".raft")).read_bytes()
+                assert hashlib.sha256(archive).digest()==cert[-32:]
+                _,identity,first,last=json.loads(archive[4:4+int.from_bytes(archive[:4],"big")])
+                assert identity.encode()==cert[:-32] and 0<first<=last<=prefix
             for idx, data in conn.execute("SELECT idx,data FROM log WHERE idx<=? ORDER BY idx",(prefix,)):
                 digest.update(idx.to_bytes(8,"big"))
                 digest.update(data)
@@ -300,21 +326,23 @@ with ExitStack() as stack:
         from gate_msg_acceptance import until
         def caught_up():
             assert all(v.poll() is None for v in voters.values())
-            n = int(subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc",
-                "SELECT persisted FROM privchat_raft_cursor"],env=env,cwd=tmp,text=True))
-            if not n or n != journal(args.leader):
+            positions = list(map(int,sql("SELECT persisted FROM privchat_raft_cursor ORDER BY slot").splitlines()))
+            if len(positions)!=args.raft_groups:
                 return False
-            digests = [journal(i,n) for i in voters]
-            if None in digests:
-                return False
-            assert len(set(digests)) == 1
-            return n
+            for g,n in enumerate(positions):
+                if not n or n != journal(args.leader,group=g):
+                    return False
+                digests = [journal(i,n,g) for i in voters]
+                if None in digests:
+                    return False
+                assert len(set(digests)) == 1
+            return positions
         print("identical applied prefixes across all voters through",until(caught_up,20),flush=True)
 
     if args.quorum_loss:
         def cursor():
             return subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc",
-                "SELECT term,persisted FROM privchat_raft_cursor"],cwd=tmp,env=env,text=True).strip()
+                "SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot"],cwd=tmp,env=env,text=True).strip()
         before = cursor()
         isolated = args.leader
         for i,v in voters.items():
@@ -329,7 +357,7 @@ with ExitStack() as stack:
         for i in voters:
             if i != isolated: launch(i)
         children[0] = server = start_msg()
-        assert int(cursor().split("|")[0]) > int(before.split("|")[0])
+        assert all(int(x.split("|")[0])>int(y.split("|")[0]) for x,y in zip(cursor().splitlines(),before.splitlines()))
         for i,node in enumerate(keys):
             wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
         print("quorum lost, writer stopped, quorum restored",flush=True)
@@ -350,6 +378,10 @@ with ExitStack() as stack:
                    children, targets, hits, start, start_msg, port, up, balance).run()
         if args.raft: verify_voters()
         raise SystemExit(0)
+    if args.replace_voter:
+        old = next(i for i in voters if i!=args.leader)
+        voters[old].kill()
+        voters[old].wait(timeout=10)
     result=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
     output=result.stdout.decode(errors="replace")
     count = len(args.phases.split(","))
@@ -363,10 +395,49 @@ with ExitStack() as stack:
     if args.proxy:
         ips=subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc","select distinct ip_address from privchat_login_logs"],cwd=tmp,env=env,text=True)
         assert ips.strip()=="203.0.113.10",repr(ips)
+    if args.replace_voter:
+        from gate_msg_acceptance import until
+        def floor(i):
+            db=sqlite3.connect(f"file:{tmp}/node-{i}/raft.sqlite?mode=ro",uri=True)
+            try:
+                return db.execute("SELECT min(idx)-1 FROM log").fetchone()[0] or 0
+            finally:
+                db.close()
+        until(lambda: floor(args.leader)>journal(old))
+        launch(old)
+        wait(voters[old],f"raft-{old}.log",lambda:"installed checkpoint" in (tmp/f"raft-{old}.log").read_text())
+        verify_voters()
+        print("stale follower restored through checkpoint",floor(old),flush=True)
+        launch(4)
+        if args.replace_leader: old=args.leader
+        target=sorted({1,2,3,4}-{old})
+        for i in voters:
+            directory=tmp/f"node-{i}"
+            directory.mkdir(exist_ok=True)
+            (directory/"membership.toml").write_text(f"from=[1,2,3]\nto={target}\n")
+        def changed(i):
+            log=(tmp/f"raft-{i}.log").read_text()
+            return all(any("membership index=" in line and f"group={group} " in line and "learners=[] outgoing=[]" in line and
+                set(map(int,line.split("voters=[")[1].split("]")[0].split(", ")))==set(target)
+                for line in log.splitlines()) for group in range(args.raft_groups))
+        try:
+            until(lambda: all(changed(i) for i in target),30)
+        except TimeoutError:
+            for i in voters: print(i,(tmp/f"raft-{i}.log").read_text()[-950:])
+            raise
+        assert "installed checkpoint" in (tmp/"raft-4.log").read_text()
+        if voters[old].poll() is None:
+            voters[old].kill()
+            voters[old].wait(timeout=10)
+        del voters[old]
+        if args.replace_leader:
+            server=children[0]=start_msg()
+            assert args.leader in target
+        print("learner caught up and joint consensus completed",target,flush=True)
     if args.pg_failover or args.restart_all:
         from gate_msg_acceptance import until
         verify_voters()
-        before=sql("SELECT term,persisted FROM privchat_raft_cursor")
+        before=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
         rows=sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")
         assert rows
         if args.restart_all:
@@ -375,7 +446,7 @@ with ExitStack() as stack:
             for child in voters.values():
                 assert child.wait(timeout=10) == -signal.SIGKILL
             # The existing configs force bootstrap=0 on every restart.
-            for i in range(1,4):
+            for i in list(voters):
                 launch(i)
         else:
             # Fence the old primary before redirecting a single connection.
@@ -386,8 +457,8 @@ with ExitStack() as stack:
             assert sql("SELECT pg_is_in_recovery()")=="f"
             until(lambda: server.poll() is not None)
         server=children[0]=start_msg()
-        after=sql("SELECT term,persisted FROM privchat_raft_cursor")
-        assert all(a>b for a,b in zip(map(int,after.split("|")),map(int,before.split("|"))))
+        after=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
+        assert all(a>b for a,b in zip(map(int,after.replace("|"," ").split()),map(int,before.replace("|"," ").split())))
         assert sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")==rows
         for i,node in enumerate(keys):
             wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
@@ -396,4 +467,22 @@ with ExitStack() as stack:
         assert int(sql("SELECT count(*) FROM privchat_commit_log"))>len(rows.splitlines())
         print("all voters restarted" if args.restart_all else "synchronous PostgreSQL promotion",before,"->",after,"verified original commits and new writes")
     if args.raft: verify_voters()
+    if args.replace_voter:
+        # In this disposable fixture only, roll one cursor behind its snapshot.
+        # A leader must fail closed without fencing or replaying other groups.
+        for v in voters.values():
+            v.kill()
+        for v in voters.values():
+            v.wait(timeout=10)
+        slot=1
+        assert floor(args.leader)>0
+        sql(f"UPDATE privchat_raft_cursor SET persisted=0 WHERE slot={slot}")
+        before=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
+        for i in voters:
+            launch(i)
+        until(lambda: any("PostgreSQL is behind compacted prefix" in
+            (tmp/f"raft-{i}.log").read_text() for i in voters),30)
+        assert sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")==before
+        assert not any(up(int(seed.split(":")[1])) for seed in seeds)
+        print("stale PG rejected without partial cursor changes")
     print(args.mode,args.transport,args.proxy,args.phases,"passed")
