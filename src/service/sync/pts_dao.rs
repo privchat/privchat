@@ -39,6 +39,9 @@ impl ChannelPtsDao {
     /// 这是 pts 分配的核心方法，必须保证原子性
     /// 使用 PostgreSQL 的 ON CONFLICT DO UPDATE 和 RETURNING 子句实现原子递增
     pub async fn allocate_pts(&self, channel_id: u64) -> Result<u64> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         debug!("分配 pts: channel_id={}", channel_id);
 
         let now = chrono::Utc::now().timestamp_millis();
@@ -111,6 +114,9 @@ impl ChannelPtsDao {
 
     /// 设置 pts（用于初始化或恢复）
     pub async fn set_pts(&self, channel_id: u64, pts: u64) -> Result<()> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         let now = chrono::Utc::now().timestamp_millis();
 
         sqlx::query(
@@ -140,6 +146,9 @@ impl ChannelPtsDao {
 
     /// 将 pts 提升到至少指定值，绝不回退当前 pts
     pub async fn bump_pts_to_at_least(&self, channel_id: u64, pts: u64) -> Result<()> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         let now = chrono::Utc::now().timestamp_millis();
 
         sqlx::query(
@@ -170,6 +179,9 @@ impl ChannelPtsDao {
 
     /// 批量初始化 pts（从其他表恢复）
     pub async fn batch_init_pts(&self, channel_pts_list: Vec<(u64, u64)>) -> Result<()> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         // TODO: 实现批量插入
         for (channel_id, pts) in channel_pts_list {
             self.set_pts(channel_id, pts).await?;

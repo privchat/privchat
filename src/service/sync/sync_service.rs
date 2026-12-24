@@ -458,6 +458,13 @@ impl SyncService {
                 .check_duplicate(sender_id, device_id, req.local_message_id)
                 .await?
             {
+                if crate::regional::enabled() {
+                    let prior = self.message_repository.find_message_by_client_registry(
+                        sender_id, device_id, req.local_message_id).await?;
+                    if !prior.is_some_and(|m| m.channel_id == req.channel_id) {
+                        return Err(crate::error::ServerError::Validation("client claim conflict".into()));
+                    }
+                }
                 info!("检测到重复提交: local_message_id={}", req.local_message_id);
                 return Ok(existing);
             }
@@ -468,7 +475,10 @@ impl SyncService {
         // self.validate_permission(req.channel_id, sender_id).await?;
 
         // 3. 获取服务器当前 pts（先查缓存，再查数据库）⭐
-        let server_pts = match self.cache.get_pts_from_cache(req.channel_id).await? {
+        let cached = if crate::regional::enabled() { None } else {
+            self.cache.get_pts_from_cache(req.channel_id).await?
+        };
+        let server_pts = match cached {
             Some(cached_pts) => {
                 debug!("✅ pts 缓存命中: {}", cached_pts);
                 cached_pts

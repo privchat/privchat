@@ -1,0 +1,27 @@
+# One copy per Msg. Change node_id and dir for each instance.
+# Never reuse a cluster name with new journals against an existing database.
+cluster = "chat-local-001"
+region = "local"
+node_id = 1
+dir = "./state/raft-1"
+
+[[peers]]
+id = 1
+region = "local"
+addr = "127.0.0.1:9201"
+msg = "127.0.0.1:9101"
+pin = "REPLACE_WITH_VOTER_1_SPKI_PIN"
+
+[[peers]]
+id = 2
+region = "local"
+addr = "127.0.0.1:9202"
+msg = "127.0.0.1:9102"
+pin = "REPLACE_WITH_VOTER_2_SPKI_PIN"
+
+[[peers]]
+id = 3
+region = "local"
+addr = "127.0.0.1:9203"
+msg = "127.0.0.1:9103"
+pin = "REPLACE_WITH_VOTER_3_SPKI_PIN"

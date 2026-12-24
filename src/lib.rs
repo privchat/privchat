@@ -35,6 +35,7 @@ pub mod model;
 pub mod offline;
 pub mod push;
 pub mod repository;
+pub mod regional;
 pub mod rpc; // 添加 RPC 模块
 pub mod security; // 安全模块
 pub mod server;

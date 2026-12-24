@@ -39,6 +39,9 @@ impl CommitLogDao {
     ///
     /// INSERT INTO privchat_commit_log (...)
     pub async fn save_commit(&self, commit: &ServerCommit) -> Result<u64> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         debug!(
             "保存 Commit: channel_id={}, channel_type={}, pts={}, server_msg_id={}",
             commit.channel_id, commit.channel_type, commit.pts, commit.server_msg_id
@@ -92,6 +95,9 @@ impl CommitLogDao {
     /// 目的：避免先分配 pts 再写 commit 失败导致 pts 空洞。
     /// 成功后会回写 `commit.pts`。
     pub async fn allocate_pts_and_save_commit(&self, commit: &mut ServerCommit) -> Result<()> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         commit.populate_canonical_event().map_err(|e| {
             crate::error::ServerError::Internal(format!("canonical event mapping failed: {e}"))
         })?;
@@ -203,6 +209,9 @@ impl CommitLogDao {
         local_message_id: u64,
         decision: &str,
     ) -> Result<bool> {
+        if crate::regional::enabled() {
+            return Err(crate::regional::failure("direct timeline mutation disabled in Raft mode"));
+        }
         commit.populate_canonical_event().map_err(|e| {
             crate::error::ServerError::Internal(format!("canonical event mapping failed: {e}"))
         })?;

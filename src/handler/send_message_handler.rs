@@ -323,6 +323,10 @@ impl MessageHandler for SendMessageHandler {
                 .map_err(|e| ServerError::Database(format!("查询消息幂等键失败: {}", e)))?,
             None => None,
         } {
+            if crate::regional::enabled() && existing_message.channel_id != channel_id {
+                return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
+                    "幂等键已用于其他频道").await;
+            }
             let existing_pts = existing_message.pts.unwrap_or(0).max(0) as u64;
             let existing_record = Self::message_to_history_record(&existing_message);
             info!(
@@ -1156,8 +1160,13 @@ impl MessageHandler for SendMessageHandler {
             .create_message_and_commit_atomic(AtomicMessageCommitRequest {
                 message,
                 // None（local_message_id=0）时事务内不 claim dedup key，退化为无幂等发送。
-                dedup_key: client_dedup_key.clone(),
-                client_registry_claim: None,
+                // Both wire submission paths share a durable client claim in Raft mode.
+                dedup_key: client_dedup_key.clone().filter(|_| !crate::regional::enabled()),
+                client_registry_claim: (crate::regional::enabled() && client_dedup_key.is_some())
+                    .then(|| crate::repository::ClientRegistryClaim {
+                        device_id: sender_device_id.clone(),
+                        decision: "accepted".to_owned(),
+                    }),
                 attachment_refs,
                 channel_type: channel_type_code as i16,
                 event: canonical_event,

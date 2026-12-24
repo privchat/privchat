@@ -24,6 +24,8 @@ async fn update_profile_with_rename(
         .profile
         .validate()
         .map_err(|e| RpcError::validation(e.to_string()))?;
+    let regional_error = |e: anyhow::Error| RpcError::internal(e.to_string());
+    let _order = crate::regional::order().await.map_err(regional_error)?;
     let mut tx = pool.begin().await.map_err(db_error)?;
     let old: (String, Option<String>, i64, i64) = sqlx::query_as(
         "SELECT name, description, updated_at, sync_version FROM privchat_groups \
@@ -51,7 +53,7 @@ async fn update_profile_with_rename(
     // Capture the rename under the same row lock as the committed mutation.
     let renamed = name != old.0;
     let changed = renamed || description != old.1;
-    let (updated_at, sync_version) = if changed {
+    let (updated_at, mut sync_version) = if changed {
         sqlx::query_as::<_, (i64, i64)>(
             "UPDATE privchat_groups SET name=$2, description=$3, updated_at=now_millis() \
              WHERE group_id=$1 RETURNING updated_at, sync_version",
@@ -76,7 +78,7 @@ async fn update_profile_with_rename(
         let operator_name = operator_name.unwrap_or_else(|| operator.to_string());
         let repository =
             crate::repository::PgMessageRepository::new(std::sync::Arc::new(pool.clone()));
-        crate::service::message_service::MessageService::persist_group_system_message_in_transaction(
+        let id = crate::service::message_service::MessageService::persist_group_system_message_in_transaction(
             &repository,
             &mut tx,
             request.group_id,
@@ -84,8 +86,20 @@ async fn update_profile_with_rename(
         )
         .await
         .map_err(|error| RpcError::internal(format!("Group rename notice failed: {error}")))?;
+        if crate::regional::enabled() {
+            let image = crate::regional::Event::capture(&mut tx, id as i64, None,
+                Some((name.clone(), description.clone(), updated_at))).await.map_err(regional_error)?;
+            image.submit().await.map_err(regional_error)?;
+            drop(tx);
+            crate::regional::barrier().await.map_err(regional_error)?;
+            sync_version = sqlx::query_scalar("SELECT sync_version FROM privchat_groups WHERE group_id=$1")
+                .bind(request.group_id as i64).fetch_one(pool).await.map_err(db_error)?;
+        } else {
+            tx.commit().await.map_err(db_error)?;
+        }
+    } else {
+        tx.commit().await.map_err(db_error)?;
     }
-    tx.commit().await.map_err(db_error)?;
     Ok((
         GroupUpdateResponse {
             group_id: request.group_id,

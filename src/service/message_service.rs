@@ -248,7 +248,7 @@ impl MessageService {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         group_id: u64,
         content: String,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u64> {
         let (request, _) = Self::prepare_server_message(&ServerSendMessageRequest {
             channel_id: group_id,
             sender_id: crate::config::SYSTEM_USER_ID,
@@ -260,10 +260,10 @@ impl MessageService {
             dedup_key: None,
             attachment_refs_override: None,
         })?;
-        repository
+        let result = repository
             .create_message_in_transaction(tx, request)
             .await?;
-        Ok(())
+        result.event_id.ok_or_else(|| anyhow::anyhow!("missing group event id"))
     }
 
     /// 服务端发送消息的完整链路

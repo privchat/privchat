@@ -1,4 +1,5 @@
 """Isolated SDK smoke. No application credentials or existing databases used."""
+import sqlite3
 import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
 from contextlib import ExitStack
@@ -11,7 +12,36 @@ parser.add_argument("--proxy",choices=["v1","v2","xff"])
 parser.add_argument("--restart", action="store_true")
 parser.add_argument("--db-tests",action="store_true")
 parser.add_argument("--acceptance", choices=["load", "crash", "gate", "stall", "burst", "interrupt"])
+parser.add_argument("--capacity", choices=["connections","link","group","soak"])
+parser.add_argument("--groups", type=int, default=1, choices=range(1,9))
+parser.add_argument("--seconds", type=int, default=86400)
+parser.add_argument("--restart-all", action="store_true")
+parser.add_argument("--pg-failover", action="store_true")
+parser.add_argument("--quorum-loss", action="store_true")
+parser.add_argument("--raft", action="store_true")
+parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
 args = parser.parse_args()
+if args.raft_release: args.raft = True
+if (args.pg_failover or args.restart_all) and (not args.raft or args.acceptance or args.restart or args.proxy or args.quorum_loss or (args.pg_failover and args.restart_all)):
+    parser.error("choose one isolated Raft failover smoke test")
+if args.raft and not __debug__:
+    parser.error("Raft verification requires Python assertions")
+if args.quorum_loss and (not args.raft or args.acceptance or args.restart):
+    parser.error("--quorum-loss requires a Raft smoke test")
+if args.raft and (args.mode != "multi" or args.capacity):
+    parser.error("--raft requires multi without --capacity")
+if args.groups > 1 and args.capacity != "group":
+    parser.error("--groups requires --capacity group")
+if args.capacity:
+    if not __debug__ or args.acceptance or args.transport!="tcp" or args.proxy or args.restart or args.seconds < 1:
+        parser.error("capacity requires direct TCP, positive duration and enabled assertions")
+    if args.capacity == "link" and args.mode != "multi":
+        parser.error("link requires multi")
+    def stop_capacity(signum, _frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, stop_capacity)
+    from gate_capacity import Capacity, Link
+    link = None
 if args.acceptance:
     if not __debug__ or args.transport != "tcp" or args.proxy or args.restart:
         parser.error("acceptance requires direct TCP and enabled assertions")
@@ -28,9 +58,10 @@ if args.proxy:
     else:
         proxy_env["PRIVCHAT_TCP_PROXY"]="proxy_"+args.proxy
 root = Path(__file__).resolve().parents[1]
-binary = root / "target/debug"
-sdk = root.parent / "privchat-sdk/target/debug/examples/accounts"
-assert sdk.is_file(), "build SDK accounts example first"
+profile = "raft/release" if args.raft_release else ("release" if args.capacity else "debug")
+binary = root / "target" / profile
+sdk = root.parent / "privchat-sdk/target" / profile / "examples/accounts"
+assert args.capacity in ("connections","link") or sdk.is_file(), "build SDK accounts example first"
 host = "127.0.0.1"
 env = {k: os.environ[k] for k in ["PATH","HOME","TMPDIR","LANG"] if k in os.environ}
 ports = set()
@@ -122,18 +153,45 @@ with ExitStack() as stack:
     pg,redis,tcp,ws,msg,admin,http = [port() for _ in range(7)]
     db = dict(DATABASE_URL=f"postgres://fixture@{host}:{pg}/postgres",
               REDIS_URL=f"redis://{host}:{redis}",SERVICE_MASTER_KEY=secrets.token_hex(32))
-    if args.acceptance:
+    if args.acceptance or args.capacity:
         env["PRIVCHAT_DRAIN_STATS"] = "1"
-        db["PRIVCHAT_MAX_CONNECTIONS"] = "32"
+        db["PRIVCHAT_MAX_CONNECTIONS"] = "12000" if args.capacity else "32"
     def run(*cmd):
         subprocess.run(cmd,cwd=tmp,env={**env,**db},check=True,stdout=subprocess.DEVNULL)
-    run("initdb","-U","fixture","-D","pg","-A","trust","--locale=C","-E","UTF8")
+    auth = ["-A", "trust"]
+    if args.capacity:
+        if args.capacity == "soak":
+            env["RUST_LOG"] = "error"
+        password = secrets.token_hex(24)
+        (tmp/"password").write_text(password+"\n")
+        auth = ["-A","scram-sha-256","--pwfile=password"]
+        db["DATABASE_URL"] = db["DATABASE_URL"].replace("fixture@",f"fixture:{password}@")
+        env["PGPASSWORD"] = password
+    run("initdb","-U","fixture","-D","pg",*auth,"--locale=C","-E","UTF8")
     postgres = start("postgres.log",["postgres","-D","pg","-k",str(tmp),"-h",host,"-p",str(pg)],{})
     wait(postgres,"postgres.log",lambda: up(pg))
     cache = start("redis.log",["redis-server","--bind",host,"--port",str(redis),"--save",""],{})
     wait(cache,"redis.log",lambda: up(redis))
     run(binary/"privchat","generate-config","config.toml")
     run(binary/"privchat","migrate")
+    if args.raft:
+        def sql(statement):
+            return subprocess.check_output(["psql",db["DATABASE_URL"],"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
+                                           cwd=tmp,env=env,text=True,timeout=10).strip()
+    if args.pg_failover:
+        standby, pg_front = port(), port()
+        run("pg_basebackup","-D","standby","-R","-X","stream","-c","fast","-U","fixture","-h",host,"-p",str(pg))
+        replica=start("standby.log",["postgres","-D","standby","-k",str(tmp),"-h",host,"-p",str(standby)],{})
+        wait(replica,"standby.log",lambda: up(standby))
+        sql("ALTER SYSTEM SET synchronous_standby_names='*'")
+        sql("SELECT pg_reload_conf()")
+        wait(replica,"standby.log",lambda: sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'")=="sync")
+        endpoint = stack.enter_context(socket.socket())
+        endpoint.bind((host,pg_front))
+        endpoint.listen()
+        writer = [pg]
+        threading.Thread(target=balance,args=(endpoint,writer,[]),daemon=True).start()
+        db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg_front}/postgres"
     if args.db_tests:
         test_env={**env,**db,"PRIVCHAT_TEST_DATABASE_URL":db["DATABASE_URL"],"PRIVCHAT_TEST_REDIS_URL":db["REDIS_URL"]}
         for case in [["--lib","atomic_commit_freezes_group_recipients_and_outbox","--","--nocapture"],["--lib","redis_leases_fail_closed_and_discover_remote_owner","--","--ignored"],["--test","assistant_direct_test"]]:
@@ -151,9 +209,10 @@ with ExitStack() as stack:
     pin = base64.b64encode(hashlib.sha256(der).digest()).decode()
     hits = []
     children = []
+    extra_args = ["--log-level","error"] if args.capacity else []
     if args.mode=="monolith":
         def start_msg():
-            return start("mono.log",[binary/"privchat","--config-file","config.toml"],{**db,**proxy_env})
+            return start("mono.log",[binary/"privchat","--config-file","config.toml",*extra_args],{**db,**proxy_env})
         server=start_msg()
         targets=[tcp]
         wait(server,"mono.log",lambda: up(tcp))
@@ -165,16 +224,48 @@ with ExitStack() as stack:
     else:
         keys={f"gate-{i}":secrets.token_hex(32) for i in range(2)}
         def start_msg():
-            return start("msg.log",[binary/"privchat-msg","--config-file","config.toml"],
+            return start("msg.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
                          {**db,"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
+        seeds = [f"{host}:{msg}"]
+        if args.raft:
+            seeds += [f"{host}:{port()}" for _ in range(2)]
+            peers = [dict(id=i+1, region="local", msg=seed, addr=f"{host}:{port()}", pin=pin)
+                     for i,seed in enumerate(seeds)]
+            credentials = {str(p["id"]): secrets.token_hex(32) for p in peers}
+            voters = {}
+            def launch(i):
+                path = tmp/f"raft-{i}.toml"
+                initial = not path.exists()
+                path.write_text(f'cluster="fixture"\nregion="local"\nnode_id={i}\ndir="node-{i}"\n' +
+                    "".join("[[peers]]\n"+"".join(f"{k}={json.dumps(v)}\n" for k,v in p.items()) for p in peers))
+                voters[i] = start(f"raft-{i}.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
+                    {**db, "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
+                     "PRIVCHAT_RAFT_CONFIG":str(path), "PRIVCHAT_RAFT_KEYS":json.dumps(credentials),
+                     "PRIVCHAT_RAFT_BOOTSTRAP":str(int(initial))})
+            def start_msg():
+                if not voters:
+                    for i in range(1,4): launch(i)
+                dead = [i for i,v in voters.items() if v.poll() is not None]
+                for _ in range(300):
+                    for i,v in voters.items():
+                        if v.poll() is None and up(int(seeds[i-1].split(":")[1])):
+                            for old in dead: launch(old)
+                            args.leader = i
+                            print("Raft leader",i,flush=True)
+                            return v
+                    time.sleep(.1)
+                raise RuntimeError("election failed "+str([(tmp/f"raft-{i}.log").read_text()[-850:] for i in voters]))
         server=start_msg()
-        wait(server,"msg.log",lambda: up(msg))
+        if not args.raft: wait(server,"msg.log",lambda: up(msg))
         children.append(server)
         targets=[]
+        if args.capacity == "link":
+            link = Link(stack, msg)
         for node,key in keys.items():
             t,w = port(),port()
-            config=dict(node_id=node,seeds=[f"{host}:{msg}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
-                        quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=32 if args.acceptance else 50)
+            seed = link.port if args.capacity == "link" and not targets else msg
+            config=dict(node_id=node,seeds=seeds if args.raft else [f"{host}:{seed}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
+                        quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=12000 if args.capacity else 32 if args.acceptance else 50)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],{**proxy_env,"PRIVCHAT_GATE_SECRET":key})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
@@ -189,17 +280,75 @@ with ExitStack() as stack:
                 wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
         if args.transport=="quic":
             tcp=targets[0]
-    if (args.mode=="multi" or args.proxy) and args.transport!="quic":
+    def journal(i, prefix=None):
+        conn = sqlite3.connect(f"file:{tmp}/node-{i}/raft.sqlite?mode=ro", uri=True)
+        try:
+            applied = conn.execute("SELECT applied FROM state").fetchone()[0]
+            if prefix is None:
+                return applied
+            if applied < prefix:
+                return None
+            digest = hashlib.sha256()
+            for idx, data in conn.execute("SELECT idx,data FROM log WHERE idx<=? ORDER BY idx",(prefix,)):
+                digest.update(idx.to_bytes(8,"big"))
+                digest.update(data)
+            return digest.digest()
+        finally:
+            conn.close()
+
+    def verify_voters():
+        from gate_msg_acceptance import until
+        def caught_up():
+            assert all(v.poll() is None for v in voters.values())
+            n = int(subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc",
+                "SELECT persisted FROM privchat_raft_cursor"],env=env,cwd=tmp,text=True))
+            if not n or n != journal(args.leader):
+                return False
+            digests = [journal(i,n) for i in voters]
+            if None in digests:
+                return False
+            assert len(set(digests)) == 1
+            return n
+        print("identical applied prefixes across all voters through",until(caught_up,20),flush=True)
+
+    if args.quorum_loss:
+        def cursor():
+            return subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc",
+                "SELECT term,persisted FROM privchat_raft_cursor"],cwd=tmp,env=env,text=True).strip()
+        before = cursor()
+        isolated = args.leader
+        for i,v in voters.items():
+            if i != isolated:
+                v.kill()
+                v.wait(timeout=5)
+        endpoint = int(seeds[isolated-1].split(":")[1])
+        wait(server,f"raft-{isolated}.log",lambda: not up(endpoint))
+        time.sleep(2)
+        assert not any(up(int(seed.split(":")[1])) for seed in seeds)
+        assert cursor() == before
+        for i in voters:
+            if i != isolated: launch(i)
+        children[0] = server = start_msg()
+        assert int(cursor().split("|")[0]) > int(before.split("|")[0])
+        for i,node in enumerate(keys):
+            wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
+        print("quorum lost, writer stopped, quorum restored",flush=True)
+    if (args.mode=="multi" or args.proxy) and args.transport!="quic" and args.capacity not in ("connections", "link"):
             listener=stack.enter_context(socket.socket())
             listener.bind((host,ws if args.transport=="websocket" else tcp))
             listener.listen()
             threading.Thread(target=balance,args=(listener,targets,hits),daemon=True).start()
     sdk_env=dict(PRIVCHAT_TEST_TRANSPORT=args.transport,PRIVCHAT_TCP_PORT=str(tcp),PRIVCHAT_QUIC_PORT=str(tcp),
                  PRIVCHAT_WS_PORT=str(ws),PRIVCHAT_WS_PATH="/gate",PRIVCHAT_SPKI_PINS=pin,PRIVCHAT_PHASES=args.phases)
+    if args.capacity:
+        Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
+                 targets, link, f"postgres://fixture@{host}:{pg}/postgres").run(args.capacity, args.seconds, args.groups)
+        raise SystemExit(0)
     if args.acceptance:
         from gate_msg_acceptance import Acceptance
         Acceptance(tmp, db, args, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)},
                    children, targets, hits, start, start_msg, port, up, balance).run()
+        if args.raft: verify_voters()
         raise SystemExit(0)
     result=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
     output=result.stdout.decode(errors="replace")
@@ -214,4 +363,37 @@ with ExitStack() as stack:
     if args.proxy:
         ips=subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc","select distinct ip_address from privchat_login_logs"],cwd=tmp,env=env,text=True)
         assert ips.strip()=="203.0.113.10",repr(ips)
+    if args.pg_failover or args.restart_all:
+        from gate_msg_acceptance import until
+        verify_voters()
+        before=sql("SELECT term,persisted FROM privchat_raft_cursor")
+        rows=sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")
+        assert rows
+        if args.restart_all:
+            for child in voters.values():
+                child.kill()
+            for child in voters.values():
+                assert child.wait(timeout=10) == -signal.SIGKILL
+            # The existing configs force bootstrap=0 on every restart.
+            for i in range(1,4):
+                launch(i)
+        else:
+            # Fence the old primary before redirecting a single connection.
+            run("pg_ctl","-D","pg","-m","immediate","-w","stop")
+            postgres.wait(timeout=10)
+            run("pg_ctl","-D","standby","-w","promote")
+            writer[0]=standby
+            assert sql("SELECT pg_is_in_recovery()")=="f"
+            until(lambda: server.poll() is not None)
+        server=children[0]=start_msg()
+        after=sql("SELECT term,persisted FROM privchat_raft_cursor")
+        assert all(a>b for a,b in zip(map(int,after.split("|")),map(int,before.split("|"))))
+        assert sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")==rows
+        for i,node in enumerate(keys):
+            wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
+        again=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+        assert again.returncode==0 and expected.issubset(again.stdout.decode(errors="replace").splitlines()),again.stdout[-700:]
+        assert int(sql("SELECT count(*) FROM privchat_commit_log"))>len(rows.splitlines())
+        print("all voters restarted" if args.restart_all else "synchronous PostgreSQL promotion",before,"->",after,"verified original commits and new writes")
+    if args.raft: verify_voters()
     print(args.mode,args.transport,args.proxy,args.phases,"passed")

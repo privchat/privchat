@@ -144,3 +144,7 @@ privchat-protocol = { path = "../privchat-protocol" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "capacity_ping"
+path = "examples/capacity_ping.rs"

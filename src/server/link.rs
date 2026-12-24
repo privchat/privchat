@@ -315,6 +315,7 @@ impl Ingress {
                 info.peer_addr = o.peer;
             }
         }
+        crate::regional::barrier().await?;
         self.backend
             .handle_inbound(id, p.biz_type(), p.payload().clone(), reply)
             .await;

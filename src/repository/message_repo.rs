@@ -160,7 +160,7 @@ pub struct MessageDeliveryReceiptRecord {
 /// - revoked 仍算数：撤回只清内容，消息仍占时间线位置；
 /// - 只在真的更靠前时才写。`privchat_channels` 上有 BEFORE UPDATE 触发器会重分配
 ///   sync_version，无谓的写会让该频道所有在线成员重新同步一遍。
-const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = r#"
+pub(crate) const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = r#"
     UPDATE privchat_channels
     SET server_latest_message_pts = $2,
         server_latest_message_id  = $3
@@ -454,12 +454,28 @@ impl PgMessageRepository {
         &self,
         request: AtomicMessageCommitRequest,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
+        if crate::regional::enabled() && request.attachment_refs.is_empty() {
+            return self.propose_message(request).await;
+        }
+        let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to begin message tx: {e}")))?;
+        let channel_id = request.message.channel_id;
         let result = self.create_message_in_transaction(&mut tx, request).await?;
+        if crate::regional::enabled() && result.message.channel_id != channel_id {
+            return Err(DatabaseError::Validation("client claim conflict".into()));
+        }
+        if crate::regional::enabled() && result.inserted {
+            let id = result.event_id.ok_or_else(|| crate::regional::failure("missing event id"))?;
+            let image = crate::regional::Event::capture(&mut tx, id as i64, None, None)
+                .await.map_err(crate::regional::failure)?;
+            image.submit().await.map_err(crate::regional::failure)?;
+            drop(tx);
+            return Ok(result);
+        }
         tx.commit()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to commit message tx: {e}")))?;
@@ -877,6 +893,7 @@ impl PgMessageRepository {
             DatabaseError::Database(format!("canonical event encoding failed: {e}"))
         })?;
         let now = chrono::Utc::now().timestamp_millis();
+        let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
         let mut tx = self
             .pool
             .begin()
@@ -954,9 +971,18 @@ impl PgMessageRepository {
             now,
         )
         .await?;
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to commit event tx: {e}")))?;
+        if crate::regional::enabled() {
+            let revoke = match &request.event {
+                CanonicalTimelineEvent::Revoke(r) => Some((r.target_server_message_id as i64, r.revoked_at, r.revoked_by as i64)),
+                _ => None,
+            };
+            let image = crate::regional::Event::capture(&mut tx, event_id, revoke, None)
+                .await.map_err(crate::regional::failure)?;
+            image.submit().await.map_err(crate::regional::failure)?;
+            drop(tx);
+        } else {
+            tx.commit().await.map_err(|e| DatabaseError::Database(format!("Failed to commit event tx: {e}")))?;
+        }
 
         Ok(ServerCommit {
             event_id: Some(event_id as u64),

@@ -36,6 +36,17 @@ pub async fn handle(
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
     });
 
+    if crate::regional::enabled() {
+        let count: i64 = sqlx::query_scalar("SELECT COALESCE(sum(unread_count),0)::bigint FROM privchat_user_channels
+            WHERE user_id=$1 AND ($2::bigint IS NULL OR channel_id=$2)")
+            .bind(user_id as i64).bind(channel_id.map(|v| v as i64))
+            .fetch_one(services.message_repository.pool()).await
+            .map_err(|e| crate::rpc::error::RpcError::internal(e.to_string()))?;
+        return Ok(match channel_id {
+            Some(id) => json!({"unread_count":count, "channel_id":id.to_string()}),
+            None => json!({"unread_count":count}),
+        });
+    }
     if let Some(ch_id) = channel_id {
         // 从 unread_count_service 读取该频道的未读计数
         let unread = match services.unread_count_service.get(user_id, ch_id).await {

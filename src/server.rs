@@ -383,6 +383,11 @@ impl ChatServer {
         // 📦 初始化 Repository 层
         info!("📦 初始化 Repository 层...");
         let pool = Arc::new(database.pool().clone());
+        if !crate::regional::enabled() && sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL"
+        ).fetch_one(pool.as_ref()).await.map_err(crate::regional::failure)? {
+            return Err(ServerError::Internal("Raft database requires regional Msg".into()));
+        }
         let user_repository = Arc::new(UserRepository::new(pool.clone()));
         let channel_repository = Arc::new(PgChannelRepository::new(pool.clone()));
         let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));

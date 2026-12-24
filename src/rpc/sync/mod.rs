@@ -267,7 +267,16 @@ async fn handle_submit_rpc(
             RpcError::internal(format!("提交失败: {}", e))
         })?;
 
-    if let Err(e) =
+    if crate::regional::enabled() {
+        let receipt = response.clone();
+        tokio::spawn(async move {
+            if crate::regional::barrier().await.is_ok() {
+                if let Err(e) = project_submit_to_message_views(&services, &request_for_projection, sender_id, &receipt).await {
+                    warn!("async view update failed: {e}");
+                }
+            }
+        });
+    } else if let Err(e) =
         project_submit_to_message_views(&services, &request_for_projection, sender_id, &response)
             .await
     {
@@ -466,6 +475,9 @@ async fn project_submit_to_message_views(
     let msg = if let Some(message) = existing {
         message
     } else {
+        if crate::regional::enabled() {
+            return Err("regional projection unavailable".into());
+        }
         // Rolling compatibility for a mixed deployment where an older
         // SyncService still commits before the message projection.
         let (message_type, content, metadata) = normalize_submit_payload(request);

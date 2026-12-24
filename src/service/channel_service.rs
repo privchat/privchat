@@ -324,6 +324,10 @@ impl ChannelService {
         user_ids: &[u64],
         count: i32,
     ) -> Result<()> {
+        // The regional projector updates the badge atomically with the cursor.
+        if crate::regional::enabled() {
+            return Ok(());
+        }
         if user_ids.is_empty() || count <= 0 {
             return Ok(());
         }
@@ -378,6 +382,10 @@ impl ChannelService {
         message_pts: i64,
         sender_id: u64,
     ) -> Result<()> {
+        // The regional projector updates the badge atomically with the cursor.
+        if crate::regional::enabled() {
+            return Ok(());
+        }
         sqlx::query(
             r#"
             UPDATE privchat_user_channels uc
@@ -3937,21 +3945,32 @@ impl ChannelService {
         } else {
             None
         };
-        sqlx::query(
-            r#"
-            UPDATE privchat_group_members
-            SET mute_until = $3,
-                updated_at = $4
-            WHERE group_id = $1 AND user_id = $2 AND left_at IS NULL
-            "#,
-        )
-        .bind(*channel_id as i64)
-        .bind(*user_id as i64)
-        .bind(mute_until_ms)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("更新群成员禁言状态失败: {}", e)))?;
+        if crate::regional::enabled() {
+            let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
+            let channel = *channel_id as i64;
+            let user = *user_id as i64;
+            sqlx::query("SELECT 1 FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL")
+                .bind(channel).bind(user).fetch_one(self.pool()).await.map_err(crate::regional::failure)?;
+            crate::regional::Image::Mute { channel, user, until: mute_until_ms, ts: chrono::Utc::now().timestamp_millis() }
+                .submit().await.map_err(crate::regional::failure)?;
+            crate::regional::barrier().await.map_err(crate::regional::failure)?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE privchat_group_members
+                SET mute_until = $3,
+                    updated_at = $4
+                WHERE group_id = $1 AND user_id = $2 AND left_at IS NULL
+                "#,
+            )
+            .bind(*channel_id as i64)
+            .bind(*user_id as i64)
+            .bind(mute_until_ms)
+            .bind(chrono::Utc::now().timestamp_millis())
+            .execute(self.pool())
+            .await
+            .map_err(|e| ServerError::Database(format!("更新群成员禁言状态失败: {}", e)))?;
+        }
 
         let mut channels = self.channels.write().await;
         if let Some(channel) = channels.get_mut(channel_id) {

@@ -44,6 +44,7 @@ pub fn create_file_routes() -> Router<FileServerState> {
     Router::new()
         .route("/metrics", get(metrics::metrics_handler))
         .merge(upload::create_route())
+        .layer(axum::middleware::from_fn(regional_read))
 }
 
 /// 创建 Service API 路由（统一 `/api/service/*` 前缀）。
@@ -69,4 +70,13 @@ pub fn create_admin_routes() -> Router<AdminServerState> {
         // X-Service-Key gate; business APIs call this after deciding the
         // requesting user should be admitted to a Room channel.
         .nest("/api/service/room-tickets", room_tickets::create_route())
+        .layer(axum::middleware::from_fn(regional_read))
+}
+
+async fn regional_read(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    crate::regional::barrier().await.map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(next.run(req).await)
 }

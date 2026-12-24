@@ -1,10 +1,10 @@
 # Gate / Msg 单区部署
 
-保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。当前不包含 Raft、多写节点或跨区复制。
+保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。单区可选 [Msg Raft 实验模式](REGIONAL_RAFT.md)，由一个 Leader 对外服务。未配置时沿用单 Msg。跨区复制尚未实现。
 
 ## 构建
 
-从同级目录检出 privchat、privchat-protocol 和 msgtrans。必须使用包含 ConnectionInfo 来源信息、before_tls 和 on_upgrade 的配套 msgtrans 代码。Cargo.toml 使用相邻源码路径。以下命令在 privchat 目录执行。
+从同级目录检出 privchat、privchat-protocol 和 msgtrans。必须使用包含 ConnectionInfo 来源信息、before_tls 和 on_upgrade 的配套 msgtrans 代码。Cargo.toml 使用相邻源码路径。编译 privchat-msg 需要 protoc，支持用 PROTOC 指定路径。以下命令在 privchat 目录执行。
 
 ```sh
 cargo build --release --workspace
@@ -92,3 +92,32 @@ TCP / WS 拆分用例按连接在两台 Gate 间轮转。QUIC 测试直连第一
 场景开启 `PRIVCHAT_DRAIN_STATS=1`，按秒打印汇总计数，默认关闭。释放连接后 20 秒内须连续两次观察到后端连接、执行中 Handler、认证会话及 Gate 会话、请求和投递全部为零。该检查不覆盖进程 RSS、操作系统网络缓冲或每个内部队列的字节数。
 
 结果及限制见[验收记录](../reports/gate-msg-acceptance.md)。
+
+## Release 容量验收
+
+[第二轮记录](../reports/gate-msg-capacity.md)区分连接数、持续群聊、故障和长稳结果。使用同级工作区，先构建再启动。本机测试使用独立临时库，需要 PostgreSQL 工具、Redis、OpenSSL、Python 3 和足够的文件描述符。万连接压测客户端只绑定 127.0.0.1，使用 18000 到 44999 之间的可用源端口，避免挤占系统临时端口。不改系统网络参数。不要在生产主机上运行。
+
+```sh
+bash scripts/gate-msg-capacity.sh build
+bash scripts/gate-msg-capacity.sh short
+# 也可单独重放
+bash scripts/gate-msg-e2e.sh multi --capacity group --groups 4
+bash scripts/gate-msg-e2e.sh multi --capacity link
+bash scripts/gate-msg-e2e.sh monolith --capacity connections
+```
+
+独立长稳复测可按下列方式保留日志。保持机器运行，睡眠或重启会影响结果。测试会建立持续约 24 小时的临时 PostgreSQL 和 Redis 进程，退出时清理。只允许在受信任的独占测试机运行。
+
+```sh
+umask 077
+dir=".artifacts/capacity-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$dir"
+for mode in monolith multi; do
+  bash scripts/gate-msg-capacity.sh soak "$mode" 86400 >"$dir/$mode.log" 2>&1 &
+  echo $! >"$dir/$mode.pid"
+done
+wait
+python3 scripts/gate_soak_status.py "$dir"
+```
+
+状态脚本可随时读取同一目录。退出码 0 表示两份完整的 1441 批日志均包含排空成功记录，2 表示尚在执行，1 表示失败、不完整或超过三分钟没有新样本。每分钟发送 100 条群消息。最终要求每条记录的 ID 和 PTS 与数据库一致，八个接收端本地消息集合完整，每组全部成功样本的 P99 小于 1 秒，各服务进程最后 60 个样本的 RSS 中位数相比第 61–120 个样本增长小于 256 MiB，退出前会话与在途计数归零。服务 RSS 合计超过 8 GiB 或磁盘可用空间不足 20 GiB 时，在批次检查点停止。
