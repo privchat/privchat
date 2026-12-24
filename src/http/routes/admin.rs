@@ -1112,8 +1112,7 @@ async fn room_broadcast(
                 if !room_access.is_locally_current(channel_id, &sid) {
                     return false;
                 }
-                let options = msgtrans::SendOptions::new()
-                    .biz_type(privchat_protocol::protocol::MessageType::PublishRequest as u8);
+                let options = privchat_protocol::protocol::MessageType::PublishRequest as u8;
                 match server
                     .send_with_options(sid.clone(), (*bytes).clone().into(), options)
                     .await {

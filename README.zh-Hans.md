@@ -89,6 +89,8 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 
 ## 🚀 快速开始
 
+默认启动单体。若需独立运行 `privchat-gate` 和 `privchat-msg`，参见 [Gate / Msg 构建、配置和验收](docs/GATE_MSG.md)。
+
 ### 1. 安装工具并检出源码
 
 安装 Git、Rust（通过 [rustup](https://rustup.rs/) 安装 stable）、C/C++ 工具链、

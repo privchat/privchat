@@ -1,0 +1,13 @@
+# privchat-gate --config-file gate.toml
+# Use a different registered name and PRIVCHAT_GATE_SECRET for each Gate.
+node_id = "gate-a"
+seeds = ["127.0.0.1:9100"]
+# Replace with the SHA-256 SPKI pin of Msg's internal TLS certificate.
+pins = ["REPLACE_WITH_MSG_SPKI_PIN"]
+# Client-facing endpoints. Terminate public WSS at a trusted proxy.
+tcp = "127.0.0.1:9001"
+quic = "127.0.0.1:9001"
+ws = "127.0.0.1:9080"
+cert = "./certs/server.crt"
+key = "./certs/server.key"
+max_connections = 2000

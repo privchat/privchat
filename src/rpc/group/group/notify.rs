@@ -22,8 +22,7 @@ pub async fn publish_changed(services: &RpcServiceContext, channel_id: u64, topi
     let transport = services.connection_manager.transport_server.read().await;
     if let Some(server) = transport.as_ref() {
         for session in sessions {
-            let options = msgtrans::SendOptions::new()
-                .biz_type(privchat_protocol::protocol::MessageType::PublishRequest as u8);
+            let options = privchat_protocol::protocol::MessageType::PublishRequest as u8;
             if let Err(error) = server
                 .send_with_options(session, bytes.clone().into(), options)
                 .await

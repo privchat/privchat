@@ -29,7 +29,6 @@ use privchat_protocol::error_code::ErrorCode;
 use privchat_protocol::{CanonicalTimelineEvent, MessagePayloadEnvelope, NewMessageEvent};
 use serde_json::Value;
 use std::sync::{Arc, RwLock as StdRwLock};
-use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 /// 附件加密 v1：缩略图 `thumbnail_cek` 现随消息 metadata 下发，主文件 `cek` 永不进 metadata。
@@ -76,8 +75,6 @@ pub struct SendMessageHandler {
     file_service: Arc<crate::service::FileService>,
     /// 会话服务（用于更新会话列表）
     channel_service: Arc<crate::service::ChannelService>,
-    /// 传输层服务器（可选，运行时设置）
-    transport: Arc<RwLock<Option<Arc<msgtrans::TransportServer>>>>,
     /// 黑名单服务（用于拦截被拉黑用户的消息）
     blacklist_service: Arc<crate::service::BlacklistService>,
     /// ✨ pts 生成器
@@ -157,7 +154,6 @@ impl SendMessageHandler {
             message_history_service,
             file_service,
             channel_service,
-            transport: Arc::new(RwLock::new(None)),
             blacklist_service,
             pts_generator,
             privacy_service,
@@ -193,11 +189,6 @@ impl SendMessageHandler {
     /// 设置事件总线（在服务器启动后调用）
     pub fn set_event_bus(&mut self, event_bus: Arc<crate::infra::EventBus>) {
         self.event_bus = Some(event_bus);
-    }
-
-    /// 设置传输层服务器（在服务器启动后调用）
-    pub async fn set_transport(&self, transport: Arc<msgtrans::TransportServer>) {
-        *self.transport.write().await = Some(transport);
     }
 
     /// CODEX-8：客户端幂等键 = (uid, device, local_message_id) 三元组。device 来自认证会话

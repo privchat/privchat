@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
-use msgtrans::{QuicServerConfig, TcpServerConfig, TransportServerBuilder, WebSocketServerConfig};
+mod link;
+pub use link::GateDelivery;
+use msgtrans::{TcpServerConfig, TransportServerBuilder};
 
 use privchat_protocol::protocol::MessageType;
 use serde_json::Value;
@@ -265,15 +267,12 @@ pub struct ChatServer {
     cache_manager: Arc<CacheManager>,
     stats: Arc<tokio::sync::RwLock<ServerStats>>,
     message_counters: Arc<MessageCounters>,
-    transport: Option<Arc<msgtrans::TransportServer>>,
     message_dispatcher: Arc<MessageDispatcher>,
     /// 频道服务（原会话服务）
     channel_service: Arc<crate::service::ChannelService>,
     /// 好友关系服务（管理 API 资料变更的可见用户收件人解析）
     friend_service: Arc<crate::service::FriendService>,
     privacy_service: Arc<crate::service::PrivacyService>,
-    /// SendMessageHandler 的引用（用于设置 TransportServer）
-    send_message_handler: Arc<SendMessageHandler>,
     /// 文件服务
     file_service: Arc<crate::service::FileService>,
     /// 上传 token 服务
@@ -1750,12 +1749,10 @@ impl ChatServer {
             cache_manager,
             stats,
             message_counters: Default::default(),
-            transport: None,
             message_dispatcher: Arc::new(message_dispatcher),
             channel_service,
             friend_service,
             privacy_service,
-            send_message_handler,
             file_service,
             upload_token_service,
             token_issue_service,
@@ -1791,10 +1788,35 @@ impl ChatServer {
 
     /// 运行服务器主循环
     pub async fn run(&self) -> Result<(), ServerError> {
+        self.run_role(None).await
+    }
+
+    pub async fn run_msg(
+        &self,
+        bind: String,
+        keys: std::collections::HashMap<String, String>,
+    ) -> Result<(), ServerError> {
+        if keys.is_empty()
+            || keys
+                .iter()
+                .any(|(id, key)| !(1..=128).contains(&id.len()) || key.len() < 32)
+        {
+            return Err(ServerError::Internal(
+                "require named Gate credentials of at least 32 bytes".into(),
+            ));
+        }
+        self.run_role(Some((bind, keys))).await
+    }
+
+    async fn run_role(
+        &self,
+        remote: Option<(String, std::collections::HashMap<String, String>)>,
+    ) -> Result<(), ServerError> {
         info!("🚀 启动聊天服务器主循环...");
 
-        // 显示配置信息
-        self.show_config_info();
+        if remote.is_none() {
+            self.show_config_info();
+        }
 
         // 启动 HTTP 文件服务器（在单独的 tokio task 中）
         self.start_http_server().await?;
@@ -1802,26 +1824,55 @@ impl ChatServer {
         // 创建传输层服务器。msgtrans 2.0 起每条连接由自己的 actor 驱动，
         // 业务侧实现 SessionHandler，不再有全局 event bus（旧的 fan-out 在
         // 消费者跟不上时会静默丢消息）。
-        let session_handler = Arc::new(self.build_session_handler());
-        let transport = self.create_transport_server(session_handler).await?;
-
-        // 设置 TransportServer 到 SendMessageHandler
-        self.send_message_handler
-            .set_transport(transport.clone())
-            .await;
-        info!("✅ TransportServer 已设置到 SendMessageHandler");
-
-        // 设置 TransportServer 到 NotificationService（欢迎等 PushMessageRequest 发送）
+        let mut backend = self.build_session_handler();
+        backend.remote = remote.is_some();
+        let backend = Arc::new(backend);
+        let (transport, routes) = if let Some((bind, keys)) = remote {
+            let (cert, key) = self.load_server_tls_material()?;
+            let cfg = TcpServerConfig::new(&bind)
+                .map_err(|e| ServerError::Internal(e.to_string()))?
+                .cert_pem(cert)
+                .key_pem(key);
+            let routes = Arc::new(link::Routes::default());
+            let keys_count = keys.len().saturating_mul(2) + 16;
+            let endpoints = std::env::var("PRIVCHAT_MSG_ADVERTISE")
+                .ok()
+                .into_iter()
+                .flat_map(|s| {
+                    s.split(',')
+                        .map(|v| v.trim().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let ingress = Arc::new(link::Ingress {
+                backend,
+                endpoints,
+                routes: routes.clone(),
+                keys,
+                server: Default::default(),
+                pending: Default::default(),
+            });
+            let server = Arc::new(
+                TransportServerBuilder::new()
+                    .limits(msgtrans::ServerLimits::new().max_ext_header_size(1024))
+                    .max_connections(keys_count)
+                    .protocol(cfg)
+                    .build(ingress.clone())
+                    .await
+                    .map_err(|e| ServerError::Internal(e.to_string()))?,
+            );
+            ingress.server.set(Arc::downgrade(&server)).unwrap();
+            ingress.watch();
+            info!("Msg internal TLS listener {bind}");
+            (server, Some(routes))
+        } else {
+            (self.create_transport_server(backend).await?, None)
+        };
+        let delivery = Arc::new(GateDelivery::new(&transport, routes));
         self.notification_service
-            .set_transport(transport.clone())
+            .set_transport(delivery.clone())
             .await;
-        info!("✅ TransportServer 已设置到 NotificationService");
-
-        // 设置 TransportServer 到 ConnectionManager（✨ 新增）
-        self.connection_manager
-            .set_transport_server(transport.clone())
-            .await;
-        info!("✅ TransportServer 已设置到 ConnectionManager");
+        self.connection_manager.set_delivery(delivery).await;
 
         // 启动后台任务
         self.start_background_tasks().await;
@@ -1967,58 +2018,17 @@ impl ChatServer {
         // 等于一重启就全员断线。宁可起不来，也不能静默退化成不可 pin 的状态。
         let (cert_pem, key_pem) = self.load_server_tls_material()?;
 
-        // 创建协议配置。
-        //
-        // 🔴 tcp:// 在 PrivChat 语义下是 "PrivChat over TLS/TCP"，不是裸 TCP：
-        // 连接建立后立即握手，不做 STARTTLS，握手失败直接断开。否则攻击者只要
-        // 丢弃 UDP 迫使客户端回落 TCP，就能把连接压回明文，QUIC 侧的 pinning
-        // 被完全绕过。
-        let tcp_config = TcpServerConfig::new(&self.config.tcp_bind_address.to_string())
-            .map_err(|e| ServerError::Internal(format!("TCP配置失败: {}", e)))?
-            .cert_pem(cert_pem.clone())
-            .key_pem(key_pem.clone());
-
-        // WS 握手路径必须为 /gate：nginx（h5.fflunp.cn / web.fflunp.cn 的 location /gate）
-        // 都把请求转发到后端 :9080/gate。msgtrans 2.0 起严格校验 WS path（默认 "/"），
-        // 不设则 /gate 握手 404、web/native 的 WSS 全连不上（1.x 不校验路径故此前无需设）。
-        let websocket_config =
-            WebSocketServerConfig::new(&self.config.websocket_bind_address.to_string())
-                .map_err(|e| ServerError::Internal(format!("WebSocket配置失败: {}", e)))?
-                .path("/gate");
-
-        let quic_config = QuicServerConfig::new(&self.config.quic_bind_address.to_string())
-            .map_err(|e| ServerError::Internal(format!("QUIC配置失败: {}", e)))?
-            .cert_pem(cert_pem)
-            .key_pem(key_pem);
-
-        // 构建传输服务器
-        // max_connections 自 msgtrans 2.0 起真实生效：超限的新连接在 accept
-        // 后立即关闭，不分配会话资源。（2.0 之前这是个空实现，从未强制过。）
-        let transport = TransportServerBuilder::new()
-            .max_connections(self.config.max_connections as usize)
-            // 显式保留 msgtrans 1.x 的 Lenient 帧策略。2.0 默认改为 Strict——会关闭发送
-            // WebSocket text 帧或不可解码帧的连接。生产上已部署的各端(web/native)均按
-            // 1.x Lenient 行为运行，切 Strict 有打挂已连客户端的风险，故显式钉住 Lenient。
-            .frame_policy(msgtrans::FramePolicy::Lenient)
-            .protocol(tcp_config)
-            .protocol(websocket_config)
-            .protocol(quic_config)
-            .build(handler)
-            .await
-            .map_err(|e| ServerError::Internal(format!("传输服务器创建失败: {}", e)))?;
-
-        info!("✅ 传输层服务器创建成功");
-        info!(
-            "🔗 TCP 监听地址: {} (TLS, 无明文降级)",
-            self.config.tcp_bind_address
-        );
-        info!(
-            "🔗 WebSocket 监听地址: {}",
-            self.config.websocket_bind_address
-        );
-        info!("🔗 QUIC 监听地址: {}", self.config.quic_bind_address);
-
-        Ok(Arc::new(transport))
+        privchat_gate::Listeners {
+            tcp: self.config.tcp_bind_address.to_string(),
+            ws: self.config.websocket_bind_address.to_string(),
+            quic: self.config.quic_bind_address.to_string(),
+            cert: cert_pem,
+            key: key_pem,
+            limit: self.config.max_connections as usize,
+        }
+        .build(handler)
+        .await
+        .map_err(|e| ServerError::Internal(e.to_string()))
     }
 
     /// 构造 SessionHandler —— msgtrans 2.0 的业务入口。
@@ -2028,6 +2038,8 @@ impl ChatServer {
     /// 那样在消费者落后时静默丢掉所有人的消息。
     fn build_session_handler(&self) -> PrivchatSessionHandler {
         PrivchatSessionHandler {
+            remote: false,
+            peers: Default::default(),
             session_tasks: Default::default(),
             stats: self.stats.clone(),
             message_counters: self.message_counters.clone(),
@@ -2614,6 +2626,8 @@ impl ChatServer {
 /// actor 驱动这些回调，因此 `on_connected` 一定先于该连接的任何
 /// `on_message`，`on_disconnected` 恰好触发一次。
 pub struct PrivchatSessionHandler {
+    remote: bool,
+    peers: dashmap::DashMap<msgtrans::SessionId, msgtrans::ConnectionInfo>,
     session_tasks: crate::infra::session_tasks::SessionTasks,
     stats: Arc<tokio::sync::RwLock<ServerStats>>,
     message_counters: Arc<MessageCounters>,
@@ -2627,7 +2641,24 @@ pub struct PrivchatSessionHandler {
     qr_login_publisher: Arc<crate::service::QrLoginPublisher>,
 }
 
+fn binding_from(
+    info: crate::infra::session_manager::SessionInfo,
+    id: msgtrans::SessionId,
+) -> Option<privchat_internal::Binding> {
+    Some(privchat_internal::Binding {
+        generation: id.as_u64(),
+        user: info.user_id.parse().ok()?,
+        device: info.device_id,
+        epoch: info.jwt_claims.session_version.try_into().ok()?,
+    })
+}
 impl PrivchatSessionHandler {
+    async fn binding(&self, id: msgtrans::SessionId) -> Option<privchat_internal::Binding> {
+        self.auth_session_manager
+            .get_session_info(&id)
+            .await
+            .and_then(|info| binding_from(info, id))
+    }
     /// 入站包统一处理：msgtrans 2.0 把请求路由到 on_request(带 Responder 回响应)、
     /// 单向消息路由到 on_message(无响应)；1.x 时都进 on_message。此处合并两条路径，
     /// 保留原有分发/限流/日志/统计行为，仅按是否有 responder 决定回不回响应。
@@ -2638,6 +2669,17 @@ impl PrivchatSessionHandler {
         msg_data: bytes::Bytes,
         responder: Option<msgtrans::Responder>,
     ) {
+        let Some(connection) = self.peers.get(&session_id).map(|x| x.clone()) else {
+            return;
+        };
+        let direct = connection.current_peer_addr();
+        let client = connection.client_addr();
+        let peer = client.addr;
+        let Some(source) = privchat_gate::source_code(client.source) else {
+            return;
+        };
+        let remote = self.remote;
+        let auth = self.auth_session_manager.clone();
         let user_id = self.auth_session_manager.get_user_id(&session_id).await;
         let msg_type = MessageType::from(biz_type);
         // Formatting/redaction is lazy: binary payloads must not be copied or
@@ -2723,8 +2765,12 @@ impl PrivchatSessionHandler {
                     let mut request_context = crate::context::RequestContext::new(
                         session_id,
                         msg_data,
-                        "127.0.0.1:0".parse().unwrap(),
+                        peer,
                     );
+                    request_context = request_context
+                        .with_attribute("peer_addr".into(), direct.to_string())
+                        .with_attribute("address_source".into(), source.to_string())
+                        .with_attribute("transport".into(), connection.protocol);
                     if let Some(info) = dispatch_session_info {
                         request_context = request_context
                             .with_user_id(info.user_id)
@@ -2738,6 +2784,17 @@ impl PrivchatSessionHandler {
                                 // Ok(Written)=字节已写入，Ok(AlreadyHandled)=请求已被
                                 // 应答过（重复/过期），Err=真实写入失败。过去 `let _`
                                 // 丢弃了写失败信号，客户端收不到响应也无从观测。
+                                let response: bytes::Bytes = response.into();
+                                let response = if remote {
+                                    let binding = auth.get_session_info(&session_id).await
+                                        .and_then(|info| binding_from(info, session_id));
+                                    let Ok(data) = privchat_internal::response(&binding, response) else {
+                                        return;
+                                    };
+                                    data
+                                } else {
+                                    response
+                                };
                                 match responder.respond(response).await {
                                     Ok(msgtrans::RespondOutcome::Written) => {}
                                     Ok(msgtrans::RespondOutcome::AlreadyHandled) => {
@@ -2791,6 +2848,18 @@ impl PrivchatSessionHandler {
                         "SERVER_BUSY",
                         "server handler is overloaded, please retry later",
                     );
+                    let overload_response: bytes::Bytes = overload_response.into();
+                    let overload_response = if remote {
+                        let Ok(data) = privchat_internal::response(
+                            &self.binding(session_id).await,
+                            overload_response,
+                        ) else {
+                            return;
+                        };
+                        data
+                    } else {
+                        overload_response
+                    };
                     if let Err(e) = responder.respond(overload_response).await {
                         warn!(
                             "⚠️ SERVER_BUSY 响应写入失败: session={}, biz_type={} - {}",
@@ -2816,11 +2885,13 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             crate::infra::metrics::record_connection_established_handling,
         );
         info!("🔗 新连接建立: {} ({})", session_id, info.peer_addr);
+        self.peers.insert(session_id, info.clone());
         self.session_tasks.open(session_id);
         self.connection_manager.register_connecting(session_id);
 
         // 🔐 安全检查：IP 连接层防护
-        let peer_ip = info.peer_addr.ip().to_string();
+        let peer_ip = info.client_addr().addr.ip()
+            .to_string();
         if let Err(e) = self.security_middleware.check_connection(&peer_ip).await {
             warn!("🚫 连接被安全系统拒绝: {} - {:?}", peer_ip, e);
             self.connection_manager
@@ -2886,6 +2957,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
         session_id: msgtrans::SessionId,
         reason: msgtrans::CloseReason,
     ) {
+        self.peers.remove(&session_id);
         self.session_tasks.drain(session_id).await;
 
         info!("🔌 连接关闭: {} (原因: {:?})", session_id, reason);

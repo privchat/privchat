@@ -264,8 +264,7 @@ impl PresenceService {
 
             let mut delivered = 0usize;
             for session_id in sessions {
-                let options = msgtrans::SendOptions::new()
-                    .biz_type(MessageType::PublishRequest as u8);
+                let options = MessageType::PublishRequest as u8;
                 match server
                     .send_with_options(session_id.clone(), encoded.clone().into(), options)
                     .await {
@@ -340,7 +339,7 @@ impl PresenceService {
                 continue;
             };
             let options =
-                msgtrans::SendOptions::new().biz_type(MessageType::PublishRequest as u8);
+                MessageType::PublishRequest as u8;
             if let Err(e) = server
                 .send_with_options(session_id, encoded.into(), options)
                 .await {

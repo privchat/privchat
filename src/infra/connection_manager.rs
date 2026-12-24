@@ -287,7 +287,7 @@ pub struct ConnectionManager {
     ownership_registry: Arc<RwLock<Option<Arc<crate::infra::SessionOwnershipRegistry>>>>,
 
     /// TransportServer 引用（用于主动关闭连接）
-    pub transport_server: Arc<RwLock<Option<Arc<msgtrans::TransportServer>>>>,
+    pub transport_server: Arc<RwLock<Option<Arc<crate::server::GateDelivery>>>>,
 }
 
 impl Default for ConnectionManager {
@@ -321,6 +321,11 @@ impl ConnectionManager {
     }
 
     pub async fn set_transport_server(&self, server: Arc<msgtrans::TransportServer>) {
+        self.set_delivery(Arc::new(crate::server::GateDelivery::local(&server)))
+            .await;
+    }
+
+    pub(crate) async fn set_delivery(&self, server: Arc<crate::server::GateDelivery>) {
         let mut transport = self.transport_server.write().await;
         *transport = Some(server);
         info!("✅ ConnectionManager: TransportServer 已设置");
@@ -1196,11 +1201,7 @@ impl ConnectionManager {
                         privchat_protocol::protocol::MessageType::PushMessageRequest as u8;
                     if !receipt_required {
                         return server
-                            .send_with_options(
-                                session_id,
-                                payload.into(),
-                                msgtrans::SendOptions::new().biz_type(biz_type),
-                            )
+                            .send_with_options(session_id, payload.into(), biz_type)
                             .await
                             .map(|_| false)
                             .map_err(SessionSendFailure::Transport);
@@ -1209,7 +1210,7 @@ impl ConnectionManager {
                     // transport (per session, strictly monotonic, never reused),
                     // so requests are built through options rather than by
                     // handing in a pre-numbered Packet.
-                    let options = msgtrans::RequestOptions::new().biz_type(biz_type);
+                    let options = biz_type;
 
                     // msgtrans owns request-tracker cleanup on its 10s timeout. Run
                     // it in a detached task so our stricter 5s route deadline can
@@ -1380,8 +1381,7 @@ impl ConnectionManager {
         };
         let payload = privchat_protocol::encode_message(message)
             .map_err(|e| anyhow::anyhow!("encode PushMessageRequest failed: {}", e))?;
-        let options = msgtrans::SendOptions::new()
-            .biz_type(privchat_protocol::protocol::MessageType::PushMessageRequest as u8);
+        let options = privchat_protocol::protocol::MessageType::PushMessageRequest as u8;
         match server
             .send_with_options(session_id, payload.into(), options)
             .await

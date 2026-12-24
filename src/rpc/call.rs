@@ -253,7 +253,7 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
                     for connection in services.connection_manager.get_user_connections(participant.user_id).await {
                         let transport = services.connection_manager.transport_server.read().await;
                         let Some(server) = transport.as_ref() else { anyhow::bail!("Call transport unavailable"); };
-                        tokio::time::timeout(std::time::Duration::from_secs(5), server.send_with_options(connection.session_id,bytes.clone().into(),msgtrans::SendOptions::new().biz_type(MessageType::RpcRequest as u8))).await??;
+                        tokio::time::timeout(std::time::Duration::from_secs(5), server.send_with_options(connection.session_id,bytes.clone().into(),MessageType::RpcRequest as u8)).await??;
                     }
                 }
             }

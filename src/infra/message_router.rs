@@ -202,7 +202,7 @@ impl MessageRouter {
     ///
     /// 投递与离线判定**唯一**依赖 [`ConnectionManager::send_push_to_user`]（A→B 二次过滤）。
     /// - `success_count >= 1` → 不写离线队列
-    /// - `success_count == 0` → 返回 `offline_count = 1`，由调用方写离线队列
+    /// - 仅在没有成功、也没有传输失败时，返回离线候选。失败由 outbox 重试。
     pub async fn route_message_to_user(
         &self,
         user_id: &UserId,
@@ -238,7 +238,7 @@ impl MessageRouter {
         Ok(RouteResult {
             success_count,
             failed_count,
-            offline_count: if success_count == 0 { 1 } else { 0 },
+            offline_count: usize::from(success_count == 0 && failed_count == 0),
             latency_ms: elapsed.as_millis() as u64,
             delivery_report: Some(delivery_report),
         })
