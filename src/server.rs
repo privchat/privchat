@@ -1827,6 +1827,22 @@ impl ChatServer {
         let mut backend = self.build_session_handler();
         backend.remote = remote.is_some();
         let backend = Arc::new(backend);
+        // Opt-in aggregate samples for drain checks. Never log peer or user data.
+        if std::env::var("PRIVCHAT_DRAIN_STATS").as_deref() == Ok("1") {
+            let weak = Arc::downgrade(&backend);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let Some(handler) = weak.upgrade() else { break };
+                    eprintln!(
+                        "drain backend peers={} handlers={} authenticated={}",
+                        handler.peers.len(),
+                        handler.handler_limiter.inflight(),
+                        handler.auth_session_manager.session_count().await,
+                    );
+                }
+            });
+        }
         let (transport, routes) = if let Some((bind, keys)) = remote {
             let (cert, key) = self.load_server_tls_material()?;
             let cfg = TcpServerConfig::new(&bind)

@@ -1,5 +1,5 @@
 """Isolated SDK smoke. No application credentials or existing databases used."""
-import argparse, base64, hashlib, json, os, secrets, socket, subprocess, tempfile, threading, time
+import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
 from contextlib import ExitStack
 
@@ -10,7 +10,14 @@ parser.add_argument("--phases", default="phase1,phase2,phase3,phase4,phase5,phas
 parser.add_argument("--proxy",choices=["v1","v2","xff"])
 parser.add_argument("--restart", action="store_true")
 parser.add_argument("--db-tests",action="store_true")
+parser.add_argument("--acceptance", choices=["load", "crash", "gate", "stall", "burst", "interrupt"])
 args = parser.parse_args()
+if args.acceptance:
+    if not __debug__ or args.transport != "tcp" or args.proxy or args.restart:
+        parser.error("acceptance requires direct TCP and enabled assertions")
+    if args.acceptance == "gate" and args.mode != "multi":
+        parser.error("gate loss requires multi")
+    args.phases = "phase1,phase2" if args.acceptance not in ("load", "stall") else "phase1,phase2,phase3,phase4,phase5"
 proxy_env = {}
 if args.proxy:
     if args.transport != ("websocket" if args.proxy=="xff" else "tcp"):
@@ -36,11 +43,15 @@ def port():
                 ports.add(p)
                 return p
 
-def copy(src,dst):
+def copy(src,dst, hold=None):
     try:
         while True:
             data = src.recv(65536)
             if not data: break
+            if hold and hold[0].is_set():
+                hold[1].set()
+                if not hold[2].wait(45):
+                    break
             dst.sendall(data)
     except OSError:
         pass
@@ -48,13 +59,17 @@ def copy(src,dst):
         try: dst.shutdown(socket.SHUT_WR)
         except OSError: pass
 
-def balance(listener,targets,hits):
+def balance(listener,targets,hits, hold=None):
     # Pass TLS bytes through unchanged, alternating the SDK's three users.
     while True:
         try: src,_ = listener.accept()
         except OSError: return
         target = targets[len(hits)%len(targets)]
-        dst = socket.create_connection((host,target))
+        try:
+            dst = socket.create_connection((host,target))
+        except OSError:
+            src.close()
+            continue
         if args.proxy=="v1":
             dst.sendall(b"PROXY TCP4 203.0.113.10 127.0.0.1 12345 443\r\n")
         elif args.proxy=="v2":
@@ -67,15 +82,23 @@ def balance(listener,targets,hits):
                 first+=chunk
             dst.sendall(first.replace(b"\r\n",b"\r\nX-Forwarded-For: 192.0.2.1, 203.0.113.10\r\n",1))
         hits.append(target)
-        for pair in [(src,dst),(dst,src)]:
+        for pair in [(src,dst),(dst,src,hold if len(hits)==2 else None)]:
             threading.Thread(target=copy,args=pair,daemon=True).start()
 
 with ExitStack() as stack:
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pc-gate-",dir="/tmp")))
     def start(name,cmd,extra):
         log = stack.enter_context((tmp/name).open("w"))
-        child = subprocess.Popen(cmd,cwd=tmp,env={**env,**extra},stdout=log,stderr=log)
+        # Only the restart driver spawns its own SDK processes. Reap them on
+        # failure as well, before deleting their local stores.
+        group = name == "driver.log"
+        child = subprocess.Popen(cmd,cwd=tmp,env={**env,**extra},stdout=log,stderr=log,
+                                 start_new_session=group)
         def stop():
+            if group and child.poll() is None:
+                try: os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                child.wait()
             if child.poll() is None:
                 child.terminate()
                 try: child.wait(timeout=8)
@@ -99,6 +122,9 @@ with ExitStack() as stack:
     pg,redis,tcp,ws,msg,admin,http = [port() for _ in range(7)]
     db = dict(DATABASE_URL=f"postgres://fixture@{host}:{pg}/postgres",
               REDIS_URL=f"redis://{host}:{redis}",SERVICE_MASTER_KEY=secrets.token_hex(32))
+    if args.acceptance:
+        env["PRIVCHAT_DRAIN_STATS"] = "1"
+        db["PRIVCHAT_MAX_CONNECTIONS"] = "32"
     def run(*cmd):
         subprocess.run(cmd,cwd=tmp,env={**env,**db},check=True,stdout=subprocess.DEVNULL)
     run("initdb","-U","fixture","-D","pg","-A","trust","--locale=C","-E","UTF8")
@@ -126,7 +152,10 @@ with ExitStack() as stack:
     hits = []
     children = []
     if args.mode=="monolith":
-        server=start("mono.log",[binary/"privchat","--config-file","config.toml"],{**db,**proxy_env})
+        def start_msg():
+            return start("mono.log",[binary/"privchat","--config-file","config.toml"],{**db,**proxy_env})
+        server=start_msg()
+        targets=[tcp]
         wait(server,"mono.log",lambda: up(tcp))
         children.append(server)
         if args.proxy:
@@ -145,7 +174,7 @@ with ExitStack() as stack:
         for node,key in keys.items():
             t,w = port(),port()
             config=dict(node_id=node,seeds=[f"{host}:{msg}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
-                        quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=50)
+                        quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=32 if args.acceptance else 50)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],{**proxy_env,"PRIVCHAT_GATE_SECRET":key})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
@@ -167,6 +196,11 @@ with ExitStack() as stack:
             threading.Thread(target=balance,args=(listener,targets,hits),daemon=True).start()
     sdk_env=dict(PRIVCHAT_TEST_TRANSPORT=args.transport,PRIVCHAT_TCP_PORT=str(tcp),PRIVCHAT_QUIC_PORT=str(tcp),
                  PRIVCHAT_WS_PORT=str(ws),PRIVCHAT_WS_PATH="/gate",PRIVCHAT_SPKI_PINS=pin,PRIVCHAT_PHASES=args.phases)
+    if args.acceptance:
+        from gate_msg_acceptance import Acceptance
+        Acceptance(tmp, db, args, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)},
+                   children, targets, hits, start, start_msg, port, up, balance).run()
+        raise SystemExit(0)
     result=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
     output=result.stdout.decode(errors="replace")
     count = len(args.phases.split(","))

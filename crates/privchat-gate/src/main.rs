@@ -281,6 +281,8 @@ impl SessionHandler for RemoteMsgBackend {
         }
     }
 }
+const MAX_INFLIGHT: usize = 2048;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -317,8 +319,8 @@ async fn main() -> Result<()> {
         server: OnceLock::new(),
         link: RwLock::new(None),
         sessions: DashMap::new(),
-        requests: Arc::new(Semaphore::new(2048)),
-        deliveries: Arc::new(Semaphore::new(2048)),
+        requests: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+        deliveries: Arc::new(Semaphore::new(MAX_INFLIGHT)),
     });
     let server = Listeners {
         tcp: cfg.tcp.clone(),
@@ -331,6 +333,21 @@ async fn main() -> Result<()> {
     .build(gate.clone())
     .await?;
     gate.server.set(Arc::downgrade(&server)).unwrap();
+    if std::env::var("PRIVCHAT_DRAIN_STATS").as_deref() == Ok("1") {
+        let weak = Arc::downgrade(&gate);
+        tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                let Some(gate) = weak.upgrade() else { break };
+                eprintln!(
+                    "drain gate sessions={} requests={} deliveries={}",
+                    gate.sessions.len(),
+                    MAX_INFLIGHT - gate.requests.available_permits(),
+                    MAX_INFLIGHT - gate.deliveries.available_permits(),
+                );
+            }
+        });
+    }
     let connect = async {
         let mut discovered = Vec::new();
         let mut backoff = 250;

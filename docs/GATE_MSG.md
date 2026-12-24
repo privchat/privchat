@@ -73,3 +73,22 @@ bash scripts/gate-msg-e2e.sh multi --transport quic
 ```
 
 TCP / WS 拆分用例按连接在两台 Gate 间轮转。QUIC 测试直连第一台 Gate。代理用例使用测试转发器构造真实前缀或 HTTP 头并检查登录审计表。restart 在 SDK 登录前重启 Msg，验证重新注册。脚本未覆盖生产负载、长时间网络隔离或无损切换。
+
+## 压力和故障验收
+
+完整复跑使用 `bash scripts/gate-msg-acceptance.sh`。需要同级 privchat-sdk 仓库的 accounts 示例包含 gate_load 模块。脚本会构建工作区和示例，执行 SDK 收敛测试、两种部署的三协议回归、设备替换、离线 PTS、离线撤回和下面的独立场景。请使用独占的本地测试环境，确保 Python 3、OpenSSL、PostgreSQL 工具、Redis 在 PATH 中。使用普通用户启动。每个场景单独创建回环数据库和随机端口。测试库使用 trust，仅适合隔离主机。
+
+也可在构建后单独运行。例如 `bash scripts/gate-msg-e2e.sh multi --acceptance crash`。模式为 monolith 或 multi。压力和故障注入使用 TCP TLS。测试进程会向自己启动的子进程发送信号，数据库触发器仅安装在临时库中。
+
+| --acceptance 参数 | 方法和失败条件 |
+|---|---|
+| load | 先跑一次基线，再用 8 个并发 SDK 进程跑 24 轮，每轮 3 个账户、5 个业务阶段。任一轮失败、超过 45 秒或消息/Commit/Outbox 不匹配均失败。每入口同时尝试 64 条不发业务请求的 TLS 连接，须保留 32 条。释放后再跑一次，耗时须低于基线两倍和 15 秒中的较大值 |
+| burst | 4 对收发方同步起跑，每对发送 100 条消息。暂停其中一个收件人下行 12 秒，其他三组必须在此期间完成发送。第 51 条正常发送前各注入一次 Outbox 插入失败。检查无成功 ACK、无残留、PTS 连续，400 条成功 ACK 对应的 ID 和 PTS 与库中一致，接收方本地可见且不重复。含获取 PTS 的提交 P99 须低于 1 秒 |
+| interrupt | 在临时 PostgreSQL 中用触发器阻塞 Outbox 写入。确认阻塞后强杀单体或 Msg，并终止对应的临时数据库会话。要求发送端无成功 ACK、无残留消息或 Commit，服务可重启 |
+| crash | 丢弃发送端下行，确认库中已提交且本地仍待发。强杀发送端及单体或 Msg，重启并复用原设备目录，要求 60 秒内恢复同一消息 ID、单一 Commit、收件人时间线和已读状态 |
+| gate | 仅 multi。在丢 ACK 后强杀发送端和对应 Gate。测试转发器摘除失效地址，检查经存活 Gate 恢复。未测试生产负载均衡器的健康检查 |
+| stall | 满连接时暂停单体或 Msg 35 秒，超过 30 秒租约。恢复后拆分版要求两个 Gate 都重新注册，业务流程须在 45 秒内跑完 |
+
+场景开启 `PRIVCHAT_DRAIN_STATS=1`，按秒打印汇总计数，默认关闭。释放连接后 20 秒内须连续两次观察到后端连接、执行中 Handler、认证会话及 Gate 会话、请求和投递全部为零。该检查不覆盖进程 RSS、操作系统网络缓冲或每个内部队列的字节数。
+
+结果及限制见[验收记录](../reports/gate-msg-acceptance.md)。
