@@ -1,5 +1,7 @@
 # PrivChat
 
+[官网](https://privchat.dev/zh-hans/) · [部署方式](https://privchat.dev/zh-hans/server/) · [协议与架构](https://privchat.dev/zh-hans/architecture/)
+
 [English](README.md) | [简体中文](README.zh-Hans.md)
 
 基于 Rust 构建的高性能、安全的即时通讯服务器
@@ -49,7 +51,7 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 
 | | 为什么值得一提 |
 |---|---|
-| **单个静态二进制** | Rust，不用装 JVM 或任何运行时。迁移 SQL 编译进二进制，`privchat migrate` 不可能和构建脱节。 |
+| **默认单进程** | Rust，不用装 JVM 或任何运行时。迁移 SQL 编译进二进制，`privchat migrate` 不可能和构建脱节。 |
 | **消息不可编辑** | 这不是没做，是故意不做。Telegram 的编辑功能被用来事后替换 USDT 收款地址；历史不可变直接消灭这一类诈骗。改用「撤回 + 重发」。 |
 | **附件静态加密** | 每文件独立内容密钥、密文对象。`file/get_url` 只把密钥交给该频道有权限的成员，且每次释放都按附件绑定的那条消息做鉴权。 |
 | **分片续传 + 秒传** | 逐片摘要、按几何量对账。重发服务端已有的文件不传字节，按内容摘要认领。 |
@@ -57,10 +59,40 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 | **存储自己选** | 本地 FS，加上任何说 S3 协议的对象存储——AWS S3、阿里云 OSS、腾讯云 COS、MinIO、Garage——经 OpenDAL 接入，按存储源分别配置，不绑定单一厂商。 |
 | **开箱 9 家推送厂商** | APNs、FCM、HMS、小米、OPPO、vivo、联想、中兴、魅族——国内 Android 真正需要的那些，FCM 在这里到不了。 |
 | **三套一方 SDK** | Rust（核心）、TypeScript、Kotlin Multiplatform，共用同一份协议定义，wire 格式不会各端跑偏。 |
-| **98 条 RPC 路由** | account、message、group、friend、channel、sync、file、device、presence、QR、sticker、blacklist、bot。 |
+| **RPC 模块** | account、message、group、friend、channel、sync、file、device、presence、QR、sticker、blacklist、bot。 |
 
-**还差什么**：看板与告警、分布式追踪导出、长时压测、备份/容灾手册、消息正文 E2EE、音视频。
-见[路线图](#-路线图)——缺口在运维侧，不在功能侧。
+## 全球多节点 Gateway Server 与单区域 Raft Message Server
+
+| 部署方式 | 进程 | 适用场景 |
+|---|---|---|
+| 默认单体 | `privchat` | 本地开发和简单部署。内置接入与消息处理，使用 PostgreSQL 事务 |
+| 独立接入层 | 多个 `privchat-gate` + 一个 `privchat-msg` | 按用户所在地增加接入点，独立扩缩连接容量，保持一个消息写入入口 |
+| 单区域 Raft 集群（实验性） | 多个 Gate + 3、5 或 7 个 Msg 投票节点 | 在隔离环境验证多数派提交、故障切换、分片迁移与恢复 |
+
+```text
+ Native (QUIC/TCP)    Web (WSS via proxy)
+        |                     |
+     Gate A                Gate B          ... Gate N
+        +----- msgtrans TLS --+------------------+
+                              |
+                  Msg coordinator (one region)
+                     /                  \
+           Raft groups + WAL       PostgreSQL + Redis
+```
+
+**全球接入**。上图是集群部署示例。可在不同城市部署 Gate，通过 DNS、负载均衡或客户端入口列表引导用户连接。部署方负责选路和到 Msg 的网络。每个 Gate 使用独立身份与注册密钥，校验 Msg 证书公钥指纹，通过一条活动双向链路转发请求和设备投递。Gate 不需要数据库凭据，不参与投票，也不分配消息 ID 或频道 PTS。当前所有入口连接同一 Msg 区域。跨区域消息复制、自动跨区切主和全球多活写入仍在规划中。
+
+**提交与恢复**。Msg 负责权限、幂等、排序和投递。Raft 模式中，每票使用独占的原生 WAL。纳入 Raft 的写入由多数派持久提交、Leader 顺序应用后确认，PostgreSQL 可异步追平。失去多数派时停止提交。协调者切换时连接会中断，新协调者完成任期确认、取得数据库单写锁并追平后才接入。SDK 重新认证，沿用原幂等键重试结果未知的写入，并按 PTS 补差。
+
+**部署入口**。先按下方快速开始准备同级源码、编译库和运行库。安装 `protoc` 后，在设置好构建用 `DATABASE_URL` 的环境中运行 `cargo build --release --workspace`。迁移仍由 `privchat migrate` 执行。
+
+1. [拆分部署](docs/GATE_MSG.md)使用 [Gate 配置样例](gate.example.toml)。Msg 设置 `PRIVCHAT_MSG_BIND` 和 `PRIVCHAT_GATE_KEYS`，各 Gate 只接收自己的 `PRIVCHAT_GATE_SECRET`。配置多个种子和对应指纹，可选 `discovery_dir` 保存发现地址。验证注册后再切流。
+2. [单区域 Raft 手册](docs/REGIONAL_RAFT.md)配合 [Raft 样例](raft.example.toml)说明 `PRIVCHAT_RAFT_CONFIG`、`PRIVCHAT_RAFT_KEYS`、在线换票、快照、归档和恢复。仅全新集群首次初始化使用 `PRIVCHAT_RAFT_BOOTSTRAP=1`。禁止直接在已有生产库试启，绑定后的库不能直接退回普通模式。不要用 Redis multi 模式代替 Raft。
+3. PostgreSQL、Redis 和对象存储需分别配置高可用与备份。Raft 日志只覆盖部分业务状态。恢复需保留匹配的数据库一致备份、日志和归档。上线前实测跨站点延迟、断链重连、慢端积压与恢复时间。
+
+**验收依据**：[单体与双 Gate](reports/gate-msg-acceptance.md) · [接入容量](reports/gate-msg-capacity.md) · [Raft 故障记录](reports/regional-raft.md) · [当前原生 WAL 复验](docs/REGIONAL_RAFT.md#本机复验)。本机回环数据不能代表公网容量，旧 SQLite 成绩不能代表当前 WAL。
+
+**相关服务**：[通话控制](docs/CALL_SERVER.md)支持配置单聊 WebRTC 和群聊 LiveKit SFU，[离线来电](docs/CALL_PUSH_DELIVERY.md)另需推送配置和终端验收。消息正文端到端加密、跨区容灾和生产长时压测仍需推进。
 
 ## ✨ 特性
 
@@ -105,16 +137,16 @@ cmake --build flatbuffers/build --target flatc --parallel 2
 export PATH="$PWD/flatbuffers/build:$PATH"
 ```
 
-从空的源码目录开始，把三个仓库检出到同一层。下列依赖提交与 Server CI 一致，
+从空的源码目录开始，把三个仓库检出到同一层。下列依赖提交包含拆分部署所需的接入接口，
 不要替换为依赖仓库的最新分支头。
 
 ```bash
 git clone --depth 1 https://github.com/privchat/privchat.git
 git init -q msgtrans
-git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 2c3086dc3b12da75aa20f0fbec448620b9a126e9
+git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git a87c190e0d0a7443bf63dbf5ee384102fac2c842
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
-git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git c5cbe557090deeb8b9f41d53ff0414ce949bb8ef
+git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 2c5c039ba6aa9c651bdc1391ca491b4937391937
 git -C privchat-protocol checkout --detach FETCH_HEAD
 cd privchat
 ```
@@ -292,8 +324,8 @@ cp config.example.toml config.toml
 |------|------|------|
 | **9001** | TCP/UDP | Gateway（msgtrans / QUIC）— TCP 与 QUIC 同端口，客户端只记 `gateway:9001`，QUIC 优先、TCP fallback |
 | **9080** | TCP | WebSocket Gateway（开发环境）；生产可走 9443/wss |
-| **9083** | TCP | File HTTP（上传/下载 + Admin API） |
-| **9090** | TCP | 预留 Admin API 独立端口（当前与 9083 共用） |
+| **9083** | TCP | File HTTP（上传/下载及指标） |
+| **9090** | TCP | Service API 独立端口（admin.port），仅供内网访问 |
 
 设计哲学：**900x** = 核心网关/长连，**908x** = HTTP/Web，**909x** = 管理；避免 8080 等 Web 语义，减少与 nginx/ingress 混淆。
 
@@ -326,7 +358,7 @@ port = 9080
 path = "/gate"
 compression = true
 
-# 文件：存储 + HTTP 文件服务（上传/下载/Admin API）
+# 文件：存储 + HTTP 文件服务（上传/下载）
 [file]
 server_port = 9083
 server_api_base_url = "http://localhost:9083/api/app"
@@ -468,7 +500,7 @@ privchat --dev
 
 ### Admin API（管理接口）
 
-与 HTTP 文件服务共用同一端口（配置项 `file.server_port`，默认 9083），使用 `X-Service-Key` 认证：
+服务接口使用独立端口（配置项 `admin.port`，默认 9090），使用 `X-Service-Key` 认证：
 
 - `POST/GET /api/service/users`、`/api/service/users/{user_id}` - 用户管理
 - `GET/DELETE /api/service/groups`、`/api/service/groups/{group_id}` - 群组管理
@@ -524,17 +556,13 @@ PRIVCHAT_LOG_FORMAT=json
 
 ### Dockerfile
 
-```dockerfile
-FROM rust:1.90 as builder
-WORKDIR /app
-COPY . .
-RUN cargo build --release
+以下为单体运行镜像示例。先在与镜像架构及系统库兼容的 Linux 环境，按快速开始构建 Release 产物。仅打包运行文件，挂载配置和证书，另行执行迁移。拆分部署按上方手册分别打包 Gate 与 Msg，内部端口不要暴露到公网。
 
+```dockerfile
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates
-COPY --from=builder /app/target/release/privchat /usr/local/bin/
-COPY config.example.toml /etc/privchat/config.toml
-EXPOSE 9001 9080 9083
+COPY target/release/privchat /usr/local/bin/privchat
+EXPOSE 9001/tcp 9001/udp 9080/tcp 9083/tcp
 CMD ["privchat", "--config-file", "/etc/privchat/config.toml"]
 ```
 
@@ -545,10 +573,14 @@ version: '3.8'
 services:
   privchat:
     build: .
+    volumes:
+      - ./config.toml:/etc/privchat/config.toml:ro
+      - ./certs:/certs:ro
     ports:
-      - "9001:9001"  # TCP/QUIC Gateway
+      - "9001:9001/tcp"
+      - "9001:9001/udp"   # QUIC
       - "9080:9080"  # WebSocket Gateway
-      - "9083:9083"  # HTTP 文件服务（上传/下载/Admin API）
+      - "9083:9083"  # HTTP 文件服务（上传/下载）
     environment:
       # 敏感信息通过环境变量提供
       - DATABASE_URL=postgresql://user:pass@postgres/privchat
@@ -1042,7 +1074,7 @@ privchat/
   「通过」的绿灯证明不了 SQL 契约。完整 `cargo test --no-fail-fast` 仍有过期测试/示例需修复。
   （此处刻意不写通过数：那种数字几天就过期，然后开始误导人。）
 - **SDK-服务器对齐度**: 核心链路高度对齐，媒体/表情包持久化/生产运维能力继续跟进
-- **RPC 路由面**: 已注册 98 条（53 条字面量 + 45 条 `routes::*` 常量），覆盖 account、
+- **RPC 路由面**: 见[路由注册](src/rpc/mod.rs)，覆盖 account、
   message、group、friend、channel、sync、file、device、presence、QR、sticker、blacklist、bot
 
 > **2026-08-24 的教训**：所有健康信号可以全绿而服务不可用——systemd `active`、端口
@@ -1138,7 +1170,7 @@ privchat/
 
 ### 中期 (P2)
 
-- [ ] **音视频通话** — WebRTC、群通话、屏幕共享、录制
+- [ ] **音视频扩展** — 真机验收、屏幕共享、录制
 - [ ] **消息正文 E2EE** — Signal 协议、X3DH、Double Ratchet、安全码、密聊、阅后即焚。
       注意**附件加密已经交付**（每文件内容密钥、密文对象、`file/get_url` 仅向有权限的
       成员释放密钥，见 `ATTACHMENT_ENCRYPTION_SPEC`），这里指的是消息正文。
@@ -1148,7 +1180,7 @@ privchat/
 
 ### 长期 (P3)
 
-- [ ] 多地域部署、路由、跨域同步、故障转移、CDN
+- [ ] Msg 跨区复制、跨区路由、区域故障转移、CDN
 - [ ] AI：翻译、内容审核、推荐、助手、语音转写、OCR
 - [ ] 传输压缩、连接池、多级缓存、负载均衡、水平扩展
 
@@ -1160,8 +1192,8 @@ privchat/
 | **2026 Q1** | ✅ 核心功能成型 | 消息、好友、群组、同步、@提及、回复、Reaction 主链路完成 | **已完成** ✅ |
 | **2026 Q2** | 🎯 生产就绪收口 | 测试刷新、监控告警、压力测试、同步/离线 hardening | **进行中** 🔄 |
 | **2026 Q3** | 📱 用户体验提升 | 媒体处理、搜索优化、消息置顶、表情包存储 | **计划中** 📋 |
-| **2026 Q4** | 🔒 企业级功能 | E2EE、音视频、机器人系统 | **计划中** 📋 |
-| **2027 Q1** | 🌍 全球化部署 | 多地域、AI集成、性能优化 | **计划中** 📋 |
+| **2026 Q4** | 🔒 企业级功能 | E2EE、通话扩展、机器人系统 | **计划中** 📋 |
+| **2027 Q1** | 🌍 全球化部署 | Msg 跨区容灾、AI集成、性能优化 | **计划中** 📋 |
 
 ## 📚 相关文档
 

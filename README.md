@@ -1,5 +1,7 @@
 # PrivChat
 
+[Website](https://privchat.dev/) · [Deployment options](https://privchat.dev/server/) · [Protocol and architecture](https://privchat.dev/architecture/)
+
 [English](README.md) | [简体中文](README.zh-Hans.md)
 
 A high-performance, secure instant messaging server built with Rust.
@@ -50,7 +52,7 @@ is in the code now and can be checked by reading it.*
 
 | | Why it matters |
 |---|---|
-| **Single static binary** | Rust, no JVM or runtime to install. Migrations are compiled into the binary — `privchat migrate` cannot drift from the build. |
+| **Single-process default** | Rust, no JVM or runtime to install. Migrations are compiled into the binary — `privchat migrate` cannot drift from the build. |
 | **Messages cannot be edited** | Not a missing feature, a deliberate one. Telegram's edit function was abused to swap USDT addresses after the fact; an immutable history removes that class of fraud outright. Use revoke-and-resend. |
 | **Attachments encrypted at rest** | Per-file content key, sealed objects. `file/get_url` releases the key only to members authorized for that channel, and every release is authorized against the message the file is bound to. |
 | **Resumable chunked upload with instant re-send** | Per-part digests and geometry-based accounting. Re-sending a file the server already has transfers zero bytes, claimed by content digest. |
@@ -58,17 +60,46 @@ is in the code now and can be checked by reading it.*
 | **Bring your own storage** | Local FS plus anything speaking the S3 API — AWS S3, Aliyun OSS, Tencent COS, MinIO, Garage — through OpenDAL, configured per storage source. Not locked to one vendor. |
 | **9 push vendors out of the box** | APNs, FCM, HMS, Xiaomi, Oppo, Vivo, Lenovo, ZTE, Meizu — the ones that actually matter for Android in China, where FCM does not reach. |
 | **Three first-party SDKs** | Rust (core), TypeScript, Kotlin Multiplatform — sharing one protocol definition, so the wire format cannot drift per platform. |
-| **98 RPC routes** | Account, message, group, friend, channel, sync, file, device, presence, QR, sticker, blacklist, bot. |
+| **RPC modules** | Account, message, group, friend, channel, sync, file, device, presence, QR, sticker, blacklist, bot. |
 
-**Where it is not there yet**: dashboards and alerting, distributed tracing export,
-long-run soak testing, backup/DR runbooks, message-body E2EE, voice/video. See
-[Roadmap](#-roadmap) — the gap is operational, not functional.
+## Global Gateway Server nodes and a regional Raft Message Server cluster
+
+| Deployment | Processes | When to use it |
+|---|---|---|
+| Standalone (default) | `privchat` | Start locally with one process for connections and messaging. Writes use PostgreSQL transactions. |
+| Distributed ingress | Multiple `privchat-gate` nodes and one `privchat-msg` | Put entry points near users and scale connection capacity independently of the message writer. |
+| Regional Raft (experimental) | Multiple Gates and 3, 5 or 7 voting Msg nodes | Exercise quorum commits, failover, shard migration and recovery in an isolated environment. |
+
+```text
+ Native (QUIC/TCP)    Web (WSS via proxy)
+        |                     |
+     Gate A                Gate B          ... Gate N
+        +----- msgtrans TLS --+------------------+
+                              |
+                  Msg coordinator (one region)
+                     /                  \
+           Raft groups + WAL       PostgreSQL + Redis
+```
+
+**Global ingress.** The diagram shows a cluster. Place Gates in separate cities and direct clients through your DNS, load balancer or endpoint list. Operators provide routing and connectivity to Msg. Each Gate has its own registration secret, verifies the Msg public key pin and uses one active bidirectional link for requests and device delivery. Gates need no database credentials, cast no votes and allocate neither message IDs nor channel PTS. All ingress sites currently serve one Msg region. Cross-region replication, automatic regional failover and active-active regional writes remain future work.
+
+**Commit and recovery.** Msg owns authorization, deduplication, ordering and delivery. Each voter has a private native WAL. For Raft-backed operations the leader acknowledges a write after a durable majority commit and ordered application. PostgreSQL projections can catch up asynchronously. Writes stop without quorum. A coordinator change disconnects sessions. The new coordinator must establish its term, acquire the PostgreSQL writer lock and catch up before accepting Gates. SDKs reauthenticate, reuse the original idempotency key for uncertain writes and resume from PTS.
+
+**Deployment paths.** Complete the sibling checkout and database preparation below first. Install `protoc` and run `cargo build --release --workspace` with the build schema in `DATABASE_URL`. Continue to run migrations through `privchat migrate`.
+
+1. Follow the [split deployment guide](docs/GATE_MSG.md) and [Gate example](gate.example.toml). Set `PRIVCHAT_MSG_BIND` and `PRIVCHAT_GATE_KEYS` on Msg. Give each Gate only its own `PRIVCHAT_GATE_SECRET`. Provision multiple seeds and matching pins. Optional `discovery_dir` retains discovered addresses across restarts. Verify registration before routing traffic.
+2. The [regional Raft runbook](docs/REGIONAL_RAFT.md) and [sample configuration](raft.example.toml) cover `PRIVCHAT_RAFT_CONFIG`, `PRIVCHAT_RAFT_KEYS`, online voter replacement, snapshots, archives and restore. Set `PRIVCHAT_RAFT_BOOTSTRAP=1` only when initializing a new cluster. Use a separate database for trials. Ordinary mode refuses a Raft-bound database. Leave Redis multi mode disabled.
+3. Provide independent HA and backups for PostgreSQL, Redis and object storage. The Raft log covers only part of the business state. Keep a matching consistent database backup, logs and archives. Measure WAN latency, reconnects, slow consumers and recovery time on your own topology.
+
+**Test evidence** — [standalone and dual Gate](reports/gate-msg-acceptance.md) · [capacity](reports/gate-msg-capacity.md) · [Raft fault tests](reports/regional-raft.md) · [native WAL reruns](docs/REGIONAL_RAFT.md#本机复验). Loopback tests cannot establish global capacity. Older SQLite results apply only to that storage engine.
+
+**Related services.** [Call control](docs/CALL_SERVER.md) supports configured WebRTC direct calls and LiveKit SFU groups. [Offline ringing](docs/CALL_PUSH_DELIVERY.md) requires provider setup and device acceptance. Message-body E2EE, cross-region disaster recovery and production soak tests remain open.
 
 ## ✨ Features
 
 ### Core
 
-- 🚀 **High performance**: 1M+ concurrent connections, sub-ms message latency
+- 🚀 **High performance**: Measure throughput and tail latency with the [capacity scenarios](reports/gate-msg-capacity.md)
 - 🌐 **Multi-protocol**: TCP, WebSocket, QUIC
 - 🔧 **Flexible config**: CLI args, config file, env vars
 - 📊 **Monitoring**: Prometheus metrics and health checks
@@ -109,16 +140,16 @@ export PATH="$PWD/flatbuffers/build:$PATH"
 ```
 
 From an empty source directory, check out three sibling repositories. The
-dependency commits below are the ones used by Server CI; do not substitute
+dependency commits below are compatible with the split Gate and Msg workspace; do not substitute
 the latest branch heads.
 
 ```bash
 git clone --depth 1 https://github.com/privchat/privchat.git
 git init -q msgtrans
-git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 2c3086dc3b12da75aa20f0fbec448620b9a126e9
+git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git a87c190e0d0a7443bf63dbf5ee384102fac2c842
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
-git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git c5cbe557090deeb8b9f41d53ff0414ce949bb8ef
+git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 2c5c039ba6aa9c651bdc1391ca491b4937391937
 git -C privchat-protocol checkout --detach FETCH_HEAD
 cd privchat
 ```
@@ -275,7 +306,7 @@ cp config.example.toml config.toml
 
 TOML, nested. **Recommendation**: non-sensitive in config, secrets in env.
 
-**Config split**: Gateway uses `[gateway]` with a **listeners array** (`[[gateway.listeners]]`). File storage and HTTP file service use `[file]` (including `server_port`, `server_api_base_url`). Future: `[msg_server]` etc.
+**Config split**: Gateway uses `[gateway]` with a **listeners array** (`[[gateway.listeners]]`). File storage and HTTP file service use `[file]` (including `server_port`, `server_api_base_url`). Split processes use the [Gate and Msg settings](docs/GATE_MSG.md).
 
 **Default port spec (PrivChat)**:
 
@@ -283,8 +314,8 @@ TOML, nested. **Recommendation**: non-sensitive in config, secrets in env.
 |------|----------|---------|
 | **9001** | TCP/UDP | Gateway (msgtrans/QUIC); same port for TCP and QUIC |
 | **9080** | TCP | WebSocket Gateway (dev); prod may use 9443/wss |
-| **9083** | TCP | File HTTP (upload/download + Admin API) |
-| **9090** | TCP | Reserved for Admin API (currently shared with 9083) |
+| **9083** | TCP | File HTTP (upload/download) |
+| **9090** | TCP | Service API (admin.port), private access only |
 
 Design: **900x** = core gateway, **908x** = HTTP/web, **909x** = admin; avoid 8080-style web semantics.
 
@@ -318,7 +349,7 @@ port = 9080
 path = "/gate"
 compression = true
 
-# File: storage + HTTP file service (upload/download + Admin API)
+# File: storage + HTTP file service (upload/download)
 [file]
 server_port = 9083
 server_api_base_url = "http://localhost:9083/api/app"
@@ -420,7 +451,7 @@ privchat --dev
 
 ### Admin API
 
-Same port as the file HTTP server (config `file.server_port`, default **9083**), authenticated with `X-Service-Key`:
+Use the private service listener (`admin.port`, default **9090**) with `X-Service-Key`:
 
 - `POST/GET /api/service/users`, `/api/service/users/{user_id}` – user management
 - `GET/DELETE /api/service/groups`, `/api/service/groups/{group_id}` – group management
@@ -439,17 +470,13 @@ See `scripts/README.md` and `scripts/test_admin_api.py`.
 
 ### Dockerfile
 
-```dockerfile
-FROM rust:1.90 as builder
-WORKDIR /app
-COPY . .
-RUN cargo build --release
+This standalone runtime image uses a release binary built with the quick start on a compatible Linux architecture and distribution. Mount configuration and certificates at runtime and run migrations separately. For split deployments, package Gate and Msg separately and keep internal ports private.
 
+```dockerfile
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates
-COPY --from=builder /app/target/release/privchat /usr/local/bin/
-COPY config.example.toml /etc/privchat/config.toml
-EXPOSE 9001 9080 9083
+COPY target/release/privchat /usr/local/bin/privchat
+EXPOSE 9001/tcp 9001/udp 9080/tcp 9083/tcp
 CMD ["privchat", "--config-file", "/etc/privchat/config.toml"]
 ```
 
@@ -460,10 +487,14 @@ version: '3.8'
 services:
   privchat:
     build: .
+    volumes:
+      - ./config.toml:/etc/privchat/config.toml:ro
+      - ./certs:/certs:ro
     ports:
-      - "9001:9001"   # TCP/QUIC Gateway
+      - "9001:9001/tcp"
+      - "9001:9001/udp"   # QUIC
       - "9080:9080"   # WebSocket Gateway
-      - "9083:9083"   # HTTP file service (upload/download + Admin API)
+      - "9083:9083"   # HTTP file service (upload/download)
     environment:
       - DATABASE_URL=postgresql://user:pass@postgres/privchat
       - REDIS_URL=redis://redis:6379
@@ -774,7 +805,7 @@ upstream (an edge nginx forwarding the bare-TCP gateway through `http {}` instea
 9. Upload quotas and callback enrichment
 
 ### Mid-term (P2)
-10. Voice/video (WebRTC), group calls, screen share, recording
+10. Validate calls on physical devices and evaluate screen sharing and recording
 11. **Message** E2EE (Signal, X3DH, Double Ratchet, safety number, secret chat,
     disappearing). Note that **attachment encryption is already shipped** — per-file
     content key, sealed objects, `file/get_url` hands the key only to authorized
@@ -784,7 +815,7 @@ upstream (an edge nginx forwarding the bare-TCP gateway through `http {}` instea
 13. Enterprise: org, permissions, audit, SSO, export, admin UI
 
 ### Long-term (P3)
-14. Multi-region, routing, sync, failover, CDN
+14. Cross-region Msg replication, routing, regional failover and CDN
 15. AI: translation, moderation, recommendations, assistant, STT, OCR
 16. Compression, connection pool, multi-level cache, load balancing, scaling
 
@@ -793,7 +824,7 @@ upstream (an edge nginx forwarding the bare-TCP gateway through `http {}` instea
 *(This section used to carry a date and a "recent work" list that nobody updated. What
 belongs here is the shape of the gap, not a changelog — git already has that.)*
 
-- **RPC surface**: 98 routes registered (53 by literal + 45 via `routes::*` constants).
+- **RPC surface**: See [route registration](src/rpc/mod.rs).
   Account, message, group, friend, channel, sync, file, device, presence, QR, sticker,
   blacklist, bot.
 - **Core feature coverage**: high. Core IM workflows, multi-device, persistence, sync,
