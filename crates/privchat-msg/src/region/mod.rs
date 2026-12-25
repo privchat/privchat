@@ -5,6 +5,7 @@ mod difference;
 mod disk;
 mod membership;
 mod metrics;
+mod wal;
 const CHECKPOINT: &[u8] = b"pg-checkpoint-v1";
 fn checkpoint_default() -> u64 {
     8192
@@ -73,11 +74,11 @@ fn one() -> usize {
 impl Config {
     fn path(&self) -> PathBuf {
         if self.group == 0 {
-            self.dir.join("raft.sqlite")
+            self.dir.join("raft.wal")
         } else {
             self.dir
                 .join(format!("group-{}", self.group))
-                .join("raft.sqlite")
+                .join("raft.wal")
         }
     }
     fn bootstrap(&self) -> Vec<u64> {
@@ -156,13 +157,34 @@ type Budget = Arc<tokio::sync::Semaphore>;
 fn byte_budget() -> Budget {
     Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024))
 }
-type Answer = oneshot::Sender<u64>;
+// A quorum index may be ahead of local apply on a remote shard.
+// Only an applied prefix can certify that a lagging SQL suffix contains
+// ordinary timeline entries and no pending authorization changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadPosition {
+    index: u64,
+    required: u64,
+}
+impl ReadPosition {
+    fn new(index: u64, applied: u64, floor: u64) -> Self {
+        let required = if applied < index {
+            index
+        } else {
+            floor.min(index)
+        };
+        Self { index, required }
+    }
+}
+
+type Answer = oneshot::Sender<ReadPosition>;
 // Err is reserved for admission failures before handoff to Raft. Losing
 // the sender after handoff must remain an unknown outcome.
 type WriteAnswer = oneshot::Sender<Result<u64>>;
 enum Call {
     Read(Answer),
     Write(Vec<u8>, Vec<u8>, WriteAnswer, pressure::Reservation),
+    Delivery(Vec<u8>, Vec<u8>, WriteAnswer, pressure::Reservation),
+    Series(Vec<(Entry, WriteAnswer, pressure::Reservation)>),
 }
 // A single bounded window across groups. The deadline belongs to the
 // first write and cannot be extended by new arrivals or read traffic.
@@ -170,6 +192,14 @@ struct Batches {
     writes: Vec<(usize, Call)>,
     deadline: tokio::time::Instant,
     shared: [Option<tokio::time::Instant>; 16],
+    receipts: [Option<tokio::time::Instant>; 16],
+    foreground: u16,
+    // Only a voter with a shared redo journal can turn distinct groups
+    // into one durable transaction. Freeze this target on the first write.
+    group_commit: bool,
+    expected: u16,
+    absent: u16,
+    cadence: [Option<(tokio::time::Instant, Duration)>; 16],
 }
 impl Batches {
     fn new() -> Self {
@@ -177,36 +207,230 @@ impl Batches {
             writes: Vec::with_capacity(32),
             deadline: tokio::time::Instant::now(),
             shared: [None; 16],
+            receipts: [None; 16],
+            foreground: 0,
+            group_commit: false,
+            expected: 0,
+            absent: 0,
+            cadence: [None; 16],
         }
     }
     fn push(&mut self, group: usize, call: Call, now: tokio::time::Instant, flush_us: u64) {
-        debug_assert!(self.writes.len() < 32 && matches!(call, Call::Write(..)));
-        if self.writes.is_empty() {
-            // Only pay for extra coalescing when the same group recently
-            // combined writes. A lone channel cannot fill a larger window.
-            let busy = self.shared[group]
-                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500));
-            let window = if busy {
-                flush_us.clamp(5000, 16000)
+        debug_assert!(self.writes.len() < 32 && !matches!(call, Call::Read(..)));
+        let bit = 1u16 << group;
+        let empty = self.writes.is_empty();
+        if matches!(call, Call::Delivery(..)) {
+            // Only multi-group background receipts may wait for a matching
+            // foreground write. Never extend an existing deadline.
+            // A background ACK often arrives between two sequential submits.
+            // Allow up to two recent foreground intervals, but never move an
+            // existing deadline or borrow cadence from another group.
+            let window = self.cadence[group]
+                .filter(|(last, _)| {
+                    now.saturating_duration_since(*last) < Duration::from_millis(500)
+                })
+                .map_or(Duration::from_millis(60), |(_, window)| window);
+            let until = *self.receipts[group].get_or_insert(now + window);
+            self.deadline = if empty {
+                until
             } else {
-                5000
+                self.deadline.min(until)
             };
-            self.deadline = now + Duration::from_micros(window);
-        } else if self.writes.iter().any(|(g, _)| *g == group) {
-            self.shared[group] = Some(now);
+        } else {
+            if self.foreground == 0 {
+                let busy = self.shared[group].is_some_and(|at| {
+                    now.saturating_duration_since(at) < Duration::from_millis(500)
+                });
+                if self.group_commit {
+                    let mut live = bit;
+                    for (g, last) in self.cadence.iter().enumerate() {
+                        if self.absent & (1 << g) == 0
+                            && last.is_some_and(|(at, _)| {
+                                now.saturating_duration_since(at) < Duration::from_millis(500)
+                            })
+                        {
+                            live |= 1 << g;
+                        }
+                    }
+                    if live.count_ones() >= 2 {
+                        self.expected = live;
+                    }
+                }
+                let window = if self.expected != 0 {
+                    16000
+                } else if busy {
+                    flush_us.clamp(5000, 16000)
+                } else {
+                    5000
+                };
+                let until = now + Duration::from_micros(window);
+                self.deadline = if empty {
+                    until
+                } else {
+                    self.deadline.min(until)
+                };
+            } else if self.foreground & bit != 0 {
+                self.shared[group] = Some(now);
+            }
+            if self.foreground & bit == 0 {
+                let floor = Duration::from_millis(60);
+                let window = self.cadence[group].map_or(floor, |(last, _)| {
+                    let gap = now.saturating_duration_since(last);
+                    if gap >= Duration::from_millis(500) {
+                        floor
+                    } else {
+                        (gap * 2).clamp(floor, Duration::from_millis(240))
+                    }
+                });
+                self.cadence[group] = Some((now, window));
+            }
+            self.foreground |= bit;
+            self.absent &= !bit;
+            if self.expected != 0
+                && (self.foreground & self.expected == self.expected
+                    || self.foreground.count_ones() >= 4)
+            {
+                // Don't wait for a fifth blocking worker. Never move a due
+                // receipt or an earlier deadline into the future.
+                self.deadline = self.deadline.min(now);
+            }
         }
         self.writes.push((group, call));
     }
+    // A receipt may expire while the voter is driving a previous Ready.
+    // Look for already queued writes once, without waiting for another one.
+    fn expired_background(&self, now: tokio::time::Instant) -> u16 {
+        if self.writes.len() == 32 {
+            return 0;
+        }
+        let mut mask = 0;
+        for (g, deadline) in self.receipts.iter().enumerate() {
+            if deadline.is_some_and(|t| t <= now) {
+                mask |= 1 << g;
+            }
+        }
+        mask & !self.foreground
+    }
+
+    fn collect_ready(
+        &mut self,
+        first: Option<(usize, Call)>,
+        commands: &mut mpsc::Receiver<(usize, Call)>,
+        now: tokio::time::Instant,
+        recent_flush: impl Fn(usize) -> u64,
+    ) -> BTreeMap<usize, Vec<Call>> {
+        let mut readers = BTreeMap::new();
+        let available = 32 - self.writes.len();
+        for (g, call) in first
+            .into_iter()
+            .chain(std::iter::from_fn(|| commands.try_recv().ok()))
+            .take(available)
+        {
+            match call {
+                Call::Read(_) => readers.entry(g).or_insert_with(Vec::new).push(call),
+                _ => self.push(g, call, now, recent_flush(g)),
+            }
+        }
+        readers
+    }
+
+    fn admit_ready(
+        &mut self,
+        first: Option<(usize, Call)>,
+        commands: &mut mpsc::Receiver<(usize, Call)>,
+        now: tokio::time::Instant,
+        nodes: &mut [Node],
+        client: &Client,
+    ) -> Result<()> {
+        let readers =
+            self.collect_ready(first, commands, now, |g| nodes[g].journal.recent_flush_us);
+        for (g, batch) in readers {
+            let path = nodes[g].config.path();
+            nodes[g].calls(batch, &path, *client.persisted[g].borrow())?;
+        }
+        Ok(())
+    }
+
     fn due(&self, now: tokio::time::Instant) -> bool {
         self.writes.len() == 32 || (!self.writes.is_empty() && now >= self.deadline)
     }
     fn take(&mut self) -> BTreeMap<usize, Vec<Call>> {
         let mut batches = BTreeMap::new();
+        let mut ready = std::mem::take(&mut self.foreground);
+        // If a sender stopped, pay for at most one incomplete window.
+        // Its next foreground write admits it again. A full worker round
+        // or a saturated call queue says nothing about the absent groups.
+        if ready.count_ones() < 4 && self.writes.len() < 32 {
+            self.absent |= self.expected & !ready;
+        }
+        self.expected = 0;
+        for (g, limit) in self.receipts.iter_mut().enumerate() {
+            if self.writes.len() == 32
+                || ready & (1 << g) != 0
+                || limit.is_some_and(|t| t <= self.deadline)
+            {
+                ready |= 1 << g;
+                *limit = None;
+            }
+        }
+        let mut held = Vec::new();
         for (group, call) in self.writes.drain(..) {
-            batches.entry(group).or_insert_with(Vec::new).push(call);
+            if ready & (1 << group) != 0 {
+                batches.entry(group).or_insert_with(Vec::new).push(call);
+            } else {
+                held.push((group, call));
+            }
+        }
+        self.writes.extend(held);
+        if let Some(next) = self.receipts.iter().flatten().min() {
+            self.deadline = *next;
         }
         batches
     }
+}
+
+#[test]
+fn shared_round_targets_live_groups_and_does_not_wait_for_a_missing_sender_twice() {
+    let mut b = Batches::new();
+    b.group_commit = true;
+    let start = tokio::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let budget = pressure::Admission::new(16);
+    let write = |g| {
+        Call::Write(
+            vec![],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(g, 1).unwrap(),
+        )
+    };
+    for g in 0..5 {
+        b.push(g, write(g), at(0), 0);
+    }
+    assert!(b.due(at(5)));
+    b.take();
+    b.push(0, write(0), at(15), 0);
+    assert_eq!(b.deadline, at(31));
+    b.push(1, write(1), at(17), 0);
+    b.push(2, write(2), at(18), 0);
+    assert!(!b.due(at(18)));
+    b.push(3, write(3), at(19), 0);
+    assert!(b.due(at(19)));
+    assert_eq!(b.take().len(), 4);
+    b.push(0, write(0), at(40), 0);
+    assert!(!b.due(at(55)));
+    assert!(b.due(at(56)));
+    b.take();
+    b.push(0, write(0), at(60), 0);
+    assert_eq!(b.deadline, at(65));
+    b.take();
+    b.push(4, write(4), at(70), 0);
+    assert_eq!(b.deadline, at(86));
+    b.push(0, write(0), at(72), 0);
+    assert!(b.due(at(72)));
+    b.take();
+    b.push(0, write(0), at(600), 0);
+    assert_eq!(b.deadline, at(605));
 }
 
 #[test]
@@ -267,8 +491,56 @@ struct Client {
 }
 #[async_trait::async_trait]
 impl Authority for Client {
+    fn quiet_generation(&self) -> Option<u64> {
+        self.budget.generation.quiet()
+    }
+    fn submit_generation(&self) -> Option<u64> {
+        self.budget.generation.snapshot()
+    }
+    fn reuse_message_generation(&self, n: u64, channel: u64, sender: u64) -> bool {
+        if !self.budget.generation.valid(n, (channel, sender)) {
+            return false;
+        }
+        self.waits[0]
+            .reused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    fn reuse_caught_up(&self, n: u64, channel: u64, sender: u64, indexes: &[u64]) -> bool {
+        // Projection advances monotonically for this authority's lifetime.
+        // Recheck generation last, after observing all durable prefixes.
+        if channel == 0
+            || sender == 0
+            || indexes.is_empty()
+            || indexes.len() != self.persisted.len()
+            || self
+                .persisted
+                .iter()
+                .zip(indexes)
+                .any(|(pos, index)| pos.has_changed().is_err() || *pos.borrow() < *index)
+            || !self.reuse_message_generation(n, channel, sender)
+        {
+            return false;
+        }
+        self.waits[0]
+            .caught_up
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+    fn reuse_generation(&self, n: u64) -> bool {
+        if self.quiet_generation() != Some(n) {
+            return false;
+        }
+        self.waits[0]
+            .reused
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
     async fn replicate(&self, bytes: Vec<u8>) -> Result<()> {
         self.route(bytes).await.map(|_| ())
+    }
+    async fn replicate_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
+        self.route_series(entries).await
     }
     async fn replicate_projected(&self, bytes: Vec<u8>) -> Result<()> {
         // Keep the original owner even when the route changes after apply.
@@ -281,10 +553,95 @@ impl Authority for Client {
     async fn barrier(&self) -> Result<()> {
         timeout(Duration::from_secs(6), async {
             let indexes = self.read_indexes().await?;
+            regional::submit_read_index_reached();
             self.wait_projection(indexes).await
         })
         .await
         .context("read barrier timed out")?
+    }
+    async fn submit_ingress(&self, sender: Option<u64>) -> Result<regional::SubmitRead> {
+        let Some(sender) = sender.filter(|s| *s > 0) else {
+            self.barrier().await?;
+            return Ok(regional::SubmitRead::Projected);
+        };
+        // No channel has been authenticated yet. Only a fully projected
+        // result can be reused. Otherwise recheck both keys under locks.
+        timeout(Duration::from_secs(6), self.wait_message(0, sender))
+            .await
+            .context("submit policy barrier timed out")?
+            .map(|(view, _)| view)
+    }
+    async fn receipt_policy(&self) -> Result<()> {
+        timeout(Duration::from_secs(6), async {
+            let positions = self.read_positions().await?;
+            self.wait_projection(positions.into_iter().map(|p| p.required).collect())
+                .await
+        })
+        .await
+        .context("receipt policy barrier timed out")?
+    }
+    async fn message_barrier(
+        &self,
+        channel: u64,
+        sender: u64,
+        device: &str,
+        local: u64,
+    ) -> Result<Option<(i64, i64)>> {
+        ensure!(
+            channel > 0 && sender > 0 && local != 0 && !device.is_empty(),
+            "invalid write key"
+        );
+        let (view, prefix) = timeout(Duration::from_secs(6), self.wait_message(channel, sender))
+            .await
+            .context("message read barrier timed out")??;
+        if let regional::SubmitRead::Tail(receipts) = view {
+            // Another request could have claimed this key between ingress
+            // and lock acquisition. Never turn a lost race into a new PTS.
+            ensure!(
+                !receipts
+                    .iter()
+                    .any(|r| r.device == device && r.local == local),
+                "pending registry claim"
+            );
+        }
+        Ok(prefix)
+    }
+    async fn delivery_barrier(&self, channel: u64) -> Result<()> {
+        ensure!(
+            (1..=i64::MAX as u64).contains(&channel),
+            "invalid dispatch channel"
+        );
+        if self.persisted.len() == 1 {
+            return self.barrier().await;
+        }
+        // The dispatch and its immutable direct peer pair have already been
+        // projected. Only the channel group can order competing receipts.
+        // Pin that route through ReadIndex and projection. A later migration
+        // drains the old prefix, and submit independently resolves its epoch.
+        timeout(Duration::from_secs(6), async {
+            let route = self.read_route(channel_partition(channel)).await?;
+            let (group, _) = route.context("directory not ready")?;
+            ensure!(group < self.persisted.len(), "invalid delivery group");
+            let wait = |g: usize| async move {
+                let index = self.waits[g].read.measure(self.read_group(g)).await?.index;
+                self.waits[g]
+                    .projection
+                    .measure(wait_committed_projection(&self.persisted, g, index))
+                    .await
+            };
+            if group == 0 {
+                wait(0).await?;
+            } else {
+                tokio::try_join!(wait(0), wait(group))?;
+            }
+            drop(route);
+            Ok(())
+        })
+        .await
+        .context("delivery barrier timed out")?
+    }
+    async fn pending_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
+        self.batch_heads(ids).await
     }
     async fn difference_tail(
         &self,
@@ -333,7 +690,7 @@ async fn committed_projection_uses_only_original_group_and_exact_index() -> Resu
     Ok(())
 }
 impl Client {
-    async fn read_group(&self, group: usize) -> Result<u64> {
+    async fn read_group(&self, group: usize) -> Result<ReadPosition> {
         let mut retry = false;
         loop {
             let (tx, rx) = oneshot::channel();
@@ -360,6 +717,15 @@ impl Client {
     }
 
     async fn read_indexes(&self) -> Result<Vec<u64>> {
+        Ok(self
+            .read_positions()
+            .await?
+            .into_iter()
+            .map(|p| p.index)
+            .collect())
+    }
+
+    async fn read_positions(&self) -> Result<Vec<ReadPosition>> {
         // One future per group (at most 16). No detached retries on timeout.
         // try_join_all preserves group order even when replies arrive reversed.
         let reads = self
@@ -397,11 +763,23 @@ impl Client {
 
 #[derive(Default)]
 struct JournalStats {
+    full: metrics::Flush,
+    append: metrics::AppendMix,
+    apply: metrics::Flush,
     flushes: u64,
     replayable: u64,
     flush_micros: u64,
     recent_flush_us: u64,
+    mixed_receipts: u64,
+    standalone_receipt_batches: u64,
+    queued_receipt_merges: u64,
     parallel_rounds: u64,
+    overlapping_reads: u64,
+    draining_read_replies: u64,
+    draining_read_probes: u64,
+    overlapping_responses: u64,
+    channel_batches: u64,
+    channel_batch_entries: u64,
 }
 
 struct Node {
@@ -423,17 +801,19 @@ struct Node {
     nonce: u64,
     applied: watch::Sender<u64>,
 }
-// A worker owns its entire RawNode, including its SQLite connection.
+// A worker owns its entire RawNode, including its WAL writer.
 // No calls into that group are possible until its Ready cycle finishes.
 async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<()> {
-    if nodes.len() == 1
-        || !nodes
-            .iter()
-            .any(|n| !n.raw.raft.raft_log.unstable_entries().is_empty())
-    {
+    if nodes.len() == 1 || !nodes.iter().any(Node::needs_journal) {
         return nodes.iter_mut().try_for_each(Node::drive);
     }
+    // Do not schedule another blocking worker on the ordinary fast path.
+    // A round still outstanding after a tick can delay unrelated commits.
+    let slow_after = tokio::time::Instant::now() + Duration::from_millis(100);
     let mut workers = tokio::task::JoinSet::new();
+    // Never run a fifth journal inline. A blocked WAL writer must not
+    // prevent the runtime from polling the other groups' completions.
+    let mut deferred = Vec::new();
     let mut eligible = [None; 16];
     // A remote coordinator must already be known in our persisted term.
     // No tick, election or owner rebinding can run until all workers join.
@@ -455,10 +835,14 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
     // extending the round after the first completion.
     for i in (0..nodes.len()).rev() {
         let node = &mut nodes[i];
-        if !node.raw.raft.raft_log.unstable_entries().is_empty() && workers.len() < 4 {
-            active |= 1 << node.config.group;
+        if node.needs_journal() {
             let node = nodes.swap_remove(i);
-            workers.spawn_blocking(move || launch(node));
+            if workers.len() < 4 {
+                active |= 1 << node.config.group;
+                workers.spawn_blocking(move || launch(node));
+            } else {
+                deferred.push(node);
+            }
         } else if node.raw.has_ready() {
             if let Err(e) = node.drive() {
                 error = Some(e);
@@ -468,6 +852,9 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
             let disk = node.raw.store();
             let last = node.raw.raft.raft_log.last_index();
             eligible[node.config.group] = Some(net::Idle::Follower {
+                read_ceiling: (disk.hard.term == node.raw.raft.term
+                    && !node.raw.raft.has_pending_conf())
+                .then_some(disk.applied),
                 pending_end: (last > disk.applied
                     && disk.hard.term == node.raw.raft.term
                     && !node.raw.raft.has_pending_conf())
@@ -486,7 +873,26 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
             });
         }
     }
+    // Once LOG intake closes, only followers that have stayed idle can
+    // respond to an already-applied ReadIndex heartbeat. Keep group zero
+    // and shard-leader requests on the normal coordinator path.
+    let mut idle_followers = 0u64;
+    for (g, idle) in eligible.iter().enumerate().skip(1) {
+        if matches!(
+            idle,
+            Some(net::Idle::Follower {
+                read_ceiling: Some(_),
+                ..
+            })
+        ) {
+            idle_followers |= 1 << g;
+        }
+    }
     let mut intake = error.is_none();
+    let mut idle_reads = 0u64;
+    let mut completions = 0u64;
+    let mut finished_once = 0u64;
+    let mut control_open = true;
     while !workers.is_empty() {
         tokio::select! {
             biased;
@@ -494,19 +900,76 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
                 intake=false;
                 match result.expect("nonempty journal workers") {
                     Ok((node,outcome))=>{
+                        if outcome.is_ok() && finished_once & (1 << node.config.group) == 0 && node.can_finish_append() {
+                            // A parked head may have been waiting for this disk.
+                            control_open = true;
+                            completions |= 1 << node.config.group;
+                        }
+                        if !node.reads.is_empty() {
+                            control_open = true;
+                        }
                         nodes.push(node);
                         if let Err(e)=outcome {error.get_or_insert(e);}
                     }
                     Err(e)=>{error.get_or_insert(e.into());}
                 }
+                if error.is_none() {
+                    if let Some(node) = deferred.pop() {
+                        active |= 1 << node.config.group;
+                        workers.spawn_blocking(move || launch(node));
+                    }
+                }
             }
-            next=inbox.idle_frame(&eligible), if intake && workers.len()<4 && eligible.iter().any(Option::is_some)=>{
-                let Some((group,msg,_permit))=next else {intake=false;continue};
-                eligible[group]=None;
-                let i=nodes.iter().position(|n| n.config.group==group).expect("idle follower");
+            // After intake closes, allow one stable same-term response per
+            // finished journal, without waiting for the slowest other disk.
+            // Never skip an earlier control frame or start a new proposal.
+            next=async {
+                if intake {
+                    inbox.idle_frame(&eligible,idle_reads, |group, msg| {
+                        nodes.iter().any(|n| n.config.group == group && n.idle_read_reply(msg))
+                    }).await
+                } else {
+                    // Once LOG intake closes, a queued read response must
+                    // not wait behind a different group's slow disk. Replies
+                    // and probes consume the same one-frame budget per group.
+                    inbox.completed_control(slow_after,
+                        |g,m| completions & (1 << g) != 0 &&
+                            nodes.iter().any(|n| n.config.group==g && n.can_finish_append() && n.matches_append_response(m)),
+                        |g,m| idle_reads & (1 << g) == 0 &&
+                            nodes.iter().any(|n| n.config.group==g && (n.idle_read_reply(m)
+                                || (idle_followers & (1 << g) != 0 && m.to==n.raw.raft.id
+                                    && !n.raw.has_ready() && eligible[g].is_some_and(|idle| idle.accepts_read(m)))))
+                    ).await
+                }
+            }, if workers.len() < 4 && (
+                (intake && (eligible.iter().any(Option::is_some)
+                    || nodes.iter().any(|n| !n.reads.is_empty())))
+                || (!intake && error.is_none() && control_open && (completions!=0 || idle_followers & !idle_reads != 0
+                    || nodes.iter().any(|n| !n.reads.is_empty() && idle_reads & (1 << n.config.group)==0)))
+            ) => {
+                let Some((group,msg,_permit))=next else {
+                    if intake {intake=false;} else {control_open=false;}
+                    continue;
+                };
+                let i=nodes.iter().position(|n| n.config.group==group).expect("available journal");
                 #[cfg(test)]
                 if group==1 && fixture_partition(nodes[i].config.node_id,msg.from) {continue}
-                if msg.get_msg_type()==MessageType::MsgPropose {
+                if !intake && msg.get_msg_type()==MessageType::MsgAppendResponse {
+                    completions &= !(1 << group);
+                    finished_once |= 1 << group;
+                    let count=&mut nodes[i].journal.overlapping_responses;
+                    *count=count.saturating_add(1);
+                }
+                let read = matches!(msg.get_msg_type(), MessageType::MsgHeartbeat | MessageType::MsgReadIndex
+                    | MessageType::MsgHeartbeatResponse | MessageType::MsgReadIndexResp);
+                let probe = msg.get_msg_type()==MessageType::MsgHeartbeat;
+                if read {
+                    idle_reads |= 1 << group;
+                } else {
+                    eligible[group]=None;
+                    idle_followers &= !(1 << group);
+                }
+                if matches!(msg.get_msg_type(),MessageType::MsgPropose|MessageType::MsgReadIndex) {
                     if let Err(e)=nodes[i].receive_shard(msg,owner) {
                         eprintln!("shard request declined: {e}");
                         continue;
@@ -514,6 +977,24 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
                     if !nodes[i].raw.has_ready() { continue; }
                 } else if let Err(e)=nodes[i].raw.step(msg) {
                     eprintln!("raft step: {e}");
+                    continue;
+                }
+                if read {
+                    // Same-term read traffic cannot advance this idle group's
+                    // durable prefix. A subsequent append is still eligible.
+                    if let Err(e)=nodes[i].drive() {
+                        error.get_or_insert(e);
+                        intake=false;
+                    } else {
+                        if !intake {
+                            let journal=&mut nodes[i].journal;
+                            let count=if probe { &mut journal.draining_read_probes }
+                                else { &mut journal.draining_read_replies };
+                            *count=count.saturating_add(1);
+                        }
+                        let count=&mut nodes[i].journal.overlapping_reads;
+                        *count=count.saturating_add(1);
+                    }
                     continue;
                 }
                 active |= 1 << group;
@@ -524,6 +1005,7 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
     }
     // Restore stable group addressing before observing the coordinator,
     // membership, projection or serving state. Fail closed on any error.
+    nodes.extend(deferred);
     nodes.sort_unstable_by_key(|n| n.config.group);
     if active.count_ones() > 1 {
         for node in nodes {
@@ -539,6 +1021,88 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
 }
 
 impl Node {
+    fn needs_journal(&self) -> bool {
+        let raft = &self.raw.raft;
+        let disk = self.raw.store();
+        let log = &raft.raft_log;
+        !log.unstable_entries().is_empty()
+            || log.unstable_snapshot().is_some()
+            || log.committed > disk.applied
+            || raft.term != disk.hard.term
+            || raft.vote != disk.hard.vote
+    }
+
+    // Only the Raft state machine can resolve a read. An idle journal may
+    // step a reply during another group's fsync if doing so requires neither
+    // advancing its applied prefix nor sending a snapshot to a lagging peer.
+    fn idle_read_reply(&self, msg: &Message) -> bool {
+        let raft = &self.raw.raft;
+        let disk = self.raw.store();
+        if self.reads.is_empty()
+            || self.raw.has_ready()
+            || msg.reject
+            || msg.to != raft.id
+            || msg.from == raft.id
+            || msg.term != raft.term
+            || disk.hard.term != raft.term
+            || raft.has_pending_conf()
+            || !disk.members.voters_outgoing.is_empty()
+            || !disk.members.voters.contains(&msg.from)
+        {
+            return false;
+        }
+        let key = match (raft.state, msg.get_msg_type()) {
+            (StateRole::Follower, MessageType::MsgReadIndexResp)
+                if msg.from == raft.leader_id
+                    && msg.entries.len() == 1
+                    && msg.index > 0
+                    && msg.index <= disk.applied =>
+            {
+                &msg.entries[0].data
+            }
+            (StateRole::Leader, MessageType::MsgHeartbeatResponse)
+                if msg.entries.is_empty()
+                    && msg.commit <= disk.applied
+                    && raft.prs().get(msg.from).is_some_and(|p| {
+                        p.matched == raft.raft_log.last_index()
+                            && p.pending_request_snapshot == 0
+                            && p.state != raft::ProgressState::Snapshot
+                    }) =>
+            {
+                &msg.context
+            }
+            _ => return false,
+        };
+        self.reads
+            .get(key)
+            .is_some_and(|waiters| waiters.iter().any(|tx| !tx.is_closed()))
+    }
+
+    fn can_finish_append(&self) -> bool {
+        let disk = self.raw.store();
+        let raft = &self.raw.raft;
+        raft.state == StateRole::Leader
+            && disk.hard.term == raft.term
+            && !raft.has_pending_conf()
+            && disk.members.voters_outgoing.is_empty()
+            && disk.applied < raft.raft_log.last_index()
+            && !self.raw.has_ready()
+    }
+
+    fn matches_append_response(&self, msg: &Message) -> bool {
+        let raft = &self.raw.raft;
+        msg.to == raft.id
+            && msg.from != raft.id
+            && msg.term == raft.term
+            && msg.index == raft.raft_log.last_index()
+            && msg.entries.is_empty()
+            && self.raw.store().members.voters.contains(&msg.from)
+            && raft
+                .prs()
+                .get(msg.from)
+                .is_some_and(|p| p.matched < msg.index && p.state != raft::ProgressState::Snapshot)
+    }
+
     // A failed try_send proves the message was never handed to the
     // transport. A subsequent connection failure cannot prove this.
     fn enqueue(&self, m: &Message) -> Result<bool> {
@@ -634,10 +1198,14 @@ impl Node {
             .raw
             .mut_store()
             .save_ready(must_sync, entries, hs, committed, &configs)?;
-        if replayable {
-            self.journal.replayable = self.journal.replayable.saturating_add(1);
-        }
         let us = start.elapsed().as_micros() as u64;
+        if replayable {
+            self.journal.apply.record(us);
+            self.journal.replayable = self.journal.replayable.saturating_add(1);
+        } else {
+            self.journal.full.record(us);
+            self.journal.append.record(entries, us);
+        }
         // Bound the influence of rare stalls on subsequent requests.
         self.journal.recent_flush_us = (7 * self.journal.recent_flush_us + us.min(64000)) / 8;
         self.journal.flushes = self.journal.flushes.saturating_add(1);
@@ -710,8 +1278,10 @@ impl Node {
             }
             for state in reads {
                 if let Some(waiters) = self.reads.remove(&state.request_ctx) {
+                    let disk = self.raw.store();
+                    let position = ReadPosition::new(state.index, disk.applied, disk.read_floor);
                     for tx in waiters {
-                        let _ = tx.send(state.index);
+                        let _ = tx.send(position);
                     }
                 }
             }
@@ -731,7 +1301,9 @@ impl Node {
         // previous warning for one more batch while recovering from a pause.
         let was_warning = self.disk_guard.band.warning;
         let writable = !self.lag.band.paused
-            && calls.iter().any(|c| matches!(c, Call::Write(..)))
+            && calls
+                .iter()
+                .any(|c| matches!(c, Call::Write(..) | Call::Delivery(..) | Call::Series(..)))
             && self.disk_guard.check(&self.config.pressure, path);
         let mut room = if writable {
             pressure::Headroom::new(
@@ -766,7 +1338,46 @@ impl Node {
                     }
                     readers.push(tx);
                 }
-                Call::Write(data, context, tx, _permit) => {
+                Call::Series(rows) => {
+                    // No row may be dropped independently: all later PTS
+                    // depend on the entire prefix. Test a copy of headroom
+                    // before changing this Ready's entries or budget.
+                    let mut next = room.clone();
+                    let bytes: usize = rows.iter().map(|(e, _, _)| e.data.len()).sum();
+                    if rows.iter().any(|(_, tx, _)| tx.is_closed())
+                        || self.forward.pending.len()
+                            + self.writes.len()
+                            + entries.len()
+                            + rows.len()
+                            > write_limit
+                        || size + bytes > FRAME_LIMIT / 2
+                        || !rows.iter().all(|(e, _, _)| {
+                            next.take(shard::proposal_bytes(e, self.config.group != 0))
+                        })
+                    {
+                        self.lag.rejected = self.lag.rejected.saturating_add(rows.len() as u64);
+                        for (_, tx, _) in rows {
+                            let _ = tx
+                                .send(Err(
+                                    regional::AdmissionRejected("channel batch budget").into()
+                                ));
+                        }
+                        continue;
+                    }
+                    self.journal.channel_batches = self.journal.channel_batches.saturating_add(1);
+                    self.journal.channel_batch_entries = self
+                        .journal
+                        .channel_batch_entries
+                        .saturating_add(rows.len() as u64);
+                    room = next;
+                    size += bytes;
+                    for (entry, tx, _permit) in rows {
+                        entries.push(entry);
+                        replies.push(tx);
+                    }
+                }
+                Call::Write(data, context, tx, _permit)
+                | Call::Delivery(data, context, tx, _permit) => {
                     if tx.is_closed() {
                         continue;
                     }
@@ -852,6 +1463,10 @@ pub async fn run(
     let mut positions = Vec::new();
     let mut cursors = Vec::new();
     let mut disks = Vec::new();
+    ensure!(
+        std::env::var_os("PRIVCHAT_RAFT_GROUP_COMMIT").is_none(),
+        "remove obsolete SQLite journal override"
+    );
     for group in 0..c.groups {
         let config = Config { group, ..c.clone() };
         let path = config.path();
@@ -863,8 +1478,8 @@ pub async fn run(
         );
         let disk = Disk::open(
             &path,
-            &format!("{}/{}", config.identity(), c.node_id),
-            c.bootstrap(),
+            &format!("{}/{}", config.identity(), config.node_id),
+            config.bootstrap(),
         )?;
         ensure!(
             disk.members
@@ -983,6 +1598,7 @@ pub async fn run(
     let mut count = 0u64;
     let mut serving: Option<Vec<u64>> = None;
     let mut batches = Batches::new();
+
     loop {
         drive_groups(&mut nodes, &mut incoming).await?;
         let owner = (nodes[0].raw.raft.term, nodes[0].raw.raft.leader_id);
@@ -1018,6 +1634,16 @@ pub async fn run(
             serving = Some(terms.clone());
             regional::install(client.clone())?;
             let (cfg, bind, keys) = (cfg.clone(), bind.clone(), keys.clone());
+            // Try alternate voters before the last coordinator on disconnect.
+            // Include the coordinator last, even if the original seed was a
+            // different voter. Only a serving leader can issue a new lease.
+            let endpoints = c
+                .peers
+                .iter()
+                .filter(|p| p.id != c.node_id)
+                .map(|p| p.msg.clone())
+                .chain(std::iter::once(bind.clone()))
+                .collect();
             let projects: Vec<_> = nodes
                 .iter()
                 .enumerate()
@@ -1055,7 +1681,7 @@ pub async fn run(
                     projection::repair_sequences(&pool, terms[0]).await?;
                     directory.load(&pool).await?;
                     tokio::select! {
-                        result=app.run_msg(bind,keys)=>result?,
+                        result=app.run_msg_with_endpoints(bind,keys,endpoints)=>result?,
                         result=directory.monitor(plan)=>result?,
                     }
                     Ok::<_, anyhow::Error>(())
@@ -1070,8 +1696,29 @@ pub async fn run(
                 }
             }));
         }
-        if batches.due(tokio::time::Instant::now()) {
+        let now = tokio::time::Instant::now();
+        if batches.due(now) {
+            let expired = batches.expired_background(now);
+            if expired != 0 {
+                batches.admit_ready(None, &mut commands, now, &mut nodes, &client)?;
+            }
             for (g, batch) in batches.take() {
+                let deliveries = batch
+                    .iter()
+                    .filter(|call| matches!(call, Call::Delivery(..)))
+                    .count();
+                let journal = &mut nodes[g].journal;
+                if deliveries == batch.len() {
+                    journal.standalone_receipt_batches =
+                        journal.standalone_receipt_batches.saturating_add(1);
+                } else {
+                    if expired & (1 << g) != 0 {
+                        journal.queued_receipt_merges =
+                            journal.queued_receipt_merges.saturating_add(1);
+                    }
+                    journal.mixed_receipts =
+                        journal.mixed_receipts.saturating_add(deliveries as u64);
+                }
                 let path = nodes[g].config.path();
                 nodes[g].calls(batch, &path, *client.persisted[g].borrow())?;
             }
@@ -1125,9 +1772,9 @@ pub async fn run(
                 let mut next = Some(first);
                 let mut seen = 0u64;
                 while let Some((group,m,_permit)) = next.take() {
-                    if group != 0 && matches!(m.get_msg_type(),MessageType::MsgAppend|MessageType::MsgAppendResponse) {
+                    if net::batchable(group,&m) {
                         seen |= 1 << group;
-                        next = incoming.next_replication(net::lane(&m), seen);
+                        next = incoming.next_independent(net::lane(&m), seen);
                     }
                     #[cfg(test)]
                     if m.get_msg_type()==MessageType::MsgSnapshot && std::mem::take(&mut drop_snapshot[group]) {
@@ -1145,20 +1792,7 @@ pub async fn run(
             },
             _=tokio::time::sleep_until(batches.deadline), if !batches.writes.is_empty()=>{},
             Some((group,call))=commands.recv()=>{
-                let now = tokio::time::Instant::now();
-                let mut readers = BTreeMap::new();
-                let available = 32 - batches.writes.len();
-                for (g,next) in std::iter::once((group,call))
-                    .chain(std::iter::from_fn(|| commands.try_recv().ok())).take(available) {
-                    match next {
-                        Call::Write(..) => batches.push(g,next,now,nodes[g].journal.recent_flush_us),
-                        Call::Read(_) => readers.entry(g).or_insert_with(Vec::new).push(next),
-                    }
-                }
-                for (g,batch) in readers {
-                    let path=nodes[g].config.path();
-                    nodes[g].calls(batch,&path,*client.persisted[g].borrow())?;
-                }
+                batches.admit_ready(Some((group,call)), &mut commands, tokio::time::Instant::now(), &mut nodes, &client)?;
             },
             _=tokio::signal::ctrl_c()=>return Ok(()),
             else=>bail!("voter stopped"),
@@ -1186,6 +1820,7 @@ mod tests {
             checkpoint_entries: 8,
             pressure: Default::default(),
             groups: 1,
+
             group: 0,
             peers: (1..=3)
                 .map(|id| Peer {
@@ -1266,10 +1901,10 @@ mod tests {
             )?;
         }
         let stage = archive::recover(c.clone(), 1, 4)?;
-        let db = rusqlite::Connection::open(stage.file.path())?;
-        let indexes: String =
-            db.query_row("SELECT group_concat(idx) FROM log", [], |r| r.get(0))?;
-        assert_eq!(indexes, "2,3,4");
+        for i in 2..=4 {
+            assert_eq!(Entry::decode(stage.raw(i)?.as_slice())?.index, i);
+        }
+        assert!(stage.raw(1).is_err());
         let first = first.unwrap();
         let mut data = std::fs::read(&first)?;
         *data.last_mut().unwrap() ^= 1;
@@ -1282,6 +1917,10 @@ mod tests {
     }
     type TestQueue = mpsc::Receiver<(Bytes, net::Transfer)>;
     fn voters(group: usize) -> Result<(tempfile::TempDir, Vec<Node>, TestQueue)> {
+        voters_in(group, 2)
+    }
+
+    fn voters_in(group: usize, groups: usize) -> Result<(tempfile::TempDir, Vec<Node>, TestQueue)> {
         // A real three-voter group with an explicitly scheduled transport.
         let root = tempfile::tempdir()?;
         let (tx, queue) = mpsc::channel::<(Bytes, net::Transfer)>(128);
@@ -1290,7 +1929,7 @@ mod tests {
             let config = Config {
                 node_id: id,
                 group,
-                groups: 2,
+                groups,
                 dir: root.path().join(id.to_string()),
                 ..fixture()
             };
@@ -1318,7 +1957,7 @@ mod tests {
                 outbound: (1..=3)
                     .map(|v| (v, std::array::from_fn(|_| tx.clone())))
                     .collect(),
-                send_budget: net::Limits::new(2, Some(1..=3)),
+                send_budget: net::Limits::new(groups, Some(1..=3)),
                 reads: HashMap::new(),
                 writes: BTreeMap::new(),
                 nonce: 0,
@@ -1349,6 +1988,284 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quorum_read_replies_finish_while_neighbor_disk_is_locked() -> Result<()> {
+        for (group, park_log) in [(0, false), (1, false), (0, true), (1, true)] {
+            let (_root, mut voters_read, mut wire) = voters(group)?;
+            let (_blocked, mut other, mut traffic) = voters(1 - group)?;
+            voters_read[group].raw.campaign()?;
+            other[0].raw.campaign()?;
+            pump(&mut voters_read, &mut wire, false)?;
+            pump(&mut other, &mut traffic, false)?;
+            let (tx, rx) = oneshot::channel();
+            let path = voters_read[0].config.path();
+            voters_read[0].calls(vec![Call::Read(tx)], &path, 1)?;
+            voters_read[0].drive()?;
+            // Route the actual quorum exchange until only its final response
+            // to this voter remains. Group zero leads locally, one remotely.
+            let reply = loop {
+                let (buf, _) = wire.try_recv()?;
+                let msg = Message::decode(&buf[1..])?;
+                if msg.to == 1
+                    && matches!(
+                        msg.get_msg_type(),
+                        MessageType::MsgReadIndexResp | MessageType::MsgHeartbeatResponse
+                    )
+                {
+                    break msg;
+                }
+                let peer = &mut voters_read[msg.to as usize - 1];
+                peer.raw.step(msg)?;
+                peer.drive()?;
+            };
+            let reader = &voters_read[0];
+            assert!(reader.idle_read_reply(&reply), "{reply:?}");
+            for bad in [
+                Message {
+                    term: reply.term + 1,
+                    ..reply.clone()
+                },
+                Message {
+                    from: 77,
+                    ..reply.clone()
+                },
+                Message {
+                    reject: true,
+                    ..reply.clone()
+                },
+                Message {
+                    index: 2,
+                    commit: 2,
+                    ..reply.clone()
+                },
+                Message {
+                    context: vec![],
+                    entries: vec![],
+                    ..reply.clone()
+                },
+            ] {
+                assert!(!reader.idle_read_reply(&bad));
+            }
+            let lock = other[0].raw.store().pause();
+            other[0].raw.propose(vec![], vec![])?;
+            let mut local = vec![voters_read.remove(0), other.remove(0)];
+            local.sort_unstable_by_key(|n| n.config.group);
+            let (send, mut inbox) = net::inbox();
+            let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
+            // Force LOG lookahead to close intake before the read response
+            // arrives. The ineligible frame must stay queued with its permit.
+            if park_log {
+                let permit = budget.reserve(group, 0, net::LOG, 1).unwrap();
+                send[net::LOG]
+                    .try_send((group, Message::default(), permit))
+                    .unwrap();
+            }
+            let deliver = async {
+                let _append = traffic.recv().await.context("no replication")?;
+                let permit = budget
+                    .reserve(group, 0, net::CONTROL, reply.encoded_len())
+                    .unwrap();
+                send[net::CONTROL].try_send((group, reply, permit)).unwrap();
+                let result = timeout(Duration::from_secs(2), rx).await;
+                drop(lock);
+                assert_eq!(result??.index, 1);
+                Ok::<_, anyhow::Error>(())
+            };
+            let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
+            delivery?;
+            drive?;
+            if park_log {
+                let (g, msg, _) = inbox.recv().await.unwrap();
+                assert_eq!(g, group);
+                assert_eq!(msg, Message::default());
+            }
+            assert_eq!(local[group].journal.overlapping_reads, 1);
+            assert_eq!(
+                local[group].journal.draining_read_replies,
+                u64::from(park_log)
+            );
+            assert_eq!(local[group].raw.store().applied, 1);
+            assert!(local[group].reads.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn early_response_requires_stable_local_tail_and_known_peer() -> Result<()> {
+        let (_root, mut nodes, mut queue) = voters(1)?;
+        nodes[0].raw.campaign()?;
+        pump(&mut nodes, &mut queue, false)?;
+        let leader = &mut nodes[0];
+        assert!(!leader.can_finish_append());
+        leader.raw.propose(vec![], vec![])?;
+        assert!(!leader.can_finish_append());
+        leader.drive()?;
+        assert!(leader.can_finish_append());
+        let mut msg = Message {
+            term: leader.raw.raft.term,
+            from: 2,
+            to: 1,
+            index: 2,
+            ..Default::default()
+        };
+        msg.set_msg_type(MessageType::MsgAppendResponse);
+        assert!(leader.matches_append_response(&msg));
+        for wrong in [
+            Message {
+                term: msg.term + 1,
+                ..msg.clone()
+            },
+            Message {
+                term: msg.term - 1,
+                ..msg.clone()
+            },
+            Message {
+                index: 1,
+                ..msg.clone()
+            },
+            Message {
+                index: 3,
+                ..msg.clone()
+            },
+            Message {
+                to: 2,
+                ..msg.clone()
+            },
+            Message {
+                from: 1,
+                ..msg.clone()
+            },
+            Message {
+                from: 4,
+                ..msg.clone()
+            },
+        ] {
+            assert!(!leader.matches_append_response(&wrong));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finished_leader_commits_while_neighbor_append_is_blocked() -> Result<()> {
+        let (_a, mut a, mut qa) = voters(0)?;
+        let (_b, mut b, mut qb) = voters(1)?;
+        a[0].raw.campaign()?;
+        b[0].raw.campaign()?;
+        pump(&mut a, &mut qa, false)?;
+        pump(&mut b, &mut qb, false)?;
+        let lock = a[0].raw.store().pause();
+        a[0].raw.propose(vec![], vec![])?;
+        b[0].raw.propose(vec![], vec![])?;
+        let mut local = vec![a.remove(0), b.remove(0)];
+        let mut applied = local[1].applied.subscribe();
+        let (send, mut inbox) = net::inbox();
+        let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
+        let deliver = async {
+            let outcome = timeout(Duration::from_secs(2), async {
+                drop(qa.recv().await.context("neighbor never replicated")?);
+                let mut ack = None;
+                while let Some((buf, _)) = qb.recv().await {
+                    let msg = Message::decode(&buf[1..])?;
+                    if msg.get_msg_type() == MessageType::MsgAppend && msg.to == 2 {
+                        b[0].raw.step(msg)?;
+                        b[0].drive()?;
+                    } else if msg.get_msg_type() == MessageType::MsgAppendResponse && msg.from == 2
+                    {
+                        ack = Some(msg);
+                        break;
+                    }
+                }
+                let ack = ack.context("no append response")?;
+                assert_eq!(ack.index, 2);
+                assert_eq!(*applied.borrow(), 1);
+                let permit = budget
+                    .reserve(1, 0, net::CONTROL, ack.encoded_len())
+                    .unwrap();
+                send[net::CONTROL].try_send((1, ack, permit)).unwrap();
+                applied.wait_for(|n| *n == 2).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            drop(lock);
+            outcome?
+        };
+        let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
+        delivery?;
+        drive?;
+        assert_eq!(local[1].journal.overlapping_responses, 1);
+        assert_eq!(local[1].raw.store().hard.commit, 2);
+        assert_eq!(local[0].raw.store().applied, 1);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn parked_append_allows_one_idle_read_probe_before_unlock() -> Result<()> {
+        let (_a, mut a, mut qa) = voters(0)?;
+        let (_b, mut b, mut qb) = voters(1)?;
+        a[0].raw.campaign()?;
+        b[1].raw.campaign()?;
+        pump(&mut a, &mut qa, false)?;
+        pump(&mut b, &mut qb, false)?;
+        let lock = a[0].raw.store().pause();
+        a[0].raw.propose(vec![], vec![])?;
+        let mut local = vec![a.remove(0), b.remove(0)];
+        let (send, mut inbox) = net::inbox();
+        let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
+        let mut probe = Message {
+            term: local[1].raw.raft.term,
+            from: 2,
+            to: 1,
+            commit: local[1].raw.store().applied,
+            context: vec![42],
+            ..Default::default()
+        };
+        probe.set_msg_type(MessageType::MsgHeartbeat);
+        let mut parked = Message::default();
+        parked.set_msg_type(MessageType::MsgAppend);
+        send[net::LOG]
+            .try_send((
+                0,
+                parked.clone(),
+                budget.reserve(0, 0, net::LOG, 1).unwrap(),
+            ))
+            .unwrap();
+        let deliver = async {
+            let _ = qa.recv().await.context("no replication")?;
+            for nonce in [42, 43] {
+                let mut msg = probe.clone();
+                msg.context = vec![nonce];
+                send[net::CONTROL]
+                    .try_send((1, msg, budget.reserve(1, 0, net::CONTROL, 1).unwrap()))
+                    .unwrap();
+            }
+            let reply = timeout(Duration::from_secs(1), qb.recv()).await;
+            drop(lock);
+            let (buf, _) = reply?.context("no heartbeat response")?;
+            let msg = Message::decode(&buf[1..])?;
+            assert_eq!(msg.get_msg_type(), MessageType::MsgHeartbeatResponse);
+            assert_eq!(msg.context, [42]);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
+        drive?;
+        delivery?;
+        assert_eq!(local[1].raw.store().applied, probe.commit);
+        assert_eq!(local[1].journal.overlapping_reads, 1);
+        assert_eq!(local[1].journal.draining_read_replies, 0);
+        assert_eq!(local[1].journal.draining_read_probes, 1);
+        assert!(qb.try_recv().is_err());
+        probe.context = vec![43];
+        let mut remaining = Vec::new();
+        for _ in 0..2 {
+            remaining.push(
+                timeout(Duration::from_secs(1), inbox.recv())
+                    .await?
+                    .unwrap()
+                    .1,
+            );
+        }
+        assert!(remaining.contains(&parked) && remaining.contains(&probe));
+        Ok(())
+    }
+    #[tokio::test]
     async fn follower_persists_during_another_groups_blocked_append() -> Result<()> {
         blocked_neighbor(false).await
     }
@@ -1365,8 +2282,7 @@ mod tests {
         b[1].raw.campaign()?;
         pump(&mut a, &mut qa, false)?;
         pump(&mut b, &mut qb, false)?;
-        let lock = rusqlite::Connection::open(a[0].config.path())?;
-        lock.execute_batch("BEGIN IMMEDIATE")?;
+        let lock = a[0].raw.store().pause();
         a[0].raw.propose(vec![], vec![])?;
         b[1].raw.propose(vec![], vec![])?;
         b[1].drive()?;
@@ -1406,12 +2322,31 @@ mod tests {
                 Message::decode(&buf[1..])?.get_msg_type(),
                 MessageType::MsgAppend
             );
+            let mut probe = Message {
+                term: append.term,
+                from: 2,
+                to: 1,
+                commit: 1,
+                context: vec![42],
+                ..Default::default()
+            };
+            probe.set_msg_type(MessageType::MsgHeartbeat);
+            let permit = budget
+                .reserve(1, 0, net::CONTROL, probe.encoded_len())
+                .unwrap();
+            send[net::CONTROL].try_send((1, probe, permit)).unwrap();
+            let (buf, _) = timeout(Duration::from_secs(2), qb.recv())
+                .await?
+                .context("missing quorum heartbeat response")?;
+            let reply = Message::decode(&buf[1..])?;
+            assert_eq!(reply.get_msg_type(), MessageType::MsgHeartbeatResponse);
+            assert_eq!(reply.context, vec![42]);
             let permit = budget
                 .reserve(1, 0, net::LOG, append.encoded_len())
                 .unwrap();
             send[net::LOG].try_send((1, append, permit)).unwrap();
             let response = timeout(Duration::from_secs(2), qb.recv()).await;
-            lock.execute_batch("ROLLBACK")?;
+            drop(lock);
             let (buf, _) = response?.context("follower stopped")?;
             let receipt = Message::decode(&buf[1..])?;
             assert_eq!(receipt.get_msg_type(), MessageType::MsgAppendResponse);
@@ -1422,6 +2357,7 @@ mod tests {
         let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
         delivery?;
         drive?;
+        assert_eq!(local[1].journal.overlapping_reads, 1);
         assert_eq!(
             local[1].raw.store().applied,
             if commit_only { 2 } else { 1 }
@@ -1455,8 +2391,7 @@ mod tests {
             }
         }
         assert!(!a[1].raw.raft.raft_log.unstable_entries().is_empty());
-        let lock = rusqlite::Connection::open(a[1].config.path())?;
-        lock.execute_batch("BEGIN IMMEDIATE")?;
+        let lock = a[1].raw.store().pause();
         let mut msg = Message {
             from: 1,
             entries: vec![Entry {
@@ -1475,11 +2410,40 @@ mod tests {
         let permit = budget
             .reserve(1, 0, net::LOG, forwarded.encoded_len())
             .unwrap();
-        send[net::LOG].try_send((1, forwarded, permit)).unwrap();
+        let key = b[0].ticket().pack(&[]);
+        let mut read = Message {
+            from: 1,
+            to: 2,
+            entries: vec![Entry {
+                data: key.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        read.set_msg_type(MessageType::MsgReadIndex);
+        let control = budget
+            .reserve(1, 0, net::CONTROL, read.encoded_len())
+            .unwrap();
+        send[net::CONTROL].try_send((1, read, control)).unwrap();
         let mut local = vec![a.remove(1), b.remove(1)];
         let observe = async {
+            // The bound leader must start quorum confirmation, never answer
+            // from its own state. Both remote voters receive the read nonce.
+            let mut targets = Vec::new();
+            for _ in 0..2 {
+                let (buf, _) = timeout(Duration::from_secs(2), qb.recv())
+                    .await?
+                    .context("missing quorum probe")?;
+                let heartbeat = Message::decode(&buf[1..])?;
+                assert_eq!(heartbeat.get_msg_type(), MessageType::MsgHeartbeat);
+                assert_eq!(heartbeat.context, key);
+                targets.push(heartbeat.to);
+            }
+            targets.sort();
+            assert_eq!(targets, [1, 3]);
+            send[net::LOG].try_send((1, forwarded, permit)).unwrap();
             let result = timeout(Duration::from_secs(2), qb.recv()).await;
-            lock.execute_batch("ROLLBACK")?;
+            drop(lock);
             let (buf, _) = result?.context("missing replication")?;
             let replication = Message::decode(&buf[1..])?;
             assert_eq!(replication.get_msg_type(), MessageType::MsgAppend);
@@ -1489,12 +2453,146 @@ mod tests {
         let (drive, observed) = tokio::join!(drive_groups(&mut local, &mut inbox), observe);
         observed?;
         drive?;
+        assert_eq!(local[1].journal.overlapping_reads, 1);
         assert_eq!(local[1].raw.store().last_index()?, base + 1);
         assert_eq!(local[1].raw.store().applied, base);
         assert!(matches!(
             ack.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_append_waits_when_deferred_journal_took_last_slot() -> Result<()> {
+        let mut follower = None;
+        let mut roots = Vec::new();
+        let mut wires = Vec::new();
+        let mut local = Vec::new();
+        let mut locks = Vec::new();
+        // Groups 1..4 launch first. The only unblocked journal (4) finishes
+        // its append and its worker is immediately reused by group zero.
+        for g in 0..5 {
+            let (root, mut voters, mut wire) = voters_in(g, 8)?;
+            voters[0].raw.campaign()?;
+            pump(&mut voters, &mut wire, false)?;
+            let mut n = voters.remove(0);
+            n.raw.propose(vec![], vec![])?;
+            if g < 4 {
+                let db = n.raw.store().pause();
+                locks.push(db);
+            }
+            if g == 4 {
+                follower = Some(voters.remove(0));
+            }
+            roots.push(root);
+            wires.push(wire);
+            local.push(n);
+        }
+        let mut pos = local[4].applied.subscribe();
+        let (send, mut inbox) = net::inbox();
+        let budget = net::Limits::new(8, None::<std::iter::Empty<u64>>);
+        let deliver = async {
+            // Group zero has emitted its append and is blocked on its disk.
+            let ack = timeout(Duration::from_secs(3), async {
+                let mut peer = follower.context("missing follower")?;
+                drop(wires[0].recv().await.context("no deferred replication")?);
+                while let Some((data, _)) = wires[4].recv().await {
+                    let msg = Message::decode(&data[1..])?;
+                    if msg.to == 2 && msg.get_msg_type() == MessageType::MsgAppend {
+                        peer.raw.step(msg)?;
+                        peer.drive()?;
+                    } else if msg.from == 2 && msg.get_msg_type() == MessageType::MsgAppendResponse
+                    {
+                        return Ok::<_, anyhow::Error>(msg);
+                    }
+                }
+                bail!("missing follower response")
+            })
+            .await??;
+            let permit = budget
+                .reserve(4, 0, net::CONTROL, ack.encoded_len())
+                .unwrap();
+            send[net::CONTROL].try_send((4, ack, permit)).unwrap();
+            let premature = timeout(Duration::from_millis(250), pos.changed()).await;
+            drop(locks.pop().unwrap());
+            let result = timeout(Duration::from_secs(2), pos.wait_for(|n| *n == 2)).await;
+            locks.clear();
+            assert!(premature.is_err());
+            assert_eq!(*result??, 2);
+            Ok::<_, anyhow::Error>(())
+        };
+        let (drive, observed) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
+        drive?;
+        observed?;
+        assert_eq!(local[4].journal.overlapping_responses, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn applied_only_round_bounds_workers_and_reuses_a_free_slot() -> Result<()> {
+        let mut roots = Vec::new();
+        let mut wires = Vec::new();
+        let mut local = Vec::new();
+        let mut locks = Vec::new();
+        for g in 0..8 {
+            let (root, mut voters, mut wire) = voters_in(g, 8)?;
+            voters[0].raw.campaign()?;
+            pump(&mut voters, &mut wire, false)?;
+            voters[0].raw.propose(vec![], vec![])?;
+            voters[0].drive()?;
+            // One follower confirms a durable entry. Leave the leader's
+            // resulting commit-only Ready pending for the joint round.
+            while voters[0].raw.raft.raft_log.committed < 2 {
+                let (buf, _) = wire.try_recv()?;
+                let msg = Message::decode(&buf[1..])?;
+                let peer = &mut voters[msg.to as usize - 1];
+                peer.raw.step(msg)?;
+                if peer.config.node_id != 1 {
+                    peer.drive()?;
+                }
+            }
+            let n = voters.remove(0);
+            assert!(n.raw.raft.raft_log.unstable_entries().is_empty());
+            assert_eq!(n.raw.store().applied, 1);
+            assert!(n.needs_journal());
+            if g >= 4 {
+                let db = n.raw.store().pause();
+                locks.push(db);
+            }
+            roots.push(root);
+            wires.push(wire);
+            local.push(n);
+        }
+        let mut first = local[0].applied.subscribe();
+        let mut last = local[3].applied.subscribe();
+        let (_links, mut inbox) = net::inbox();
+        let observe = async {
+            // All four workers are pinned. No fifth transaction may run
+            // inline or on an extra worker. Free one and drain the queue.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let before = (*first.borrow(), *last.borrow());
+            drop(locks.pop().unwrap());
+            let outcome = timeout(Duration::from_secs(3), async {
+                first.wait_for(|n| *n == 2).await?;
+                last.wait_for(|n| *n == 2).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            locks.clear();
+            assert_eq!(before, (1, 1));
+            outcome??;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (drive, observed) = tokio::join!(drive_groups(&mut local, &mut inbox), observe);
+        drive?;
+        observed?;
+        assert_eq!(local.len(), 8);
+        for (g, n) in local.iter().enumerate() {
+            assert_eq!(n.config.group, g);
+            assert_eq!(n.raw.store().applied, 2);
+            assert!(!n.needs_journal());
+        }
         Ok(())
     }
 
@@ -1507,8 +2605,11 @@ mod tests {
         pump(&mut a, &mut qa, false)?;
         pump(&mut b, &mut qb, false)?;
         let mut leaders = vec![a.remove(0), b.remove(0)];
-        let broken = rusqlite::Connection::open(leaders[1].config.path())?;
-        broken.execute_batch("CREATE TRIGGER fail_append BEFORE INSERT ON log BEGIN SELECT RAISE(ABORT,'fixture journal failure'); END;")?;
+        leaders[1]
+            .raw
+            .store()
+            .fault
+            .store(2, std::sync::atomic::Ordering::Release);
         let mut replies = Vec::new();
         for n in &mut leaders {
             let (tx, rx) = oneshot::channel();
@@ -1526,10 +2627,7 @@ mod tests {
         assert!(leaders.iter().all(|n| n.journal.parallel_rounds == 1));
         assert_eq!(leaders[0].journal.flushes, leaders[1].journal.flushes + 1);
         assert_eq!(leaders[0].raw.store().last_index()?, 2);
-        assert_eq!(
-            broken.query_row("SELECT max(idx) FROM log", [], |row| row.get::<_, i64>(0))?,
-            1
-        );
+        assert_eq!(leaders[1].raw.store().last_index()?, 1);
         Ok(())
     }
 
@@ -1683,7 +2781,7 @@ mod tests {
             before,
         )?;
         pump(&mut nodes, &mut queue, false)?;
-        assert_eq!(index.try_recv()?, before);
+        assert_eq!(index.try_recv()?.index, before);
         assert_eq!(ack.try_recv()??, before + 1);
         assert!(nodes.iter().all(|n| n.raw.store().applied == before + 1));
         assert!(held.iter().all(|(rx, _)| rx.len() == 1));
@@ -1712,7 +2810,7 @@ mod tests {
             }
             nodes[0].calls(calls, root.path(), before)?;
             pump(nodes, &mut queue, false)?;
-            assert_eq!(observed.try_recv()?, before);
+            assert_eq!(observed.try_recv()?.index, before);
             assert_eq!(nodes[0].raw.store().applied, before + expected as u64);
             for (i, mut receipt) in receipts.into_iter().enumerate() {
                 if i < expected {
@@ -1747,6 +2845,141 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn split_series_preserves_first_claim_after_leader_loss() -> Result<()> {
+        let (root, mut nodes, mut queue) = voters(0)?;
+        nodes[0].raw.campaign()?;
+        pump(&mut nodes, &mut queue, false)?;
+        let base = nodes[0].raw.store().applied;
+        // Ask raft-rs itself to split the two entries into distinct frames.
+        nodes[0].raw.raft.max_msg_size = 1;
+        let budget = pressure::Admission::new(1);
+        let first = routes::series_item(101, 1, 71)?;
+        let lost = routes::series_item(102, 2, 72)?;
+        let mut answers = Vec::new();
+        let mut rows = Vec::new();
+        for data in [first.clone(), lost.clone()] {
+            let permit = budget.reserve(0, data.len())?;
+            let (tx, rx) = oneshot::channel();
+            rows.push((
+                Entry {
+                    data,
+                    ..Default::default()
+                },
+                tx,
+                permit,
+            ));
+            answers.push(rx);
+        }
+        nodes[0].calls(vec![Call::Series(rows)], root.path(), base)?;
+        nodes[0].drive()?;
+        assert_eq!(nodes[0].raw.store().last_index()?, base + 2);
+        while nodes[0].raw.store().applied == base {
+            let (data, _) = queue.try_recv()?;
+            let msg = Message::decode(&data[1..])?;
+            if msg.to == 2 {
+                assert_eq!(msg.entries.len(), 1);
+                assert_eq!(msg.entries[0].data, first);
+                nodes[1].raw.step(msg)?;
+                nodes[1].drive()?;
+            } else if msg.to == 1 {
+                assert_eq!(msg.index, base + 1);
+                nodes[0].raw.step(msg)?;
+                nodes[0].drive()?;
+            }
+        }
+        // Lose the original coordinator after local apply of the first entry.
+        // No second append or commit announcement reaches either peer.
+        assert_eq!(nodes[0].raw.store().applied, base + 1);
+        assert_eq!(nodes[0].writes.len(), 1);
+        nodes[0].writes.clear();
+        while queue.try_recv().is_ok() {}
+        assert!(routes::series_outcome(answers)
+            .await
+            .unwrap_err()
+            .is::<regional::ProposalUnconfirmed>());
+        nodes[1].raw.campaign()?;
+        pump(&mut nodes, &mut queue, false)?;
+        assert_eq!(nodes[1].raw.raft.state, StateRole::Leader);
+        let timeline = |n: &Node| -> Result<Vec<Vec<u8>>> {
+            let handle = disk::view(&n.config.path())?;
+            let v = handle.read().unwrap();
+            v.timeline[&7]
+                .positions
+                .values()
+                .map(|i| Ok(v.log.entry(*i)?.data))
+                .collect()
+        };
+        for voter in &nodes {
+            assert_eq!(timeline(voter)?, vec![first.clone()]);
+        }
+        // Retry only the claim missing from the new committed prefix. The
+        // former leader's speculative ID must not survive reconciliation.
+        let retry = routes::series_item(103, 2, 72)?;
+        let permit = budget.reserve(0, retry.len())?;
+        let (tx, rx) = oneshot::channel();
+        let persisted = nodes[1].raw.store().applied;
+        nodes[1].calls(
+            vec![Call::Write(retry.clone(), vec![], tx, permit)],
+            root.path(),
+            persisted,
+        )?;
+        pump(&mut nodes, &mut queue, false)?;
+        assert_eq!(rx.await??, persisted + 1);
+        for voter in &nodes {
+            assert_eq!(timeline(voter)?, vec![first.clone(), retry.clone()]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn channel_batch_admission_is_indivisible_and_keeps_distinct_indexes() -> Result<()> {
+        let (root, mut nodes, mut queue) = voters(0)?;
+        nodes[0].raw.campaign()?;
+        pump(&mut nodes, &mut queue, false)?;
+        let base = nodes[0].raw.store().applied;
+        let budget = pressure::Admission::new(1);
+        for (capacity, cancel, accept) in [(2, false, false), (3, true, false), (3, false, true)] {
+            let mut rows = vec![];
+            let mut replies = vec![];
+            for n in 1..=3 {
+                let mut e = difference::tests::entry(base + n, n as i64);
+                e.index = 0;
+                e.term = 0;
+                let permit = budget.reserve(0, e.data.len())?;
+                let (tx, rx) = oneshot::channel();
+                rows.push((e, tx, permit));
+                replies.push(rx);
+            }
+            if cancel {
+                drop(replies.remove(1))
+            }
+            nodes[0].config.pressure = toml::from_str(&format!("pending_entries={capacity}"))?;
+            nodes[0].calls(vec![Call::Series(rows)], root.path(), base)?;
+            pump(&mut nodes, &mut queue, false)?;
+            for (i, mut rx) in replies.into_iter().enumerate() {
+                if accept {
+                    assert_eq!(rx.try_recv()??, base + i as u64 + 1);
+                } else {
+                    assert!(rx
+                        .try_recv()?
+                        .unwrap_err()
+                        .is::<regional::AdmissionRejected>());
+                }
+            }
+            for node in &nodes {
+                assert_eq!(
+                    node.raw.store().applied,
+                    if accept { base + 3 } else { base }
+                );
+                assert_eq!(node.raw.store().last_index()?, node.raw.store().applied);
+            }
+        }
+        assert_eq!(nodes[0].journal.channel_batches, 1);
+        assert_eq!(nodes[0].journal.channel_batch_entries, 3);
+        Ok(())
+    }
+
     #[test]
     fn between_samples_admission_bounds_local_writes_and_allows_reads() -> Result<()> {
         let (root, mut nodes, mut queue) = voters(0)?;
@@ -1778,7 +3011,7 @@ mod tests {
         let (read, mut index) = oneshot::channel();
         nodes[0].calls(vec![over, Call::Read(read)], root.path(), base)?;
         pump(&mut nodes, &mut queue, false)?;
-        assert_eq!(index.try_recv()?, base + 2);
+        assert_eq!(index.try_recv()?.index, base + 2);
         assert!(over_ack
             .try_recv()?
             .unwrap_err()
@@ -1946,10 +3179,9 @@ mod tests {
         for n in &nodes {
             assert_eq!(n.raw.store().hard.commit, before);
             assert_eq!(n.raw.store().last_index()?, before + 1);
-            let image = n.config.dir.join("restart/raft.sqlite");
+            let image = n.config.dir.join("restart/raft.wal");
             std::fs::create_dir_all(image.parent().unwrap())?;
-            rusqlite::Connection::open(n.config.path())?
-                .execute("VACUUM INTO ?1", [image.to_str().unwrap()])?;
+            std::fs::copy(n.config.path(), image)?;
         }
         pump(&mut nodes, &mut queue, false)?;
         assert_eq!(ack.try_recv()??, before + 1);
@@ -1961,7 +3193,7 @@ mod tests {
         for n in &mut nodes {
             let id = n.config.node_id;
             let disk = Disk::open(
-                &n.config.dir.join("restart/raft.sqlite"),
+                &n.config.dir.join("restart/raft.wal"),
                 &format!("{}/{id}", n.config.identity()),
                 n.config.bootstrap(),
             )?;
@@ -1980,10 +3212,12 @@ mod tests {
         pump(&mut nodes, &mut queue, false)?;
         for n in &nodes {
             assert!(n.raw.store().applied > before + 1);
-            let db = rusqlite::Connection::open(n.config.dir.join("restart/raft.sqlite"))?;
-            let (count,pts,idx,raw):(u64,u64,u64,Vec<u8>)=db.query_row(
-                "SELECT count(*),t.pts,t.idx,l.data FROM timeline t JOIN log l USING(idx) WHERE t.channel=7",[],
-                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            let handle = disk::view(&n.config.dir.join("restart/raft.wal"))?;
+            let v = handle.read().unwrap();
+            let pos = &v.timeline[&7].positions;
+            let count = pos.len();
+            let (&pts, &idx) = pos.first_key_value().unwrap();
+            let raw = v.log.raw(idx)?;
             assert_eq!((count, pts, idx), (1, 1, before + 1));
             assert_eq!(Entry::decode(raw.as_slice())?.data, data);
         }
@@ -2114,4 +3348,208 @@ fn fixture_partition(node: u64, from: u64) -> bool {
         std::fs::write(marker, b"1").expect("partition fixture marker");
     }
     true
+}
+
+#[test]
+fn expired_receipts_merge_queued_writes_without_waiting_or_draining_unbounded_reads() {
+    let mut b = Batches::new();
+    let start = tokio::time::Instant::now();
+    let budget = pressure::Admission::new(2);
+    let receipt = |g| {
+        Call::Delivery(
+            vec![1],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(g, 1).unwrap(),
+        )
+    };
+    let write = || {
+        Call::Write(
+            vec![2],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(0, 1).unwrap(),
+        )
+    };
+    b.push(0, receipt(0), start, 0);
+    let deadline = b.deadline;
+    b.push(1, receipt(1), start + Duration::from_millis(20), 0);
+    assert_eq!(b.expired_background(start), 0);
+    let now = deadline + Duration::from_millis(5);
+    assert_eq!(b.expired_background(now), 1);
+    let (tx, mut rx) = mpsc::channel(64);
+    tx.try_send((0, write())).ok().unwrap();
+    for _ in 0..30 {
+        tx.try_send((1, Call::Read(oneshot::channel().0)))
+            .ok()
+            .unwrap();
+    }
+    let readers = b.collect_ready(None, &mut rx, now, |_| 0);
+    assert_eq!(readers[&1].len(), 29);
+    assert_eq!(rx.len(), 1);
+    assert_eq!(b.deadline, deadline);
+    assert_eq!(b.expired_background(now), 0);
+    assert!(b.due(now));
+    let batch = b.take();
+    assert_eq!(batch.len(), 1);
+    assert!(matches!(
+        batch[&0][..],
+        [Call::Delivery(..), Call::Write(..)]
+    ));
+    assert_eq!(b.deadline, start + Duration::from_millis(80));
+    assert!(!b.due(now));
+    assert_eq!(b.expired_background(b.deadline), 2);
+    assert_eq!(
+        b.collect_ready(None, &mut rx, b.deadline, |_| 0)[&1].len(),
+        1
+    );
+    assert_eq!(b.take()[&1].len(), 1);
+}
+
+#[test]
+fn receipt_deadlines_are_bounded_and_do_not_delay_foreground() {
+    let mut b = Batches::new();
+    let start = tokio::time::Instant::now();
+    let budget = pressure::Admission::new(2);
+    let at = |ms| start + Duration::from_millis(ms);
+    let receipt = |g| {
+        Call::Delivery(
+            vec![1],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(g, 1).unwrap(),
+        )
+    };
+    b.push(0, receipt(0), start, 90000);
+    b.push(1, receipt(1), at(1), 90000);
+    b.push(0, receipt(0), at(20), 90000);
+    assert_eq!(b.deadline, at(60));
+    b.push(
+        1,
+        Call::Write(
+            vec![2],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(1, 1).unwrap(),
+        ),
+        at(22),
+        90000,
+    );
+    assert_eq!(b.deadline, at(27));
+    let first = b.take();
+    assert_eq!(first.len(), 1);
+    assert!(matches!(
+        &first[&1][..],
+        [Call::Delivery(..), Call::Write(..)]
+    ));
+    assert!(!b.due(at(59)));
+    assert!(b.due(at(60)));
+    assert_eq!(b.take()[&0].len(), 2);
+    assert!(b.writes.is_empty());
+    drop(first);
+    for i in 0..32 {
+        b.push(i % 2, receipt(i % 2), at(100 + i as u64), 0);
+    }
+    assert!(b.due(at(131)));
+    assert_eq!(b.take().len(), 2);
+    assert!(b.writes.is_empty());
+}
+
+#[tokio::test]
+async fn delivery_read_pins_route_waits_for_owner_and_coordinator() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(8);
+    let (progress, rx) = watch::channel(4);
+    let ch = 77;
+    let p = channel_partition(ch);
+    let client = Client {
+        waits: (0..3).map(|_| metrics::Waits::default()).collect(),
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: (0..4096)
+            .map(|_| tokio::sync::RwLock::new(Some((2, 9))))
+            .collect(),
+        budget: pressure::Admission::new(3),
+        calls,
+        persisted: vec![rx.clone(), rx.clone(), rx],
+    };
+    let pending = client.delivery_barrier(ch);
+    tokio::pin!(pending);
+    assert!(timeout(Duration::from_millis(10), &mut pending)
+        .await
+        .is_err());
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let (g, Call::Read(tx)) = queue.try_recv()? else {
+            panic!()
+        };
+        seen.push(g);
+        tx.send(ReadPosition::new(if g == 0 { 4 } else { 6 }, 6, 1))
+            .unwrap();
+    }
+    seen.sort();
+    assert_eq!(seen, [0, 2]);
+    assert!(queue.try_recv().is_err());
+    assert!(timeout(Duration::from_millis(10), &mut pending)
+        .await
+        .is_err());
+    assert!(client.routes[p].try_write().is_err());
+    progress.send_replace(6);
+    pending.await?;
+    *client.routes[p].write().await = Some((0, 10));
+    let (result, ()) = tokio::join!(client.delivery_barrier(ch), async {
+        let Some((0, Call::Read(tx))) = queue.recv().await else {
+            panic!()
+        };
+        drop(tx);
+    });
+    assert!(result.is_err());
+    assert!(queue.try_recv().is_err());
+    *client.routes[p].write().await = None;
+    assert!(client.delivery_barrier(ch).await.is_err());
+    assert!(queue.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn adaptive_receipt_wait_is_local_capped_and_expires() {
+    let mut b = Batches::new();
+    let start = tokio::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let budget = pressure::Admission::new(2);
+    let write = || {
+        Call::Write(
+            vec![2],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(0, 1).unwrap(),
+        )
+    };
+    let receipt = |g| {
+        Call::Delivery(
+            vec![1],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(g, 1).unwrap(),
+        )
+    };
+    for t in [0, 140] {
+        b.push(0, write(), at(t), 0);
+        b.take();
+    }
+    b.push(0, receipt(0), at(150), 0);
+    assert_eq!(b.deadline, at(390));
+    b.push(1, receipt(1), at(155), 0);
+    assert_eq!(b.deadline, at(215));
+    assert_eq!(b.take()[&1].len(), 1);
+    b.push(0, receipt(0), at(220), 0);
+    assert_eq!(b.deadline, at(390));
+    b.push(0, write(), at(230), 0);
+    assert_eq!(b.deadline, at(235));
+    assert_eq!(b.take()[&0].len(), 3);
+    b.push(0, receipt(0), at(250), 0);
+    assert_eq!(b.deadline, at(430));
+    b.take();
+    b.push(0, receipt(0), at(730), 0);
+    assert_eq!(b.deadline, at(790));
 }

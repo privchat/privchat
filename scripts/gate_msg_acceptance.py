@@ -1,11 +1,12 @@
 """Local-only acceptance scenarios, called inside gate_msg_e2e's ExitStack."""
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
 import signal
 import socket
-import sqlite3
+from raft_wal import Journal
 import ssl
 import subprocess
 import time
@@ -21,9 +22,15 @@ def actor_sample(path, offset=0):
         # Bound the decimal width too. Other log output must never be emitted.
         block=f.read()
         rpc = re.findall(rb"^timeline_rpc (head|submit) (\d{1,20}) (\d{1,20})$", block, re.MULTILINE)
-        waits = re.findall(rb"^timeline_wait (head|submit)" + rb" (\d{1,20})"*7 + rb"$", block, re.MULTILINE)
+        waits = re.findall(rb"^timeline_wait (head|submit)" + rb" (\d{1,20})"*7 + rb"(?:" + rb" (\d{1,20})"*4 + rb")?$", block, re.MULTILINE)
+        batches = [int(n) for n in re.findall(rb"^timeline_batch ([2-9]|1[0-6])$", block, re.MULTILINE)]
+        receipts = [int(n) for n in re.findall(rb"^receipt_batch ([2-9]|1[0-6])$", block, re.MULTILINE)]
         end=f.tell()
     timings={}
+    if receipts:
+        timings["receipt_batches"]={"transactions":len(receipts),"rows":sum(receipts),"max_rows":max(receipts)}
+    if batches:
+        timings["timeline_batches"]={"transactions":len(batches),"rows":sum(batches),"max_rows":max(batches)}
     for kind in ("head", "submit"):
         calls=[(int(q),int(t)) for label,q,t in rpc if label.decode()==kind]
         if calls:
@@ -33,14 +40,43 @@ def actor_sample(path, offset=0):
                 "slowest_execution_ms":slowest[1]/1000,
                 "max_queue_ms":max(q for q,_ in calls)/1000,
                 "max_execution_ms":max(t for _,t in calls)/1000}
-            work=[tuple(map(int,row[1:])) for row in waits if row[0].decode()==kind]
+            work=[tuple(int(v or 0) for v in row[1:]) for row in waits if row[0].decode()==kind]
             if work:
-                names=("inbound","repair","health","sync","reconnect","command","other")
+                names=("inbound","repair","health","sync","reconnect","command","other","timeline","pending","receipt","rpc")
                 stats=timings[kind+"_actor"]
                 stats["slow_waits"]=len(work)
                 stats["longest_wait_ms"]={k:v/1000 for k,v in zip(names,max(work,key=sum))}
                 stats["total_slow_wait_ms"]={k:sum(v)/1000 for k,v in zip(names,zip(*work))}
     return timings,end
+
+
+def report_actor(worker,actor):
+    for label,timing in sorted(actor.items()):
+        if label=="receipt_batches":
+            print("burst receipt batches",worker,timing,flush=True)
+            continue
+        if label=="timeline_batches":
+            print("burst batches",worker,timing,flush=True)
+            continue
+        print("burst actor",worker,label,"samples",timing["count"],
+              "slowest queue/execution ms",timing["slowest_queue_ms"],
+              timing["slowest_execution_ms"],flush=True)
+        if "slow_waits" in timing:
+            print("burst waits",worker,label,timing["slow_waits"],
+                  "longest_ms",timing["longest_wait_ms"],
+                  "total_ms",timing["total_slow_wait_ms"],flush=True)
+
+
+def burst_markers(clients, name):
+    """A ready marker is valid only while its SDK process is waiting for go."""
+    complete = True
+    for directory, child, _ in clients:
+        marker = (directory / name).is_file()
+        status = child.poll()
+        if status is not None and (name == "ready" or status != 0 or not marker):
+            raise RuntimeError(f"{directory.name} exited {status} while waiting for {name}, marker={marker}")
+        complete &= marker
+    return complete
 
 
 def until(fn, seconds=30):
@@ -61,9 +97,138 @@ def channel_partition(channel):
     return p
 
 
+def verify_append_mix(snapshot):
+    # One textfile snapshot is assembled synchronously for each voter.
+    # Older builds have no append classes. Once present, require all four.
+    kinds = ("append_v1", "append_receipt", "append_mixed", "append_other")
+    groups = {(v, g) for v, g, kind in snapshot if kind in kinds}
+    for voter, group in sorted(groups):
+        rows = [snapshot.get((voter, group, k), {}) for k in ("full", *kinds)]
+        for field in ("completed_total", "microseconds_total", "slow_total", "max_microseconds"):
+            if any(field not in row for row in rows):
+                raise AssertionError(f"incomplete append metrics {voter} group={group} {field}")
+            combine = max if field == "max_microseconds" else sum
+            if rows[0][field] != combine(row[field] for row in rows[1:]):
+                raise AssertionError(f"inconsistent append metrics {voter} group={group} {field}")
+    return len(groups)
+
+
+def report_journal_phases(before, after):
+    for label, snapshot in (("before", before), ("after", after)):
+        checked = verify_append_mix(snapshot)
+        if checked:
+            print("verified append mix", label, "voter groups", checked, flush=True)
+    fields = ("completed_total", "microseconds_total", "slow_total")
+    for key in sorted(before.keys() & after.keys()):
+        first, last = before[key], after[key]
+        # Maxima span the process lifetime and cannot be subtracted.
+        if any(f not in first or f not in last or last[f] < first[f]
+               for f in (*fields, "max_microseconds")):
+            continue
+        count, micros, slow = (last[f] - first[f] for f in fields)
+        if count and slow <= count:
+            print("journal phase delta", *key, "samples", count, "avg_us", micros // count,
+                  "slow", slow, "process_max_us", last["max_microseconds"], flush=True)
+
+
+def correlated_burst(root, nonce, workers):
+    """Match ACKs by run-specific tag without recording IDs in reports."""
+    stages = ("ingress_quorum","ingress_projection","dispatch","policy","registry",
+              "shared_lock","channel_lock","claim_locks","quorum","projection",
+              "duplicate","pool","authorize","prepare","proposal","finish","queued")
+    pattern = re.compile(rb"regional_burst_trace ([0-9a-f]{32})" + rb" (\d{1,18})"*len(stages))
+    traces = {}
+    malformed = 0
+    for path in sorted(root.glob("raft-*.log")):
+        with path.open("rb") as stream:
+            for line in stream:
+                match = pattern.fullmatch(line.rstrip())
+                if not match and b"regional_burst_trace" in line: malformed += 1
+                if match:
+                    traces.setdefault(match[1], []).append(tuple(map(int,match.groups()[1:])))
+    seen = set()
+    rows = []
+    for worker, (acks, times) in enumerate(workers):
+        if not acks or len(acks)!=len(times):
+            raise AssertionError("incomplete SDK RPC timing")
+        for index, ((mid, _, elapsed),(head,submit)) in enumerate(zip(acks,times)):
+            tag = hashlib.sha256(nonce.encode("ascii")+int(mid).to_bytes(8,"big")).hexdigest()[:32].encode()
+            matches = traces.get(tag, [])
+            if tag in seen or len(matches)!=1:
+                raise AssertionError(f"expected one trace for worker {worker} index {index}, found {len(matches)}, tags={len(traces)}, malformed={malformed}")
+            seen.add(tag)
+            measured = sum(matches[0])
+            if not (0 <= measured <= submit and 0 <= head <= elapsed-submit):
+                raise AssertionError(f"inconsistent elapsed times for worker {worker} index {index}")
+            rows.append(dict(worker=worker,index=index,total=elapsed,head=head,submit=submit,
+                             outside=submit-measured,**dict(zip(stages,matches[0]))))
+    for worker in range(len(workers)):
+        sample=[r for r in rows if r["worker"]==worker]
+        peak=max(sample,key=lambda r:r["total"])
+        print("matched burst peak_us",peak,flush=True)
+        print("matched burst sums_us",worker,{k:sum(r[k] for r in sample)
+              for k in ("total","head","submit","outside",*stages)},flush=True)
+    print("matched burst ACKs",len(rows),flush=True)
+    return rows
+
+
+def report_submit_waits(root):
+    names = ("policy","registry","locks","barrier","duplicate","pool","authorize","prepare","proposal","finish","queued")
+    pattern = re.compile(rb"regional_submit_us" + rb" (\d{1,18})"*(len(names)-1) + rb"(?: (\d{1,18}))?")
+    names += ("shared_lock", "channel_lock", "claim_locks")
+    order = re.compile(rb"regional_order_us (src/[a-zA-Z0-9_/]+[.]rs:[0-9]+) (\d{1,18}) (\d{1,18})")
+    split = re.compile(rb"regional_submit_us_v2" + rb" (\d{1,18})" * 13)
+    names += ("quorum", "projection")
+    detailed = re.compile(rb"regional_submit_us_v3" + rb" (\d{1,18})" * 14)
+    for path in sorted(root.glob("raft-*.log")):
+        writers = {}
+        count, total, peaks, longest = 0, [0]*len(names), [0]*len(names), [0]*len(names)
+        with path.open("rb") as stream:
+            for line in stream:
+                line = line.rstrip()
+                writer = order.fullmatch(line)
+                if writer:
+                    site, wait, held = writer.groups()
+                    stats = writers.setdefault(site.decode(), [0, 0, 0, 0, 0])
+                    wait, held = int(wait), int(held)
+                    stats[0] += 1
+                    stats[1] += wait
+                    stats[2] += held
+                    stats[3] = max(stats[3], wait)
+                    stats[4] = max(stats[4], held)
+                    continue
+                detail = detailed.fullmatch(line)
+                match = split.fullmatch(line)
+                if detail:
+                    values = list(map(int, detail.groups()))
+                    row = values[:2] + [0, 0] + values[7:] + values[2:5] + values[5:7]
+                elif match:
+                    values = list(map(int, match.groups()))
+                    # Keep the legacy aggregate separate to avoid double counting.
+                    row = values[:2] + [0] + values[5:] + values[2:5] + [0, 0]
+                else:
+                    match = pattern.fullmatch(line)
+                    if match is None:
+                        continue
+                    row = [int(v or 0) for v in match.groups()] + [0]*5
+                count += 1
+                total = [a+b for a,b in zip(total,row)]
+                peaks = list(map(max,peaks,row))
+                if sum(row)>sum(longest):
+                    longest = row
+        for site, stats in sorted(writers.items()):
+            print("slow order", path.name, site, dict(zip(
+                ("samples", "wait_us", "held_us", "max_wait_us", "max_held_us"), stats)), flush=True)
+        if count:
+            print("slow submit", path.name, "samples", count, "max_us", sum(longest),
+                  "longest",dict(zip(names,longest)), "peaks",dict(zip(names,peaks)),
+                  "totals",dict(zip(names,total)), flush=True)
+
+
 class Acceptance:
     def __init__(self, tmp, db, args, sdk, env, children, targets, hits,
-                 start, start_msg, port, up, balance, promote=None, standby=None):
+                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None):
+        self.blackout = blackout
         self.standby = standby
         self.promote = promote
         self.tmp, self.db, self.args, self.sdk, self.env = tmp, db, args, sdk, env
@@ -80,7 +245,12 @@ class Acceptance:
         print(self.args.mode, self.args.acceptance, "clients_per_listener=32",
               "gate_permits=2048/2048 heartbeat_s=10 lease_s=30", flush=True)
         if self.args.acceptance == "interrupt":
-            self.interrupt()
+            try:
+                self.interrupt()
+            except Exception:
+                if self.args.raft:
+                    self.report_pending_read_failure()
+                raise
         elif self.args.acceptance in ("burst","migrate"):
             try:
                 capacity_error = self.burst()
@@ -110,7 +280,11 @@ class Acceptance:
         self.drained()
         assert all(c.poll() is None for c in self.children)
         if self.args.mode == "multi":
-            assert len(set(self.hits)) == 2
+            if self.args.transport == "quic":
+                assert self.args.raft and self.args.acceptance == "interrupt"
+                assert not self.hits and int(self.env["PRIVCHAT_QUIC_PORT"]) == self.targets[0]
+            else:
+                assert len(set(self.hits)) == 2
         return capacity_error
 
     def drained(self):
@@ -184,12 +358,8 @@ class Acceptance:
         if paused:
             def applied():
                 count = 0
-                for path in d.glob("node-*/**/raft.sqlite"):
-                    with ExitStack() as stack:
-                        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-                        stack.callback(db.close)
-                        count += db.execute("SELECT count(*) FROM log,state WHERE idx<=applied AND instr(data,?)>0",
-                                            (tag.encode(),)).fetchone()[0]
+                for path in d.glob("node-*/**/raft.wal"):
+                    count += sum(tag.encode() in data for _,data in Journal(path).applied_rows())
                 return count >= 2
             until(applied)
             until(lambda: self.sql("SELECT is_called FROM fault_once") == "t")
@@ -377,16 +547,45 @@ class Acceptance:
             result.setdefault((group,stage),{})[key]=int(value)
         return result
 
-    def journal_samples(self):
+    def journal_samples(self, phases=None):
         samples = {}
         for sample in sorted((self.tmp/"metrics").glob("*.prom")):
             report = sample.read_text()
+            if phases is not None:
+                for kind, field, group, value in re.findall(
+                        r'^privchat_raft_journal_(full|apply|append_v1|append_receipt|append_mixed|append_other)_(completed_total|microseconds_total|slow_total|max_microseconds)'
+                        r'\{[^}]*group="(\d+)"[^}]*\} (\d+)$', report, re.M):
+                    phases.setdefault((sample.name, int(group), kind), {})[field] = int(value)
             def total(key):
                 return sum(map(int, re.findall(
                     r"^privchat_raft_journal_"+key+r"_total\{[^}]+\} (\d+)$", report, re.M)))
             if total("flushes"):
-                samples[sample.name] = (total("flushes"), total("flush_microseconds"), total("parallel_rounds"), total("replayable"))
+                if total("draining_read_replies") + total("draining_read_probes") > total("overlapping_reads"):
+                    raise AssertionError(f"inconsistent read reply counts {sample.name}")
+                samples[sample.name] = (total("flushes"), total("flush_microseconds"), total("parallel_rounds"), total("replayable"), total("overlapping_reads"), total("draining_read_replies"), total("draining_read_probes"), total("overlapping_responses"), total("queued_receipt_merges"), total("reused_views"), total("caught_up_views"), total("mixed_receipts"), total("standalone_receipt_batches"))
         return samples
+
+    def verify_direct_acks(self):
+        # A peer may reconnect via difference without producing a live ACK.
+        # Check all recorded receipts against the actual message and both
+        # participants, without treating durable outbox rows as delivery.
+        summary = self.sql("""SELECT count(*),count(DISTINCT r.server_message_id),
+                count(*) FILTER (WHERE m.message_id IS NOT NULL AND c.channel_type=0
+                    AND r.channel_id=l.channel_id AND r.sender_id=l.sender_id
+                    AND r.sender_id<>r.recipient_user_id
+                    AND ((c.direct_user1_id=r.sender_id AND c.direct_user2_id=r.recipient_user_id)
+                      OR (c.direct_user2_id=r.sender_id AND c.direct_user1_id=r.recipient_user_id))
+                    AND r.delivered_at>0 AND r.created_at=r.delivered_at)
+            FROM privchat_message_delivery_receipts r
+            JOIN privchat_commit_log l ON l.server_msg_id=r.server_message_id
+            LEFT JOIN privchat_messages m ON m.message_id=r.server_message_id
+                AND m.channel_id=r.channel_id AND m.sender_id=r.sender_id
+            LEFT JOIN privchat_channels c ON c.channel_id=r.channel_id
+            WHERE l.content->>'content' LIKE 'gate-load-%' AND r.receipt_type='delivered'""")
+        count,unique,valid = map(int,summary.split("|"))
+        if not (0<count<=400 and count==unique==valid):
+            raise AssertionError(f"first peer receipt count/unique/valid {summary}")
+        print("verified first direct peer receipts",count,flush=True)
 
     def burst(self):
         # This sequence survives rollback, proving each injected failure ran.
@@ -430,16 +629,17 @@ class Acceptance:
         hold, blocked, resume = threading.Event(), threading.Event(), threading.Event()
         clients = []
         def all_have(name):
-            for d, child, _ in clients:
-                if child.poll() is not None and not (d/name).exists():
-                    raise RuntimeError((self.tmp/(d.name+".log")).read_text()[-700:])
-            return all((d/name).exists() for d, _, _ in clients)
+            return burst_markers(clients, name)
 
         with ExitStack() as stack:
             for i in range(4):
                 d = self.tmp/f"burst-{i}"
                 d.mkdir()
                 if self.args.raft: (d/"raft").touch()
+                if self.args.spread_burst:
+                    # Only the pre-go wait includes the remaining serialized
+                    # fixture setup. The measured send deadline stays at 12 s.
+                    (d/"serialized-remaining").write_text(str(3-i))
                 if self.args.archive_restore: (d/"archive-cursor").touch()
                 listener = stack.enter_context(socket.socket())
                 listener.bind(("127.0.0.1", 0))
@@ -463,10 +663,20 @@ class Acceptance:
                 for i,(d,_,_) in enumerate(clients):
                     (d/"remote-bob").write_text((clients[(i+1)%len(clients)][0]/"local-bob").read_text())
             assert all(len(hits) == 3 for _, _, hits in clients)
-            before = self.journal_samples() if self.args.raft else {}
+            phases_before = {}
+            before = self.journal_samples(phases_before) if self.args.raft else {}
             initial_waits = self.wait_samples() if self.args.raft else {}
+            if not all_have("ready"):
+                raise RuntimeError("burst readiness marker disappeared before go")
+            sampler = None
+            if self.args.raft and self.args.acceptance=="burst" and os.getenv("PRIVCHAT_BURST_IO")=="1":
+                from gate_burst_io import BurstIO, journal_paths
+                sampler = BurstIO(journal_paths(self.tmp, clients))
             hold.set()
             start = time.monotonic()
+            if sampler:
+                sampler.start(start)
+                stack.callback(sampler.stop)
             # Observe the SDK's atomic marker rename independently of plan polling.
             # Only count completions actually observed within the fixed window.
             def observe():
@@ -484,7 +694,10 @@ class Acceptance:
                 try:
                     for d, _, _ in clients:
                         (d/"go").touch()
-                    assert blocked.wait(10), "receiver did not see traffic"
+                    if not blocked.wait(10):
+                        states = [(d.name, child.poll(), (d/"acks").is_file(), len(hits))
+                                  for d, child, hits in clients]
+                        raise AssertionError(f"receiver did not see traffic (worker, exit, ACKs, connections) {states}")
                     if self.args.acceptance=="migrate":
                         moved=self.migrate()
                     fast = window.result()
@@ -494,9 +707,12 @@ class Acceptance:
                       "actual_hold_s", round(time.monotonic()-start, 3),
                       "host_load_1m", os.getloadavg()[0], flush=True)
             until(lambda: all_have("acks"), 55)
+            if sampler:
+                sampler.stop()
             until(lambda: all_have("verified"), 65)
             rows = []
             worker_rows = []
+            timed_workers = []
             for d, child, hits in clients:
                 self.hits.extend(hits)
                 assert child.wait(timeout=20) == 0
@@ -507,6 +723,7 @@ class Acceptance:
                 if (d/"rpc-times").is_file():
                     times = json.loads((d/"rpc-times").read_text())
                     assert len(times) == len(batch)
+                    timed_workers.append((batch,times))
                     assert all(0 <= read + submit <= elapsed for
                                (read, submit), (_, _, elapsed) in zip(times, batch))
                     for rpc, samples in zip(("get_channel_pts", "submit"), zip(*times)):
@@ -515,16 +732,11 @@ class Acceptance:
                               "p50/p99/max_ms", *[ordered[i]/1000 for i in (49,98,99)],
                               "max_index", samples.index(ordered[-1]), flush=True)
                 actor,_ = actor_sample(self.tmp/(d.name+".log"))
-                for label,timing in sorted(actor.items()):
-                    print("burst actor",d.name,label,"samples",timing["count"],
-                          "slowest queue/execution ms",timing["slowest_queue_ms"],
-                          timing["slowest_execution_ms"],flush=True)
-                    if "slow_waits" in timing:
-                        print("burst waits",d.name,label,timing["slow_waits"],
-                              "longest_ms",timing["longest_wait_ms"],
-                              "total_ms",timing["total_slow_wait_ms"],flush=True)
+                report_actor(d.name,actor)
                 worker_rows.append(batch)
                 rows.extend(batch)
+            if sampler:
+                sampler.report(worker_rows)
             lat = sorted(us/1000 for _, _, us in rows)
             print("400 submits incl. PTS fetch, p50/p95/p99/max ms", *[lat[i] for i in (199,379,395,399)])
             print("verified all recipients_s", round(time.monotonic()-start, 3))
@@ -539,6 +751,13 @@ class Acceptance:
             assert len(persisted) == len(set(persisted)) == 400
             assert set(persisted) == {f"{mid}|{pts}" for mid, pts, _ in rows}
             print("verified 400 durable IDs, PTS and dispatch rows",flush=True)
+            if self.args.raft:
+                self.verify_direct_acks()
+                report_submit_waits(self.tmp)
+                if self.args.burst_trace_nonce:
+                    if len(timed_workers)!=len(worker_rows):
+                        raise AssertionError("missing SDK timing file")
+                    correlated_burst(self.tmp,self.args.burst_trace_nonce,timed_workers)
             # Collect diagnostics only after the hold, so slow SQL or log IO
             # cannot accidentally extend the admission window for senders.
             if self.args.raft:
@@ -553,15 +772,19 @@ class Acceptance:
                           "avg_us",delta["microseconds_total"]//delta["completed_total"],
                           "slow",delta["slow_total"],"incomplete",delta["incomplete_total"],
                           "retries",delta.get("retries_total",0),"process_max_us",current["max_microseconds"],flush=True)
-                for name, (flushes, micros, parallel, replayable) in self.journal_samples().items():
+                phases_after = {}
+                journals = self.journal_samples(phases_after)
+                report_journal_phases(phases_before, phases_after)
+                for name, (flushes, micros, parallel, replayable, overlap, draining, probes, responses, queued_merges, reused, caught_up, mixed, standalone) in journals.items():
                     print("journal", name, "flushes", flushes, "avg_us", micros//flushes,
                           "parallel_group_rounds", parallel, "replayable", replayable, flush=True)
                     if name in before:
-                        count, duration, rounds, prior = before[name]
-                        if flushes > count and micros >= duration and parallel >= rounds and replayable >= prior:
+                        count, duration, rounds, prior, prev_overlap, prev_draining, prev_probes, prev_responses, prev_queued_merges, prev_reused, prev_caught_up, prev_mixed, prev_standalone = before[name]
+                        if flushes > count and all(current >= prior_value for current, prior_value in zip(journals[name], before[name])):
                             print("journal sample delta", name, "flushes", flushes-count, "avg_us",
                                   (micros-duration)//(flushes-count),
-                                  "parallel_group_rounds", parallel-rounds, "replayable", replayable-prior, flush=True)
+                                  "parallel_group_rounds", parallel-rounds, "replayable", replayable-prior, "overlapping_reads", overlap-prev_overlap, "draining_read_replies", draining-prev_draining, "draining_read_probes", probes-prev_probes,
+                                  "overlapping_responses", responses-prev_responses, "queued_receipt_merges", queued_merges-prev_queued_merges, "reused_views", reused-prev_reused, "caught_up_views", caught_up-prev_caught_up, "mixed_receipts", mixed-prev_mixed, "standalone_receipt_batches", standalone-prev_standalone, flush=True)
                 ids = ",".join(str(int(batch[0][0])) for batch in worker_rows)
                 channels = dict(tuple(map(int, row.split("|"))) for row in self.sql(
                     f"SELECT server_msg_id,channel_id FROM privchat_commit_log WHERE server_msg_id IN ({ids})"
@@ -622,13 +845,9 @@ class Acceptance:
         pos = int(self.sql("SELECT persisted FROM privchat_raft_cursor WHERE slot=1"))
         assert pos >= 4, pos
         def inspect(node):
-            path = root/f"node-{node}"/"raft.sqlite"
-            with sqlite3.connect(f"file:{path}?mode=ro",uri=True) as conn:
-                floor,applied = conn.execute("SELECT min(idx)-1, (SELECT applied FROM state) FROM log").fetchone()
-                held = [(idx,data) for idx,data in conn.execute(
-                    "SELECT idx,data FROM log WHERE idx>? AND idx<=?",(pos,applied))
-                    if b"gate-interrupt" in data]
-                return floor,held
+            path = root/f"node-{node}"/"raft.wal"
+            wal=Journal(path)
+            return wal.floor,[(idx,data) for idx,data in wal.applied_rows() if idx>pos and b"gate-interrupt" in data]
         before=until(lambda:inspect(self.args.leader)[1],5)
         assert len(before)==1 and before[0][0]>pos
         assert all(inspect(i)[0]==0 for i in (1,2,3))
@@ -645,11 +864,74 @@ class Acceptance:
         assert int(self.sql("SELECT persisted FROM privchat_raft_cursor WHERE slot=1"))==pos
         print("all voters compacted through",pos,"retained acknowledged index",before[0][0],flush=True)
 
+        return compacted
+
+    def report_pending_read_failure(self):
+        # A fixture is deleted at teardown. Preserve only classified causes
+        # and watermarks, never an unfiltered database error or RPC body.
+        markers = (b"difference view unavailable", b"journal read waiting for projection",
+                   b"journal reader unavailable", b"quorum read timed out",
+                   b"deadline has elapsed", b"timeline head mismatch",
+                   b"database is locked", b"pool timed out", b"raft projection failed")
+        for path in sorted(self.tmp.glob("raft-*.log")):
+            with path.open("rb") as log:
+                log.seek(max(0, log.seek(0, 2)-1048576))
+                block = log.read(1048576)
+            positions = re.findall(rb"raft node=\d+ group=\d+ term=\d+ committed=\d+ applied=\d+ persisted=\d+ checkpoint=\d+", block)
+            counts = {m.decode(): block.count(m) for m in markers if m in block}
+            print(path.name, "pending read failure", counts,
+                  "positions", [p.decode() for p in positions[-4:]], flush=True)
+
+    def postgres_outage(self, client, ack, query, compacted):
+        d = self.tmp
+        cursor = "SELECT term,persisted FROM privchat_raft_cursor WHERE slot=1"
+        term,pos = map(int,self.sql(cursor).split("|"))
+        previous = self.args.leader
+        until(lambda: self.projection_metrics(True),18)
+        assert not self.sql(query)
+        with self.blackout():
+            started = time.monotonic()
+            assert self.children[0].wait(timeout=12)==1
+            assert "cannot confirm single-instance advisory lock" in (d/f"raft-{previous}.log").read_text()
+            until(lambda: time.monotonic()-started >= 12 and any(
+                "waiting for previous PostgreSQL writer" in (d/f"raft-{i}.log").read_text()
+                for i in (1,2,3) if i != previous),45)
+            assert compacted() and all(child.poll() is None for child in self.children[1:])
+            print("PostgreSQL offline, former writer fenced, successor waiting, retained suffix on all voters",flush=True)
+        self.children[0] = self.start_msg()
+        assert self.args.leader != previous
+        for i in range(2):
+            until(lambda: (d/f"gate-{i}.log").read_text().count("registered at") >= 2)
+        until(lambda: self.sql(query)==ack,25)
+        until(lambda: self.projection_metrics(False),12)
+        (d/"pg-restored").touch()
+        assert client.wait(timeout=25)==0, (d/"interrupt.log").read_text()[-900:]
+        elapsed = re.findall(r"outage sender authenticated after (\d+) ms",(d/"interrupt.log").read_text())
+        assert len(elapsed)==1, "missing original SDK session confirmation"
+        print("original SDK session authenticated after PG recovery, wait_ms",elapsed[0],flush=True)
+        next_ack = (d/"after-outage").read_text()
+        assert re.fullmatch(r"\d+\|\d+",next_ack)
+        until(lambda: self.sql(query.replace("gate-interrupt","after-pg-outage"))==next_ack,12)
+        until(lambda: self.projection_metrics(False),10)
+        new_term,new_pos = map(int,self.sql(cursor).split("|"))
+        assert term<new_term and new_pos>=pos+2 and self.sql(query)==ack
+        assert all(child.poll() is None for child in self.children)
+        print("new-term PG recovery, original ACK and contiguous SDK write/read verified",flush=True)
+
     def interrupt(self):
         d = self.tmp
         (d/"interrupt").touch()
+        if self.blackout:
+            (d/"check-pg-outage").touch()
         if self.args.raft:
+            if self.args.raft_groups > 1:
+                (d/"probe-groups").write_text(str(self.args.raft_groups))
             (d/"pending-read").touch()
+            if not self.args.projection_timeout and not self.args.archive_stall:
+                (d/"check-barrier").touch()
+                (d/"check-pending-retry").touch()
+                if self.args.raft_groups > 1:
+                    (d/"check-independent-write").touch()
             if self.args.archive_stall:
                 (d/"check-compaction").touch()
         if self.args.raft:
@@ -671,6 +953,10 @@ class Acceptance:
                     END IF;
                 END LOOP;
                 RAISE EXCEPTION 'commit release timed out';"""
+        if self.blackout:
+            # Crash recovery truncates unlogged tables before accepting clients.
+            self.sql("CREATE UNLOGGED TABLE outage_hold(id int); INSERT INTO outage_hold VALUES(1)")
+            pause = "IF EXISTS (SELECT FROM outage_hold) THEN "+pause+" END IF;"
         if self.args.projection_timeout:
             self.sql("CREATE SEQUENCE projection_attempts")
             holds=1 if self.standby else 2
@@ -685,6 +971,9 @@ class Acceptance:
             END $$;
             CREATE TRIGGER hold_dispatch BEFORE INSERT ON privchat_message_dispatch_outbox
             FOR EACH ROW EXECUTE FUNCTION hold_dispatch()""")
+        connections_before_stall = list(self.hits)
+        if self.args.transport=="quic":
+            gate_offsets=[(d/f"gate-{i}.log").stat().st_size for i in range(2)]
         (d/"go").touch()
         pid = until(lambda: self.sql("""SELECT pid FROM pg_stat_activity
             WHERE wait_event='PgSleep' AND query ILIKE '%INSERT INTO privchat_message_dispatch_outbox%'"""), 15)
@@ -705,14 +994,78 @@ class Acceptance:
             assert (d/"read-ok").is_file(),(d/"interrupt.log").read_text()[-900:]
             assert (d/"read-ok").read_text()==ack and not self.sql(query)
             assert self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}")=="PgSleep"
+            if (d/"check-pending-retry").exists():
+                assert (d/"pending-retry-ok").read_text()==ack
+                assert not self.sql(f"SELECT pts FROM privchat_client_msg_registry WHERE server_msg_id={int(ack.split('|')[0])}")
+                print("retry matched original ACK before SQL registry projection",flush=True)
+            if self.args.raft_groups > 1:
+                channel,other,mid,pos=map(int,(d/"probe-ok").read_text().split("|"))
+                slots=[channel_partition(ch)%self.args.raft_groups for ch in (channel,other)]
+                assert slots[0]!=slots[1]
+                assert self.sql(f"""SELECT channel_id,pts FROM privchat_commit_log
+                    WHERE server_msg_id={mid} AND content->>'content'='independent-prefix'""")==f"{other}|{pos}"
+                assert self.sql("SELECT channel_id FROM privchat_commit_log WHERE content->>'content'='prior-prefix'")==str(channel)
+                assert not self.sql(query)
+                assert self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}")=="PgSleep"
+                assert (d/"batch-ok").read_text()==f"{channel}|{ack.split('|')[1]}|{other}|{pos}"
+                if (d/"check-independent-write").exists():
+                    independent = int((d/"independent-ack").read_text())
+                    independent_query = f"""SELECT c.server_msg_id,c.pts FROM privchat_commit_log c
+                        JOIN privchat_messages m ON m.message_id=c.server_msg_id AND m.pts=c.pts
+                        JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
+                        WHERE c.channel_id={other} AND c.content->>'content'='independent-write'"""
+                    until(lambda: self.sql(independent_query)==f"{independent}|{pos+1}",4)
+                    assert not self.sql(query)
+                    assert self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}")=="PgSleep"
+                    print("independent write acknowledged, read and projected during stalled dispatch",flush=True)
+                print("mixed batch PTS verified with duplicates and non-member filtering",flush=True)
+                print("independent head and difference verified, stalled and readable groups",slots,flush=True)
             print("SDK verified GetDifference before PostgreSQL COMMIT",flush=True)
+            if (d/"check-barrier").exists():
+                until(lambda: (d/"barrier-ok").exists() or client.poll() is not None, 14)
+                if not (d/"barrier-ok").is_file():
+                    for i in range(2):
+                        gate=(d/f"gate-{i}.log").read_text()
+                        print("barrier probe gate",i,"registrations",gate.count("registered at"),
+                              "request errors",gate.count("request failed"),"timeout mentions",gate.lower().count("timeout"),flush=True)
+                    print("barrier probe process exits", [c.poll() for c in self.children],
+                          "projector wait",self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}"),flush=True)
+                    raise AssertionError("interrupted channel validation failed " + (d/"interrupt.log").read_text()[-800:])
+                suffix = json.loads((d/"sequence-ok").read_text())
+                assert len(suffix)==3 and len({m for m,_ in suffix})==3
+                assert [n for _,n in suffix]==[int(ack.split("|")[1])+i for i in range(1,4)]
+                sequence_query = """SELECT c.server_msg_id,c.pts FROM privchat_commit_log c
+                    JOIN privchat_messages m ON m.message_id=c.server_msg_id AND m.pts=c.pts
+                    JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
+                    JOIN privchat_client_msg_registry r ON r.server_msg_id=c.server_msg_id AND r.pts=c.pts
+                    WHERE c.content->>'content' LIKE 'pending-sequence-%' ORDER BY c.pts"""
+                assert not self.sql(sequence_query)
+                assert self.sql(f"SELECT wait_event FROM pg_stat_activity WHERE pid={pid}")=="PgSleep"
+                print("three further keyed ACKs and continuous peer reads while channel projection stalled",flush=True)
+                assert (d/"barrier-ok").read_text() == ack and not self.sql(query)
+                for i in range(2):
+                    assert (d/f"gate-{i}.log").read_text().count("registered at") == 1
+                if self.args.transport != "quic":
+                    assert self.hits == connections_before_stall, "client reconnected during barrier refusal"
+                    assert set(self.hits) == set(self.targets) and len(self.hits) >= 3
+                else:
+                    # No TCP load balancer in the QUIC multiplexing test.
+                    def samples(i):
+                        text = (d/f"gate-{i}.log").read_bytes()[gate_offsets[i]:].decode(errors="replace")
+                        return [(int(n),int(r)) for n,r in re.findall(r"drain gate sessions=(\d+) requests=(\d+)",text)]
+                    assert any(n >= 3 and r >= 1 for n,r in samples(0)), "missing shared Gate request"
+                    assert samples(1) and all(n==0 for n,_ in samples(1)), "unexpected second Gate use"
+                    print("verified concurrent QUIC sessions on one Gate",flush=True)
+                print("peer reads completed during blocked submit, SDK received retryable refusal, both accounts reread ACK without Gate reregistration", flush=True)
             if self.args.archive_stall:
-                self.archive_while_stalled()
+                compacted = self.archive_while_stalled()
                 (d/"compacted").touch()
                 until(lambda: (d/"compacted-read").exists() or client.poll() is not None,10)
                 assert (d/"compacted-read").is_file(), (d/"interrupt.log").read_text()[-900:]
                 assert (d/"compacted-read").read_text()==ack and not self.sql(query)
                 print("SDK reread acknowledged suffix after checkpoint",flush=True)
+                if self.blackout:
+                    return self.postgres_outage(client,ack,query,compacted)
             log=d/f"raft-{self.args.leader}.log"
             until(lambda: "throttled=true" in log.read_text(),18)
             assert not self.sql(query)
@@ -815,6 +1168,16 @@ class Acceptance:
                 until(lambda: (d/f"gate-{i}.log").read_text().count("registered at") >= 2)
             assert client.wait(timeout=40) == 0
             assert self.sql(query) == ack
+            if (d/"check-pending-retry").exists():
+                assert self.sql(f"SELECT server_msg_id,pts FROM privchat_client_msg_registry WHERE server_msg_id={int(ack.split('|')[0])}")==ack
+            if (d/"check-independent-write").exists():
+                assert self.sql(independent_query)==f"{independent}|{pos+1}"
+                print("independent write survived coordinator replacement",flush=True)
+            if (d/"check-barrier").exists():
+                expected_suffix="\n".join(f"{m}|{n}" for m,n in suffix)
+                until(lambda:self.sql(sequence_query)==expected_suffix,10)
+                print("same-channel pending ACKs projected exactly once after failover",flush=True)
+                assert self.sql("SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='blocked-submit'") == "0"
             if self.promote:
                 assert self.args.leader!=previous and self.sql(counts)=="1|1|1"
                 old=[list(map(int,line.split("|"))) for line in before.splitlines()]

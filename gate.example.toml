@@ -2,6 +2,8 @@
 # Use a different registered name and PRIVCHAT_GATE_SECRET for each Gate.
 node_id = "gate-a"
 seeds = ["127.0.0.1:9100"]
+# Optional private directory (create with mode 0700, one per Gate).
+# discovery_dir = "./gate-a-discovery"
 # Replace with the SHA-256 SPKI pin of Msg's internal TLS certificate.
 pins = ["REPLACE_WITH_MSG_SPKI_PIN"]
 # Client-facing endpoints. Terminate public WSS at a trusted proxy.

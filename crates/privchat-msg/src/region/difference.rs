@@ -1,7 +1,7 @@
-//! Bounded journal reads. A SQLite read transaction pins the same index and
+//! Bounded journal reads. A journal read guard pins the same index and
 //! payload snapshot even when a checkpoint concurrently trims the prefix.
 use super::*;
-use rusqlite::{params, OptionalExtension};
+
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -109,30 +109,161 @@ impl HotPages {
 }
 
 impl Client {
+    pub(super) async fn batch_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
+        let positions = self.read_positions().await?;
+        let from: Vec<u64> = self.persisted.iter().map(|p| *p.borrow()).collect();
+        ensure!(positions.len() == from.len(), "incomplete read vector");
+        if positions.iter().zip(&from).all(|(p, n)| *n >= p.index) {
+            return Ok(HashMap::new());
+        }
+        // One reservation covers the whole batch. Unknown policy, large
+        // requests, a moving partition or any inconsistent snapshot must
+        // fall back as a unit. Never return a partial list of pending heads.
+        if ids.len() <= 256 && positions.iter().zip(&from).all(|(p, n)| *n >= p.required) {
+            if let Ok(heads) = self.read_pending_heads(ids, &positions, &from).await {
+                return Ok(heads);
+            }
+        }
+        // Pin every requested route while computing the fallback. A route
+        // change drains the old owner before publication. Never guess when
+        // the partition is frozen or a migration owns its lock.
+        let mut guards = BTreeMap::new();
+        let mut targets = vec![false; positions.len()];
+        let known = ids.len() <= 256
+            && ids.iter().all(|&id| {
+                if positions.len() == 1 {
+                    targets[0] = true;
+                    return true;
+                }
+                let partition = channel_partition(id);
+                let guard = guards
+                    .entry(partition)
+                    .or_insert_with(|| self.routes[partition].try_read().ok());
+                let Some((group, _)) = guard.as_deref().copied().flatten() else {
+                    return false;
+                };
+                let Some(target) = targets.get_mut(group) else {
+                    return false;
+                };
+                *target = true;
+                true
+            });
+        drop(guards);
+        self.wait_head_projection(positions, |g| !known || targets[g])
+            .await?;
+        Ok(HashMap::new())
+    }
+
+    // A failed journal read changes where we obtain the requested PTS,
+    // not which unrelated policy changes must be visible to PostgreSQL.
+    async fn wait_head_projection(
+        &self,
+        positions: Vec<ReadPosition>,
+        target: impl Fn(usize) -> bool,
+    ) -> Result<()> {
+        self.wait_projection(
+            positions
+                .into_iter()
+                .enumerate()
+                .map(|(g, p)| if target(g) { p.index } else { p.required })
+                .collect(),
+        )
+        .await
+    }
+
+    async fn read_pending_heads(
+        &self,
+        ids: &[u64],
+        positions: &[ReadPosition],
+        from: &[u64],
+    ) -> Result<HashMap<u64, u64>> {
+        let permit = self.readers.clone().try_acquire_owned()?;
+        let mut locked = BTreeMap::new();
+        let mut groups = BTreeMap::new();
+        for &id in ids {
+            let (group, epoch) = if positions.len() == 1 {
+                (0, 0)
+            } else {
+                let partition = channel_partition(id);
+                let guard = match locked.entry(partition) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(self.routes[partition].try_read()?)
+                    }
+                };
+                (**guard).context("missing batch route")?
+            };
+            let end = positions.get(group).context("invalid batch group")?.index;
+            if from[group] < end {
+                let entry = groups.entry(group).or_insert_with(|| {
+                    (
+                        self.paths[group].clone(),
+                        self.hot_pages[group].clone(),
+                        from[group],
+                        end,
+                        BTreeMap::new(),
+                    )
+                });
+                entry.4.insert(id, epoch);
+            }
+        }
+        if groups.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        let job = tokio::task::spawn_blocking(move || -> Result<_> {
+            let _permit = permit;
+            let mut result = HashMap::new();
+            for (_, (path, pages, start, end, channels)) in groups {
+                // Charge only the group being read. The blocking worker owns
+                // both limits, even if the requesting future times out.
+                let _group_slot = pages.reserve()?;
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "batch journal deadline"
+                );
+                let handle = disk::view(&path)?;
+                let tx = handle.read().unwrap();
+                check_read_prefix(&tx, start, end)?;
+                for (channel, epoch) in channels {
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "batch journal deadline"
+                    );
+                    if let Some((_, target)) = pending_range(&tx, channel, epoch, start, end)? {
+                        result.insert(channel, target);
+                    }
+                }
+            }
+            Ok(result)
+        });
+        timeout(Duration::from_millis(250), job).await??
+    }
+
     pub(super) async fn tail(
         &self,
         channel: u64,
         after: u64,
     ) -> Result<Option<regional::DifferenceTail>> {
-        let indexes = self.read_indexes().await?;
+        let positions = self.read_positions().await?;
         let route = self.read_route(channel_partition(channel)).await?;
-        let (group, epoch) = if indexes.len() == 1 {
+        let (group, epoch) = if positions.len() == 1 {
             (0, 0)
         } else {
             route.context("missing route")?
         };
         let from = *self.persisted[group].borrow();
-        let end = indexes[group];
+        let end = positions[group].index;
         let others_ready = self
             .persisted
             .iter()
-            .zip(&indexes)
+            .zip(&positions)
             .enumerate()
-            .all(|(i, (pos, idx))| i == group || *pos.borrow() >= *idx);
+            .all(|(i, (pos, view))| i == group || *pos.borrow() >= view.required);
         if others_ready && from >= end {
             return Ok(None);
         }
-        if others_ready {
+        if others_ready && from >= positions[group].required {
             if let Ok(permit) = self.readers.clone().try_acquire_owned() {
                 let path = self.paths[group].clone();
                 let cache = self.hot_pages[group].clone();
@@ -162,9 +293,265 @@ impl Client {
             }
         }
         drop(route);
-        self.wait_projection(indexes).await?;
+        self.wait_head_projection(positions, |g| g == group).await?;
         Ok(None)
     }
+}
+
+// At ingress only check sender and policy. Under ORDER, channel and claim
+// locks the second check also covers the actual channel. A remote group
+// can still contain the same sender's claim on a different channel. Check
+// every lagging group, never just the currently routed channel owner.
+const MAX_WRITE_CHECK: u64 = 64;
+const WRITE_CHECK_BYTES: usize = 1 << 20;
+impl Client {
+    pub(super) async fn wait_message(
+        &self,
+        channel: u64,
+        sender: u64,
+    ) -> Result<(regional::SubmitRead, Option<(i64, i64)>)> {
+        let positions = self.read_positions().await?;
+        regional::submit_read_index_reached();
+        ensure!(
+            positions.len() == self.persisted.len(),
+            "incomplete write vector"
+        );
+        let mut ranges = vec![];
+        let mut remaining = MAX_WRITE_CHECK;
+        let mut safe = true;
+        for (g, p) in positions.iter().enumerate() {
+            let from = *self.persisted[g].borrow();
+            if from >= p.index {
+                continue;
+            }
+            if from < p.required || p.index - from > remaining {
+                safe = false;
+                break;
+            }
+            remaining -= p.index - from;
+            ranges.push((g, from, p.index));
+        }
+        if safe && ranges.is_empty() {
+            return Ok((regional::SubmitRead::Projected, None));
+        }
+        if safe {
+            if let Ok(permit) = self.readers.clone().try_acquire_owned() {
+                let route = if channel != 0 && positions.len() > 1 {
+                    Some(self.read_route(channel_partition(channel)).await?)
+                } else {
+                    None
+                };
+                let (owner, epoch) = match &route {
+                    Some(guard) => (**guard).context("missing write route")?,
+                    None => (0, 0),
+                };
+                ensure!(owner < positions.len(), "invalid write owner");
+                let paths = self.paths.clone();
+                let pages = self.hot_pages.clone();
+                let check = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let mut prefix = None;
+                    let mut receipts = Vec::new();
+                    let _permit = permit;
+                    let mut bytes = WRITE_CHECK_BYTES;
+                    for (g, from, end) in ranges {
+                        let _reader = pages.get(g).context("missing group")?.reserve()?;
+                        let observed = independent_suffix(
+                            paths.get(g).context("missing journal")?,
+                            from,
+                            end,
+                            (channel, g == owner, epoch),
+                            sender,
+                            &mut bytes,
+                            &mut receipts,
+                        )?;
+                        if observed.is_some() {
+                            prefix = observed;
+                        }
+                    }
+                    Ok((receipts, prefix))
+                });
+                if let Ok(Ok(Ok((receipts, prefix)))) =
+                    timeout(Duration::from_millis(250), check).await
+                {
+                    if channel == 0 && receipts.is_empty() {
+                        return Ok((
+                            regional::SubmitRead::CatchingUp {
+                                sender,
+                                indexes: positions.iter().map(|p| p.index).collect(),
+                            },
+                            None,
+                        ));
+                    }
+                    return Ok((regional::SubmitRead::Tail(receipts), prefix));
+                }
+            }
+        }
+        self.wait_projection(positions.into_iter().map(|p| p.index).collect())
+            .await?;
+        Ok((regional::SubmitRead::Projected, None))
+    }
+}
+
+fn independent_suffix(
+    path: &std::path::Path,
+    from: u64,
+    end: u64,
+    (channel, owner, epoch): (u64, bool, i64),
+    sender: u64,
+    bytes: &mut usize,
+    receipts: &mut Vec<regional::PendingReceipt>,
+) -> Result<Option<(i64, i64)>> {
+    let handle = disk::view(path)?;
+    let tx = handle.read().unwrap();
+    // A write checks the full suffix for conflicting claims, including
+    // those from other channels. It must not accept a moving applied tip.
+    ensure!(covered_position(&tx, from)? == end, "write prefix changed");
+    let mut seen = from;
+    let mut prefix: Option<(i64, i64)> = None;
+    for index in from + 1..=end {
+        let raw = tx.log.raw(index)?;
+        *bytes = bytes
+            .checked_sub(raw.len())
+            .context("write check exceeds byte budget")?;
+        let entry = Entry::decode(raw.as_slice())?;
+        seen += 1;
+        ensure!(
+            entry.index == seen
+                && index == seen
+                && entry.term == tx.log.term(index)?
+                && entry.get_entry_type() == EntryType::EntryNormal,
+            "invalid write suffix"
+        );
+        if entry.data.is_empty() {
+            ensure!(
+                entry.context.is_empty() || entry.context.starts_with(super::CHECKPOINT),
+                "unknown empty command"
+            );
+            continue;
+        }
+        let image: regional::Image = serde_json::from_slice(&entry.data)?;
+        if matches!(image, regional::Image::Delivered(_)) {
+            image.validate()?;
+            continue;
+        }
+        let (other, author) = routes::message_scope(&image).context("global write dependency")?;
+        if other == channel {
+            let (_, ctx) = shard::Ticket::unpack(&entry.context)?;
+            ensure!(
+                owner && routes::epoch(ctx)? == epoch,
+                "wrong owner or epoch for write suffix"
+            );
+            let (_, pts) = image.position().context("missing write position")?;
+            ensure!(pts > 0, "invalid channel PTS");
+            match &mut prefix {
+                Some((_, last)) => {
+                    ensure!(
+                        last.checked_add(1) == Some(pts),
+                        "non-contiguous channel suffix"
+                    );
+                    *last = pts;
+                }
+                None => prefix = Some((pts, pts)),
+            }
+        }
+        if author == sender {
+            let regional::Image::V1(event) = image else {
+                bail!("missing message")
+            };
+            let r = event.registry.context("missing registry")?;
+            let m = event.message.context("missing message")?;
+            ensure!(
+                r["decision"] == "accepted"
+                    && r["channel_type"] == event.commit["channel_type"]
+                    && r["local_message_id"] == m["local_message_id"]
+                    && event.commit["server_timestamp"] == m["created_at"],
+                "inconsistent pending receipt"
+            );
+            let receipt = regional::PendingReceipt {
+                sender,
+                channel: other,
+                device: r["device_id"]
+                    .as_str()
+                    .context("missing device")?
+                    .to_owned(),
+                local: r["local_message_id"].as_i64().context("missing local ID")? as u64,
+                id: r["server_msg_id"].as_i64().context("missing server ID")? as u64,
+                pts: r["pts"].as_u64().context("missing PTS")?,
+                kind: r["channel_type"]
+                    .as_u64()
+                    .context("missing channel type")?
+                    .try_into()?,
+                timestamp: event.commit["server_timestamp"]
+                    .as_i64()
+                    .context("missing timestamp")?,
+            };
+            ensure!(
+                receipt.id != 0
+                    && receipt.pts > 0
+                    && !receipts
+                        .iter()
+                        .any(|v| v.device == receipt.device && v.local == receipt.local),
+                "invalid or duplicate pending claim"
+            );
+            receipts.push(receipt);
+        }
+    }
+    ensure!(seen == end, "missing write suffix");
+    if channel != 0 && owner {
+        let indexed = pending_range(&tx, channel, epoch, from, end)?;
+        ensure!(
+            indexed == prefix.map(|(a, b)| (a as u64, b as u64)),
+            "write prefix index disagreement"
+        );
+    }
+    Ok(prefix)
+}
+
+fn covered_position(tx: &disk::View, from: u64) -> Result<u64> {
+    ensure!(
+        tx.log.state.read_floor <= from,
+        "authorization barrier not ready"
+    );
+    ensure!(from >= tx.log.floor(), "read prefix compacted");
+    Ok(tx.log.state.applied)
+}
+fn check_read_prefix(tx: &disk::View, from: u64, end: u64) -> Result<()> {
+    ensure!(
+        from < end && end <= covered_position(tx, from)?,
+        "application barrier not ready"
+    );
+    Ok(())
+}
+fn pending_range(
+    tx: &disk::View,
+    channel: u64,
+    epoch: i64,
+    from: u64,
+    end: u64,
+) -> Result<Option<(u64, u64)>> {
+    let Some(ch) = tx.timeline.get(&channel) else {
+        return Ok(None);
+    };
+    let (&last, &idx) = ch
+        .positions
+        .last_key_value()
+        .context("missing channel head")?;
+    ensure!(idx <= end, "unapplied timeline entry");
+    if idx <= from {
+        return Ok(None);
+    }
+    ensure!(ch.epoch == epoch, "journal route changed");
+    let mut lo = *ch.positions.first_key_value().unwrap().0;
+    let mut hi = last;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if *ch.positions.get(&mid).context("incomplete timeline")? > from {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    Ok(Some((lo, last)))
 }
 
 fn journal(
@@ -176,72 +563,34 @@ fn journal(
     after: u64,
 ) -> Result<Option<(u64, Vec<Value>)>> {
     ensure!(from < end, "invalid journal window");
-    let mut db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(Duration::from_millis(25))?;
-    let tx = db.transaction()?;
-    let (applied, floor): (u64, u64) =
-        tx.query_row("SELECT applied,read_floor FROM state WHERE id=1", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-    ensure!(
-        applied == end && floor <= from,
-        "application or authorization barrier not ready"
-    );
-    // A reverse lookup by log index verifies that the independent PTS head
-    // still agrees with the timeline. Neither lookup scans the backlog.
-    let head: Option<u64> = tx
-        .query_row("SELECT pts FROM heads WHERE channel=?", [channel], |r| {
-            r.get(0)
-        })
-        .optional()?;
-    let latest:Option<(u64,u64)>=tx.query_row("SELECT idx,pts FROM timeline INDEXED BY timeline_by_channel_index WHERE channel=? ORDER BY idx DESC LIMIT 1",
-        [channel],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-    ensure!(head == latest.map(|(_, pts)| pts), "timeline head mismatch");
-    let Some((position, target)) = latest else {
+    let handle = disk::view(&path)?;
+    let tx = handle.read().unwrap();
+    check_read_prefix(&tx, from, end)?;
+    let Some((first, target)) = pending_range(&tx, channel, epoch, from, end)? else {
         return Ok(None);
     };
-    ensure!(position <= end, "unapplied timeline entry");
-    if position <= from {
-        return Ok(None);
-    }
-    let version: i64 = tx
-        .query_row(
-            "SELECT epoch FROM head_versions WHERE channel=?",
-            [channel],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-    ensure!(version == epoch, "journal route changed");
-    let first:u64=tx.query_row("SELECT pts FROM timeline INDEXED BY timeline_by_channel_index WHERE channel=? AND idx>? ORDER BY idx LIMIT 1",
-        params![channel,from],|r|r.get(0))?;
-    ensure!(first > 0 && first <= target, "invalid timeline range");
     if after >= target {
         return Ok(Some((target, vec![])));
     }
     let start = first.max(after + 1);
-    let mut stmt = tx.prepare(
-        "SELECT t.pts,t.idx,l.data FROM timeline t LEFT JOIN log l ON l.idx=t.idx
-        WHERE t.channel=? AND t.pts>=? AND t.pts<=? ORDER BY t.pts LIMIT 32",
-    )?;
-    let mut rows = stmt.query(params![channel, start, target])?;
     let mut bytes = 0;
     let mut previous = from;
     let mut result = Vec::new();
-    while let Some(row) = rows.next()? {
-        let data = row.get_ref(2)?.as_blob()?;
+    for (&pts, &idx) in tx.timeline[&channel]
+        .positions
+        .range(start..=target)
+        .take(32)
+    {
+        let data = tx.log.raw(idx)?;
         bytes += data.len();
         if bytes > FRAME_LIMIT {
             break;
         }
-        let pts = row.get::<_, u64>(0)?;
-        let idx = row.get::<_, u64>(1)?;
         ensure!(
             pts == start + result.len() as u64 && idx > previous && idx <= end,
             "invalid timeline order"
         );
-        let entry = Entry::decode(data)?;
+        let entry = Entry::decode(data.as_slice())?;
         ensure!(
             entry.index == idx && entry.get_entry_type() == EntryType::EntryNormal,
             "invalid timeline entry"
@@ -291,50 +640,546 @@ pub(super) mod tests {
             ..Default::default()
         }
     }
+    #[tokio::test]
+    async fn write_suffix_checks_every_group_and_never_reuses_a_policy_read() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+        let mut e = entry(2, 2);
+        let mut image: regional::Image = serde_json::from_slice(&e.data)?;
+        let regional::Image::V1(event) = &mut image else {
+            unreachable!()
+        };
+        event.commit["local_message_id"] = json!(9);
+        event.commit["server_timestamp"] = json!(1234);
+        event.commit["channel_type"] = json!(1);
+        event.message.as_mut().unwrap()["created_at"] = json!(1234);
+        event.message.as_mut().unwrap()["local_message_id"] = json!(9);
+        event.registry = Some(
+            json!({"sender_id":1,"channel_id":7,"device_id":"test","channel_type":1,"decision":"accepted","server_msg_id":2,"pts":2,"local_message_id":9}),
+        );
+        e.data = serde_json::to_vec(&image)?;
+        let batch = [entry(1, 1), e];
+        disk.save(
+            &batch,
+            Some(HardState {
+                term: 1,
+                commit: 2,
+                ..Default::default()
+            }),
+            &batch,
+            &BTreeMap::new(),
+        )?;
+        let check = |ch, user, n| {
+            independent_suffix(
+                &path,
+                1,
+                2,
+                (ch, true, 0),
+                user,
+                &mut { n },
+                &mut Vec::new(),
+            )
+        };
+        check(8, 2, WRITE_CHECK_BYTES)?;
+        assert_eq!(check(7, 2, WRITE_CHECK_BYTES)?, Some((2, 2)));
+        for target in [(7, false, 0), (7, true, 1)] {
+            assert!(independent_suffix(
+                &path,
+                1,
+                2,
+                target,
+                1,
+                &mut { WRITE_CHECK_BYTES },
+                &mut Vec::new()
+            )
+            .is_err());
+        }
+        assert_eq!(check(8, 1, WRITE_CHECK_BYTES)?, None);
+        assert!(check(8, 2, 1).is_err());
+        let (calls, mut queue) = mpsc::channel(8);
+        let (_a, first) = watch::channel(2);
+        let (b, second) = watch::channel(1);
+        let client = Client {
+            waits: (0..2).map(|_| metrics::Waits::default()).collect(),
+            paths: vec![PathBuf::new(), path.clone()],
+            hot_pages: (0..2).map(|_| Arc::new(HotPages::new(2))).collect(),
+            readers: byte_budget(),
+            routes: (0..4096)
+                .map(|_| tokio::sync::RwLock::new(Some((1, 0))))
+                .collect(),
+            budget: pressure::Admission::new(2),
+            calls,
+            persisted: vec![first, second],
+        };
+        for (channel, sender, blocked) in [
+            (0, 2, false),
+            (8, 2, false),
+            (7, 2, false),
+            (7, 1, false),
+            (7, 3, true),
+            (8, 1, false),
+            (0, 1, false),
+        ] {
+            b.send_replace(1);
+            let read = async {
+                if channel == 0 {
+                    match client.submit_ingress(Some(sender)).await? {
+                        regional::SubmitRead::Tail(receipts) if sender == 1 => {
+                            assert_eq!(receipts.len(), 1);
+                            let r = &receipts[0];
+                            assert_eq!(
+                                (r.sender, r.local, r.channel, r.id, r.pts, r.timestamp),
+                                (1, 9, 7, 2, 2, 1234)
+                            );
+                        }
+                        regional::SubmitRead::CatchingUp {
+                            sender: user,
+                            indexes,
+                        } if sender == 2 => {
+                            assert_eq!(user, sender);
+                            assert_eq!(indexes, [2, 2]);
+                            let generation = client.submit_generation().unwrap();
+                            assert!(!client.reuse_caught_up(generation, 8, user, &indexes));
+                            b.send_replace(2);
+                            assert!(!client.reuse_caught_up(generation, 8, user, &[2]));
+                            assert!(!client.reuse_caught_up(generation, 8, user, &[3, 2]));
+                            assert!(client.reuse_caught_up(generation, 8, user, &indexes));
+                            for keys in [Some((8, 1)), Some((7, user)), None] {
+                                let start = client.submit_generation().unwrap();
+                                client.budget.generation.update(keys, true);
+                                assert!(!client.reuse_caught_up(start, 8, user, &indexes));
+                                client.budget.generation.update(keys, false);
+                                assert!(!client.reuse_caught_up(start, 8, user, &indexes));
+                            }
+                        }
+                        _ => panic!("unexpected ingress view"),
+                    }
+                } else {
+                    let result = client
+                        .message_barrier(channel, sender, "test", if channel == 8 { 9 } else { 10 })
+                        .await;
+                    if channel == 8 && sender == 1 {
+                        assert!(result.is_err(), "same namespace claimed on another channel");
+                    } else {
+                        assert_eq!(result?, (channel == 7 && !blocked).then_some((2, 2)));
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::pin!(read);
+            let answer = async {
+                for _ in 0..2 {
+                    let (_, Call::Read(reply)) = queue.recv().await.unwrap() else {
+                        panic!()
+                    };
+                    assert!(reply
+                        .send(ReadPosition::new(2, 2, if blocked { 2 } else { 0 }))
+                        .is_ok());
+                }
+            };
+            tokio::select! { _=&mut read => panic!("quorum not reached"), _=answer=>() }
+            if blocked {
+                assert!(timeout(Duration::from_millis(40), &mut read).await.is_err());
+                b.send_replace(2);
+            }
+            timeout(Duration::from_secs(1), &mut read).await??;
+        }
+        drop(disk);
+
+        assert!(check(8, 2, WRITE_CHECK_BYTES).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unrelated_lag_requires_applied_permission_prefix_and_full_write_barrier() -> Result<()>
+    {
+        let (calls, mut queue) = mpsc::channel(8);
+        let (_first, first) = watch::channel(9);
+        let (second_tx, second) = watch::channel(7);
+        let client = Client {
+            waits: (0..2).map(|_| metrics::Waits::default()).collect(),
+            paths: vec![],
+            readers: byte_budget(),
+            hot_pages: vec![],
+            routes: (0..=channel_partition(7))
+                .map(|_| tokio::sync::RwLock::new(Some((0, 0))))
+                .collect(),
+            budget: pressure::Admission::new(2),
+            calls,
+            persisted: vec![first, second],
+        };
+        for (applied, floor, full_barrier, blocked) in [
+            (12, 7, false, false),
+            (12, 8, false, true),
+            (11, 7, false, true),
+            (13, 13, false, true),
+            (12, 7, true, true),
+        ] {
+            second_tx.send_replace(7);
+            let read = async {
+                if full_barrier {
+                    client.barrier().await?;
+                } else {
+                    assert!(client.tail(7, 0).await?.is_none());
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            for expected in 0..2 {
+                let (group, Call::Read(reply)) = queue.try_recv()? else {
+                    panic!("missing quorum request");
+                };
+                assert_eq!(group, expected);
+                reply
+                    .send(if group == 0 {
+                        ReadPosition::new(9, 9, 9)
+                    } else {
+                        ReadPosition::new(12, applied, floor)
+                    })
+                    .unwrap();
+            }
+            match futures::poll!(&mut read) {
+                std::task::Poll::Ready(result) => {
+                    assert!(!blocked);
+                    result?;
+                }
+                std::task::Poll::Pending => {
+                    assert!(blocked);
+                    second_tx.send_replace(12);
+                    timeout(Duration::from_secs(1), read).await??;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exhausted_readers_wait_for_target_and_policy_but_not_unrelated_messages() -> Result<()>
+    {
+        let (calls, mut queue) = mpsc::channel(8);
+        let (a, first) = watch::channel(8);
+        let (b, second) = watch::channel(7);
+        let client = Client {
+            waits: (0..2).map(|_| metrics::Waits::default()).collect(),
+            paths: vec![],
+            readers: Arc::new(tokio::sync::Semaphore::new(0)),
+            hot_pages: vec![],
+            routes: (0..4096)
+                .map(|_| tokio::sync::RwLock::new(Some((0, 0))))
+                .collect(),
+            budget: pressure::Admission::new(2),
+            calls,
+            persisted: vec![first, second],
+        };
+        *client.routes[channel_partition(8)].write().await = Some((1, 0));
+        *client.routes[channel_partition(9)].write().await = None;
+        let _moving = client.routes[channel_partition(10)].write().await;
+        for (ids, applied, floor, required) in [
+            (vec![], 12, 7, 7),
+            (vec![], 12, 8, 8),
+            (vec![], 11, 7, 12),
+            (vec![7, 7], 12, 7, 7),
+            (vec![7], 12, 8, 8),
+            (vec![7], 11, 7, 12),
+            (vec![7, 8], 12, 7, 12),
+            (vec![7, 9], 12, 7, 12),
+            (vec![7, 10], 12, 7, 12),
+            (vec![7; 257], 12, 7, 12),
+        ] {
+            a.send_replace(8);
+            b.send_replace(7);
+            let read = async {
+                if ids.is_empty() {
+                    assert!(client.tail(7, u64::MAX).await?.is_none());
+                } else {
+                    assert!(client.batch_heads(&ids).await?.is_empty());
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            for pos in [
+                ReadPosition::new(9, 9, 0),
+                ReadPosition::new(12, applied, floor),
+            ] {
+                let (_, Call::Read(reply)) = queue.try_recv()? else {
+                    panic!("missing quorum read")
+                };
+                reply.send(pos).unwrap();
+            }
+            assert!(futures::poll!(&mut read).is_pending());
+            a.send_replace(9);
+            if required > 7 {
+                b.send_replace(required - 1);
+                assert!(futures::poll!(&mut read).is_pending());
+                b.send_replace(required);
+            }
+            timeout(Duration::from_secs(1), read).await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_heads_reuse_one_view_and_require_consistent_journal_indexes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+        let entries = [entry(1, 99), entry(2, 100)];
+        disk.save(
+            &entries,
+            Some(HardState {
+                term: 1,
+                commit: 2,
+                ..Default::default()
+            }),
+            &entries,
+            &BTreeMap::new(),
+        )?;
+        let (calls, mut queue) = mpsc::channel(4);
+        let (progress, rx) = watch::channel(1);
+        let client = Client {
+            waits: vec![metrics::Waits::default()],
+            paths: vec![path.clone()],
+            readers: Arc::new(tokio::sync::Semaphore::new(1)),
+            hot_pages: vec![Arc::new(HotPages::new(1))],
+            routes: vec![],
+            budget: pressure::Admission::new(1),
+            calls,
+            persisted: vec![rx],
+        };
+        let position = ReadPosition::new(2, 2, 0);
+        let drive = async {
+            let Some((0, Call::Read(reply))) = queue.recv().await else {
+                panic!("expected read")
+            };
+            reply.send(position).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(client.batch_heads(&[7, 8, 7]), drive)
+        })
+        .await?;
+        assert_eq!(result?, HashMap::from([(7, 100)]));
+        assert!(queue.try_recv().is_err());
+        assert_eq!(client.readers.available_permits(), 1);
+        let cache = &client.hot_pages[0];
+        cache.set_pressure(true);
+        let held = cache.reserve()?;
+        assert!(client
+            .read_pending_heads(&[7], &[position], &[1])
+            .await
+            .is_err());
+        assert_eq!(client.readers.available_permits(), 1);
+        drop(held);
+        assert_eq!(
+            client.read_pending_heads(&[7], &[position], &[1]).await?[&7],
+            100
+        );
+        assert_eq!(cache.usage().0, 0);
+        cache.set_pressure(false);
+        let handle = disk::view(&path)?;
+        handle
+            .write()
+            .unwrap()
+            .timeline
+            .get_mut(&7)
+            .unwrap()
+            .positions
+            .insert(101, 3);
+        assert!(client
+            .read_pending_heads(&[8, 7], &[position], &[1])
+            .await
+            .is_err());
+        handle
+            .write()
+            .unwrap()
+            .timeline
+            .get_mut(&7)
+            .unwrap()
+            .positions
+            .remove(&101);
+        handle.write().unwrap().log.state.read_floor = 2;
+        assert!(client
+            .read_pending_heads(&[7], &[position], &[1])
+            .await
+            .is_err());
+        // No stale or partial fallback, even when the apparent remaining
+        // suffix is only one entry and most requested IDs are absent.
+        let read = client.batch_heads(&[8, 7]);
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+        let (0, Call::Read(reply)) = queue.try_recv()? else {
+            panic!("expected read")
+        };
+        reply.send(ReadPosition::new(2, 2, 2)).unwrap();
+        assert!(futures::poll!(&mut read).is_pending());
+        progress.send_replace(2);
+        assert!(timeout(Duration::from_secs(1), read).await??.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn journal_requires_complete_applied_matching_index() -> Result<()> {
-        let file = tempfile::NamedTempFile::new()?;
-        let db = rusqlite::Connection::open(file.path())?;
-        db.execute_batch(
-            "CREATE TABLE state(id INTEGER PRIMARY KEY,applied INTEGER,read_floor INTEGER);
-            CREATE TABLE heads(channel INTEGER PRIMARY KEY,pts INTEGER); INSERT INTO heads VALUES(7,100);
-            CREATE TABLE head_versions(channel INTEGER PRIMARY KEY,epoch INTEGER);
-            INSERT INTO state VALUES(1,11,0);
-            CREATE TABLE log(idx INTEGER PRIMARY KEY,data BLOB);
-            CREATE TABLE timeline(channel INTEGER,pts INTEGER,idx INTEGER UNIQUE);
-            CREATE INDEX timeline_by_channel_index ON timeline(channel,idx,pts); INSERT INTO timeline VALUES(7,99,10),(7,100,11);",
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+        let entries = [entry(1, 100), entry(2, 101)];
+        disk.save(
+            &entries,
+            Some(HardState {
+                term: 1,
+                vote: 1,
+                commit: 2,
+            }),
+            &entries,
+            &BTreeMap::new(),
         )?;
-        for e in [entry(10, 99), entry(11, 100)] {
-            db.execute(
-                "INSERT INTO log VALUES(?,?)",
-                rusqlite::params![e.index, e.encode_to_vec()],
-            )?;
+        let read = || journal(path.clone(), 7, 0, 0, 2, 0);
+        assert_eq!(read()?.unwrap().1.len(), 2);
+        disk::view(&path)?
+            .write()
+            .unwrap()
+            .timeline
+            .get_mut(&7)
+            .unwrap()
+            .positions
+            .insert(100, 2);
+        assert!(read().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn receipt_does_not_hide_unprojected_message_or_clear_policy_fence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("raft.wal");
+        let open = || Disk::open(&path, "g/1", vec![1, 2, 3]);
+        let mut disk = open()?;
+        let receipt = |index, message| -> Result<Entry> {
+            Ok(Entry {
+                index,
+                term: 1,
+                data: serde_json::to_vec(&regional::Image::Delivered(
+                    privchat::repository::MessageDeliveryReceiptRecord {
+                        server_message_id: message,
+                        channel_id: 7,
+                        sender_id: 1,
+                        recipient_user_id: 2,
+                        ack_session_id: 10,
+                        delivered_at: 11,
+                    },
+                ))?,
+                ..Default::default()
+            })
+        };
+        let batch = [entry(1, 1), entry(2, 2), receipt(3, 1)?];
+        disk.save(
+            &batch,
+            Some(HardState {
+                term: 1,
+                commit: 3,
+                ..Default::default()
+            }),
+            &batch,
+            &BTreeMap::new(),
+        )?;
+        drop(disk);
+        let mut disk = open()?;
+        assert_eq!(disk.read_floor, 0);
+        let (target, page) = journal(path.clone(), 7, 0, 1, 3, 1)?.unwrap();
+        assert_eq!((target, page.len()), (2, 1));
+        // ReadIndex=2, but a first-delivery receipt applied at 3 before
+        // the read transaction began. PostgreSQL is still blocked at 1.
+        let (target, page) = journal(path.clone(), 7, 0, 1, 2, 1)?.unwrap();
+        assert_eq!((target, page.len()), (2, 1));
+        assert_eq!(page[0]["pts"], 2);
+        assert!(independent_suffix(
+            &path,
+            1,
+            2,
+            (7, true, 0),
+            2,
+            &mut { WRITE_CHECK_BYTES },
+            &mut vec![]
+        )
+        .is_err());
+
+        let (calls, mut queue) = mpsc::channel(4);
+        let (progress, rx) = watch::channel(1);
+        let client = Client {
+            waits: vec![metrics::Waits::default()],
+            paths: vec![path.clone()],
+            readers: Arc::new(tokio::sync::Semaphore::new(1)),
+            hot_pages: vec![Arc::new(HotPages::new(1))],
+            routes: (0..=channel_partition(7))
+                .map(|_| tokio::sync::RwLock::new(None))
+                .collect(),
+            budget: pressure::Admission::new(1),
+            calls,
+            persisted: vec![rx],
+        };
+        let pos = ReadPosition::new(2, 2, 0);
+        assert_eq!(
+            client.read_pending_heads(&[7, 8], &[pos], &[1]).await?,
+            HashMap::from([(7, 2)])
+        );
+        for after in [1, u64::MAX] {
+            let read = client.tail(7, after);
+            tokio::pin!(read);
+            assert!(futures::poll!(&mut read).is_pending());
+            let (0, Call::Read(tx)) = queue.try_recv()? else {
+                panic!("missing quorum read")
+            };
+            tx.send(pos).unwrap();
+            let tail = timeout(Duration::from_secs(1), read).await??.unwrap();
+            assert_eq!(tail.target, 2);
+            assert_eq!(tail.commits.len(), usize::from(after == 1));
         }
-        let read = |ch, epoch, end| journal(file.path().to_owned(), ch, epoch, 9, end, 0);
-        let (_, values) = read(7, 0, 11)?.unwrap();
-        assert_eq!(values[0]["pts"], 99);
-        assert_eq!(values[1]["pts"], 100);
-        assert!(read(8, 0, 11)?.is_none());
-        assert!(read(7, 1, 11).is_err());
-        assert!(read(7, 0, 12).is_err());
-        db.execute("UPDATE timeline SET pts=101 WHERE idx=11", [])?;
-        assert!(read(7, 0, 11).is_err());
-        db.execute(
-            "UPDATE log SET data=? WHERE idx=11",
-            [entry(11, 101).encode_to_vec()],
+        // Even a matching hot page cannot stand in for a locally
+        // unapplied quorum prefix at the time the read was issued.
+        let read = client.tail(7, 1);
+        tokio::pin!(read);
+        assert!(futures::poll!(&mut read).is_pending());
+        let (0, Call::Read(tx)) = queue.try_recv()? else {
+            panic!("missing quorum read")
+        };
+        tx.send(ReadPosition::new(2, 1, 0)).unwrap();
+        assert!(timeout(Duration::from_millis(40), &mut read).await.is_err());
+        progress.send_replace(2);
+        assert!(timeout(Duration::from_secs(1), read).await??.is_none());
+        let policy = Entry {
+            index: 4,
+            term: 1,
+            data: serde_json::to_vec(&regional::Image::Mute {
+                channel: 7,
+                user: 2,
+                until: Some(100),
+                ts: 1,
+            })?,
+            ..Default::default()
+        };
+        let batch = [policy, receipt(5, 2)?, entry(6, 3)];
+        disk.save(
+            &batch,
+            Some(HardState {
+                term: 1,
+                commit: 6,
+                ..Default::default()
+            }),
+            &batch,
+            &BTreeMap::new(),
         )?;
-        assert!(read(7, 0, 11).is_err());
-        db.execute("UPDATE heads SET pts=101", [])?;
-        assert!(read(7, 0, 11).is_err());
-        db.execute("DELETE FROM log WHERE idx=10", [])?;
-        assert!(read(7, 0, 11).is_err());
+        drop(disk);
+        assert_eq!(open()?.read_floor, 4);
+        assert!(journal(path.clone(), 7, 0, 1, 2, 1).is_err());
+        assert!(journal(path, 7, 0, 3, 6, 2).is_err());
         Ok(())
     }
 
     #[test]
     fn indexed_pages_reopen_and_fence_unprojected_policy() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("raft.sqlite");
+        let path = temp.path().join("raft.wal");
         let open = || Disk::open(&path, "g/1", vec![1, 2, 3]);
         let mut disk = open()?;
         let entries: Vec<_> = (1..=1040).map(|idx| entry(idx, idx as i64 + 100)).collect();
@@ -382,7 +1227,8 @@ pub(super) mod tests {
         };
         write(&mut disk, &[policy, entry(1042, 1141)])?;
         drop(disk);
-        let _disk = open()?;
+        let reopened = open()?;
+        assert_eq!(reopened.read_floor, 1041);
         assert!(journal(path.clone(), 7, 0, 1040, 1042, 1140).is_err());
         let (target, page) = journal(path.clone(), 7, 0, 1041, 1042, 1140)?.unwrap();
         assert_eq!((target, page.len()), (1141, 1));
@@ -390,28 +1236,31 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn upgrade_requires_projection_through_legacy_prefix() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("raft.sqlite");
+    fn rebuild_lost_timeline_excludes_unapplied_entries_and_rejects_bad_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("raft.wal");
         let open = || Disk::open(&path, "g/1", vec![1, 2, 3]);
-        let batch = [entry(1, 1)];
-        open()?.save(
-            &batch,
+        let entries = [entry(1, 21), entry(2, 22), entry(3, 23)];
+        let mut disk = open()?;
+        disk.save(
+            &entries,
             Some(HardState {
                 term: 1,
-                commit: 1,
+                commit: 2,
                 ..Default::default()
             }),
-            &batch,
+            &entries[..2],
             &BTreeMap::new(),
         )?;
-        rusqlite::Connection::open(&path)?.execute_batch(
-            "ALTER TABLE state DROP COLUMN read_floor;
-            DROP INDEX timeline_by_channel_index; PRAGMA user_version=2;",
-        )?;
-        let disk = open()?;
-        assert_eq!(disk.applied, 1);
-        assert!(journal(path.clone(), 7, 0, 0, 1, 0).is_err());
+        drop(disk);
+        let recovered = open()?;
+        let (pts, page) = journal(path.clone(), 7, 0, 0, 2, 0)?.unwrap();
+        assert_eq!((pts, page.len()), (22, 2));
+        drop(recovered);
+        let mut raw = std::fs::read(&path)?;
+        *raw.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, raw)?;
+        assert!(open().is_err());
         Ok(())
     }
 
@@ -508,7 +1357,7 @@ pub(super) mod tests {
         // The first page has been evicted. A missing index must cause an
         // error, not a full scan or a false empty result.
         drop(disk);
-        rusqlite::Connection::open(&path)?.execute_batch("DROP INDEX timeline_by_channel_index")?;
+
         assert!(read(0, 96, 0).is_err());
         let mut disk = open()?;
         assert_eq!(read(0, 96, 0)?.unwrap().1[0]["pts"], 1);
@@ -540,6 +1389,13 @@ pub(super) mod tests {
         assert_eq!(cursor, 96);
         assert!(read(48, 97, cursor)?.unwrap().1.is_empty());
         assert_eq!(cache.usage(), (0, Some(0)));
+        drop(disk);
+
+        assert!(read(48, 97, 48).is_err());
+        let recovered = open()?;
+        assert_eq!(recovered.floor(), 48);
+        let (head, first) = read(48, 97, 48)?.unwrap();
+        assert_eq!((head, first[0]["pts"].as_u64()), (96, Some(49)));
         Ok(())
     }
 

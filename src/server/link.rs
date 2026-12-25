@@ -15,19 +15,206 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Only for RPCs rejected before dispatch. Never send a synthetic success
+/// or copy database/consensus error text into the client response.
+fn unavailable_rpc(binding: &Option<Binding>) -> Result<Bytes> {
+    let payload = privchat_protocol::encode_message(&privchat_protocol::RpcResponse {
+        code: privchat_protocol::ErrorCode::ServiceUnavailable.code() as i32,
+        message: "Regional read barrier unavailable".into(),
+        data: None,
+    })?;
+    response(binding, payload.into())
+}
+
+#[test]
+fn unavailable_rpc_preserves_gate_binding_and_has_no_success_payload() -> Result<()> {
+    let binding = Binding {
+        generation: 7,
+        user: 12,
+        device: "device".into(),
+        epoch: 19,
+    };
+    for expected in [None, Some(binding)] {
+        let (actual, body) = split_response(unavailable_rpc(&expected)?)?;
+        assert_eq!(actual, expected);
+        let rpc = privchat_protocol::decode_message::<privchat_protocol::RpcResponse>(&body)?;
+        assert_eq!(rpc.code, 3);
+        assert!(rpc.data.is_none());
+    }
+    Ok(())
+}
+
+pub(super) struct Preflight {
+    backend: Arc<PrivchatSessionHandler>,
+    routes: Arc<Routes>,
+    link: SessionId,
+    origin: Origin,
+    retired: CancellationToken,
+}
+
+impl Preflight {
+    // Only run inside the admitted virtual session task. Revalidate the
+    // original target after the wait, including on successful reads.
+    pub(super) async fn check(
+        &self,
+        id: SessionId,
+        rpc: bool,
+        payload: &Bytes,
+    ) -> Result<Option<crate::regional::submit_view::View>, Bytes> {
+        tokio::select! {
+            biased;
+            _ = self.retired.cancelled() => Err(Bytes::new()),
+            result = self.check_live(id, rpc, payload) => result,
+        }
+    }
+
+    async fn check_live(
+        &self,
+        id: SessionId,
+        rpc: bool,
+        payload: &Bytes,
+    ) -> Result<Option<crate::regional::submit_view::View>, Bytes> {
+        use privchat_protocol::rpc::routes::sync;
+        let route = if rpc {
+            privchat_protocol::decode_message::<privchat_protocol::RpcRequest>(payload)
+                .ok()
+                .map(|r| r.route)
+        } else {
+            None
+        };
+        let barrier = match route.as_deref() {
+            Some(sync::SUBMIT) => {
+                crate::regional::submit_view::ingress(self.origin.binding.as_ref().map(|b| b.user))
+                    .await
+            }
+            Some(sync::GET_DIFFERENCE | sync::GET_CHANNEL_PTS | sync::BATCH_GET_CHANNEL_PTS) => {
+                Ok(None)
+            }
+            _ => crate::regional::barrier().await.map(|()| None),
+        };
+        let binding = self.backend.binding(id).await;
+        let current = match &binding {
+            Some(b) => self
+                .backend
+                .connection_manager
+                .get_connection_by_session(&id)
+                .await
+                .is_some_and(|c| c.user_id == b.user && c.device_id == b.device),
+            None => true,
+        };
+        if !current
+            || binding != self.origin.binding
+            || !self
+                .routes
+                .sessions
+                .get(&(self.link, self.origin.session))
+                .is_some_and(|v| *v == id)
+            || !self.routes.nodes.get(&self.link).is_some_and(|n| {
+                n.generation == self.origin.generation && n.last.elapsed().as_secs() < LEASE_SECS
+            })
+        {
+            return Err(Bytes::new());
+        }
+        barrier.map_err(|error| {
+            tracing::warn!(%error,"regional request refused before dispatch");
+            if rpc {
+                unavailable_rpc(&binding).unwrap_or_default()
+            } else {
+                Bytes::new()
+            }
+        })
+    }
+
+    pub(super) async fn close(&self, id: SessionId) {
+        self.backend
+            .connection_manager
+            .force_close_session(id)
+            .await;
+    }
+}
+
+// Only the link actor enqueues, including during its final disconnect.
+// Each queued ID replaces a live virtual session. Refuse new opens under
+// backlog, but always accept closes. Never retain payloads in this queue.
+const DRAIN_WORKERS: usize = 32;
+const DRAIN_BACKLOG: usize = 256;
+
+#[derive(Default)]
+struct DrainState {
+    workers: usize,
+    waiting: std::collections::VecDeque<SessionId>,
+}
+#[derive(Default)]
+struct Retirements {
+    tasks: TaskTracker,
+    state: Arc<std::sync::Mutex<DrainState>>,
+}
+impl Retirements {
+    fn overloaded(&self) -> bool {
+        self.state.lock().unwrap().waiting.len() >= DRAIN_BACKLOG
+    }
+    fn enqueue<F, Fut>(&self, id: SessionId, cleanup: F)
+    where
+        F: Fn(SessionId) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut state = self.state.lock().unwrap();
+        if state.workers == DRAIN_WORKERS {
+            state.waiting.push_back(id);
+            return;
+        }
+        state.workers += 1;
+        drop(state);
+        let queue = self.state.clone();
+        self.tasks.spawn(async move {
+            let mut current = id;
+            loop {
+                cleanup(current).await;
+                let mut state = queue.lock().unwrap();
+                match state.waiting.pop_front() {
+                    Some(id) => current = id,
+                    None => {
+                        state.workers -= 1;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    fn retire(&self, id: SessionId, backend: Arc<PrivchatSessionHandler>) {
+        self.enqueue(id, move |id| {
+            let backend = backend.clone();
+            async move { backend.on_disconnected(id, CloseReason::Normal).await }
+        });
+    }
+    async fn finish(self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
 
 struct Node {
     id: String,
     generation: u64,
     last: Instant,
+    retirements: Retirements,
 }
 #[derive(Default)]
 pub(super) struct Routes {
     nodes: DashMap<SessionId, Node>,
     owners: DashMap<String, SessionId>,
     sessions: DashMap<(SessionId, u64), SessionId>,
-    reverse: DashMap<SessionId, (SessionId, Origin)>,
+    reverse: DashMap<SessionId, (SessionId, Origin, CancellationToken)>,
     next: AtomicU64,
+}
+impl Routes {
+    fn retire(&self, id: SessionId) {
+        if let Some((_, (_, _, token))) = self.reverse.remove(&id) {
+            token.cancel();
+        }
+    }
 }
 fn dead() -> TransportError {
     TransportError::connection_error("Gate session unavailable", true)
@@ -53,7 +240,7 @@ impl GateDelivery {
         biz: u8,
         data: Bytes,
     ) -> Result<Bytes, TransportError> {
-        let (link, origin) = self
+        let (link, origin, _) = self
             .routes
             .as_ref()
             .unwrap()
@@ -178,7 +365,11 @@ impl Ingress {
     }
     async fn disconnect(&self, link: SessionId, session: u64) {
         if let Some((_, id)) = self.routes.sessions.remove(&(link, session)) {
-            self.routes.reverse.remove(&id);
+            self.routes.retire(id);
+            if let Some(node) = self.routes.nodes.get(&link) {
+                node.retirements.retire(id, self.backend.clone());
+                return;
+            }
             self.backend.on_disconnected(id, CloseReason::Normal).await;
         }
     }
@@ -210,6 +401,7 @@ impl Ingress {
                     id: reg.gate,
                     generation,
                     last: Instant::now(),
+                    retirements: Retirements::default(),
                 },
             );
             r.respond(serde_json::to_vec(&Lease {
@@ -252,9 +444,20 @@ impl Ingress {
                 o.binding.is_none() && !self.routes.sessions.contains_key(&key),
                 "duplicate open"
             );
+            if self
+                .routes
+                .nodes
+                .get(&link)
+                .is_none_or(|node| node.retirements.overloaded())
+            {
+                r.respond(Bytes::new()).await?;
+                return Ok(());
+            }
             let id = SessionId::new(self.routes.next.fetch_add(1, Ordering::Relaxed) + 1);
             self.routes.sessions.insert(key, id);
-            self.routes.reverse.insert(id, (link, o.clone()));
+            self.routes
+                .reverse
+                .insert(id, (link, o.clone(), CancellationToken::new()));
             let mut info = ConnectionInfo::default();
             info.peer_addr = o.peer;
             info.session_id = id;
@@ -282,7 +485,7 @@ impl Ingress {
             }
             return Ok(());
         };
-        let (_, mut expected) = self
+        let (_, mut expected, retired) = self
             .routes
             .reverse
             .get(&id)
@@ -315,22 +518,19 @@ impl Ingress {
                 info.peer_addr = o.peer;
             }
         }
-        // The session binding above still applies to heartbeats. A Pong only
-        // reports liveness, never a business read position or a write ACK.
-        // These exact routes establish their own quorum view before authorization.
-        let own_view = crate::regional::enabled()
-            && p.biz_type() == super::MessageType::RpcRequest as u8
-            && privchat_protocol::decode_message::<privchat_protocol::RpcRequest>(p.payload())
-                .is_ok_and(|request| {
-                    request.route == privchat_protocol::rpc::routes::sync::GET_DIFFERENCE
-                        || request.route == privchat_protocol::rpc::routes::sync::GET_CHANNEL_PTS
-                        || request.route == privchat_protocol::rpc::routes::sync::BATCH_GET_CHANNEL_PTS
-                });
-        if !own_view && p.biz_type() != super::MessageType::PingRequest as u8 {
-            crate::regional::barrier().await?;
-        }
+        // SessionActor awaits this callback serially for every multiplexed
+        // client. Never wait for quorum or SQL here, including on overload.
+        let preflight = (crate::regional::enabled()
+            && p.biz_type() != super::MessageType::PingRequest as u8)
+            .then(|| Preflight {
+                backend: self.backend.clone(),
+                routes: self.routes.clone(),
+                link,
+                origin: o,
+                retired,
+            });
         self.backend
-            .handle_inbound(id, p.biz_type(), p.payload().clone(), reply)
+            .handle_inbound(id, p.biz_type(), p.payload().clone(), reply, preflight)
             .await;
         Ok(())
     }
@@ -365,22 +565,85 @@ impl SessionHandler for Ingress {
                 .filter(|s| s.key().0 == link)
                 .map(|s| s.key().1)
                 .collect();
-            use futures::StreamExt;
             // Remove all targets before draining callbacks. A dead Gate must not
             // serialize N client disconnects behind one slow presence update.
             let retired: Vec<_> = ids
                 .into_iter()
                 .filter_map(|sid| {
                     let (_, id) = self.routes.sessions.remove(&(link, sid))?;
-                    self.routes.reverse.remove(&id);
+                    self.routes.retire(id);
                     Some(id)
                 })
                 .collect();
-            futures::stream::iter(retired)
-                .for_each_concurrent(32, |id| {
-                    self.backend.on_disconnected(id, CloseReason::Normal)
-                })
-                .await;
+            for id in retired {
+                n.retirements.retire(id, self.backend.clone());
+            }
+            n.retirements.finish().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blocked_closes_are_bounded_and_shutdown_joins_all_callbacks() {
+        let drains = Retirements::default();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let total = DRAIN_WORKERS + DRAIN_BACKLOG + 7;
+        for n in 1..=total {
+            let gate = release.clone();
+            let done = seen.clone();
+            drains.enqueue(SessionId::new(n as u64), move |id| {
+                let gate = gate.clone();
+                let done = done.clone();
+                async move {
+                    gate.acquire().await.unwrap().forget();
+                    assert!(done.lock().unwrap().insert(id.as_u64()));
+                }
+            });
+        }
+        assert!(drains.overloaded());
+        assert_eq!(drains.tasks.len(), DRAIN_WORKERS);
+        let mut finish = Box::pin(drains.finish());
+        assert!(futures::poll!(&mut finish).is_pending());
+        release.add_permits(total);
+        tokio::time::timeout(Duration::from_secs(3), finish)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), total);
+    }
+
+    #[tokio::test]
+    async fn retirement_cancels_only_the_original_virtual_session() {
+        let routes = Routes::default();
+        let link = SessionId::new(1);
+        let old = SessionId::new(2);
+        let current = SessionId::new(3);
+        let origin = Origin {
+            gate: "test".into(),
+            generation: 1,
+            session: 42,
+            client: "127.0.0.1:1".parse().unwrap(),
+            peer: "127.0.0.1:1".parse().unwrap(),
+            transport: 1,
+            source: 1,
+            binding: None,
+        };
+        let token = CancellationToken::new();
+        let replacement = CancellationToken::new();
+        routes
+            .reverse
+            .insert(old, (link, origin.clone(), token.clone()));
+        routes
+            .reverse
+            .insert(current, (link, origin, replacement.clone()));
+        routes.retire(old);
+        routes.retire(old);
+        assert!(token.is_cancelled());
+        assert!(!replacement.is_cancelled());
+        assert!(routes.reverse.contains_key(&current));
     }
 }

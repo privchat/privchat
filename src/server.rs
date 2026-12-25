@@ -1775,13 +1775,25 @@ impl ChatServer {
 
     /// 运行服务器主循环
     pub async fn run(&self) -> Result<(), ServerError> {
-        self.run_role(None).await
+        self.run_role(None, Vec::new()).await
     }
 
     pub async fn run_msg(
         &self,
         bind: String,
         keys: std::collections::HashMap<String, String>,
+    ) -> Result<(), ServerError> {
+        self.run_msg_with_endpoints(bind, keys, Vec::new()).await
+    }
+
+    /// A Gate may bootstrap from one reachable coordinator and subsequently
+    /// discover its peers. The list contains Msg endpoints only, never Raft
+    /// addresses or trust material. Operators may override it for NAT.
+    pub async fn run_msg_with_endpoints(
+        &self,
+        bind: String,
+        keys: std::collections::HashMap<String, String>,
+        endpoints: Vec<String>,
     ) -> Result<(), ServerError> {
         if keys.is_empty()
             || keys
@@ -1797,12 +1809,13 @@ impl ChatServer {
         if crate::regional::enabled() {
             Self::ensure_system_user(&self.user_repository, self.database.pool()).await?;
         }
-        self.run_role(Some((bind, keys))).await
+        self.run_role(Some((bind, keys)), endpoints).await
     }
 
     async fn run_role(
         &self,
         remote: Option<(String, std::collections::HashMap<String, String>)>,
+        advertised: Vec<String>,
     ) -> Result<(), ServerError> {
         info!("🚀 启动聊天服务器主循环...");
 
@@ -1843,15 +1856,19 @@ impl ChatServer {
                 .key_pem(key);
             let routes = Arc::new(link::Routes::default());
             let keys_count = keys.len().saturating_mul(2) + 16;
-            let endpoints = std::env::var("PRIVCHAT_MSG_ADVERTISE")
-                .ok()
-                .into_iter()
-                .flat_map(|s| {
-                    s.split(',')
-                        .map(|v| v.trim().to_string())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let endpoints = match std::env::var("PRIVCHAT_MSG_ADVERTISE") {
+                Ok(value) => value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                Err(std::env::VarError::NotPresent) => advertised,
+                Err(_) => return Err(ServerError::Internal("invalid Msg advertisement".into())),
+            };
+            if endpoints.len() > 32 {
+                return Err(ServerError::Internal("too many Msg endpoints".into()));
+            }
             let ingress = Arc::new(link::Ingress {
                 backend,
                 endpoints,
@@ -2676,6 +2693,7 @@ impl PrivchatSessionHandler {
         biz_type: u8,
         msg_data: bytes::Bytes,
         responder: Option<msgtrans::Responder>,
+        preflight: Option<link::Preflight>,
     ) {
         let Some(connection) = self.peers.get(&session_id).map(|x| x.clone()) else {
             return;
@@ -2770,6 +2788,23 @@ impl PrivchatSessionHandler {
             Ok(permit) => {
                 self.session_tasks.spawn(session_id, async move {
                     let _permit = permit;
+                    let submit_view = if let Some(check) = preflight {
+                        match check.check(session_id, matches!(msg_type, MessageType::RpcRequest), &msg_data).await {
+                            Ok(view) => view,
+                            Err(body) => {
+                                if let Some(r) = responder {
+                                    if let Err(e) = r.respond(body).await {
+                                        debug!(error=%e, "regional refusal response expired");
+                                    }
+                                } else {
+                                    check.close(session_id).await;
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let mut request_context = crate::context::RequestContext::new(
                         session_id,
                         msg_data,
@@ -2785,7 +2820,8 @@ impl PrivchatSessionHandler {
                             .with_device_id(info.device_id);
                     }
 
-                    match message_dispatcher.dispatch(msg_type, request_context).await {
+                    let dispatch = message_dispatcher.dispatch(msg_type, request_context);
+                    match crate::regional::submit_view::dispatch(submit_view, dispatch).await {
                         Ok(Some(response)) => {
                             if let Some(responder) = responder {
                                 // msgtrans 2.0 写入确认语义：respond() 返回后
@@ -2930,6 +2966,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             packet.biz_type(),
             packet.payload().clone(),
             None,
+            None,
         )
         .await;
     }
@@ -2947,6 +2984,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             request.biz_type(),
             request.payload().clone(),
             Some(responder),
+            None,
         )
         .await;
     }

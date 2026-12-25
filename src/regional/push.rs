@@ -163,7 +163,7 @@ pub(crate) struct Write {
     pub(crate) tx: Transaction<'static, Postgres>,
     user: i64,
     device: Option<(String, Option<Stamp>)>,
-    guard: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+    guard: Option<super::OrderGuard>,
 }
 impl Write {
     pub(crate) async fn begin(

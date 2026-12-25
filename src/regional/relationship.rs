@@ -139,7 +139,7 @@ pub(crate) struct PairWrite {
     before: Option<State>,
     previous: Option<assistant::Direct>,
     assistant: Option<assistant::Binding>,
-    _order: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+    _order: Option<super::OrderGuard>,
 }
 impl PairWrite {
     pub(crate) async fn begin(pool: &PgPool, a: u64, b: u64) -> ServiceResult<Self> {

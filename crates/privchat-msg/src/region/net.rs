@@ -108,18 +108,49 @@ pub(super) enum Idle {
         term: u64,
         leader: u64,
         pending_end: Option<u64>,
+        read_ceiling: Option<u64>,
     },
     ShardLeader {
         coordinator: u64,
     },
 }
 impl Idle {
+    pub(super) fn accepts_read(self, msg: &Message) -> bool {
+        if msg.reject {
+            return false;
+        }
+        match self {
+            Self::Follower {
+                term,
+                leader,
+                read_ceiling: Some(applied),
+                ..
+            } => {
+                msg.get_msg_type() == MsgHeartbeat
+                    && msg.term == term
+                    && msg.from == leader
+                    && !msg.context.is_empty()
+                    && msg.entries.is_empty()
+                    && msg.commit <= applied
+            }
+            Self::ShardLeader { coordinator } => {
+                msg.get_msg_type() == MsgReadIndex
+                    && msg.term == 0
+                    && msg.from == coordinator
+                    && msg.entries.len() == 1
+                    && !msg.entries[0].data.is_empty()
+            }
+            _ => false,
+        }
+    }
+
     fn accepts(self, msg: &Message) -> bool {
         match self {
             Self::Follower {
                 term,
                 leader,
                 pending_end,
+                ..
             } => {
                 // A commit-only append can unblock an already durable prefix.
                 // Exclude probes and stale or speculative positions. RawNode
@@ -143,6 +174,22 @@ impl Idle {
             }
         }
     }
+}
+
+// A batch only contains distinct non-coordinator groups. Even a higher
+// term in a heartbeat can only change that shard's own RawNode. Never
+// fold elections, membership management or forwarded writes into a batch.
+pub(super) fn batchable(group: usize, msg: &Message) -> bool {
+    group != 0
+        && matches!(
+            msg.get_msg_type(),
+            MsgAppend
+                | MsgAppendResponse
+                | MsgReadIndex
+                | MsgReadIndexResp
+                | MsgHeartbeat
+                | MsgHeartbeatResponse
+        )
 }
 
 pub(super) struct Inbox {
@@ -185,30 +232,77 @@ impl Inbox {
     // Only take data for an idle group. Proposal tickets, authority and
     // backpressure are still checked by receive_shard. Never bypass FIFO. A
     // cancelled receive must leave both the message and its permits intact.
-    pub(super) async fn idle_frame(&mut self, eligible: &[Option<Idle>; 16]) -> Option<Inbound> {
+    pub(super) async fn idle_frame(
+        &mut self,
+        eligible: &[Option<Idle>; 16],
+        reads: u64,
+        accepts_reply: impl Fn(usize, &Message) -> bool,
+    ) -> Option<Inbound> {
+        let [control, log, _] = &mut self.lanes;
         let next = match self.pending[LOG].take() {
             Some(frame) => frame,
-            None => self.lanes[LOG].recv().await?,
+            None => tokio::select! {
+                biased;
+                frame=log.recv()=>frame?,
+                frame=control.recv(),if self.pending[CONTROL].is_none()=>{
+                    let frame=frame?;
+                    let group=frame.0;
+                    if reads & (1 << group)==0 &&
+                        ((group!=0 && eligible[group].is_some_and(|idle|idle.accepts_read(&frame.1)))
+                        || accepts_reply(group, &frame.1)) {
+                        return Some(frame);
+                    }
+                    // Keep the original lane's permit across cancellation.
+                    // An unrelated control frame cannot stall eligible appends.
+                    self.pending[CONTROL]=Some(frame);
+                    log.recv().await?
+                }
+            },
         };
-        let msg = &next.1;
-        if eligible[next.0].is_some_and(|idle| idle.accepts(msg)) {
+        if eligible[next.0].is_some_and(|idle| idle.accepts(&next.1)) {
             return Some(next);
         }
         self.pending[LOG] = Some(next);
         None
     }
 
-    // Only drain an already queued prefix of independent replication traffic.
+    // Inspect exactly the head, including any lookahead parked by idle_frame.
+    // Cancellation before recv completes consumes neither a frame nor a permit.
+    pub(super) async fn completed_control(
+        &mut self,
+        slow_after: tokio::time::Instant,
+        append: impl FnOnce(usize, &Message) -> bool,
+        read: impl Fn(usize, &Message) -> bool,
+    ) -> Option<Inbound> {
+        if self.pending[CONTROL].is_none() {
+            self.pending[CONTROL] = self.lanes[CONTROL].recv().await;
+        }
+        let (group, msg, _) = self.pending[CONTROL].as_ref()?;
+        if msg.reject {
+            return None;
+        }
+        match msg.get_msg_type() {
+            MsgAppendResponse if append(*group, msg) => {
+                // Keep the head and its permit parked if a worker finishes
+                // before the slow-disk deadline. Do not delay read replies.
+                if tokio::time::Instant::now() < slow_after {
+                    tokio::time::sleep_until(slow_after).await;
+                }
+            }
+            MsgReadIndexResp | MsgHeartbeatResponse | MsgHeartbeat if read(*group, msg) => (),
+            _ => return None,
+        }
+        self.pending[CONTROL].take()
+    }
+
+    // Only drain an already queued prefix of independent shard traffic.
     // Never wait to form a batch or pass an earlier frame in the same lane.
-    pub(super) fn next_replication(&mut self, class: usize, seen: u64) -> Option<Inbound> {
+    pub(super) fn next_independent(&mut self, class: usize, seen: u64) -> Option<Inbound> {
         if self.pending[class].is_some() || seen.count_ones() >= 4 {
             return None;
         }
         let next = self.lanes[class].try_recv().ok()?;
-        if next.0 == 0
-            || seen & (1 << next.0) != 0
-            || !matches!(next.1.get_msg_type(), MsgAppend | MsgAppendResponse)
-        {
+        if !batchable(next.0, &next.1) || seen & (1 << next.0) != 0 {
             self.pending[class] = Some(next);
             return None;
         }
@@ -491,7 +585,7 @@ async fn lookahead_preserves_lane_order_and_reservations() {
             actual.push(m.index);
             if group != 0 {
                 seen |= 1 << group;
-                frame = rx.next_replication(LOG, seen);
+                frame = rx.next_independent(LOG, seen);
             }
         }
         assert_eq!(actual, expected);
@@ -508,6 +602,7 @@ async fn overlapping_append_requires_exact_idle_follower_binding() {
         term: 5,
         leader: 3,
         pending_end: Some(9),
+        read_ceiling: None,
     });
     for (group, term, from, kind, data) in [
         (0, 5, 3, MsgAppend, true),
@@ -527,7 +622,7 @@ async fn overlapping_append_requires_exact_idle_follower_binding() {
         }
         let permit = budget.reserve(group, 0, LOG, 1).unwrap();
         tx[LOG].try_send((group, m.clone(), permit)).unwrap();
-        assert!(rx.idle_frame(&eligible).await.is_none());
+        assert!(rx.idle_frame(&eligible, 0, |_, _| false).await.is_none());
         assert_eq!(budget.total[LOG].available_permits(), BYTES[LOG] - 1);
         assert_eq!(rx.recv().await.unwrap().1, m);
     }
@@ -548,6 +643,7 @@ fn commit_only_overlap_requires_exact_pending_end() {
             term: 5,
             leader: 3,
             pending_end: end,
+            read_ceiling: None,
         };
         let mut m = Message {
             term: 5,
@@ -591,4 +687,178 @@ fn overlapping_forward_excludes_control_frames_and_foreign_coordinators() {
     msg.term = 0;
     msg.entries.push(Default::default());
     assert!(!idle.accepts(&msg));
+}
+
+#[tokio::test]
+async fn quorum_lookahead_stops_at_elections_coordinator_and_repeat_groups() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(8, None::<std::iter::Empty<u64>>);
+    let input = [
+        (1, MsgReadIndex),
+        (2, MsgHeartbeatResponse),
+        (3, MsgRequestVote),
+        (4, MsgReadIndexResp),
+        (0, MsgHeartbeat),
+        (2, MsgHeartbeat),
+        (2, MsgAppendResponse),
+        (1, MsgHeartbeatResponse),
+        (3, MsgReadIndex),
+        (4, MsgHeartbeat),
+        (5, MsgHeartbeat),
+    ];
+    for (group, kind) in input {
+        let mut msg = Message::default();
+        msg.set_msg_type(kind);
+        assert_eq!(lane(&msg), CONTROL);
+        let permit = budget.reserve(group, 0, CONTROL, 1).unwrap();
+        tx[CONTROL].try_send((group, msg, permit)).unwrap();
+    }
+    let mut expected = input.into_iter();
+    for count in [2, 1, 1, 1, 1, 4, 1] {
+        let mut seen = 0;
+        let mut frame = rx.recv().await;
+        let mut got = 0;
+        while let Some((group, msg, _permit)) = frame.take() {
+            assert_eq!(Some((group, msg.get_msg_type())), expected.next());
+            got += 1;
+            if batchable(group, &msg) {
+                seen |= 1 << group;
+                frame = rx.next_independent(CONTROL, seen);
+            }
+        }
+        assert_eq!(got, count);
+    }
+    assert!(expected.next().is_none());
+    assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
+}
+
+#[tokio::test]
+async fn idle_read_never_passes_a_term_change_or_advances_commit() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(3, None::<std::iter::Empty<u64>>);
+    let mut eligible = [None; 16];
+    let idle = Idle::Follower {
+        term: 5,
+        leader: 2,
+        read_ceiling: Some(8),
+        pending_end: None,
+    };
+    eligible[1] = Some(idle);
+    let mut heartbeat = Message {
+        term: 5,
+        from: 2,
+        commit: 8,
+        context: vec![1],
+        ..Default::default()
+    };
+    heartbeat.set_msg_type(MsgHeartbeat);
+    assert!(idle.accepts_read(&heartbeat));
+    for (term, from, commit) in [(4, 2, 8), (6, 2, 8), (5, 3, 8), (5, 2, 9)] {
+        let bad = Message {
+            term,
+            from,
+            commit,
+            ..heartbeat.clone()
+        };
+        assert!(!idle.accepts_read(&bad));
+        for msg in [bad.clone(), heartbeat.clone()] {
+            tx[CONTROL]
+                .try_send((1, msg, budget.reserve(1, 0, CONTROL, 1).unwrap()))
+                .unwrap();
+        }
+        assert!(tokio::time::timeout(
+            Duration::from_millis(5),
+            rx.idle_frame(&eligible, 0, |_, _| false)
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            budget.total[CONTROL].available_permits(),
+            BYTES[CONTROL] - 2
+        );
+        assert_eq!(rx.recv().await.unwrap().1, bad);
+        assert_eq!(
+            rx.idle_frame(&eligible, 0, |_, _| false).await.unwrap().1,
+            heartbeat
+        );
+    }
+    assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
+}
+
+#[tokio::test]
+async fn completed_append_never_skips_a_control_frame() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(2, None::<std::iter::Empty<u64>>);
+    for (kind, reject) in [
+        (MsgRequestVote, false),
+        (MsgAppendResponse, true),
+        (MsgAppendResponse, false),
+    ] {
+        let mut msg = Message {
+            reject,
+            ..Default::default()
+        };
+        msg.set_msg_type(kind);
+        let permit = budget.reserve(1, 0, CONTROL, 1).unwrap();
+        tx[CONTROL].try_send((1, msg, permit)).unwrap();
+    }
+    for kind in [MsgRequestVote, MsgAppendResponse] {
+        assert!(rx
+            .completed_control(tokio::time::Instant::now(), |_, _| true, |_, _| false)
+            .await
+            .is_none());
+        assert_eq!(rx.recv().await.unwrap().1.get_msg_type(), kind);
+    }
+    assert!(rx
+        .completed_control(tokio::time::Instant::now(), |_, _| false, |_, _| false)
+        .await
+        .is_none());
+    assert_eq!(
+        budget.total[CONTROL].available_permits(),
+        BYTES[CONTROL] - 1
+    );
+    assert!(rx
+        .completed_control(tokio::time::Instant::now(), |_, _| true, |_, _| false)
+        .await
+        .is_some());
+    assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
+}
+
+#[tokio::test]
+async fn slow_append_retains_control_head_until_cancelled_then_read_can_finish() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(2, None::<std::iter::Empty<u64>>);
+    for kind in [MsgAppendResponse, MsgReadIndexResp, MsgHeartbeatResponse] {
+        let mut msg = Message::default();
+        msg.set_msg_type(kind);
+        let permit = budget.reserve(1, 0, CONTROL, 1).unwrap();
+        tx[CONTROL].try_send((1, msg, permit)).unwrap();
+    }
+    let late = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(10),
+        rx.completed_control(late, |_, _| true, |_, _| true)
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        budget.total[CONTROL].available_permits(),
+        BYTES[CONTROL] - 3
+    );
+    assert_eq!(rx.recv().await.unwrap().1.get_msg_type(), MsgAppendResponse);
+    for kind in [MsgReadIndexResp, MsgHeartbeatResponse] {
+        assert!(rx
+            .completed_control(late, |_, _| true, |_, _| false)
+            .await
+            .is_none());
+        let (_, msg, _) = tokio::time::timeout(
+            Duration::from_secs(1),
+            rx.completed_control(late, |_, _| false, |_, _| true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(msg.get_msg_type(), kind);
+    }
+    assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
 }

@@ -1,3 +1,5 @@
+mod dial;
+mod discovery;
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -19,6 +21,7 @@ use tokio::{
 struct Config {
     node_id: String,
     seeds: Vec<String>,
+    discovery_dir: Option<std::path::PathBuf>,
     pins: Vec<String>,
     cert: String,
     key: String,
@@ -33,6 +36,7 @@ struct Link {
 }
 struct RemoteMsgBackend {
     id: String,
+    discovery: discovery::Writer,
     server: OnceLock<Weak<TransportServer>>,
     link: RwLock<Option<Arc<Link>>>,
     sessions: DashMap<SessionId, (Origin, ConnectionInfo)>,
@@ -116,43 +120,20 @@ impl RemoteMsgBackend {
     }
     async fn run_link(
         self: &Arc<Self>,
-        seed: &str,
+        candidates: Vec<String>,
         cfg: &Config,
         secret: &str,
         discovered: &mut Vec<String>,
     ) -> Result<()> {
-        let address = tokio::net::lookup_host(seed)
-            .await?
-            .next()
-            .context("empty seed")?;
-        let proto = TcpClientConfig::new(&address.to_string())?
-            .spki_pins(cfg.pins.clone())
-            .server_name("privchat-msg")
-            .connect_timeout(Duration::from_secs(4));
-        let mut client = TransportClientBuilder::new()
-            .protocol(proto)
-            .build()
-            .await?;
-        timeout(Duration::from_secs(6), client.connect()).await??;
-        let mut events = client.events().await?;
-        let reg = Registration {
-            gate: self.id.clone(),
-            secret: secret.to_owned(),
-        };
-        let answer = client
-            .request_with_options(serde_json::to_vec(&reg)?.into(), control(REGISTER))
-            .await?;
-        let lease: Lease = serde_json::from_slice(&answer).context("Msg rejected registration")?;
+        let (seed, client, mut events, lease) = dial::open(candidates, cfg, secret).await?;
         let generation = lease.generation;
-        ensure!(
-            generation > 0 && lease.endpoints.len() <= 32,
-            "invalid lease"
-        );
         *discovered = lease.endpoints;
+        self.discovery.refresh(cfg, discovered);
         let link = Arc::new(Link { client, generation });
         *self.link.write().await = Some(link.clone());
         eprintln!("Gate {} registered at {seed}", self.id);
         let renewal = async {
+            let mut refreshed = tokio::time::Instant::now();
             loop {
                 sleep(Duration::from_secs(LEASE_SECS / 3)).await;
                 let ok = link
@@ -160,6 +141,10 @@ impl RemoteMsgBackend {
                     .request_with_options(Bytes::new(), control(HEARTBEAT))
                     .await?;
                 ensure!(ok.as_ref() == b"ok", "lease lost");
+                if refreshed.elapsed() >= Duration::from_secs(6 * 3600) {
+                    self.discovery.refresh(cfg, discovered);
+                    refreshed = tokio::time::Instant::now();
+                }
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())
@@ -316,6 +301,7 @@ async fn main() -> Result<()> {
     ensure!(secret.len() >= 32, "gate secret too short");
     let gate = Arc::new(RemoteMsgBackend {
         id: cfg.node_id.clone(),
+        discovery: discovery::Writer::new(&cfg),
         server: OnceLock::new(),
         link: RwLock::new(None),
         sessions: DashMap::new(),
@@ -349,23 +335,30 @@ async fn main() -> Result<()> {
         });
     }
     let connect = async {
-        let mut discovered = Vec::new();
+        let mut discovered = discovery::load(&cfg);
+        let mut cold = true;
         let mut backoff = 250;
         loop {
-            let mut candidates = discovered.clone();
-            for seed in &cfg.seeds {
+            let mut candidates = Vec::new();
+            let (first, second) = if cold {
+                (&cfg.seeds, &discovered)
+            } else {
+                (&discovered, &cfg.seeds)
+            };
+            for seed in first.iter().chain(second) {
                 if !candidates.contains(seed) {
                     candidates.push(seed.clone());
                 }
             }
-            for seed in candidates {
-                match gate.run_link(&seed, &cfg, &secret, &mut discovered).await {
-                    Ok(()) => {
-                        backoff = 250;
-                        break;
-                    }
-                    Err(e) => eprintln!("Msg unavailable at {seed}: {e}"),
+            match gate
+                .run_link(candidates, &cfg, &secret, &mut discovered)
+                .await
+            {
+                Ok(()) => {
+                    cold = false;
+                    backoff = 250;
                 }
+                Err(e) => eprintln!("Gate reconnect: {e}"),
             }
             let jitter = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

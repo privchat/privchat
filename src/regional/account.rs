@@ -112,7 +112,7 @@ impl Account {
 pub(crate) struct Write {
     pub(crate) tx: Transaction<'static, Postgres>,
     original: Option<Row>,
-    _guard: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+    _guard: Option<super::OrderGuard>,
 }
 impl Write {
     pub(crate) async fn begin(pool: &PgPool, user: Option<i64>) -> Result<Self> {

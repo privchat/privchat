@@ -1,8 +1,8 @@
 """Isolated SDK smoke. No application credentials or existing databases used."""
-import sqlite3
+from raft_wal import Journal, fields as wal_fields
 import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 
 parser = argparse.ArgumentParser()
 parser.add_argument("mode", choices=["monolith", "multi"])
@@ -17,12 +17,17 @@ parser.add_argument("--groups", type=int, default=1, choices=range(1,9))
 parser.add_argument("--group-rounds",type=int,help="consecutive batches of 100 messages per group (default 10)")
 parser.add_argument("--accounts-binary",type=Path,help="local SDK accounts executable for group and soak comparisons")
 parser.add_argument("--seconds", type=int, default=86400)
+parser.add_argument("--single-seed", action="store_true", help="bootstrap Gates only from the initial Raft coordinator")
 parser.add_argument("--raft-groups",type=int,choices=[1,2,4,8,16],default=1)
 parser.add_argument("--spread-burst", action="store_true", help="require four distinct initial Raft groups for the four SDK senders")
+parser.add_argument("--pg-outage",action="store_true",help="crash and restart isolated PostgreSQL after checkpoint during archive stall")
 parser.add_argument("--archive-stall",action="store_true",help="make archive storage available only during a stalled projection")
 parser.add_argument("--archive-restore",action="store_true")
+parser.add_argument("--replacement-load",action="store_true",
+                    help="exercise WAL appends on a new voter before restarting the cluster")
 parser.add_argument("--replace-leader", action="store_true")
 parser.add_argument("--replace-voter", action="store_true")
+parser.add_argument("--rolling-journal",action="store_true")
 parser.add_argument("--restart-all", action="store_true")
 parser.add_argument("--membership-client",type=Path)
 fault=parser.add_mutually_exclusive_group()
@@ -39,6 +44,8 @@ parser.add_argument("--quorum-loss", action="store_true")
 parser.add_argument("--raft", action="store_true")
 parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
 args = parser.parse_args()
+args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
+                          and os.getenv("PRIVCHAT_BURST_TRACE")=="1" else None)
 if args.projector_exit or args.cursor_fence:
     if (bool(args.partition_fixture)!=args.projector_exit or args.raft_groups!=2 or args.membership_client or args.replace_leader
             or args.replace_voter or args.restart or args.acceptance or args.pg_failover or args.capacity
@@ -52,8 +59,21 @@ elif args.partition_fixture and (not args.membership_client or args.raft_groups!
 if args.archive_restore and args.acceptance!="migrate": parser.error("archive restore requires --acceptance migrate")
 if args.replace_leader: args.replace_voter=True
 if args.raft_release or args.raft_groups>1 or args.replace_voter: args.raft = True
+if args.rolling_journal and (not __debug__ or args.mode!="multi" or args.transport!="tcp"
+        or not args.raft_release or args.raft_groups!=4 or args.pg_failover or args.restart or args.restart_all
+        or args.quorum_loss or args.membership_client or args.capacity or args.acceptance or args.shard_failover
+        or args.projector_exit or args.cursor_fence or args.db_tests or args.proxy or args.replace_voter or args.partition_fixture):
+    parser.error("rolling WAL restart requires isolated multi TCP --raft-release --raft-groups 4")
+if args.single_seed and (not args.raft or args.acceptance!="interrupt" or args.archive_stall or args.projection_timeout):
+    parser.error("--single-seed requires Raft interrupt with coordinator replacement")
+if args.pg_outage and (not args.archive_stall or args.pg_failover):
+    parser.error("--pg-outage requires --archive-stall without --pg-failover")
 if args.archive_stall and (not args.raft or args.raft_groups!=1 or args.acceptance!="interrupt"):
     parser.error("--archive-stall requires --raft --acceptance interrupt and a single group")
+if args.replacement_load and (not __debug__ or not args.replace_voter or not args.raft_release
+        or args.raft_groups!=2 or args.transport!="tcp" or args.partition_fixture or args.proxy
+        ):
+    parser.error("--replacement-load requires two-group TCP release voter replacement")
 if args.replace_voter:
     if args.acceptance or args.pg_failover or args.restart or args.quorum_loss:
         parser.error("replace-voter is an isolated recovery scenario")
@@ -96,8 +116,10 @@ if args.spread_burst and (args.raft_groups != 4 or args.acceptance not in ("burs
     parser.error("--spread-burst requires four groups and burst or migrate")
 if args.acceptance:
     if args.acceptance=="migrate" and args.raft_groups<2: parser.error("migration requires multiple groups")
-    if not __debug__ or args.transport != "tcp" or args.proxy or args.restart:
-        parser.error("acceptance requires direct TCP and enabled assertions")
+    shared_quic = (args.transport == "quic" and args.mode == "multi" and args.raft
+                   and args.acceptance == "interrupt" and not args.archive_stall and not args.projection_timeout)
+    if not __debug__ or (args.transport != "tcp" and not shared_quic) or args.proxy or args.restart:
+        parser.error("acceptance requires direct TCP or the shared-Gate QUIC Raft interrupt test and enabled assertions")
     if args.acceptance == "gate" and args.mode != "multi":
         parser.error("gate loss requires multi")
     args.phases = "phase1,phase2" if args.acceptance not in ("load", "stall") else "phase1,phase2,phase3,phase4,phase5"
@@ -112,7 +134,9 @@ if args.proxy:
         proxy_env["PRIVCHAT_TCP_PROXY"]="proxy_"+args.proxy
 root = Path(__file__).resolve().parents[1]
 profile = "raft/release" if args.raft_release else ("release" if args.capacity else "debug")
-if (args.capacity or args.raft_release) and os.environ.get("PRIVCHAT_CAPACITY_BUILD"):
+# Compare monolith and two-Gate deployments with the exact same isolated
+# Release binaries as Raft. The environment never implicitly enables Raft.
+if (args.capacity or args.raft_release or (args.acceptance=="burst" and not args.raft)) and os.environ.get("PRIVCHAT_CAPACITY_BUILD"):
     import re
     build=os.environ["PRIVCHAT_CAPACITY_BUILD"]
     if not re.fullmatch(r"phase3(-[a-z0-9]+)*",build):
@@ -190,10 +214,10 @@ with ExitStack() as stack:
         # Only the restart driver spawns its own SDK processes. Reap them on
         # failure as well, before deleting their local stores.
         group = name == "driver.log"
-        # Migration diagnostics use stderr. Concurrent tracing on stdout can
+        # Migration and burst diagnostics use stderr. Concurrent tracing on stdout can
         # otherwise split a single handoff line between formatted fields.
         output = log
-        if args.acceptance == "migrate" and name.startswith("raft-"):
+        if (args.acceptance == "migrate" or args.burst_trace_nonce) and name.startswith("raft-"):
             output = stack.enter_context((tmp/(name+".stdout")).open("w"))
         child = subprocess.Popen(cmd,cwd=tmp,env={**env,**extra},stdout=output,stderr=log,
                                  start_new_session=group)
@@ -240,7 +264,22 @@ with ExitStack() as stack:
         db["DATABASE_URL"] = db["DATABASE_URL"].replace("fixture@",f"fixture:{password}@")
         env["PGPASSWORD"] = password
     run("initdb","-U","fixture","-D","pg",*auth,"--locale=C","-E","UTF8")
-    postgres = start("postgres.log",["postgres","-D","pg","-k",str(tmp),"-h",host,"-p",str(pg)],{})
+    pg_cmd = ["postgres","-D","pg","-k",str(tmp),"-h",host,"-p",str(pg)]
+    postgres = start("postgres.log",pg_cmd,{})
+
+    @contextmanager
+    def blackout():
+        assert postgres.poll() is None
+        run("pg_ctl","-D","pg","-m","immediate","-w","stop")
+        postgres.wait(timeout=10)
+        assert not up(pg)
+        yield
+        assert not up(pg)
+        restarted = start("pg-restart.log",pg_cmd,{})
+        wait(restarted,"pg-restart.log",lambda: up(pg) and subprocess.run(
+            ["pg_isready","-h",host,"-p",str(pg),"-U","fixture","-d","postgres"],
+            env=env,stdout=subprocess.DEVNULL).returncode==0)
+
     wait(postgres,"postgres.log",lambda: up(pg))
     cache = start("redis.log",["redis-server","--bind",host,"--port",str(redis),"--save",""],{})
     wait(cache,"redis.log",lambda: up(redis))
@@ -333,6 +372,7 @@ with ExitStack() as stack:
         if os.environ.get("PROTOC"): test_env["PROTOC"]=os.environ["PROTOC"]
         ignored = [
             "regional_proposal_rechecks_policy_in_postgres",
+            "regional_series_prefix_retry_in_postgres",
             "regional_relationship_replay_in_postgres",
             "regional_create_group_replay_in_postgres",
             "regional_difference_overlap_in_postgres",
@@ -347,6 +387,7 @@ with ExitStack() as stack:
                           "--test", "regional_group_profile", "--test", "regional_push",
                           "--test", "regional_device", "--test", "regional_login", "--test", "regional_refresh"]),
             ("privchat-msg", ["lost_commit_receipt_publishes_prefix_before_blocked_suffix", "--", "--ignored"]),
+            ("privchat-msg", ["retired_device_sequence_fences_old_term_and_rolls_back", "--", "--ignored"]),
         ])
         for package, case in cases:
             run_test=subprocess.run(["cargo","test","--locked","-p",package,*case],env=test_env,cwd=root,check=False,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
@@ -412,7 +453,11 @@ with ExitStack() as stack:
                     {**db, **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
                      **({"PRIVCHAT_SNAPSHOT_LOSS_FIXTURE":"1"} if args.drop_first_snapshot else {}),
                      **({"PRIVCHAT_PARTITION_FIXTURE":"1"} if args.partition_fixture else {}), "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
+                     **({"PRIVCHAT_MSG_ADVERTISE":""} if args.capacity=="link" else {}),
                      "PRIVCHAT_RAFT_CONFIG":str(path), "PRIVCHAT_RAFT_KEYS":json.dumps(credentials),
+                     **({"PRIVCHAT_RAFT_CHANNEL_BATCH":"1"} if os.getenv("PRIVCHAT_RAFT_CHANNEL_BATCH")=="1" else {}),
+                     **({"PRIVCHAT_BURST_TRACE_NONCE":args.burst_trace_nonce} if args.burst_trace_nonce else {}),
+                     **({"PRIVCHAT_SUBMIT_TIMING":"1"} if args.acceptance in ("burst","migrate") or args.capacity=="group" else {}),
                      **({"PRIVCHAT_RAFT_METRICS_DIR":str(tmp/"metrics")} if sample_raft else {}),
                      "PRIVCHAT_RAFT_BOOTSTRAP":str(int(initial))})
             def start_msg():
@@ -434,11 +479,17 @@ with ExitStack() as stack:
         targets=[]
         if args.capacity == "link":
             link = Link(stack, int(seeds[args.leader-1].split(":")[1]) if args.raft else msg)
+        if args.single_seed:
+            original_seed = seeds[args.leader-1]
         for node,key in keys.items():
             t,w = port(),port()
             seed = link.port if args.capacity == "link" and not targets else msg
             config=dict(node_id=node,seeds=seeds if args.raft and not (args.capacity=="link" and not targets) else [f"{host}:{seed}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
                         quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=12000 if args.capacity else 32 if args.acceptance else 50)
+            if args.single_seed:
+                config["seeds"] = [original_seed]
+                config["discovery_dir"] = node + "-discovery"
+                (tmp/config["discovery_dir"]).mkdir(mode=0o700)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],{**proxy_env,"PRIVCHAT_GATE_SECRET":key})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
@@ -456,31 +507,24 @@ with ExitStack() as stack:
     def journal(i, prefix=None, group=0):
         directory = tmp/f"node-{i}"
         if group: directory = directory/f"group-{group}"
-        conn = sqlite3.connect(f"file:{directory}/raft.sqlite?mode=ro", uri=True)
-        try:
-            conn.execute("BEGIN")
-            applied = conn.execute("SELECT applied FROM state").fetchone()[0]
-            if prefix is None:
-                return applied
-            if applied < prefix:
-                return None
-            digest = hashlib.sha256()
-            anchor = conn.execute("SELECT anchor FROM raft_meta").fetchone()[0]
-            if anchor:
-                # Snapshot.data is field 1, shorter than 128 bytes in this fixture.
-                assert anchor[0]==10 and 32 < anchor[1] < 128
-                cert=anchor[2:2+anchor[1]]
-                digest.update(cert)
-                archive=(tmp/"archive"/(cert[-32:].hex()+".raft")).read_bytes()
-                assert hashlib.sha256(archive).digest()==cert[-32:]
-                _,identity,first,last=json.loads(archive[4:4+int.from_bytes(archive[:4],"big")])
-                assert identity.encode()==cert[:-48] and 0<first<=last<=prefix
-            for idx, data in conn.execute("SELECT idx,data FROM log WHERE idx<=? ORDER BY idx",(prefix,)):
-                digest.update(idx.to_bytes(8,"big"))
-                digest.update(data)
-            return digest.digest()
-        finally:
-            conn.close()
+        wal = Journal(directory/"raft.wal")
+        if prefix is None:
+            return wal.applied
+        if wal.applied < prefix:
+            return None
+        digest = hashlib.sha256()
+        if wal.floor:
+            cert=wal.anchor[1]
+            digest.update(cert)
+            archive=(tmp/"archive"/(cert[-32:].hex()+".raft")).read_bytes()
+            assert hashlib.sha256(archive).digest()==cert[-32:]
+            _,identity,first,last=json.loads(archive[4:4+int.from_bytes(archive[:4],"big")])
+            assert identity.encode()==cert[:-48] and 0<first<=last==wal.floor<=prefix
+        for idx, data in wal.entries.items():
+            if idx>prefix: break
+            digest.update(idx.to_bytes(8,"big"))
+            digest.update(data)
+        return digest.digest()
 
     def audit_batch(sample):
         # Freeze a finite target after the message SQL checks. Checkpoints
@@ -573,7 +617,55 @@ with ExitStack() as stack:
         capacity_error = Acceptance(tmp, db, args, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)},
                    children, targets, hits, start, start_msg, port, up, balance,
                    promote if pending_promotion else None,
-                   direct if args.lost_commit_receipt else None).run()
+                   direct if args.lost_commit_receipt else None,
+                   blackout if args.pg_outage else None).run()
+        if args.single_seed:
+            replacement = seeds[args.leader-1]
+            assert replacement != original_seed
+            for node in keys:
+                registrations = [line.split("registered at ")[1] for line in (tmp/(node+".log")).read_text().splitlines()
+                                 if f"Gate {node} registered at " in line]
+                assert registrations[0] == original_seed and registrations[-1] == replacement, registrations
+            print("both Gates discovered the replacement from a single initial seed", flush=True)
+            from gate_msg_acceptance import until
+            for index, (node, key) in enumerate(keys.items(), 1):
+                cache = tmp/(node+"-discovery")/"msg-discovery-v1.json"
+                until(lambda: cache.exists() and json.loads(cache.read_text())["endpoints"][-1] == replacement)
+                assert key not in cache.read_text()
+                assert not up(int(original_seed.rsplit(":", 1)[1]))
+                children[index].kill()
+                children[index].wait(timeout=8)
+                log = node+"-cold.log"
+                # One refused seed and one that accepts TCP but never replies
+                # to the TLS ClientHello. Both must recover from cached peers.
+                with ExitStack() as cold:
+                    if index == 2:
+                        stalled = cold.enter_context(socket.socket())
+                        stalled.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        stalled.bind((host, int(original_seed.rsplit(":", 1)[1])))
+                        stalled.listen(1)
+                        stalled.settimeout(4)
+                    fresh = start(log, [binary/"privchat-gate","--config-file",node+".toml"],
+                                  {**proxy_env,"PRIVCHAT_GATE_SECRET":key})
+                    children[index] = fresh
+                    if index == 2:
+                        conn = cold.enter_context(stalled.accept()[0])
+                        started = time.monotonic()
+                        conn.settimeout(3)
+                        assert conn.recv(1) == b"\x16", "expected TLS handshake"
+                    wait(fresh,log,lambda: f"Gate {node} registered at {replacement}" in (tmp/log).read_text())
+                    if index == 2:
+                        elapsed = time.monotonic() - started
+                        assert elapsed < 3, f"blocked behind stalled seed for {elapsed:.3f}s"
+                        try:
+                            while conn.recv(4096):
+                                pass
+                        except ConnectionResetError:
+                            pass
+                        assert (tmp/log).read_text().count("registered at") == 1
+                        print(f"stalled seed bypassed in {elapsed:.3f}s, losing socket closed",flush=True)
+                assert not up(int(original_seed.rsplit(":", 1)[1]))
+            print("both restarted Gates registered with the discovered coordinator while the only seed was offline", flush=True)
         if args.raft: verify_voters()
         if args.acceptance=="migrate":
             from gate_msg_acceptance import until
@@ -679,10 +771,21 @@ with ExitStack() as stack:
                 assert all(line.endswith("|0") for line in cursors.splitlines())
             stop_all()
             if args.archive_restore:
+                # Freeze after stopping dispatch. The paused recipient need not have
+                # ACKed every message, but every observed first ACK must survive.
+                delivered="""SELECT r.server_message_id,r.channel_id,r.sender_id,
+                        r.recipient_user_id,r.ack_session_id,r.delivered_at,r.created_at
+                    FROM privchat_message_delivery_receipts r
+                    JOIN privchat_commit_log l ON l.server_msg_id=r.server_message_id
+                    WHERE l.content->>'content' LIKE 'gate-load-%' AND r.receipt_type='delivered'
+                    ORDER BY r.server_message_id"""
+                first_acks=sql(delivered)
+                assert 0<len(first_acks.splitlines())<=400
                 assert len(list((tmp/"archive").glob("*.raft")))>=2
                 sql("CREATE DATABASE restored TEMPLATE template0")
                 db["DATABASE_URL"]=db["DATABASE_URL"].rsplit("/",1)[0]+"/restored"
                 run("pg_restore","--exit-on-error","-d",db["DATABASE_URL"],"base.dump")
+                assert not sql(delivered)
                 assert not sql(history) and not sql(routes) and not sql(read_state) and not sql(group_state) and not sql(direct_state)
                 assert not sql(friends) and not sql(accounts) and not sql(push_state) and not sql(devices)
                 db["PRIVCHAT_RAFT_RECOVER_ARCHIVE"]="1"
@@ -728,6 +831,8 @@ with ExitStack() as stack:
             assert sql(heads)==head_rows
             print("restored exact channel counts, legacy timestamps and PTS heads",flush=True)
             if args.archive_restore:
+                assert sql(delivered)==first_acks
+                print("recovered exact first direct delivery ACKs",len(first_acks.splitlines()),flush=True)
                 assert "verified archive group=" in (tmp/f"raft-{args.leader}.log").read_text()
                 assert sql("SELECT nextval('privchat_commit_log_id_seq')>max(id) FROM privchat_commit_log")=="t"
                 verify_refresh()
@@ -970,44 +1075,43 @@ with ExitStack() as stack:
         cursor_commands=[]
         creates=0
         accepted=policies=moderation=refusals=applications=approvals=rotations=0
-        for file in (tmp/f"node-{args.leader}").rglob("raft.sqlite"):
-            with sqlite3.connect(f"file:{file}?mode=ro",uri=True) as conn:
-                for data, in conn.execute("SELECT data FROM log WHERE idx<=(SELECT applied FROM state)"):
-                    if b'"Relationship":' in data and f'"pair":[{lo},{hi}]'.encode() in data:
-                        pair_groups.append(file.parent.name)
-                    if b'"CreateDirect":' in data and f'"channel":{direct},'.encode() in data:
-                        direct_creates+=1
-                        owner=0 if file.parent.name.startswith("node-") else int(file.parent.name.split("-")[-1])
-                        assert owner==channel_partition(direct)%args.raft_groups
-                    if f'"channel":{group},'.encode() not in data:
-                        continue
-                    if b'"GroupProfile":' in data:
-                        assert file.parent.name.endswith("-1")
-                        profile_commands+=1
-                    if b'"CreateGroup":' in data:
-                        assert file.parent.name.endswith("-1"),file
-                        creates+=1
-                    if b'"ReadCursor":' in data and f'"reader":{reader},'.encode() in data:
-                        assert file.parent.name.endswith("-1"),file
-                        cursor_commands.append(data)
-                    if b'"SendDenied":' in data or b'"Membership":' in data:
-                        owner=0 if file.parent.name.startswith("node-") else int(file.parent.name.split("-")[-1])
-                        assert owner==expected_group,(owner,expected_group)
-                    if b'"SendDenied":' in data:
-                        refusals+=1
-                    if b'"Membership":' in data:
-                        accepted+=1
-                        rotations+=int(b'"RotateQr":' in data)
-                        applications+=int(b'"Application":' in data)
-                        approvals+=int(b'"Approve":' in data)
-                        policies+=int(b'"Policy":' in data)
-                        if b'"Policy":' in data:
-                            assert b'must roll back' not in data
-                            if b'regional announcement' in data:
-                                assert b'"max_members":37' in data and b'settings description' in data
-                                assert b'"join_policy":1' in data
-                                combined_settings+=1
-                        moderation+=int(b'"Moderate":' in data)
+        for file in (tmp/f"node-{args.leader}").rglob("raft.wal"):
+            for _,data in Journal(file).applied_rows():
+                if b'"Relationship":' in data and f'"pair":[{lo},{hi}]'.encode() in data:
+                    pair_groups.append(file.parent.name)
+                if b'"CreateDirect":' in data and f'"channel":{direct},'.encode() in data:
+                    direct_creates+=1
+                    owner=0 if file.parent.name.startswith("node-") else int(file.parent.name.split("-")[-1])
+                    assert owner==channel_partition(direct)%args.raft_groups
+                if f'"channel":{group},'.encode() not in data:
+                    continue
+                if b'"GroupProfile":' in data:
+                    assert file.parent.name.endswith("-1")
+                    profile_commands+=1
+                if b'"CreateGroup":' in data:
+                    assert file.parent.name.endswith("-1"),file
+                    creates+=1
+                if b'"ReadCursor":' in data and f'"reader":{reader},'.encode() in data:
+                    assert file.parent.name.endswith("-1"),file
+                    cursor_commands.append(data)
+                if b'"SendDenied":' in data or b'"Membership":' in data:
+                    owner=0 if file.parent.name.startswith("node-") else int(file.parent.name.split("-")[-1])
+                    assert owner==expected_group,(owner,expected_group)
+                if b'"SendDenied":' in data:
+                    refusals+=1
+                if b'"Membership":' in data:
+                    accepted+=1
+                    rotations+=int(b'"RotateQr":' in data)
+                    applications+=int(b'"Application":' in data)
+                    approvals+=int(b'"Approve":' in data)
+                    policies+=int(b'"Policy":' in data)
+                    if b'"Policy":' in data:
+                        assert b'must roll back' not in data
+                        if b'regional announcement' in data:
+                            assert b'"max_members":37' in data and b'settings description' in data
+                            assert b'"join_policy":1' in data
+                            combined_settings+=1
+                    moderation+=int(b'"Moderate":' in data)
         assert len(pair_groups)==3 and len(set(pair_groups))==1,pair_groups
         print("verified reciprocal friendship across election, pending rejection, recall and deletion")
         assert direct_creates==1,direct_creates
@@ -1089,11 +1193,10 @@ with ExitStack() as stack:
         check_dissolved()
         for voter in voters:
             matches=[]
-            for file in (tmp/f"node-{voter}").rglob("raft.sqlite"):
-                with sqlite3.connect(f"file:{file}?mode=ro",uri=True) as conn:
-                    for data, in conn.execute("SELECT data FROM log WHERE idx<=(SELECT applied FROM state)"):
-                        if b'"AdminDissolve"' in data and f'"channel":{group},'.encode() in data:
-                            matches.append(file.parent.name)
+            for file in (tmp/f"node-{voter}").rglob("raft.wal"):
+                for _,data in Journal(file).applied_rows():
+                    if b'"AdminDissolve"' in data and f'"channel":{group},'.encode() in data:
+                        matches.append(file.parent.name)
             assert len(matches)==1 and matches[0].endswith("-1"),matches
         print("verified one applied group dissolution on shard 1 per voter and retry returned 404")
         def durable_state():
@@ -1151,17 +1254,87 @@ with ExitStack() as stack:
         raise RuntimeError(output[-1600:])
     if args.mode=="multi" and args.transport!="quic":
         assert len(set(hits))==2, "both gates must accept clients"
+    if args.rolling_journal or args.replacement_load:
+        from gate_msg_acceptance import until
+
+        def history():
+            return sql("SELECT id,channel_id,pts,server_msg_id,md5(content::text) FROM privchat_commit_log ORDER BY id").splitlines()
+
+        def sequences():
+            return {(i,g):journal(i,group=g) for i in voters for g in range(args.raft_groups)}
+
+        def verify_receipts(receipts):
+            durable = sql("""SELECT m.message_id,m.pts FROM privchat_messages m
+                JOIN privchat_commit_log c ON c.server_msg_id=m.message_id AND c.pts=m.pts
+                JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
+                WHERE c.content->>'content' LIKE 'gate-load-%'""").splitlines()
+            assert len(set(receipts))==len(receipts)==len(durable) and set(receipts)==set(durable)
+
+        def concurrent_writes(stage):
+            workers = []
+            for j in range(4):
+                folder = tmp/f"switch-{stage}-{j}"
+                folder.mkdir()
+                (folder/"raft").touch()
+                (folder/"serialized-remaining").write_text(str(3-j))
+                log = folder.name+".log"
+                worker = start(log,[sdk],{**sdk_env,"PRIVCHAT_PHASES":"phase1,phase2",
+                    "PRIVCHAT_HOST":"127.0.0.1","PRIVCHAT_GATE_LOAD_DIR":str(folder),"TMPDIR":str(folder)})
+                workers.append((folder,worker,log))
+                until(lambda: (folder/"ready").exists() or worker.poll() is not None,55)
+                assert worker.poll() is None,(tmp/log).read_text()[-900:]
+            for folder,_,_ in workers:
+                (folder/"go").touch()
+            receipts = []
+            for folder,worker,log in workers:
+                assert worker.wait(timeout=125)==0 and (folder/"verified").exists(),(tmp/log).read_text()[-900:]
+                batch = json.loads((folder/"acks").read_text())
+                assert len(batch)==100
+                receipts.extend(f"{mid}|{pts}" for mid,pts,_ in batch)
+            return receipts
+
+    if args.rolling_journal:
+        verify_voters()
+        previous = history()
+        assert previous
+        # Upgrade the coordinator last. Never bring the missing voter back
+        # before the SDK has actually committed through the other two.
+        order = sorted(voters,key=lambda i:i==args.leader)
+        for retiring in order:
+            old = voters.pop(retiring)
+            marks = {node:(tmp/(node+".log")).stat().st_size for node in keys}
+            old.kill()
+            assert old.wait(timeout=10)==-signal.SIGKILL
+            if retiring==args.leader:
+                server=children[0]=start_msg()
+                for i,node in enumerate(keys):
+                    registered=f"registered at {seeds[args.leader-1]}".encode()
+                    wait(children[i+1],node+".log",lambda: registered in (tmp/(node+".log")).read_bytes()[marks[node]:])
+            pair=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,timeout=240)
+            assert pair.returncode==0 and expected.issubset(pair.stdout.decode(errors="replace").splitlines()),pair.stdout[-900:]
+            verify_voters()
+            current = history()
+            assert current[:len(previous)]==previous and len(current)>len(previous)
+            print("verified majority write without voter",retiring,len(previous),"->",len(current),flush=True)
+            previous = current
+            launch(retiring)
+            verify_voters()
+            assert history()==previous
+        assert len(sequences())==3*args.raft_groups
+        concurrent = concurrent_writes("rolling")
+        verify_voters()
+        verify_receipts(concurrent)
+        assert all(n>0 for n in sequences().values())
+        print("verified WAL writes after rolling restart",flush=True)
+        raise SystemExit(0)
     if args.proxy:
         ips=subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc","select distinct ip_address from privchat_login_logs"],cwd=tmp,env=env,text=True)
         assert ips.strip()=="203.0.113.10",repr(ips)
     if args.replace_voter:
         from gate_msg_acceptance import until
         def floor(i):
-            db=sqlite3.connect(f"file:{tmp}/node-{i}/raft.sqlite?mode=ro",uri=True)
-            try:
-                return db.execute("SELECT min(idx)-1 FROM log").fetchone()[0] or 0
-            finally:
-                db.close()
+            return Journal(tmp/f"node-{i}"/"raft.wal").floor
         until(lambda: floor(args.leader)>journal(old))
         launch(old)
         wait(voters[old],f"raft-{old}.log",lambda:"installed checkpoint" in (tmp/f"raft-{old}.log").read_text())
@@ -1203,6 +1376,16 @@ with ExitStack() as stack:
             server=children[0]=start_msg()
             assert args.leader in target
         print("learner caught up and joint consensus completed",target,flush=True)
+        if args.replacement_load:
+            verify_voters()
+            initial_seq = sequences()
+            replacement_acks = concurrent_writes("replacement")
+            verify_voters()
+            verify_receipts(replacement_acks)
+            replacement_seq = sequences()
+            for g in range(args.raft_groups):
+                assert replacement_seq[4,g]>initial_seq[4,g],(initial_seq,replacement_seq)
+            print("replacement WAL progress",initial_seq,"->",replacement_seq,flush=True)
     if args.shard_failover:
         from gate_msg_acceptance import until
         verify_voters()
@@ -1264,14 +1447,17 @@ with ExitStack() as stack:
                 child.kill()
             for child in voters.values():
                 assert child.wait(timeout=10) == -signal.SIGKILL
-            # Simulate loss of the derived lookup index on every offline
-            # voter. Leave the authoritative timeline and log untouched.
-            journals=[path for i in voters for path in (tmp/f"node-{i}").rglob("raft.sqlite")]
+            journals=[path for i in voters for path in (tmp/f"node-{i}").rglob("raft.wal")]
             assert len(journals)==len(voters)*args.raft_groups
+            retained={}
             for path in journals:
-                with closing(sqlite3.connect(f"file:{path}?mode=rw",uri=True)) as offline_db:
-                    offline_db.execute("DROP INDEX timeline_by_channel_index")
-                    offline_db.commit()
+                wal=Journal(path)
+                retained[path]=(wal.applied,wal.floor,{i:hashlib.sha256(data).digest() for i,data in wal.applied_rows()})
+                # Incomplete frame after the final state must never be published.
+                with path.open("r+b") as file:
+                    file.truncate(wal.stable)
+                    file.seek(wal.stable)
+                    file.write(b"PCWAL001")
             if not args.replace_voter:
                 # Reuse the actual voter disks with a newly migrated database.
                 # The original baseline remains untouched for the recovery pass.
@@ -1341,22 +1527,20 @@ with ExitStack() as stack:
             until(lambda: server.poll() is not None)
         server=children[0]=start_msg()
         if args.restart_all:
-            def indexed(path):
-                with closing(sqlite3.connect(f"file:{path}?mode=ro",uri=True)) as db:
-                    cols=[row[2] for row in db.execute("PRAGMA index_info(timeline_by_channel_index)")]
-                    if cols!=["channel","idx","pts"]: return False
-                    plan=db.execute("EXPLAIN QUERY PLAN SELECT pts FROM timeline INDEXED BY timeline_by_channel_index WHERE channel=? AND idx>? ORDER BY idx LIMIT 1",(1,0))
-                    return any("SEARCH timeline USING COVERING INDEX timeline_by_channel_index" in row[3] for row in plan)
-            until(lambda: all(indexed(path) for path in journals))
-            print("verified rebuilt covering indexes", len(journals))
+            for path,(applied,prior_floor,records) in retained.items():
+                wal=Journal(path)
+                assert wal.applied>=applied and wal.floor>=prior_floor
+                for i,digest in records.items():
+                    if i>wal.floor:
+                        assert hashlib.sha256(wal.entries[i]).digest()==digest
+            print("verified recovered WAL prefixes",len(retained),flush=True)
             if not args.replace_voter:
                 for line in sql(cursor_ids).splitlines():
                     slot,_,index,entry_term=map(int,line.split("|"))
                     directory=tmp/f"node-{args.leader}"
                     if slot>1:
                         directory/=f"group-{slot-1}"
-                    with closing(sqlite3.connect(f"file:{directory}/raft.sqlite?mode=ro",uri=True)) as journal_db:
-                        assert journal_db.execute("SELECT term FROM log WHERE idx=?",(index,)).fetchone()==(entry_term,)
+                    assert wal_fields(Journal(directory/"raft.wal").entries[index])[2]==entry_term
                 print("upgraded PG log IDs match retained entries",flush=True)
         after=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
         assert all(a>b for a,b in zip(map(int,after.replace("|"," ").split()),map(int,before.replace("|"," ").split())))
@@ -1374,6 +1558,11 @@ with ExitStack() as stack:
                   else "all voters restarted" if args.restart_all else "synchronous PostgreSQL promotion")
         print(scenario,before,"->",after,"verified original commits and new writes")
     if args.raft: verify_voters()
+    if args.replacement_load:
+        reopened = sequences()
+        assert all(reopened[k]>=n for k,n in replacement_seq.items())
+        verify_receipts(replacement_acks)
+        print("verified 400 durable receipts after replacement and cold restart",flush=True)
     if args.restart_all and not args.replace_voter:
         # Corrupt only this disposable fixture after the successful restart.
         # Model-level inference for reserved IDs must not hide a wrong DB type.

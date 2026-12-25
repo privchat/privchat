@@ -96,6 +96,7 @@ pub trait MessageRepository: Send + Sync {
 #[derive(Clone)]
 pub struct PgMessageRepository {
     pool: Arc<PgPool>,
+    pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +142,7 @@ pub struct AtomicMessageCommitResult {
     pub canonical_event: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageDeliveryReceiptRecord {
     pub server_message_id: u64,
     pub channel_id: u64,
@@ -200,7 +201,7 @@ const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
 impl PgMessageRepository {
     /// 创建新的消息仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self { pool, waiting: Default::default() }
     }
 
     /// 获取数据库连接池（用于管理 API）
@@ -218,6 +219,22 @@ impl PgMessageRepository {
         ack_session_id: u64,
         delivered_at: u64,
     ) -> Result<Option<MessageDeliveryReceiptRecord>, DatabaseError> {
+        self.record_dispatch_receipt(None, server_message_id, recipient_user_id, ack_session_id, delivered_at).await
+    }
+
+    pub(crate) async fn record_dispatch_receipt(
+        &self,
+        channel: Option<u64>,
+        server_message_id: u64,
+        recipient_user_id: u64,
+        ack_session_id: u64,
+        delivered_at: u64,
+    ) -> Result<Option<MessageDeliveryReceiptRecord>, DatabaseError> {
+        if crate::regional::enabled() {
+            return crate::regional::delivery::record(
+                self.pool(), channel, server_message_id, recipient_user_id, ack_session_id, delivered_at,
+            ).await.map_err(crate::regional::failure);
+        }
         let row = sqlx::query(
             r#"
             INSERT INTO privchat_message_delivery_receipts
@@ -486,7 +503,7 @@ impl PgMessageRepository {
         let channel_id = request.message.channel_id;
         if crate::regional::enabled() {
             tx = crate::regional::authorize_proposal(
-                tx, channel_id as i64, request.message.sender_id, request.channel_type as u8, fence,
+                tx, channel_id as i64, request.message.sender_id, request.channel_type as u8, fence, false,
             ).await?.0;
         }
         let result = self.create_message_in_transaction(&mut tx, request).await?;

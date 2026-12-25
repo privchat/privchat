@@ -67,12 +67,151 @@ impl Drop for Observation<'_> {
     }
 }
 
+/// Sampled on the same worker as the journal. No allocations on flush.
+#[derive(Default)]
+pub(super) struct Flush {
+    count: u64,
+    micros: u64,
+    slow: u64,
+    longest: u64,
+}
+
+impl Flush {
+    pub(super) fn record(&mut self, us: u64) {
+        self.count = self.count.saturating_add(1);
+        self.micros = self.micros.saturating_add(us);
+        self.slow = self.slow.saturating_add(u64::from(us >= 100_000));
+        self.longest = self.longest.max(us);
+    }
+
+    fn publish(&self, name: &str, gauge: &mut impl FnMut(&str, u64)) {
+        for (key, value) in [
+            ("completed_total", self.count),
+            ("microseconds_total", self.micros),
+            ("slow_total", self.slow),
+            ("max_microseconds", self.longest),
+        ] {
+            gauge(&format!("journal_{name}_{key}"), value);
+        }
+    }
+}
+
+// Break down successful FULL saves by the entries actually appended on
+// this voter. This is independent of coordinator admission batches. Read
+// only the native external JSON tag, never deserialize message bodies here.
+// New encodings, control records and metadata-only saves fall into "other".
+#[derive(Default)]
+pub(super) struct AppendMix {
+    timeline: Flush,
+    receipt: Flush,
+    mixed: Flush,
+    other: Flush,
+}
+impl AppendMix {
+    pub(super) fn record(&mut self, entries: &[Entry], us: u64) {
+        let mut tags = 0;
+        for e in entries {
+            if e.get_entry_type() != EntryType::EntryNormal {
+                return self.other.record(us);
+            }
+            if e.data.starts_with(br#"{"V1":"#) {
+                tags |= 1;
+            } else if e.data.starts_with(br#"{"Delivered":"#) {
+                tags |= 2;
+            } else {
+                return self.other.record(us);
+            }
+        }
+        match tags {
+            1 => self.timeline.record(us),
+            2 => self.receipt.record(us),
+            3 => self.mixed.record(us),
+            _ => self.other.record(us),
+        }
+    }
+    fn publish(&self, gauge: &mut impl FnMut(&str, u64)) {
+        self.timeline.publish("append_v1", gauge);
+        self.receipt.publish("append_receipt", gauge);
+        self.mixed.publish("append_mixed", gauge);
+        self.other.publish("append_other", gauge);
+    }
+}
+
+#[test]
+fn full_save_mix_counts_each_local_append_once() -> Result<()> {
+    let event = difference::tests::entry(1, 1);
+    let ack = Entry {
+        data: serde_json::to_vec(&regional::Image::Delivered(
+            privchat::repository::MessageDeliveryReceiptRecord {
+                server_message_id: 1,
+                channel_id: 7,
+                sender_id: 1,
+                recipient_user_id: 2,
+                ack_session_id: 10,
+                delivered_at: 11,
+            },
+        ))?,
+        ..Default::default()
+    };
+    let mut mix = AppendMix::default();
+    mix.record(&[event.clone(), event.clone()], 1);
+    mix.record(std::slice::from_ref(&ack), 2);
+    mix.record(&[ack.clone(), event], 100000);
+    mix.record(&[], 4);
+    mix.record(&[ack, Entry::default()], 5);
+    let mut report = std::collections::HashMap::new();
+    mix.publish(&mut |name, value| {
+        report.insert(name.to_owned(), value);
+    });
+    for (class, count, us) in [
+        ("v1", 1, 1),
+        ("receipt", 1, 2),
+        ("mixed", 1, 100000),
+        ("other", 2, 9),
+    ] {
+        assert_eq!(
+            report[&format!("journal_append_{class}_completed_total")],
+            count
+        );
+        assert_eq!(
+            report[&format!("journal_append_{class}_microseconds_total")],
+            us
+        );
+    }
+    assert_eq!(report["journal_append_mixed_slow_total"], 1);
+    Ok(())
+}
+
+#[test]
+fn journal_flush_threshold_and_max_are_per_class() {
+    let mut sync = Flush::default();
+    let mut replay = Flush::default();
+    for us in [99_999, 100_000, 1_005_000, 10] {
+        sync.record(us);
+    }
+    replay.record(5);
+    let mut values = std::collections::HashMap::new();
+    let mut emit = |name: &str, value| {
+        values.insert(name.to_owned(), value);
+    };
+    sync.publish("full", &mut emit);
+    replay.publish("apply", &mut emit);
+    assert_eq!(values["journal_full_completed_total"], 4);
+    assert_eq!(values["journal_full_slow_total"], 2);
+    assert_eq!(values["journal_full_max_microseconds"], 1_005_000);
+    assert_eq!(values["journal_full_microseconds_total"], 1_205_009);
+    assert_eq!(values["journal_apply_slow_total"], 0);
+    assert_eq!(values["journal_apply_max_microseconds"], 5);
+}
+
 #[derive(Default)]
 pub(super) struct Waits {
     pub(super) read: Wait,
     pub(super) projection: Wait,
     pub(super) proposal: Wait,
     pub(super) retries: AtomicU64,
+    pub(super) reused: AtomicU64,
+    pub(super) caught_up: AtomicU64,
 }
 
 pub(super) struct Snapshot {
@@ -122,9 +261,31 @@ impl Snapshot {
         waits.read.publish("read_index", &mut gauge);
         waits.projection.publish("projection_wait", &mut gauge);
         waits.proposal.publish("proposal", &mut gauge);
+        gauge("journal_reused_views_total", waits.reused.load(Relaxed));
+        gauge(
+            "journal_caught_up_views_total",
+            waits.caught_up.load(Relaxed),
+        );
         gauge("read_index_retries_total", waits.retries.load(Relaxed));
         let (slots, bytes) = pages.usage();
         gauge("journal_read_slots_used", slots as u64);
+        node.journal.full.publish("full", &mut gauge);
+        node.journal.append.publish(&mut gauge);
+        node.journal.apply.publish("apply", &mut gauge);
+        gauge("journal_mixed_receipts_total", node.journal.mixed_receipts);
+        gauge(
+            "journal_queued_receipt_merges_total",
+            node.journal.queued_receipt_merges,
+        );
+        gauge(
+            "journal_standalone_receipt_batches_total",
+            node.journal.standalone_receipt_batches,
+        );
+        gauge("channel_batches_total", node.journal.channel_batches);
+        gauge(
+            "channel_batch_entries_total",
+            node.journal.channel_batch_entries,
+        );
         gauge("journal_flushes_total", node.journal.flushes);
         gauge("journal_replayable_total", node.journal.replayable);
         gauge(
@@ -134,6 +295,22 @@ impl Snapshot {
         gauge(
             "journal_parallel_rounds_total",
             node.journal.parallel_rounds,
+        );
+        gauge(
+            "journal_overlapping_responses_total",
+            node.journal.overlapping_responses,
+        );
+        gauge(
+            "journal_overlapping_reads_total",
+            node.journal.overlapping_reads,
+        );
+        gauge(
+            "journal_draining_read_replies_total",
+            node.journal.draining_read_replies,
+        );
+        gauge(
+            "journal_draining_read_probes_total",
+            node.journal.draining_read_probes,
         );
         if let Some(n) = bytes {
             gauge("hot_page_bytes", n as u64);

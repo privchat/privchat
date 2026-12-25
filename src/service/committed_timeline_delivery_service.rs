@@ -822,13 +822,14 @@ impl CommittedTimelineDeliveryService {
         claim: &ClaimedDispatchRecipient,
         ack_session_id: msgtrans::SessionId,
     ) -> Result<()> {
-        if claim.channel_type != 1 {
+        if !needs_peer_receipt(claim) {
             return Ok(());
         }
         let delivered_at = chrono::Utc::now().timestamp_millis() as u64;
         let receipt = self
             .message_repository
-            .record_direct_delivery_receipt_first_ack(
+            .record_dispatch_receipt(
+                Some(claim.channel_id as u64),
                 claim.server_msg_id as u64,
                 claim.user_id as u64,
                 ack_session_id.as_u64(),
@@ -891,6 +892,12 @@ impl CommittedTimelineDeliveryService {
         }
         Ok(())
     }
+}
+
+// Echoes to the sender's own devices complete dispatch but do not
+// constitute a peer delivery. Keep the repository's participant checks.
+fn needs_peer_receipt(claim: &ClaimedDispatchRecipient) -> bool {
+    claim.channel_type == 1 && claim.user_id != claim.sender_id
 }
 
 fn retry_backoff_ms(attempts: i32) -> i64 {
@@ -1068,6 +1075,17 @@ mod tests {
             event_schema_version: Some(CANONICAL_TIMELINE_EVENT_SCHEMA_V1 as i16),
             canonical_event: Some(event.encode_fb().unwrap()),
         }
+    }
+
+    #[test]
+    fn only_direct_peer_ack_creates_a_delivery_record() {
+        let mut claim = claim_fixture();
+        assert!(needs_peer_receipt(&claim));
+        claim.channel_type = 2;
+        assert!(!needs_peer_receipt(&claim));
+        claim.channel_type = 1;
+        claim.user_id = claim.sender_id;
+        assert!(!needs_peer_receipt(&claim));
     }
 
     #[test]

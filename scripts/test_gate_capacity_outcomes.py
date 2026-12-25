@@ -1,4 +1,6 @@
 """Exercise acceptance failures without starting any network services."""
+import concurrent.futures
+import json
 import contextlib
 import io
 from pathlib import Path
@@ -7,16 +9,253 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from gate_capacity import Capacity
-from gate_msg_acceptance import Acceptance, actor_sample
+from gate_capacity import Capacity, pair_admission_error, report_line
+from gate_msg_acceptance import burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_interrupt_failure_keeps_only_bounded_diagnostics(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            (fixture.tmp/"raft-1.log").write_bytes(
+                b"pool timed out" + b"x"*1048576 +
+                b"\ndifference view unavailable sensitive payload database is locked\n"
+                b"raft node=1 group=0 term=2 committed=8 applied=8 persisted=6 checkpoint=4\n")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                Acceptance.report_pending_read_failure(fixture)
+            self.assertIn("database is locked", output.getvalue())
+            self.assertIn("persisted=6", output.getvalue())
+            self.assertNotIn("sensitive", output.getvalue())
+            self.assertNotIn("pool timed out", output.getvalue())
+
+    def test_burst_ready_requires_live_sdk_even_after_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            child=Mock()
+            clients=[(root,child,[])]
+            child.poll.return_value=None
+            self.assertFalse(burst_markers(clients,"ready"))
+            (root/"ready").touch()
+            self.assertTrue(burst_markers(clients,"ready"))
+            for status in (0,1,-9):
+                child.poll.return_value=status
+                with self.assertRaisesRegex(RuntimeError, "ready, marker=True"):
+                    burst_markers(clients,"ready")
+            (root/"verified").touch()
+            with self.assertRaisesRegex(RuntimeError,"exited -9"):
+                burst_markers(clients,"verified")
+            child.poll.return_value=0
+            self.assertTrue(burst_markers(clients,"verified"))
+            with self.assertRaisesRegex(RuntimeError,"marker=False"):
+                burst_markers(clients,"acks")
+
+    def test_trace_requires_unique_match_and_preserves_unmeasured_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            log=root/"raft-1.log"
+            tag="53f357a7ba8c7ee4c0a1e28b69742516"
+            nonce="0123456789abcdef"*2
+            line="regional_burst_trace "+tag+" "+" ".join(map(str,range(1,18)))+"\n"
+            workers=[([(123456789,1,190)],[(10,180)])]
+            log.write_text(line)
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                row,=correlated_burst(root,nonce,workers)
+            self.assertEqual((row["outside"],row["proposal"],row["ingress_projection"]),(27,15,2))
+            for private in (nonce,tag,"123456789"):
+                self.assertNotIn(private,output.getvalue())
+            for bad in ("",line+line,line.replace(" 1 2 "," 1000 2 ")):
+                log.write_text(bad)
+                with self.assertRaises(AssertionError):
+                    correlated_burst(root,nonce,workers)
+
+    def test_pair_mode_requires_admitted_pairs_and_preserves_per_group_counts(self):
+        def sample(batches, entries):
+            return dict(channel_batches_total=batches, channel_batch_entries_total=entries)
+        self.assertIsNone(pair_admission_error({"0": sample(0, 0), "1": sample(3, 6)}))
+        for groups in [{}, {"0": {}}, {"0": sample(0, 0)},
+                       {"0": sample(1, 3), "1": sample(1, 1)}]:
+            self.assertIsNotNone(pair_admission_error(groups))
+
+    def test_exclusive_order_timings_preserve_only_source_sites(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"raft-1.log").write_text(
+                "regional_order_us src/regional/login.rs:11 120000 25\n"
+                "regional_order_us src/regional/login.rs:11 10 130000\n"
+                "regional_order_us /private/client.rs:11 23 123456\n")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_submit_waits(root)
+            self.assertEqual(output.getvalue().splitlines(), [
+                "slow order raft-1.log src/regional/login.rs:11 {'samples': 2, 'wait_us': 120010, "
+                "'held_us': 130025, 'max_wait_us': 120000, 'max_held_us': 130000}"])
+
+    def test_split_submit_locks_do_not_double_count_legacy_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/"raft-1.log").write_text(
+                "regional_submit_us_v3 1 2 3 4 5 80000 90000 8 9 10 11 12 13 14\n"
+                "regional_submit_us_v2 1 2 30000 70000 50000 0 0 0 0 0 0 0 4\n"
+                "regional_submit_us_v2 1 2 30000 70000 50000 0 0 0 0 0 0 0\n"
+                "regional_submit_us 0 0 100001 0 0 0 0 0 0 0\n")
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_submit_waits(root)
+            self.assertIn("samples 3 max_us 170092", output.getvalue())
+            for field,value in [("quorum",80000),("projection",90000),("shared_lock",30000),("channel_lock",70000),("claim_locks",50000),("locks",100001)]:
+                self.assertIn(f"'{field}': {value}",output.getvalue())
+
+    def test_journal_phases_separate_group_and_voter_and_ignore_counter_reset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            before, after = {}, {}
+            fields = ("completed_total", "microseconds_total", "slow_total", "max_microseconds")
+            for snapshot, values in [(before, (4, 300, 1, 200)), (after, (6, 400, 1, 200))]:
+                for voter in (1, 2):
+                    rows = []
+                    for group, phase in [(0, "full"), (1, "apply")]:
+                        for field, n in zip(fields, values):
+                            if voter == 2 and snapshot is after and field == "completed_total":
+                                n = 1
+                            rows.append(f'privchat_raft_journal_{phase}_{field}{{node="{voter}",group="{group}"}} {n}')
+                    (root / f"{voter}.prom").write_text("\n".join(rows))
+                Acceptance.journal_samples(fixture, snapshot)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_journal_phases(before, after)
+            self.assertEqual(output.getvalue().splitlines(), [
+                f"journal phase delta 1.prom {key} samples 2 avg_us 50 slow 0 process_max_us 200"
+                for key in ("0 full", "1 apply")])
+
+    def test_append_mix_reconciles_every_field_per_voter_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            rows = []
+            for kind in ("full", "append_v1", "append_receipt", "append_mixed", "append_other"):
+                factor = 4 if kind == "full" else 1
+                for field, n in [("completed_total", factor), ("slow_total", factor),
+                                 ("microseconds_total", 120000*factor), ("max_microseconds", 120000)]:
+                    rows.append(f'privchat_raft_journal_{kind}_{field}{{group="2"}} {n}')
+            (root / "3.prom").write_text("\n".join(rows))
+            snapshot = {}
+            Acceptance.journal_samples(fixture, snapshot)
+            self.assertEqual(verify_append_mix(snapshot), 1)
+            key = ("3.prom", 2, "append_mixed")
+            for field in snapshot[key]:
+                snapshot[key][field] += 1
+                with self.assertRaisesRegex(AssertionError, field):
+                    verify_append_mix(snapshot)
+                snapshot[key][field] -= 1
+            snapshot.pop(key)
+            with self.assertRaisesRegex(AssertionError, "incomplete"):
+                verify_append_mix(snapshot)
+
+    def test_native_wal_checks_chain_and_ignores_unfinished_batch(self):
+        import hashlib
+        import struct
+        from raft_wal import Journal
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "raft.wal"
+            data = bytearray()
+            prev = bytes(32)
+            def frame(kind, body):
+                nonlocal prev
+                header = struct.pack(">8sBII", b"PCWAL001", kind, len(body), ~len(body)&0xffffffff)
+                prev = hashlib.sha256(prev+len(data).to_bytes(8,"big")+header+body).digest()
+                data.extend(header+body+prev)
+            frame(2, bytes([34,0]))
+            stable = len(data)
+            frame(1, bytes([24,1]))
+            path.write_bytes(data)
+            self.assertEqual(Journal(path).stable, stable)
+            frame(2, bytes([34,0,40,1,64,1]))
+            path.write_bytes(data)
+            self.assertEqual(list(Journal(path).applied_rows()), [(1,bytes([24,1]))])
+            data[stable+18] ^= 1
+            path.write_bytes(data)
+            with self.assertRaisesRegex(AssertionError, "checksum"):
+                Journal(path)
+
+    def test_draining_replies_are_a_subset_of_overlapping_reads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            path = root / "1.prom"
+            base = ('privchat_raft_journal_flushes_total{group="0"} 3\n'
+                    'privchat_raft_journal_overlapping_reads_total{group="0"} 4\n')
+            for n, probes in ((0, None), (3, 1), (3, 2), (5, 0)):
+                extra = "" if probes is None else f'privchat_raft_journal_draining_read_probes_total{{group="0"}} {probes}\n'
+                path.write_text(base + f'privchat_raft_journal_draining_read_replies_total{{group="0"}} {n}\n' + extra)
+                if n + (probes or 0) > 4:
+                    with self.assertRaisesRegex(AssertionError, "read reply counts"):
+                        Acceptance.journal_samples(fixture)
+                else:
+                    self.assertEqual(Acceptance.journal_samples(fixture)["1.prom"][4:7], (4,n,probes or 0))
+
+    def test_receipt_batch_counters_are_summed_per_voter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            for voter in (1, 2):
+                (root / f"{voter}.prom").write_text(
+                    f'privchat_raft_journal_flushes_total{{group="0"}} {voter}\n'
+                    f'privchat_raft_journal_queued_receipt_merges_total{{group="0"}} {voter}\n'
+                    f'privchat_raft_journal_reused_views_total{{group="0"}} {voter+1}\n'
+                    f'privchat_raft_journal_caught_up_views_total{{group="0"}} {voter}\n'
+                    f'privchat_raft_journal_mixed_receipts_total{{group="0"}} {voter}\n'
+                    'privchat_raft_journal_mixed_receipts_total{group="1"} 7\n'
+                    'privchat_raft_journal_standalone_receipt_batches_total{group="1"} 3\n'
+                )
+            samples = Acceptance.journal_samples(fixture)
+            self.assertEqual(samples["1.prom"][-5:], (1, 2, 1, 8, 3))
+            self.assertEqual(samples["2.prom"][-5:], (2, 3, 2, 9, 3))
+
+    def test_submit_diagnostics_ignore_other_logs_and_preserve_slowest_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/"raft-1.log").write_text("regional_submit_us 1 2 3 4 5 6 7 8 9 100000\n"
+                "regional_submit_us 0 0 200000 0 0 0 0 0 0 0 1234\n"
+                "regional_submit_us 1 2 3 4 5 6 7 8 9 100000 extra\n")
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_submit_waits(root)
+            self.assertIn("samples 2 max_us 201234",output.getvalue())
+            self.assertIn("'locks': 200000",output.getvalue())
+            self.assertIn("'locks': 200003",output.getvalue())
+            self.assertIn("'queued': 1234",output.getvalue())
+
+    def test_direct_acks_require_unique_valid_peer_records(self):
+        fixture = Mock()
+        for summary in ("0|0|0","401|401|401","3|2|3","3|3|2"):
+            fixture.sql.return_value = summary
+            with self.assertRaisesRegex(AssertionError, "first peer receipt"):
+                Acceptance.verify_direct_acks(fixture)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for summary in ("1|1|1","400|400|400"):
+                fixture.sql.return_value = summary
+                Acceptance.verify_direct_acks(fixture)
+
+    def test_concurrent_samples_remain_one_json_object_per_line(self):
+        with tempfile.TemporaryFile(mode="w+") as log:
+            with contextlib.redirect_stdout(log), concurrent.futures.ThreadPoolExecutor(4) as pool:
+                list(pool.map(report_line, (json.dumps({"n": n, "data": "a"*12000}) for n in range(40))))
+            log.seek(0)
+            self.assertEqual(sorted(json.loads(line)["n"] for line in log), list(range(40)))
+
     def test_p99_failure_preserves_drain_and_prefix_checks(self):
         with patch("gate_capacity.time.sleep"), contextlib.redirect_stdout(io.StringIO()):
             for p99 in (999.9, 1000, 1013.267):
                 with self.subTest(p99=p99):
                     fixture = Mock()
+                    fixture.raft = False
                     fixture.targets = []
                     fixture.children = []
                     fixture.groups.return_value = (1, 2, 100, p99)
@@ -31,6 +270,39 @@ class CapacityOutcomes(unittest.TestCase):
                         with self.assertRaisesRegex(AssertionError, "group 0 P99"):
                             Capacity.run(fixture, "group", 0, 1, verify=audit)
                     audit.assert_called_once()
+
+    def test_batch_counts_ignore_invalid_and_out_of_range_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)/"sdk.log"
+            log.write_text("receipt_batch 1\nreceipt_batch 4\nreceipt_batch 17\ntimeline_batch 16\ntimeline_batch 2\ntimeline_batch 1\n"
+                           "timeline_batch 17\ntimeline_batch 3 extra\n")
+            samples, offset = actor_sample(log)
+            self.assertEqual(samples["receipt_batches"], {"transactions":1,"rows":4,"max_rows":4})
+            self.assertEqual(samples["timeline_batches"], {
+                "transactions": 2, "rows": 18, "max_rows": 16,
+            })
+            with log.open("a") as stream:
+                stream.write("timeline_rpc head 1 2\n")
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_actor("worker",actor_sample(log)[0])
+            self.assertIn("burst actor worker head_actor",output.getvalue())
+            self.assertIn("burst batches worker",output.getvalue())
+            offset=log.stat().st_size
+            self.assertEqual(actor_sample(log,offset)[0],{})
+
+    def test_actor_leaf_intervals_are_distinct_and_legacy_logs_remain_readable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)/"sdk.log"
+            log.write_text("timeline_rpc head 150000 2000\n"
+                           "timeline_wait head 5000 0 0 0 0 0 0 90000 3000 2000 50000\n"
+                           "timeline_wait head 100000 0 0 0 0 0 0\n"
+                           "timeline_wait head 100000 0 0 0 0 0 0 5 4\n")
+            stats = actor_sample(log)[0]["head_actor"]
+            self.assertEqual(stats["slow_waits"], 2)
+            self.assertEqual(stats["longest_wait_ms"]["rpc"], 50)
+            self.assertEqual(stats["total_slow_wait_ms"]["timeline"], 90)
+            self.assertEqual(sum(stats["total_slow_wait_ms"].values()), 250)
 
     def test_wait_categories_are_bounded_and_separate(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -85,7 +357,15 @@ class CapacityOutcomes(unittest.TestCase):
                 ("1","proposal"): {"slow_total": 7},
                 ("0","projection_wait"): {"incomplete_total": 3},
             })
-            groups = Capacity.raft_sample(fixture)["groups"]
+            (metrics / "privchat_raft.fixture.local.3.prom").write_text(
+                'privchat_raft_journal_full_slow_total{node="3",group="0"} 9\n'
+                'privchat_raft_journal_apply_max_microseconds{node="3",group="1"} 123456\n'
+            )
+            snapshot = Capacity.raft_sample(fixture)
+            self.assertEqual(snapshot["journal_voters"], {
+                "3": {"0": {"full_slow_total": 9}, "1": {"apply_max_microseconds": 123456}}
+            })
+            groups = snapshot["groups"]
             self.assertEqual(groups["1"]["read_index_retries_total"], 4)
             self.assertEqual(groups["1"]["proposal_slow_total"], 7)
             self.assertEqual(groups["0"]["projection_wait_incomplete_total"], 3)
@@ -107,6 +387,18 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(result.stdout.splitlines(), [
                 prefix + "connections", prefix + "group --groups 4",
                 prefix + "link", "Raft capacity failures 1/3",
+            ])
+            (scripts / "gate-msg-e2e.sh").write_text(
+                'echo "$PRIVCHAT_RAFT_CHANNEL_BATCH $*"\n'
+                'if [[ "$*" == *"--lost-commit-receipt"* ]]; then exit 1; fi\n'
+            )
+            result = subprocess.run(["bash", runner, "raft-pairs"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            prefix = "1 multi --raft-release --raft-groups 4 "
+            self.assertEqual(result.stdout.splitlines(), [
+                prefix + "--capacity group --groups 4",
+                prefix + "--pg-failover --acceptance interrupt --lost-commit-receipt",
+                prefix + "--acceptance crash", "Raft capacity failures 1/3",
             ])
 
 

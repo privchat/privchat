@@ -49,17 +49,37 @@ struct Batch {
     last_term: i64,
 }
 
-fn batch(path: PathBuf, from: u64, end: u64) -> Result<Batch> {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut stmt =
-        db.prepare("SELECT data FROM log WHERE idx>? AND idx<=? ORDER BY idx LIMIT 32")?;
-    let mut rows = stmt.query(rusqlite::params![from, end])?;
+struct Reader(PathBuf);
+impl Reader {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+    async fn read(&self, archive: Option<archive::Recovery>, from: u64, end: u64) -> Result<Batch> {
+        let path = self.0.clone();
+        tokio::task::spawn_blocking(move || batch(path, archive, from, end)).await?
+    }
+}
+fn batch(path: PathBuf, archive: Option<archive::Recovery>, from: u64, end: u64) -> Result<Batch> {
+    let live = if archive.is_none() {
+        Some(disk::view(&path)?)
+    } else {
+        None
+    };
     let mut result = vec![];
     let mut last_term = 0;
     let mut bytes = 0;
-    while let Some(row) = rows.next()? {
-        let data: Vec<u8> = row.get(0)?;
+    for i in from + 1..=end.min(from.saturating_add(32)) {
+        let data = match &archive {
+            Some(stage) => stage.raw(i)?,
+            None => {
+                let view = live.as_ref().unwrap().read().unwrap();
+                ensure!(
+                    i <= view.log.state.applied,
+                    "projection ahead of application"
+                );
+                view.log.raw(i)?
+            }
+        };
         let e = Entry::decode(data.as_slice())?;
         ensure!(e.index == from + result.len() as u64 + 1, "projection gap");
         ensure!(e.term > 0, "missing log term");
@@ -93,6 +113,7 @@ fn batch(path: PathBuf, from: u64, end: u64) -> Result<Batch> {
 }
 
 async fn project(
+    reader: &mut Reader,
     pool: &PgPool,
     c: &Config,
     term: i64,
@@ -103,7 +124,13 @@ async fn project(
 ) -> Result<u64> {
     use sqlx::Connection;
     let deadline = Duration::from_secs(c.pressure.projection_timeout_seconds);
-    let mut connection = pool.acquire().await?;
+    let expires = tokio::time::Instant::now() + deadline;
+    let mut connection = tokio::time::timeout_at(expires, pool.acquire())
+        .await
+        .map_err(|elapsed| {
+            anyhow::Error::new(elapsed)
+                .context("projection deadline exceeded acquiring PostgreSQL connection")
+        })??;
     // A canceled COMMIT has an unknown outcome. Never return this socket
     // to the pool or publish 'next' until a new transaction checks the cursor.
     let apply = async {
@@ -136,14 +163,11 @@ async fn project(
             return Ok(from);
         }
         let end = if single { from + 1 } else { end };
-        let (path, end) = match recovery {
-            Some(stage) if from < stage.floor => {
-                (stage.file.path().to_owned(), end.min(stage.floor))
-            }
-            _ => (c.path(), end),
+        let (archive, end) = match recovery {
+            Some(stage) if from < stage.floor => (Some(stage.clone()), end.min(stage.floor)),
+            _ => (None, end),
         };
-        let Batch { entries, last_term } =
-            tokio::task::spawn_blocking(move || batch(path, from, end)).await??;
+        let Batch { entries, last_term } = reader.read(archive, from, end).await?;
         let next = from + entries.len() as u64;
         for (offset, (ctx, e)) in entries.into_iter().enumerate() {
             routes::apply(&mut tx, c, from + offset as u64 + 1, &ctx, &e).await?;
@@ -165,7 +189,7 @@ async fn project(
         tx.commit().await?;
         Ok(next)
     };
-    match timeout(deadline, apply).await {
+    match tokio::time::timeout_at(expires, apply).await {
         Ok(value) => value,
         Err(elapsed) => {
             drop(connection.detach());
@@ -274,15 +298,10 @@ type Projector = (
 // Any other applied entry requires the original PostgreSQL baseline. The
 // journal alone cannot reconstruct business rows outside the Raft image.
 fn verify_initial_prefix(path: PathBuf, group: usize, end: u64) -> Result<()> {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut stmt = db.prepare("SELECT idx,data FROM log WHERE idx<=? ORDER BY idx")?;
-    let mut rows = stmt.query([end])?;
+    let view = disk::view(&path)?;
     let mut seen = 0;
-    while let Some(row) = rows.next()? {
-        let idx: u64 = row.get(0)?;
-        let data: Vec<u8> = row.get(1)?;
-        let entry = Entry::decode(data.as_slice())?;
+    for idx in 1..=end {
+        let entry = view.read().unwrap().log.entry(idx)?;
         ensure!(
             idx == seen + 1 && entry.index == idx,
             "incomplete bootstrap prefix"
@@ -308,24 +327,10 @@ fn verify_initial_prefix(path: PathBuf, group: usize, end: u64) -> Result<()> {
 // The cursor term fences a PG writer, not a Raft entry. Validate the
 // log ID separately before accepting an existing database prefix.
 fn log_term(path: PathBuf, index: u64, floor: u64) -> Result<i64> {
-    let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let term = if index == floor {
-        let data: Vec<u8> =
-            db.query_row("SELECT anchor FROM raft_meta WHERE id=1", [], |r| r.get(0))?;
-        let snapshot = Snapshot::decode(data.as_slice())?;
-        ensure!(
-            snapshot.get_metadata().index == index,
-            "checkpoint position changed"
-        );
-        snapshot.get_metadata().term
-    } else {
-        let data: Vec<u8> =
-            db.query_row("SELECT data FROM log WHERE idx=?", [index], |r| r.get(0))?;
-        let entry = Entry::decode(data.as_slice())?;
-        ensure!(entry.index == index, "cursor log index mismatch");
-        entry.term
-    };
+    let handle = disk::view(&path)?;
+    let view = handle.read().unwrap();
+    ensure!(view.log.floor() == floor, "checkpoint position changed");
+    let term = view.log.term(index)?;
     ensure!(term > 0, "missing log term at persisted index");
     Ok(i64::try_from(term)?)
 }
@@ -436,11 +441,20 @@ pub(super) async fn start(projects: Vec<Projector>, url: &str) -> Result<(PgPool
         let expected = if pos == 0 {
             0
         } else {
-            let path = recovery
-                .as_ref()
-                .map(|r| r.file.path().to_owned())
-                .unwrap_or_else(|| c.path());
-            tokio::task::spawn_blocking(move || log_term(path, pos as u64, floor)).await??
+            let stage = recovery.clone();
+            let path = c.path();
+            tokio::task::spawn_blocking(move || match stage {
+                None => log_term(path, pos as u64, floor),
+                Some(stage) => {
+                    let entry = Entry::decode(stage.raw(pos as u64)?.as_slice())?;
+                    ensure!(
+                        entry.index == pos as u64 && entry.term > 0,
+                        "invalid archived log ID"
+                    );
+                    Ok(i64::try_from(entry.term)?)
+                }
+            })
+            .await??
         };
         if has_log_term {
             ensure!(
@@ -516,6 +530,7 @@ async fn run_projector(
     mut recovery: Option<archive::Recovery>,
     stats: Arc<Stats>,
 ) {
+    let mut reader = Reader::new(c.path());
     let mut single = false;
     loop {
         let end = *rx.borrow_and_update();
@@ -529,7 +544,18 @@ async fn run_projector(
                 Err(_) => {}
             }
         }
-        match project(&pool, &c, term, published, end, recovery.as_ref(), single).await {
+        match project(
+            &mut reader,
+            &pool,
+            &c,
+            term,
+            published,
+            end,
+            recovery.as_ref(),
+            single,
+        )
+        .await
+        {
             Ok(next) => {
                 if recovery.as_ref().is_some_and(|r| next >= r.floor) {
                     recovery = None;
@@ -571,6 +597,80 @@ mod scratch;
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn reader_requires_contiguous_applied_prefix() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("raft.wal");
+        let mut d = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+        let reader = Reader::new(path.clone());
+        let entries: Vec<_> = (1..=3)
+            .map(|index| Entry {
+                term: index,
+                index,
+                ..Default::default()
+            })
+            .collect();
+        d.save(
+            &entries,
+            Some(HardState {
+                term: 3,
+                vote: 1,
+                commit: 3,
+            }),
+            &entries[..2],
+            &BTreeMap::new(),
+        )?;
+        assert_eq!(reader.read(None, 0, 2).await?.last_term, 2);
+        assert!(reader.read(None, 1, 3).await.is_err());
+        d.save(&[], None, &entries[2..], &BTreeMap::new())?;
+        assert_eq!(reader.read(None, 2, 3).await?.last_term, 3);
+        drop(d);
+        assert!(reader.read(None, 2, 3).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn projection_budget_includes_connection_startup() -> Result<()> {
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let opts = PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(listener.local_addr()?.port())
+            .ssl_mode(PgSslMode::Disable)
+            .username("fixture")
+            .database("fixture");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy_with(opts);
+        let mut c = super::super::tests::fixture();
+        c.pressure.projection_timeout_seconds = 1;
+        let mut reader = Reader::new(c.path());
+        let stalled = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_u8().await.unwrap();
+            socket
+        };
+        let (err, mut socket) = timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                project(&mut reader, &pool, &c, 1, 0, 1, None, false),
+                stalled
+            )
+        })
+        .await?;
+        let err = err.unwrap_err();
+        assert!(err.is::<tokio::time::error::Elapsed>());
+        assert!(err.to_string().contains("acquiring PostgreSQL"));
+        let mut buf = [0; 1024];
+        timeout(Duration::from_secs(1), async {
+            while socket.read(&mut buf).await? != 0 {}
+            std::io::Result::Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
     #[test]
     fn projector_backoff_is_bounded_and_staggered() {
         for group in 0..16 {
@@ -585,15 +685,23 @@ mod tests {
     #[test]
     fn log_term_at_checkpoint_uses_snapshot_metadata() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("raft.sqlite");
-        let db = rusqlite::Connection::open(&path)?;
-        db.execute_batch("CREATE TABLE raft_meta(id INTEGER PRIMARY KEY,anchor BLOB NOT NULL)")?;
+        let path = root.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
         let mut snapshot = Snapshot::default();
+        snapshot.data = [b"g".as_slice(), &[0; 32]].concat();
         snapshot.mut_metadata().index = 88;
         snapshot.mut_metadata().term = 7;
-        db.execute(
-            "INSERT INTO raft_meta VALUES(1,?)",
-            [snapshot.encode_to_vec()],
+        snapshot
+            .mut_metadata()
+            .mut_conf_state()
+            .set_voters(vec![1, 2, 3]);
+        disk.install(
+            snapshot,
+            HardState {
+                term: 7,
+                vote: 1,
+                commit: 88,
+            },
         )?;
         assert_eq!(log_term(path.clone(), 88, 88)?, 7);
         assert!(log_term(path, 89, 89).is_err());
@@ -603,18 +711,23 @@ mod tests {
     #[test]
     fn only_election_and_binding_entries_can_initialize_postgres() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let path = root.path().join("raft.sqlite");
-        let db = rusqlite::Connection::open(&path)?;
-        db.execute_batch("CREATE TABLE log(idx INTEGER PRIMARY KEY,data BLOB NOT NULL)")?;
+        let path = root.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
         let mut entry = Entry {
             index: 1,
             term: 1,
             ..Default::default()
         };
-        let store = |entry: &Entry| {
-            db.execute(
-                "INSERT OR REPLACE INTO log VALUES(?1,?2)",
-                rusqlite::params![entry.index, entry.encode_to_vec()],
+        let mut store = |entry: &Entry| {
+            disk.save(
+                std::slice::from_ref(entry),
+                Some(HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: 0,
+                }),
+                &[],
+                &BTreeMap::new(),
             )
         };
         store(&entry)?;
@@ -762,9 +875,8 @@ mod tests {
             .bind(c.identity())
             .execute(&pool)
             .await?;
+        let mut disk = Disk::open(&c.path(), "g/1", vec![1, 2, 3])?;
         {
-            let db = rusqlite::Connection::open(c.path())?;
-            db.execute_batch("CREATE TABLE log(idx INTEGER PRIMARY KEY,data BLOB NOT NULL)")?;
             for (index, version) in [(1_u64, 1_i64), (2, 0), (3, 3), (4, 4), (5, 6)] {
                 let mut entry = Entry {
                     index,
@@ -782,15 +894,22 @@ mod tests {
                     }))?
                     .into();
                 }
-                db.execute(
-                    "INSERT INTO log VALUES(?1,?2)",
-                    rusqlite::params![index, entry.encode_to_vec()],
+                disk.save(
+                    std::slice::from_ref(&entry),
+                    Some(HardState {
+                        term: 7,
+                        vote: 1,
+                        commit: index,
+                    }),
+                    std::slice::from_ref(&entry),
+                    &BTreeMap::new(),
                 )?;
             }
         }
+        let mut reader = Reader::new(c.path());
         // Discard the successful transaction result, just as on lost delivery.
-        let _ = project(&pool, &c, 7, 0, 2, None, false).await?;
-        let recovered = project(&pool, &c, 7, 0, 3, None, false).await?;
+        let _ = project(&mut reader, &pool, &c, 7, 0, 2, None, false).await?;
+        let recovered = project(&mut reader, &pool, &c, 7, 0, 3, None, false).await?;
         assert_eq!(recovered, 2);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT persisted_term FROM privchat_raft_cursor")
@@ -798,7 +917,7 @@ mod tests {
                 .await?,
             7
         );
-        let blocked = project(&pool, &c, 7, recovered, 3, None, false)
+        let blocked = project(&mut reader, &pool, &c, 7, recovered, 3, None, false)
             .await
             .unwrap_err();
         assert!(blocked
@@ -816,7 +935,7 @@ mod tests {
         sqlx::query("UPDATE privchat_raft_cursor SET term=8")
             .execute(&pool)
             .await?;
-        assert!(project(&pool, &c, 7, 2, 3, None, false)
+        assert!(project(&mut reader, &pool, &c, 7, 2, 3, None, false)
             .await
             .unwrap_err()
             .is::<FenceLost>());
@@ -840,13 +959,19 @@ mod tests {
             assert_eq!(*cursor.borrow(), 2);
             assert_eq!(stats.snapshot(), (1, 0, 1));
         }
-        assert!(project(&pool, &c, 8, 3, 3, None, false)
+        assert!(project(&mut reader, &pool, &c, 8, 3, 3, None, false)
             .await
             .unwrap_err()
             .to_string()
             .contains("regressed"));
-        assert_eq!(project(&pool, &c, 8, 2, 3, None, false).await?, 3);
-        assert_eq!(project(&pool, &c, 8, 2, 3, None, false).await?, 3);
+        assert_eq!(
+            project(&mut reader, &pool, &c, 8, 2, 3, None, false).await?,
+            3
+        );
+        assert_eq!(
+            project(&mut reader, &pool, &c, 8, 2, 3, None, false).await?,
+            3
+        );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT version FROM writes ORDER BY version")
                 .fetch_all(&pool)

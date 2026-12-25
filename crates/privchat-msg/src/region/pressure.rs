@@ -55,7 +55,7 @@ impl Limits {
 
 // Recheck space between periodic samples. Every call runs on the same
 // coordinator loop after drive() has flushed the preceding local batch.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Headroom {
     entries: u64,
     bytes: u64,
@@ -273,10 +273,150 @@ fn slow_projection_progress_does_not_mask_age() {
 // Hold reservations while queued, and while the submitter awaits the result.
 // Acquiring without waiting prevents a busy shard from blocking ReadIndex.
 pub(super) type Reservation = Arc<(Permit, Permit, Permit, Permit)>;
+// A dropped or ambiguous proposal leaves its keys busy until retirement.
+// Timestamp completions too: an ingress may begin during an earlier proposal
+// and finish before its apply receipt. A later zero count alone proves nothing.
+#[derive(Default)]
+struct Stamp {
+    changed: u64,
+    active: u64,
+}
+impl Stamp {
+    fn update(&mut self, now: u64, start: bool) {
+        self.changed = now;
+        self.active = if start {
+            self.active.saturating_add(1)
+        } else {
+            self.active
+                .checked_sub(1)
+                .expect("unpaired proposal completion")
+        };
+    }
+    fn clean(&self, since: u64) -> bool {
+        self.active == 0 && self.changed <= since
+    }
+}
+
+const STRIPES: usize = 1024;
+#[derive(Default)]
+struct History {
+    all: Stamp,
+    global: Stamp,
+    keys: Vec<Stamp>,
+}
+
+#[derive(Default)]
+pub(super) struct Generation(std::sync::Mutex<History>);
+impl Generation {
+    fn slots((channel, sender): (u64, u64)) -> [usize; 2] {
+        // Mix Snowflake IDs before masking. A collision only forces a fresh read.
+        use std::hash::{DefaultHasher, Hasher};
+        let slot = |id| {
+            let mut h = DefaultHasher::new();
+            h.write_u64(id);
+            h.finish() as usize % STRIPES
+        };
+        [slot(channel), STRIPES + slot(sender)]
+    }
+    pub(super) fn quiet(&self) -> Option<u64> {
+        let h = self.0.lock().unwrap();
+        (h.all.active == 0 && h.all.changed != u64::MAX).then_some(h.all.changed)
+    }
+    pub(super) fn snapshot(&self) -> Option<u64> {
+        let h = self.0.lock().unwrap();
+        (h.global.active == 0 && h.all.changed != u64::MAX).then_some(h.all.changed)
+    }
+    pub(super) fn valid(&self, since: u64, keys: (u64, u64)) -> bool {
+        let h = self.0.lock().unwrap();
+        since <= h.all.changed
+            && h.all.changed != u64::MAX
+            && h.global.clean(since)
+            && Self::slots(keys)
+                .into_iter()
+                .all(|i| h.keys.get(i).is_none_or(|s| s.clean(since)))
+    }
+    pub(super) fn update(&self, keys: Option<(u64, u64)>, start: bool) {
+        let mut h = self.0.lock().unwrap();
+        let now = h.all.changed.saturating_add(1);
+        h.all.update(now, start);
+        if let Some(keys) = keys {
+            h.keys.resize_with(2 * STRIPES, Stamp::default);
+            for slot in Self::slots(keys) {
+                h.keys[slot].update(now, start);
+            }
+        } else {
+            h.global.update(now, start);
+        }
+    }
+    pub(super) fn start(&self) {
+        self.update(None, true);
+    }
+    pub(super) fn resolved(&self) {
+        self.update(None, false);
+    }
+}
+
+#[test]
+fn quiet_generation_excludes_inflight_and_unknown_handoffs() {
+    let g = Generation::default();
+    let before = g.quiet().unwrap();
+    g.start();
+    g.start();
+    assert_eq!(g.quiet(), None);
+    g.resolved();
+    assert_eq!(g.quiet(), None);
+    g.resolved();
+    assert_ne!(g.quiet().unwrap(), before);
+    g.start(); // unknown
+    g.start();
+    g.resolved();
+    assert_eq!(g.quiet(), None);
+    let g = Generation::default();
+    g.0.lock().unwrap().all.changed = u64::MAX - 1;
+    g.start();
+    g.resolved();
+    assert_eq!(g.quiet(), None);
+    assert!(g.snapshot().is_none());
+    assert!(!g.valid(u64::MAX - 1, (1, 2)));
+}
+
+#[test]
+fn scoped_view_fences_claims_across_channels_and_completions_across_ingress() {
+    let g = Generation::default();
+    let first = g.snapshot().unwrap();
+    let key = (41, 11);
+    let other = (42, 12);
+    g.update(Some(key), true);
+    let during = g.snapshot().unwrap();
+    assert!(g.quiet().is_none());
+    assert!(g.valid(first, other));
+    assert!(!g.valid(during, (41, 12)));
+    assert!(!g.valid(during, (42, 11)));
+    g.update(Some(key), false);
+    assert!(!g.valid(during, key));
+    assert!(!g.valid(first, (42, 11)));
+    assert!(g.valid(during, other));
+    let after = g.snapshot().unwrap();
+    assert!(g.valid(after, key));
+    g.start();
+    assert!(g.snapshot().is_none());
+    assert!(!g.valid(after, other));
+    g.resolved();
+    assert!(!g.valid(after, other));
+    let now = g.snapshot().unwrap();
+    g.update(Some(key), true); // canceled
+    g.update(Some(key), true);
+    g.update(Some(key), false);
+    assert!(!g.valid(g.snapshot().unwrap(), key));
+    assert!(g.valid(now, other));
+}
+
 pub(super) struct Admission {
+    pub(super) generation: Generation,
     node: Budget,
     slots: Budget,
     groups: Vec<(Budget, Budget)>,
+    pub(super) receipts: Vec<tokio::sync::Semaphore>,
 }
 impl Admission {
     pub(super) fn new(count: usize) -> Self {
@@ -284,6 +424,10 @@ impl Admission {
         let bytes = if count == 1 { 64 << 20 } else { 16 << 20 };
         Self {
             node: byte_budget(),
+            generation: Generation::default(),
+            // Even at the warning limit (8), leave half the per-group
+            // write window for foreground work during reconnect bursts.
+            receipts: (0..count).map(|_| tokio::sync::Semaphore::new(4)).collect(),
             slots: Arc::new(tokio::sync::Semaphore::new(224)),
             groups: (0..count)
                 .map(|_| {

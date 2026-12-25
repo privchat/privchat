@@ -27,4 +27,4 @@ pub mod storage;
 pub use message::{DeliveryStatus, MessagePriority, OfflineMessage};
 pub use queue::{OfflineQueueManager, QueueStats};
 pub use scheduler::{OfflineScheduler, SchedulerConfig};
-pub use storage::{SledStorage, StorageBackend};
+pub use storage::StorageBackend;

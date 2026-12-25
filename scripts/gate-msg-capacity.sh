@@ -2,6 +2,14 @@
 # Release tests only. No production configuration or credentials are used.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Some macOS rustup distributions ship rust-objcopy without a working
+# relative LLVM runpath. Scope the fallback to the selected build toolchain.
+if [[ "$OSTYPE" == darwin* && "${1:-short}" == *build ]]; then
+    llvm_lib="$(rustc --print sysroot)/lib"
+    if [[ -f "$llvm_lib/libLLVM.dylib" ]]; then
+        export DYLD_FALLBACK_LIBRARY_PATH="$llvm_lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+    fi
+fi
 case "${1:-short}" in
     phase3-build)
         profile=${PRIVCHAT_CAPACITY_BUILD:-phase3}
@@ -39,12 +47,24 @@ case "${1:-short}" in
         echo "Raft burst failures $failures/$((2 * rounds))"
         test "$failures" -eq 0
         ;;
-    raft-short)
+    raft-short|raft-pairs)
         failures=0
-        for test in connections group link; do
-            # Bash 3.2 treats empty arrays as unset under nounset.
-            flags=(--raft-release --raft-groups "${2:-2}" --capacity "$test")
-            if [[ "$test" == group ]]; then flags+=(--groups 4); fi
+        if [[ "$1" == raft-pairs ]]; then
+            export PRIVCHAT_RAFT_CHANNEL_BATCH=1
+            groups=4
+            cases=(group receipt crash)
+        else
+            groups=${2:-2}
+            cases=(connections group link)
+        fi
+        for test in "${cases[@]}"; do
+            flags=(--raft-release --raft-groups "$groups")
+            case "$test" in
+                group) flags+=(--capacity group --groups 4) ;;
+                receipt) flags+=(--pg-failover --acceptance interrupt --lost-commit-receipt) ;;
+                crash) flags+=(--acceptance crash) ;;
+                *) flags+=(--capacity "$test") ;;
+            esac
             if bash scripts/gate-msg-e2e.sh multi "${flags[@]}"; then
                 continue
             else
@@ -71,5 +91,5 @@ case "${1:-short}" in
         mode=${2:?expected monolith or multi}
         exec bash scripts/gate-msg-e2e.sh "$mode" --capacity soak --seconds "${3:-86400}"
         ;;
-    *) echo "usage: $0 phase3-build|build|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-short [groups] | raft-soak [seconds] [groups]" >&2; exit 2 ;;
+    *) echo "usage: $0 phase3-build|build|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-short [groups] | raft-pairs | raft-soak [seconds] [groups]" >&2; exit 2 ;;
 esac

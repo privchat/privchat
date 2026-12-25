@@ -95,7 +95,7 @@ pub async fn register_routes(services: RpcServiceContext) {
     GLOBAL_RPC_ROUTER
         .register(routes::sync::SUBMIT, move |body, ctx| {
             let services = services_clone.clone();
-            async move { handle_submit_rpc(body, services, ctx).await }
+            async move { crate::regional::submit_timing::measure(handle_submit_rpc(body, services, ctx)).await }
         })
         .await;
 
@@ -342,6 +342,15 @@ async fn handle_submit_rpc(
     } else {
         None
     };
+    if let Some(version) = version {
+        if let Some(receipt) = crate::regional::submit_view::pending_retry(
+            &request, sender_id, &device_id, version, services.message_repository.pool(),
+        ).await.map_err(RpcError::from)? {
+            return serde_json::to_value(receipt)
+                .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)));
+        }
+    }
+    crate::regional::submit_timing::mark(crate::regional::submit_timing::Stage::Policy);
     let response = services
         .sync_service
         .submit_with_session(request, sender_id, &device_id, version)
@@ -358,6 +367,7 @@ async fn handle_submit_rpc(
         })?;
 
     if crate::regional::enabled() {
+        crate::regional::submit_timing::acknowledged(response.server_msg_id);
         // Message views are already part of the replicated event. Only the
         // optional external event needs a post-projection lookup.
         if services.server_event_client.is_some() {
@@ -408,14 +418,18 @@ async fn handle_batch_get_channel_pts_rpc(
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
     if crate::regional::enabled() {
         use privchat_protocol::rpc::sync::{BatchGetChannelPtsResponse, ChannelPtsInfo};
-        let _guard = crate::regional::projected_view().await.map_err(view_unavailable)?;
-        let ids: Vec<_> = request.channels.iter().map(|ch| ch.channel_id as i64).collect();
+        let keys: Vec<_> = request.channels.iter().map(|ch| ch.channel_id).collect();
+        let (_guard, pending) = crate::regional::batch_view(&keys).await.map_err(view_unavailable)?;
+        let ids: Vec<_> = keys.into_iter().map(|id| id as i64).collect();
         let heads = visible_heads(&services, &ids, user_id).await?;
         let channel_pts_map = request.channels.into_iter().filter_map(|ch| {
+            // A journal row never grants visibility. PG may have advanced
+            // further since ReadIndex, but must not regress the observed PTS.
+            let visible = *heads.get(&(ch.channel_id as i64))? as u64;
             Some(ChannelPtsInfo {
                 channel_id: ch.channel_id,
                 channel_type: ch.channel_type,
-                current_pts: *heads.get(&(ch.channel_id as i64))? as u64,
+                current_pts: visible.max(pending.get(&ch.channel_id).copied().unwrap_or(0)),
             })
         }).collect();
         return serde_json::to_value(BatchGetChannelPtsResponse { channel_pts_map })

@@ -52,6 +52,7 @@ pub(super) fn partition(image: &regional::Image) -> Result<usize> {
         regional::Image::Relationship(r) => r.key(),
         regional::Image::CreateDirect(c) => u64::try_from(c.channel)?,
         regional::Image::CreateGroup(c) => u64::try_from(c.channel)?,
+        regional::Image::Delivered(r) => r.channel_id,
         regional::Image::ReadCursor(c) => u64::try_from(c.channel)?,
         regional::Image::Membership(m) => u64::try_from(m.channel)?,
         regional::Image::Rejected => 0,
@@ -134,6 +135,58 @@ async fn route_guard(
         .map_err(|_| regional::AdmissionRejected("partition frozen"))?)
 }
 
+// Keep every receiver and the route guard until the entire series resolves.
+// A single pressure refusal is not proof that no prefix has committed.
+pub(super) async fn series_outcome(answers: Vec<oneshot::Receiver<Result<u64>>>) -> Result<()> {
+    let results = futures::future::join_all(answers).await;
+    if results.len() < 2 {
+        return Err(regional::ProposalUnconfirmed.into());
+    }
+    if results
+        .iter()
+        .all(|r| matches!(r, Ok(Err(e)) if e.is::<regional::AdmissionRejected>()))
+    {
+        return Err(regional::AdmissionRejected("entire channel batch refused").into());
+    }
+    let mut last: Option<u64> = None;
+    for result in results {
+        let Ok(Ok(index)) = result else {
+            return Err(regional::ProposalUnconfirmed.into());
+        };
+        if index == 0 || last.is_some_and(|n| n.checked_add(1) != Some(index)) {
+            return Err(regional::ProposalUnconfirmed.into());
+        }
+        last = Some(index);
+    }
+    Ok(())
+}
+
+// Restrict the exemption to ordinary, registry-keyed sends. Anything
+// touching policy, attachments, dedup keys or multiple timelines is global.
+pub(super) fn message_scope(image: &regional::Image) -> Option<(u64, u64)> {
+    let regional::Image::V1(e) = image else {
+        return None;
+    };
+    if e.message.is_none()
+        || !e.files.is_empty()
+        || e.revoke.is_some()
+        || e.rename.is_some()
+        || e.dedup.is_some()
+    {
+        return None;
+    }
+    let r = e.registry.as_ref()?;
+    let channel = e.commit["channel_id"].as_u64()?;
+    let sender = e.commit["sender_id"].as_u64()?;
+    (channel > 0
+        && sender > 0
+        && r["channel_id"] == channel
+        && r["sender_id"] == sender
+        && r["local_message_id"].as_i64()? != 0
+        && image.validate().is_ok())
+    .then_some((channel, sender))
+}
+
 impl Client {
     pub(super) async fn read_route(
         &self,
@@ -148,23 +201,188 @@ impl Client {
         data: Vec<u8>,
         context: Vec<u8>,
     ) -> Result<u64> {
+        self.enqueue(group, data, context, false).await
+    }
+
+    async fn enqueue(
+        &self,
+        group: usize,
+        data: Vec<u8>,
+        context: Vec<u8>,
+        delivery: bool,
+    ) -> Result<u64> {
+        self.enqueue_scoped(group, data, context, delivery, None)
+            .await
+    }
+    async fn enqueue_scoped(
+        &self,
+        group: usize,
+        data: Vec<u8>,
+        context: Vec<u8>,
+        delivery: bool,
+        keys: Option<(u64, u64)>,
+    ) -> Result<u64> {
         let (tx, rx) = oneshot::channel();
         let permit = self
             .budget
             .reserve(group, data.len() + context.len())
             .context(regional::AdmissionRejected("proposal budget"))?;
-        self.calls
-            .try_send((group, Call::Write(data, context, tx, permit.clone())))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        // Bound waiters with the existing byte and slot reservations. Only
+        // background work waits here. Keep the original end-to-end deadline.
+        let _delivery_slot = if delivery {
+            Some(
+                tokio::time::timeout_at(deadline, self.budget.receipts[group].acquire())
+                    .await
+                    .context(regional::AdmissionRejected("receipt backlog"))??,
+            )
+        } else {
+            None
+        };
+        let slot = self
+            .calls
+            .try_reserve()
             .map_err(|_| regional::AdmissionRejected("proposal queue unavailable"))?;
-        self.waits[group]
+        // Only the multi-group route for Image::Delivered sets delivery.
+        // Its projection inserts a receipt and cannot affect authorization,
+        // claims, PTS or ownership. Never exempt a generic/system write.
+        if !delivery {
+            self.budget.generation.update(keys, true);
+        }
+        slot.send((
+            group,
+            if delivery {
+                Call::Delivery(data, context, tx, permit.clone())
+            } else {
+                Call::Write(data, context, tx, permit.clone())
+            },
+        ));
+        let result = self.waits[group]
             .proposal
             .measure(async {
-                timeout(Duration::from_secs(6), rx)
+                tokio::time::timeout_at(deadline, rx)
                     .await
                     .context(regional::ProposalUnconfirmed)?
                     .context(regional::ProposalUnconfirmed)?
             })
-            .await
+            .await;
+        if !delivery
+            && (result.is_ok()
+                || result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<regional::AdmissionRejected>()))
+        {
+            self.budget.generation.update(keys, false);
+        }
+        result
+    }
+    pub(super) async fn route_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
+        ensure!(
+            (2..=8).contains(&entries.len()),
+            "invalid message batch size"
+        );
+        ensure!(
+            entries.iter().map(Vec::len).sum::<usize>() <= FRAME_LIMIT / 2,
+            "message batch too large"
+        );
+        let mut last = None;
+        let mut claims = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for bytes in &entries {
+            let image: regional::Image = serde_json::from_slice(bytes)?;
+            image.validate()?;
+            let (channel, pts) = image.position().context("missing batch position")?;
+            if let Some((previous, n)) = last {
+                ensure!(
+                    channel == previous && pts.checked_sub(1) == Some(n),
+                    "nonconsecutive message batch"
+                );
+            }
+            let regional::Image::V1(e) = image else {
+                bail!("invalid batch image")
+            };
+            ensure!(
+                e.message.is_some()
+                    && e.files.is_empty()
+                    && e.revoke.is_none()
+                    && e.rename.is_none()
+                    && e.dedup.is_none(),
+                "invalid batch event"
+            );
+            let r = e.registry.as_ref().context("missing batch claim")?;
+            let local = r["local_message_id"].as_i64().context("claim")?;
+            ensure!(
+                local != 0 && ids.insert(e.commit["server_msg_id"].as_i64().context("message id")?),
+                "missing claim or duplicate server message id"
+            );
+            ensure!(
+                claims.insert((
+                    r["sender_id"].as_i64().context("sender")?,
+                    r["device_id"].as_str().context("device")?.to_owned(),
+                    local
+                )),
+                "duplicate batch claim"
+            );
+            last = Some((channel, pts));
+        }
+        let channel = u64::try_from(last.context("empty batch")?.0)?;
+        let guard = if self.persisted.len() == 1 {
+            None
+        } else {
+            Some(self.read_route(channel_partition(channel)).await?)
+        };
+        let (group, context) = match &guard {
+            None => (0, vec![]),
+            Some(lock) => {
+                let (g, epoch) = (**lock).context("directory not ready")?;
+                (g, [DATA, &epoch.to_be_bytes()].concat())
+            }
+        };
+        let mut rows = Vec::new();
+        let mut answers = Vec::new();
+        let mut permits = Vec::new();
+        for data in entries {
+            let permit = self
+                .budget
+                .reserve(group, data.len() + context.len())
+                .context(regional::AdmissionRejected("channel batch queue budget"))?;
+            let (tx, rx) = oneshot::channel();
+            rows.push((
+                Entry {
+                    data,
+                    context: context.clone(),
+                    ..Default::default()
+                },
+                tx,
+                permit.clone(),
+            ));
+            answers.push(rx);
+            permits.push(permit);
+        }
+        let slot = self
+            .calls
+            .try_reserve()
+            .map_err(|_| regional::AdmissionRejected("channel batch queue unavailable"))?;
+        self.budget.generation.start();
+        slot.send((group, Call::Series(rows)));
+        let result = self.waits[group]
+            .proposal
+            .measure(async {
+                timeout(Duration::from_secs(6), series_outcome(answers))
+                    .await
+                    .context(regional::ProposalUnconfirmed)?
+            })
+            .await;
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|e| e.is::<regional::AdmissionRejected>())
+        {
+            self.budget.generation.resolved();
+        }
+        drop(permits);
+        drop(guard);
+        result
     }
     pub(super) async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
         ensure!(
@@ -174,11 +392,21 @@ impl Client {
         if self.persisted.len() == 1 {
             return Ok((0, self.submit(0, bytes, vec![]).await?));
         }
-        let p = partition(&serde_json::from_slice(&bytes)?)?;
+        let image = serde_json::from_slice(&bytes)?;
+        let p = partition(&image)?;
+        let delivery = matches!(image, regional::Image::Delivered(_));
+        let keys = message_scope(&image);
+        drop(image);
         let lock = self.read_route(p).await?;
         let (group, version) = lock.context("directory not ready")?;
         let index = self
-            .submit(group, bytes, [DATA, &version.to_be_bytes()].concat())
+            .enqueue_scoped(
+                group,
+                bytes,
+                [DATA, &version.to_be_bytes()].concat(),
+                delivery,
+                keys,
+            )
             .await?;
         drop(lock);
         Ok((group, index))
@@ -318,7 +546,7 @@ async fn handoff_retries_refusal_but_fences_unknown_outcome() -> Result<()> {
                     panic!("expected read barrier")
                 };
                 assert_eq!(group, expected);
-                reply.send(9).unwrap();
+                reply.send(ReadPosition::new(9, 9, 9)).unwrap();
             }
             let Some((0, Call::Write(_, ctx, reply, _))) = queue.recv().await else {
                 panic!("expected move")
@@ -370,7 +598,7 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
             };
             assert_eq!(group, expected);
             if group == 3 {
-                reply.send(13).unwrap();
+                reply.send(ReadPosition::new(13, 13, 13)).unwrap();
             } else {
                 held.push(reply);
             }
@@ -384,9 +612,17 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
             assert!(replacements.insert(group, reply).is_none());
         }
         assert!(held[1].is_closed() && held[2].is_closed());
-        replacements.remove(&2).unwrap().send(12).unwrap();
-        replacements.remove(&1).unwrap().send(11).unwrap();
-        held.remove(0).send(10).unwrap();
+        replacements
+            .remove(&2)
+            .unwrap()
+            .send(ReadPosition::new(12, 12, 12))
+            .unwrap();
+        replacements
+            .remove(&1)
+            .unwrap()
+            .send(ReadPosition::new(11, 11, 11))
+            .unwrap();
+        held.remove(0).send(ReadPosition::new(10, 10, 10)).unwrap();
     };
     let (result, ()) = timeout(Duration::from_secs(2), async {
         tokio::join!(client.read_indexes(), drive)
@@ -401,5 +637,255 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
         .collect();
     assert_eq!(retries, [0, 1, 1, 0]);
     assert!(client.wait_projection(vec![1, 1, 1]).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn partial_series_never_reports_definite_rejection_or_success() {
+    let reject = || Err(regional::AdmissionRejected("fixture pressure").into());
+    for (first, last) in [
+        (Some(Ok(10)), Some(reject())),
+        (Some(reject()), Some(Ok(11))),
+        (None, Some(reject())),
+        (Some(reject()), None),
+        (Some(Ok(0)), Some(Ok(1))),
+        (Some(Ok(u64::MAX)), Some(Ok(1))),
+        (Some(Ok(10)), Some(Ok(10))),
+        (Some(reject()), Some(Err(anyhow::anyhow!("unknown")))),
+    ] {
+        let (a, x) = oneshot::channel();
+        let (b, y) = oneshot::channel();
+        let mut pending = Box::pin(series_outcome(vec![x, y]));
+        if let Some(answer) = first {
+            a.send(answer).unwrap();
+        } else {
+            drop(a);
+        }
+        assert!(futures::poll!(&mut pending).is_pending());
+        if let Some(answer) = last {
+            b.send(answer).unwrap();
+        } else {
+            drop(b);
+        }
+        assert!(pending
+            .await
+            .unwrap_err()
+            .is::<regional::ProposalUnconfirmed>());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn series_item(id: u64, pts: i64, claim: i64) -> Result<Vec<u8>> {
+    let regional::Image::V1(mut e) =
+        serde_json::from_slice(&difference::tests::entry(id, pts).data)?
+    else {
+        unreachable!()
+    };
+    e.commit["local_message_id"] = serde_json::json!(claim);
+    e.registry = Some(
+        serde_json::json!({"sender_id":1,"device_id":"unit","decision":"accepted",
+            "local_message_id":claim,"server_msg_id":id,"channel_id":7,"pts":pts}),
+    );
+    Ok(serde_json::to_vec(&regional::Image::V1(e))?)
+}
+
+#[tokio::test]
+async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Result<()> {
+    use self::series_item as item;
+    let (calls, mut queue) = mpsc::channel(8);
+    let (_tx, pos) = watch::channel(1);
+    let client = Client {
+        waits: vec![metrics::Waits::default(), metrics::Waits::default()],
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: (0..4096).map(|_| RwLock::new(Some((1, 7)))).collect(),
+        budget: pressure::Admission::new(2),
+        calls,
+        persisted: vec![pos.clone(), pos],
+    };
+    let before = client.submit_generation().unwrap();
+    let mut ordinary = Box::pin(client.route(item(1, 1, 7)?));
+    assert!(futures::poll!(&mut ordinary).is_pending());
+    let (1, Call::Write(_, _, reply, _)) = queue.try_recv()? else {
+        panic!()
+    };
+    let during = client.submit_generation().unwrap();
+    assert!(!client.reuse_generation(before));
+    assert!(!client.reuse_message_generation(before, 7, 2));
+    assert!(!client.reuse_message_generation(before, 8, 1));
+    assert!(client.reuse_message_generation(before, 8, 2));
+    reply.send(Ok(1)).unwrap();
+    assert_eq!(ordinary.await?, (1, 1));
+    assert!(!client.reuse_message_generation(during, 7, 1));
+    assert!(client.reuse_message_generation(during, 8, 2));
+    assert!(client.reuse_message_generation(client.submit_generation().unwrap(), 7, 1));
+    for last in [
+        item(2, 3, 8)?,
+        item(2, 2, 7)?,
+        item(1, 2, 8)?,
+        item(2, 2, 0)?,
+    ] {
+        assert!(client
+            .route_series(vec![item(1, 1, 7)?, last])
+            .await
+            .is_err());
+        assert!(queue.try_recv().is_err());
+    }
+    let partition = channel_partition(7);
+    // A definite rejection must not disable ingress view reuse forever.
+    let original = client.quiet_generation().unwrap();
+    let mut refused = Box::pin(client.route_series(vec![item(1, 1, 7)?, item(2, 2, 8)?]));
+    assert!(futures::poll!(&mut refused).is_pending());
+    let (1, Call::Series(rows)) = queue.try_recv()? else {
+        panic!()
+    };
+    let mut rows = rows.into_iter();
+    let reject = || Err(regional::AdmissionRejected("fixture pressure").into());
+    rows.next().unwrap().1.send(reject()).unwrap();
+    assert!(futures::poll!(&mut refused).is_pending());
+    assert!(client.quiet_generation().is_none());
+    assert!(client.routes[partition].try_write().is_err());
+    rows.next().unwrap().1.send(reject()).unwrap();
+    assert!(refused
+        .await
+        .unwrap_err()
+        .is::<regional::AdmissionRejected>());
+    assert!(client.routes[partition].try_write().is_ok());
+    assert!(client.quiet_generation().is_some());
+    assert!(!client.reuse_generation(original));
+
+    for final_index in [Some(11), Some(13), None] {
+        let future = client.route_series(vec![item(1, 1, 7)?, item(2, 2, 8)?]);
+        tokio::pin!(future);
+        assert!(timeout(Duration::from_millis(5), &mut future)
+            .await
+            .is_err());
+        let (1, Call::Series(rows)) = queue.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(rows.len(), 2);
+        let mut rows = rows.into_iter();
+        let (first, tx, _) = rows.next().unwrap();
+        assert_eq!(epoch(&first.context)?, 7);
+        tx.send(Ok(10)).unwrap();
+        assert!(timeout(Duration::from_millis(5), &mut future)
+            .await
+            .is_err());
+        assert!(client.routes[partition].try_write().is_err());
+        let (last, tx, _) = rows.next().unwrap();
+        assert_eq!(epoch(&last.context)?, 7);
+        if let Some(n) = final_index {
+            tx.send(Ok(n)).unwrap()
+        } else {
+            drop(tx)
+        }
+        let outcome = future.await;
+        if final_index == Some(11) {
+            outcome?;
+        } else {
+            assert!(outcome.unwrap_err().is::<regional::ProposalUnconfirmed>());
+        }
+        assert!(client.routes[partition].try_write().is_ok());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn receipt_burst_leaves_foreground_and_other_groups_available() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(8);
+    let (_tx, pos) = watch::channel(1);
+    let client = Client {
+        waits: vec![metrics::Waits::default(), metrics::Waits::default()],
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: vec![],
+        budget: pressure::Admission::new(2),
+        calls,
+        persisted: vec![pos.clone(), pos],
+    };
+    let mut active = vec![];
+    for _ in 0..4 {
+        let mut f = Box::pin(client.enqueue(0, vec![1], vec![], true));
+        assert!(futures::poll!(&mut f).is_pending());
+        assert!(matches!(queue.try_recv()?, (0, Call::Delivery(..))));
+        active.push(f);
+    }
+    let mut waiting = Box::pin(client.enqueue(0, vec![2], vec![], true));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(queue.try_recv().is_err());
+    for (g, background) in [(0, false), (1, true)] {
+        let mut other = Box::pin(client.enqueue(g, vec![3], vec![], background));
+        assert!(futures::poll!(&mut other).is_pending());
+        let (group, call) = queue.try_recv()?;
+        assert_eq!(group, g);
+        let tx = match call {
+            Call::Write(_, _, tx, _) | Call::Delivery(_, _, tx, _) => tx,
+            _ => panic!(),
+        };
+        tx.send(Ok(17)).unwrap();
+        assert_eq!(other.await?, 17);
+    }
+    drop(active.pop());
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let (0, Call::Delivery(_, _, tx, _)) = queue.try_recv()? else {
+        panic!()
+    };
+    tx.send(Ok(18)).unwrap();
+    assert_eq!(waiting.await?, 18);
+    drop(active);
+    assert_eq!(client.budget.receipts[0].available_permits(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ingress_generation_invalidated_at_queue_handoff_even_if_caller_drops() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(1);
+    let (_tx, pos) = watch::channel(1);
+    let client = Client {
+        waits: vec![metrics::Waits::default(), metrics::Waits::default()],
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: vec![],
+        budget: pressure::Admission::new(2),
+        calls,
+        persisted: vec![pos.clone(), pos],
+    };
+    let mut generation = client.quiet_generation().unwrap();
+    assert!(client.reuse_generation(generation));
+    let mut receipt = Box::pin(client.enqueue(1, vec![1], vec![], true));
+    assert!(futures::poll!(&mut receipt).is_pending());
+    assert!(client.reuse_generation(generation));
+    let (_, Call::Delivery(_, _, delivered, _)) = queue.try_recv()? else {
+        panic!()
+    };
+    let mut pending = Box::pin(client.submit(1, vec![2], vec![]));
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert!(client.quiet_generation().is_none());
+    assert!(!client.reuse_generation(generation));
+    // Completing a receipt cannot release another call's busy marker.
+    delivered.send(Ok(4)).unwrap();
+    assert_eq!(receipt.await?, 4);
+    assert!(client.quiet_generation().is_none());
+    let (_, Call::Write(_, _, tx, _)) = queue.try_recv()? else {
+        panic!()
+    };
+    tx.send(Ok(5)).unwrap();
+    assert_eq!(pending.await?, 5);
+    assert!(!client.reuse_generation(generation));
+    generation = client.quiet_generation().unwrap();
+    let mut canceled = Box::pin(client.enqueue(1, vec![3], vec![], true));
+    assert!(futures::poll!(&mut canceled).is_pending());
+    drop(canceled);
+    drop(queue.try_recv()?);
+    assert!(client.reuse_generation(generation));
+    let mut lost = Box::pin(client.submit(0, vec![2], vec![]));
+    assert!(futures::poll!(&mut lost).is_pending());
+    drop(lost);
+    drop(queue.try_recv()?);
+    assert!(client.quiet_generation().is_none());
+    assert!(!client.reuse_generation(generation));
     Ok(())
 }

@@ -21,7 +21,7 @@ use tracing::{error, info, warn};
 
 use privchat_server::offline::{
     scheduler::LogMessageDeliverer, MessagePriority, OfflineMessage, OfflineQueueManager,
-    OfflineScheduler, SledStorage, StorageBackend,
+    OfflineScheduler, StorageBackend,
 };
 
 #[tokio::main]

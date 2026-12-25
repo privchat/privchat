@@ -2,8 +2,10 @@
 //! an authority. The ordinary server and Gate do not link a Raft implementation.
 pub(crate) mod account;
 pub(crate) mod application;
+pub(crate) mod channel_batch;
 pub mod create_group;
 pub(crate) mod device;
+pub(crate) mod delivery;
 pub mod direct;
 pub(crate) mod login;
 pub(crate) mod membership;
@@ -13,6 +15,9 @@ pub mod read_cursor;
 pub(crate) mod refresh;
 pub mod relationship;
 mod send_policy;
+pub(crate) mod submit_timing;
+pub(crate) mod submit_view;
+use submit_timing::{mark, Stage};
 use anyhow::{ensure, Context, Result};
 pub(crate) use send_policy::DeviceFence;
 use serde::{Deserialize, Serialize};
@@ -29,15 +34,71 @@ pub struct DifferenceTail {
     pub reservation: tokio::sync::OwnedSemaphorePermit,
 }
 
+/// Only validated applied entries, scoped to one authenticated sender.
+pub struct PendingReceipt {
+    pub sender: u64,
+    pub device: String,
+    pub local: u64,
+    pub channel: u64,
+    pub kind: u8,
+    pub id: u64,
+    pub pts: u64,
+    pub timestamp: i64,
+}
+
+pub enum SubmitRead {
+    Projected,
+    Tail(Vec<PendingReceipt>),
+    /// Validated sender with no pending receipt. Reuse still requires
+    /// every original ReadIndex to be projected under the write locks.
+    CatchingUp { sender: u64, indexes: Vec<u64> },
+}
+
 #[async_trait::async_trait]
 pub trait Authority: Send + Sync {
     async fn replicate(&self, data: Vec<u8>) -> Result<()>;
+    // Optional all-or-none admission of consecutive ordinary messages.
+    // Never emulate it by sending individual requests after a partial error.
+    async fn replicate_series(&self, _entries: Vec<Vec<u8>>) -> Result<()> {
+        Err(AdmissionRejected("channel batching unavailable").into())
+    }
     async fn barrier(&self) -> Result<()>;
+    /// A policy-only ingress read must never authorize generation reuse.
+    async fn submit_ingress(&self, _sender: Option<u64>) -> Result<SubmitRead> {
+        self.barrier().await?;
+        Ok(SubmitRead::Projected)
+    }
+    async fn receipt_policy(&self) -> Result<()> {
+        self.barrier().await
+    }
+    async fn message_barrier(&self, _channel: u64, _sender: u64, _device: &str, _local: u64) -> Result<Option<(i64, i64)>> {
+        self.barrier().await?;
+        Ok(None)
+    }
+    // Opt-in only for an authority tracking every handoff that can affect a submit.
+    fn quiet_generation(&self) -> Option<u64> { None }
+    fn submit_generation(&self) -> Option<u64> { self.quiet_generation() }
+    fn reuse_message_generation(&self, generation: u64, _channel: u64, _sender: u64) -> bool {
+        self.reuse_generation(generation)
+    }
+    fn reuse_caught_up(&self, _generation: u64, _channel: u64, _sender: u64, _indexes: &[u64]) -> bool {
+        false
+    }
+    fn reuse_generation(&self, _generation: u64) -> bool { false }
+    /// Only for first-ACK records tied to an already projected dispatch.
+    async fn delivery_barrier(&self, _channel: u64) -> Result<()> {
+        self.barrier().await
+    }
     // Implementations with a durable proposal index can wait directly on that
     // group. Test and alternate authorities can use the full barrier.
     async fn replicate_projected(&self, data: Vec<u8>) -> Result<()> {
         self.replicate(data).await?;
         self.barrier().await
+    }
+    /// Pending channel heads may supplement only PG-authorized rows.
+    async fn pending_heads(&self, _ids: &[u64]) -> Result<std::collections::HashMap<u64, u64>> {
+        self.barrier().await?;
+        Ok(Default::default())
     }
     async fn difference_tail(&self, channel: u64, after: u64) -> Result<Option<DifferenceTail>> {
         let _ = (channel, after);
@@ -48,6 +109,16 @@ pub trait Authority: Send + Sync {
 
 static ACTIVE: OnceLock<Arc<dyn Authority>> = OnceLock::new();
 static ORDER: RwLock<()> = RwLock::const_new(());
+// A Snowflake's low 12 bits are only the sequence within one millisecond.
+// Hash the entire ID for local mutex striping. This does not select a Raft
+// partition, and both successful and refused sends must use this same lock.
+fn id_lock(table: &'static [Mutex<()>], id: u64) -> &'static Mutex<()> {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hash = DefaultHasher::new();
+    hash.write_u64(id);
+    &table[hash.finish() as usize % table.len()]
+}
+
 static CHANNELS: [Mutex<()>; 1024] = [const { Mutex::const_new(()) }; 1024];
 static CLAIMS: [Mutex<()>; 1024] = [const { Mutex::const_new(()) }; 1024];
 pub fn install(a: Arc<dyn Authority>) -> Result<()> {
@@ -114,6 +185,13 @@ pub(crate) fn proposal_failure(e: anyhow::Error) -> crate::error::ServerError {
 pub fn failure(e: impl std::fmt::Display) -> crate::error::ServerError {
     crate::error::ServerError::Database(format!("regional commit unavailable: {e}"))
 }
+/// Diagnostic boundary for the native authority. No-op outside a timed
+/// submit between claim-lock acquisition and the write barrier.
+pub fn submit_read_index_reached() {
+    submit_view::read_reached();
+    mark(Stage::Quorum);
+}
+
 pub async fn barrier() -> Result<()> {
     if let Some(a) = ACTIVE.get() {
         a.barrier().await?
@@ -121,10 +199,13 @@ pub async fn barrier() -> Result<()> {
     Ok(())
 }
 /// Batch heads require one quorum vector and one SQL snapshot across groups.
-pub(crate) async fn projected_view() -> Result<RwLockReadGuard<'static, ()>> {
+pub(crate) async fn batch_view(
+    ids: &[u64],
+) -> Result<(RwLockReadGuard<'static, ()>, std::collections::HashMap<u64, u64>)> {
     let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.read()).await?;
-    barrier().await?;
-    Ok(guard)
+    let authority = ACTIVE.get().context("missing regional authority")?;
+    let pending = authority.pending_heads(ids).await?;
+    Ok((guard, pending))
 }
 // Keep membership and complex operations stable through authorization and page construction.
 pub(crate) async fn difference_view(
@@ -138,15 +219,44 @@ pub(crate) async fn difference_view(
     let tail = authority.difference_tail(channel, after).await?;
     Ok((Some(guard), tail))
 }
-pub(crate) async fn order() -> Result<Option<tokio::sync::RwLockWriteGuard<'static, ()>>> {
-    if !enabled() {
-        return Ok(None);
+pub(crate) struct OrderGuard {
+    lock: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
+    timing: Option<(&'static std::panic::Location<'static>, std::time::Instant, u128)>,
+}
+
+impl Drop for OrderGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        if let Some((site, acquired, wait)) = self.timing {
+            let held = acquired.elapsed().as_micros();
+            if wait + held >= 100_000 {
+                eprintln!("regional_order_us {}:{} {wait} {held}", site.file(), site.line());
+            }
+        }
     }
-    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.write())
-        .await
-        .context("regional write lock timed out")?;
-    barrier().await?;
-    Ok(Some(guard))
+}
+
+#[track_caller]
+pub(crate) fn order() -> impl std::future::Future<Output = Result<Option<OrderGuard>>> {
+    let site = std::panic::Location::caller();
+    async move {
+        if !enabled() {
+            return Ok(None);
+        }
+        let start = submit_timing::enabled().then(std::time::Instant::now);
+        let lock = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.write())
+            .await
+            .context("regional write lock timed out")?;
+        let guard = OrderGuard {
+            lock: Some(lock),
+            timing: start.map(|start| {
+                let acquired = std::time::Instant::now();
+                (site, acquired, acquired.duration_since(start).as_micros())
+            }),
+        };
+        barrier().await?;
+        Ok(Some(guard))
+    }
 }
 
 // Complex multi-row commands take the exclusive gate above. Independent
@@ -155,9 +265,9 @@ pub(crate) async fn order() -> Result<Option<tokio::sync::RwLockWriteGuard<'stat
 type MessageGuards = (
     RwLockReadGuard<'static, ()>,
     MutexGuard<'static, ()>,
-    Option<MutexGuard<'static, ()>>,
+    Vec<MutexGuard<'static, ()>>,
 );
-async fn message_order(r: &AtomicMessageCommitRequest) -> Result<MessageGuards> {
+fn claim_slot(r: &AtomicMessageCommitRequest) -> Option<usize> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let claim = r.dedup_key.clone().or_else(|| {
         r.client_registry_claim.as_ref().map(|c| {
@@ -169,29 +279,52 @@ async fn message_order(r: &AtomicMessageCommitRequest) -> Result<MessageGuards> 
             )
         })
     });
+    claim.map(|key| {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish() as usize % CLAIMS.len()
+    })
+}
+
+async fn message_order<'a>(
+    channel_id: u64,
+    requests: impl Iterator<Item = &'a AtomicMessageCommitRequest> + Send,
+) -> Result<(MessageGuards, Option<(i64,i64)>)> {
+    let mut keys = Vec::new();
+    let mut scope = None;
+    for (index, r) in requests.enumerate() {
+        keys.extend(claim_slot(r));
+        scope = (index == 0 && r.message.channel_id == channel_id
+            && r.client_registry_claim.is_some() && r.message.local_message_id.unwrap_or(0) != 0
+            && r.dedup_key.is_none() && r.attachment_refs.is_empty())
+            .then(|| (channel_id, r.message.sender_id, r.client_registry_claim.as_ref().unwrap().device_id.as_str(), r.message.local_message_id.unwrap()));
+    }
+    // Different channels may acquire overlapping client namespaces.
+    keys.sort_unstable();
+    keys.dedup();
     let guards = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         let shared = ORDER.read().await;
-        let channel = CHANNELS[r.message.channel_id as usize % CHANNELS.len()]
-            .lock()
-            .await;
-        let namespace = if let Some(key) = claim {
-            let mut h = DefaultHasher::new();
-            key.hash(&mut h);
-            Some(CLAIMS[h.finish() as usize % CLAIMS.len()].lock().await)
-        } else {
-            None
-        };
-        (shared, channel, namespace)
+        mark(Stage::SharedLock);
+        let channel = id_lock(&CHANNELS, channel_id).lock().await;
+        mark(Stage::ChannelLock);
+        let mut namespaces = Vec::with_capacity(keys.len());
+        for slot in keys {
+            namespaces.push(CLAIMS[slot].lock().await);
+        }
+        (shared, channel, namespaces)
     })
     .await?;
-    barrier().await?;
-    Ok(guards)
+    mark(Stage::ClaimLocks);
+    let prefix = submit_view::check(scope).await?;
+    mark(Stage::Barrier);
+    Ok((guards, prefix))
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Image {
     V1(Box<Event>),
     ReadCursor(read_cursor::ReadCursor),
+    Delivered(crate::repository::MessageDeliveryReceiptRecord),
     CreateGroup(Box<create_group::CreateGroup>),
     GroupProfile(Box<profile::GroupProfile>),
     Push(Box<push::Push>),
@@ -313,6 +446,9 @@ impl Image {
         if let Self::CreateGroup(group) = self {
             return group.validate();
         }
+        if let Self::Delivered(receipt) = self {
+            return delivery::validate(receipt);
+        }
         if let Self::ReadCursor(change) = self {
             return change.validate();
         }
@@ -408,6 +544,7 @@ impl Image {
             Self::CreateDirect(direct) => direct.persist(tx).await,
             Self::CreateGroup(group) => group.persist(tx).await,
             Self::ReadCursor(change) => change.persist(tx).await,
+            Self::Delivered(receipt) => delivery::persist(tx, receipt).await,
             Self::Mute {
                 channel,
                 user,
@@ -586,7 +723,7 @@ pub(crate) async fn confirm_group_refusal(
 ) -> Result<()> {
     let _guards = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         let shared = ORDER.read().await;
-        let channel_lock = CHANNELS[channel as usize % CHANNELS.len()].lock().await;
+        let channel_lock = id_lock(&CHANNELS, channel).lock().await;
         (shared, channel_lock)
     })
     .await?;
@@ -622,6 +759,28 @@ pub(crate) async fn confirm_group_refusal(
     .await
 }
 
+// SQL may have advanced into the validated suffix since the quorum read.
+fn proposal_pts(base: i64, offset: i64, prefix: Option<(i64,i64)>) -> Result<i64> {
+    ensure!(base > 0 && offset >= 0, "invalid channel position");
+    if let Some((first,last)) = prefix {
+        let next = last.checked_add(1).context("channel position exhausted")?;
+        ensure!(offset == 0 && first > 0 && first <= last && (first..=next).contains(&base),
+            "journal and projected channel positions disagree");
+        return Ok(next);
+    }
+    base.checked_add(offset).context("channel position exhausted")
+}
+
+#[test]
+fn submit_prefix_must_join_sql_without_gaps_or_regression() {
+    let tail = Some((11,14));
+    for base in 11..=15 { assert_eq!(proposal_pts(base,0,tail).unwrap(),15); }
+    for base in [0,10,16] { assert!(proposal_pts(base,0,tail).is_err()); }
+    assert!(proposal_pts(11,1,tail).is_err());
+    assert!(proposal_pts(11,0,Some((11,i64::MAX))).is_err());
+    assert_eq!(proposal_pts(11,1,None).unwrap(),12);
+}
+
 /// Both proposal paths hold ORDER until the apply receipt.
 pub(crate) async fn authorize_proposal<'db>(
     mut tx: Transaction<'db, Postgres>,
@@ -629,12 +788,19 @@ pub(crate) async fn authorize_proposal<'db>(
     sender_id: u64,
     wire_type: u8,
     fence: Option<DeviceFence<'_>>,
+    pending_head: bool,
 ) -> crate::error::Result<(Transaction<'db, Postgres>, i16, i64, Vec<i64>)> {
     if let Some(fence) = fence {
         fence.check(&mut tx, sender_id).await?;
     }
-    let (ty,version,a,b):(i16,i64,Option<i64>,Option<i64>)=sqlx::query_as(
-            "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE")
+    // The projection may already be updating non-key channel head columns.
+    // ORDER excludes policy changes and the channel guard serializes sends.
+    let channel_sql = if pending_head {
+        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR KEY SHARE"
+    } else {
+        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE"
+    };
+    let (ty,version,a,b):(i16,i64,Option<i64>,Option<i64>)=sqlx::query_as(channel_sql)
             .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
     if crate::model::channel::ChannelType::from_wire_u8(wire_type).map(|t| t.to_i16()) != Some(ty) {
         return Err(failure("channel type mismatch"));
@@ -673,13 +839,16 @@ pub(crate) async fn authorize_proposal<'db>(
 impl PgMessageRepository {
     // Caller holds ORDER through the apply receipt. No business INSERT/UPDATE
     // on the proposal path. Sequence allocation may leave unused event IDs.
-    pub(crate) async fn propose_message(
+    async fn propose_one(
         &self,
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
     ) -> crate::error::Result<AtomicMessageCommitResult> {
-        let _guards = message_order(&r).await.map_err(failure)?;
-        let mut m = r.message;
+        mark(Stage::Registry);
+        let (_guards, prefix) = message_order(r.message.channel_id, std::iter::once(&r)).await.map_err(|_| {
+            crate::error::ServerError::ServiceUnavailable("message order unavailable before proposal".into())
+        })?;
+        let m = &r.message;
         let local = m.local_message_id.unwrap_or_default();
         let duplicate = match (&r.dedup_key, &r.client_registry_claim) {
             (Some(_), Some(_)) => return Err(failure("conflicting claims")),
@@ -690,6 +859,7 @@ impl PgMessageRepository {
             }
             _ => None,
         };
+        mark(Stage::Duplicate);
         if let Some(message) = duplicate {
             if let Some(fence) = fence {
                 fence.check_receipt(self.pool(), m.sender_id).await?;
@@ -707,6 +877,24 @@ impl PgMessageRepository {
                 canonical_event: None,
             });
         }
+        let keyed = r.dedup_key.is_some() || (r.client_registry_claim.is_some() && local!=0);
+        let tx = self.pool().begin().await.map_err(failure)?;
+        let (tx,image,result) = Self::prepare_message(tx,r,fence,0,prefix).await?;
+        image.submit().await.map_err(|e| message_proposal_failure(e, keyed))?;
+        mark(Stage::Proposal);
+        drop(tx);
+        Ok(result)
+    }
+
+    async fn prepare_message<'db>(
+        tx: Transaction<'db, Postgres>,
+        r: AtomicMessageCommitRequest,
+        fence: Option<DeviceFence<'_>>,
+        offset: i64,
+        prefix: Option<(i64,i64)>,
+    ) -> crate::error::Result<(Transaction<'db,Postgres>, Image, AtomicMessageCommitResult)> {
+        let mut m = r.message;
+        let local = m.local_message_id.unwrap_or_default();
         if !matches!(&r.event,CanonicalTimelineEvent::NewMessage(e) if e.message_type==m.message_type)
         {
             return Err(failure("canonical type mismatch"));
@@ -716,13 +904,15 @@ impl PgMessageRepository {
             .to_legacy_commit(m.channel_id, r.channel_type as u8)
             .map_err(failure)?;
         let canonical = r.event.encode_fb().map_err(failure)?;
-        let tx = self.pool().begin().await.map_err(failure)?;
+        mark(Stage::Pool);
         let ch = m.channel_id as i64;
         let (mut tx, ty, version, recipients) =
-            authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence).await?;
+            authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence, prefix.is_some()).await?;
+        mark(Stage::Authorize);
         let now = chrono::Utc::now().timestamp_millis();
-        let (pts,id):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1),0)+1,nextval('privchat_commit_log_id_seq')")
+        let (base,id):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1),0)+1,nextval('privchat_commit_log_id_seq')")
             .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
+        let pts = proposal_pts(base, offset, prefix).map_err(failure)?;
         m.pts = Some(pts);
         let (
             mid,
@@ -757,10 +947,10 @@ impl PgMessageRepository {
         let dedup = r
             .dedup_key
             .map(|key| json!({"dedup_key":key,"message_id":mid,"created_at":now}));
-        let keyed = registry.is_some() || dedup.is_some();
         let outbox = json!({"event_id":id,"channel_id":ch,"channel_type":ty,"pts":pts,"sender_id":sender,
             "event_kind":1,"membership_version":version,"status":0,"created_at":now});
-        Image::V1(Box::new(Event {
+        mark(Stage::Prepare);
+        let image = Image::V1(Box::new(Event {
             commit,
             message: Some(message),
             registry,
@@ -770,17 +960,13 @@ impl PgMessageRepository {
             files: vec![],
             revoke: None,
             rename: None,
-        }))
-        .submit()
-        .await
-        .map_err(|e| message_proposal_failure(e, keyed))?;
-        drop(tx);
-        Ok(AtomicMessageCommitResult {
+        }));
+        Ok((tx,image,AtomicMessageCommitResult {
             message: m,
             inserted: true,
             event_id: Some(id as u64),
             event_schema_version: Some(schema),
             canonical_event: Some(canonical),
-        })
+        }))
     }
 }

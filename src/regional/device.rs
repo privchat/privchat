@@ -5,7 +5,6 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::BTreeMap;
-use tokio::sync::RwLockWriteGuard;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, PartialEq, sqlx::FromRow)]
@@ -102,7 +101,7 @@ impl DeviceChange {
 
 pub(crate) struct Edit {
     pub tx: Transaction<'static, Postgres>,
-    guard: Option<RwLockWriteGuard<'static, ()>>,
+    guard: Option<super::OrderGuard>,
     user: i64,
     before: Rows,
 }
