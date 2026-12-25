@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 privchat = { path = "../.." }
+privchat-internal = { path = "../privchat-internal" }
 anyhow = "1"
 tokio = {version="1",features=["full"]}
 serde_json="1"
@@ -21,3 +22,6 @@ toml = "0.8"
 sqlx = {version="0.8",default-features=false,features=["postgres","runtime-tokio"]}
 sha2 = "0.10"
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

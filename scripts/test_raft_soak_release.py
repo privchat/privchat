@@ -1,0 +1,78 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from raft_soak_release import rss_growth, verify
+
+
+class ReleaseTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "raft.log"
+        counters = dict(full_completed_total=1, apply_completed_total=0,
+                        wal_write_completed_total=1, wal_sync_completed_total=1,
+                        wal_replace_completed_total=0)
+        sample = dict(sample_age_s=0, journal_voters={v: {"0": counters} for v in "123"},
+                      groups={"0": dict(wal_index_admission_bytes=10, wal_index_charged_bytes=1,
+                                        journal_wal_file_bytes=12, committed_index=1,
+                                        applied_index=1, persisted_index=1)})
+        audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
+        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v2"]
+        for i in (1, 2):
+            self.lines.append(json.dumps(dict(worker=0, round=i, ts=i*60, rss_kib=[1],
+                                              p99_ms=3, raft_journal_bytes=12, raft_segments=0,
+                                              projection_sample=sample, raft_audit=audit)))
+        self.lines.extend(["group 200 verified receiver rows 1600 p50/p95/p99_ms 1 2 3 worker 0",
+                           "PASS drained rss_KiB [1]",
+                           "identical applied prefixes across all voters through [1]",
+                           "PASS raft verified"])
+
+    def run_check(self, profile="build", groups=1, seconds=60, elapsed=65):
+        self.path.write_text("\n".join(self.lines))
+        return verify(self.path, profile, groups, seconds, elapsed)
+
+    def test_smoke_is_never_a_day(self):
+        self.assertEqual(self.run_check()["result"], "smoke-only")
+        with self.assertRaises(ValueError):
+            self.run_check(seconds=86400, elapsed=86500)
+
+    def test_reject_mismatched_run(self):
+        for args in (dict(profile="other"), dict(groups=2), dict(elapsed=59)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.run_check(**args)
+
+    def test_reject_legacy_and_incomplete(self):
+        for index, value in ((2, "raft_batch_audit v1"), (-4, ""), (-1, "stopped"),
+                             (-4, self.lines[-4].replace("2 3 worker", "2 nan worker")),
+                             (4, self.lines[4].replace('"ts": 120', '"ts": 60'))):
+            old = self.lines[index]
+            self.lines[index] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.run_check()
+            self.lines[index] = old
+
+    def test_growth_counts_all_voters_and_gates(self):
+        rows = [dict(rss_kib=[100] * 5) for _ in range(1441)]
+        self.assertEqual(rss_growth(rows), [0] * 5)
+        for row in rows[-60:]:
+            row["rss_kib"][4] += 256 * 1024
+        with self.assertRaisesRegex(ValueError, "growth"):
+            rss_growth(rows)
+        rows[500]["rss_kib"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            rss_growth(rows)
+
+    def test_full_day_requires_matching_reported_rss(self):
+        sample = json.loads(self.lines[3])
+        sample["rss_kib"] = [100] * 5
+        self.lines[1] = "soak_seconds 86400 raft 1"
+        self.lines[3:5] = [json.dumps(dict(sample, round=i, ts=60*i))
+                           for i in range(1, 1442)]
+        self.lines[-4] = "group 144100 verified receiver rows 1152800 p50/p95/p99_ms 1 2 3 worker 0"
+        self.lines[-3:-3] = ["RSS growth after warmup KiB 0"] * 5
+        self.assertEqual(self.run_check(seconds=86400, elapsed=86500)["result"], "passed-24h")
+        self.lines[-4] = "RSS growth after warmup KiB 2"
+        with self.assertRaisesRegex(ValueError, "inconsistent RSS"):
+            self.run_check(seconds=86400, elapsed=86500)

@@ -49,14 +49,78 @@ struct Batch {
     last_term: i64,
 }
 
-struct Reader(PathBuf);
+// A worker owns exactly one PostgreSQL slot and serializes its transactions.
+// Keep both possible outcomes of the last COMMIT until the durable row is
+// observed again. Neither a later batch nor a partial prefix is a receipt.
+#[derive(Default)]
+struct CommitProof {
+    confirmed: (u64, i64),
+    attempted: Option<(u64, i64)>,
+}
+
+impl CommitProof {
+    fn check(&mut self, published: u64, durable: (u64, i64)) -> Result<()> {
+        if published != self.confirmed.0 {
+            let next = self
+                .attempted
+                .filter(|id| id.0 == published)
+                .ok_or(FenceLost("unrecognized published cursor"))?;
+            self.confirmed = next;
+            self.attempted = None;
+        }
+        if durable.0 == published {
+            ensure!(
+                durable == self.confirmed,
+                FenceLost("published log term changed")
+            );
+            // The previous COMMIT either succeeded and was already published,
+            // or rolled back. No unacknowledged advance remains.
+            self.attempted = None;
+        } else {
+            ensure!(
+                self.attempted == Some(durable),
+                FenceLost("unexpected durable log ID")
+            );
+        }
+        Ok(())
+    }
+}
+
+struct Reader {
+    proof: CommitProof,
+    path: PathBuf,
+    slot: Arc<tokio::sync::Semaphore>,
+}
 impl Reader {
     fn new(path: PathBuf) -> Self {
-        Self(path)
+        Self {
+            path,
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            proof: CommitProof::default(),
+        }
     }
     async fn read(&self, archive: Option<archive::Recovery>, from: u64, end: u64) -> Result<Batch> {
-        let path = self.0.clone();
-        tokio::task::spawn_blocking(move || batch(path, archive, from, end)).await?
+        self.run(move |path| batch(path, archive, from, end)).await
+    }
+
+    async fn run(
+        &self,
+        read: impl FnOnce(PathBuf) -> Result<Batch> + Send + 'static,
+    ) -> Result<Batch> {
+        // Cancelling the projection future cannot interrupt a blocking disk read.
+        // Keep the permit in the job itself, including time queued in Tokio.
+        // Do not wait for an earlier job while holding the PG cursor row lock.
+        let permit = self
+            .slot
+            .clone()
+            .try_acquire_owned()
+            .context("previous projection read still running")?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read(path)
+        })
+        .await?
     }
 }
 fn batch(path: PathBuf, archive: Option<archive::Recovery>, from: u64, end: u64) -> Result<Batch> {
@@ -72,12 +136,8 @@ fn batch(path: PathBuf, archive: Option<archive::Recovery>, from: u64, end: u64)
         let data = match &archive {
             Some(stage) => stage.raw(i)?,
             None => {
-                let view = live.as_ref().unwrap().read().unwrap();
-                ensure!(
-                    i <= view.log.state.applied,
-                    "projection ahead of application"
-                );
-                view.log.raw(i)?
+                let pinned = live.as_ref().unwrap().read().unwrap().log.pin(i)?;
+                pinned.read()?
             }
         };
         let e = Entry::decode(data.as_slice())?;
@@ -140,8 +200,8 @@ async fn project(
         sqlx::query("SELECT set_config('statement_timeout',
             LEAST(NULLIF((EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval)*1000)::int,0), $1)::text, true)")
             .bind(deadline.as_millis() as i32).execute(&mut *tx).await?;
-        let from: i64 = sqlx::query_scalar(
-            "SELECT persisted FROM privchat_raft_cursor
+        let (from, log_term): (i64, i64) = sqlx::query_as(
+            "SELECT persisted, persisted_term FROM privchat_raft_cursor
             WHERE slot=$3 AND identity=$1 AND term=$2 FOR UPDATE",
         )
         .bind(c.identity())
@@ -155,6 +215,7 @@ async fn project(
         let from = u64::try_from(from).map_err(|_| FenceLost("invalid projection cursor"))?;
         ensure!(from <= end, FenceLost("cursor ahead of local application"));
         ensure!(from >= published, FenceLost("projection cursor regressed"));
+        reader.proof.check(published, (from, log_term))?;
         // COMMIT may have reached PostgreSQL even if its response never reached us.
         // Publish that durable prefix independently of the next batch: its first
         // dependency may itself be waiting for this group's published progress.
@@ -186,6 +247,8 @@ async fn project(
         .execute(&mut *tx)
         .await?;
         ensure!(n.rows_affected() == 1, FenceLost("stale PG writer"));
+        // Set before the first poll of COMMIT, including the timeout path.
+        reader.proof.attempted = Some((next, last_term));
         tx.commit().await?;
         Ok(next)
     };
@@ -421,10 +484,27 @@ pub(super) async fn start(projects: Vec<Projector>, url: &str) -> Result<(PgPool
     let mut ready = Vec::new();
     for (c, term, rx, persisted, floor, stats) in projects {
         let term = i64::try_from(term)?;
-        let applied = *rx.borrow() as i64;
-        let (pos,term,saved_term):(i64,i64,i64)=sqlx::query_as("INSERT INTO privchat_raft_cursor AS c (slot,identity,term,persisted) VALUES($4,$1,$2,0)
+        let applied = i64::try_from(*rx.borrow())?;
+        let row:Option<(i64,i64,i64)>=sqlx::query_as("INSERT INTO privchat_raft_cursor AS c (slot,identity,term,persisted) VALUES($4,$1,$2,0)
     ON CONFLICT(slot) DO UPDATE SET term=GREATEST(c.term+1,excluded.term) WHERE c.identity=excluded.identity AND (c.slot<>1 OR c.term<excluded.term) AND c.persisted<=$3 RETURNING persisted,term,persisted_term")
-        .bind(c.identity()).bind(term).bind(applied).bind((c.group+1) as i16).fetch_one(&mut *tx).await.context("cluster identity, term or cursor conflict")?;
+        .bind(c.identity()).bind(term).bind(applied).bind((c.group+1) as i16).fetch_optional(&mut *tx).await.with_context(||format!("binding PostgreSQL cursor at group={}",c.group))?;
+        let Some((pos, term, saved_term)) = row else {
+            // The rejected conflict row remains locked until rollback.
+            let (matches, previous, persisted): (bool,i64,i64) = sqlx::query_as(
+                "SELECT identity=$1, term, persisted FROM public.privchat_raft_cursor WHERE slot=$2"
+            ).bind(c.identity()).bind((c.group+1) as i16).fetch_one(&mut *tx).await?;
+            ensure!(
+                matches,
+                "PostgreSQL cursor identity mismatch at group={}",
+                c.group
+            );
+            ensure!(
+                c.group != 0 || previous < term,
+                "stale PostgreSQL projector term at group=0 stored={previous} requested={term}"
+            );
+            ensure!(persisted <= applied,"PostgreSQL cursor ahead of local application at group={} persisted={persisted} applied={applied}", c.group);
+            anyhow::bail!("PostgreSQL cursor conflict at group={}", c.group);
+        };
         let recovery = if (pos as u64) < floor {
             ensure!(
                 pos > 0 && std::env::var("PRIVCHAT_RAFT_RECOVER_ARCHIVE").as_deref() == Ok("1"),
@@ -469,7 +549,7 @@ pub(super) async fn start(projects: Vec<Projector>, url: &str) -> Result<(PgPool
                 .execute(&mut *tx)
                 .await?;
         }
-        ready.push((c, term, rx, persisted, pos, recovery, stats));
+        ready.push((c, term, rx, persisted, pos, expected, recovery, stats));
     }
     if !initialized {
         sqlx::query(
@@ -479,16 +559,49 @@ pub(super) async fn start(projects: Vec<Projector>, url: &str) -> Result<(PgPool
         .execute(&mut *tx)
         .await?;
     }
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public.privchat_raft_retired")
-        .fetch_one(&mut *tx)
-        .await?;
+    // Backups may predate range constraints or be missing the original FK.
+    // A count alone cannot establish that every group has its own valid row.
+    let floors: Vec<(i16, bool)> = sqlx::query_as(
+        "SELECT slot, channel_id >= 0 AND group_version >= 0 AND member_version >= 0
+                      AND entity_version >= 0 AND device_id >= 0
+         FROM public.privchat_raft_retired ORDER BY slot FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
     ensure!(
-        rows == ready.len() as i64,
+        floors
+            .iter()
+            .map(|(slot, _)| *slot)
+            .eq(1..=ready.len() as i16),
         "missing retired sequence floors"
     );
+    ensure!(
+        floors.iter().all(|(_, valid)| *valid),
+        "invalid retired sequence floors"
+    );
+    // Install on both new and pre-upgrade tables. The cursor locks above
+    // serialize competing coordinators. Avoid DDL on ordinary handoff.
+    let guarded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_constraint
+            WHERE conrelid='public.privchat_raft_retired'::regclass
+              AND conname='privchat_raft_retired_nonnegative'
+              AND contype='c' AND convalidated)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !guarded {
+        sqlx::query(
+            "ALTER TABLE public.privchat_raft_retired
+                ADD CONSTRAINT privchat_raft_retired_nonnegative
+                CHECK (channel_id >= 0 AND group_version >= 0 AND member_version >= 0
+                       AND entity_version >= 0 AND device_id >= 0)",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     let mut workers = JoinSet::new();
-    for (c, term, rx, persisted, pos, recovery, stats) in ready {
+    for (c, term, rx, persisted, pos, expected, recovery, stats) in ready {
         persisted.send_replace(pos as u64);
         let db = pool.clone();
         workers.spawn(async move {
@@ -497,7 +610,7 @@ pub(super) async fn start(projects: Vec<Projector>, url: &str) -> Result<(PgPool
             if group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
                 let marker = c.dir.join("stop-projector");
                 tokio::select! {
-                    _=run_projector(db,c,term,rx,persisted,recovery,stats)=>{},
+                    _=run_projector(db,c,term,rx,persisted,expected,recovery,stats)=>{},
                     _=async {
                         while std::fs::remove_file(&marker).is_err() {
                             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -506,7 +619,7 @@ pub(super) async fn start(projects: Vec<Projector>, url: &str) -> Result<(PgPool
                 }
                 return group;
             }
-            run_projector(db, c, term, rx, persisted, recovery, stats).await;
+            run_projector(db, c, term, rx, persisted, expected, recovery, stats).await;
             group
         });
     }
@@ -527,10 +640,12 @@ async fn run_projector(
     term: i64,
     mut rx: watch::Receiver<u64>,
     persisted: watch::Sender<u64>,
+    initial_log_term: i64,
     mut recovery: Option<archive::Recovery>,
     stats: Arc<Stats>,
 ) {
     let mut reader = Reader::new(c.path());
+    reader.proof.confirmed = (*persisted.borrow(), initial_log_term);
     let mut single = false;
     loop {
         let end = *rx.borrow_and_update();
@@ -596,6 +711,42 @@ mod scratch;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_projection_cannot_queue_more_blocking_reads() -> Result<()> {
+        let reader = Arc::new(Reader::new(PathBuf::new()));
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let worker = reader.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .run(move |_| {
+                    entered.send(()).unwrap();
+                    stalled.recv_timeout(Duration::from_secs(5))?;
+                    anyhow::bail!("old result must be discarded")
+                })
+                .await
+        });
+        timeout(Duration::from_secs(2), started).await??;
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        for _ in 0..32 {
+            let result = reader.run(|_| panic!("overlapping disk read")).await;
+            assert!(matches!(result, Err(e) if e.to_string().contains("still running")));
+        }
+        let empty = |_| {
+            Ok(Batch {
+                entries: vec![],
+                last_term: 42,
+            })
+        };
+        let independent = Reader::new(PathBuf::new());
+        assert_eq!(independent.run(empty).await?.last_term, 42);
+        release.send(())?;
+        drop(timeout(Duration::from_secs(2), reader.slot.acquire()).await??);
+        assert_eq!(reader.run(empty).await?.last_term, 42);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reader_requires_contiguous_applied_prefix() -> Result<()> {
@@ -668,6 +819,25 @@ mod tests {
             std::io::Result::Ok(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_commit_only_accepts_the_confirmed_or_attempted_log_id() -> Result<()> {
+        let mut proof = CommitProof {
+            confirmed: (9, 3),
+            attempted: Some((14, 5)),
+        };
+        for wrong in [(9, 4), (11, 5), (14, 6), (15, 5)] {
+            assert!(proof.check(9, wrong).unwrap_err().is::<FenceLost>());
+        }
+        proof.check(9, (9, 3))?;
+        assert!(proof.check(9, (14, 5)).unwrap_err().is::<FenceLost>());
+        proof.attempted = Some((10, 4));
+        proof.check(9, (10, 4))?;
+        proof.check(10, (10, 4))?;
+        assert!(proof.check(10, (10, 3)).unwrap_err().is::<FenceLost>());
+        assert!(proof.check(11, (11, 4)).unwrap_err().is::<FenceLost>());
         Ok(())
     }
 
@@ -813,6 +983,54 @@ mod tests {
             sqlx::query_scalar::<_, i64>(next).fetch_one(&pool).await?,
             302
         );
+        let invalid = sqlx::query("UPDATE public.privchat_raft_retired SET device_id=-1")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            invalid.as_database_error().and_then(|e| e.constraint()),
+            Some("privchat_raft_retired_nonnegative")
+        );
+        sqlx::query(
+            "ALTER TABLE public.privchat_raft_retired DROP CONSTRAINT privchat_raft_retired_nonnegative",
+        )
+        .execute(&pool)
+        .await?;
+        // An older table may have no range constraints. An invalid floor must
+        // not look like an empty slot and silently allow reuse after recovery.
+        sqlx::query("UPDATE public.privchat_raft_retired SET device_id=-1")
+            .execute(&pool)
+            .await?;
+        assert!(
+            matches!(start(projects(8), &db.url()).await, Err(e) if e.to_string().contains("invalid retired sequence floors"))
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT term FROM public.privchat_raft_cursor WHERE slot=1"
+            )
+            .fetch_one(&pool)
+            .await?,
+            7
+        );
+        // Restore a valid number of rows with an orphan slot, as can happen
+        // during a partial restore before FK constraints are reinstated.
+        sqlx::raw_sql(
+            "ALTER TABLE public.privchat_raft_retired DROP CONSTRAINT privchat_raft_retired_slot_fkey;
+             UPDATE public.privchat_raft_retired SET slot=2, device_id=300",
+        )
+        .execute(&pool)
+        .await?;
+        assert!(
+            matches!(start(projects(8), &db.url()).await, Err(e) if e.to_string().contains("missing retired sequence floors"))
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT term FROM public.privchat_raft_cursor WHERE slot=1"
+            )
+            .fetch_one(&pool)
+            .await?,
+            7
+        );
         sqlx::query("DELETE FROM public.privchat_raft_retired")
             .execute(&pool)
             .await?;
@@ -909,6 +1127,22 @@ mod tests {
         let mut reader = Reader::new(c.path());
         // Discard the successful transaction result, just as on lost delivery.
         let _ = project(&mut reader, &pool, &c, 7, 0, 2, None, false).await?;
+        // A valid writer epoch alone cannot authenticate a receipt. Neither
+        // a different log term nor an interior index is the COMMIT we sent.
+        for (index, log_term) in [(2_i64, 8_i64), (1, 7), (3, 7)] {
+            sqlx::query("UPDATE privchat_raft_cursor SET persisted=$1, persisted_term=$2")
+                .bind(index)
+                .bind(log_term)
+                .execute(&pool)
+                .await?;
+            assert!(project(&mut reader, &pool, &c, 7, 0, 3, None, false)
+                .await
+                .unwrap_err()
+                .is::<FenceLost>());
+        }
+        sqlx::query("UPDATE privchat_raft_cursor SET persisted=2, persisted_term=7")
+            .execute(&pool)
+            .await?;
         let recovered = project(&mut reader, &pool, &c, 7, 0, 3, None, false).await?;
         assert_eq!(recovered, 2);
         assert_eq!(
@@ -951,6 +1185,7 @@ mod tests {
                     7,
                     rx,
                     published,
+                    7,
                     None,
                     stats.clone(),
                 ),
@@ -989,6 +1224,7 @@ mod tests {
             8,
             rx,
             published,
+            7,
             None,
             stats.clone(),
         ));

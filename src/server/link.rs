@@ -46,7 +46,114 @@ fn unavailable_rpc_preserves_gate_binding_and_has_no_success_payload() -> Result
     Ok(())
 }
 
+fn wire_refusal(
+    binding: &Option<Binding>,
+    client_seq: u32,
+    code: privchat_protocol::ErrorCode,
+) -> Result<Bytes> {
+    let body =
+        privchat_protocol::encode_message(&privchat_protocol::protocol::SendMessageResponse {
+            client_seq,
+            reason_code: code.code(),
+            server_message_id: 0,
+            message_seq: 0,
+        })?;
+    response(binding, body.into())
+}
+
+#[test]
+fn wire_refusal_echoes_only_sequence_and_binding() -> Result<()> {
+    use privchat_protocol::ErrorCode;
+    let binding = Some(Binding {
+        generation: 4,
+        user: 23,
+        device: "device".into(),
+        epoch: 17,
+    });
+    for code in [
+        ErrorCode::GroupMuted,
+        ErrorCode::MemberMuted,
+        ErrorCode::ServiceUnavailable,
+    ] {
+        let (owner, bytes) = split_response(wire_refusal(&binding, 19, code)?)?;
+        let reply: privchat_protocol::protocol::SendMessageResponse =
+            privchat_protocol::decode_message(&bytes)?;
+        assert_eq!(owner, binding);
+        assert_eq!((reply.client_seq, reply.reason_code), (19, code.code()));
+        assert_eq!((reply.server_message_id, reply.message_seq), (0, 0));
+    }
+    Ok(())
+}
+
+fn wire_receipt(
+    seq: u32,
+    channel: u64,
+    receipt: crate::regional::PendingReceipt,
+) -> privchat_protocol::protocol::SendMessageResponse {
+    // Direct SendMessage has no channel type field. Its channel ID is authoritative.
+    let matches = channel == receipt.channel;
+    privchat_protocol::protocol::SendMessageResponse {
+        client_seq: seq,
+        reason_code: if matches {
+            0
+        } else {
+            privchat_protocol::ErrorCode::InvalidParams.code()
+        },
+        server_message_id: if matches { receipt.id } else { 0 },
+        message_seq: if matches { receipt.pts as u32 } else { 0 },
+    }
+}
+
+#[test]
+fn pending_wire_receipt_is_bound_to_claim_and_channel() {
+    use crate::regional::{submit_view::find_receipt, PendingReceipt};
+    let lookup = |sender, device: &str, local| {
+        find_receipt(
+            vec![PendingReceipt {
+                sender: 11,
+                device: "phone".into(),
+                local: u64::MAX,
+                channel: 93,
+                kind: 1,
+                id: 1007,
+                pts: 55,
+                timestamp: 123,
+            }],
+            sender,
+            device,
+            local,
+        )
+    };
+    assert!(lookup(12, "phone", u64::MAX).is_none());
+    assert!(lookup(11, "tablet", u64::MAX).is_none());
+    assert!(lookup(11, "phone", 0).is_none());
+    assert!(lookup(11, "phone", 1).is_none());
+    let reply = |channel| wire_receipt(19, channel, lookup(11, "phone", u64::MAX).unwrap());
+    let ok = reply(93);
+    assert_eq!(
+        (
+            ok.client_seq,
+            ok.reason_code,
+            ok.server_message_id,
+            ok.message_seq
+        ),
+        (19, 0, 1007, 55)
+    );
+    let conflict = reply(94);
+    assert_eq!(
+        (
+            conflict.client_seq,
+            conflict.reason_code,
+            conflict.server_message_id,
+            conflict.message_seq
+        ),
+        (19, privchat_protocol::ErrorCode::InvalidParams.code(), 0, 0)
+    );
+}
+
 pub(super) struct Preflight {
+    wire_send: bool,
+    pub(super) trace: Option<([u8; 16], Instant)>,
     backend: Arc<PrivchatSessionHandler>,
     routes: Arc<Routes>,
     link: SessionId,
@@ -55,6 +162,105 @@ pub(super) struct Preflight {
 }
 
 impl Preflight {
+    async fn wire_barrier(
+        &self,
+        id: SessionId,
+        payload: &Bytes,
+    ) -> Result<Option<privchat_protocol::protocol::SendMessageResponse>> {
+        use crate::regional::{barrier, submit_view};
+        use privchat_protocol::protocol::SendMessageRequest;
+        let Some(binding) = self.origin.binding.as_ref() else {
+            return barrier().await.map(|_| None);
+        };
+        let receipts = submit_view::wire_ingress(binding.user).await?;
+        if receipts.is_empty() {
+            return Ok(None);
+        }
+        let request: SendMessageRequest = privchat_protocol::decode_message(payload)
+            .map_err(|_| anyhow::anyhow!("invalid direct send"))?;
+        let (seq, channel, from, local) = (
+            request.client_seq,
+            request.channel_id,
+            request.from_uid,
+            request.local_message_id,
+        );
+        drop(request);
+        let Some(receipt) =
+            submit_view::find_receipt(receipts, binding.user, &binding.device, local)
+        else {
+            return barrier().await.map(|_| None);
+        };
+        let info = self
+            .backend
+            .auth_session_manager
+            .get_session_info(&id)
+            .await
+            .context("missing send session")?;
+        let (user, device) = super::SendMessageHandler::resolve_authenticated_sender(
+            Some((info.user_id, info.device_id)),
+            from,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid direct sender"))?;
+        ensure!(
+            user == binding.user && device == binding.device,
+            "direct session changed"
+        );
+        submit_view::fence_receipt(
+            user,
+            &device,
+            info.jwt_claims.session_version,
+            self.backend.message_repository.pool(),
+        )
+        .await?;
+        Ok(Some(wire_receipt(seq, channel, receipt)))
+    }
+
+    async fn pending_wire_refusal(
+        &self,
+        id: SessionId,
+        payload: &Bytes,
+    ) -> Option<(u32, privchat_protocol::ErrorCode)> {
+        use super::SendMessageHandler;
+        use privchat_protocol::{protocol::SendMessageRequest, ErrorCode};
+        let binding = self.origin.binding.as_ref()?;
+        let pending = crate::regional::pending_mute::for_sender(binding.user)?;
+        let request: SendMessageRequest = privchat_protocol::decode_message(payload).ok()?;
+        if !pending.matches_channel(request.channel_id) {
+            return None;
+        }
+        let info = self
+            .backend
+            .auth_session_manager
+            .get_session_info(&id)
+            .await?;
+        let (user, device) = SendMessageHandler::resolve_authenticated_sender(
+            Some((info.user_id, info.device_id)),
+            request.from_uid,
+        )
+        .ok()?;
+        if user != binding.user
+            || device != binding.device
+            || self.backend.binding(id).await != self.origin.binding
+        {
+            return None;
+        }
+        let seq = request.client_seq;
+        let local = request.local_message_id;
+        let key = (local != 0).then(|| SendMessageHandler::client_dedup_key(user, &device, local));
+        match pending
+            .deny_unclaimed(
+                self.backend.message_repository.pool(),
+                &device,
+                local,
+                key.as_deref(),
+            )
+            .await
+        {
+            Ok(code) => code.map(|code| (seq, code)),
+            Err(_) => Some((seq, ErrorCode::ServiceUnavailable)),
+        }
+    }
+
     // Only run inside the admitted virtual session task. Revalidate the
     // original target after the wait, including on successful reads.
     pub(super) async fn check(
@@ -77,21 +283,78 @@ impl Preflight {
         payload: &Bytes,
     ) -> Result<Option<crate::regional::submit_view::View>, Bytes> {
         use privchat_protocol::rpc::routes::sync;
-        let route = if rpc {
-            privchat_protocol::decode_message::<privchat_protocol::RpcRequest>(payload)
-                .ok()
-                .map(|r| r.route)
+        let request = rpc
+            .then(|| {
+                privchat_protocol::decode_message::<privchat_protocol::RpcRequest>(payload).ok()
+            })
+            .flatten();
+        let pending = match (&self.origin.binding, request.as_ref()) {
+            (Some(b), Some(r)) if r.route == sync::SUBMIT => {
+                crate::regional::pending_mute::matching(b.user, &r.body)
+            }
+            _ => None,
+        };
+        // Drop the decoded copy of the request body before waiting on Raft.
+        let route = request.map(|r| r.route);
+        let wire = if self.wire_send {
+            self.pending_wire_refusal(id, payload).await
         } else {
             None
         };
-        let barrier = match route.as_deref() {
-            Some(sync::SUBMIT) => {
+        let mut receipt = None;
+        let mut muted = None;
+        let barrier = match (route.as_deref(), pending) {
+            _ if wire.is_some() => Ok(None),
+            _ if self.wire_send => self.wire_barrier(id, payload).await.map(|reply| {
+                receipt = reply;
+                None
+            }),
+            (Some(sync::SUBMIT), Some((mute, local))) => {
+                // Only an authenticated, capability-checked denial can bypass
+                // the projection wait. Never dispatch this path as a send.
+                let auth = crate::middleware::AuthMiddleware::new(
+                    self.backend.auth_session_manager.clone(),
+                );
+                let user = auth
+                    .check_rpc_route(sync::SUBMIT, &id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|u| u.parse::<u64>().ok());
+                if user.is_none()
+                    || user != self.origin.binding.as_ref().map(|b| b.user)
+                    || self.backend.binding(id).await != self.origin.binding
+                {
+                    Err(anyhow::anyhow!("mute refusal session changed"))
+                } else {
+                    let binding = self.origin.binding.as_ref().expect("matched bound session");
+                    match mute
+                        .deny_unclaimed(
+                            self.backend.message_repository.pool(),
+                            &binding.device,
+                            local,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(Some(code)) => {
+                            muted = Some(code);
+                            Ok(None)
+                        }
+                        // No fast refusal. This path never grants permission.
+                        Ok(None) => crate::regional::submit_view::ingress(user).await,
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+            (Some(sync::SUBMIT), None) => {
                 crate::regional::submit_view::ingress(self.origin.binding.as_ref().map(|b| b.user))
                     .await
             }
-            Some(sync::GET_DIFFERENCE | sync::GET_CHANNEL_PTS | sync::BATCH_GET_CHANNEL_PTS) => {
-                Ok(None)
-            }
+            (
+                Some(sync::GET_DIFFERENCE | sync::GET_CHANNEL_PTS | sync::BATCH_GET_CHANNEL_PTS),
+                _,
+            ) => Ok(None),
             _ => crate::regional::barrier().await.map(|()| None),
         };
         let binding = self.backend.binding(id).await;
@@ -116,6 +379,26 @@ impl Preflight {
             })
         {
             return Err(Bytes::new());
+        }
+        if let Some(reply) = receipt {
+            return Err(privchat_protocol::encode_message(&reply)
+                .ok()
+                .and_then(|bytes| response(&binding, bytes.into()).ok())
+                .unwrap_or_default());
+        }
+        if let Some((seq, code)) = wire {
+            return Err(wire_refusal(&binding, seq, code).unwrap_or_default());
+        }
+        if let Some(code) = muted {
+            let body = privchat_protocol::encode_message(&privchat_protocol::RpcResponse {
+                code: code.code() as i32,
+                message: code.message().into(),
+                data: None,
+            });
+            return Err(body
+                .ok()
+                .and_then(|body| response(&binding, body.into()).ok())
+                .unwrap_or_default());
         }
         barrier.map_err(|error| {
             tracing::warn!(%error,"regional request refused before dispatch");
@@ -374,6 +657,7 @@ impl Ingress {
         }
     }
     async fn handle(&self, link: SessionId, p: Packet, reply: Option<Responder>) -> Result<()> {
+        let arrival = crate::regional::submit_timing::trace_enabled().then(Instant::now);
         let ext = p.ext_header();
         if ext == REGISTER {
             let r = reply.context("registration requires request")?;
@@ -432,7 +716,7 @@ impl Ingress {
             return Ok(());
         }
         let open = ext == OPEN;
-        let o = Origin::decode(if open { p.payload() } else { ext })?;
+        let (o, trace) = Origin::decode_traced(if open { p.payload() } else { ext })?;
         ensure!(
             o.gate == gate && o.generation == generation,
             "gate identity mismatch"
@@ -523,6 +807,9 @@ impl Ingress {
         let preflight = (crate::regional::enabled()
             && p.biz_type() != super::MessageType::PingRequest as u8)
             .then(|| Preflight {
+                wire_send: p.biz_type() == super::MessageType::SendMessageRequest as u8
+                    && reply.is_some(),
+                trace: trace.zip(arrival),
                 backend: self.backend.clone(),
                 routes: self.routes.clone(),
                 link,

@@ -80,7 +80,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ),
         (group, c, "admin")
     );
-    m.group_mute_all("charlie", group, c, true).await?;
+    stalled_mute(&m, group, b, Some(c)).await?;
+    for privileged in ["alice", "charlie"] {
+        let sent = m
+            .send_text(
+                privileged,
+                group,
+                GROUP_SYNC_CHANNEL_TYPE,
+                "privileged-while-muted",
+            )
+            .await?;
+        assert!(sent.server_msg_id.is_some() && sent.pts.is_some());
+    }
     let denied = m
         .send_text(
             "bob",
@@ -91,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await;
     assert!(denied.is_err() || matches!(denied.unwrap().decision, ServerDecision::Rejected { .. }));
     m.group_mute_all("alice", group, a, false).await?;
-    assert!(m.group_member_mute("charlie", group, b, 120).await? > 0);
+    stalled_mute(&m, group, b, None).await?;
     let denied = m
         .send_text(
             "bob",
@@ -445,5 +456,314 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     m.group_settings_get("alice", group).await?;
     m.cleanup().await?;
     println!("verified membership {group} {c}");
+    Ok(())
+}
+
+// Only use the private Unix socket created by gate_msg_e2e for this run.
+fn fixture_sql(statement: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let root = std::env::current_dir()?;
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("pc-gate-"));
+    let pid = std::fs::read_to_string(root.join("pg/postmaster.pid"))?;
+    let port: u16 = pid.lines().nth(3).unwrap().parse()?;
+    let output = std::process::Command::new("psql")
+        .arg("-h")
+        .arg(root)
+        .arg("-p")
+        .arg(port.to_string())
+        .args([
+            "-U",
+            "fixture",
+            "-d",
+            "postgres",
+            "-XAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-c",
+            statement,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+async fn stalled_mute(
+    m: &MultiAccountManager,
+    group: u64,
+    user: u64,
+    group_operator: Option<u64>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use privchat_protocol::rpc::sync::{ClientSubmitRequest, ClientSubmitResponse};
+    use tokio::time::{sleep, timeout, Duration};
+    let pts = format!("SELECT current_pts FROM privchat_channel_pts WHERE channel_id={group}");
+    // Retry an already committed message while the updated policy is applied
+    // but not projected. It must retain its original receipt, even when muted.
+    let prior = ClientSubmitRequest {
+        local_message_id: 77900123456810 + u64::from(group_operator.is_some()),
+        channel_id: group,
+        channel_type: GROUP_SYNC_CHANNEL_TYPE,
+        last_pts: fixture_sql(&pts)?.parse()?,
+        command_type: "text".to_owned(),
+        payload: serde_json::json!({"content":"accepted-before-mute","metadata":null}),
+        client_timestamp: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64,
+        device_id: None,
+    };
+    let original: ClientSubmitResponse = m
+        .rpc_typed("bob", privchat_protocol::rpc::routes::sync::SUBMIT, &prior)
+        .await?;
+    assert!(original.server_msg_id.is_some() && original.pts.is_some());
+    // The receipt precedes projection. Establish the baseline at the exact
+    // acknowledged PTS before installing the fault.
+    let before = original.pts.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while fixture_sql(&pts).unwrap() != before.to_string() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("pre-mute message did not project");
+    // Reusing a projected group claim as a direct message must fail even
+    // when the channel ID and the entire idempotency key are unchanged.
+    let mut wrong_kind = prior.clone();
+    wrong_kind.channel_type = 1;
+    let err = m
+        .rpc_typed::<_, ClientSubmitResponse>(
+            "bob",
+            privchat_protocol::rpc::routes::sync::SUBMIT,
+            &wrong_kind,
+        )
+        .await
+        .expect_err("projected group receipt accepted as direct");
+    assert!(
+        matches!(err.downcast_ref::<privchat_sdk::Error>(), Some(privchat_sdk::Error::Server{code,..})
+            if *code == privchat_protocol::ErrorCode::InvalidParams as u32),
+        "{err}"
+    );
+    assert_eq!(fixture_sql(&pts)?, before.to_string());
+    // The rollback-only preflight has no cursor row lock. Delay only projection.
+    let (table, field, condition, expected, scope) = if group_operator.is_some() {
+        (
+            "privchat_groups",
+            "all_muted",
+            "NEW.all_muted".to_owned(),
+            privchat_protocol::ErrorCode::GroupMuted,
+            "group",
+        )
+    } else {
+        (
+            "privchat_group_members",
+            "mute_until",
+            format!("NEW.user_id={user} AND NEW.mute_until IS NOT NULL"),
+            privchat_protocol::ErrorCode::MemberMuted,
+            "personal",
+        )
+    };
+    fixture_sql(&format!(
+        "CREATE FUNCTION pause_mute_projection() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+        IF NEW.group_id={group} AND {condition}
+            AND EXISTS(SELECT FROM pg_locks WHERE pid=pg_backend_pid()
+                AND relation='privchat_raft_cursor'::regclass AND granted)
+        THEN PERFORM pg_sleep(9); END IF;
+        RETURN NEW;
+        END $$;
+        CREATE TRIGGER pause_mute_projection BEFORE UPDATE OF {field} ON {table}
+        FOR EACH ROW EXECUTE FUNCTION pause_mute_projection()"
+    ))?;
+    let (done, timed_out) = tokio::sync::oneshot::channel();
+    let management = async {
+        let began = std::time::Instant::now();
+        let error = if let Some(operator) = group_operator {
+            m.group_mute_all("charlie", group, operator, true)
+                .await
+                .err()
+        } else {
+            m.group_member_mute("charlie", group, user, 120).await.err()
+        }
+        .expect("projection wait unexpectedly succeeded");
+        assert!(
+            began.elapsed() >= Duration::from_secs(6),
+            "early failure: {error}"
+        );
+        assert!(
+            matches!(
+                error.downcast_ref::<privchat_sdk::Error>(),
+                Some(privchat_sdk::Error::Server { .. })
+            ),
+            "expected an RPC error, got {error}"
+        );
+        done.send(()).unwrap();
+    };
+    let wire_message = |content| privchat_sdk::NewMessage {
+        channel_id: group,
+        channel_type: i32::from(GROUP_SYNC_CHANNEL_TYPE),
+        from_uid: user,
+        message_type: 0,
+        content: content,
+        searchable_word: String::new(),
+        setting: 0,
+        extra: String::new(),
+        mime_type: None,
+        media_downloaded: false,
+        thumb_status: 0,
+    };
+    let submit = async {
+        let stalled = format!("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event='PgSleep' AND query LIKE 'UPDATE {table} SET%')");
+        timeout(Duration::from_secs(8), async {
+            while fixture_sql(&stalled).unwrap() != "t" {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut completion = Some(timed_out);
+        for attempt in 1u64..=2 {
+            if attempt == 2 {
+                completion.take().unwrap().await.unwrap();
+            }
+            let request = ClientSubmitRequest {
+                local_message_id: 77900123456788
+                    - u64::from(group_operator.is_some()) * 2
+                    - (attempt - 1),
+                channel_id: group,
+                channel_type: GROUP_SYNC_CHANNEL_TYPE,
+                last_pts: before,
+                command_type: "text".to_owned(),
+                payload: serde_json::json!({"content":"before-mute-projection","metadata":null}),
+                client_timestamp: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+                device_id: None,
+            };
+            let err = m
+                .rpc_typed::<_, ClientSubmitResponse>(
+                    "bob",
+                    privchat_protocol::rpc::routes::sync::SUBMIT,
+                    &request,
+                )
+                .await
+                .expect_err("muted submit accepted");
+            assert!(
+                matches!(err.downcast_ref::<privchat_sdk::Error>(),Some(privchat_sdk::Error::Server{code,..}) if *code==expected as u32),
+                "{err}"
+            );
+            if attempt == 1 {
+                let sdk = m.sdk("bob").unwrap();
+                let mut events = sdk.subscribe_events();
+                let local = sdk
+                    .create_local_message_queued(
+                        wire_message(format!("wire-stalled-{scope}")),
+                        None,
+                        "message",
+                        Vec::new(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(4), async {
+                    loop {
+                        if let privchat_sdk::SdkEvent::MessageSendStatusChanged {
+                            message_id,
+                            status,
+                            server_message_id,
+                            error_code,
+                        } = events.recv().await.unwrap()
+                        {
+                            if message_id == local && matches!(status, 2 | 3) {
+                                assert_eq!(status, 3);
+                                assert_eq!(server_message_id, None);
+                                assert_eq!(error_code, Some(expected as u32));
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("wire refusal during projection stall");
+                let row = sdk.get_message_by_id(local).await.unwrap().unwrap();
+                assert_eq!(row.status, 3);
+                assert!(row.server_message_id.is_none());
+            }
+            let audit = concat!(
+                include_str!("raft_wal.py"),
+                "\n",
+                include_str!("raft_mute_audit.py")
+            );
+            assert!(std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    audit,
+                    &group.to_string(),
+                    &user.to_string(),
+                    scope,
+                    &(attempt + 1).to_string()
+                ])
+                .status()
+                .unwrap()
+                .success());
+            assert_eq!(fixture_sql(&stalled).unwrap(), "t");
+            assert_eq!(fixture_sql(&pts).unwrap(), before.to_string());
+        }
+        assert_eq!(fixture_sql(&stalled).unwrap(), "t");
+        let retry: ClientSubmitResponse = m
+            .rpc_typed("bob", privchat_protocol::rpc::routes::sync::SUBMIT, &prior)
+            .await
+            .expect("pre-mute receipt lost");
+        assert_eq!(
+            (retry.server_msg_id, retry.pts),
+            (original.server_msg_id, original.pts)
+        );
+        // Retry the RPC claim through the other transport after projection.
+        let sdk = m.sdk("bob").unwrap();
+        let mut events = sdk.subscribe_events();
+        let local = sdk
+            .create_local_message_queued(
+                wire_message("accepted-before-mute".into()),
+                Some(prior.local_message_id),
+                "message",
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if let privchat_sdk::SdkEvent::MessageSendStatusChanged {
+                    message_id,
+                    status,
+                    server_message_id,
+                    error_code,
+                } = events.recv().await.unwrap()
+                {
+                    if message_id == local && matches!(status, 2 | 3) {
+                        assert_eq!(
+                            (status, server_message_id, error_code),
+                            (2, original.server_msg_id, None)
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("wire retry lost the RPC receipt");
+    };
+    tokio::join!(management, submit);
+    fixture_sql(&format!(
+        "DROP TRIGGER pause_mute_projection ON {table}; DROP FUNCTION pause_mute_projection()"
+    ))?;
+    assert_eq!(fixture_sql(&pts)?, before.to_string());
+    eprintln!("{scope} refused before and after management timeout, PTS unchanged");
     Ok(())
 }

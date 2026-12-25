@@ -3,8 +3,10 @@
 mod archive;
 mod difference;
 mod disk;
+mod local_file;
 mod membership;
 mod metrics;
+mod plan_file;
 mod wal;
 const CHECKPOINT: &[u8] = b"pg-checkpoint-v1";
 fn checkpoint_default() -> u64 {
@@ -13,6 +15,8 @@ fn checkpoint_default() -> u64 {
 mod net;
 mod pressure;
 mod projection;
+#[cfg(test)]
+mod recovery_tests;
 mod routes;
 mod shard;
 
@@ -81,6 +85,35 @@ impl Config {
                 .join("raft.wal")
         }
     }
+    // Decide once for the whole voter, before creating even group zero.
+    fn new_voter(&self, bootstrap: bool) -> Result<bool> {
+        let mut present = 0;
+        for group in 0..self.groups {
+            let path = Self {
+                group,
+                ..self.clone()
+            }
+            .path();
+            if path.try_exists()? {
+                ensure!(
+                    std::fs::symlink_metadata(&path)?.is_file()
+                        && std::fs::symlink_metadata(path.with_file_name("owner"))?.is_file(),
+                    "invalid voter journal or owner"
+                );
+                present += 1;
+            } else {
+                ensure!(
+                    bootstrap && !path.parent().unwrap().join("owner").try_exists()?,
+                    "missing voter journal, bootstrap only on a new machine"
+                );
+            }
+        }
+        ensure!(
+            present == 0 || present == self.groups,
+            "incomplete voter journal set"
+        );
+        Ok(present == 0)
+    }
     fn bootstrap(&self) -> Vec<u64> {
         self.peers
             .iter()
@@ -104,6 +137,8 @@ impl Config {
             self.groups.is_power_of_two() && self.groups <= 16,
             "groups must be 1,2,4,8 or 16"
         );
+        self.pressure
+            .validate_index(self.groups, self.checkpoint_entries)?;
         for s in [&self.cluster, &self.region] {
             ensure!(
                 !s.is_empty()
@@ -186,6 +221,15 @@ enum Call {
     Delivery(Vec<u8>, Vec<u8>, WriteAnswer, pressure::Reservation),
     Series(Vec<(Entry, WriteAnswer, pressure::Reservation)>),
 }
+impl Call {
+    fn queued_at(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Write(_, _, _, p) | Self::Delivery(_, _, _, p) => p.queued_at,
+            Self::Series(rows) => rows.first().and_then(|(_, _, p)| p.queued_at),
+            Self::Read(_) => None,
+        }
+    }
+}
 // A single bounded window across groups. The deadline belongs to the
 // first write and cannot be extended by new arrivals or read traffic.
 struct Batches {
@@ -194,11 +238,6 @@ struct Batches {
     shared: [Option<tokio::time::Instant>; 16],
     receipts: [Option<tokio::time::Instant>; 16],
     foreground: u16,
-    // Only a voter with a shared redo journal can turn distinct groups
-    // into one durable transaction. Freeze this target on the first write.
-    group_commit: bool,
-    expected: u16,
-    absent: u16,
     cadence: [Option<(tokio::time::Instant, Duration)>; 16],
 }
 impl Batches {
@@ -209,9 +248,6 @@ impl Batches {
             shared: [None; 16],
             receipts: [None; 16],
             foreground: 0,
-            group_commit: false,
-            expected: 0,
-            absent: 0,
             cadence: [None; 16],
         }
     }
@@ -219,6 +255,11 @@ impl Batches {
         debug_assert!(self.writes.len() < 32 && !matches!(call, Call::Read(..)));
         let bit = 1u16 << group;
         let empty = self.writes.is_empty();
+        // Worker joins can keep the receiver busy past an entire window.
+        // Charge time since admission, never queue-reservation wait or
+        // preflight work. A late arrival cannot move an expired cutoff back.
+        let admitted = call.queued_at().unwrap_or(now).min(now);
+        let cutoff = |window: Duration| (admitted + window).max(now);
         if matches!(call, Call::Delivery(..)) {
             // Only multi-group background receipts may wait for a matching
             // foreground write. Never extend an existing deadline.
@@ -230,7 +271,7 @@ impl Batches {
                     now.saturating_duration_since(*last) < Duration::from_millis(500)
                 })
                 .map_or(Duration::from_millis(60), |(_, window)| window);
-            let until = *self.receipts[group].get_or_insert(now + window);
+            let until = *self.receipts[group].get_or_insert(cutoff(window));
             self.deadline = if empty {
                 until
             } else {
@@ -241,29 +282,12 @@ impl Batches {
                 let busy = self.shared[group].is_some_and(|at| {
                     now.saturating_duration_since(at) < Duration::from_millis(500)
                 });
-                if self.group_commit {
-                    let mut live = bit;
-                    for (g, last) in self.cadence.iter().enumerate() {
-                        if self.absent & (1 << g) == 0
-                            && last.is_some_and(|(at, _)| {
-                                now.saturating_duration_since(at) < Duration::from_millis(500)
-                            })
-                        {
-                            live |= 1 << g;
-                        }
-                    }
-                    if live.count_ones() >= 2 {
-                        self.expected = live;
-                    }
-                }
-                let window = if self.expected != 0 {
-                    16000
-                } else if busy {
+                let window = if busy {
                     flush_us.clamp(5000, 16000)
                 } else {
                     5000
                 };
-                let until = now + Duration::from_micros(window);
+                let until = cutoff(Duration::from_micros(window));
                 self.deadline = if empty {
                     until
                 } else {
@@ -285,20 +309,15 @@ impl Batches {
                 self.cadence[group] = Some((now, window));
             }
             self.foreground |= bit;
-            self.absent &= !bit;
-            if self.expected != 0
-                && (self.foreground & self.expected == self.expected
-                    || self.foreground.count_ones() >= 4)
-            {
-                // Don't wait for a fifth blocking worker. Never move a due
-                // receipt or an earlier deadline into the future.
+            // Four active groups already fill the journal worker pool.
+            // No cross-group durability dependency or extra waiting window.
+            if self.foreground.count_ones() >= 4 {
                 self.deadline = self.deadline.min(now);
             }
         }
         self.writes.push((group, call));
     }
-    // A receipt may expire while the voter is driving a previous Ready.
-    // Look for already queued writes once, without waiting for another one.
+    // Count expired standalone receipts before collecting queued work.
     fn expired_background(&self, now: tokio::time::Instant) -> u16 {
         if self.writes.len() == 32 {
             return 0;
@@ -317,7 +336,7 @@ impl Batches {
         first: Option<(usize, Call)>,
         commands: &mut mpsc::Receiver<(usize, Call)>,
         now: tokio::time::Instant,
-        recent_flush: impl Fn(usize) -> u64,
+        mut recent_flush: impl FnMut(usize, &Call) -> u64,
     ) -> BTreeMap<usize, Vec<Call>> {
         let mut readers = BTreeMap::new();
         let available = 32 - self.writes.len();
@@ -328,7 +347,10 @@ impl Batches {
         {
             match call {
                 Call::Read(_) => readers.entry(g).or_insert_with(Vec::new).push(call),
-                _ => self.push(g, call, now, recent_flush(g)),
+                _ => {
+                    let us = recent_flush(g, &call);
+                    self.push(g, call, now, us);
+                }
             }
         }
         readers
@@ -342,8 +364,17 @@ impl Batches {
         nodes: &mut [Node],
         client: &Client,
     ) -> Result<()> {
-        let readers =
-            self.collect_ready(first, commands, now, |g| nodes[g].journal.recent_flush_us);
+        let readers = self.collect_ready(first, commands, now, |g, call| {
+            let journal = &mut nodes[g].journal;
+            if !matches!(call, Call::Delivery(..)) {
+                if let Some(at) = call.queued_at() {
+                    journal
+                        .queue
+                        .record(now.saturating_duration_since(at).as_micros() as u64);
+                }
+            }
+            journal.recent_flush_us
+        });
         for (g, batch) in readers {
             let path = nodes[g].config.path();
             nodes[g].calls(batch, &path, *client.persisted[g].borrow())?;
@@ -357,13 +388,6 @@ impl Batches {
     fn take(&mut self) -> BTreeMap<usize, Vec<Call>> {
         let mut batches = BTreeMap::new();
         let mut ready = std::mem::take(&mut self.foreground);
-        // If a sender stopped, pay for at most one incomplete window.
-        // Its next foreground write admits it again. A full worker round
-        // or a saturated call queue says nothing about the absent groups.
-        if ready.count_ones() < 4 && self.writes.len() < 32 {
-            self.absent |= self.expected & !ready;
-        }
-        self.expected = 0;
         for (g, limit) in self.receipts.iter_mut().enumerate() {
             if self.writes.len() == 32
                 || ready & (1 << g) != 0
@@ -390,12 +414,48 @@ impl Batches {
 }
 
 #[test]
-fn shared_round_targets_live_groups_and_does_not_wait_for_a_missing_sender_twice() {
-    let mut b = Batches::new();
-    b.group_commit = true;
+fn time_already_queued_counts_toward_the_batch_window() {
     let start = tokio::time::Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    let budget = pressure::Admission::new(16);
+    let budget = pressure::Admission::new(2);
+    let call = |g, ms, delivery| {
+        let mut permit = budget.reserve(g, 1).unwrap();
+        permit.queued_at = Some(at(ms));
+        let tx = oneshot::channel().0;
+        if delivery {
+            Call::Delivery(vec![], vec![], tx, permit)
+        } else {
+            Call::Write(vec![], vec![], tx, permit)
+        }
+    };
+    let mut b = Batches::new();
+    b.push(1, call(1, 0, true), at(20), 0);
+    assert_eq!(b.deadline, at(60));
+    b.push(0, call(0, 19, false), at(22), 0);
+    assert_eq!(b.deadline, at(24));
+    assert!(!b.due(at(23)));
+    assert!(b.due(at(24)));
+    assert_eq!(b.take()[&0].len(), 1);
+    assert_eq!(b.deadline, at(60));
+    b.push(1, call(1, 35, false), at(58), 0);
+    assert!(b.due(at(58)));
+    assert_eq!(b.take()[&1].len(), 2);
+    let mut permit = budget.reserve(0, 1).unwrap();
+    permit.queued_at = Some(at(60));
+    b.push(
+        0,
+        Call::Series(vec![(Entry::default(), oneshot::channel().0, permit)]),
+        at(70),
+        0,
+    );
+    assert!(b.due(at(70)));
+}
+
+#[test]
+fn foreground_saturates_workers_and_collects_only_remaining_slots() {
+    let mut b = Batches::new();
+    let start = tokio::time::Instant::now();
+    let budget = pressure::Admission::new(4);
     let write = |g| {
         Call::Write(
             vec![],
@@ -404,33 +464,25 @@ fn shared_round_targets_live_groups_and_does_not_wait_for_a_missing_sender_twice
             budget.reserve(g, 1).unwrap(),
         )
     };
-    for g in 0..5 {
-        b.push(g, write(g), at(0), 0);
+    for g in 0..3 {
+        b.push(g, write(g), start, 0);
+        assert!(!b.due(start));
     }
-    assert!(b.due(at(5)));
-    b.take();
-    b.push(0, write(0), at(15), 0);
-    assert_eq!(b.deadline, at(31));
-    b.push(1, write(1), at(17), 0);
-    b.push(2, write(2), at(18), 0);
-    assert!(!b.due(at(18)));
-    b.push(3, write(3), at(19), 0);
-    assert!(b.due(at(19)));
-    assert_eq!(b.take().len(), 4);
-    b.push(0, write(0), at(40), 0);
-    assert!(!b.due(at(55)));
-    assert!(b.due(at(56)));
-    b.take();
-    b.push(0, write(0), at(60), 0);
-    assert_eq!(b.deadline, at(65));
-    b.take();
-    b.push(4, write(4), at(70), 0);
-    assert_eq!(b.deadline, at(86));
-    b.push(0, write(0), at(72), 0);
-    assert!(b.due(at(72)));
-    b.take();
-    b.push(0, write(0), at(600), 0);
-    assert_eq!(b.deadline, at(605));
+    b.push(3, write(3), start, 0);
+    assert!(b.due(start));
+    let (tx, mut rx) = mpsc::channel(64);
+    for i in 0..32 {
+        tx.try_send((i % 4, write(i % 4))).ok().unwrap();
+    }
+    assert!(b.collect_ready(None, &mut rx, start, |_, _| 0).is_empty());
+    assert_eq!(rx.len(), 4);
+    assert_eq!(b.deadline, start);
+    let round = b.take();
+    assert_eq!(round.len(), 4);
+    assert!(round.values().all(|group| group.len() == 8));
+    let next = start + Duration::from_secs(1);
+    b.push(0, write(0), next, 0);
+    assert_eq!(b.deadline, next + Duration::from_millis(5));
 }
 
 #[test]
@@ -541,6 +593,18 @@ impl Authority for Client {
     }
     async fn replicate_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
         self.route_series(entries).await
+    }
+    async fn replicate_moderation(
+        &self,
+        bytes: Vec<u8>,
+        applied: Box<dyn FnOnce(watch::Receiver<u64>, u64) + Send>,
+    ) -> Result<()> {
+        let (group, index) = self.route(bytes).await?;
+        applied(self.persisted[group].clone(), index);
+        self.waits[group]
+            .projection
+            .measure(wait_committed_projection(&self.persisted, group, index))
+            .await
     }
     async fn replicate_projected(&self, bytes: Vec<u8>) -> Result<()> {
         // Keep the original owner even when the route changes after apply.
@@ -763,6 +827,8 @@ impl Client {
 
 #[derive(Default)]
 struct JournalStats {
+    queue: metrics::Flush,
+    dispatch: metrics::Flush,
     full: metrics::Flush,
     append: metrics::AppendMix,
     apply: metrics::Flush,
@@ -778,11 +844,46 @@ struct JournalStats {
     draining_read_replies: u64,
     draining_read_probes: u64,
     overlapping_responses: u64,
+    overlapping_commits: u64,
+    previous_tail_completions: u64,
     channel_batches: u64,
     channel_batch_entries: u64,
 }
 
+#[derive(PartialEq, Eq)]
+struct EagerTail {
+    applied: u64,
+    term: u64,
+    last: u64,
+}
+
+impl EagerTail {
+    // Bound the extra work scheduled while a neighboring group is busy.
+    // A mixed batch still earns just one completion slot, like a single entry.
+    fn saved(applied: u64, entries: &[Entry]) -> Option<Self> {
+        let term = entries.first()?.term;
+        if entries.len() > 32 {
+            return None;
+        }
+        let mut last = applied;
+        let mut remaining = 256usize * 1024;
+        for entry in entries {
+            last = last.checked_add(1)?;
+            remaining = remaining.checked_sub(entry.encoded_len())?;
+            if entry.term != term || entry.index != last || !Disk::ordinary_entry(entry) {
+                return None;
+            }
+        }
+        Some(Self {
+            applied,
+            term,
+            last,
+        })
+    }
+}
+
 struct Node {
+    eager_tail: Option<EagerTail>,
     journal: JournalStats,
     projection_stats: Arc<projection::Stats>,
     snapshots: BTreeMap<u64, (u64, u64, std::time::Instant)>,
@@ -792,6 +893,7 @@ struct Node {
     marker: u64,
     lag: pressure::Window,
     disk_guard: pressure::DiskGuard,
+    index_guard: pressure::IndexGuard,
     archive: Option<archive::Job>,
     raw: RawNode<Disk>,
     outbound: BTreeMap<u64, net::Links>,
@@ -804,7 +906,10 @@ struct Node {
 // A worker owns its entire RawNode, including its WAL writer.
 // No calls into that group are possible until its Ready cycle finishes.
 async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<()> {
-    if nodes.len() == 1 || !nodes.iter().any(Node::needs_journal) {
+    if nodes.len() == 1 {
+        return nodes[0].drive_with_marker();
+    }
+    if !nodes.iter().any(Node::needs_journal) {
         return nodes.iter_mut().try_for_each(Node::drive);
     }
     // Do not schedule another blocking worker on the ordinary fast path.
@@ -827,7 +932,7 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
     let mut active = 0u64;
     let mut error = None;
     let launch = |mut node: Node| {
-        let result = node.drive();
+        let result = node.drive_with_marker();
         (node, result)
     };
     // During the first append, other groups' leaders may still be sending
@@ -852,7 +957,11 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
             let disk = node.raw.store();
             let last = node.raw.raft.raft_log.last_index();
             eligible[node.config.group] = Some(net::Idle::Follower {
+                local: node.raw.raft.id,
                 read_ceiling: (disk.hard.term == node.raw.raft.term
+                    && disk.members.voters_outgoing.is_empty()
+                    && disk.members.voters.contains(&node.raw.raft.leader_id)
+                    && disk.members.voters.contains(&node.raw.raft.id)
                     && !node.raw.raft.has_pending_conf())
                 .then_some(disk.applied),
                 pending_end: (last > disk.applied
@@ -874,10 +983,11 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
         }
     }
     // Once LOG intake closes, only followers that have stayed idle can
-    // respond to an already-applied ReadIndex heartbeat. Keep group zero
-    // and shard-leader requests on the normal coordinator path.
+    // respond to an already-applied ReadIndex heartbeat. The coordinator
+    // follower can do this without changing the pinned owner or its term.
+    // Group zero is never eligible as a forwarding shard leader.
     let mut idle_followers = 0u64;
-    for (g, idle) in eligible.iter().enumerate().skip(1) {
+    for (g, idle) in eligible.iter().enumerate() {
         if matches!(
             idle,
             Some(net::Idle::Follower {
@@ -890,10 +1000,45 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
     }
     let mut intake = error.is_none();
     let mut idle_reads = 0u64;
-    let mut completions = 0u64;
+    // A previous round may have persisted the entire ordinary tail before
+    // any follower replied. It needs no new Ready to become eligible here.
+    let mut completions = nodes
+        .iter()
+        .filter(|n| n.eager_tail.is_some() && n.can_finish_append())
+        .fold(0u64, |mask, n| mask | (1 << n.config.group));
     let mut finished_once = 0u64;
     let mut control_open = true;
+    // An idle follower can also enter the round with an uncommitted
+    // durable tail. Retain that eligibility when the first worker finishes.
+    // This mask is only a hint. matches_pending_commit rechecks membership,
+    // durable term, local index and leader before a frame leaves the FIFO.
+    let mut commit_candidates = eligible
+        .iter()
+        .enumerate()
+        .fold(0u64, |mask, (group, idle)| {
+            if group != 0
+                && matches!(
+                    idle,
+                    Some(net::Idle::Follower {
+                        pending_end: Some(_),
+                        ..
+                    })
+                )
+            {
+                mask | (1 << group)
+            } else {
+                mask
+            }
+        });
+    let mut log_open = commit_candidates != 0;
     while !workers.is_empty() {
+        let poll_control = control_open
+            && (completions != 0
+                || idle_followers & !idle_reads != 0
+                || nodes
+                    .iter()
+                    .any(|n| !n.reads.is_empty() && idle_reads & (1 << n.config.group) == 0));
+        let poll_log = log_open && commit_candidates != 0;
         tokio::select! {
             biased;
             result=workers.join_next()=>{
@@ -904,6 +1049,14 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
                             // A parked head may have been waiting for this disk.
                             control_open = true;
                             completions |= 1 << node.config.group;
+                        }
+                        // A follower can receive a commit immediately after its
+                        // durable receipt. Reuse one freed slot for that exact
+                        // prefix, even when a different WAL is still blocked.
+                        let bit = 1 << node.config.group;
+                        if outcome.is_ok() && finished_once & bit == 0 && node.pending_commit().is_some() {
+                            log_open = true;
+                            commit_candidates |= bit;
                         }
                         if !node.reads.is_empty() {
                             control_open = true;
@@ -925,36 +1078,58 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
             // Never skip an earlier control frame or start a new proposal.
             next=async {
                 if intake {
-                    inbox.idle_frame(&eligible,idle_reads, |group, msg| {
-                        nodes.iter().any(|n| n.config.group == group && n.idle_read_reply(msg))
-                    }).await
+                    (net::LOG, inbox.idle_frame(&eligible,idle_reads, |group, msg| {
+                        nodes.iter().any(|n| n.config.group == group && (
+                            n.idle_read_reply(msg) || (completions & (1 << group) != 0
+                                && n.append_deadline(msg, slow_after)
+                                    .is_some_and(|t| t <= tokio::time::Instant::now()))))
+                    }).await)
                 } else {
                     // Once LOG intake closes, a queued read response must
                     // not wait behind a different group's slow disk. Replies
                     // and probes consume the same one-frame budget per group.
-                    inbox.completed_control(slow_after,
-                        |g,m| completions & (1 << g) != 0 &&
-                            nodes.iter().any(|n| n.config.group==g && n.can_finish_append() && n.matches_append_response(m)),
+                    inbox.completed_frame(
+                        |g,m| {
+                            if completions & (1 << g) == 0 { return None; }
+                            let node = nodes.iter().find(|n| n.config.group == g)?;
+                            node.append_deadline(m, slow_after)
+                        },
                         |g,m| idle_reads & (1 << g) == 0 &&
                             nodes.iter().any(|n| n.config.group==g && (n.idle_read_reply(m)
                                 || (idle_followers & (1 << g) != 0 && m.to==n.raw.raft.id
-                                    && !n.raw.has_ready() && eligible[g].is_some_and(|idle| idle.accepts_read(m)))))
+                                    && !n.raw.has_ready() && eligible[g].is_some_and(|idle| idle.accepts_read(m))))),
+                        |g,m| commit_candidates & (1 << g) != 0 && nodes.iter().any(|n|
+                            n.config.group == g && n.matches_pending_commit(m)),
+                        poll_control, poll_log
                     ).await
                 }
             }, if workers.len() < 4 && (
-                (intake && (eligible.iter().any(Option::is_some)
+                (intake && (completions != 0 || eligible.iter().any(Option::is_some)
                     || nodes.iter().any(|n| !n.reads.is_empty())))
-                || (!intake && error.is_none() && control_open && (completions!=0 || idle_followers & !idle_reads != 0
-                    || nodes.iter().any(|n| !n.reads.is_empty() && idle_reads & (1 << n.config.group)==0)))
+                || (!intake && error.is_none() && (poll_control || poll_log))
             ) => {
+                let (lane, next) = next;
                 let Some((group,msg,_permit))=next else {
-                    if intake {intake=false;} else {control_open=false;}
+                    if intake { intake=false; }
+                    else if lane == net::LOG { log_open=false; }
+                    else { control_open=false; }
                     continue;
                 };
                 let i=nodes.iter().position(|n| n.config.group==group).expect("available journal");
                 #[cfg(test)]
                 if group==1 && fixture_partition(nodes[i].config.node_id,msg.from) {continue}
-                if !intake && msg.get_msg_type()==MessageType::MsgAppendResponse {
+                if active & (1 << group) == 0 && ((!intake && lane == net::LOG)
+                    || msg.get_msg_type() == MessageType::MsgAppendResponse) {
+                    let count = &mut nodes[i].journal.previous_tail_completions;
+                    *count = count.saturating_add(1);
+                }
+                if !intake && lane == net::LOG {
+                    commit_candidates &= !(1 << group);
+                    finished_once |= 1 << group;
+                    let count=&mut nodes[i].journal.overlapping_commits;
+                    *count=count.saturating_add(1);
+                }
+                if msg.get_msg_type()==MessageType::MsgAppendResponse {
                     completions &= !(1 << group);
                     finished_once |= 1 << group;
                     let count=&mut nodes[i].journal.overlapping_responses;
@@ -966,6 +1141,9 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
                 if read {
                     idle_reads |= 1 << group;
                 } else {
+                    // A new append or forwarded proposal invalidates the old tail.
+                    completions &= !(1 << group);
+                    commit_candidates &= !(1 << group);
                     eligible[group]=None;
                     idle_followers &= !(1 << group);
                 }
@@ -1021,11 +1199,19 @@ async fn drive_groups(nodes: &mut Vec<Node>, inbox: &mut net::Inbox) -> Result<(
 }
 
 impl Node {
+    fn drive_with_marker(&mut self) -> Result<()> {
+        // A new durable batch already covers the watermark. Only write an
+        // independent marker if it survived the whole Ready cycle.
+        self.drive()?;
+        self.raw.mut_store().flush_marker(std::time::Instant::now())
+    }
+
     fn needs_journal(&self) -> bool {
         let raft = &self.raw.raft;
         let disk = self.raw.store();
         let log = &raft.raft_log;
-        !log.unstable_entries().is_empty()
+        disk.marker_due()
+            || !log.unstable_entries().is_empty()
             || log.unstable_snapshot().is_some()
             || log.committed > disk.applied
             || raft.term != disk.hard.term
@@ -1078,6 +1264,36 @@ impl Node {
             .is_some_and(|waiters| waiters.iter().any(|tx| !tx.is_closed()))
     }
 
+    fn pending_commit(&self) -> Option<u64> {
+        let raft = &self.raw.raft;
+        let disk = self.raw.store();
+        let last = raft.raft_log.last_index();
+        (self.config.group != 0
+            && raft.state == StateRole::Follower
+            && raft.leader_id != 0
+            && raft.term == disk.hard.term
+            && disk.members.voters_outgoing.is_empty()
+            && disk.members.voters.contains(&raft.leader_id)
+            && !raft.has_pending_conf()
+            && !self.raw.has_ready()
+            && last > disk.applied
+            && disk.term(last).ok() == Some(raft.term))
+        .then_some(last)
+    }
+
+    fn matches_pending_commit(&self, msg: &Message) -> bool {
+        let raft = &self.raw.raft;
+        msg.get_msg_type() == MessageType::MsgAppend
+            && !msg.reject
+            && msg.entries.is_empty()
+            && msg.from == raft.leader_id
+            && msg.to == raft.id
+            && msg.term == raft.term
+            && msg.log_term == raft.term
+            && msg.index == msg.commit
+            && self.pending_commit() == Some(msg.index)
+    }
+
     fn can_finish_append(&self) -> bool {
         let disk = self.raw.store();
         let raft = &self.raw.raft;
@@ -1089,9 +1305,32 @@ impl Node {
             && !self.raw.has_ready()
     }
 
+    fn append_deadline(
+        &self,
+        msg: &Message,
+        slow_after: tokio::time::Instant,
+    ) -> Option<tokio::time::Instant> {
+        if !self.can_finish_append() || !self.matches_append_response(msg) {
+            return None;
+        }
+        if self.eager_tail
+            == Some(EagerTail {
+                applied: self.raw.store().applied,
+                term: msg.term,
+                last: msg.index,
+            })
+        {
+            Some(tokio::time::Instant::now())
+        } else {
+            Some(slow_after)
+        }
+    }
+
     fn matches_append_response(&self, msg: &Message) -> bool {
         let raft = &self.raw.raft;
-        msg.to == raft.id
+        msg.get_msg_type() == MessageType::MsgAppendResponse
+            && !msg.reject
+            && msg.to == raft.id
             && msg.from != raft.id
             && msg.term == raft.term
             && msg.index == raft.raft_log.last_index()
@@ -1198,6 +1437,9 @@ impl Node {
             .raw
             .mut_store()
             .save_ready(must_sync, entries, hs, committed, &configs)?;
+        // Scheduling hint only. Ready still decides whether the next
+        // application needs a synchronous WAL write.
+        self.eager_tail = EagerTail::saved(self.raw.store().applied, entries);
         let us = start.elapsed().as_micros() as u64;
         if replayable {
             self.journal.apply.record(us);
@@ -1288,6 +1530,17 @@ impl Node {
         }
         Ok(())
     }
+    fn index_room(&mut self) -> u64 {
+        let retained = self
+            .raw
+            .raft
+            .raft_log
+            .last_index()
+            .saturating_sub(self.raw.store().floor());
+        self.index_guard
+            .sample(&self.config.pressure, self.config.groups, retained)
+    }
+
     // One local MsgPropose produces distinct ordered entries, with one
     // AppendEntries round and one durable journal flush per voter.
     fn calls(&mut self, calls: Vec<Call>, path: &std::path::Path, persisted: u64) -> Result<()> {
@@ -1300,7 +1553,9 @@ impl Node {
         // Include the current disk sample when sizing this batch. Keep the
         // previous warning for one more batch while recovering from a pause.
         let was_warning = self.disk_guard.band.warning;
-        let writable = !self.lag.band.paused
+        let index_room = self.index_room();
+        let writable = index_room > 0
+            && !self.lag.band.paused
             && calls
                 .iter()
                 .any(|c| matches!(c, Call::Write(..) | Call::Delivery(..) | Call::Series(..)))
@@ -1311,13 +1566,18 @@ impl Node {
                 self.raw.store(),
                 persisted,
                 &self.forward,
+                index_room,
             )?
         } else {
             pressure::Headroom::default()
         };
         let write_limit = if !writable {
             0
-        } else if self.lag.band.warning || was_warning || self.disk_guard.band.warning {
+        } else if self.index_guard.band.warning
+            || self.lag.band.warning
+            || was_warning
+            || self.disk_guard.band.warning
+        {
             8
         } else {
             32
@@ -1441,6 +1701,7 @@ fn retire() -> ! {
         use std::os::unix::process::CommandExt;
         let error = std::process::Command::new(std::env::current_exe().unwrap())
             .args(std::env::args_os().skip(1))
+            .env_remove("PRIVCHAT_RAFT_BOOTSTRAP")
             .exec();
         eprintln!("cannot restart voter: {error}");
     }
@@ -1467,19 +1728,16 @@ pub async fn run(
         std::env::var_os("PRIVCHAT_RAFT_GROUP_COMMIT").is_none(),
         "remove obsolete SQLite journal override"
     );
+    let new_voter = c.new_voter(std::env::var("PRIVCHAT_RAFT_BOOTSTRAP").as_deref() == Ok("1"))?;
     for group in 0..c.groups {
         let config = Config { group, ..c.clone() };
         let path = config.path();
-        ensure!(
-            path.is_file()
-                || (std::env::var("PRIVCHAT_RAFT_BOOTSTRAP").as_deref() == Ok("1")
-                    && !path.parent().unwrap().join("owner").exists()),
-            "missing voter journal, bootstrap only on a new machine"
-        );
-        let disk = Disk::open(
+        let disk = Disk::open_bounded(
             &path,
             &format!("{}/{}", config.identity(), config.node_id),
             config.bootstrap(),
+            config.pressure.index_slots(config.groups),
+            new_voter,
         )?;
         ensure!(
             disk.members
@@ -1564,11 +1822,13 @@ pub async fn run(
             projection_stats: Default::default(),
             snapshots: Default::default(),
             snapshot_timeouts: 0,
+            eager_tail: None,
             journal: Default::default(),
             forward: Default::default(),
             marker: 0,
             lag: Default::default(),
             disk_guard: Default::default(),
+            index_guard: Default::default(),
             archive: None,
             config,
             applied,
@@ -1593,6 +1853,7 @@ pub async fn run(
         persisted: positions,
     });
     let mut service = None;
+    let mut scheduling = metrics::Scheduling::default();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut count = 0u64;
@@ -1699,7 +1960,10 @@ pub async fn run(
         let now = tokio::time::Instant::now();
         if batches.due(now) {
             let expired = batches.expired_background(now);
-            if expired != 0 {
+            // A previous Ready can consume the whole batching window.
+            // Take one nonblocking pass over commands already present, bounded
+            // by the remaining slots. Read traffic cannot extend the deadline.
+            if batches.writes.len() < 32 && !commands.is_empty() {
                 batches.admit_ready(None, &mut commands, now, &mut nodes, &client)?;
             }
             for (g, batch) in batches.take() {
@@ -1708,6 +1972,16 @@ pub async fn run(
                     .filter(|call| matches!(call, Call::Delivery(..)))
                     .count();
                 let journal = &mut nodes[g].journal;
+                let dispatch = tokio::time::Instant::now();
+                for call in &batch {
+                    if !matches!(call, Call::Delivery(..)) {
+                        if let Some(at) = call.queued_at() {
+                            journal
+                                .dispatch
+                                .record(dispatch.saturating_duration_since(at).as_micros() as u64);
+                        }
+                    }
+                }
                 if deliveries == batch.len() {
                     journal.standalone_receipt_batches =
                         journal.standalone_receipt_batches.saturating_add(1);
@@ -1725,9 +1999,10 @@ pub async fn run(
             continue;
         }
         tokio::select! {
-            _=tick.tick()=>{
+            due=tick.tick()=>{
+                if metrics_tx.is_some() { scheduling.observe(due, tokio::time::Instant::now()); }
                 count+=1;
-                let mut sample=metrics_tx.as_ref().filter(|_|count%10==0).map(|_|metrics::Snapshot::new(&c,&send_budget,&receive_budget));
+                let mut sample=metrics_tx.as_ref().filter(|_|count%10==0).map(|_|metrics::Snapshot::new(&c,&send_budget,&receive_budget,&scheduling));
                 for (i,node) in nodes.iter_mut().enumerate(){
                     node.raw.tick();
                     node.expire_snapshots(std::time::Instant::now());
@@ -1738,6 +2013,7 @@ pub async fn run(
                         node.reads.retain(|_,v|v.iter().any(|tx|!tx.is_closed()));
                         let position=if serving.is_some(){Some(*client.persisted[i].borrow())}
                             else{node.forward.progress.filter(|(binding,_)|*binding==owner && *binding==node.raw.store().owner).map(|(_,p)|p)};
+                        node.index_room();
                         node.disk_guard.check(&c.pressure,&node.config.path());
                         let mut projection=None;
                         if let Some(persisted)=position.filter(|p|*p>0){
@@ -1754,7 +2030,7 @@ pub async fn run(
                             eprintln!("raft node={} group={i} term={} committed={} applied={} persisted={persisted} checkpoint={}",c.node_id,disk.hard.term,disk.hard.commit,disk.applied,disk.floor());
                         }
                         let pages=&client.hot_pages[i];
-                        pages.set_pressure(node.lag.band.warning || node.disk_guard.band.warning);
+                        pages.set_pressure(node.index_guard.band.warning || node.lag.band.warning || node.disk_guard.band.warning);
                         if let Some(sample)=sample.as_mut(){sample.record(node,projection,pages,&client.waits[i]);}
                     }
                 }
@@ -1835,6 +2111,35 @@ mod tests {
         }
     }
     #[test]
+    fn bootstrap_refuses_partial_voter_even_after_group_directory_loss() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut c = fixture();
+        c.groups = 2;
+        c.dir = root.path().join("nested/voter");
+        assert!(c.new_voter(false).is_err());
+        assert!(c.new_voter(true)?);
+        for g in 0..2 {
+            c.group = g;
+            drop(Disk::open(
+                &c.path(),
+                &format!("{}/1", c.identity()),
+                c.bootstrap(),
+            )?);
+            if g == 0 {
+                assert!(c.new_voter(true).is_err());
+            }
+        }
+        assert!(!c.new_voter(false)?);
+        assert!(!c.new_voter(true)?);
+        std::fs::remove_file(c.path().with_file_name("owner"))?;
+        assert!(c.new_voter(false).is_err());
+        assert!(c.new_voter(true).is_err());
+        std::fs::remove_dir_all(c.path().parent().unwrap())?;
+        assert!(c.new_voter(true).is_err());
+        assert!(!c.path().parent().unwrap().exists());
+        Ok(())
+    }
+    #[test]
     fn archive_retry_verifies_existing_bytes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut c = fixture();
@@ -1861,6 +2166,15 @@ mod tests {
         let cert = archive::publish(c.clone(), 0, 1)?;
         assert_eq!(cert, archive::publish(c.clone(), 0, 1)?);
         let path = std::fs::read_dir(archive)?.next().unwrap()?.path();
+        #[cfg(unix)]
+        {
+            let moved = path.with_extension("moved");
+            std::fs::rename(&path, &moved)?;
+            std::os::unix::fs::symlink(&moved, &path)?;
+            assert!(archive::publish(c.clone(), 0, 1).is_err());
+            std::fs::remove_file(&path)?;
+            std::fs::rename(moved, &path)?;
+        }
         std::fs::write(path, b"truncated")?;
         assert!(archive::publish(c.clone(), 0, 1).is_err());
         assert!(archive::publish(c, 0, 2).is_err());
@@ -1906,6 +2220,15 @@ mod tests {
         }
         assert!(stage.raw(1).is_err());
         let first = first.unwrap();
+        #[cfg(unix)]
+        {
+            let moved = first.with_extension("moved");
+            std::fs::rename(&first, &moved)?;
+            std::os::unix::fs::symlink(&moved, &first)?;
+            assert!(archive::recover(c.clone(), 1, 4).is_err());
+            std::fs::remove_file(&first)?;
+            std::fs::rename(moved, &first)?;
+        }
         let mut data = std::fs::read(&first)?;
         *data.last_mut().unwrap() ^= 1;
         std::fs::write(&first, data)?;
@@ -1915,7 +2238,7 @@ mod tests {
         archive::recover(c, 2, 4)?;
         Ok(())
     }
-    type TestQueue = mpsc::Receiver<(Bytes, net::Transfer)>;
+    pub(super) type TestQueue = mpsc::Receiver<(Bytes, net::Transfer)>;
     fn voters(group: usize) -> Result<(tempfile::TempDir, Vec<Node>, TestQueue)> {
         voters_in(group, 2)
     }
@@ -1923,6 +2246,15 @@ mod tests {
     fn voters_in(group: usize, groups: usize) -> Result<(tempfile::TempDir, Vec<Node>, TestQueue)> {
         // A real three-voter group with an explicitly scheduled transport.
         let root = tempfile::tempdir()?;
+        let (nodes, queue) = voters_at(root.path(), group, groups)?;
+        Ok((root, nodes, queue))
+    }
+
+    pub(super) fn voters_at(
+        root: &std::path::Path,
+        group: usize,
+        groups: usize,
+    ) -> Result<(Vec<Node>, TestQueue)> {
         let (tx, queue) = mpsc::channel::<(Bytes, net::Transfer)>(128);
         let mut nodes = vec![];
         for id in 1..=3 {
@@ -1930,7 +2262,7 @@ mod tests {
                 node_id: id,
                 group,
                 groups,
-                dir: root.path().join(id.to_string()),
+                dir: root.join(id.to_string()),
                 ..fixture()
             };
             let disk = Disk::open(
@@ -1938,7 +2270,9 @@ mod tests {
                 &format!("{}/{id}", config.identity()),
                 config.bootstrap(),
             )?;
+            let applied = disk.applied;
             let rc = raft::Config {
+                applied,
                 id,
                 ..Default::default()
             };
@@ -1946,6 +2280,7 @@ mod tests {
                 projection_stats: Default::default(),
                 snapshots: Default::default(),
                 snapshot_timeouts: 0,
+                eager_tail: None,
                 journal: Default::default(),
                 raw: RawNode::new(&rc, disk, &slog::Logger::root(slog::Discard, slog::o!()))?,
                 forward: Default::default(),
@@ -1953,6 +2288,7 @@ mod tests {
                 marker: 0,
                 lag: Default::default(),
                 disk_guard: Default::default(),
+                index_guard: Default::default(),
                 archive: None,
                 outbound: (1..=3)
                     .map(|v| (v, std::array::from_fn(|_| tx.clone())))
@@ -1961,12 +2297,12 @@ mod tests {
                 reads: HashMap::new(),
                 writes: BTreeMap::new(),
                 nonce: 0,
-                applied: watch::channel(0).0,
+                applied: watch::channel(applied).0,
             });
         }
-        Ok((root, nodes, queue))
+        Ok((nodes, queue))
     }
-    fn pump(
+    pub(super) fn pump(
         nodes: &mut [Node],
         queue: &mut mpsc::Receiver<(Bytes, net::Transfer)>,
         isolated: bool,
@@ -1978,7 +2314,8 @@ mod tests {
             let Ok((buf, _)) = queue.try_recv() else {
                 return Ok(());
             };
-            let msg = Message::decode(&buf[1..])?;
+            let header = usize::from(nodes[0].config.groups > 1);
+            let msg = Message::decode(&buf[header..])?;
             if isolated && msg.to == 1 {
                 continue;
             }
@@ -2090,6 +2427,83 @@ mod tests {
     }
 
     #[test]
+    fn eager_tail_rejects_gaps_control_entries_and_excess_work() {
+        let mut batch: Vec<_> = (1..=33)
+            .map(|n| difference::tests::entry(n, n as i64))
+            .collect();
+        assert!(EagerTail::saved(0, &batch[..32]).is_some());
+        assert!(EagerTail::saved(0, &batch).is_none());
+        assert!(EagerTail::saved(0, &batch[1..3]).is_none());
+        assert!(EagerTail::saved(1, &batch[..2]).is_none());
+        batch[1].term += 1;
+        assert!(EagerTail::saved(0, &batch[..3]).is_none());
+        batch[1].term -= 1;
+        batch[1].set_entry_type(EntryType::EntryConfChangeV2);
+        assert!(EagerTail::saved(0, &batch[..3]).is_none());
+        batch[1].set_entry_type(EntryType::EntryNormal);
+        batch[1].data.clear();
+        assert!(EagerTail::saved(0, &batch[..3]).is_none());
+        batch[1].data.resize(256 * 1024, 0);
+        assert!(EagerTail::saved(0, &batch[..3]).is_none());
+    }
+
+    #[test]
+    fn mixed_append_can_finish_early_only_after_durable_tail() -> Result<()> {
+        let (root, mut nodes, mut queue) = voters(0)?;
+        nodes[0].raw.campaign()?;
+        pump(&mut nodes, &mut queue, false)?;
+        let before = nodes[0].raw.store().applied;
+        let event = difference::tests::entry(before + 1, 1).data;
+        let receipt = serde_json::to_vec(&regional::Image::Delivered(
+            privchat::repository::MessageDeliveryReceiptRecord {
+                server_message_id: 1,
+                channel_id: 7,
+                sender_id: 1,
+                recipient_user_id: 2,
+                ack_session_id: 10,
+                delivered_at: 11,
+            },
+        ))?;
+        let (tx, mut response) = oneshot::channel();
+        let (ack, mut delivered) = oneshot::channel();
+        let budget = pressure::Admission::new(1);
+        let a = budget.reserve(0, event.len())?;
+        let b = budget.reserve(0, receipt.len())?;
+        nodes[0].calls(
+            vec![
+                Call::Write(event, vec![], tx, a),
+                Call::Delivery(receipt, vec![], ack, b),
+            ],
+            root.path(),
+            before,
+        )?;
+        let mut msg = Message {
+            from: 2,
+            to: 1,
+            term: nodes[0].raw.raft.term,
+            index: before + 2,
+            ..Default::default()
+        };
+        msg.set_msg_type(MessageType::MsgAppendResponse);
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(nodes[0].append_deadline(&msg, later).is_none());
+        nodes[0].drive()?;
+        msg.index -= 1;
+        assert!(nodes[0].append_deadline(&msg, later).is_none());
+        msg.index += 1;
+        assert!(nodes[0]
+            .append_deadline(&msg, later)
+            .is_some_and(|t| t <= tokio::time::Instant::now()));
+        assert!(response.try_recv().is_err() && delivered.try_recv().is_err());
+        pump(&mut nodes, &mut queue, false)?;
+        assert_eq!(response.try_recv()??, before + 1);
+        assert_eq!(delivered.try_recv()??, before + 2);
+        assert!(nodes.iter().all(|n| n.raw.store().applied == before + 2));
+        assert!(nodes[0].append_deadline(&msg, later).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn early_response_requires_stable_local_tail_and_known_peer() -> Result<()> {
         let (_root, mut nodes, mut queue) = voters(1)?;
         nodes[0].raw.campaign()?;
@@ -2109,6 +2523,16 @@ mod tests {
         };
         msg.set_msg_type(MessageType::MsgAppendResponse);
         assert!(leader.matches_append_response(&msg));
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(leader.append_deadline(&msg, later), Some(later));
+        let mut other_lane = msg.clone();
+        other_lane.set_msg_type(MessageType::MsgHeartbeatResponse);
+        assert!(leader.append_deadline(&other_lane, later).is_none());
+        let rejected = Message {
+            reject: true,
+            ..msg.clone()
+        };
+        assert!(leader.append_deadline(&rejected, later).is_none());
         for wrong in [
             Message {
                 term: msg.term + 1,
@@ -2146,6 +2570,15 @@ mod tests {
 
     #[tokio::test]
     async fn finished_leader_commits_while_neighbor_append_is_blocked() -> Result<()> {
+        leader_during_neighbor_flush(false).await
+    }
+
+    #[tokio::test]
+    async fn previous_round_leader_commits_while_neighbor_append_is_blocked() -> Result<()> {
+        leader_during_neighbor_flush(true).await
+    }
+
+    async fn leader_during_neighbor_flush(previous: bool) -> Result<()> {
         let (_a, mut a, mut qa) = voters(0)?;
         let (_b, mut b, mut qb) = voters(1)?;
         a[0].raw.campaign()?;
@@ -2154,7 +2587,15 @@ mod tests {
         pump(&mut b, &mut qb, false)?;
         let lock = a[0].raw.store().pause();
         a[0].raw.propose(vec![], vec![])?;
-        b[0].raw.propose(vec![], vec![])?;
+        if previous {
+            b[0].raw
+                .propose(vec![], difference::tests::entry(2, 1).data)?;
+            b[0].drive()?;
+            assert!(b[0].can_finish_append() && b[0].eager_tail.is_some());
+            assert!(!b[0].needs_journal());
+        } else {
+            b[0].raw.propose(vec![], vec![])?;
+        }
         let mut local = vec![a.remove(0), b.remove(0)];
         let mut applied = local[1].applied.subscribe();
         let (send, mut inbox) = net::inbox();
@@ -2191,6 +2632,10 @@ mod tests {
         let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
         delivery?;
         drive?;
+        assert_eq!(
+            local[1].journal.previous_tail_completions,
+            u64::from(previous)
+        );
         assert_eq!(local[1].journal.overlapping_responses, 1);
         assert_eq!(local[1].raw.store().hard.commit, 2);
         assert_eq!(local[0].raw.store().applied, 1);
@@ -2198,8 +2643,19 @@ mod tests {
     }
     #[tokio::test]
     async fn parked_append_allows_one_idle_read_probe_before_unlock() -> Result<()> {
-        let (_a, mut a, mut qa) = voters(0)?;
-        let (_b, mut b, mut qb) = voters(1)?;
+        check_idle_probe(1, true).await
+    }
+
+    #[tokio::test]
+    async fn coordinator_read_probe_during_shard_flush() -> Result<()> {
+        check_idle_probe(0, false).await?;
+        check_idle_probe(0, true).await
+    }
+
+    async fn check_idle_probe(idle: usize, park: bool) -> Result<()> {
+        let busy = 1 - idle;
+        let (_a, mut a, mut qa) = voters(busy)?;
+        let (_b, mut b, mut qb) = voters(idle)?;
         a[0].raw.campaign()?;
         b[1].raw.campaign()?;
         pump(&mut a, &mut qa, false)?;
@@ -2207,33 +2663,37 @@ mod tests {
         let lock = a[0].raw.store().pause();
         a[0].raw.propose(vec![], vec![])?;
         let mut local = vec![a.remove(0), b.remove(0)];
+        local.sort_by_key(|n| n.config.group);
+        let prior = local[idle].raw.store().hard.clone();
         let (send, mut inbox) = net::inbox();
         let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
         let mut probe = Message {
-            term: local[1].raw.raft.term,
+            term: local[idle].raw.raft.term,
             from: 2,
             to: 1,
-            commit: local[1].raw.store().applied,
+            commit: local[idle].raw.store().applied,
             context: vec![42],
             ..Default::default()
         };
         probe.set_msg_type(MessageType::MsgHeartbeat);
         let mut parked = Message::default();
         parked.set_msg_type(MessageType::MsgAppend);
-        send[net::LOG]
-            .try_send((
-                0,
-                parked.clone(),
-                budget.reserve(0, 0, net::LOG, 1).unwrap(),
-            ))
-            .unwrap();
+        if park {
+            send[net::LOG]
+                .try_send((
+                    busy,
+                    parked.clone(),
+                    budget.reserve(busy, 0, net::LOG, 1).unwrap(),
+                ))
+                .unwrap();
+        }
         let deliver = async {
             let _ = qa.recv().await.context("no replication")?;
             for nonce in [42, 43] {
                 let mut msg = probe.clone();
                 msg.context = vec![nonce];
                 send[net::CONTROL]
-                    .try_send((1, msg, budget.reserve(1, 0, net::CONTROL, 1).unwrap()))
+                    .try_send((idle, msg, budget.reserve(idle, 0, net::CONTROL, 1).unwrap()))
                     .unwrap();
             }
             let reply = timeout(Duration::from_secs(1), qb.recv()).await;
@@ -2247,14 +2707,16 @@ mod tests {
         let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
         drive?;
         delivery?;
-        assert_eq!(local[1].raw.store().applied, probe.commit);
-        assert_eq!(local[1].journal.overlapping_reads, 1);
-        assert_eq!(local[1].journal.draining_read_replies, 0);
-        assert_eq!(local[1].journal.draining_read_probes, 1);
+        assert_eq!(local[idle].raw.store().applied, probe.commit);
+        assert_eq!(local[idle].journal.overlapping_reads, 1);
+        assert_eq!(local[idle].journal.draining_read_replies, 0);
+        assert_eq!(local[idle].journal.draining_read_probes, u64::from(park));
+        assert_eq!(local[idle].raw.store().hard, prior);
+        assert_eq!(local[idle].raw.raft.leader_id, 2);
         assert!(qb.try_recv().is_err());
         probe.context = vec![43];
         let mut remaining = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..(1 + usize::from(park)) {
             remaining.push(
                 timeout(Duration::from_secs(1), inbox.recv())
                     .await?
@@ -2262,22 +2724,174 @@ mod tests {
                     .1,
             );
         }
-        assert!(remaining.contains(&parked) && remaining.contains(&probe));
+        assert!(remaining.contains(&parked) == park && remaining.contains(&probe));
         Ok(())
     }
+    #[test]
+    fn follower_commit_requires_exact_durable_tail_and_current_leader() -> Result<()> {
+        let (_root, mut nodes, mut wire) = voters(1)?;
+        nodes[1].raw.campaign()?;
+        pump(&mut nodes, &mut wire, false)?;
+        nodes[1].raw.propose(vec![], vec![])?;
+        nodes[1].drive()?;
+        let mut append = None;
+        while let Ok((buf, _)) = wire.try_recv() {
+            let msg = Message::decode(&buf[1..])?;
+            if msg.to == 1 && msg.get_msg_type() == MessageType::MsgAppend {
+                append = Some(msg);
+            }
+        }
+        let follower = &mut nodes[0];
+        follower.raw.step(append.context("no append")?)?;
+        let term = follower.raw.raft.term;
+        let mut msg = Message {
+            from: 2,
+            to: 1,
+            term,
+            log_term: term,
+            index: 2,
+            commit: 2,
+            ..Default::default()
+        };
+        msg.set_msg_type(MessageType::MsgAppend);
+        assert!(!follower.matches_pending_commit(&msg));
+        follower.drive()?;
+        assert!(follower.matches_pending_commit(&msg));
+        for other in [
+            Message {
+                from: 3,
+                ..msg.clone()
+            },
+            Message {
+                to: 3,
+                ..msg.clone()
+            },
+            Message {
+                term: term - 1,
+                ..msg.clone()
+            },
+            Message {
+                term: term + 1,
+                ..msg.clone()
+            },
+            Message {
+                log_term: term - 1,
+                ..msg.clone()
+            },
+            Message {
+                reject: true,
+                ..msg.clone()
+            },
+            Message {
+                index: 1,
+                commit: 1,
+                ..msg.clone()
+            },
+            Message {
+                index: 3,
+                commit: 3,
+                ..msg.clone()
+            },
+            Message {
+                commit: 1,
+                ..msg.clone()
+            },
+            Message {
+                entries: vec![Entry::default()],
+                ..msg.clone()
+            },
+        ] {
+            assert!(!follower.matches_pending_commit(&other));
+        }
+        follower.raw.step(msg.clone())?;
+        follower.drive()?;
+        assert!(!follower.matches_pending_commit(&msg));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn newly_persisted_follower_applies_commit_while_neighbor_still_blocked() -> Result<()> {
+        let (_a, mut a, mut qa) = voters(0)?;
+        let (_b, mut b, mut qb) = voters(1)?;
+        a[0].raw.campaign()?;
+        b[1].raw.campaign()?;
+        pump(&mut a, &mut qa, false)?;
+        pump(&mut b, &mut qb, false)?;
+        let lock = a[0].raw.store().pause();
+        a[0].raw.propose(vec![], vec![])?;
+        b[1].raw.propose(vec![], vec![])?;
+        b[1].drive()?;
+        let mut append = None;
+        while let Ok((buf, _)) = qb.try_recv() {
+            let msg = Message::decode(&buf[1..])?;
+            if msg.to == 1 && msg.get_msg_type() == MessageType::MsgAppend {
+                append = Some(msg);
+            }
+        }
+        b[0].raw.step(append.context("missing initial append")?)?;
+        let mut local = vec![a.remove(0), b.remove(0)];
+        let mut applied = local[1].applied.subscribe();
+        let (send, mut inbox) = net::inbox();
+        let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
+        let deliver = async {
+            let result = timeout(Duration::from_secs(2), async {
+                drop(qa.recv().await.context("neighbor stopped")?);
+                let (buf, _) = qb.recv().await.context("no follower receipt")?;
+                let ack = Message::decode(&buf[1..])?;
+                assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
+                assert_eq!(ack.index, 2);
+                assert_eq!(*applied.borrow(), 1);
+                b[0].raw.step(ack)?;
+                b[0].drive()?;
+                let mut commit = None;
+                while let Ok((buf, _)) = qb.try_recv() {
+                    let msg = Message::decode(&buf[1..])?;
+                    if msg.to == 1
+                        && msg.get_msg_type() == MessageType::MsgAppend
+                        && msg.commit == 2
+                    {
+                        commit = Some(msg);
+                    }
+                }
+                let msg = commit.context("missing commit notice")?;
+                assert!(msg.entries.is_empty());
+                let permit = budget.reserve(1, 0, net::LOG, msg.encoded_len()).unwrap();
+                send[net::LOG].try_send((1, msg, permit)).unwrap();
+                applied.wait_for(|n| *n == 2).await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            drop(lock);
+            result.context("commit waited for unrelated worker")?
+        };
+        let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
+        delivery?;
+        drive?;
+        assert_eq!(local[1].journal.overlapping_commits, 1);
+        assert_eq!(local[1].raw.store().hard.commit, 2);
+        assert_eq!(local[0].raw.store().applied, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn follower_persists_during_another_groups_blocked_append() -> Result<()> {
-        blocked_neighbor(false).await
+        blocked_neighbor(false, false).await
     }
 
     #[tokio::test]
     async fn follower_applies_durable_prefix_during_neighbor_flush() -> Result<()> {
-        blocked_neighbor(true).await
+        blocked_neighbor(true, false).await
     }
 
-    async fn blocked_neighbor(commit_only: bool) -> Result<()> {
-        let (_a, mut a, mut qa) = voters(0)?;
-        let (_b, mut b, mut qb) = voters(1)?;
+    #[tokio::test]
+    async fn previous_round_follower_applies_after_worker_pool_was_full() -> Result<()> {
+        blocked_neighbor(true, true).await
+    }
+
+    async fn blocked_neighbor(commit_only: bool, saturated: bool) -> Result<()> {
+        let groups = if saturated { 8 } else { 2 };
+        let (_a, mut a, mut qa) = voters_in(0, groups)?;
+        let (_b, mut b, mut qb) = voters_in(1, groups)?;
         a[0].raw.campaign()?;
         b[1].raw.campaign()?;
         pump(&mut a, &mut qa, false)?;
@@ -2312,8 +2926,19 @@ mod tests {
             assert!(append.entries.is_empty());
         }
         let mut local = vec![a.remove(0), b.remove(0)];
+        // Admit no inbound work until at least one other Ready has
+        // finished. Group 1 has the prefix from a prior drive, not this one.
+        let mut peers = Vec::new();
+        for group in 2..groups {
+            let (root, mut voters, mut wire) = voters_in(group, groups)?;
+            voters[0].raw.campaign()?;
+            pump(&mut voters, &mut wire, false)?;
+            voters[0].raw.propose(vec![], vec![])?;
+            local.push(voters.remove(0));
+            peers.push((root, wire));
+        }
         let (send, mut inbox) = net::inbox();
-        let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
+        let budget = net::Limits::new(groups, None::<std::iter::Empty<u64>>);
         let deliver = async {
             // The group zero leader has emitted replication traffic and
             // cannot finish its own durable append while the lock is held.
@@ -2357,6 +2982,10 @@ mod tests {
         let (drive, delivery) = tokio::join!(drive_groups(&mut local, &mut inbox), deliver);
         delivery?;
         drive?;
+        if saturated {
+            assert_eq!(local[1].journal.previous_tail_completions, 1);
+            assert_eq!(local[1].journal.overlapping_commits, 1);
+        }
         assert_eq!(local[1].journal.overlapping_reads, 1);
         assert_eq!(
             local[1].raw.store().applied,
@@ -2592,6 +3221,87 @@ mod tests {
             assert_eq!(n.config.group, g);
             assert_eq!(n.raw.store().applied, 2);
             assert!(!n.needs_journal());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_message_waits_for_coordinator_apply_before_ack() -> Result<()> {
+        for group in [0, 1] {
+            for fail in [false, true] {
+                let (root, mut nodes, mut queue) = voters(group)?;
+                let owner = (7, 1);
+                nodes[group].raw.campaign()?;
+                pump(&mut nodes, &mut queue, false)?;
+                if group != 0 {
+                    nodes[group].bind_owner(owner)?;
+                    pump(&mut nodes, &mut queue, false)?;
+                }
+                let before = nodes[0].raw.store().applied;
+                let mut visible = nodes[0].applied.subscribe();
+                let data = difference::tests::entry(before + 1, 1).data;
+                let permit = pressure::Admission::new(2).reserve(group, data.len())?;
+                let (tx, mut ack) = oneshot::channel();
+                nodes[0].calls(
+                    vec![Call::Write(data, vec![], tx, permit)],
+                    root.path(),
+                    before,
+                )?;
+                // Stop the coordinator after RawNode accepts the quorum commit,
+                // before consuming Ready. Continue all earlier replication, even
+                // when the coordinator is a follower of the business group.
+                for _ in 0..64 {
+                    for n in &mut nodes {
+                        n.drive()?;
+                    }
+                    let (frame, _permit) = queue.try_recv()?;
+                    let m = Message::decode(&frame[1..])?;
+                    let target = &mut nodes[m.to as usize - 1];
+                    if m.get_msg_type() == MessageType::MsgPropose {
+                        target.receive_shard(m, owner)?;
+                    } else {
+                        target.raw.step(m)?;
+                    }
+                    if nodes[0].raw.raft.raft_log.committed > before {
+                        break;
+                    }
+                }
+                let coordinator = &mut nodes[0];
+                assert_eq!(coordinator.raw.raft.raft_log.committed, before + 1);
+                assert_eq!(coordinator.raw.store().applied, before);
+                assert!(!visible.has_changed()?);
+                assert!(matches!(
+                    ack.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                if fail {
+                    coordinator
+                        .raw
+                        .store()
+                        .fault
+                        .store(2, std::sync::atomic::Ordering::Release);
+                    let error = coordinator.drive().unwrap_err();
+                    assert!(format!("{error:#}").contains("fixture journal failure"));
+                    assert_eq!(coordinator.raw.store().applied, before);
+                    assert!(!visible.has_changed()?);
+                    assert!(matches!(
+                        ack.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                    drop(nodes);
+                    assert!(matches!(
+                        ack.try_recv(),
+                        Err(oneshot::error::TryRecvError::Closed)
+                    ));
+                } else {
+                    coordinator.drive()?;
+                    assert_eq!(coordinator.raw.store().applied, before + 1);
+                    assert_eq!(*visible.borrow_and_update(), before + 1);
+                    assert_eq!(ack.try_recv()??, before + 1);
+                    pump(&mut nodes, &mut queue, false)?;
+                    assert!(nodes.iter().all(|n| n.raw.store().applied == before + 1));
+                }
+            }
         }
         Ok(())
     }
@@ -2842,6 +3552,63 @@ mod tests {
                 .sample(&limits, std::time::Instant::now(), 0, pending, 1);
             run(&mut nodes, 9, accepted)?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fully_projected_index_pressure_preserves_reads_and_checkpoint_capacity() -> Result<()>
+    {
+        let (root, mut nodes, mut queue) = voters_in(0, 1)?;
+        nodes[0].raw.campaign()?;
+        pump(&mut nodes, &mut queue, false)?;
+        nodes[0].config.pressure = toml::from_str("wal_index_bytes=2097152")?;
+        let data = serde_json::to_vec(&regional::Image::Rejected)?;
+        // raft-rs defaults to one entry per frame in this fixture.
+        nodes[0].raw.raft.max_msg_size = 1 << 20;
+        let mut fill = Message::default();
+        fill.set_msg_type(MessageType::MsgPropose);
+        fill.from = nodes[0].raw.raft.id;
+        fill.set_entries(vec![
+            Entry {
+                data: data.clone(),
+                ..Default::default()
+            };
+            895 - nodes[0].raw.store().applied as usize
+        ]);
+        nodes[0].raw.step(fill)?;
+        pump(&mut nodes, &mut queue, false)?;
+        let budget = pressure::Admission::new(1);
+        let write = || -> Result<_> {
+            let (tx, rx) = oneshot::channel();
+            Ok((
+                Call::Write(data.clone(), vec![], tx, budget.reserve(0, data.len())?),
+                rx,
+            ))
+        };
+        let (first, mut ok) = write()?;
+        let (excess, mut refused) = write()?;
+        nodes[0].calls(vec![first, excess], root.path(), 895)?;
+        pump(&mut nodes, &mut queue, false)?;
+        assert_eq!(ok.try_recv()??, 896);
+        assert!(refused.try_recv()?.is_err());
+        let (read, mut pos) = oneshot::channel();
+        let (blocked, mut refused) = write()?;
+        nodes[0].calls(vec![blocked, Call::Read(read)], root.path(), 896)?;
+        pump(&mut nodes, &mut queue, false)?;
+        assert!(nodes[0].index_guard.band.paused);
+        assert_eq!(pos.try_recv()?.index, 896);
+        assert!(refused.try_recv()?.is_err());
+        nodes[0].raw.propose(
+            [CHECKPOINT, &896u64.to_be_bytes(), &[42; 32]].concat(),
+            vec![],
+        )?;
+        pump(&mut nodes, &mut queue, false)?;
+        assert!(nodes.iter().all(|n| n.raw.store().floor() == 896));
+        let (next, mut answer) = write()?;
+        nodes[0].calls(vec![next], root.path(), 897)?;
+        pump(&mut nodes, &mut queue, false)?;
+        assert_eq!(answer.try_recv()??, 898);
+        assert!(!nodes[0].index_guard.band.paused);
         Ok(())
     }
 
@@ -3166,6 +3933,21 @@ mod tests {
             before,
         )?;
         nodes[0].drive()?;
+        let mut receipt = Message {
+            term: nodes[0].raw.raft.term,
+            from: 2,
+            to: 1,
+            index: before + 1,
+            ..Default::default()
+        };
+        receipt.set_msg_type(MessageType::MsgAppendResponse);
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(nodes[0]
+            .append_deadline(&receipt, later)
+            .is_some_and(|when| when <= tokio::time::Instant::now()));
+        receipt.term += 1;
+        assert!(nodes[0].append_deadline(&receipt, later).is_none());
+        assert!(ack.try_recv().is_err());
         // Deliver both appends but hold their receipts. Save the last FULL
         // state of each voter, before any of them learn the new commit index.
         for _ in 0..2 {
@@ -3181,6 +3963,10 @@ mod tests {
             assert_eq!(n.raw.store().last_index()?, before + 1);
             let image = n.config.dir.join("restart/raft.wal");
             std::fs::create_dir_all(image.parent().unwrap())?;
+            std::fs::copy(
+                n.config.path().with_file_name("owner"),
+                image.with_file_name("owner"),
+            )?;
             std::fs::copy(n.config.path(), image)?;
         }
         pump(&mut nodes, &mut queue, false)?;
@@ -3384,7 +4170,7 @@ fn expired_receipts_merge_queued_writes_without_waiting_or_draining_unbounded_re
             .ok()
             .unwrap();
     }
-    let readers = b.collect_ready(None, &mut rx, now, |_| 0);
+    let readers = b.collect_ready(None, &mut rx, now, |_, _| 0);
     assert_eq!(readers[&1].len(), 29);
     assert_eq!(rx.len(), 1);
     assert_eq!(b.deadline, deadline);
@@ -3400,7 +4186,7 @@ fn expired_receipts_merge_queued_writes_without_waiting_or_draining_unbounded_re
     assert!(!b.due(now));
     assert_eq!(b.expired_background(b.deadline), 2);
     assert_eq!(
-        b.collect_ready(None, &mut rx, b.deadline, |_| 0)[&1].len(),
+        b.collect_ready(None, &mut rx, b.deadline, |_, _| 0)[&1].len(),
         1
     );
     assert_eq!(b.take()[&1].len(), 1);

@@ -230,7 +230,10 @@ impl Node {
         } else {
             path
         };
-        if self.lag.band.paused || !self.disk_guard.check(&self.config.pressure, &path) {
+        if self.index_room() < m.entries.len() as u64
+            || self.lag.band.paused
+            || !self.disk_guard.check(&self.config.pressure, &path)
+        {
             // Consume the nonces before sending. A delayed duplicate must
             // never enter Raft after capacity recovers. Restart requires a
             // new election, so the previous term's tickets remain invalid.

@@ -446,6 +446,50 @@ impl SyncService {
         self.submit_with_session(req, sender_id, device_id, None).await
     }
 
+    pub(crate) async fn projected_receipt(
+        &self,
+        req: &ClientSubmitRequest,
+        sender_id: u64,
+        device_id: &str,
+        version: Option<i64>,
+    ) -> Result<Option<ClientSubmitResponse>> {
+        // 1. 幂等性快路径检查（CODEX-8：(sender, device, local_message_id) 三元组）。
+        //    local_message_id=0 = 协议约定「无幂等键」，不参与 dedup（否则同 sender+device 的所有 0
+        //    值请求共享一行 → 第一条后全部被误判重、静默丢消息）。真正的 exactly-once 由下方
+        //    commit_dao.allocate_commit_and_claim 的**事务内 claim** 保证（并发/崩溃兜底）。
+        if req.local_message_id != 0 {
+            if let Some((channel, kind, existing)) = self
+                .registry_dao
+                .lookup_claim(sender_id, device_id, req.local_message_id)
+                .await?
+            {
+                if crate::regional::enabled() {
+                    let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
+                    let version = version.ok_or_else(|| crate::error::ServerError::Unauthorized(
+                        "Authenticated session required".into()))?;
+                    crate::regional::DeviceFence { device: device_id, version }
+                        .check_receipt(self.message_repository.pool(), sender_id).await?;
+                    if channel != req.channel_id as i64 || kind != i16::from(req.channel_type) {
+                        return Err(crate::error::ServerError::Validation(
+                            "client claim belongs to another timeline".into(),
+                        ));
+                    }
+                    let prior = self.message_repository.find_message_by_client_registry(
+                        sender_id, device_id, req.local_message_id).await?;
+                    if !prior.is_some_and(|m| m.sender_id == sender_id && m.channel_id == req.channel_id
+                        && Some(m.message_id) == existing.server_msg_id
+                        && m.pts.and_then(|p| u64::try_from(p).ok()) == existing.pts) {
+                        return Err(crate::error::ServerError::Validation("client claim conflict".into()));
+                    }
+                }
+                info!("检测到重复提交: local_message_id={}", req.local_message_id);
+                return Ok(Some(existing));
+            }
+        }
+
+        Ok(None)
+    }
+
     pub(crate) async fn submit_with_session(
         &self,
         req: ClientSubmitRequest,
@@ -461,38 +505,13 @@ impl SyncService {
             req.local_message_id, req.channel_id, req.channel_type
         );
 
-        // 1. 幂等性快路径检查（CODEX-8：(sender, device, local_message_id) 三元组）。
-        //    local_message_id=0 = 协议约定「无幂等键」，不参与 dedup（否则同 sender+device 的所有 0
-        //    值请求共享一行 → 第一条后全部被误判重、静默丢消息）。真正的 exactly-once 由下方
-        //    commit_dao.allocate_commit_and_claim 的**事务内 claim** 保证（并发/崩溃兜底）。
-        if req.local_message_id != 0 {
-            if let Some(existing) = self
-                .registry_dao
-                .check_duplicate(sender_id, device_id, req.local_message_id)
-                .await?
-            {
-                if crate::regional::enabled() {
-                    let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
-                    let version = version.ok_or_else(|| crate::error::ServerError::Unauthorized(
-                        "Authenticated session required".into()))?;
-                    crate::regional::DeviceFence { device: device_id, version }
-                        .check_receipt(self.message_repository.pool(), sender_id).await?;
-                    let prior = self.message_repository.find_message_by_client_registry(
-                        sender_id, device_id, req.local_message_id).await?;
-                    if !prior.is_some_and(|m| m.channel_id == req.channel_id
-                        && Some(m.message_id) == existing.server_msg_id
-                        && m.pts.and_then(|p| u64::try_from(p).ok()) == existing.pts) {
-                        return Err(crate::error::ServerError::Validation("client claim conflict".into()));
-                    }
-                }
-                info!("检测到重复提交: local_message_id={}", req.local_message_id);
-                return Ok(existing);
+        // Regional ingress has already checked receipts before send policy.
+        // The atomic commit still checks the claim under the channel lock.
+        if !crate::regional::enabled() {
+            if let Some(receipt) = self.projected_receipt(&req, sender_id, device_id, version).await? {
+                return Ok(receipt);
             }
         }
-
-        // 2. 权限验证
-        // TODO: 实现权限检查
-        // self.validate_permission(req.channel_id, sender_id).await?;
 
         // Raft allocates exactly one PTS under the channel guard. Its
         // predecessor is authoritative even if another writer committed

@@ -1357,7 +1357,7 @@ impl ChannelService {
                 return Err(ServerError::Validation("Maximum group members limit exceeded".into()));
             }
         }
-        let _order = regional::order().await.map_err(regional::failure)?;
+        let _order = regional::order().await.map_err(regional::failure)?.map(std::sync::Arc::new);
         let mut tx = self.pool().begin().await.map_err(regional::failure)?;
         let Some(command) = regional::membership::Membership::plan(
             &mut tx, channel as i64, user as i64, change.clone(),
@@ -1365,7 +1365,7 @@ impl ChannelService {
         let image = regional::Image::Membership(command);
         image.persist(&mut tx).await.map_err(regional::failure)?;
         tx.rollback().await.map_err(regional::failure)?;
-        image.submit_projected().await.map_err(regional::proposal_failure)?;
+        regional::pending_mute::submit(&image, _order.as_ref(), self.pool()).await.map_err(regional::proposal_failure)?;
         // Evict both role and permission projections together, including
         // the previous owner on transfer. Reads hydrate from committed rows.
         self.channels.write().await.remove(&channel);

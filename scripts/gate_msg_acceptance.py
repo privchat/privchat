@@ -113,8 +113,33 @@ def verify_append_mix(snapshot):
     return len(groups)
 
 
+def verify_wal_phases(snapshot):
+    # Only compare one atomic voter snapshot, never deltas across restarts.
+    kinds = ("wal_write", "wal_sync", "wal_replace")
+    if not any(kind in kinds for _, _, kind in snapshot):
+        return 0
+    groups = {(v, g) for v, g, _ in snapshot}
+    for voter, group in sorted(groups):
+        def count(kind):
+            row = snapshot.get((voter, group, kind), {})
+            if not all(k in row for k in ("completed_total", "microseconds_total",
+                                          "slow_total", "max_microseconds")):
+                raise AssertionError(f"incomplete WAL phases {voter} group={group} {kind}")
+            return row["completed_total"]
+        writes, syncs, replaces = map(count, kinds)
+        full, apply = count("full"), count("apply")
+        # Checkpoints replace the WAL instead of appending. Incoming snapshots
+        # can also replace it independently of a Ready save.
+        if writes != syncs + apply or not syncs <= full <= syncs + replaces:
+            raise AssertionError(f"inconsistent WAL phases {voter} group={group}")
+    return len(groups)
+
+
 def report_journal_phases(before, after):
     for label, snapshot in (("before", before), ("after", after)):
+        native = verify_wal_phases(snapshot)
+        if native:
+            print("verified WAL phases", label, "voter groups", native, flush=True)
         checked = verify_append_mix(snapshot)
         if checked:
             print("verified append mix", label, "voter groups", checked, flush=True)
@@ -553,7 +578,7 @@ class Acceptance:
             report = sample.read_text()
             if phases is not None:
                 for kind, field, group, value in re.findall(
-                        r'^privchat_raft_journal_(full|apply|append_v1|append_receipt|append_mixed|append_other)_(completed_total|microseconds_total|slow_total|max_microseconds)'
+                        r'^privchat_raft_journal_(full|apply|wal_write|wal_sync|wal_replace|append_v1|append_receipt|append_mixed|append_other)_(completed_total|microseconds_total|slow_total|max_microseconds)'
                         r'\{[^}]*group="(\d+)"[^}]*\} (\d+)$', report, re.M):
                     phases.setdefault((sample.name, int(group), kind), {})[field] = int(value)
             def total(key):

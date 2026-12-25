@@ -296,6 +296,43 @@ async fn handle_submit_rpc(
 
     let sender_id = sender_id_early(&ctx)?;
 
+    // device_id 来自认证会话（CODEX-8 幂等命名空间维度，服务端权威）。认证的 sync/submit 必然带
+    // device；缺失即异常会话 —— fail closed 拒绝（否则所有异常会话落入同一空 device 命名空间）。
+    let device_id = resolve_session_device_id(ctx.device_id.clone())?;
+    let version = if crate::regional::enabled() {
+        let required = || RpcError::unauthorized("Authenticated session required");
+        let raw = ctx.session_id.as_deref().ok_or_else(required)?;
+        let id = raw.strip_prefix("session-").unwrap_or(raw)
+            .parse::<u64>().map_err(|_| required())?;
+        let info = services.auth_session_manager
+            .get_session_info(&msgtrans::SessionId::from(id)).await
+            .filter(|s| s.user_id == sender_id.to_string() && s.device_id == device_id)
+            .ok_or_else(required)?;
+        Some(info.jwt_claims.session_version)
+    } else {
+        None
+    };
+    if let Some(version) = version {
+        if let Some(receipt) = crate::regional::submit_view::pending_retry(
+            &request, sender_id, &device_id, version, services.message_repository.pool(),
+        ).await.map_err(RpcError::from)? {
+            return serde_json::to_value(receipt)
+                .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)));
+        }
+        // Read a confirmed receipt before evaluating current send policy. A
+        // retry must not append SendDenied for an already committed message.
+        use crate::regional::submit_timing::{mark, Stage};
+        mark(Stage::Policy);
+        let projected = services.sync_service.projected_receipt(
+            &request, sender_id, &device_id, Some(version),
+        ).await.map_err(RpcError::from)?;
+        mark(Stage::Registry);
+        if let Some(receipt) = projected {
+            return serde_json::to_value(receipt)
+                .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)));
+        }
+    }
+
     // 发送权限：与 wire 发送路径**共用同一个** `authorize_send_to_channel`。
     //
     // 🔴 这里原本是手抄的一份子集（成员 + 个人禁言 + 全员禁言），缺了角色权限、
@@ -326,30 +363,6 @@ async fn handle_submit_rpc(
         }
     }
 
-    // device_id 来自认证会话（CODEX-8 幂等命名空间维度，服务端权威）。认证的 sync/submit 必然带
-    // device；缺失即异常会话 —— fail closed 拒绝（否则所有异常会话落入同一空 device 命名空间）。
-    let device_id = resolve_session_device_id(ctx.device_id.clone())?;
-    let version = if crate::regional::enabled() {
-        let required = || RpcError::unauthorized("Authenticated session required");
-        let raw = ctx.session_id.as_deref().ok_or_else(required)?;
-        let id = raw.strip_prefix("session-").unwrap_or(raw)
-            .parse::<u64>().map_err(|_| required())?;
-        let info = services.auth_session_manager
-            .get_session_info(&msgtrans::SessionId::from(id)).await
-            .filter(|s| s.user_id == sender_id.to_string() && s.device_id == device_id)
-            .ok_or_else(required)?;
-        Some(info.jwt_claims.session_version)
-    } else {
-        None
-    };
-    if let Some(version) = version {
-        if let Some(receipt) = crate::regional::submit_view::pending_retry(
-            &request, sender_id, &device_id, version, services.message_repository.pool(),
-        ).await.map_err(RpcError::from)? {
-            return serde_json::to_value(receipt)
-                .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)));
-        }
-    }
     crate::regional::submit_timing::mark(crate::regional::submit_timing::Stage::Policy);
     let response = services
         .sync_service

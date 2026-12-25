@@ -7,6 +7,7 @@ dir = "./state/raft-1"
 # Immutable at bootstrap. Valid group counts are 1, 2, 4, 8, 16.
 groups = 1
 # Pre-provision a private durable shared directory to enable compaction.
+# Without archives the retained WAL index eventually pauses business writes.
 # archive_dir = "/mnt/privchat-archive"
 checkpoint_entries = 8192
 # Add spare = true under an extra [[peers]] table for a non-voting standby.
@@ -31,3 +32,7 @@ region = "local"
 addr = "127.0.0.1:9203"
 msg = "127.0.0.1:9103"
 pin = "REPLACE_WITH_VOTER_3_SPKI_PIN"
+
+[pressure]
+# Node-wide accounting budget, equally divided among Raft groups.
+wal_index_bytes = 1073741824

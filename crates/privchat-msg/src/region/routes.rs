@@ -249,12 +249,14 @@ impl Client {
         if !delivery {
             self.budget.generation.update(keys, true);
         }
+        let mut queued = permit.clone();
+        queued.queued_at = Some(tokio::time::Instant::now());
         slot.send((
             group,
             if delivery {
-                Call::Delivery(data, context, tx, permit.clone())
+                Call::Delivery(data, context, tx, queued)
             } else {
-                Call::Write(data, context, tx, permit.clone())
+                Call::Write(data, context, tx, queued)
             },
         ));
         let result = self.waits[group]
@@ -364,6 +366,10 @@ impl Client {
             .try_reserve()
             .map_err(|_| regional::AdmissionRejected("channel batch queue unavailable"))?;
         self.budget.generation.start();
+        let queued_at = tokio::time::Instant::now();
+        for (_, _, permit) in &mut rows {
+            permit.queued_at = Some(queued_at);
+        }
         slot.send((group, Call::Series(rows)));
         let result = self.waits[group]
             .proposal
@@ -429,15 +435,16 @@ impl Client {
         let mut previous = String::new();
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let Ok(meta) = tokio::fs::metadata(&path).await else {
-                continue;
-            };
-            if meta.len() > 4096 {
-                continue;
-            }
-            let Ok(input) = tokio::fs::read_to_string(&path).await else {
-                continue;
-            };
+            let file = path.clone();
+            let input =
+                match tokio::task::spawn_blocking(move || super::plan_file::read(&file)).await? {
+                    Ok(Some(input)) => input,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("partition plan read failed: {e}");
+                        continue;
+                    }
+                };
             if previous == input {
                 continue;
             }

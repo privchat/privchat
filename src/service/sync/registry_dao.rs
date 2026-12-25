@@ -45,6 +45,20 @@ impl ClientMsgRegistryDao {
         device_id: &str,
         local_message_id: u64,
     ) -> Result<Option<ClientSubmitResponse>> {
+        Ok(self
+            .lookup_claim(sender_id, device_id, local_message_id)
+            .await?
+            .map(|(_, _, receipt)| receipt))
+    }
+
+    // Keep the timeline and receipt from the same registry read. The kind
+    // is a protocol code, not the channels table's storage discriminant.
+    pub(super) async fn lookup_claim(
+        &self,
+        sender_id: u64,
+        device_id: &str,
+        local_message_id: u64,
+    ) -> Result<Option<(i64, i16, ClientSubmitResponse)>> {
         debug!(
             "检查重复提交: sender_id={}, device_id={}, local_message_id={}",
             sender_id, device_id, local_message_id
@@ -95,15 +109,19 @@ impl ClientMsgRegistryDao {
                 _ => ServerDecision::Accepted,
             };
 
-            return Ok(Some(ClientSubmitResponse {
-                decision,
-                pts: Some(row.pts as u64),
-                server_msg_id: Some(row.server_msg_id as u64),
-                server_timestamp: row.created_at,
-                local_message_id,
-                has_gap: false,
-                current_pts: row.pts as u64,
-            }));
+            return Ok(Some((
+                row.channel_id,
+                row.channel_type,
+                ClientSubmitResponse {
+                    decision,
+                    pts: Some(row.pts as u64),
+                    server_msg_id: Some(row.server_msg_id as u64),
+                    server_timestamp: row.created_at,
+                    local_message_id,
+                    has_gap: false,
+                    current_pts: row.pts as u64,
+                },
+            )));
         }
 
         Ok(None)

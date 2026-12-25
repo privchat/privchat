@@ -14,6 +14,7 @@ import threading
 import time
 
 from gate_msg_acceptance import actor_sample, report_submit_waits, until
+from gate_soak_status import check_native_wal
 
 
 # print can release the GIL between a large JSON payload and its newline.
@@ -138,7 +139,9 @@ class Capacity:
             elif re.fullmatch(r"(read_index|projection_wait|proposal)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)",key):
                 group=re.search(r'group="(\d+)"',labels)
                 if group: groups.setdefault(group[1],{})[key]=int(value)
-            elif key in ("channel_batches_total","channel_batch_entries_total","leader_id","term","pending_entries","pending_bytes","oldest_seconds","inflight_reads",
+            elif key in ("wal_index_charged_bytes","wal_index_admission_bytes","wal_index_warning","wal_index_throttled",
+                         "journal_wal_file_bytes","journal_wal_recovered_tail_bytes","journal_wal_appended_bytes_total","journal_wal_replaced_bytes_total",
+                         "channel_batches_total","channel_batch_entries_total","leader_id","term","pending_entries","pending_bytes","oldest_seconds","inflight_reads",
                          "projection_failures_total","projection_deadlines_total","projection_consecutive_failures",
                          "headroom_rejections_total","shard_refusals_total","shard_queue_refusals_total","snapshot_timeouts_total","snapshots_inflight","stall_seconds",
                          "hot_page_bytes","journal_read_slots_used","inflight_writes","throttled","projection_warning","disk_throttled","disk_warning","disk_probe_ok","committed_index","applied_index","persisted_index"):
@@ -152,7 +155,7 @@ class Capacity:
             source=self.tmp/"metrics"/f"privchat_raft.fixture.local.{voter}.prom"
             if not source.exists(): continue
             for kind,key,group,n in re.findall(
-                r'^privchat_raft_journal_(full|apply)_(completed_total|microseconds_total|slow_total|max_microseconds)\{[^}]*group="(\d+)"\} (\d+)$',
+                r'^privchat_raft_journal_(full|apply|wal_write|wal_sync|wal_replace)_(completed_total|microseconds_total|slow_total|max_microseconds)\{[^}]*group="(\d+)"\} (\d+)$',
                 source.read_text(),re.MULTILINE):
                 flushes.setdefault(str(voter),{}).setdefault(group,{})[kind+"_"+key]=int(n)
         if flushes: sample["journal_voters"]=flushes
@@ -328,7 +331,7 @@ class Capacity:
         if kind=="soak": report_line("soak_seconds", seconds, "raft", int(self.raft), flush=True)
         if kind=="soak" and self.raft:
             assert self.audit is not None
-            report_line("raft_batch_audit v1",flush=True)
+            report_line("raft_batch_audit v2",flush=True)
         report_line(kind, "listeners",len(self.targets),"initial_rss_KiB",self.rss(),flush=True)
         try:
             with concurrent.futures.ThreadPoolExecutor(32) as pool:
@@ -467,6 +470,7 @@ class Capacity:
                     if self.raft:
                         if seconds:
                             extra["raft_audit"],extra["projection_sample"]=self.audit(self.raft_sample)
+                            check_native_wal(extra["projection_sample"],len(extra["raft_audit"]["target"]))
                         else:
                             extra["projection_sample"]=self.raft_sample()
                         extra["raft_journal_bytes"]=sum(f.stat().st_size for f in self.tmp.glob("node-*/**/raft.wal") if f.is_file())

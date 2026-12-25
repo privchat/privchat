@@ -1,5 +1,5 @@
-//! Bounded journal reads. A journal read guard pins the same index and
-//! payload snapshot even when a checkpoint concurrently trims the prefix.
+//! Bounded journal reads. Pin applied locations and their WAL descriptor
+//! under the index lock, then release the lock before payload I/O.
 use super::*;
 
 use serde_json::Value;
@@ -373,10 +373,11 @@ impl Client {
                 if let Ok(Ok(Ok((receipts, prefix)))) =
                     timeout(Duration::from_millis(250), check).await
                 {
-                    if channel == 0 && receipts.is_empty() {
+                    if channel == 0 {
                         return Ok((
                             regional::SubmitRead::CatchingUp {
                                 sender,
+                                receipts,
                                 indexes: positions.iter().map(|p| p.index).collect(),
                             },
                             None,
@@ -406,19 +407,30 @@ fn independent_suffix(
     // A write checks the full suffix for conflicting claims, including
     // those from other channels. It must not accept a moving applied tip.
     ensure!(covered_position(&tx, from)? == end, "write prefix changed");
+    ensure!(
+        end > from && end - from <= MAX_WRITE_CHECK,
+        "invalid write check range"
+    );
+    let mut records = Vec::with_capacity((end - from) as usize);
+    for index in from + 1..=end {
+        let record = tx.log.pin(index)?;
+        *bytes = bytes
+            .checked_sub(record.len())
+            .context("write check exceeds byte budget")?;
+        records.push((index, record));
+    }
+    drop(tx);
     let mut seen = from;
     let mut prefix: Option<(i64, i64)> = None;
-    for index in from + 1..=end {
-        let raw = tx.log.raw(index)?;
-        *bytes = bytes
-            .checked_sub(raw.len())
-            .context("write check exceeds byte budget")?;
+    for (index, record) in records {
+        let term = record.term();
+        let raw = record.read()?;
         let entry = Entry::decode(raw.as_slice())?;
         seen += 1;
         ensure!(
             entry.index == seen
                 && index == seen
-                && entry.term == tx.log.term(index)?
+                && entry.term == term
                 && entry.get_entry_type() == EntryType::EntryNormal,
             "invalid write suffix"
         );
@@ -497,6 +509,8 @@ fn independent_suffix(
         }
     }
     ensure!(seen == end, "missing write suffix");
+    let tx = handle.read().unwrap();
+    ensure!(covered_position(&tx, from)? == end, "write prefix changed");
     if channel != 0 && owner {
         let indexed = pending_range(&tx, channel, epoch, from, end)?;
         ensure!(
@@ -574,18 +588,24 @@ fn journal(
     }
     let start = first.max(after + 1);
     let mut bytes = 0;
-    let mut previous = from;
-    let mut result = Vec::new();
+    let mut records = Vec::new();
     for (&pts, &idx) in tx.timeline[&channel]
         .positions
         .range(start..=target)
         .take(32)
     {
-        let data = tx.log.raw(idx)?;
-        bytes += data.len();
+        let record = tx.log.pin(idx)?;
+        bytes += record.len();
         if bytes > FRAME_LIMIT {
             break;
         }
+        records.push((pts, idx, record));
+    }
+    drop(tx);
+    let mut previous = from;
+    let mut result = Vec::new();
+    for (pts, idx, record) in records {
+        let data = record.read()?;
         ensure!(
             pts == start + result.len() as u64 && idx > previous && idx <= end,
             "invalid timeline order"
@@ -640,11 +660,7 @@ pub(super) mod tests {
             ..Default::default()
         }
     }
-    #[tokio::test]
-    async fn write_suffix_checks_every_group_and_never_reuses_a_policy_read() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("raft.wal");
-        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+    fn registered_second_entry() -> Result<Entry> {
         let mut e = entry(2, 2);
         let mut image: regional::Image = serde_json::from_slice(&e.data)?;
         let regional::Image::V1(event) = &mut image else {
@@ -659,6 +675,15 @@ pub(super) mod tests {
             json!({"sender_id":1,"channel_id":7,"device_id":"test","channel_type":1,"decision":"accepted","server_msg_id":2,"pts":2,"local_message_id":9}),
         );
         e.data = serde_json::to_vec(&image)?;
+        Ok(e)
+    }
+
+    #[tokio::test]
+    async fn write_suffix_checks_every_group_and_never_reuses_a_policy_read() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+        let e = registered_second_entry()?;
         let batch = [entry(1, 1), e];
         disk.save(
             &batch,
@@ -725,18 +750,21 @@ pub(super) mod tests {
             let read = async {
                 if channel == 0 {
                     match client.submit_ingress(Some(sender)).await? {
-                        regional::SubmitRead::Tail(receipts) if sender == 1 => {
-                            assert_eq!(receipts.len(), 1);
-                            let r = &receipts[0];
-                            assert_eq!(
-                                (r.sender, r.local, r.channel, r.id, r.pts, r.timestamp),
-                                (1, 9, 7, 2, 2, 1234)
-                            );
-                        }
                         regional::SubmitRead::CatchingUp {
                             sender: user,
                             indexes,
-                        } if sender == 2 => {
+                            receipts,
+                        } => {
+                            if sender == 1 {
+                                assert_eq!(receipts.len(), 1);
+                                let r = &receipts[0];
+                                assert_eq!(
+                                    (r.sender, r.local, r.channel, r.id, r.pts, r.timestamp),
+                                    (1, 9, 7, 2, 2, 1234)
+                                );
+                            } else {
+                                assert!(receipts.is_empty());
+                            }
                             assert_eq!(user, sender);
                             assert_eq!(indexes, [2, 2]);
                             let generation = client.submit_generation().unwrap();
@@ -1016,6 +1044,83 @@ pub(super) mod tests {
         assert!(futures::poll!(&mut read).is_pending());
         progress.send_replace(2);
         assert!(timeout(Duration::from_secs(1), read).await??.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_page_survives_checkpoint_and_write_rechecks_tip() -> Result<()> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let root = tempfile::tempdir()?;
+        let mut cfg = super::super::tests::fixture();
+        cfg.dir = root.path().into();
+        cfg.archive_dir = Some(cfg.dir.join("archive"));
+        std::fs::create_dir(cfg.archive_dir.as_ref().unwrap())?;
+        let path = cfg.path();
+        let disk = Rc::new(RefCell::new(Disk::open(
+            &path,
+            &format!("{}/1", cfg.identity()),
+            cfg.bootstrap(),
+        )?));
+        let save = |disk: &mut Disk, entries: &[Entry]| {
+            disk.save(
+                entries,
+                Some(HardState {
+                    term: 1,
+                    vote: 1,
+                    commit: entries.last().unwrap().index,
+                }),
+                entries,
+                &BTreeMap::new(),
+            )
+        };
+        save(
+            &mut disk.borrow_mut(),
+            &[entry(1, 1), registered_second_entry()?],
+        )?;
+        let checkpoint = Entry {
+            index: 3,
+            term: 1,
+            context: archive::publish(cfg, 0, 1)?.1,
+            ..Default::default()
+        };
+        let before_read = |next: Entry| {
+            let disk = disk.clone();
+            let view = disk::view(&path).unwrap();
+            wal::BEFORE_PINNED_READ.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    // Fail immediately instead of deadlocking if a reader still owns the lock.
+                    drop(
+                        view.try_write()
+                            .expect("WAL payload read holds the index lock"),
+                    );
+                    save(&mut disk.borrow_mut(), &[next]).unwrap();
+                })))
+            });
+        };
+        before_read(checkpoint);
+        let (head, rows) = journal(path.clone(), 7, 0, 0, 2, 0)?.unwrap();
+        assert_eq!(disk.borrow().floor(), 1);
+        assert_eq!((head, rows.len()), (2, 2));
+        assert_eq!(rows[0]["pts"], 1);
+        assert_eq!(rows[1]["pts"], 2);
+        assert!(journal(path.clone(), 7, 0, 0, 2, 0).is_err());
+        before_read(entry(4, 3));
+        let error = independent_suffix(
+            &path,
+            1,
+            3,
+            (7, true, 0),
+            2,
+            &mut { WRITE_CHECK_BYTES },
+            &mut vec![],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("write prefix changed"),
+            "{error}"
+        );
+        assert_eq!(disk.borrow().applied, 4);
         Ok(())
     }
 

@@ -4,6 +4,7 @@ use std::{collections::VecDeque, time::Instant};
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Limits {
+    wal_index_bytes: u64,
     pending_entries: u64,
     pending_bytes: u64,
     pub(super) projection_timeout_seconds: u64,
@@ -17,6 +18,7 @@ pub(super) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            wal_index_bytes: 1 << 30,
             pending_entries: 4096,
             pending_bytes: 64 << 20,
             projection_timeout_seconds: 60,
@@ -25,6 +27,52 @@ impl Default for Limits {
             min_free_bytes: 512 << 20,
             warning_percent: 80,
             resume_percent: 60,
+        }
+    }
+}
+
+// Charge every retained entry, even if it has no timeline position. The
+// charge covers a Location, a one-entry channel tree, and overlap during
+// checkpoint replacement. This is an admission unit, not an RSS measurement.
+pub(super) const INDEX_CHARGE: u64 = 2048;
+
+impl Limits {
+    pub(super) fn index_slots(&self, groups: usize) -> u64 {
+        self.wal_index_bytes / INDEX_CHARGE / groups as u64
+    }
+
+    pub(super) fn validate_index(&self, groups: usize, checkpoint: u64) -> Result<()> {
+        let slots = self.index_slots(groups);
+        ensure!(
+            slots >= 1024
+                && checkpoint <= Self::admission(slots) * self.resume_percent as u64 / 100,
+            "wal_index_bytes too small for group count, checkpoint_entries and resume_percent"
+        );
+        Ok(())
+    }
+
+    fn admission(slots: u64) -> u64 {
+        // Keep control traffic and archive markers live under business pressure.
+        slots - (slots / 8).max(1)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct IndexGuard {
+    pub(super) band: Band,
+    pub(super) retained: u64,
+    pub(super) capacity: u64,
+}
+
+impl IndexGuard {
+    pub(super) fn sample(&mut self, limits: &Limits, groups: usize, retained: u64) -> u64 {
+        self.retained = retained;
+        self.capacity = Limits::admission(limits.index_slots(groups));
+        self.band.update(limits, &[(retained, self.capacity)]);
+        if self.band.paused {
+            0
+        } else {
+            self.capacity.saturating_sub(retained)
         }
     }
 }
@@ -67,6 +115,7 @@ impl Headroom {
         disk: &Disk,
         persisted: u64,
         forwarded: &shard::Forward,
+        index_room: u64,
     ) -> Result<Self> {
         let last = disk.last_index()?;
         // The writer is not ready while archive replay is behind its
@@ -75,7 +124,10 @@ impl Headroom {
             return Ok(Self::default());
         }
         let mut room = Self {
-            entries: limits.pending_entries.saturating_sub(last - persisted),
+            entries: limits
+                .pending_entries
+                .saturating_sub(last - persisted)
+                .min(index_room),
             bytes: limits
                 .pending_bytes
                 .saturating_sub(disk.pending_bytes(persisted)?),
@@ -272,7 +324,11 @@ fn slow_projection_progress_does_not_mask_age() {
 
 // Hold reservations while queued, and while the submitter awaits the result.
 // Acquiring without waiting prevents a busy shard from blocking ReadIndex.
-pub(super) type Reservation = Arc<(Permit, Permit, Permit, Permit)>;
+#[derive(Clone)]
+pub(super) struct Reservation {
+    _permits: Arc<(Permit, Permit, Permit, Permit)>,
+    pub(super) queued_at: Option<tokio::time::Instant>,
+}
 // A dropped or ambiguous proposal leaves its keys busy until retirement.
 // Timestamp completions too: an ingress may begin during an earlier proposal
 // and finish before its apply receipt. A later zero count alone proves nothing.
@@ -442,24 +498,27 @@ impl Admission {
     pub(super) fn reserve(&self, group: usize, len: usize) -> Result<Reservation> {
         let (slots, bytes) = self.groups.get(group).context("unknown proposal group")?;
         let len = u32::try_from(len)?;
-        Ok(Arc::new((
-            self.slots
-                .clone()
-                .try_acquire_owned()
-                .context("node proposal slots exhausted")?,
-            slots
-                .clone()
-                .try_acquire_owned()
-                .context("group proposal slots exhausted")?,
-            bytes
-                .clone()
-                .try_acquire_many_owned(len)
-                .context("group proposal bytes exhausted")?,
-            self.node
-                .clone()
-                .try_acquire_many_owned(len)
-                .context("node proposal bytes exhausted")?,
-        )))
+        Ok(Reservation {
+            queued_at: None,
+            _permits: Arc::new((
+                self.slots
+                    .clone()
+                    .try_acquire_owned()
+                    .context("node proposal slots exhausted")?,
+                slots
+                    .clone()
+                    .try_acquire_owned()
+                    .context("group proposal slots exhausted")?,
+                bytes
+                    .clone()
+                    .try_acquire_many_owned(len)
+                    .context("group proposal bytes exhausted")?,
+                self.node
+                    .clone()
+                    .try_acquire_many_owned(len)
+                    .context("node proposal bytes exhausted")?,
+            )),
+        })
     }
 }
 
@@ -525,4 +584,25 @@ fn disk_guard_stays_closed_on_unknown_space_and_until_reserve_recovers() {
     assert!(!disk.observe(&limits, None));
     assert!(!disk.observe(&limits, Some(0)));
     assert!(disk.observe(&limits, Some(u64::MAX)));
+}
+
+#[test]
+fn retained_index_budget_shares_node_reserve_and_resumes_after_compaction() {
+    let limits = Limits {
+        wal_index_bytes: 2048 * INDEX_CHARGE,
+        ..Default::default()
+    };
+    assert!(limits.validate_index(2, 512).is_ok());
+    assert!(limits.validate_index(2, 600).is_err());
+    assert!(limits.validate_index(4, 4).is_err());
+    let mut guard = IndexGuard::default();
+    assert_eq!(guard.sample(&limits, 2, 895), 1);
+    assert!(guard.band.warning);
+    assert_eq!(guard.sample(&limits, 2, 896), 0);
+    assert!(guard.band.paused);
+    assert_eq!(guard.sample(&limits, 2, 538), 0);
+    assert_eq!(guard.sample(&limits, 2, 537), 359);
+    assert!(guard.band.warning);
+    assert_eq!(guard.sample(&limits, 2, 0), 896);
+    assert!(!guard.band.warning);
 }

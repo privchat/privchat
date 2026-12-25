@@ -93,14 +93,10 @@ impl Node {
             return Ok(());
         }
         let file = c.dir.join("membership.toml");
-        if !file.try_exists()? {
+        let Some(input) = super::plan_file::read(&file)? else {
             return Ok(());
-        }
-        ensure!(
-            std::fs::metadata(&file)?.len() <= 4096,
-            "oversized membership plan"
-        );
-        let plan: Plan = toml::from_str(&std::fs::read_to_string(file)?)?;
+        };
+        let plan: Plan = toml::from_str(&input)?;
         plan.check(c)?;
         let voters: BTreeSet<_> = cs.voters.iter().copied().collect();
         if voters.iter().copied().eq(plan.to.iter().copied()) {

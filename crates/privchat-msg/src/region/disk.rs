@@ -92,10 +92,13 @@ pub struct Disk {
     cluster: String,
     path: PathBuf,
     writer: wal::Wal,
+    index_slots: u64,
     view: Shared,
     #[cfg(test)]
     pub fault: Arc<std::sync::atomic::AtomicU8>,
     _lock: OwnerLock,
+    #[cfg(unix)]
+    _directory_lock: OwnerLock,
 }
 impl Drop for Disk {
     fn drop(&mut self) {
@@ -105,10 +108,50 @@ impl Drop for Disk {
 fn error(e: anyhow::Error) -> raft::Error {
     StorageError::Other(e.into()).into()
 }
+// Publish each newly created directory entry before creating its children.
+// A sync of the WAL's own directory alone cannot persist its parent link.
+fn prepare_directory(dir: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    for path in dir.ancestors() {
+        if path.as_os_str().is_empty() || path.try_exists()? {
+            break;
+        }
+        missing.push(path);
+    }
+    for path in missing.into_iter().rev() {
+        std::fs::create_dir_all(path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 impl Disk {
+    #[cfg(test)]
     pub fn open(path: &Path, identity: &str, voters: Vec<u64>) -> Result<Self> {
+        Self::open_bounded(
+            path,
+            identity,
+            voters,
+            super::pressure::Limits::default().index_slots(1),
+            !path.try_exists()?,
+        )
+    }
+
+    pub fn open_bounded(
+        path: &Path,
+        identity: &str,
+        voters: Vec<u64>,
+        index_slots: u64,
+        new_voter: bool,
+    ) -> Result<Self> {
         let dir = path.parent().context("missing journal directory")?;
-        std::fs::create_dir_all(dir)?;
+        if new_voter {
+            prepare_directory(dir)?;
+        }
         for name in [
             "raft.sqlite",
             "raft.sqlite-wal",
@@ -118,15 +161,25 @@ impl Disk {
             ensure!(!dir.join(name).try_exists()?,"legacy SQLite Raft directory; preserve the complete voter and restore from a verified native peer");
         }
         let owner = dir.join("owner");
-        ensure!(
-            path.try_exists()? || !owner.try_exists()?,
-            "missing voter journal"
-        );
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(owner)?;
+        ensure!(path.try_exists()? != new_voter, "missing voter journal");
+        // An owner file can be unlinked and recreated while its inode is
+        // locked. Keep the directory locked for the whole writer lifetime
+        // too. Retain the file lock for compatibility with older voters.
+        #[cfg(unix)]
+        let directory_lock = {
+            let file = std::fs::File::open(dir)?;
+            fs2::FileExt::try_lock_exclusive(&file)?;
+            OwnerLock(file)
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(new_voter).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let lock = options.open(owner).context("open voter owner file")?;
+        ensure!(lock.metadata()?.is_file(), "invalid voter owner file");
         fs2::FileExt::try_lock_exclusive(&lock)?;
         let lock = OwnerLock(lock);
         let mut members = ConfState::default();
@@ -137,7 +190,7 @@ impl Disk {
             owner: shard::encode((0, 0)).to_vec(),
             ..Default::default()
         };
-        let (writer, index) = wal::Wal::open(path, initial)?;
+        let (writer, index) = wal::Wal::open(path, initial, index_slots, new_voter)?;
         let cluster = identity
             .rsplit_once('/')
             .map_or(identity, |x| x.0)
@@ -161,16 +214,20 @@ impl Disk {
             cluster,
             path: path.into(),
             writer,
+            index_slots,
             view,
             #[cfg(test)]
             fault: Default::default(),
             _lock: lock,
+            #[cfg(unix)]
+            _directory_lock: directory_lock,
         })
     }
     fn validate_snapshot(s: &Snapshot, cluster: &str) -> Result<()> {
         let m = s.get_metadata();
         ensure!(
             m.index > 0
+                && m.index < u64::MAX
                 && m.term > 0
                 && !m.get_conf_state().voters.is_empty()
                 && (s.data.len() == cluster.len() + 32 || s.data.len() == cluster.len() + 48)
@@ -181,6 +238,19 @@ impl Disk {
     }
     pub fn floor(&self) -> u64 {
         self.anchor.get_metadata().index
+    }
+    pub(super) fn publish_wal(&self, gauge: &mut impl FnMut(&str, u64)) {
+        self.writer.publish(gauge);
+    }
+    pub(super) fn marker_due(&self) -> bool {
+        self.writer.due(std::time::Instant::now())
+    }
+    pub(super) fn flush_marker(&mut self, now: std::time::Instant) -> Result<()> {
+        if self.writer.due(now) {
+            let state = self.view.read().unwrap().log.state.clone();
+            self.writer.append(state, &[], false)?;
+        }
+        Ok(())
     }
     pub fn pending_bytes(&self, pos: u64) -> Result<u64> {
         self.view.read().unwrap().log.pending_bytes(pos)
@@ -214,7 +284,7 @@ impl Disk {
         Self::validate_snapshot(&snapshot, &self.cluster)?;
         let m = snapshot.get_metadata();
         ensure!(
-            m.index > self.hard.commit && hs.term >= self.hard.term && hs.term >= m.term,
+            m.index > self.hard.commit && hs.term >= m.term,
             "stale snapshot"
         );
         let owner = if snapshot.data.len() == self.cluster.len() + 48 {
@@ -227,6 +297,7 @@ impl Disk {
             "stale snapshot binding"
         );
         hs.commit = m.index;
+        wal::validate_transition(&self.hard, &hs)?;
         let state = wal::State {
             identity: self.view.read().unwrap().log.state.identity.clone(),
             hard: hs,
@@ -240,6 +311,11 @@ impl Disk {
         let index = self.writer.compact(state.clone(), None, &[])?;
         *self.view.write().unwrap() = View::rebuild(index)?;
         self.publish(state)
+    }
+    pub(super) fn ordinary_entry(e: &Entry) -> bool {
+        e.get_entry_type() == EntryType::EntryNormal
+            && !e.data.is_empty()
+            && shard::Ticket::unpack(&e.context).is_ok_and(|(_, ctx)| routes::epoch(ctx).is_ok())
     }
     pub(super) fn save_ready(
         &mut self,
@@ -256,12 +332,7 @@ impl Disk {
                 .as_ref()
                 .is_none_or(|h| h.term == self.hard.term && h.vote == self.hard.vote)
             && !applied.is_empty()
-            && applied.iter().all(|e| {
-                e.get_entry_type() == EntryType::EntryNormal
-                    && !e.data.is_empty()
-                    && shard::Ticket::unpack(&e.context)
-                        .is_ok_and(|(_, ctx)| routes::epoch(ctx).is_ok())
-            });
+            && applied.iter().all(Self::ordinary_entry);
         self.commit(entries, hs, applied, configs, !replayable)?;
         Ok(replayable)
     }
@@ -311,7 +382,8 @@ impl Disk {
             let mut term = view.log.term(i - 1)?;
             for e in entries {
                 ensure!(
-                    e.index == state.last + 1
+                    e.index < u64::MAX
+                        && e.index == state.last + 1
                         && e.term >= term
                         && e.term > 0
                         && matches!(
@@ -325,14 +397,8 @@ impl Disk {
             }
         }
         if let Some(h) = hs {
-            ensure!(
-                self.hard.term <= h.term && self.hard.commit <= h.commit && h.commit <= state.last,
-                "hard state regression"
-            );
-            ensure!(
-                self.hard.term < h.term || self.hard.vote == 0 || self.hard.vote == h.vote,
-                "vote changed within term"
-            );
+            wal::validate_transition(&self.hard, &h)?;
+            ensure!(h.commit <= state.last, "commit beyond log");
             state.hard = h;
         }
         let mut updates = Vec::new();
@@ -424,6 +490,10 @@ impl Disk {
             }
             state.applied = e.index;
         }
+        ensure!(
+            state.last.saturating_sub(state.anchor.get_metadata().index) <= self.index_slots,
+            "WAL index reserve exhausted; increase pressure.wal_index_bytes before recovery"
+        );
         if state.anchor != self.anchor {
             let index = self
                 .writer
@@ -432,7 +502,12 @@ impl Disk {
             *self.view.write().unwrap() = View::rebuild(index)?;
         } else {
             drop(view);
-            let delta = self.writer.append(state.clone(), entries, sync)?;
+            let delta = if sync {
+                self.writer.append(state.clone(), entries, true)?
+            } else {
+                ensure!(entries.is_empty(), "cannot defer Raft entries");
+                self.writer.defer_apply(state.clone())?
+            };
             let mut current = self.view.write().unwrap();
             current.log.update(delta)?;
             for (id, pts, epoch, i) in updates {
@@ -584,6 +659,138 @@ mod tests {
         assert_eq!(disk.pending_bytes(0)?, expected);
         Ok(())
     }
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_replacement_reports_unlinked_wals_until_readers_finish() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new();
+        let mut disk = f.open();
+        let mut held = vec![];
+        let mut lengths = 0;
+        let mut allocated = 0;
+        let gauges = |d: &Disk| {
+            let mut values = BTreeMap::new();
+            d.publish_wal(&mut |key, value| {
+                values.insert(key.to_owned(), value);
+            });
+            values
+        };
+        for generation in 1..=3 {
+            let i = generation * 2 - 1;
+            let mut msg = super::super::difference::tests::entry(i, i as i64);
+            let Image::V1(mut event) = serde_json::from_slice(&msg.data)? else {
+                unreachable!()
+            };
+            event.commit["content"] = serde_json::json!("x".repeat(1024 * 1024));
+            msg.data = serde_json::to_vec(&Image::V1(event))?;
+            let hs = HardState {
+                term: 1,
+                vote: 1,
+                commit: i,
+            };
+            disk.flush(
+                std::slice::from_ref(&msg),
+                Some(hs.clone()),
+                std::slice::from_ref(&msg),
+            )?;
+            let old = disk.view.read().unwrap().log.pin(i)?;
+            let before = std::fs::metadata(&f.0)?;
+            let snapshot = Snapshot {
+                data: [b"group".as_slice(), &[42; 32]].concat(),
+                metadata: Some(SnapshotMetadata {
+                    index: i + 1,
+                    term: 1,
+                    conf_state: Some(disk.members.clone()),
+                }),
+            };
+            disk.install(snapshot, hs)?;
+            let retired = old.metadata()?;
+            assert_eq!((retired.ino(), retired.len()), (before.ino(), before.len()));
+            assert_eq!(retired.nlink(), 0);
+            assert_ne!(retired.ino(), std::fs::metadata(&f.0)?.ino());
+            lengths += retired.len();
+            allocated += retired.blocks() * 512;
+            held.push(old);
+            let values = gauges(&disk);
+            assert_eq!(values["journal_wal_retained_files"], generation);
+            assert_eq!(values["journal_wal_retained_bytes"], lengths);
+            assert_eq!(
+                values["journal_wal_file_bytes"],
+                std::fs::metadata(&f.0)?.len()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(gauges(&disk)["journal_wal_retained_oldest_seconds"] >= 1);
+        println!(
+            "retained WAL generations={} logical_bytes={lengths} allocated_bytes={allocated}",
+            held.len()
+        );
+        drop(held);
+        for key in [
+            "journal_wal_retained_files",
+            "journal_wal_retained_bytes",
+            "journal_wal_retained_oldest_seconds",
+        ] {
+            assert_eq!(gauges(&disk)[key], 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slow_readers_retain_each_replaced_wal_once() -> Result<()> {
+        let file = Fixture::new();
+        let mut disk = file.open();
+        let append = |d: &mut Disk, e: Entry| {
+            let hs = HardState {
+                term: 1,
+                vote: 1,
+                commit: e.index,
+            };
+            d.flush(std::slice::from_ref(&e), Some(hs), std::slice::from_ref(&e))
+        };
+        let checkpoint = |d: &mut Disk, i: u64| {
+            let mut e = entry(i, 1);
+            e.data.clear();
+            e.context = [super::super::CHECKPOINT, &(i - 1).to_be_bytes(), &[42; 32]].concat();
+            append(d, e)
+        };
+        let usage = |d: &Disk| {
+            let mut gauges = BTreeMap::new();
+            d.publish_wal(&mut |key, value| {
+                gauges.insert(key.to_owned(), value);
+            });
+            (
+                gauges["journal_wal_retained_files"],
+                gauges["journal_wal_retained_bytes"],
+            )
+        };
+        append(&mut disk, entry(1, 1))?;
+        let first = std::fs::metadata(&file.0)?.len();
+        let pin = |d: &Disk, i| d.view.read().unwrap().log.pin(i);
+        let a = pin(&disk, 1)?;
+        let b = pin(&disk, 1)?;
+        assert_eq!(usage(&disk), (0, 0));
+        checkpoint(&mut disk, 2)?;
+        assert_eq!(usage(&disk), (1, first));
+        append(&mut disk, entry(3, 1))?;
+        let second = std::fs::metadata(&file.0)?.len();
+        let c = pin(&disk, 3)?;
+        checkpoint(&mut disk, 4)?;
+        assert_eq!(usage(&disk), (2, first + second));
+        // Further replacements with no extra slow readers must not accumulate.
+        for i in 5..=12 {
+            checkpoint(&mut disk, i)?;
+            assert_eq!(usage(&disk), (2, first + second));
+        }
+        assert_eq!(Entry::decode(a.read()?.as_slice())?, entry(1, 1));
+        assert_eq!(usage(&disk), (2, first + second));
+        assert_eq!(Entry::decode(c.read()?.as_slice())?, entry(3, 1));
+        assert_eq!(usage(&disk), (1, first));
+        drop(b);
+        assert_eq!(usage(&disk), (0, 0));
+        Ok(())
+    }
+
     #[test]
     fn byte_marks_track_conflicts_compaction_reopen_and_snapshot() -> Result<()> {
         let file = Fixture::new();
@@ -620,6 +827,32 @@ mod tests {
         verify_bytes(&peer)
     }
 
+    #[test]
+    fn missing_owner_cannot_be_recreated_on_restart() -> Result<()> {
+        let file = Fixture::new();
+        drop(file.open());
+        let owner = file.0.with_file_name("owner");
+        std::fs::remove_file(&owner)?;
+        assert!(Disk::open(&file.0, "group/1", vec![1, 2, 3]).is_err());
+        assert!(!owner.try_exists()?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_owner_cannot_admit_another_wal_writer() -> Result<()> {
+        let file = Fixture::new();
+        let disk = file.open();
+        let dir = file.0.parent().unwrap();
+        let owner = dir.join("owner");
+        std::fs::rename(&owner, dir.join("original-owner"))?;
+        std::fs::write(&owner, b"")?;
+        assert!(Disk::open(&file.0, "group/1", vec![1, 2, 3]).is_err());
+        drop(disk);
+        drop(file.open());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn duplicate_descriptor_does_not_delay_owner_handoff() {
@@ -633,6 +866,61 @@ mod tests {
         assert!(Disk::open(&file.0, "group/1", vec![1, 2, 3]).is_err());
         drop(replacement);
         drop(file.open());
+    }
+
+    #[test]
+    fn replayable_watermark_folds_into_append_or_flushes_on_idle() -> Result<()> {
+        let f = Fixture::new();
+        let mut d = f.open();
+        let entries = [entry(1, 1), entry(2, 1), entry(3, 1)];
+        let hs = |commit| HardState {
+            term: 1,
+            vote: 1,
+            commit,
+        };
+        d.persist(&entries[..2], Some(hs(0)))?;
+        let durable = std::fs::read(&f.0)?;
+        let start = std::time::Instant::now();
+        for (i, e) in entries[..2].iter().enumerate() {
+            assert!(d.save_ready(
+                false,
+                &[],
+                Some(hs(i as u64 + 1)),
+                std::slice::from_ref(e),
+                &BTreeMap::new()
+            )?);
+        }
+        d.flush_marker(start)?;
+        assert_eq!(std::fs::read(&f.0)?, durable);
+        assert_eq!(d.applied, 2);
+        d.persist(&entries[2..], None)?;
+        assert!(!d
+            .writer
+            .due(std::time::Instant::now() + std::time::Duration::from_secs(1)));
+        let mut counters = BTreeMap::new();
+        d.publish_wal(&mut |k, v| {
+            counters.insert(k.to_string(), v);
+        });
+        assert_eq!(counters["journal_folded_apply_total"], 2);
+        assert_eq!(counters["journal_wal_write_completed_total"], 2);
+        drop(d);
+        let mut d = f.open();
+        assert_eq!((d.applied, d.hard.commit, d.last_index()?), (2, 2, 3));
+        assert!(d.save_ready(false, &[], Some(hs(3)), &entries[2..], &BTreeMap::new())?);
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        d.flush_marker(later)?;
+        d.flush_marker(later)?;
+        d.publish_wal(&mut |k, v| {
+            counters.insert(k.to_string(), v);
+        });
+        assert_eq!(counters["journal_apply_completed_total"], 1);
+        assert_eq!(counters["journal_wal_write_completed_total"], 1);
+        assert_eq!(counters["journal_wal_sync_completed_total"], 0);
+        assert_eq!(counters["journal_pending_apply_marker"], 0);
+        drop(d);
+        let d = f.open();
+        assert_eq!((d.applied, d.hard.commit), (3, 3));
+        Ok(())
     }
 
     #[test]
@@ -677,6 +965,85 @@ mod tests {
         assert_eq!(d.term(1).unwrap(), 1);
         assert_eq!(d.term(2).unwrap(), 2);
     }
+    #[test]
+    fn failed_append_never_publishes_and_requires_reopen() -> Result<()> {
+        for fault in ["partial", "sync", "swap"] {
+            if fault == "swap" && !cfg!(unix) {
+                continue;
+            }
+            let f = Fixture::new();
+            let mut disk = f.open();
+            let hard = HardState {
+                term: 1,
+                vote: 1,
+                commit: 1,
+            };
+            disk.persist(&[entry(1, 1)], Some(hard.clone()))?;
+            let next = HardState {
+                term: 2,
+                vote: 2,
+                commit: 2,
+            };
+            wal::APPEND_FAULT.with(|point| point.set(fault));
+            let err = disk
+                .persist(&[entry(2, 2)], Some(next.clone()))
+                .unwrap_err();
+            let expected = match fault {
+                "partial" => "short WAL write",
+                "sync" => "WAL sync failure",
+                _ => "WAL replaced",
+            };
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(disk.hard, hard);
+            assert_eq!(disk.last_index()?, 1);
+            let retry = disk
+                .persist(&[entry(2, 2)], Some(next.clone()))
+                .unwrap_err();
+            assert!(retry.to_string().contains("poisoned"));
+            drop(disk);
+            // Failed sync is ambiguous: here the complete bytes survived.
+            // Recovery re-syncs them, while a short batch must disappear.
+            let mut recovered = f.open();
+            let durable = if fault == "partial" { hard } else { next };
+            assert_eq!(recovered.hard, durable);
+            assert_eq!(recovered.last_index()?, durable.commit);
+            recovered.persist(&[entry(durable.commit + 1, durable.term)], None)?;
+            drop(recovered);
+            assert_eq!(f.open().last_index()?, durable.commit + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_end_aborts_recovery_before_truncation() -> Result<()> {
+        let f = Fixture::new();
+        drop(f.open());
+        let mut data = std::fs::read(&f.0)?;
+        data.extend_from_slice(b"tail");
+        std::fs::write(&f.0, &data)?;
+        wal::EXTEND_DURING_SCAN.with(|flag| flag.set(true));
+        assert!(Disk::open(&f.0, "group/1", vec![1, 2, 3]).is_err());
+        data.extend_from_slice(b"changed");
+        assert_eq!(std::fs::read(&f.0)?, data);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_wal_refused_before_recovery_truncation() -> Result<()> {
+        let f = Fixture::new();
+        drop(f.open());
+        let other = f.0.with_extension("other");
+        std::fs::rename(&f.0, &other)?;
+        let mut data = std::fs::read(&other)?;
+        data.extend_from_slice(b"tail");
+        std::fs::write(&other, &data)?;
+        std::os::unix::fs::symlink(&other, &f.0)?;
+        assert!(Disk::open(&f.0, "group/1", vec![1, 2, 3]).is_err());
+        assert_eq!(std::fs::read(other)?, data);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn replaced_wal_poisoned_until_reopened() -> Result<()> {
@@ -690,6 +1057,68 @@ mod tests {
         assert!(disk.persist(&[entry(1, 1)], None).is_err());
         drop(disk);
         assert_eq!(f.open().last_index()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn index_limit_refuses_append_and_reopen_without_mutating_wal() -> Result<()> {
+        let f = Fixture::new();
+        let open = |slots| Disk::open_bounded(&f.0, "group/1", vec![1, 2, 3], slots, !f.0.exists());
+        let mut disk = open(2)?;
+        disk.persist(&[entry(1, 1), entry(2, 1)], None)?;
+        let stable = std::fs::read(&f.0)?;
+        assert!(disk.persist(&[entry(3, 1)], None).is_err());
+        assert_eq!(disk.last_index()?, 2);
+        drop(disk);
+        assert!(open(1).is_err());
+        assert_eq!(std::fs::read(&f.0)?, stable);
+        let mut disk = open(3)?;
+        disk.persist(&[entry(3, 1)], None)?;
+        drop(disk);
+        assert!(open(2).is_err());
+        assert_eq!(open(3)?.last_index()?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_checkpoint_and_reopen_preserve_large_suffix_and_append_offset() -> Result<()> {
+        let f = Fixture::new();
+        let mut disk = f.open();
+        let mut batch = vec![entry(1, 1), entry(2, 1), entry(3, 1)];
+        batch[1].data.clear();
+        batch[1].context = [super::super::CHECKPOINT, &1u64.to_be_bytes(), &[42; 32]].concat();
+        // An uncommitted entry larger than both streaming buffers.
+        batch[2].data = vec![0xa5; 300_000];
+        disk.persist(
+            &batch,
+            Some(HardState {
+                term: 1,
+                vote: 1,
+                commit: 2,
+            }),
+        )?;
+        disk.apply(&batch[..2])?;
+        let mut gauges = BTreeMap::new();
+        disk.publish_wal(&mut |name, value| {
+            gauges.insert(name.to_owned(), value);
+        });
+        assert_eq!(gauges["journal_wal_write_completed_total"], 1);
+        assert_eq!(gauges["journal_wal_sync_completed_total"], 1);
+        assert_eq!(gauges["journal_wal_replace_completed_total"], 1);
+        assert_eq!(
+            gauges["journal_wal_replaced_bytes_total"],
+            std::fs::metadata(&f.0)?.len()
+        );
+        drop(disk);
+        let mut disk = f.open();
+        assert_eq!(disk.floor(), 1);
+        assert_eq!(disk.view.read().unwrap().log.entry(3)?, batch[2]);
+        disk.persist(&[entry(4, 1)], None)?;
+        drop(disk);
+        let disk = f.open();
+        let view = disk.view.read().unwrap();
+        assert_eq!(view.log.entry(3)?, batch[2]);
+        assert_eq!(view.log.entry(4)?, entry(4, 1));
         Ok(())
     }
 
@@ -741,6 +1170,205 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn replay_rejects_checksummed_same_term_vote_change() -> Result<()> {
+        for vote in [0, 2] {
+            let file = Fixture::new();
+            let mut d = file.open();
+            d.persist(
+                &[],
+                Some(HardState {
+                    term: 3,
+                    vote: 1,
+                    commit: 0,
+                }),
+            )?;
+            let mut state = d.view.read().unwrap().log.state.clone();
+            state.hard.vote = vote;
+            d.writer.append(state, &[], true)?;
+            drop(d);
+            let before = std::fs::read(&file.0)?;
+            let err = Disk::open(&file.0, "group/1", vec![1, 2, 3])
+                .err()
+                .expect("illegal vote transition");
+            assert!(format!("{err:#}").contains("vote changed within term"));
+            assert_eq!(std::fs::read(&file.0)?, before);
+        }
+        Ok(())
+    }
+
+    const CHILD_PHASE: &str = "PRIVCHAT_TEST_CHECKPOINT_CHILD";
+    const STAGES: [&str; 3] = ["synced", "renamed", "published"];
+
+    fn replacement_child() -> Result<Option<Disk>> {
+        let Ok(stage) = std::env::var(CHILD_PHASE) else {
+            return Ok(None);
+        };
+        let stage = STAGES
+            .into_iter()
+            .find(|s| *s == stage)
+            .context("unknown stage")?;
+        let path = std::env::current_dir()?.join("raft.wal");
+        let disk = Disk::open_bounded(&path, "group/1", vec![1, 2, 3], 64, false)?;
+        wal::EXIT_ON_REPLACE.with(|point| point.set(stage));
+        Ok(Some(disk))
+    }
+
+    fn run_until_exit(file: &Fixture, stage: &str) -> Result<Disk> {
+        let before = std::fs::read(&file.0)?;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                std::thread::current().name().context("test name")?,
+                "--nocapture",
+            ])
+            .env(CHILD_PHASE, stage)
+            .current_dir(file.0.parent().unwrap())
+            .output()?;
+        assert_eq!(child.status.code(), Some(83), "{stage}: {child:?}");
+        assert_eq!(
+            std::fs::read(&file.0)? == before,
+            stage == "synced",
+            "{stage}"
+        );
+        Ok(file.open())
+    }
+
+    #[test]
+    fn process_exit_during_snapshot_installation() -> Result<()> {
+        let snapshot = Snapshot {
+            data: [b"group".as_slice(), &shard::encode((7, 2)), &[41; 32]].concat(),
+            metadata: Some(SnapshotMetadata {
+                index: 3,
+                term: 2,
+                conf_state: Some(ConfState {
+                    voters: vec![1, 2, 4],
+                    ..Default::default()
+                }),
+            }),
+        };
+        let hs = HardState {
+            term: 3,
+            vote: 2,
+            commit: 1,
+        };
+        if let Some(mut disk) = replacement_child()? {
+            disk.install(snapshot, hs)?;
+            anyhow::bail!("snapshot exit not reached");
+        }
+        for stage in STAGES {
+            let file = Fixture::new();
+            let log = [entry(1, 1), entry(2, 1), entry(3, 1), entry(4, 1)];
+            let mut disk = file.open();
+            disk.flush(&log, Some(hs.clone()), &log[..1])?;
+            drop(disk);
+            let mut recovered = run_until_exit(&file, stage)?;
+            if stage == "synced" {
+                assert_eq!(recovered.hard, hs);
+                assert_eq!(recovered.members.voters, [1, 2, 3]);
+                assert_eq!(recovered.owner, (0, 0));
+                assert_eq!(recovered.view.read().unwrap().log.entry(4)?, log[3]);
+                recovered.install(snapshot.clone(), hs.clone())?;
+            }
+            assert_eq!(recovered.snapshot(3, 4)?, snapshot);
+            assert_eq!(recovered.owner, (7, 2));
+            assert_eq!(recovered.members.voters, [1, 2, 4]);
+            assert_eq!(
+                (
+                    recovered.floor(),
+                    recovered.applied,
+                    recovered.last_index()?
+                ),
+                (3, 3, 3)
+            );
+            assert_eq!(
+                recovered.hard,
+                HardState {
+                    commit: 3,
+                    ..hs.clone()
+                }
+            );
+            assert!(recovered.view.read().unwrap().log.entry(4).is_err());
+            let tail = [entry(4, 3)];
+            recovered.flush(
+                &tail,
+                Some(HardState {
+                    commit: 4,
+                    ..hs.clone()
+                }),
+                &tail,
+            )?;
+            drop(recovered);
+            let reopened = file.open();
+            assert_eq!(reopened.owner, (7, 2));
+            assert_eq!(reopened.snapshot(3, 4)?, snapshot);
+            assert_eq!(reopened.view.read().unwrap().log.entry(4)?, tail[0]);
+            verify_bytes(&reopened)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn process_exit_during_checkpoint_publication() -> Result<()> {
+        let mut marker = entry(3, 2);
+        marker.data.clear();
+        marker.context = [super::super::CHECKPOINT, &1u64.to_be_bytes(), &[42; 32]].concat();
+        let entries = [entry(1, 1), entry(2, 2), marker, entry(4, 2)];
+        let hs = HardState {
+            term: 2,
+            vote: 1,
+            commit: 4,
+        };
+        if let Some(mut disk) = replacement_child()? {
+            assert_eq!(disk.applied, 2);
+            assert_eq!(disk.hard, hs);
+            disk.apply(&entries[2..])?;
+            anyhow::bail!("checkpoint exit not reached");
+        }
+
+        for stage in STAGES {
+            let file = Fixture::new();
+            let mut disk = file.open();
+            disk.flush(&entries, Some(hs.clone()), &entries[..2])?;
+            drop(disk);
+            let old = stage == "synced";
+            let mut recovered = run_until_exit(&file, stage)?;
+            assert_eq!(recovered.hard, hs);
+            assert_eq!(recovered.last_index()?, 4);
+            assert_eq!(recovered.members.voters, [1, 2, 3]);
+            assert_eq!(
+                (recovered.floor(), recovered.applied),
+                if old { (0, 2) } else { (1, 4) }
+            );
+            for e in &entries[recovered.floor() as usize..] {
+                assert_eq!(recovered.view.read().unwrap().log.entry(e.index)?, *e);
+            }
+            // The original committed suffix is replayable before rename.
+            if old {
+                recovered.apply(&entries[2..])?;
+            }
+            assert_eq!(recovered.snapshot(1, 2)?.get_metadata().term, 1);
+            let next = entry(5, 2);
+            recovered.flush(
+                std::slice::from_ref(&next),
+                Some(HardState {
+                    commit: 5,
+                    ..hs.clone()
+                }),
+                std::slice::from_ref(&next),
+            )?;
+            drop(recovered);
+            let reopened = file.open();
+            assert_eq!(
+                (reopened.floor(), reopened.applied, reopened.hard.commit),
+                (1, 5, 5)
+            );
+            assert_eq!(reopened.view.read().unwrap().log.entry(5)?, next);
+            verify_bytes(&reopened)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delayed_checkpoint_retains_concurrent_suffix_and_installs() {
         let file = Fixture::new();
         let mut d = file.open();
@@ -768,6 +1396,24 @@ mod tests {
         let s = d.snapshot(1, 2).unwrap();
         let target = Fixture::new();
         let mut peer = target.open();
+        peer.persist(
+            &[],
+            Some(HardState {
+                commit: 0,
+                ..hs.clone()
+            }),
+        )
+        .unwrap();
+        let before = std::fs::read(&target.0).unwrap();
+        for vote in [0, 2] {
+            assert!(peer
+                .install(s.clone(), HardState { vote, ..hs.clone() })
+                .is_err());
+            assert_eq!(std::fs::read(&target.0).unwrap(), before);
+        }
+        drop(peer);
+        let mut peer = target.open();
+        assert_eq!(peer.hard.vote, 1);
         peer.install(s.clone(), hs.clone()).unwrap();
         assert_eq!(peer.term(peer.applied).unwrap(), 1);
         assert!(peer.install(s, hs.clone()).is_err());

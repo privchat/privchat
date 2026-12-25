@@ -131,6 +131,29 @@ class CapacityOutcomes(unittest.TestCase):
                 f"journal phase delta 1.prom {key} samples 2 avg_us 50 slow 0 process_max_us 200"
                 for key in ("0 full", "1 apply")])
 
+    def test_wal_sync_counts_survive_checkpoint_and_detect_missing_flush(self):
+        from gate_msg_acceptance import verify_wal_phases
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            rows = []
+            for phase, count in dict(wal_write=9, wal_sync=5, wal_replace=2, full=6, apply=4).items():
+                for key, value in dict(completed_total=count, slow_total=0,
+                                       microseconds_total=count, max_microseconds=1).items():
+                    rows.append(f'privchat_raft_journal_{phase}_{key}{{group="2"}} {value}')
+            (root / "node.prom").write_text("\n".join(rows))
+            snapshot = {}
+            Acceptance.journal_samples(fixture, snapshot)
+            self.assertEqual(verify_wal_phases(snapshot), 1)
+            key = ("node.prom", 2, "wal_sync")
+            snapshot[key]["completed_total"] -= 1
+            with self.assertRaisesRegex(AssertionError, "inconsistent WAL"):
+                verify_wal_phases(snapshot)
+            del snapshot[key]
+            with self.assertRaisesRegex(AssertionError, "incomplete WAL"):
+                verify_wal_phases(snapshot)
+
     def test_append_mix_reconciles_every_field_per_voter_group(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Mock(tmp=Path(directory))
@@ -369,6 +392,29 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(groups["1"]["read_index_retries_total"], 4)
             self.assertEqual(groups["1"]["proposal_slow_total"], 7)
             self.assertEqual(groups["0"]["projection_wait_incomplete_total"], 3)
+
+    def test_native_wal_soak_requires_every_voter_and_balanced_phase_counts(self):
+        from gate_soak_status import check_native_wal
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory), leader=2)
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            rows = dict(wal_index_charged_bytes=2048, wal_index_admission_bytes=8192,
+                        journal_wal_file_bytes=1234, journal_full_completed_total=4,
+                        journal_apply_completed_total=3, journal_wal_write_completed_total=6,
+                        journal_wal_sync_completed_total=3, journal_wal_replace_completed_total=1)
+            for voter in (1, 2, 3):
+                (root / f"privchat_raft.fixture.local.{voter}.prom").write_text(
+                    "".join(f'privchat_raft_{k}{{node="{voter}",group="0"}} {n}\n'
+                            for k,n in rows.items()))
+            sample = Capacity.raft_sample(fixture)
+            check_native_wal(sample, 1)
+            sample["journal_voters"]["3"]["0"]["wal_sync_completed_total"] -= 1
+            with self.assertRaisesRegex(ValueError, "phase counts"):
+                check_native_wal(sample, 1)
+            del sample["journal_voters"]["3"]
+            with self.assertRaisesRegex(ValueError, "missing WAL voter"):
+                check_native_wal(sample, 1)
 
     def test_short_runs_link_after_failed_group(self):
         script = Path(__file__).with_name("gate-msg-capacity.sh")

@@ -194,7 +194,7 @@ impl SendMessageHandler {
     /// CODEX-8：客户端幂等键 = (uid, device, local_message_id) 三元组。device 来自认证会话
     /// （服务端权威，不信 payload）—— 同账号多设备 / 不同用户的雪花 local_message_id 碰撞
     /// 不再互相判重（此前 `client:{uid}:{lmid}` 缺 device 维度）。
-    fn client_dedup_key(sender_id: u64, device_id: &str, local_message_id: u64) -> String {
+    pub(crate) fn client_dedup_key(sender_id: u64, device_id: &str, local_message_id: u64) -> String {
         format!("client:{}:{}:{}", sender_id, device_id, local_message_id)
     }
 
@@ -203,7 +203,7 @@ impl SendMessageHandler {
     /// 声明的发送者（协议默认 0 = 未提供）。返回 Err(ErrorCode) 应直接拒绝：
     ///   - 无会话 / uid 非法 / device 为空 → [ErrorCode::AuthRequired]（fail closed）
     ///   - payload_from_uid != 0 且 != 认证 uid → [ErrorCode::PermissionDenied]（防冒充）
-    fn resolve_authenticated_sender(
+    pub(crate) fn resolve_authenticated_sender(
         session: Option<(String, String)>,
         payload_from_uid: u64,
     ) -> std::result::Result<(u64, String), ErrorCode> {
@@ -317,6 +317,23 @@ impl MessageHandler for SendMessageHandler {
 
         // 1.5. DB 级幂等预查（server 重启后仍生效）。local_message_id=0 无幂等键，跳过。
         if let Some(existing_message) = match client_dedup_key.as_deref() {
+            Some(key) if crate::regional::enabled() => {
+                let repo = &self.message_repository;
+                let prior = match repo.find_message_by_client_registry(
+                    from_uid, &sender_device_id, send_message_request.local_message_id,
+                ).await? {
+                    Some(message) => Some(message),
+                    None => repo.find_message_by_dedup_key(key).await?,
+                };
+                if prior.is_some() {
+                    let _guard = crate::regional::order().await.map_err(crate::regional::failure)?;
+                    crate::regional::DeviceFence {
+                        device: &sender_device_id,
+                        version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
+                    }.check_receipt(repo.pool(), from_uid).await?;
+                }
+                prior
+            }
             Some(key) => self
                 .message_repository
                 .find_message_by_dedup_key(key)
@@ -324,7 +341,7 @@ impl MessageHandler for SendMessageHandler {
                 .map_err(|e| ServerError::Database(format!("查询消息幂等键失败: {}", e)))?,
             None => None,
         } {
-            if crate::regional::enabled() && existing_message.channel_id != channel_id {
+            if crate::regional::enabled() && (existing_message.channel_id != channel_id || existing_message.sender_id != from_uid) {
                 return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
                     "幂等键已用于其他频道").await;
             }

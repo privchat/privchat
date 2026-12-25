@@ -15,6 +15,7 @@ pub mod read_cursor;
 pub(crate) mod refresh;
 pub mod relationship;
 mod send_policy;
+pub(crate) mod pending_mute;
 pub(crate) mod submit_timing;
 pub(crate) mod submit_view;
 use submit_timing::{mark, Stage};
@@ -49,9 +50,13 @@ pub struct PendingReceipt {
 pub enum SubmitRead {
     Projected,
     Tail(Vec<PendingReceipt>),
-    /// Validated sender with no pending receipt. Reuse still requires
+    /// Validated ingress suffix for this sender. Reuse still requires
     /// every original ReadIndex to be projected under the write locks.
-    CatchingUp { sender: u64, indexes: Vec<u64> },
+    CatchingUp {
+        sender: u64,
+        indexes: Vec<u64>,
+        receipts: Vec<PendingReceipt>,
+    },
 }
 
 #[async_trait::async_trait]
@@ -88,6 +93,15 @@ pub trait Authority: Send + Sync {
     /// Only for first-ACK records tied to an already projected dispatch.
     async fn delivery_barrier(&self, _channel: u64) -> Result<()> {
         self.barrier().await
+    }
+    /// Only a locally applied, majority-committed command may trigger the notice.
+    async fn replicate_moderation(
+        &self,
+        data: Vec<u8>,
+        _applied: Box<dyn FnOnce(tokio::sync::watch::Receiver<u64>, u64) + Send>,
+    ) -> Result<()> {
+        // Authorities without an exact group cursor retain the full barrier.
+        self.replicate_projected(data).await
     }
     // Implementations with a durable proposal index can wait directly on that
     // group. Test and alternate authorities can use the full barrier.
@@ -230,7 +244,7 @@ impl Drop for OrderGuard {
         if let Some((site, acquired, wait)) = self.timing {
             let held = acquired.elapsed().as_micros();
             if wait + held >= 100_000 {
-                eprintln!("regional_order_us {}:{} {wait} {held}", site.file(), site.line());
+                privchat_internal::timing::write(format!("regional_order_us {}:{} {wait} {held}", site.file(), site.line()));
             }
         }
     }

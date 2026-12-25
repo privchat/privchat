@@ -122,6 +122,16 @@ impl Membership {
         Ok(Some(versions))
     }
 
+    pub(super) fn mute_target(&self) -> Option<(i64, i64, super::pending_mute::Target)> {
+        use super::pending_mute::Target;
+        let target = match self.change {
+            Change::Moderate { until: Some(until), .. } => Target::Member { user: self.user, until },
+            Change::Policy { all_muted: Some(true), .. } => Target::Group,
+            _ => return None,
+        };
+        Some((self.channel, self.version, target))
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             self.channel > 0

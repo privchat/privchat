@@ -105,6 +105,7 @@ pub(super) fn lane(m: &Message) -> usize {
 #[derive(Clone, Copy)]
 pub(super) enum Idle {
     Follower {
+        local: u64,
         term: u64,
         leader: u64,
         pending_end: Option<u64>,
@@ -121,12 +122,14 @@ impl Idle {
         }
         match self {
             Self::Follower {
+                local,
                 term,
                 leader,
                 read_ceiling: Some(applied),
                 ..
             } => {
                 msg.get_msg_type() == MsgHeartbeat
+                    && msg.to == local
                     && msg.term == term
                     && msg.from == leader
                     && !msg.context.is_empty()
@@ -239,6 +242,22 @@ impl Inbox {
         accepts_reply: impl Fn(usize, &Message) -> bool,
     ) -> Option<Inbound> {
         let [control, log, _] = &mut self.lanes;
+        // A previous round may have parked the response before the
+        // corresponding local append finished. Recheck only the FIFO head.
+        let accepts = |group: usize, msg: &Message| {
+            if msg.get_msg_type() == MsgAppendResponse {
+                return !msg.reject && accepts_reply(group, msg);
+            }
+            reads & (1 << group) == 0
+                && (eligible[group].is_some_and(|idle| idle.accepts_read(msg))
+                    || accepts_reply(group, msg))
+        };
+        if self.pending[CONTROL]
+            .as_ref()
+            .is_some_and(|(g, m, _)| accepts(*g, m))
+        {
+            return self.pending[CONTROL].take();
+        }
         let next = match self.pending[LOG].take() {
             Some(frame) => frame,
             None => tokio::select! {
@@ -247,9 +266,7 @@ impl Inbox {
                 frame=control.recv(),if self.pending[CONTROL].is_none()=>{
                     let frame=frame?;
                     let group=frame.0;
-                    if reads & (1 << group)==0 &&
-                        ((group!=0 && eligible[group].is_some_and(|idle|idle.accepts_read(&frame.1)))
-                        || accepts_reply(group, &frame.1)) {
+                    if accepts(group, &frame.1) {
                         return Some(frame);
                     }
                     // Keep the original lane's permit across cancellation.
@@ -266,33 +283,78 @@ impl Inbox {
         None
     }
 
-    // Inspect exactly the head, including any lookahead parked by idle_frame.
-    // Cancellation before recv completes consumes neither a frame nor a permit.
-    pub(super) async fn completed_control(
+    // Keep both lookahead slots and permits in the inbox when a worker
+    // completes first. A parked frame blocks only its own FIFO lane.
+    pub(super) async fn completed_frame(
+        &mut self,
+        append: impl FnOnce(usize, &Message) -> Option<tokio::time::Instant>,
+        read: impl Fn(usize, &Message) -> bool,
+        commit: impl Fn(usize, &Message) -> bool,
+        control_open: bool,
+        log_open: bool,
+    ) -> (usize, Option<Inbound>) {
+        let [control, log, _] = &mut self.lanes;
+        let [pending, next_log, _] = &mut self.pending;
+        let take_control = async {
+            if pending.is_none() {
+                *pending = control.recv().await;
+            }
+            let (group, msg, _) = pending.as_ref()?;
+            if msg.reject {
+                return None;
+            }
+            match msg.get_msg_type() {
+                MsgAppendResponse => {
+                    let slow_after = append(*group, msg)?;
+                    // Keep the head and its permit parked if a worker finishes
+                    // before the slow-disk deadline. Do not delay read replies.
+                    if tokio::time::Instant::now() < slow_after {
+                        tokio::time::sleep_until(slow_after).await;
+                    }
+                }
+                MsgReadIndexResp | MsgHeartbeatResponse | MsgHeartbeat if read(*group, msg) => (),
+                _ => return None,
+            }
+            pending.take()
+        };
+        let take_commit = async {
+            if next_log.is_none() {
+                *next_log = log.recv().await;
+            }
+            let (group, msg, _) = next_log.as_ref()?;
+            if msg.get_msg_type() == MsgAppend
+                && msg.entries.is_empty()
+                && !msg.reject
+                && commit(*group, msg)
+            {
+                next_log.take()
+            } else {
+                None
+            }
+        };
+        tokio::select! {
+            biased;
+            next = take_control, if control_open => (CONTROL, next),
+            next = take_commit, if log_open => (LOG, next),
+        }
+    }
+
+    #[cfg(test)]
+    async fn completed_control(
         &mut self,
         slow_after: tokio::time::Instant,
         append: impl FnOnce(usize, &Message) -> bool,
         read: impl Fn(usize, &Message) -> bool,
     ) -> Option<Inbound> {
-        if self.pending[CONTROL].is_none() {
-            self.pending[CONTROL] = self.lanes[CONTROL].recv().await;
-        }
-        let (group, msg, _) = self.pending[CONTROL].as_ref()?;
-        if msg.reject {
-            return None;
-        }
-        match msg.get_msg_type() {
-            MsgAppendResponse if append(*group, msg) => {
-                // Keep the head and its permit parked if a worker finishes
-                // before the slow-disk deadline. Do not delay read replies.
-                if tokio::time::Instant::now() < slow_after {
-                    tokio::time::sleep_until(slow_after).await;
-                }
-            }
-            MsgReadIndexResp | MsgHeartbeatResponse | MsgHeartbeat if read(*group, msg) => (),
-            _ => return None,
-        }
-        self.pending[CONTROL].take()
+        self.completed_frame(
+            |g, m| append(g, m).then_some(slow_after),
+            read,
+            |_, _| false,
+            true,
+            false,
+        )
+        .await
+        .1
     }
 
     // Only drain an already queued prefix of independent shard traffic.
@@ -599,6 +661,7 @@ async fn overlapping_append_requires_exact_idle_follower_binding() {
     let budget = Limits::new(4, None::<std::iter::Empty<u64>>);
     let mut eligible = [None; 16];
     eligible[2] = Some(Idle::Follower {
+        local: 1,
         term: 5,
         leader: 3,
         pending_end: Some(9),
@@ -640,6 +703,7 @@ fn commit_only_overlap_requires_exact_pending_end() {
         (Some(9), 9, 9, 5, true),
     ] {
         let idle = Idle::Follower {
+            local: 1,
             term: 5,
             leader: 3,
             pending_end: end,
@@ -738,6 +802,7 @@ async fn idle_read_never_passes_a_term_change_or_advances_commit() {
     let budget = Limits::new(3, None::<std::iter::Empty<u64>>);
     let mut eligible = [None; 16];
     let idle = Idle::Follower {
+        local: 1,
         term: 5,
         leader: 2,
         read_ceiling: Some(8),
@@ -745,6 +810,7 @@ async fn idle_read_never_passes_a_term_change_or_advances_commit() {
     };
     eligible[1] = Some(idle);
     let mut heartbeat = Message {
+        to: 1,
         term: 5,
         from: 2,
         commit: 8,
@@ -753,6 +819,10 @@ async fn idle_read_never_passes_a_term_change_or_advances_commit() {
     };
     heartbeat.set_msg_type(MsgHeartbeat);
     assert!(idle.accepts_read(&heartbeat));
+    assert!(!idle.accepts_read(&Message {
+        to: 3,
+        ..heartbeat.clone()
+    }));
     for (term, from, commit) in [(4, 2, 8), (6, 2, 8), (5, 3, 8), (5, 2, 9)] {
         let bad = Message {
             term,
@@ -860,5 +930,97 @@ async fn slow_append_retains_control_head_until_cancelled_then_read_can_finish()
         .unwrap();
         assert_eq!(msg.get_msg_type(), kind);
     }
+    assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
+}
+
+#[tokio::test]
+async fn draining_commit_retains_log_order_and_cancelled_control_permits() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(2, None::<std::iter::Empty<u64>>);
+    for (lane, kind) in [
+        (CONTROL, MsgAppendResponse),
+        (LOG, MsgPropose),
+        (LOG, MsgAppend),
+    ] {
+        let mut msg = Message::default();
+        msg.set_msg_type(kind);
+        let permit = budget.reserve(1, 0, lane, 1).unwrap();
+        tx[lane].try_send((1, msg, permit)).unwrap();
+    }
+    let later = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (lane, frame) = rx
+        .completed_frame(|_, _| Some(later), |_, _| false, |_, _| true, true, true)
+        .await;
+    assert_eq!(lane, LOG);
+    assert!(frame.is_none());
+    assert_eq!(
+        budget.total[CONTROL].available_permits(),
+        BYTES[CONTROL] - 1
+    );
+    assert_eq!(budget.total[LOG].available_permits(), BYTES[LOG] - 2);
+    let reply = rx
+        .completed_control(tokio::time::Instant::now(), |_, _| true, |_, _| false)
+        .await
+        .unwrap()
+        .1;
+    assert_eq!(reply.get_msg_type(), MsgAppendResponse);
+    assert_eq!(rx.recv().await.unwrap().1.get_msg_type(), MsgPropose);
+    let (lane, frame) = rx
+        .completed_frame(|_, _| None, |_, _| false, |_, _| true, false, true)
+        .await;
+    assert_eq!(lane, LOG);
+    assert_eq!(frame.unwrap().1.get_msg_type(), MsgAppend);
+    assert_eq!(budget.total[LOG].available_permits(), BYTES[LOG]);
+    assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
+}
+
+#[tokio::test]
+async fn parked_previous_ack_preserves_fifo_and_permits() {
+    let (tx, mut rx) = inbox();
+    let budget = Limits::new(2, None::<std::iter::Empty<u64>>);
+    let mut ack = Message {
+        index: 7,
+        ..Default::default()
+    };
+    ack.set_msg_type(MsgAppendResponse);
+    let rejected = Message {
+        reject: true,
+        ..ack.clone()
+    };
+    for msg in [rejected.clone(), ack.clone()] {
+        let permit = budget.reserve(1, 0, CONTROL, 1).unwrap();
+        tx[CONTROL].try_send((1, msg, permit)).unwrap();
+    }
+    let idle = [None; 16];
+    assert!(tokio::time::timeout(
+        Duration::from_millis(5),
+        rx.idle_frame(&idle, 0, |_, _| true)
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        budget.total[CONTROL].available_permits(),
+        BYTES[CONTROL] - 2
+    );
+    assert_eq!(rx.recv().await.unwrap().1, rejected);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(5),
+        rx.idle_frame(&idle, 0, |_, _| false)
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        budget.total[CONTROL].available_permits(),
+        BYTES[CONTROL] - 1
+    );
+    let frame = tokio::time::timeout(
+        Duration::from_secs(1),
+        rx.idle_frame(&idle, 1 << 1, |g, m| g == 1 && *m == ack),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(frame.1, ack);
+    drop(frame);
     assert_eq!(budget.total[CONTROL].available_permits(), BYTES[CONTROL]);
 }

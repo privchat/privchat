@@ -64,6 +64,9 @@ fn tlv(b: &mut BytesMut, t: u8, v: &[u8]) {
 }
 impl Origin {
     pub fn encode(&self) -> Result<Bytes> {
+        self.encode_traced(None)
+    }
+    pub fn encode_traced(&self, trace: Option<[u8; 16]>) -> Result<Bytes> {
         let mut b = BytesMut::with_capacity(128);
         b.extend_from_slice(b"PCFH");
         b.put_u8(1);
@@ -89,10 +92,18 @@ impl Origin {
             tlv(&mut b, 136, x.device.as_bytes());
             tlv(&mut b, 137, &x.epoch.to_be_bytes());
         }
+        if let Some(id) = trace {
+            tlv(&mut b, 10, &id);
+        }
+        ensure!(b.len() <= 1024, "PCFH length");
         Ok(b.freeze())
     }
     // Gate ingress only. A later Msg-to-Msg hop must use a different role.
     pub fn decode(b: &[u8]) -> Result<Self> {
+        Ok(Self::decode_traced(b)?.0)
+    }
+    // Trace metadata is per request and is never part of the session binding.
+    pub fn decode_traced(b: &[u8]) -> Result<(Self, Option<[u8; 16]>)> {
         ensure!(
             (32..=1024).contains(&b.len())
                 && &b[..5] == b"PCFH\x01"
@@ -173,16 +184,19 @@ impl Origin {
                 && f[11].is_none_or(|v| (1..=256).contains(&v.len())),
             "extension length"
         );
-        Ok(Self {
-            gate,
-            generation,
-            session,
-            client,
-            peer,
-            transport,
-            source,
-            binding,
-        })
+        Ok((
+            Self {
+                gate,
+                generation,
+                session,
+                client,
+                peer,
+                transport,
+                source,
+                binding,
+            },
+            f[10].map(<[u8; 16]>::try_from).transpose()?,
+        ))
     }
 }
 
@@ -199,6 +213,19 @@ mod tests {
                 .collect();
             let x = Origin::decode(&b).unwrap();
             assert_eq!(x.encode().unwrap(), b);
+            assert_eq!(Origin::decode_traced(&b).unwrap().1, None);
+            let traced = x.encode_traced(Some([21; 16])).unwrap();
+            assert_eq!(Origin::decode(&traced).unwrap(), x);
+            assert_eq!(
+                Origin::decode_traced(&traced).unwrap(),
+                (x.clone(), Some([21; 16]))
+            );
+            let mut duplicate = traced.to_vec();
+            duplicate.extend_from_slice(&traced[b.len()..]);
+            assert!(Origin::decode_traced(&duplicate).is_err());
+            let mut short = b.clone();
+            short.extend([10, 0, 1, 0]);
+            assert!(Origin::decode_traced(&short).is_err());
             assert_eq!(x.client.port(), if i == 0 { 12345 } else { 0 });
             for j in 0..b.len() {
                 assert!(Origin::decode(&b[..j]).is_err());
@@ -228,3 +255,6 @@ pub fn split_response(b: Bytes) -> Result<(Option<Binding>, Bytes)> {
     ensure!(n <= b.len(), "truncated reply");
     Ok((serde_json::from_slice(&b[2..n])?, b.slice(n..)))
 }
+
+/// Opt-in diagnostics shared by the Gate and Msg binaries.
+pub mod timing;

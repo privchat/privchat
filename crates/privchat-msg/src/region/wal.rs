@@ -4,12 +4,42 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
 
+// The child exits without running destructors. Only the test thread
+// performing the replacement can arm the fault, never a production voter.
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_PINNED_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(super) static EXTEND_DURING_SCAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static APPEND_FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    pub(super) static EXIT_ON_REPLACE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+#[cfg(test)]
+fn exit_at(stage: &str) {
+    if EXIT_ON_REPLACE.with(|point| point.get() == stage) {
+        std::process::exit(83);
+    }
+}
+
+pub(super) fn validate_transition(old: &HardState, new: &HardState) -> Result<()> {
+    ensure!(
+        new.term >= old.term && new.commit >= old.commit,
+        "hard state regression"
+    );
+    ensure!(
+        old.term < new.term || old.vote == 0 || old.vote == new.vote,
+        "vote changed within term"
+    );
+    Ok(())
+}
+
 const MAGIC: &[u8; 8] = b"PCWAL001";
+const SEQUENTIAL_BUFFER: usize = 128 * 1024;
 const HEADER: usize = 17;
 const TAG: usize = 32;
 const ENTRY: u8 = 1;
@@ -43,11 +73,73 @@ struct Location {
     digest: [u8; 32],
     total: u64,
 }
+// An applied record never changes in place. Retain its descriptor across
+// checkpoint rename without holding the mutable index lock during disk I/O.
+pub(super) struct Pinned {
+    file: Arc<File>,
+    row: Location,
+}
+
+impl Pinned {
+    #[cfg(all(test, unix))]
+    pub fn metadata(&self) -> std::io::Result<fs::Metadata> {
+        self.file.metadata()
+    }
+    pub fn len(&self) -> usize {
+        self.row.len as usize
+    }
+    pub fn term(&self) -> u64 {
+        self.row.term
+    }
+    pub fn read(self) -> Result<Vec<u8>> {
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_PINNED_READ.with(|hook| hook.take()) {
+            hook();
+        }
+        self.row.read(&self.file)
+    }
+}
+
 pub(super) struct Index {
-    file: File,
+    file: Arc<File>,
     pub state: State,
     rows: BTreeMap<u64, Location>,
 }
+// Positional reads keep concurrent projection and compaction readers
+// independent of the append cursor and of one another.
+pub(super) fn read_at(file: &File, data: &mut [u8], offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, data, offset)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut n = 0;
+        while n < data.len() {
+            let count = file.seek_read(
+                &mut data[n..],
+                offset
+                    .checked_add(n as u64)
+                    .context("file offset overflow")?,
+            )?;
+            ensure!(count > 0, "short journal read");
+            n += count;
+        }
+    }
+    Ok(())
+}
+
+impl Location {
+    fn read(&self, file: &File) -> Result<Vec<u8>> {
+        let mut data = vec![0; self.len as usize];
+        read_at(file, &mut data, self.offset)?;
+        ensure!(
+            Sha256::digest(&data)[..] == self.digest,
+            "WAL entry checksum mismatch"
+        );
+        Ok(data)
+    }
+}
+
 impl Index {
     pub fn floor(&self) -> u64 {
         self.state.anchor.get_metadata().index
@@ -79,24 +171,14 @@ impl Index {
     }
     pub fn raw(&self, i: u64) -> Result<Vec<u8>> {
         let row = self.rows.get(&i).context("missing WAL record")?;
-        let mut data = vec![0; row.len as usize];
-        #[cfg(unix)]
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut data, row.offset)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileExt;
-            let mut n = 0;
-            while n < data.len() {
-                let count = self.file.seek_read(&mut data[n..], row.offset + n as u64)?;
-                ensure!(count > 0, "short WAL read");
-                n += count;
-            }
-        }
-        ensure!(
-            Sha256::digest(&data)[..] == row.digest,
-            "WAL entry checksum mismatch"
-        );
-        Ok(data)
+        row.read(&self.file)
+    }
+    pub fn pin(&self, i: u64) -> Result<Pinned> {
+        ensure!(i <= self.state.applied, "cannot pin unapplied WAL record");
+        Ok(Pinned {
+            file: self.file.clone(),
+            row: self.rows.get(&i).context("missing WAL record")?.clone(),
+        })
     }
     pub fn entry(&self, i: u64) -> Result<Entry> {
         let e = Entry::decode(self.raw(i)?.as_slice())?;
@@ -104,6 +186,7 @@ impl Index {
         Ok(e)
     }
     pub fn update(&mut self, delta: Delta) -> Result<()> {
+        validate_transition(&self.state.hard, &delta.state.hard)?;
         let floor = delta.state.anchor.get_metadata().index;
         if let Some((start, _)) = delta.rows.first() {
             ensure!(
@@ -136,6 +219,7 @@ impl Index {
         let s = &delta.state;
         ensure!(
             s.last == next
+                && next < u64::MAX
                 && floor <= s.applied
                 && s.applied <= s.hard.commit
                 && s.hard.commit <= next
@@ -144,10 +228,7 @@ impl Index {
             "invalid WAL state"
         );
         ensure!(
-            s.hard.term >= self.state.hard.term
-                && s.hard.commit >= self.state.hard.commit
-                && s.applied >= self.state.applied
-                && s.read_floor >= self.state.read_floor,
+            s.applied >= self.state.applied && s.read_floor >= self.state.read_floor,
             "regressing WAL state"
         );
         if !self.state.identity.is_empty() {
@@ -209,30 +290,63 @@ impl Chain {
     }
 }
 
+// One weak reference per replaced generation, never one per page or
+// record. Observing a slow reader must not prolong the file's lifetime.
+struct RetiredFile {
+    file: std::sync::Weak<File>,
+    bytes: u64,
+    since: std::time::Instant,
+}
+
+#[derive(Default)]
+struct Stats {
+    retired: Vec<RetiredFile>,
+    write: metrics::Flush,
+    standalone: metrics::Flush,
+    folded: u64,
+    sync: metrics::Flush,
+    replace: metrics::Flush,
+    appended_bytes: u64,
+    replaced_bytes: u64,
+    recovered_tail: u64,
+}
+
 pub(super) struct Wal {
+    current: std::sync::Weak<File>,
+    stats: Stats,
     path: PathBuf,
     file: File,
     chain: Chain,
     failed: bool,
+    deferred: Option<std::time::Instant>,
 }
 impl Wal {
-    pub fn open(path: &Path, initial: State) -> Result<(Self, Index)> {
-        if !path.try_exists()? {
-            return Self::replace(path, initial, None, &[]);
+    pub fn open(
+        path: &Path,
+        initial: State,
+        index_slots: u64,
+        new_voter: bool,
+    ) -> Result<(Self, Index)> {
+        if new_voter {
+            ensure!(!path.try_exists()?, "unexpected existing WAL");
+            return Self::replace(path, initial, None, &[], None);
         }
-        let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        let end = file.metadata()?.len();
+        let meta = fs::symlink_metadata(path)?;
+        let mut file = super::local_file::open(path, &meta, true)?;
+        let end = meta.len();
         let mut index = Index {
-            file: file.try_clone()?,
+            file: Arc::new(file.try_clone()?),
             state: State::default(),
             rows: BTreeMap::new(),
         };
         let mut chain = Chain::default();
         let mut stable = Chain::default();
         let mut rows = Vec::new();
+        let mut reader = BufReader::with_capacity(SEQUENTIAL_BUFFER, &file);
+        let mut data = Vec::new();
         while end - chain.pos >= HEADER as u64 {
             let mut h = [0; HEADER];
-            file.read_exact(&mut h)?;
+            reader.read_exact(&mut h)?;
             let len = u32::from_be_bytes(h[9..13].try_into()?);
             ensure!(
                 &h[..8] == MAGIC
@@ -245,12 +359,16 @@ impl Wal {
                 break;
             }
             let offset = chain.pos + HEADER as u64;
-            let mut data = vec![0; len as usize];
-            file.read_exact(&mut data)?;
+            data.resize(len as usize, 0);
+            reader.read_exact(&mut data)?;
             let mut tag = [0; TAG];
-            file.read_exact(&mut tag)?;
+            reader.read_exact(&mut tag)?;
             ensure!(tag == chain.seal(&h, &data), "WAL checksum mismatch");
             if h[8] == ENTRY {
+                ensure!(
+                    (rows.len() as u64) < index_slots,
+                    "WAL batch exceeds pressure.wal_index_bytes"
+                );
                 let e = Entry::decode(data.as_slice())?;
                 rows.push((
                     e.index,
@@ -268,6 +386,10 @@ impl Wal {
                     state.identity == initial.identity,
                     "WAL voter identity mismatch"
                 );
+                ensure!(
+                    state.last.saturating_sub(state.anchor.get_metadata().index) <= index_slots,
+                    "WAL history exceeds pressure.wal_index_bytes; increase budget to recover"
+                );
                 index.update(Delta {
                     state,
                     rows: std::mem::take(&mut rows),
@@ -279,35 +401,125 @@ impl Wal {
             }
         }
         ensure!(stable.pos > 0, "missing complete WAL baseline");
+        drop(reader);
         if stable.pos != end {
+            #[cfg(test)]
+            if EXTEND_DURING_SCAN.with(|flag| flag.replace(false)) {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)?
+                    .write_all(b"changed")?;
+            }
+            // The scan can take seconds. Never truncate an end we did not inspect.
+            Self::verify_path(path, &file, end)?;
             file.set_len(stable.pos)?;
-            file.sync_all()?;
         }
+        // A crash after write_all but before sync_all can leave a fully
+        // checksummed batch in the OS cache. Re-establish durability before
+        // Raft may acknowledge it to peers. Also cover a crash between rename
+        // and directory sync during snapshot replacement.
+        file.sync_all()?;
+        File::open(path.parent().context("missing WAL directory")?)?.sync_all()?;
+        Self::verify_path(path, &file, stable.pos)?;
         file.seek(SeekFrom::Start(stable.pos))?;
         Ok((
             Self {
+                current: Arc::downgrade(&index.file),
                 file,
+                stats: Stats {
+                    recovered_tail: end - stable.pos,
+                    ..Default::default()
+                },
                 path: path.to_owned(),
                 chain: stable,
                 failed: false,
+                deferred: None,
             },
             index,
         ))
     }
 
+    pub(super) fn publish(&self, gauge: &mut impl FnMut(&str, u64)) {
+        self.stats.write.publish("wal_write", gauge);
+        self.stats.standalone.publish("apply", gauge);
+        gauge("journal_folded_apply_total", self.stats.folded);
+        gauge(
+            "journal_pending_apply_marker",
+            u64::from(self.deferred.is_some()),
+        );
+        self.stats.sync.publish("wal_sync", gauge);
+        self.stats.replace.publish("wal_replace", gauge);
+        gauge("journal_wal_file_bytes", self.chain.pos);
+        let mut files = 0;
+        let mut bytes = 0u64;
+        let mut oldest = 0;
+        let now = std::time::Instant::now();
+        for old in &self.stats.retired {
+            if old.file.strong_count() != 0 {
+                files += 1;
+                bytes = bytes.saturating_add(old.bytes);
+                oldest = oldest.max(now.saturating_duration_since(old.since).as_secs());
+            }
+        }
+        gauge("journal_wal_retained_files", files);
+        gauge("journal_wal_retained_bytes", bytes);
+        gauge("journal_wal_retained_oldest_seconds", oldest);
+        gauge(
+            "journal_wal_appended_bytes_total",
+            self.stats.appended_bytes,
+        );
+        gauge(
+            "journal_wal_replaced_bytes_total",
+            self.stats.replaced_bytes,
+        );
+        gauge(
+            "journal_wal_recovered_tail_bytes",
+            self.stats.recovered_tail,
+        );
+    }
+
     fn check_file(&self) -> Result<()> {
-        let live = std::fs::metadata(&self.path)?;
-        ensure!(live.len() == self.chain.pos, "unexpected WAL length");
+        Self::verify_path(&self.path, &self.file, self.chain.pos)
+    }
+
+    fn verify_path(path: &Path, _file: &File, expected: u64) -> Result<()> {
+        let live = std::fs::symlink_metadata(path)?;
+        ensure!(live.is_file(), "WAL must be a regular file");
+        ensure!(live.len() == expected, "unexpected WAL length");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let current = self.file.metadata()?;
+            let current = _file.metadata()?;
             ensure!(
                 (live.dev(), live.ino()) == (current.dev(), current.ino()),
                 "WAL replaced"
             );
         }
         Ok(())
+    }
+
+    // Only derivable apply metadata can take this path. Do not buffer bytes
+    // or advance the hash chain. Index owns the latest fully validated state.
+    pub fn defer_apply(&mut self, state: State) -> Result<Delta> {
+        ensure!(!self.failed, "WAL writer poisoned");
+        self.failed = true;
+        self.check_file()?;
+        if self.deferred.is_some() {
+            self.stats.folded = self.stats.folded.saturating_add(1);
+        } else {
+            self.deferred = Some(std::time::Instant::now());
+        }
+        self.failed = false;
+        Ok(Delta {
+            state,
+            rows: Vec::new(),
+        })
+    }
+
+    pub fn due(&self, now: std::time::Instant) -> bool {
+        self.deferred.is_some_and(|since| {
+            now.saturating_duration_since(since) >= std::time::Duration::from_millis(200)
+        })
     }
 
     pub fn append(&mut self, state: State, entries: &[Entry], sync: bool) -> Result<Delta> {
@@ -324,10 +536,45 @@ impl Wal {
         }
         self.chain
             .frame(&mut bytes, STATE, &state.encode_to_vec())?;
-        self.file.write_all(&bytes)?;
-        if sync {
-            self.file.sync_all()?;
+        let started = std::time::Instant::now();
+        #[cfg(test)]
+        let fault = APPEND_FAULT.with(|point| point.replace(""));
+        #[cfg(test)]
+        if fault == "partial" {
+            self.file.write_all(&bytes[..bytes.len() - 1])?;
+            return Err(std::io::Error::other("injected short WAL write").into());
         }
+        self.file.write_all(&bytes)?;
+        self.stats
+            .write
+            .record(started.elapsed().as_micros() as u64);
+        self.stats.appended_bytes = self.stats.appended_bytes.saturating_add(bytes.len() as u64);
+        if sync {
+            let started = std::time::Instant::now();
+            #[cfg(test)]
+            if fault == "sync" {
+                return Err(std::io::Error::other("injected WAL sync failure").into());
+            }
+            self.file.sync_all()?;
+            #[cfg(all(test, unix))]
+            if fault == "swap" {
+                let old = self.path.with_extension("saved");
+                fs::rename(&self.path, &old)?;
+                fs::copy(old, &self.path)?;
+            }
+            self.stats.sync.record(started.elapsed().as_micros() as u64);
+            if self.deferred.is_some() {
+                self.stats.folded = self.stats.folded.saturating_add(1);
+            }
+        } else {
+            self.stats
+                .standalone
+                .record(started.elapsed().as_micros() as u64);
+        }
+        // A slow write or sync can finish on an unlinked descriptor.
+        // Never publish that batch to Raft or the projection reader.
+        self.check_file()?;
+        self.deferred = None;
         self.failed = false;
         Ok(Delta { state, rows })
     }
@@ -337,37 +584,63 @@ impl Wal {
         state: State,
         old: Option<&Index>,
         entries: &[Entry],
+        previous: Option<&Self>,
     ) -> Result<(Self, Index)> {
         let dir = path.parent().context("missing WAL directory")?;
         let mut tmp = NamedTempFile::new_in(dir)?;
+        let mut output = BufWriter::with_capacity(SEQUENTIAL_BUFFER, tmp.as_file_mut());
         let mut chain = Chain::default();
         let mut rows = Vec::new();
         let start = state.anchor.get_metadata().index;
         let cutoff = entries.first().map_or(state.last, |e| e.index - 1);
         if let Some(index) = old {
             for i in start + 1..=cutoff {
-                rows.push((i, chain.entry(&mut tmp, &index.raw(i)?, index.term(i)?)?));
+                rows.push((i, chain.entry(&mut output, &index.raw(i)?, index.term(i)?)?));
             }
         }
         for e in entries.iter().filter(|e| e.index > start) {
-            rows.push((e.index, chain.entry(&mut tmp, &e.encode_to_vec(), e.term)?));
+            rows.push((
+                e.index,
+                chain.entry(&mut output, &e.encode_to_vec(), e.term)?,
+            ));
         }
-        chain.frame(&mut tmp, STATE, &state.encode_to_vec())?;
+        chain.frame(&mut output, STATE, &state.encode_to_vec())?;
+        output.flush()?;
+        drop(output);
         let mut view = Index {
-            file: tmp.as_file().try_clone()?,
+            file: Arc::new(tmp.as_file().try_clone()?),
             state: State::default(),
             rows: BTreeMap::new(),
         };
         view.update(Delta { state, rows })?;
         tmp.as_file().sync_all()?;
-        let file = tmp.persist(path).map_err(|e| e.error)?;
+        #[cfg(test)]
+        exit_at("synced");
+        let file = if let Some(live) = previous {
+            // Copying a large retained suffix can take much longer than an
+            // append. Recheck the original after syncing the staging file.
+            ensure!(live.path == path, "unexpected WAL publication path");
+            live.check_file()?;
+            tmp.persist(path)
+        } else {
+            tmp.persist_noclobber(path)
+        }
+        .map_err(|e| e.error)?;
+        #[cfg(test)]
+        exit_at("renamed");
         File::open(dir)?.sync_all()?;
+        Self::verify_path(path, &file, chain.pos)?;
+        #[cfg(test)]
+        exit_at("published");
         Ok((
             Self {
+                current: Arc::downgrade(&view.file),
                 file,
                 path: path.to_owned(),
                 chain,
+                stats: Stats::default(),
                 failed: false,
+                deferred: None,
             },
             view,
         ))
@@ -381,8 +654,69 @@ impl Wal {
         ensure!(!self.failed, "WAL writer poisoned");
         self.failed = true;
         self.check_file()?;
-        let (writer, index) = Self::replace(&self.path, state, old, entries)?;
+        let started = std::time::Instant::now();
+        let (mut writer, index) = Self::replace(&self.path, state, old, entries, Some(self))?;
+        writer.stats = std::mem::take(&mut self.stats);
+        // A reader can still pin the old index until Disk swaps its view.
+        // Track it even when no reader was present at rename time.
+        writer
+            .stats
+            .retired
+            .retain(|old| old.file.strong_count() != 0);
+        writer.stats.retired.push(RetiredFile {
+            file: self.current.clone(),
+            bytes: self.chain.pos,
+            since: std::time::Instant::now(),
+        });
+        if self.deferred.is_some() {
+            writer.stats.folded = writer.stats.folded.saturating_add(1);
+        }
+        writer
+            .stats
+            .replace
+            .record(started.elapsed().as_micros() as u64);
+        writer.stats.replaced_bytes = writer.stats.replaced_bytes.saturating_add(writer.chain.pos);
         *self = writer;
         Ok(index)
     }
+}
+
+#[test]
+fn late_wal_appearance_cannot_be_overwritten_by_bootstrap() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("raft.wal");
+    let mut initial = State::default();
+    initial.members.set_voters(vec![1, 2, 3]);
+    fs::write(&path, b"existing")?;
+    let result = Wal::replace(&path, initial, None, &[], None);
+    let err = result.err().context("replaced live voter")?;
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(path)?, b"existing");
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn changed_target_is_preserved_after_checkpoint_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("raft.wal");
+    let mut state = State::default();
+    state.members.set_voters(vec![1, 2, 3]);
+    let (writer, _) = Wal::open(&path, state.clone(), 64, true)?;
+    writer.check_file()?;
+    // Model a path swap after compact's initial check. Keep the length
+    // unchanged so checking only the file size would lose the replacement.
+    let other = vec![0x55; fs::metadata(&path)?.len() as usize];
+    fs::rename(&path, dir.path().join("old"))?;
+    fs::write(&path, &other)?;
+    let err = Wal::replace(&path, state, None, &[], Some(&writer))
+        .err()
+        .context("overwrote changed checkpoint target")?;
+    assert!(err.to_string().contains("WAL replaced"), "{err:#}");
+    assert_eq!(fs::read(path)?, other);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+    Ok(())
 }

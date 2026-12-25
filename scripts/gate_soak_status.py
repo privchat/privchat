@@ -4,7 +4,29 @@ import sys
 import time
 from pathlib import Path
 
-def batch_evidence(rows):
+def check_native_wal(sample, count):
+    """Each voter publishes its group counters in a single atomic file."""
+    voters = sample["journal_voters"]
+    groups = {str(g) for g in range(count)}
+    if set(voters) != {"1","2","3"} or set(sample["groups"]) != groups:
+        raise ValueError("missing WAL voter or group")
+    for row in sample["groups"].values():
+        if (row["wal_index_admission_bytes"] <= 0 or row["wal_index_charged_bytes"] < 0
+                or row["journal_wal_file_bytes"] <= 0):
+            raise ValueError("invalid WAL index or length")
+    for voter in voters.values():
+        if set(voter) != groups:
+            raise ValueError("missing per-voter WAL group")
+        for row in voter.values():
+            full, apply, writes, syncs, replaces = (
+                row[k+"_completed_total"] for k in ("full","apply","wal_write","wal_sync","wal_replace")
+            )
+            if (any(type(n) is not int or n < 0 for n in (full,apply,writes,syncs,replaces))
+                    or writes != syncs+apply or not syncs <= full <= syncs+replaces):
+                raise ValueError("invalid WAL phase counts")
+
+
+def batch_evidence(rows, native=False):
     """Check direct PG and voter reads against each fixed post-batch target."""
     previous = {}
     maximum = 0
@@ -20,6 +42,8 @@ def batch_evidence(rows):
                 raise ValueError
             if set(sample["groups"]) != {str(g) for g in range(count)}:
                 raise ValueError
+            if native:
+                check_native_wal(sample, count)
             for g, value in enumerate(target):
                 metrics = sample["groups"][str(g)]
                 if not value <= metrics["persisted_index"] <= metrics["applied_index"] <= metrics["committed_index"]:
@@ -82,9 +106,9 @@ def status(path):
                     f"segments {latest['raft_segments']}")
         headers = [line for line in lines if line.startswith("raft_batch_audit")]
         if headers or any("raft_audit" in row for row in rows):
-            if headers != ["raft_batch_audit v1"]:
+            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"]):
                 return "INVALID Raft audit header", 1
-            audit, code = batch_evidence(rows)
+            audit, code = batch_evidence(rows, native=headers == ["raft_batch_audit v2"])
             if code:
                 return audit, code
             summary += ", "+audit

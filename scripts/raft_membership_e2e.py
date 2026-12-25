@@ -37,6 +37,8 @@ with tempfile.TemporaryDirectory(dir=examples, prefix="regional_membership_") as
     client = Path(directory)
     for name in ("account_manager.rs", "types.rs"):
         shutil.copyfile(examples / "accounts" / name, client / name)
+    for name in ("raft_wal.py", "raft_mute_audit.py"):
+        shutil.copyfile(root / "scripts" / name, client / name)
     shutil.copyfile(root / "scripts/raft_membership_client.rs", client / "main.rs")
     subprocess.run(["cargo", "build", "--locked", "-p", "privchat-sdk", "--example", client.name],
                    cwd=sdk, check=True)

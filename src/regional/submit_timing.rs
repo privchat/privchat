@@ -59,10 +59,38 @@ fn trace_nonce() -> Option<&'static str> {
         })
         .as_deref()
 }
-pub(super) fn trace_enabled() -> bool {
+pub(crate) fn trace_enabled() -> bool {
     enabled() && trace_nonce().is_some()
 }
+tokio::task_local! {static HOP_ACK: std::cell::Cell<Option<u64>>;}
+
+// Measure nested elapsed times, without comparing clocks across hosts.
+// No trace ID is copied into the SDK response or persisted with the message.
+pub(crate) async fn measure_hop<T>(
+    hop: Option<([u8; 16], Instant)>,
+    dispatch: impl Future<Output = T>,
+) -> T {
+    let Some((id, start)) = hop else {
+        return dispatch.await;
+    };
+    HOP_ACK
+        .scope(std::cell::Cell::new(None), async {
+            let result = dispatch.await;
+            let us = start.elapsed().as_micros();
+            if let (Some(nonce), Some(mid)) = (trace_nonce(), HOP_ACK.with(std::cell::Cell::get)) {
+                privchat_internal::timing::write(format!(
+                    "regional_hop_us {} {} {us}",
+                    trace_tag(nonce, mid),
+                    hex::encode(id)
+                ));
+            }
+            result
+        })
+        .await
+}
+
 pub(crate) fn acknowledged(id: Option<u64>) {
+    let _ = HOP_ACK.try_with(|c| c.set(id));
     let _ = CURRENT.try_with(|c| c.borrow_mut().ack = id);
 }
 fn trace_tag(nonce: &str, id: u64) -> String {
@@ -93,11 +121,11 @@ pub(crate) async fn measure<T>(future: impl Future<Output = T>) -> T {
         if let (Some(nonce),Some([read,wait,dispatch]),Some(id))=(trace_nonce(),ingress,CURRENT.with(|c|c.borrow().ack)) {
             let tag=trace_tag(nonce,id);
             let stages=times.iter().map(u64::to_string).collect::<Vec<_>>().join(" ");
-            eprintln!("regional_burst_trace {tag} {read} {wait} {dispatch} {stages}");
+            privchat_internal::timing::write(format!("regional_burst_trace {tag} {read} {wait} {dispatch} {stages}"));
         }
         if times.iter().sum::<u64>()>=100_000 {
             let [policy,registry,shared,channel,claims,quorum,barrier,duplicate,pool,authorize,prepare,proposal,finish,queued]=times;
-            eprintln!("regional_submit_us_v3 {policy} {registry} {shared} {channel} {claims} {quorum} {barrier} {duplicate} {pool} {authorize} {prepare} {proposal} {finish} {queued}");
+            privchat_internal::timing::write(format!("regional_submit_us_v3 {policy} {registry} {shared} {channel} {claims} {quorum} {barrier} {duplicate} {pool} {authorize} {prepare} {proposal} {finish} {queued}"));
         }
         result
     }).await
@@ -165,4 +193,26 @@ fn quorum_marker_only_splits_the_write_barrier_once() {
     assert_eq!(clock.micros[Stage::Quorum as usize], 6);
     assert_eq!(clock.micros[Stage::Barrier as usize], 6);
     assert_eq!(clock.micros[Stage::Duplicate as usize], 15);
+}
+
+#[test]
+fn registry_lookup_and_construction_exclude_intervening_policy() {
+    let start = Instant::now();
+    let mut clock = Clock {
+        last: start,
+        waiting: false,
+        ack: None,
+        micros: [0; STAGES],
+    };
+    for (stage, us) in [
+        (Stage::Policy, 3),
+        (Stage::Registry, 14),
+        (Stage::Policy, 21),
+        (Stage::Registry, 23),
+    ] {
+        clock.mark(stage, start + std::time::Duration::from_micros(us));
+    }
+    assert_eq!(clock.micros[Stage::Policy as usize], 10);
+    assert_eq!(clock.micros[Stage::Registry as usize], 13);
+    assert_eq!(clock.micros.iter().sum::<u64>(), 23);
 }

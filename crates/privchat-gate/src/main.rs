@@ -55,9 +55,12 @@ impl RemoteMsgBackend {
         }
         let link = self.link.read().await.clone().context("not registered")?;
         ensure!(link.generation == origin.generation, "retired link");
-        let ext = origin.encode()?;
+        let trace =
+            (r.is_some() && origin.binding.is_some() && timing::enabled()).then(uuid::Uuid::new_v4);
+        let ext = origin.encode_traced(trace.map(|id| *id.as_bytes()))?;
         let _permit = self.requests.clone().try_acquire_owned()?;
         if let Some(reply) = r {
+            let started = trace.map(|_| std::time::Instant::now());
             let data = link
                 .client
                 .request_with_options(
@@ -68,6 +71,13 @@ impl RemoteMsgBackend {
                         .timeout(Duration::from_secs(15)),
                 )
                 .await?;
+            if let (Some(id), Some(start)) = (trace, started) {
+                timing::write(format!(
+                    "gate_rpc_us {} {}",
+                    id.simple(),
+                    start.elapsed().as_micros()
+                ));
+            }
             let (binding, body) = split_response(data)?;
             {
                 let mut target = self.sessions.get_mut(&sid).context("retired session")?;
@@ -270,6 +280,7 @@ const MAX_INFLIGHT: usize = 2048;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _timing = (std::env::var("PRIVCHAT_GATE_TIMING").as_deref() == Ok("1")).then(timing::start);
     let mut args = std::env::args().skip(1);
     let file = match args.next().as_deref() {
         Some("--config-file") => args.next().context("expected config path")?,

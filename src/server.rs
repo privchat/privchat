@@ -2069,6 +2069,7 @@ impl ChatServer {
             stats: self.stats.clone(),
             message_counters: self.message_counters.clone(),
             message_dispatcher: self.message_dispatcher.clone(),
+            message_repository: self.message_repository.clone(),
             security_middleware: self.security_middleware.clone(),
             auth_session_manager: self.auth_session_manager.clone(),
             connection_manager: self.connection_manager.clone(),
@@ -2657,6 +2658,7 @@ pub struct PrivchatSessionHandler {
     stats: Arc<tokio::sync::RwLock<ServerStats>>,
     message_counters: Arc<MessageCounters>,
     message_dispatcher: Arc<MessageDispatcher>,
+    message_repository: Arc<PgMessageRepository>,
     security_middleware: Arc<crate::middleware::SecurityMiddleware>,
     auth_session_manager: Arc<crate::infra::SessionManager>,
     connection_manager: Arc<crate::infra::ConnectionManager>,
@@ -2788,6 +2790,7 @@ impl PrivchatSessionHandler {
             Ok(permit) => {
                 self.session_tasks.spawn(session_id, async move {
                     let _permit = permit;
+                    let hop = preflight.as_ref().and_then(|check| check.trace);
                     let submit_view = if let Some(check) = preflight {
                         match check.check(session_id, matches!(msg_type, MessageType::RpcRequest), &msg_data).await {
                             Ok(view) => view,
@@ -2821,7 +2824,8 @@ impl PrivchatSessionHandler {
                     }
 
                     let dispatch = message_dispatcher.dispatch(msg_type, request_context);
-                    match crate::regional::submit_view::dispatch(submit_view, dispatch).await {
+                    let dispatch = crate::regional::submit_view::dispatch(submit_view, dispatch);
+                    match crate::regional::submit_timing::measure_hop(hop, dispatch).await {
                         Ok(Some(response)) => {
                             if let Some(responder) = responder {
                                 // msgtrans 2.0 写入确认语义：respond() 返回后

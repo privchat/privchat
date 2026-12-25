@@ -1,0 +1,94 @@
+"""Run standard burst and short capacity gates against a fault-tested Raft Release."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from raft_recovery_release import check_faults, inputs, positions, require
+
+
+def split(lines, prefix, headers, footer):
+    starts = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+    require(lines and lines[-1] == footer and starts and starts[0] == 0
+            and [lines[i] for i in starts] == headers, "wrong build, scenario sequence or footer")
+    return [lines[i:j] for i, j in zip(starts, starts[1:] + [len(lines)-1])]
+
+
+def burst(lines, profile):
+    cases = [(r, g) for r in range(1, 4) for g in (1, 4)]
+    headers = [f"Raft burst round {r}/3 groups={g}" for r, g in cases]
+    runs = split(lines, "Raft burst round ", headers, "Raft burst failures 0/6")
+    result = []
+    for (r, groups), run in zip(cases, runs):
+        require(run[-1] == "PASS" and len(positions(run, groups)) == 1
+                and [s for s in run if s.startswith("isolated ")] == [f"isolated {profile} release"]
+                and "verified 400 durable IDs, PTS and dispatch rows" in run
+                and "two consecutive idle samples on 3 processes" in run
+                and any(s.startswith("unaffected senders finished within 12s 3 ") for s in run),
+                f"incomplete burst round {r}, groups={groups}")
+        for stage in ("before", "after"):
+            require(f"verified WAL phases {stage} voter groups {3*groups}" in run, "missing WAL phases")
+        samples = [float(s.split()[-2]) for s in run if s.startswith("400 submits incl. PTS fetch, p50/p95/p99/max ms ")]
+        require(len(samples) == 1 and 0 <= samples[0] < 1000, "burst P99 missing or over budget")
+        result.append(dict(round=r, groups=groups, p99_ms=samples[0]))
+    return result
+
+
+def short(lines, profile):
+    connections, group, link = split(lines, "isolated ", [f"isolated {profile} release"]*3,
+                                     "Raft capacity failures 0/3")
+    for run in (connections, group, link):
+        require(run[-1] == "PASS raft verified" and len(positions(run, 2)) == 1
+                and any(s.startswith("PASS drained rss_KiB ") for s in run), "incomplete capacity run")
+    require(sum(s.startswith("connected 10000 ") for s in connections) == 3
+            and any(s.startswith("responses 10000 ") for s in connections)
+            and [s.split()[1] for s in connections if s.startswith("cycle ")] == ["1", "2", "3"],
+            "missing connection cycles")
+    require("peak=2048 responses 2048 closed 152 timed_out 0" in link
+            and "fixed relay retained during interruption and registration recovery" in link,
+            "missing relay recovery")
+    rows = [json.loads(s) for s in group if s.startswith("{")]
+    require(sorted((row["worker"], row["round"]) for row in rows)
+            == [(w, r) for w in range(4) for r in range(1, 11)], "missing or duplicate batches")
+    require(all(math.isfinite(row["p99_ms"]) and row["p99_ms"] >= 0 for row in rows), "invalid batch P99")
+    totals = sorted((int(s.split()[-1]), float(s.split()[-3])) for s in group
+                    if s.startswith("group 1000 verified receiver rows 8000 p50/p95/p99_ms "))
+    require([w for w, _ in totals] == list(range(4)) and all(0 <= p < 1000 for _, p in totals),
+            "missing worker or aggregate P99 over budget")
+    return dict(worker_p99_ms=[p for _, p in totals], worst_batch_p99_ms=max(row["p99_ms"] for row in rows))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    if not __debug__ or os.getenv("PYTHONOPTIMIZE") or not re.fullmatch(r"phase3-[0-9]{14}", args.profile):
+        parser.error("requires a timestamped Release with assertions enabled")
+    profile, out = args.profile, args.output
+    pins = inputs(profile)
+    check_faults(Path(".artifacts") / profile, pins)
+    out.mkdir(mode=0o700)
+    (out / "inputs.json").write_text(json.dumps(pins, indent=2))
+    env = dict(os.environ, PRIVCHAT_CAPACITY_BUILD=profile)
+    for key in ("PRIVCHAT_RAFT_GROUP_COMMIT", "PRIVCHAT_RAFT_CHANNEL_BATCH", "PRIVCHAT_BURST_TRACE", "PRIVCHAT_BURST_IO"):
+        env.pop(key, None)
+    result = dict(profile=profile)
+    for mode, count, verify in (("raft-burst", "3", burst), ("raft-short", "2", short)):
+        log = out / (mode + ".log")
+        with log.open("xb") as stream:
+            cmd = ["bash", "scripts/gate-msg-capacity.sh", mode, count]
+            subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
+        require(inputs(profile) == pins, "build or fixture changed")
+        result[mode] = verify(log.read_text().splitlines(), profile)
+        print(mode, result[mode], flush=True)
+    temp = out / "result.tmp"
+    temp.write_text(json.dumps(result, indent=2))
+    temp.replace(out / "result.json")
+
+
+if __name__ == "__main__":
+    main()

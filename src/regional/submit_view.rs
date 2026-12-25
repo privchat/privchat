@@ -15,6 +15,29 @@ pub(crate) struct View {
     started: Instant,
 }
 
+impl View {
+    // An existing claim may return a receipt but must never authorize a new
+    // proposal, even if the device fence fails or the handler is cancelled.
+    fn take_receipts(
+        &mut self,
+        sender: u64,
+        device: &str,
+        local: u64,
+    ) -> Vec<super::PendingReceipt> {
+        if !self.receipts.is_empty()
+            && (local == 0
+                || self.catch_up.as_ref().map(|c| c.0) != Some(sender)
+                || self
+                    .receipts
+                    .iter()
+                    .any(|r| r.device == device && r.local == local))
+        {
+            self.generation = None;
+        }
+        std::mem::take(&mut self.receipts)
+    }
+}
+
 tokio::task_local! {static VIEW: RefCell<Option<View>>;}
 
 tokio::task_local! {static READ: Cell<Option<Instant>>;}
@@ -58,9 +81,11 @@ pub(crate) async fn ingress(sender: Option<u64>) -> anyhow::Result<Option<View>>
     let (generation, receipts, catch_up) = match projected {
         super::SubmitRead::Projected => (generation, Vec::new(), None),
         super::SubmitRead::Tail(receipts) => (None, receipts, None),
-        super::SubmitRead::CatchingUp { sender, indexes } => {
-            (generation, Vec::new(), Some((sender, indexes)))
-        }
+        super::SubmitRead::CatchingUp {
+            sender,
+            indexes,
+            receipts,
+        } => (generation, receipts, Some((sender, indexes))),
     };
     Ok(
         (generation.is_some() || read.is_some() || !receipts.is_empty()).then(|| View {
@@ -86,7 +111,8 @@ fn consume(valid: impl FnOnce(u64, Option<(u64, Vec<u64>)>) -> bool) -> bool {
         .ok()
         .flatten()
         .is_some_and(|v| {
-            v.started.elapsed() < Duration::from_millis(100)
+            v.receipts.is_empty()
+                && v.started.elapsed() < Duration::from_millis(100)
                 && v.generation.is_some_and(|n| valid(n, v.catch_up))
         })
 }
@@ -184,7 +210,7 @@ pub(crate) async fn pending_retry(
         .try_with(|v| {
             v.borrow_mut()
                 .as_mut()
-                .map(|v| std::mem::take(&mut v.receipts))
+                .map(|v| v.take_receipts(sender, device, req.local_message_id))
         })
         .ok()
         .flatten()
@@ -192,33 +218,16 @@ pub(crate) async fn pending_retry(
     if receipts.is_empty() {
         return Ok(None);
     }
-    let unavailable =
-        || ServerError::ServiceUnavailable("Regional read barrier unavailable".into());
-    let Some(r) = receipts.into_iter().find(|r| {
-        r.sender == sender
-            && r.device == device
-            && req.local_message_id != 0
-            && r.local == req.local_message_id
-    }) else {
-        // A fresh keyed send will recheck the whole suffix under its
-        // channel and claim locks. Unkeyed operations still need SQL.
+    let unavailable = receipt_unavailable;
+    let Some(r) = find_receipt(receipts, sender, device, req.local_message_id) else {
+        // A fresh keyed send must prove projection or recheck the suffix
+        // under its channel and claim locks. Unkeyed operations need SQL.
         if req.local_message_id == 0 {
             super::barrier().await.map_err(|_| unavailable())?;
         }
         return Ok(None);
     };
-    let _guard = tokio::time::timeout(Duration::from_secs(6), super::ORDER.read())
-        .await
-        .map_err(|_| unavailable())?;
-    super::ACTIVE
-        .get()
-        .ok_or_else(unavailable)?
-        .receipt_policy()
-        .await
-        .map_err(|_| unavailable())?;
-    super::DeviceFence { device, version }
-        .check_receipt(pool, sender)
-        .await?;
+    fence_receipt(sender, device, version, pool).await?;
     if r.channel != req.channel_id || r.kind != req.channel_type {
         return Err(ServerError::Validation(
             "client claim belongs to another timeline".into(),
@@ -233,4 +242,112 @@ pub(crate) async fn pending_retry(
         has_gap: false,
         current_pts: r.pts,
     }))
+}
+
+fn receipt_unavailable() -> crate::error::ServerError {
+    crate::error::ServerError::ServiceUnavailable("Regional read barrier unavailable".into())
+}
+
+pub(crate) async fn fence_receipt(
+    sender: u64,
+    device: &str,
+    version: i64,
+    pool: &sqlx::PgPool,
+) -> crate::error::Result<()> {
+    let unavailable = receipt_unavailable;
+    let _guard = tokio::time::timeout(Duration::from_secs(6), super::ORDER.read())
+        .await
+        .map_err(|_| unavailable())?;
+    super::ACTIVE
+        .get()
+        .ok_or_else(unavailable)?
+        .receipt_policy()
+        .await
+        .map_err(|_| unavailable())?;
+    super::DeviceFence { device, version }
+        .check_receipt(pool, sender)
+        .await?;
+    Ok(())
+}
+
+// Direct sends cannot reuse a partial view to authorize a new write.
+// Only a matching receipt may bypass the full projection barrier.
+pub(crate) async fn wire_ingress(sender: u64) -> anyhow::Result<Vec<super::PendingReceipt>> {
+    let authority = super::ACTIVE.get().ok_or_else(receipt_unavailable)?;
+    match authority.submit_ingress(Some(sender)).await? {
+        super::SubmitRead::Projected => Ok(Vec::new()),
+        super::SubmitRead::Tail(receipts) | super::SubmitRead::CatchingUp { receipts, .. }
+            if !receipts.is_empty() =>
+        {
+            Ok(receipts)
+        }
+        _ => {
+            super::barrier().await?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+pub(crate) fn find_receipt(
+    receipts: Vec<super::PendingReceipt>,
+    sender: u64,
+    device: &str,
+    local: u64,
+) -> Option<super::PendingReceipt> {
+    if local == 0 {
+        return None;
+    }
+    receipts
+        .into_iter()
+        .find(|r| r.sender == sender && r.device == device && r.local == local)
+}
+
+#[tokio::test]
+async fn pending_claim_cannot_grant_a_second_write() {
+    for (sender, local, expected) in [
+        (1, None, false),
+        (1, Some(9), false),
+        (1, Some(0), false),
+        (2, Some(10), false),
+        (1, Some(10), true),
+    ] {
+        let t = Instant::now();
+        let view = View {
+            receipts: vec![super::PendingReceipt {
+                sender: 1,
+                device: "phone".into(),
+                local: 9,
+                channel: 7,
+                kind: 2,
+                id: 13,
+                pts: 2,
+                timestamp: 1234,
+            }],
+            generation: Some(8),
+            catch_up: Some((1, vec![2, 3])),
+            read: None,
+            started: t,
+            done: t,
+        };
+        dispatch(Some(view), async {
+            if let Some(key) = local {
+                let receipts = VIEW.with(|v| {
+                    v.borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .take_receipts(sender, "phone", key)
+                });
+                assert_eq!(
+                    find_receipt(receipts, sender, "phone", key).is_some(),
+                    key == 9
+                );
+            }
+            assert_eq!(
+                consume(|n, proof| n == 8 && proof == Some((1, vec![2, 3]))),
+                expected
+            );
+            assert!(!consume(|_, _| true));
+        })
+        .await;
+    }
 }

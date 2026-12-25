@@ -84,14 +84,18 @@ impl Flush {
         self.longest = self.longest.max(us);
     }
 
-    fn publish(&self, name: &str, gauge: &mut impl FnMut(&str, u64)) {
+    pub(super) fn publish(&self, name: &str, gauge: &mut impl FnMut(&str, u64)) {
+        self.emit(&format!("journal_{name}"), gauge)
+    }
+
+    fn emit(&self, name: &str, gauge: &mut impl FnMut(&str, u64)) {
         for (key, value) in [
             ("completed_total", self.count),
             ("microseconds_total", self.micros),
             ("slow_total", self.slow),
             ("max_microseconds", self.longest),
         ] {
-            gauge(&format!("journal_{name}_{key}"), value);
+            gauge(&format!("{name}_{key}"), value);
         }
     }
 }
@@ -214,13 +218,73 @@ pub(super) struct Waits {
     pub(super) caught_up: AtomicU64,
 }
 
+// One observation per delivered tick, including a late tick only once
+// under MissedTickBehavior::Skip. Never infer skipped elections from lag.
+#[derive(Default)]
+pub(super) struct Scheduling {
+    tick_lag: Flush,
+}
+
+impl Scheduling {
+    pub(super) fn observe(&mut self, due: tokio::time::Instant, now: tokio::time::Instant) {
+        self.tick_lag.record(
+            now.saturating_duration_since(due)
+                .as_micros()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+    }
+
+    fn publish(&self, labels: &str, body: &mut String) {
+        let runtime = tokio::runtime::Handle::current().metrics();
+        let mut gauge = |key: &str, value: u64| {
+            writeln!(body, "privchat_raft_{key}{{{labels}}} {value}").unwrap();
+        };
+        gauge("runtime_workers", runtime.num_workers() as u64);
+        gauge("runtime_alive_tasks", runtime.num_alive_tasks() as u64);
+        gauge(
+            "runtime_global_queue_depth",
+            runtime.global_queue_depth() as u64,
+        );
+        self.tick_lag.emit("tick_lag", &mut gauge);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduling_is_node_scoped_and_counts_each_delivered_tick_once() {
+    let mut data = Scheduling::default();
+    let due = tokio::time::Instant::now();
+    for late in [0, 99999, 100000, 350000] {
+        data.observe(due, due + Duration::from_micros(late));
+    }
+    let mut body = String::new();
+    data.publish("node=\"2\"", &mut body);
+    for (name, value) in [
+        ("runtime_workers", 2),
+        ("tick_lag_completed_total", 4),
+        ("tick_lag_slow_total", 2),
+        ("tick_lag_microseconds_total", 549999),
+        ("tick_lag_max_microseconds", 350000),
+    ] {
+        let line = format!("privchat_raft_{name}{{node=\"2\"}} {value}");
+        assert_eq!(body.lines().filter(|s| *s == line).count(), 1, "{body}");
+    }
+    assert_eq!(body.lines().count(), 7);
+    assert!(!body.contains("group="));
+}
+
 pub(super) struct Snapshot {
     labels: String,
     body: String,
 }
 
 impl Snapshot {
-    pub(super) fn new(c: &Config, send: &net::Limits, receive: &net::Limits) -> Self {
+    pub(super) fn new(
+        c: &Config,
+        send: &net::Limits,
+        receive: &net::Limits,
+        scheduling: &Scheduling,
+    ) -> Self {
         // Config validation restricts both names to ASCII identifiers.
         let labels = format!(
             "cluster=\"{}\",region=\"{}\",node=\"{}\"",
@@ -231,6 +295,7 @@ impl Snapshot {
             .unwrap_or_default()
             .as_secs();
         let mut body = format!("privchat_raft_sample_timestamp_seconds{{{labels}}} {timestamp}\n");
+        scheduling.publish(&labels, &mut body);
         for (direction, lanes) in [("send", send), ("receive", receive)] {
             for group in 0..c.groups {
                 writeln!(body,r#"privchat_raft_transport_refusals_total{{{labels},group="{group}",direction="{direction}"}} {}"#,lanes.refused(group)).unwrap();
@@ -269,9 +334,14 @@ impl Snapshot {
         gauge("read_index_retries_total", waits.retries.load(Relaxed));
         let (slots, bytes) = pages.usage();
         gauge("journal_read_slots_used", slots as u64);
+        disk.publish_wal(&mut gauge);
+        node.journal.queue.publish("foreground_queue", &mut gauge);
+        node.journal
+            .dispatch
+            .publish("foreground_dispatch", &mut gauge);
         node.journal.full.publish("full", &mut gauge);
         node.journal.append.publish(&mut gauge);
-        node.journal.apply.publish("apply", &mut gauge);
+        node.journal.apply.publish("replay", &mut gauge);
         gauge("journal_mixed_receipts_total", node.journal.mixed_receipts);
         gauge(
             "journal_queued_receipt_merges_total",
@@ -280,6 +350,14 @@ impl Snapshot {
         gauge(
             "journal_standalone_receipt_batches_total",
             node.journal.standalone_receipt_batches,
+        );
+        gauge(
+            "journal_overlapping_commits_total",
+            node.journal.overlapping_commits,
+        );
+        gauge(
+            "journal_previous_tail_completions_total",
+            node.journal.previous_tail_completions,
         );
         gauge("channel_batches_total", node.journal.channel_batches);
         gauge(
@@ -336,6 +414,26 @@ impl Snapshot {
         gauge(
             "inflight_reads",
             node.reads.values().map(|v| v.len() as u64).sum(),
+        );
+        gauge(
+            "wal_index_charged_bytes",
+            node.index_guard
+                .retained
+                .saturating_mul(pressure::INDEX_CHARGE),
+        );
+        gauge(
+            "wal_index_admission_bytes",
+            node.index_guard
+                .capacity
+                .saturating_mul(pressure::INDEX_CHARGE),
+        );
+        gauge(
+            "wal_index_warning",
+            u64::from(node.index_guard.band.warning),
+        );
+        gauge(
+            "wal_index_throttled",
+            u64::from(node.index_guard.band.paused),
         );
         gauge("disk_free_bytes", node.disk_guard.free.unwrap_or(0));
         gauge("disk_probe_ok", u64::from(node.disk_guard.free.is_some()));

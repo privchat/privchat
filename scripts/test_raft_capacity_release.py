@@ -1,0 +1,58 @@
+import json
+import unittest
+
+from raft_capacity_release import burst, short
+from raft_recovery_release import PREFIX
+
+
+def scenario(groups, *lines):
+    return ["isolated test release", *lines, "PASS drained rss_KiB [1]",
+            PREFIX + json.dumps([1] * groups), "PASS raft verified"]
+
+
+def capacity():
+    return (scenario(2, "responses 10000 elapsed_s 1",
+                     *[s for n in range(1, 4) for s in ("connected 10000 ramp_s 1", f"cycle {n} drained")])
+            + scenario(2, *(json.dumps(dict(worker=w, round=r, p99_ms=1200))
+                            for w in range(4) for r in range(1, 11)),
+                       *(f"group 1000 verified receiver rows 8000 p50/p95/p99_ms 20 30 99 worker {w}"
+                         for w in range(4)))
+            + scenario(2, "peak=2048 responses 2048 closed 152 timed_out 0",
+                       "fixed relay retained during interruption and registration recovery")
+            + ["Raft capacity failures 0/3"])
+
+
+class Capacity(unittest.TestCase):
+    def test_worker_and_batch_are_distinct(self):
+        self.assertEqual(short(capacity(), "test"),
+                         dict(worker_p99_ms=[99]*4, worst_batch_p99_ms=1200))
+        for prefix in ("cycle 3 ", "group 1000 ", "fixed relay", PREFIX, "PASS raft"):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                short([s for s in capacity() if not s.startswith(prefix)], "test")
+
+    def test_repeated_and_slow(self):
+        lines = capacity()
+        i = next(i for i, s in enumerate(lines) if s.startswith("{"))
+        lines[i] = lines[i+1]
+        with self.assertRaises(ValueError):
+            short(lines, "test")
+        with self.assertRaises(ValueError):
+            short([s.replace("99 worker 2", "1000 worker 2") for s in capacity()], "test")
+
+    def test_burst_checks_every_run(self):
+        lines = []
+        for r in range(1, 4):
+            for g in (1, 4):
+                lines.extend([f"Raft burst round {r}/3 groups={g}", "isolated test release",
+                              "unaffected senders finished within 12s 3 actual_hold_s 12",
+                              "400 submits incl. PTS fetch, p50/p95/p99/max ms 1 2 3 4",
+                              "verified 400 durable IDs, PTS and dispatch rows",
+                              f"verified WAL phases before voter groups {3*g}",
+                              f"verified WAL phases after voter groups {3*g}",
+                              "two consecutive idle samples on 3 processes",
+                              PREFIX + json.dumps([2]*g), "PASS"])
+        lines.append("Raft burst failures 0/6")
+        self.assertEqual(len(burst(lines, "test")), 6)
+        for index in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                burst(lines[:index] + lines[index+1:], "test")
