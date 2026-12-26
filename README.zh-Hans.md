@@ -84,7 +84,7 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 
 **提交与恢复**。Msg 负责权限、幂等、排序和投递。Raft 模式中，每票使用独占的原生 WAL。纳入 Raft 的写入由多数派持久提交、Leader 顺序应用后确认，PostgreSQL 可异步追平。失去多数派时停止提交。协调者切换时连接会中断，新协调者完成任期确认、取得数据库单写锁并追平后才接入。SDK 重新认证，沿用原幂等键重试结果未知的写入，并按 PTS 补差。
 
-**部署入口**。先按下方快速开始准备同级源码、编译库和运行库。安装 `protoc` 后，在设置好构建用 `DATABASE_URL` 的环境中运行 `cargo build --release --workspace`。迁移仍由 `privchat migrate` 执行。
+**部署入口**。先按下方快速开始准备同级源码、编译库和运行库。业务协议用 `flatc` 生成，Raft 直接编译[仓库内的 Rust 类型](vendor/raft-proto/README.md)。在设置好构建用 `DATABASE_URL` 的环境中运行 `cargo build --release --workspace`。迁移仍由 `privchat migrate` 执行。
 
 1. [拆分部署](docs/GATE_MSG.md)使用 [Gate 配置样例](gate.example.toml)。Msg 设置 `PRIVCHAT_MSG_BIND` 和 `PRIVCHAT_GATE_KEYS`，各 Gate 只接收自己的 `PRIVCHAT_GATE_SECRET`。配置多个种子和对应指纹，可选 `discovery_dir` 保存发现地址。验证注册后再切流。
 2. [单区域 Raft 手册](docs/REGIONAL_RAFT.md)配合 [Raft 样例](raft.example.toml)说明 `PRIVCHAT_RAFT_CONFIG`、`PRIVCHAT_RAFT_KEYS`、在线换票、快照、归档和恢复。仅全新集群首次初始化使用 `PRIVCHAT_RAFT_BOOTSTRAP=1`。禁止直接在已有生产库试启，绑定后的库不能直接退回普通模式。不要用 Redis multi 模式代替 Raft。

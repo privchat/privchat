@@ -13,6 +13,7 @@ fn checkpoint_default() -> u64 {
     8192
 }
 mod net;
+mod wire;
 mod pressure;
 mod projection;
 #[cfg(test)]
@@ -1346,7 +1347,7 @@ impl Node {
     // transport. A subsequent connection failure cannot prove this.
     fn enqueue(&self, m: &Message) -> Result<bool> {
         let class = net::lane(m);
-        let len = m.encoded_len() + usize::from(self.config.groups > 1);
+        let len = wire::len(m) + usize::from(self.config.groups > 1);
         ensure!(len <= FRAME_LIMIT, "oversized raft transfer");
         let links = self.outbound.get(&m.to).context("invalid voter route")?;
         let Some(permit) = self
@@ -1359,7 +1360,8 @@ impl Node {
         if self.config.groups > 1 {
             data.push(self.config.group as u8);
         }
-        m.encode(&mut data)?;
+        wire::encode(m, &mut data)?;
+        debug_assert_eq!(len, data.len());
         Ok(links[class].try_send((Bytes::from(data), permit)).is_ok())
     }
 
@@ -2315,7 +2317,7 @@ mod tests {
                 return Ok(());
             };
             let header = usize::from(nodes[0].config.groups > 1);
-            let msg = Message::decode(&buf[header..])?;
+            let msg = wire::decode(&buf[header..])?;
             if isolated && msg.to == 1 {
                 continue;
             }
@@ -2341,7 +2343,7 @@ mod tests {
             // to this voter remains. Group zero leads locally, one remotely.
             let reply = loop {
                 let (buf, _) = wire.try_recv()?;
-                let msg = Message::decode(&buf[1..])?;
+                let msg = wire::decode(&buf[1..])?;
                 if msg.to == 1
                     && matches!(
                         msg.get_msg_type(),
@@ -2605,7 +2607,7 @@ mod tests {
                 drop(qa.recv().await.context("neighbor never replicated")?);
                 let mut ack = None;
                 while let Some((buf, _)) = qb.recv().await {
-                    let msg = Message::decode(&buf[1..])?;
+                    let msg = wire::decode(&buf[1..])?;
                     if msg.get_msg_type() == MessageType::MsgAppend && msg.to == 2 {
                         b[0].raw.step(msg)?;
                         b[0].drive()?;
@@ -2699,7 +2701,7 @@ mod tests {
             let reply = timeout(Duration::from_secs(1), qb.recv()).await;
             drop(lock);
             let (buf, _) = reply?.context("no heartbeat response")?;
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             assert_eq!(msg.get_msg_type(), MessageType::MsgHeartbeatResponse);
             assert_eq!(msg.context, [42]);
             Ok::<_, anyhow::Error>(())
@@ -2736,7 +2738,7 @@ mod tests {
         nodes[1].drive()?;
         let mut append = None;
         while let Ok((buf, _)) = wire.try_recv() {
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             if msg.to == 1 && msg.get_msg_type() == MessageType::MsgAppend {
                 append = Some(msg);
             }
@@ -2823,7 +2825,7 @@ mod tests {
         b[1].drive()?;
         let mut append = None;
         while let Ok((buf, _)) = qb.try_recv() {
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             if msg.to == 1 && msg.get_msg_type() == MessageType::MsgAppend {
                 append = Some(msg);
             }
@@ -2837,7 +2839,7 @@ mod tests {
             let result = timeout(Duration::from_secs(2), async {
                 drop(qa.recv().await.context("neighbor stopped")?);
                 let (buf, _) = qb.recv().await.context("no follower receipt")?;
-                let ack = Message::decode(&buf[1..])?;
+                let ack = wire::decode(&buf[1..])?;
                 assert_eq!(ack.get_msg_type(), MessageType::MsgAppendResponse);
                 assert_eq!(ack.index, 2);
                 assert_eq!(*applied.borrow(), 1);
@@ -2845,7 +2847,7 @@ mod tests {
                 b[0].drive()?;
                 let mut commit = None;
                 while let Ok((buf, _)) = qb.try_recv() {
-                    let msg = Message::decode(&buf[1..])?;
+                    let msg = wire::decode(&buf[1..])?;
                     if msg.to == 1
                         && msg.get_msg_type() == MessageType::MsgAppend
                         && msg.commit == 2
@@ -2902,7 +2904,7 @@ mod tests {
         b[1].drive()?;
         let mut append = None;
         while let Ok((buf, _)) = qb.try_recv() {
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             if msg.to == 1 && msg.get_msg_type() == MessageType::MsgAppend {
                 append = Some(msg);
             }
@@ -2913,11 +2915,11 @@ mod tests {
             b[0].drive()?;
             assert_eq!(b[0].raw.store().applied, 1);
             let (buf, _) = qb.try_recv()?;
-            b[1].raw.step(Message::decode(&buf[1..])?)?;
+            b[1].raw.step(wire::decode(&buf[1..])?)?;
             b[1].drive()?;
             let mut commit = None;
             while let Ok((buf, _)) = qb.try_recv() {
-                let msg = Message::decode(&buf[1..])?;
+                let msg = wire::decode(&buf[1..])?;
                 if msg.to == 1 && msg.get_msg_type() == MessageType::MsgAppend && msg.commit == 2 {
                     commit = Some(msg);
                 }
@@ -2944,7 +2946,7 @@ mod tests {
             // cannot finish its own durable append while the lock is held.
             let (buf, _) = qa.recv().await.context("leader stopped")?;
             assert_eq!(
-                Message::decode(&buf[1..])?.get_msg_type(),
+                wire::decode(&buf[1..])?.get_msg_type(),
                 MessageType::MsgAppend
             );
             let mut probe = Message {
@@ -2963,7 +2965,7 @@ mod tests {
             let (buf, _) = timeout(Duration::from_secs(2), qb.recv())
                 .await?
                 .context("missing quorum heartbeat response")?;
-            let reply = Message::decode(&buf[1..])?;
+            let reply = wire::decode(&buf[1..])?;
             assert_eq!(reply.get_msg_type(), MessageType::MsgHeartbeatResponse);
             assert_eq!(reply.context, vec![42]);
             let permit = budget
@@ -2973,7 +2975,7 @@ mod tests {
             let response = timeout(Duration::from_secs(2), qb.recv()).await;
             drop(lock);
             let (buf, _) = response?.context("follower stopped")?;
-            let receipt = Message::decode(&buf[1..])?;
+            let receipt = wire::decode(&buf[1..])?;
             assert_eq!(receipt.get_msg_type(), MessageType::MsgAppendResponse);
             assert!(!receipt.reject);
             assert_eq!((receipt.from, receipt.to, receipt.index), (1, 2, 2));
@@ -3014,7 +3016,7 @@ mod tests {
         a[0].raw.propose(vec![], vec![])?;
         a[0].drive()?;
         while let Ok((buf, _)) = qa.try_recv() {
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             if msg.to == 2 {
                 a[1].raw.step(msg)?;
             }
@@ -3033,7 +3035,7 @@ mod tests {
         let (tx, mut ack) = oneshot::channel();
         b[0].forward_batch(msg, vec![tx])?;
         let (buf, _) = qb.try_recv()?;
-        let forwarded = Message::decode(&buf[1..])?;
+        let forwarded = wire::decode(&buf[1..])?;
         let (send, mut inbox) = net::inbox();
         let budget = net::Limits::new(2, None::<std::iter::Empty<u64>>);
         let permit = budget
@@ -3063,7 +3065,7 @@ mod tests {
                 let (buf, _) = timeout(Duration::from_secs(2), qb.recv())
                     .await?
                     .context("missing quorum probe")?;
-                let heartbeat = Message::decode(&buf[1..])?;
+                let heartbeat = wire::decode(&buf[1..])?;
                 assert_eq!(heartbeat.get_msg_type(), MessageType::MsgHeartbeat);
                 assert_eq!(heartbeat.context, key);
                 targets.push(heartbeat.to);
@@ -3074,7 +3076,7 @@ mod tests {
             let result = timeout(Duration::from_secs(2), qb.recv()).await;
             drop(lock);
             let (buf, _) = result?.context("missing replication")?;
-            let replication = Message::decode(&buf[1..])?;
+            let replication = wire::decode(&buf[1..])?;
             assert_eq!(replication.get_msg_type(), MessageType::MsgAppend);
             assert_eq!(replication.entries[0].index, base + 1);
             Ok::<_, anyhow::Error>(())
@@ -3127,7 +3129,7 @@ mod tests {
                 let mut peer = follower.context("missing follower")?;
                 drop(wires[0].recv().await.context("no deferred replication")?);
                 while let Some((data, _)) = wires[4].recv().await {
-                    let msg = Message::decode(&data[1..])?;
+                    let msg = wire::decode(&data[1..])?;
                     if msg.to == 2 && msg.get_msg_type() == MessageType::MsgAppend {
                         peer.raw.step(msg)?;
                         peer.drive()?;
@@ -3174,7 +3176,7 @@ mod tests {
             // resulting commit-only Ready pending for the joint round.
             while voters[0].raw.raft.raft_log.committed < 2 {
                 let (buf, _) = wire.try_recv()?;
-                let msg = Message::decode(&buf[1..])?;
+                let msg = wire::decode(&buf[1..])?;
                 let peer = &mut voters[msg.to as usize - 1];
                 peer.raw.step(msg)?;
                 if peer.config.node_id != 1 {
@@ -3255,7 +3257,7 @@ mod tests {
                         n.drive()?;
                     }
                     let (frame, _permit) = queue.try_recv()?;
-                    let m = Message::decode(&frame[1..])?;
+                    let m = wire::decode(&frame[1..])?;
                     let target = &mut nodes[m.to as usize - 1];
                     if m.get_msg_type() == MessageType::MsgPropose {
                         target.receive_shard(m, owner)?;
@@ -3425,7 +3427,7 @@ mod tests {
             first.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        nodes[1].receive_shard(Message::decode(&payload[1..])?, owner)?;
+        nodes[1].receive_shard(wire::decode(&payload[1..])?, owner)?;
         pump(&mut nodes, &mut queue, false)?;
         assert_eq!(first.try_recv()??, before + 1);
         assert!(nodes[0].forward.pending.is_empty());
@@ -3643,7 +3645,7 @@ mod tests {
         assert_eq!(nodes[0].raw.store().last_index()?, base + 2);
         while nodes[0].raw.store().applied == base {
             let (data, _) = queue.try_recv()?;
-            let msg = Message::decode(&data[1..])?;
+            let msg = wire::decode(&data[1..])?;
             if msg.to == 2 {
                 assert_eq!(msg.entries.len(), 1);
                 assert_eq!(msg.entries[0].data, first);
@@ -3830,7 +3832,7 @@ mod tests {
         assert_eq!(nodes[0].raw.store().last_index()?, base);
         assert_eq!(nodes[0].forward.pending.len(), 1);
         let (buf, _) = queue.try_recv()?;
-        let msg = Message::decode(&buf[1..])?;
+        let msg = wire::decode(&buf[1..])?;
         assert_eq!(msg.entries.len(), 1);
         nodes[1].receive_shard(msg, owner)?;
         pump(&mut nodes, &mut queue, false)?;
@@ -3840,7 +3842,7 @@ mod tests {
         let (next, mut next_ack) = proposal()?;
         nodes[0].calls(vec![next], root.path(), base + 1)?;
         let (buf, _) = queue.try_recv()?;
-        nodes[1].receive_shard(Message::decode(&buf[1..])?, owner)?;
+        nodes[1].receive_shard(wire::decode(&buf[1..])?, owner)?;
         pump(&mut nodes, &mut queue, false)?;
         assert_eq!(next_ack.try_recv()??, base + 2);
         Ok(())
@@ -3869,11 +3871,11 @@ mod tests {
         let (b, mut second) = oneshot::channel();
         nodes[0].forward_batch(proposal.clone(), vec![a, b])?;
         let (buf, _) = queue.try_recv()?;
-        let request = Message::decode(&buf[1..])?;
+        let request = wire::decode(&buf[1..])?;
         nodes[1].lag.band.paused = true;
         nodes[1].receive_shard(request.clone(), owner)?;
         let (buf, _) = queue.try_recv()?;
-        let refusal = Message::decode(&buf[1..])?;
+        let refusal = wire::decode(&buf[1..])?;
         assert!(refusal.reject);
         let mut wrong_peer = refusal.clone();
         wrong_peer.from = 3;
@@ -3905,7 +3907,7 @@ mod tests {
         assert_eq!(nodes[0].forward.pending.len(), 2);
         assert_eq!(nodes[0].forward.refusals, 2);
         let (buf, _) = queue.try_recv()?;
-        let retry = Message::decode(&buf[1..])?;
+        let retry = wire::decode(&buf[1..])?;
         nodes[1].receive_shard(retry.clone(), owner)?;
         // Even pressure arriving after a successful append cannot turn
         // the duplicate into a definitive negative receipt.
@@ -3952,7 +3954,7 @@ mod tests {
         // state of each voter, before any of them learn the new commit index.
         for _ in 0..2 {
             let (buf, _) = queue.try_recv()?;
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             assert_eq!(msg.get_msg_type(), MessageType::MsgAppend);
             let n = &mut nodes[msg.to as usize - 1];
             n.raw.step(msg)?;
@@ -4028,7 +4030,7 @@ mod tests {
         // Deliver durable follower receipts, but stop before the leader drives Ready.
         for _ in 0..32 {
             let (buf, _) = queue.try_recv()?;
-            let msg = Message::decode(&buf[1..])?;
+            let msg = wire::decode(&buf[1..])?;
             let n = &mut nodes[msg.to as usize - 1];
             n.raw.step(msg)?;
             if n.raw.raft.id != 1 {
@@ -4071,7 +4073,7 @@ mod tests {
         proposal.set_msg_type(MessageType::MsgPropose);
         nodes[0].forward_batch(proposal, vec![reply])?;
         let (buf, _) = queue.try_recv()?;
-        let msg = Message::decode(&buf[1..])?;
+        let msg = wire::decode(&buf[1..])?;
         nodes[1].receive_shard(msg.clone(), owner)?;
         nodes[1].receive_shard(msg.clone(), owner)?;
         pump(&mut nodes, &mut queue, true)?;

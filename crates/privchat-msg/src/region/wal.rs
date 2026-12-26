@@ -9,6 +9,65 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+// Rebuilding the offset index only needs the two coordinates. Validate the
+// same field types as Entry::decode, but skip data and context in place.
+fn entry_coordinates(mut data: &[u8]) -> Result<(u64, u64)> {
+    use prost::encoding::{check_wire_type, decode_key, decode_varint, skip_field, WireType};
+    let (mut index, mut term) = (0, 0);
+    while !data.is_empty() {
+        let (tag, wire) = decode_key(&mut data)?;
+        match tag {
+            2 | 3 => {
+                check_wire_type(WireType::Varint, wire)?;
+                let value = decode_varint(&mut data)?;
+                if tag == 2 {
+                    term = value;
+                } else {
+                    index = value;
+                }
+            }
+            _ => {
+                match tag {
+                    1 | 5 => check_wire_type(WireType::Varint, wire)?,
+                    4 | 6 => check_wire_type(WireType::LengthDelimited, wire)?,
+                    _ => {}
+                }
+                skip_field(wire, tag, &mut data, Default::default())?;
+            }
+        }
+    }
+    Ok((index, term))
+}
+
+#[test]
+fn index_scan_matches_full_entry_decoder() {
+    let entry = Entry {
+        index: u64::MAX,
+        term: 10344,
+        data: vec![7; 256],
+        context: vec![3; 18],
+        sync_log: true,
+        ..Default::default()
+    };
+    let raw = entry.encode_to_vec();
+    for end in 0..=raw.len() {
+        let bytes = &raw[..end];
+        assert_eq!(
+            entry_coordinates(bytes).ok(),
+            Entry::decode(bytes).ok().map(|e| (e.index, e.term))
+        );
+    }
+    for tag in 1..=7 {
+        for wire in 0..=7 {
+            let bytes = [(tag << 3) | wire, 0];
+            assert_eq!(
+                entry_coordinates(&bytes).ok(),
+                Entry::decode(&bytes[..]).ok().map(|e| (e.index, e.term))
+            );
+        }
+    }
+}
+
 // The child exits without running destructors. Only the test thread
 // performing the replacement can arm the fault, never a production voter.
 #[cfg(test)]
@@ -369,13 +428,13 @@ impl Wal {
                     (rows.len() as u64) < index_slots,
                     "WAL batch exceeds pressure.wal_index_bytes"
                 );
-                let e = Entry::decode(data.as_slice())?;
+                let (index, term) = entry_coordinates(&data)?;
                 rows.push((
-                    e.index,
+                    index,
                     Location {
                         offset,
                         len,
-                        term: e.term,
+                        term,
                         digest: Sha256::digest(&data).into(),
                         total: 0,
                     },

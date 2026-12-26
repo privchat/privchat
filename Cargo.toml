@@ -147,3 +147,7 @@ tempfile = "3"
 [[example]]
 name = "capacity_ping"
 path = "examples/capacity_ping.rs"
+
+# Compile the pinned Raft wire types directly, without a schema compiler.
+[patch.crates-io]
+raft-proto = { path = "vendor/raft-proto" }

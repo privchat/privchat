@@ -2,13 +2,12 @@ use super::{Budget, Config, Permit};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use msgtrans::*;
-use prost::Message as _;
 use raft::prelude::{Message, MessageType::*};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::mpsc::{self, Sender};
 
 // Separate TCP connections prevent a snapshot or a slow AppendEntries
-// stream from occupying the heartbeat queue. The wire format is unchanged.
+// stream from occupying the heartbeat queue.
 pub(super) const CONTROL: usize = 0;
 pub(super) const LOG: usize = 1;
 pub(super) const SNAPSHOT: usize = 2;
@@ -97,7 +96,7 @@ pub(super) fn lane(m: &Message) -> usize {
         MsgSnapshot => SNAPSHOT,
         MsgAppend => LOG,
         MsgPropose if !m.entries.is_empty() => LOG,
-        _ if m.encoded_len() > 64 * 1024 => LOG,
+        _ if super::wire::len(m) > 64 * 1024 => LOG,
         _ => CONTROL,
     }
 }
@@ -404,7 +403,7 @@ impl SessionHandler for Listener {
         } else {
             0
         };
-        let Ok(m) = Message::decode(data) else {
+        let Ok(m) = super::wire::decode(data) else {
             return;
         };
         if m.to != self.id

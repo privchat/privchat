@@ -4,7 +4,7 @@
 
 ## 构建
 
-从同级目录检出 privchat、privchat-protocol 和 msgtrans。必须使用包含 ConnectionInfo 来源信息、before_tls 和 on_upgrade 的配套 msgtrans 代码。Cargo.toml 使用相邻源码路径。编译 privchat-msg 需要 protoc，支持用 PROTOC 指定路径。以下命令在 privchat 目录执行。
+从同级目录检出 privchat、privchat-protocol 和 msgtrans。必须使用包含 ConnectionInfo 来源信息、before_tls 和 on_upgrade 的配套 msgtrans 代码。Cargo.toml 使用相邻源码路径。业务协议依赖 flatc 25.12.19。Raft 直接编译仓库内的 Rust 类型。以下命令在 privchat 目录执行。
 
 ```sh
 cargo build --release --workspace
