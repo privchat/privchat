@@ -872,10 +872,22 @@ impl PgMessageRepository {
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
     ) -> crate::error::Result<AtomicMessageCommitResult> {
+        self.propose_one_while(r, fence, || true).await
+    }
+
+    async fn propose_one_while(
+        &self,
+        r: AtomicMessageCommitRequest,
+        fence: Option<DeviceFence<'_>>,
+        still_waiting: impl Fn() -> bool + Send,
+    ) -> crate::error::Result<AtomicMessageCommitResult> {
         mark(Stage::Registry);
         let (_guards, prefix) = message_order(r.message.channel_id, std::iter::once(&r)).await.map_err(|_| {
             crate::error::ServerError::ServiceUnavailable("message order unavailable before proposal".into())
         })?;
+        if !still_waiting() {
+            return Err(channel_batch::busy());
+        }
         let m = &r.message;
         let local = m.local_message_id.unwrap_or_default();
         let duplicate = match (&r.dedup_key, &r.client_registry_claim) {
@@ -908,6 +920,11 @@ impl PgMessageRepository {
         let keyed = r.dedup_key.is_some() || (r.client_registry_claim.is_some() && local!=0);
         let tx = self.pool().begin().await.map_err(failure)?;
         let (tx,image,result) = Self::prepare_message(tx,r,fence,0,prefix).await?;
+        // The channel worker outlives its callers. Only cancel before
+        // handing off to Raft. An admitted write must resolve normally.
+        if !still_waiting() {
+            return Err(channel_batch::busy());
+        }
         image.submit().await.map_err(|e| message_proposal_failure(e, keyed))?;
         mark(Stage::Proposal);
         drop(tx);

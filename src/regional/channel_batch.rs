@@ -111,7 +111,7 @@ impl Drop for Owner {
         }
     }
 }
-fn busy() -> ServerError {
+pub(super) fn busy() -> ServerError {
     ServerError::ServiceUnavailable(
         "channel queue unavailable; retry with original client key".into(),
     )
@@ -215,7 +215,9 @@ impl PgMessageRepository {
                         let _ = job.answer.send(Err(failed.take().unwrap().1));
                     } else if !job.expired() {
                         let result = self
-                            .propose_one(job.request.clone(), Some(job.fence()))
+                            .propose_one_while(job.request.clone(), Some(job.fence()), || {
+                                !job.expired()
+                            })
                             .await;
                         let _ = job.answer.send(result);
                     }
@@ -242,6 +244,9 @@ impl PgMessageRepository {
             Ok(g) => g,
             Err(e) => return Attempt::Sent(Err(e)),
         };
+        if jobs.iter().any(Pending::expired) {
+            return Attempt::Serial(None);
+        }
         for (i, job) in jobs.iter().enumerate() {
             let m = &job.request.message;
             match self
@@ -291,6 +296,11 @@ impl PgMessageRepository {
             }
             rows.push(result);
             bytes.push(data);
+        }
+        // Never remove a prepared prefix and reuse its successor's PTS.
+        // Serial fallback skips cancelled jobs and prepares fresh offsets.
+        if jobs.iter().any(Pending::expired) {
+            return Attempt::Serial(None);
         }
         let Some(authority) = ACTIVE.get() else {
             return Attempt::Sent(Err(anyhow::anyhow!("authority missing")));
@@ -376,6 +386,46 @@ mod tests {
                 }),
             }
         };
+        // Block the pair on the only PG connection, then cancel its first
+        // caller. The surviving request cannot inherit the second offset.
+        {
+            let queued = |id| {
+                let (answer, rx) = oneshot::channel();
+                (
+                    Pending {
+                        request: request(id, id),
+                        version: 1,
+                        answer,
+                        since: Instant::now(),
+                        _permit: SLOTS.try_acquire().unwrap(),
+                    },
+                    rx,
+                )
+            };
+            let (a, first_rx) = queued(80);
+            let (b, _second_rx) = queued(81);
+            let jobs = [a, b];
+            let connection = pool.acquire().await?;
+            let mut pair = std::pin::pin!(repo.try_channel_batch(&jobs));
+            assert!(futures::poll!(&mut pair).is_pending());
+            drop(first_rx);
+            drop(connection);
+            assert!(matches!(pair.await, Attempt::Serial(None)));
+            assert!(jobs[0].expired());
+            assert!(!jobs[1].expired());
+        }
+
+        // Model cancellation while preparing a queued singleton. A missing
+        // guard would try to submit without an installed Raft authority.
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let cancelled = repo
+            .propose_one_while(request(100, 70), fence(), || {
+                polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+            })
+            .await;
+        assert!(matches!(cancelled, Err(ServerError::ServiceUnavailable(_))));
+        assert_eq!(polls.into_inner(), 2);
+
         let (tx, first, _) = PgMessageRepository::prepare_message(
             pool.begin().await?,
             request(101, 71),
