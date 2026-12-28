@@ -364,7 +364,7 @@ class CapacityOutcomes(unittest.TestCase):
 
     def test_barrier_samples_are_group_and_stage_specific(self):
         with tempfile.TemporaryDirectory() as directory:
-            fixture = Mock(tmp=Path(directory), leader=2)
+            fixture = Mock(tmp=Path(directory), leader=2, voter_ids=range(1, 6))
             fixture.args.leader = 2
             metrics = fixture.tmp / "metrics"
             metrics.mkdir()
@@ -384,8 +384,12 @@ class CapacityOutcomes(unittest.TestCase):
                 'privchat_raft_journal_full_slow_total{node="3",group="0"} 9\n'
                 'privchat_raft_journal_apply_max_microseconds{node="3",group="1"} 123456\n'
             )
+            (metrics / "privchat_raft.fixture.local.5.prom").write_text(
+                'privchat_raft_journal_full_slow_total{node="5",group="1"} 17\n'
+            )
             snapshot = Capacity.raft_sample(fixture)
             self.assertEqual(snapshot["journal_voters"], {
+                "5": {"1": {"full_slow_total": 17}},
                 "3": {"0": {"full_slow_total": 9}, "1": {"apply_max_microseconds": 123456}}
             })
             groups = snapshot["groups"]
@@ -396,7 +400,7 @@ class CapacityOutcomes(unittest.TestCase):
     def test_native_wal_soak_requires_every_voter_and_balanced_phase_counts(self):
         from gate_soak_status import check_native_wal
         with tempfile.TemporaryDirectory() as directory:
-            fixture = Mock(tmp=Path(directory), leader=2)
+            fixture = Mock(tmp=Path(directory), leader=2, voter_ids=range(1, 4))
             root = fixture.tmp / "metrics"
             root.mkdir()
             rows = dict(wal_index_charged_bytes=2048, wal_index_admission_bytes=8192,

@@ -29,7 +29,7 @@ class SoakStatus(unittest.TestCase):
                 'privchat_raft_snapshot_timeouts_total{node="1",group="0"} 4\n'
                 'privchat_raft_shard_queue_refusals_total{node="1",group="1"} 7\n'
             )
-            sample = Capacity.raft_sample(SimpleNamespace(tmp=root, leader=1))
+            sample = Capacity.raft_sample(SimpleNamespace(tmp=root, leader=1, voter_ids=range(1, 4)))
             self.assertEqual(sample["transport_available_bytes"], {
                 "send": {"snapshot": 0, "control": 8100}, "receive": {"log": 4200}})
             self.assertEqual(sample["groups"]["1"]["shard_queue_refusals_total"], 7)

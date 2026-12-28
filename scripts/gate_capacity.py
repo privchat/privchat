@@ -94,6 +94,7 @@ class Capacity:
         self.tmp, self.sdk, self.env, self.children = tmp, sdk, env, children
         self.targets, self.link, self.url = targets, link, url
         self.raft=bool(voters)
+        self.voter_ids = sorted(voters or {})
         self.audit=audit
         self.leader=leader
         self.monitored=list(children)
@@ -151,7 +152,7 @@ class Capacity:
         # Every voter matters to majority latency. Keep the leader and peers
         # separate: a single slow follower may be outside the committing pair.
         flushes={}
-        for voter in (1,2,3):
+        for voter in self.voter_ids:
             source=self.tmp/"metrics"/f"privchat_raft.fixture.local.{voter}.prom"
             if not source.exists(): continue
             for kind,key,group,n in re.findall(

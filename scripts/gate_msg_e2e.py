@@ -25,6 +25,8 @@ parser.add_argument("--group-rounds",type=int,help="consecutive batches of 100 m
 parser.add_argument("--accounts-binary",type=Path,help="local SDK accounts executable for group and soak comparisons")
 parser.add_argument("--seconds", type=int, default=86400)
 parser.add_argument("--single-seed", action="store_true", help="bootstrap Gates only from the initial Raft coordinator")
+parser.add_argument("--raft-voters", type=int, choices=(3, 5), default=3)
+parser.add_argument("--fail-two", action="store_true", help="lose two of five voters during an isolated SDK test")
 parser.add_argument("--raft-groups",type=int,choices=[1,2,4,8,16],default=1)
 parser.add_argument("--spread-burst", action="store_true", help="require four distinct initial Raft groups for the four SDK senders")
 parser.add_argument("--pg-outage",action="store_true",help="crash and restart isolated PostgreSQL after checkpoint during archive stall")
@@ -66,6 +68,19 @@ elif args.partition_fixture and (not args.membership_client or args.raft_groups!
 if args.archive_restore and args.acceptance!="migrate": parser.error("archive restore requires --acceptance migrate")
 if args.replace_leader: args.replace_voter=True
 if args.raft_release or args.raft_groups>1 or args.replace_voter: args.raft = True
+if args.fail_two or args.raft_voters == 5:
+    if (args.raft_voters != 5 or not args.raft_release or args.raft_groups != 2
+            or args.mode != "multi" or args.transport != "tcp"
+            or args.capacity != (None if args.fail_two else "group")
+            or args.acceptance or args.restart or args.restart_all or args.quorum_loss or args.proxy
+            or args.membership_client or args.replace_voter or args.reconnect_gates or args.pg_failover
+            or args.shard_failover or args.partition_fixture or args.db_tests or args.cursor_fence
+            or args.follower_ingress or args.routed_ingress or args.live_topology or args.pool
+            or args.projector_exit or args.rolling_journal or args.accounts_binary):
+        parser.error("five voters require isolated multi TCP --raft-release --raft-groups 2 with --fail-two or --capacity group")
+    if args.fail_two:
+        args.phases = "phase1,phase2,phase3"
+    print("Raft initial voters", args.raft_voters, flush=True)
 if args.rolling_journal and (not __debug__ or args.mode!="multi" or args.transport!="tcp"
         or not args.raft_release or args.raft_groups!=4 or args.pg_failover or args.restart or args.restart_all
         or args.quorum_loss or args.membership_client or args.capacity or args.acceptance or args.shard_failover
@@ -468,7 +483,7 @@ with ExitStack() as stack:
                          {**db,"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
         seeds = [f"{host}:{msg}"]
         if args.raft:
-            seeds += [f"{host}:{port()}" for _ in range(2)]
+            seeds += [f"{host}:{port()}" for _ in range(args.raft_voters - 1)]
             peers = [dict(id=i+1, region="local", msg=seed, addr=f"{host}:{port()}", pin=pin)
                      for i,seed in enumerate(seeds)]
             if args.replace_voter:
@@ -524,7 +539,7 @@ with ExitStack() as stack:
                      "PRIVCHAT_RAFT_BOOTSTRAP":str(int(initial))})
             def start_msg():
                 if not voters:
-                    for i in range(1,4): launch(i)
+                    for i in range(1, args.raft_voters + 1): launch(i)
                 dead = [i for i,v in voters.items() if v.poll() is not None]
                 for _ in range(300):
                     for i,v in voters.items():
@@ -1365,6 +1380,47 @@ with ExitStack() as stack:
         raise RuntimeError(output[-1600:])
     if args.mode=="multi" and args.transport!="quic":
         assert len(set(hits))==2, "both gates must accept clients"
+    if args.fail_two:
+        from gate_msg_acceptance import until
+        verify_voters()
+        commits = "SELECT id,channel_id,pts,server_msg_id,md5(content::text) FROM privchat_commit_log ORDER BY id"
+        original = sql(commits).splitlines()
+        assert original and len(voters) == 5
+        marks = {node: (tmp / (node + ".log")).stat().st_size for node in keys}
+        old = args.leader
+        lost = [old, next(i for i in voters if i != old)]
+        for i in lost:
+            voters[i].kill()
+        for i in lost:
+            assert voters[i].wait(timeout=10) == -signal.SIGKILL
+        remaining = sorted(set(voters) - set(lost))
+        def elected():
+            assert all(voters[i].poll() is None for i in remaining)
+            return next((i for i in remaining if up(int(seeds[i-1].split(":")[1]))), None)
+        args.leader = until(elected, 45)
+        server = children[0] = voters[args.leader]
+        registered = f"registered at {seeds[args.leader-1]}".encode()
+        for i, node in enumerate(keys):
+            wait(children[i+1], node+".log",
+                 lambda: registered in (tmp / (node+".log")).read_bytes()[marks[node]:])
+        assert sql(commits).splitlines() == original
+        hits.clear()
+        again = subprocess.run([sdk], env={**env, **sdk_env}, cwd=tmp, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=240)
+        assert again.returncode == 0 and expected.issubset(again.stdout.decode(errors="replace").splitlines())
+        assert len(set(hits)) == 2 and all(voters[i].poll() is None for i in remaining)
+        def degraded_commits():
+            rows = sql(commits).splitlines()
+            return rows if len(rows) > len(original) else None
+        updated = until(degraded_commits, 20)
+        assert set(original) <= set(updated)
+        print("two voters down", lost, "coordinator", old, "->", args.leader,
+              "commit counts", len(original), len(updated), flush=True)
+        for i in lost:
+            launch(i)
+        verify_voters()
+        assert updated == sql(commits).splitlines()
+        print("five voters recovered with original and degraded writes", flush=True)
     if args.rolling_journal or args.replacement_load:
         from gate_msg_acceptance import until
 

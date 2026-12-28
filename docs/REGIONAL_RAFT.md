@@ -2,6 +2,25 @@
 
 适用于隔离环境的 Phase 3 实验部署。仅 privchat-msg 安装 Raft 运行时。单体与未设置 `PRIVCHAT_RAFT_CONFIG` 的拆分版继续走原来的 PostgreSQL 事务。不要在已有生产库上试启动。首次选主会在库中创建区域绑定，之后普通模式拒绝连接该库。
 
+## 五票双故障验收
+
+在已构建的隔离 Release 上执行。五个 Msg 均为初始投票节点，使用两个 Raft 组、两个直连 Gate 和本地临时 PostgreSQL。仅使用测试工具创建的回环集群。
+
+```bash
+export PRIVCHAT_CAPACITY_BUILD="$profile"
+python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --raft-voters 5 --fail-two
+```
+
+先运行 SDK phase1–3，比较五票应用前缀，再同时强杀协调者和另一票。等存活三票选出新协调者、两个 Gate 在新地址重新注册后检查既有 Commit，重新运行 SDK 并要求两个 Gate 均接受客户端、新增 Commit。最后复用原生 WAL 重启两票，核对两个分片的五票日志和故障期间的 Commit。此用例在两轮 SDK 之间注入故障，不测在途请求中断。
+
+直连容量对照使用相同发布二进制，分别指定 3 或 5 票。选择空闲的专用测试机，多轮交替先后顺序，保留每轮失败与尾延迟。只有五票组负载和双故障用例支持此扩展，三票长测、换票等原有用例保持原配置。
+
+```bash
+for n in 3 5 5 3; do
+  python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --raft-voters "$n" --capacity group --groups 4 --group-rounds 10 || exit 1
+done
+```
+
 ## 启动三副本
 
 1. 准备 Rust 工作区、业务协议编译器 flatc 25.12.19、PostgreSQL 和 Redis。升级到本版前排空写入，统一升级全部投票节点，执行迁移至 `012_regional_refresh.sql`。按 [单区部署](GATE_MSG.md) 完成构建、生成配置和数据库迁移。三台 Msg 使用相同的数据库写入口、Redis、服务配置、Gate 注册表与签发材料。数据库账户首次需有建表权限。数据库主备、对象存储与 Redis 的 HA 由部署方提供。
