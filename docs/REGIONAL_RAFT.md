@@ -92,6 +92,28 @@ Gate 对注册、续租、会话开启与关闭的单次内部收发设置 5 秒
 
 `batch backlog` 汇总四个 SDK 进程在每批校验结束时读取的投影指标。正式测试应有 120 次采样，`fresh_samples` 只统计两个分片均有数据且采样年龄在 −1 至 5 秒的记录。不同进程可能读到同一份指标。每个分片的条数和字节数分别取采样最大值，两者可能来自不同时间。仅当 `backlog_observed=true` 且后续 `stable drain` 两次核验全部通过时，才有积压回落的证据。全零只说明采样时未见积压，不能据此认定已覆盖积压回落。
 
+独立复核持续负载时，在仓库根目录执行以下命令。使用已通过长测的同一个 `profile`，保留失败运行的目录，避免覆盖原始记录。
+
+```bash
+(
+  set -eu
+  out=".artifacts/$profile/sustained"
+  mkdir "$out"
+  shasum -a 256 scripts/raft_sustained_release.py > "$out/script.sha256"
+  bash scripts/raft-phase3.sh verify-inputs "$profile"
+  rc=0
+  python3 scripts/raft_sustained_release.py "$profile" > "$out/load.log" 2>&1 || rc=$?
+  shasum -a 256 -c "$out/script.sha256"
+  bash scripts/raft-phase3.sh verify-inputs "$profile"
+  echo finished "$(date)" status "$rc" > "$out/status"
+  test "$rc" = 0
+  python3 scripts/raft_sustained_audit.py "$profile" > "$out/audit.tmp"
+  mv "$out/audit.tmp" "$out/verified.json"
+)
+```
+
+审计从逐批日志重算峰值，检查每个发送端的批次顺序、接收行数和 P99，核对两份排空样本与三票日志比较位置。若两次采样后又有新提交，最终比较位置会改变，此次运行无法证明同一位置稳定，应核对原始日志。
+
 无已知 Leader 时关闭新连接。Leader 或任期变化会关闭存量中继，SDK 仍需重连。每个入口最多保留 4 × Gate 密钥数 + 16 个连接。透明转发模式下，首字节和连接上游分别限时 3 秒和 2 秒，任一方向无流量或写阻塞达到 30 秒会关闭连接。入口 TCP 可连接不代表业务就绪，以注册成功为准。未配置入口时首次启动仍需直连正在服务的协调者。
 
 认证成功后，租约默认下发本区各节点的 `ingress`（未配置则用 `msg`），包括预配备用节点，当前协调者排在最后。断链时先尝试已发现地址，再补充初始种子。每次连接仍校验证书 pin 和 Gate 身份，发现过程不下发 pin、密钥或共识地址。单个可达种子可支持运行中切主，默认发现列表仅保存在内存，Gate 重启时仅有旧主地址无法保证重新接入。
