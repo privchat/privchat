@@ -1,0 +1,70 @@
+groups:
+  - name: privchat-regional-raft
+    interval: 15s
+    rules:
+      # A successful exporter scrape may be reading a dead Msg's last .prom file.
+      - record: privchat:raft_fresh
+        expr: |
+          (up{job="privchat-raft"} == 1)
+          and on(job, instance, cluster, region, node)
+          (abs(time() - privchat_raft_sample_timestamp_seconds{job="privchat-raft"}) <= 45)
+      - alert: PrivChatRaftSampleUnavailable
+        expr: |
+          up{job="privchat-raft"}
+          unless on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Inspect Msg, clock and textfile collector on voter {{ $labels.node }}'
+      - alert: PrivChatRaftLeaderUnknown
+        expr: |
+          max by(cluster, region, group) (
+            privchat_raft_leader_id{job="privchat-raft"}
+            and on(job, instance, cluster, region, node) privchat:raft_fresh
+          ) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: 'No fresh observer reports a leader for group {{ $labels.group }}'
+      - alert: PrivChatRaftProjectionStalled
+        expr: |
+          (privchat_raft_stall_seconds{job="privchat-raft"} >= 30)
+          and (privchat_raft_pending_entries{job="privchat-raft"} > 0)
+          and on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: 'Check PostgreSQL writer and projection for group {{ $labels.group }}'
+      - alert: PrivChatRaftWritePressure
+        expr: |
+          (
+            (privchat_raft_disk_throttled{job="privchat-raft"} == 1)
+            or (privchat_raft_wal_index_throttled{job="privchat-raft"} == 1)
+            or (privchat_raft_throttled{job="privchat-raft"} == 1)
+            or (privchat_raft_disk_probe_ok{job="privchat-raft"} == 0)
+          ) and on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: 'Check disk, WAL index and projection limits on voter {{ $labels.node }}'
+      # Only the serving coordinator exposes application metrics.
+      - alert: PrivChatCoordinatorMetricsMissing
+        expr: |
+          count by(cluster, region) (up{job="privchat-coordinator"})
+          unless on(cluster, region)
+          (privchat_connection_online_sessions{job="privchat-coordinator"}
+           and on(job, instance, cluster, region) (up{job="privchat-coordinator"} == 1))
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: 'No coordinator session metrics in {{ $labels.region }}'
+      - alert: PrivChatNoOnlineSessions
+        expr: |
+          sum by(cluster, region) (
+            privchat_connection_online_sessions{job="privchat-coordinator",expect_traffic="true"}
+            and on(job, instance, cluster, region) (up{job="privchat-coordinator"} == 1)
+          ) == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: 'No online sessions for five minutes in {{ $labels.region }}'

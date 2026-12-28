@@ -17,6 +17,8 @@ id = 1
 region = "local"
 addr = "127.0.0.1:9201"
 msg = "127.0.0.1:9101"
+# ingress = "127.0.0.1:9301"  # Optional Gate seed, even on a follower
+# routed = true  # Terminate msgtrans at this ingress and pin the coordinator
 pin = "REPLACE_WITH_VOTER_1_SPKI_PIN"
 
 [[peers]]
@@ -24,6 +26,8 @@ id = 2
 region = "local"
 addr = "127.0.0.1:9202"
 msg = "127.0.0.1:9102"
+# ingress = "127.0.0.1:9302"  # Optional Gate seed, even on a follower
+# routed = true  # Terminate msgtrans at this ingress and pin the coordinator
 pin = "REPLACE_WITH_VOTER_2_SPKI_PIN"
 
 [[peers]]
@@ -31,6 +35,8 @@ id = 3
 region = "local"
 addr = "127.0.0.1:9203"
 msg = "127.0.0.1:9103"
+# ingress = "127.0.0.1:9303"  # Optional Gate seed, even on a follower
+# routed = true  # Terminate msgtrans at this ingress and pin the coordinator
 pin = "REPLACE_WITH_VOTER_3_SPKI_PIN"
 
 [pressure]

@@ -20,6 +20,7 @@ use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
 mod link;
+mod topology;
 pub use link::GateDelivery;
 use msgtrans::{TcpServerConfig, TransportServerBuilder};
 
@@ -1775,7 +1776,7 @@ impl ChatServer {
 
     /// 运行服务器主循环
     pub async fn run(&self) -> Result<(), ServerError> {
-        self.run_role(None, Vec::new()).await
+        self.run_role(None, Vec::new(), 0, Default::default()).await
     }
 
     pub async fn run_msg(
@@ -1795,6 +1796,27 @@ impl ChatServer {
         keys: std::collections::HashMap<String, String>,
         endpoints: Vec<String>,
     ) -> Result<(), ServerError> {
+        self.run_msg_with_topology(bind, keys, endpoints, 0).await
+    }
+
+    pub async fn run_msg_with_topology(
+        &self,
+        bind: String,
+        keys: std::collections::HashMap<String, String>,
+        endpoints: Vec<String>,
+        topology_term: u64,
+    ) -> Result<(), ServerError> {
+        self.run_msg_with_routes(bind, keys, endpoints, topology_term, Default::default()).await
+    }
+
+    pub async fn run_msg_with_routes(
+        &self,
+        bind: String,
+        keys: std::collections::HashMap<String, String>,
+        endpoints: Vec<String>,
+        topology_term: u64,
+        ingress_keys: crate::regional::ingress_peer::PeerKeys,
+    ) -> Result<(), ServerError> {
         if keys.is_empty()
             || keys
                 .iter()
@@ -1809,13 +1831,16 @@ impl ChatServer {
         if crate::regional::enabled() {
             Self::ensure_system_user(&self.user_repository, self.database.pool()).await?;
         }
-        self.run_role(Some((bind, keys)), endpoints).await
+        self.run_role(Some((bind, keys)), endpoints, topology_term, ingress_keys)
+            .await
     }
 
     async fn run_role(
         &self,
         remote: Option<(String, std::collections::HashMap<String, String>)>,
         advertised: Vec<String>,
+        topology_term: u64,
+        ingress_keys: crate::regional::ingress_peer::PeerKeys,
     ) -> Result<(), ServerError> {
         info!("🚀 启动聊天服务器主循环...");
 
@@ -1855,7 +1880,7 @@ impl ChatServer {
                 .cert_pem(cert)
                 .key_pem(key);
             let routes = Arc::new(link::Routes::default());
-            let keys_count = keys.len().saturating_mul(2) + 16;
+            let keys_count = keys.len().saturating_mul(4) + 16;
             let endpoints = match std::env::var("PRIVCHAT_MSG_ADVERTISE") {
                 Ok(value) => value
                     .split(',')
@@ -1870,8 +1895,12 @@ impl ChatServer {
                 return Err(ServerError::Internal("too many Msg endpoints".into()));
             }
             let ingress = Arc::new(link::Ingress {
+                ingress_keys,
                 backend,
-                endpoints,
+                topology: topology::start(endpoints)
+                    .await
+                    .map_err(|e| ServerError::Internal(format!("Msg topology: {e}")))?,
+                topology_term,
                 routes: routes.clone(),
                 keys,
                 server: Default::default(),
@@ -1879,7 +1908,7 @@ impl ChatServer {
             });
             let server = Arc::new(
                 TransportServerBuilder::new()
-                    .limits(msgtrans::ServerLimits::new().max_ext_header_size(1024))
+                    .limits(msgtrans::ServerLimits::new().max_ext_header_size(1024 + crate::regional::ingress::SIZE))
                     .max_connections(keys_count)
                     .protocol(cfg)
                     .build(ingress.clone())
@@ -2963,6 +2992,11 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
         packet: msgtrans::Packet,
         _sender: msgtrans::SessionSender,
     ) {
+        // msgtrans also delivers unmatched responses here after cancellation.
+        // A late receipt must never be dispatched as a new one-way frame.
+        if packet.packet_type() != msgtrans::PacketType::OneWay {
+            return;
+        }
         // 单向消息(msgtrans 2.0)：客户端 RPC 走 request→on_request，这里只兜真正的
         // one-way 入站，照常分发但没有回响应的通道。
         self.handle_inbound(

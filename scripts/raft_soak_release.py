@@ -21,7 +21,7 @@ def fingerprints(profile):
     files.extend(Path("scripts") / name for name in (
         "raft_soak_release.py", "gate-msg-capacity.sh", "gate-msg-e2e.sh",
         "gate_msg_acceptance.py", "gate_msg_e2e.py", "gate_capacity.py",
-        "gate_soak_status.py", "raft_wal.py", "gate_burst_io.py",
+        "gate_soak_status.py", "raft_wal.py", "raft_prefix_audit.py", "gate_burst_io.py",
     ))
     result = {}
     for path in files:

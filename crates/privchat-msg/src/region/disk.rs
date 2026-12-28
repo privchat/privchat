@@ -965,6 +965,92 @@ mod tests {
         assert_eq!(d.term(1).unwrap(), 1);
         assert_eq!(d.term(2).unwrap(), 2);
     }
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires the disposable 32 MiB volume from scripts/raft-enospc.sh"]
+    fn full_volume_rejects_append_and_recovers_previous_commit() -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        let volume = PathBuf::from(std::env::var("PRIVCHAT_TEST_WAL_VOLUME")?).canonicalize()?;
+        let parent = volume
+            .parent()
+            .context("volume must not be filesystem root")?;
+        ensure!(
+            volume.metadata()?.dev() != parent.metadata()?.dev(),
+            "not a mount"
+        );
+        ensure!(
+            fs2::total_space(&volume)? <= 32 << 20,
+            "not a small test volume"
+        );
+        ensure!(std::fs::read_to_string(volume.join(".privchat-test"))? == "isolated-wal");
+        let tmp = tempfile::tempdir_in(&volume)?;
+        let path = tmp.path().join("raft.wal");
+        let open = || Disk::open(&path, "group/1", vec![1, 2, 3]);
+        let mut disk = open()?;
+        let first = HardState {
+            term: 1,
+            vote: 1,
+            commit: 1,
+        };
+        disk.persist(&[entry(1, 1)], Some(first.clone()))?;
+        disk.apply(&[entry(1, 1)])?;
+        let stable = path.metadata()?.len();
+        let mut filler = tempfile::tempfile_in(tmp.path())?;
+        let block = vec![0x55; 64 << 10];
+        for _ in 0..512 {
+            if fs2::available_space(&volume)? <= 256 << 10 {
+                break;
+            }
+            filler.write_all(&block)?;
+        }
+        filler.sync_all()?;
+        let free = fs2::available_space(&volume)?;
+        ensure!(free <= 256 << 10, "volume not under pressure");
+        let mut large = entry(2, 2);
+        large.context = vec![1; 512 << 10].into();
+        let next = HardState {
+            term: 2,
+            vote: 2,
+            commit: 2,
+        };
+        let failure = disk.persist(&[large], Some(next.clone())).unwrap_err();
+        assert_eq!(
+            failure
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ENOSPC),
+            "{failure:#}"
+        );
+        assert_eq!(disk.hard, first);
+        assert_eq!(disk.applied, 1);
+        assert_eq!(disk.last_index()?, 1);
+        let retry = disk
+            .persist(&[entry(2, 2)], Some(next.clone()))
+            .unwrap_err();
+        assert!(retry.to_string().contains("poisoned"));
+        let partial = path.metadata()?.len() - stable;
+        drop(disk);
+        drop(filler);
+        let mut recovered = open()?;
+        assert_eq!(path.metadata()?.len(), stable);
+        assert_eq!(recovered.hard, first);
+        assert_eq!(recovered.last_index()?, 1);
+        assert_eq!(recovered.applied, 1);
+        verify_bytes(&recovered)?;
+        recovered.persist(&[entry(2, 2)], Some(next.clone()))?;
+        recovered.apply(&[entry(2, 2)])?;
+        drop(recovered);
+        let reopened = open()?;
+        assert_eq!(reopened.hard, next);
+        assert_eq!(reopened.last_index()?, 2);
+        assert_eq!(reopened.applied, 2);
+        verify_bytes(&reopened)?;
+        eprintln!("ENOSPC free={free} partial={partial} recovered=1 resumed=2");
+        Ok(())
+    }
+
     #[test]
     fn failed_append_never_publishes_and_requires_reopen() -> Result<()> {
         for fault in ["partial", "sync", "swap"] {

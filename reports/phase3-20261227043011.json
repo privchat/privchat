@@ -1,0 +1,33 @@
+{
+  "profile": "phase3-20261227043011",
+  "groups": 2,
+  "seconds": 86400,
+  "sha256": {
+    "target/phase3-20261227043011/release/privchat": "281c8d5afb3c533f215e52fc55ee2aabcf07038b38754389d1cde5ef9e890b78",
+    "target/phase3-20261227043011/release/privchat-msg": "b63ac31cedd68bb228b42d59788b442456a3cf65a73bdd77dc23bf9fbddcc489",
+    "target/phase3-20261227043011/release/privchat-gate": "2c984ebbb00b057cd7ce94204c6d5f727cf56cf0ae68386504d76027d1b70996",
+    "target/phase3-20261227043011/release/examples/capacity_ping": "495b910cf467cc657cf52a83fc72e449ad18961e38900c067c6eb2186b8b9334",
+    "../privchat-sdk/target/phase3-20261227043011/release/examples/accounts": "b41d7ebf1100087d199502c2e978df33070a317b1f23f719fc3cd4b60136f9af",
+    "scripts/raft_soak_release.py": "f3c65bbeb0be2cff9542b1152dcae041d3a9fe3697ac0ddb9bc09504e42fa12c",
+    "scripts/gate-msg-capacity.sh": "d48d195d6f1a8bb52d78056a4bc17fd7eb77b49899adda0e8e850cfa87129b64",
+    "scripts/gate-msg-e2e.sh": "d10ec72781b3ba2ecbd64741841bfb3385cf84a5dac113c05cbd7e541a7b4eba",
+    "scripts/gate_msg_acceptance.py": "abe89823178d3c94a670b21e86ec5ec81b945a3c008e341cc733ab6189f34e88",
+    "scripts/gate_msg_e2e.py": "a1bf332e6f1bd4214e8a40f40d36eca7e0ee35e36ecb7509e0564713f2fa1810",
+    "scripts/gate_capacity.py": "716dc077176e71b1b1754d08a2edd23be0c28d0acc8bde8cc59dfd7414135cce",
+    "scripts/gate_soak_status.py": "8c6eb75550730a88b7ea58b5a46670b78bec43f05acba4b8047fd891d8c6edf2",
+    "scripts/raft_wal.py": "2db6bd175cde1d6841b38c6ee4681cf85f0ac210f0ef7f05e7684c157ef0c7d9",
+    "scripts/gate_burst_io.py": "fa828c35bb96a46e9a286ee1db85ffd8d6a375c894c3d7aec2a699603a6dcf0c"
+  },
+  "rss_growth_kib": [
+    -4416.0,
+    -1672.0,
+    -1600.0,
+    -3632.0,
+    -2736.0
+  ],
+  "batches": 1441,
+  "messages": 144100,
+  "p99_ms": 315.456,
+  "elapsed_s": 86484.33868312501,
+  "result": "passed-24h"
+}

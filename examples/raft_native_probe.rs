@@ -1,0 +1,116 @@
+//! Local-only client for scripts/raft_native_ingress.py. Never print auth data.
+use anyhow::{ensure, Result};
+use msgtrans::{RequestOptions, TcpClientConfig, TransportClientBuilder};
+use privchat_protocol::{
+    decode_message, encode_message,
+    protocol::{
+        AuthorizationRequest, AuthorizationResponse, DeviceType, MessageType, PingRequest,
+        PongResponse, SendMessageRequest, SendMessageResponse,
+    },
+    rpc::{
+        auth::{AuthResponse, UserRegisterRequest},
+        routes,
+    },
+    ErrorCode, RpcRequest, RpcResponse,
+};
+use std::{path::Path, time::Duration};
+use tokio::time::{timeout, Instant};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let port: u16 = std::env::args().nth(1).unwrap_or_default().parse()?;
+    let pin = std::env::args().nth(2).expect("missing fixture pin");
+    let mut client = TransportClientBuilder::new()
+        .protocol(TcpClientConfig::new(&format!("127.0.0.1:{port}"))?.spki_pins([pin]))
+        .build()
+        .await?;
+    client.connect().await?;
+    let _events = client.events().await?;
+    let request = |kind: MessageType, data: Vec<u8>| {
+        client.request_with_options(
+            data.into(),
+            RequestOptions::new()
+                .biz_type(kind as u8)
+                .timeout(Duration::from_secs(5)),
+        )
+    };
+    let mut auth = AuthorizationRequest::new();
+    auth.device_info.device_id = uuid::Uuid::new_v4().to_string();
+    auth.device_info.device_type = DeviceType::MacOS;
+    auth.device_info.app_id = "com.privchat.test".into();
+    auth.device_info.device_name = "native fixture".into();
+    auth.client_info.client_type = "desktop".into();
+    auth.client_info.os = "macos".into();
+    auth.client_info.version = "1.0.0".into();
+    let register = UserRegisterRequest {
+        username: format!("probe{}", rand::random::<u32>()),
+        password: format!("Pc9!{}", uuid::Uuid::new_v4().simple()),
+        device_id: auth.device_info.device_id.clone(),
+        device_info: Some(auth.device_info.clone()),
+        nickname: None,
+        email: None,
+        phone: None,
+    };
+    let rpc = RpcRequest {
+        route: routes::account_user::REGISTER.into(),
+        body: serde_json::to_vec(&register)?,
+    };
+    let raw = request(MessageType::RpcRequest, encode_message(&rpc)?)
+        .await
+        .map_err(|_| anyhow::anyhow!("rpc transport failure"))?;
+    let reply: RpcResponse = decode_message(&raw)?;
+    ensure!(reply.code == 0, "registration code {}", reply.code);
+    let account: AuthResponse = serde_json::from_slice(&reply.data.unwrap_or_default())?;
+    auth.auth_token = account.token;
+    auth.properties
+        .insert("user_id".into(), account.user_id.to_string());
+    let raw = request(MessageType::AuthorizationRequest, encode_message(&auth)?)
+        .await
+        .map_err(|_| anyhow::anyhow!("auth transport failure"))?;
+    let bound: AuthorizationResponse = decode_message(&raw)?;
+    ensure!(
+        bound.success && bound.user_id == Some(account.user_id),
+        "auth failed {:?}",
+        bound.error_code
+    );
+    std::fs::write("authenticated", "")?;
+    timeout(Duration::from_secs(20), async {
+        while !Path::new("channel").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    let channel_id = std::fs::read_to_string("channel")?.parse()?;
+    let send = SendMessageRequest {
+        from_uid: account.user_id,
+        channel_id,
+        local_message_id: 77123456,
+        client_seq: 123456,
+        payload: br#"{"content":"native-freeze"}"#.to_vec(),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let raw = request(MessageType::SendMessageRequest, encode_message(&send)?)
+        .await
+        .map_err(|_| anyhow::anyhow!("send transport failure"))?;
+    let elapsed = start.elapsed().as_millis();
+    let reply: SendMessageResponse = decode_message(&raw)?;
+    ensure!(
+        reply.client_seq == send.client_seq
+            && reply.reason_code == ErrorCode::ServiceUnavailable.code()
+            && reply.server_message_id == 0
+            && reply.message_seq == 0,
+        "unexpected native reply code {}",
+        reply.reason_code
+    );
+    let raw = request(
+        MessageType::PingRequest,
+        encode_message(&PingRequest::new())?,
+    )
+    .await?;
+    let _: PongResponse = decode_message(&raw)?;
+    println!("native refusal and same-connection pong after {elapsed} ms");
+    std::fs::write("elapsed", elapsed.to_string())?;
+    client.shutdown().await?;
+    Ok(())
+}

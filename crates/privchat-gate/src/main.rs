@@ -1,5 +1,6 @@
 mod dial;
 mod discovery;
+mod lease;
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -20,6 +21,8 @@ use tokio::{
 #[serde(deny_unknown_fields)]
 struct Config {
     node_id: String,
+    #[serde(default = "single_link")]
+    pool_size: u8,
     seeds: Vec<String>,
     discovery_dir: Option<std::path::PathBuf>,
     pins: Vec<String>,
@@ -30,7 +33,35 @@ struct Config {
     quic: String,
     max_connections: usize,
 }
+fn single_link() -> u8 {
+    1
+}
+
+struct Pool {
+    links: Vec<Arc<Link>>,
+    endpoints: Vec<String>,
+    term: u64,
+    revision: u64,
+}
+
+impl Pool {
+    fn current(&self, link: &Arc<Link>) -> bool {
+        link.deadline.live() && self.links.iter().any(|active| Arc::ptr_eq(active, link))
+    }
+
+    fn find(&self, generation: u64) -> Option<Arc<Link>> {
+        self.links
+            .iter()
+            .find(|link| link.generation == generation && link.deadline.live())
+            .cloned()
+    }
+}
+
 struct Link {
+    deadline: lease::Deadline,
+    retired: tokio::sync::Notify,
+    slot: u8,
+    used: std::sync::atomic::AtomicBool,
     client: TransportClient,
     generation: u64,
 }
@@ -38,7 +69,9 @@ struct RemoteMsgBackend {
     id: String,
     discovery: discovery::Writer,
     server: OnceLock<Weak<TransportServer>>,
-    link: RwLock<Option<Arc<Link>>>,
+    instance: [u8; 16],
+    pool: RwLock<Pool>,
+    next: std::sync::atomic::AtomicUsize,
     sessions: DashMap<SessionId, (Origin, ConnectionInfo)>,
     requests: Arc<Semaphore>,
     deliveries: Arc<Semaphore>,
@@ -48,16 +81,34 @@ impl RemoteMsgBackend {
         self.server.get().unwrap().upgrade().expect("live listener")
     }
     async fn call(&self, sid: SessionId, p: Packet, r: Option<Responder>) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        tokio::time::timeout_at(deadline, self.call_until(sid, p, r, deadline))
+            .await
+            .context("Gate request deadline")?
+    }
+    async fn call_until(
+        &self,
+        sid: SessionId,
+        p: Packet,
+        r: Option<Responder>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         let (mut origin, info) = self.sessions.get(&sid).context("missing session")?.clone();
         if origin.transport == 2 {
             origin.client = info.current_peer_addr();
             origin.peer = origin.client;
         }
-        let link = self.link.read().await.clone().context("not registered")?;
-        ensure!(link.generation == origin.generation, "retired link");
+        let link = self
+            .pool
+            .read()
+            .await
+            .find(origin.generation)
+            .context("retired link")?;
         let trace =
             (r.is_some() && origin.binding.is_some() && timing::enabled()).then(uuid::Uuid::new_v4);
-        let ext = origin.encode_traced(trace.map(|id| *id.as_bytes()))?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        ensure!(remaining.as_millis() > 0, "expired Gate request");
+        let ext = origin.encode_request(trace.map(|id| *id.as_bytes()), Some(remaining))?;
         let _permit = self.requests.clone().try_acquire_owned()?;
         if let Some(reply) = r {
             let started = trace.map(|_| std::time::Instant::now());
@@ -68,7 +119,7 @@ impl RemoteMsgBackend {
                     RequestOptions::new()
                         .biz_type(p.biz_type())
                         .ext_header(ext)
-                        .timeout(Duration::from_secs(15)),
+                        .timeout(remaining),
                 )
                 .await?;
             if let (Some(id), Some(start)) = (trace, started) {
@@ -78,10 +129,14 @@ impl RemoteMsgBackend {
                     start.elapsed().as_micros()
                 ));
             }
+            ensure!(self.pool.read().await.current(&link), "retired response");
             let (binding, body) = split_response(data)?;
             {
                 let mut target = self.sessions.get_mut(&sid).context("retired session")?;
-                ensure!(target.0.generation == origin.generation, "stale response");
+                ensure!(
+                    target.0.generation == origin.generation && target.0.binding == origin.binding,
+                    "stale response"
+                );
                 target.0.binding = binding;
             }
             reply.respond(body).await?;
@@ -95,64 +150,168 @@ impl RemoteMsgBackend {
         }
         Ok(())
     }
-    async fn deliver(&self, generation: u64, p: &ClientRequest) -> Result<Bytes> {
+    async fn deliver(&self, link: &Arc<Link>, p: &ClientRequest) -> Result<Bytes> {
+        let generation = link.generation;
+        ensure!(self.pool.read().await.current(link), "retired delivery");
         let data = p.payload();
         ensure!(data.len() >= 10, "short delivery");
         let sid = SessionId::new(u64::from_be_bytes(data[1..9].try_into()?));
-        ensure!(
-            self.sessions
-                .get(&sid)
-                .is_some_and(|o| o.0.generation == generation),
-            "stale target"
-        );
+        let binding = self
+            .sessions
+            .get(&sid)
+            .filter(|o| o.0.generation == generation)
+            .context("stale target")?
+            .0
+            .binding
+            .clone();
         let server = self.server();
-        match data[0] {
+        let result = match data[0] {
             WRITE => {
                 server
                     .send_with_options(sid, data.slice(10..), SendOptions::new().biz_type(data[9]))
                     .await?;
+                Bytes::new()
             }
             REQUEST => {
-                return Ok(server
+                server
                     .request_with_options(
                         sid,
                         data.slice(10..),
                         RequestOptions::new().biz_type(data[9]),
                     )
-                    .await?)
+                    .await?
             }
             DROP_SESSION => {
                 server.force_close_session(sid).await?;
+                Bytes::new()
             }
             _ => anyhow::bail!("unknown delivery"),
+        };
+        ensure!(
+            self.pool.read().await.current(link),
+            "retired delivery response"
+        );
+        match self.sessions.get(&sid) {
+            Some(o) => ensure!(
+                o.0.generation == generation && o.0.binding == binding,
+                "replaced delivery target"
+            ),
+            None => ensure!(data[0] == DROP_SESSION, "retired delivery target"),
         }
-        Ok(Bytes::new())
+        Ok(result)
     }
     async fn run_link(
         self: &Arc<Self>,
         candidates: Vec<String>,
         cfg: &Config,
         secret: &str,
-        discovered: &mut Vec<String>,
+        slot: u8,
     ) -> Result<()> {
-        let (seed, client, mut events, lease) = dial::open(candidates, cfg, secret).await?;
+        let (term, revision, known) = {
+            let pool = self.pool.read().await;
+            (pool.term, pool.revision, pool.endpoints.clone())
+        };
+        let (seed, client, mut events, lease, sent) = dial::open(
+            candidates,
+            cfg,
+            secret,
+            term,
+            revision,
+            &known,
+            self.instance,
+            slot,
+        )
+        .await?;
         let generation = lease.generation;
-        *discovered = lease.endpoints;
-        self.discovery.refresh(cfg, discovered);
-        let link = Arc::new(Link { client, generation });
-        *self.link.write().await = Some(link.clone());
-        eprintln!("Gate {} registered at {seed}", self.id);
+        let link = Arc::new(Link {
+            deadline: lease::Deadline::new(sent),
+            client,
+            generation,
+            retired: Default::default(),
+            slot,
+            used: Default::default(),
+        });
+        {
+            let mut pool = self.pool.write().await;
+            if !link.deadline.live()
+                || lease.topology_term < pool.term
+                || lease.revision < pool.revision
+                || (lease.revision != 0
+                    && lease.revision == pool.revision
+                    && pool.endpoints != lease.endpoints)
+                || pool.links.iter().any(|l| l.generation == generation)
+            {
+                drop(pool);
+                let _ = link.client.shutdown().await;
+                anyhow::bail!("conflicting or stale pool lease");
+            }
+            if lease.topology_term > pool.term {
+                for previous in pool.links.drain(..) {
+                    previous.retired.notify_one();
+                }
+            }
+            pool.term = lease.topology_term;
+            pool.revision = lease.revision;
+            pool.endpoints = lease.endpoints;
+            self.discovery.refresh(cfg, &pool.endpoints);
+            // A seed can teach us the current list without being an active
+            // endpoint. Never publish that transport to business sessions.
+            if pool.revision > 0 && !pool.endpoints.contains(&seed) {
+                drop(pool);
+                let _ = link.client.shutdown().await;
+                anyhow::bail!("seed returned topology without its own address");
+            }
+            pool.links.push(link.clone());
+            eprintln!("Msg topology term={}", pool.term);
+            eprintln!("Gate {} registered at {seed}", self.id);
+            eprintln!("Gate pool active={} slot={slot}", pool.links.len());
+        }
         let renewal = async {
             let mut refreshed = tokio::time::Instant::now();
             loop {
-                sleep(Duration::from_secs(LEASE_SECS / 3)).await;
-                let ok = link
-                    .client
-                    .request_with_options(Bytes::new(), control(HEARTBEAT))
-                    .await?;
-                ensure!(ok.as_ref() == b"ok", "lease lost");
-                if refreshed.elapsed() >= Duration::from_secs(6 * 3600) {
-                    self.discovery.refresh(cfg, discovered);
+                sleep(Duration::from_secs(HEARTBEAT_SECS)).await;
+                let revision = self.pool.read().await.revision;
+                ensure!(link.deadline.live(), "Gate lease expired");
+                let sent = std::time::Instant::now();
+                let ok = control(
+                    &link.client,
+                    HEARTBEAT,
+                    Bytes::copy_from_slice(&revision.to_be_bytes()),
+                )
+                .await?;
+                let update = if ok.as_ref() == b"ok" {
+                    None
+                } else {
+                    let snapshot: Advertisement = serde_json::from_slice(&ok)?;
+                    snapshot.validate()?;
+                    ensure!(snapshot.revision > revision, "stale Msg topology update");
+                    Some(snapshot)
+                };
+                ensure!(
+                    link.deadline.renew(sent, std::time::Instant::now()),
+                    "late Gate renewal"
+                );
+                if let Some(snapshot) = update {
+                    let mut pool = self.pool.write().await;
+                    ensure!(pool.find(generation).is_some(), "retired pool link");
+                    if snapshot.revision < pool.revision {
+                        continue;
+                    }
+                    if snapshot.revision == pool.revision {
+                        ensure!(
+                            pool.endpoints == snapshot.endpoints,
+                            "conflicting Msg topology"
+                        );
+                        continue;
+                    }
+                    pool.revision = snapshot.revision;
+                    pool.endpoints = snapshot.endpoints;
+                    self.discovery.refresh(cfg, &pool.endpoints);
+                    refreshed = tokio::time::Instant::now();
+                    eprintln!("Msg topology refreshed revision={}", pool.revision);
+                } else if refreshed.elapsed() >= Duration::from_secs(6 * 3600) {
+                    self.discovery
+                        .refresh(cfg, &self.pool.read().await.endpoints);
                     refreshed = tokio::time::Instant::now();
                 }
             }
@@ -169,11 +328,12 @@ impl RemoteMsgBackend {
                             continue;
                         };
                         let gate = self.clone();
+                        let source = link.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let mut out = vec![0];
                             if let Ok(Ok(payload)) =
-                                timeout(Duration::from_secs(11), gate.deliver(generation, &p)).await
+                                timeout(Duration::from_secs(11), gate.deliver(&source, &p)).await
                             {
                                 out[0] = 1;
                                 out.extend_from_slice(&payload);
@@ -185,8 +345,17 @@ impl RemoteMsgBackend {
                 }
             }
         };
-        tokio::select! {_ = reader=>{},_ = renewal=>{}}
-        *self.link.write().await = None;
+        let reason = tokio::select! {
+            _ = reader => "upstream_disconnect",
+            _ = renewal => "renewal_failed",
+            _ = link.retired.notified() => "retired",
+        };
+        eprintln!("Gate link ended slot={slot} reason={reason}");
+        self.pool
+            .write()
+            .await
+            .links
+            .retain(|l| !Arc::ptr_eq(l, &link));
         let ids: Vec<_> = self
             .sessions
             .iter()
@@ -194,23 +363,47 @@ impl RemoteMsgBackend {
             .map(|x| *x.key())
             .collect();
         for id in ids {
-            self.sessions.remove(&id);
-            let _ = self.server().force_close_session(id).await;
+            if self
+                .sessions
+                .remove_if(&id, |_, (origin, _)| origin.generation == generation)
+                .is_some()
+            {
+                let _ = self.server().force_close_session(id).await;
+            }
         }
         let _ = link.client.shutdown().await;
         Ok(())
     }
 }
-fn control(ext: &'static [u8]) -> RequestOptions {
-    RequestOptions::new()
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+// msgtrans starts its response timer after write confirmation. Also bound
+// the write itself so a wedged socket cannot pin the renewal loop.
+async fn control(client: &TransportClient, ext: &'static [u8], data: Bytes) -> Result<Bytes> {
+    let opts = RequestOptions::new()
         .ext_header(Bytes::from_static(ext))
-        .timeout(Duration::from_secs(5))
+        .timeout(CONTROL_TIMEOUT);
+    Ok(
+        timeout(CONTROL_TIMEOUT, client.request_with_options(data, opts))
+            .await
+            .context("Gate control deadline")??,
+    )
 }
 #[async_trait::async_trait]
 impl SessionHandler for RemoteMsgBackend {
     async fn on_connected(&self, sid: SessionId, info: ConnectionInfo) {
-        let active = self.link.read().await;
-        let Some(link) = active.clone() else {
+        let active = self.pool.read().await;
+        let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(link) = active
+            .links
+            .iter()
+            .cycle()
+            .skip(index % active.links.len().max(1))
+            .take(active.links.len())
+            .find(|l| l.deadline.live())
+            .cloned()
+        else {
+            drop(active);
             let _ = self.server().force_close_session(sid).await;
             return;
         };
@@ -242,12 +435,11 @@ impl SessionHandler for RemoteMsgBackend {
         };
         self.sessions.insert(sid, (origin, info));
         drop(active);
-        let result = link
-            .client
-            .request_with_options(header, control(OPEN))
-            .await;
-        if !matches!(result,Ok(x) if x.as_ref()==b"ok") {
+        let result = control(&link.client, OPEN, header).await;
+        if !matches!(result,Ok(x) if x.as_ref()==b"ok") || !self.pool.read().await.current(&link) {
             let _ = self.server().force_close_session(sid).await;
+        } else if !link.used.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("Gate pool first session slot={}", link.slot);
         }
     }
     async fn on_request(&self, sid: SessionId, p: Packet, r: Responder) {
@@ -257,21 +449,29 @@ impl SessionHandler for RemoteMsgBackend {
         }
     }
     async fn on_message(&self, sid: SessionId, p: Packet, _: SessionSender) {
+        // msgtrans also delivers unmatched responses here after cancellation.
+        // A late receipt must never be dispatched as a new one-way frame.
+        if p.packet_type() != msgtrans::PacketType::OneWay {
+            return;
+        }
         if self.call(sid, p, None).await.is_err() {
             let _ = self.server().force_close_session(sid).await;
         }
     }
     async fn on_disconnected(&self, sid: SessionId, _: CloseReason) {
         if let Some((_, (o, _))) = self.sessions.remove(&sid) {
-            let link = self.link.read().await.clone();
-            if let Some(l) = link.filter(|l| l.generation == o.generation) {
-                let _ = l
-                    .client
-                    .send_with_options(
-                        sid.as_u64().to_be_bytes().to_vec(),
-                        SendOptions::new().ext_header(Bytes::from_static(CLOSE)),
-                    )
-                    .await;
+            let link = self.pool.read().await.find(o.generation);
+            if let Some(l) = link {
+                let close = l.client.send_with_options(
+                    sid.as_u64().to_be_bytes().to_vec(),
+                    SendOptions::new().ext_header(Bytes::from_static(CLOSE)),
+                );
+                if !matches!(timeout(CONTROL_TIMEOUT, close).await, Ok(Ok(_))) {
+                    // The Msg may still hold the virtual session. Retiring
+                    // this link forces cleanup without touching other slots.
+                    eprintln!("Gate close unconfirmed slot={}", l.slot);
+                    l.retired.notify_one();
+                }
             }
         }
     }
@@ -297,6 +497,7 @@ async fn main() -> Result<()> {
         !cfg.seeds.is_empty()
             && !cfg.pins.is_empty()
             && (1..=128).contains(&cfg.node_id.len())
+            && (1..=2).contains(&cfg.pool_size)
             && cfg.max_connections > 0,
         "missing gate settings"
     );
@@ -314,7 +515,14 @@ async fn main() -> Result<()> {
         id: cfg.node_id.clone(),
         discovery: discovery::Writer::new(&cfg),
         server: OnceLock::new(),
-        link: RwLock::new(None),
+        instance: *uuid::Uuid::new_v4().as_bytes(),
+        pool: RwLock::new(Pool {
+            links: Vec::new(),
+            endpoints: discovery::load(&cfg),
+            term: 0,
+            revision: 0,
+        }),
+        next: Default::default(),
         sessions: DashMap::new(),
         requests: Arc::new(Semaphore::new(MAX_INFLIGHT)),
         deliveries: Arc::new(Semaphore::new(MAX_INFLIGHT)),
@@ -345,42 +553,99 @@ async fn main() -> Result<()> {
             }
         });
     }
+    let maintain = |slot: u8| {
+        let gate = &gate;
+        let cfg = &cfg;
+        let secret = &secret;
+        async move {
+            let mut cold = true;
+            let mut backoff = 250;
+            loop {
+                let (discovered, versioned) = {
+                    let pool = gate.pool.read().await;
+                    (pool.endpoints.clone(), pool.revision != 0)
+                };
+                let mut candidates = Vec::new();
+                let (first, second) = if cold && !versioned {
+                    (&cfg.seeds, &discovered)
+                } else {
+                    (&discovered, &cfg.seeds)
+                };
+                // During a normal election give the live list exclusive
+                // priority. Static seeds can rediscover a newer list later.
+                let fallback = !versioned || backoff >= 4000;
+                for seed in first.iter().chain(second.iter().filter(|_| fallback)) {
+                    if !candidates.contains(seed) {
+                        candidates.push(seed.clone());
+                    }
+                }
+                if slot > 0 && first.len() > 1 && candidates.len() > 1 {
+                    candidates.swap(0, 1);
+                }
+                match gate.run_link(candidates, cfg, secret, slot).await {
+                    Ok(()) => {
+                        cold = false;
+                        backoff = 250;
+                    }
+                    Err(e) => eprintln!("Gate reconnect: {e}"),
+                }
+                let jitter = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as u64
+                    % backoff;
+                sleep(Duration::from_millis(backoff + jitter)).await;
+                backoff = (backoff * 2).min(8000);
+            }
+        }
+    };
     let connect = async {
-        let mut discovered = discovery::load(&cfg);
-        let mut cold = true;
-        let mut backoff = 250;
-        loop {
-            let mut candidates = Vec::new();
-            let (first, second) = if cold {
-                (&cfg.seeds, &discovered)
-            } else {
-                (&discovered, &cfg.seeds)
-            };
-            for seed in first.iter().chain(second) {
-                if !candidates.contains(seed) {
-                    candidates.push(seed.clone());
-                }
-            }
-            match gate
-                .run_link(candidates, &cfg, &secret, &mut discovered)
-                .await
-            {
-                Ok(()) => {
-                    cold = false;
-                    backoff = 250;
-                }
-                Err(e) => eprintln!("Gate reconnect: {e}"),
-            }
-            let jitter = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos() as u64
-                % backoff;
-            sleep(Duration::from_millis(backoff + jitter)).await;
-            backoff = (backoff * 2).min(8000);
+        if cfg.pool_size == 2 {
+            tokio::join!(maintain(0), maintain(1));
+        } else {
+            maintain(0).await;
         }
     };
     tokio::select! {r=server.serve()=>r?,_=connect=>{},_=tokio::signal::ctrl_c()=>{}}
     server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retired_link_cannot_ack_on_reused_slot_or_generation() -> Result<()> {
+    async fn make(sent: std::time::Instant) -> Result<Arc<Link>> {
+        let client = TransportClientBuilder::new()
+            .protocol(TcpClientConfig::new("127.0.0.1:9100")?.server_name("privchat-msg"))
+            .build()
+            .await?;
+        Ok(Arc::new(Link {
+            deadline: lease::Deadline::new(sent),
+            slot: 0,
+            generation: 1,
+            retired: Default::default(),
+            used: Default::default(),
+            client,
+        }))
+    }
+    let now = std::time::Instant::now();
+    let old = make(now).await?;
+    let replacement = make(now).await?;
+    let expired = make(now - Duration::from_secs(LEASE_SECS)).await?;
+    let mut pool = Pool {
+        links: vec![old.clone()],
+        term: 1,
+        revision: 0,
+        endpoints: vec![],
+    };
+    assert!(pool.current(&old));
+    pool.links[0] = replacement.clone();
+    assert!(!pool.current(&old));
+    assert!(pool.current(&replacement));
+    pool.links[0] = expired.clone();
+    assert!(!pool.current(&expired));
+    assert!(pool.find(1).is_none());
+    for link in [old, replacement, expired] {
+        let _ = link.client.shutdown().await;
+    }
     Ok(())
 }

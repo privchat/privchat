@@ -12,9 +12,9 @@ PrivChat aims to build a **secure, high-performance, feature-complete** modern i
 
 ### Core Goals
 
-- 🔒 **Privacy First**: End-to-end encryption, full privacy controls, data security
-- ⚡ **Extreme Performance**: Million-scale concurrency, millisecond latency, high-availability architecture
-- 🌍 **Global Reach**: Multi-region deployment, smart routing, edge access
+- 🔒 **Attachment encryption at rest** uses server-managed keys. Message E2EE is planned.
+- ⚡ **Regional high availability** uses multiple Gates and Raft voters. See the [local soak and failover results](reports/regional-raft.md) for workloads and limitations.
+- 🌍 **Distributed ingress** lets Gates in multiple locations serve one Msg region. Multi-region writes are planned.
 - 🎨 **User Friendly**: Intuitive, feature-rich, smooth experience
 - 🔧 **Developer Friendly**: Clear architecture, complete documentation, easy to extend
 
@@ -146,7 +146,7 @@ the latest branch heads.
 ```bash
 git clone --depth 1 https://github.com/privchat/privchat.git
 git init -q msgtrans
-git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git a87c190e0d0a7443bf63dbf5ee384102fac2c842
+git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 533505f5e04561aa70d4af054667aeaeff52dd34
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
 git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 2c5c039ba6aa9c651bdc1391ca491b4937391937
@@ -365,8 +365,6 @@ l1_ttl_secs = 3600
 # url = "from REDIS_URL"
 # pool_size = 10
 
-[file]
-default_storage_source_id = 0
 # At least one [[file.storage_sources]]; supports local and s3 (S3/OSS/COS/MinIO/Garage)
 [[file.storage_sources]]
 id = 0
@@ -704,23 +702,21 @@ kept conservative and reflects the current server code rather than the older
 Scoped to what is genuinely absent — pieces that exist but are unfinished live under
 **⚠️ Partial** above, so this list stays usable for planning.
 
-- **Dashboards & alerting** (P1): `/metrics` (Prometheus) and structured tracing
-  (`tracing` + `tracing-subscriber` JSON + `tracing-appender`) are in place; what is
-  missing is a Grafana dashboard, alert rules, and distributed tracing export
-  (no OpenTelemetry/Jaeger dependency yet).
-  **First alert to add**: the server logs `📊 服务器统计: 在线会话=N` every minute —
-  *online sessions = 0 for 5 minutes* must page someone. On 2026-08-24 that number sat
-  at 0 for 13.4 hours while systemd showed `active`, the port was listening and HTTP
-  login worked; it surfaced only when a user reported being unable to send messages.
+- **Operational validation** (P1). The [regional monitoring guide](docs/REGIONAL_RAFT.md#单区指标采集与告警)
+  includes scrape targets, alert rules and a Grafana dashboard. Validate on-call
+  delivery in your deployment. Set `expect_traffic="true"` for continuously busy
+  clusters to alert on five minutes without online sessions. Distributed tracing
+  export remains open.
 - **Perf** (P2): batch send, index/query tuning, cache warmup, slow-query analysis
 - **Backup / DR** (P2): backup, restore and disaster-recovery runbooks.
   Load testing is *partially* covered — `scripts/pre-loadtest-check.sh` and
   `scripts/ci_gate.sh` exist and gate results are tracked in
   `privchat-docs/spec/06-ops/RELEASE_GATE.md`; the socket-stall harness is
   implemented (`privchat-load` `SocketStallProxy`, true TCP zero-window) and
-  first ran 2026-11-12 — it exposed a `sync/submit` hot-row lock convoy
-  (sender p99/tps FAIL, tracked as 闭环 TODO P0-5). The remaining gaps are that
-  fix plus the long-run isolated-host soaks, not the harness itself.
+  first ran on 2026-11-12. Commit `2565f83` shortened the lock window in
+  `sync/submit`. The best co-located results still missed G7 targets for
+  sender P99 and throughput. Isolated-host G7 verification remains open.
+  The regional Raft soak measures a separate workload.
 
 **Not on this list by design**: connection quality / reconnect / backoff / weak-network
 handling. Those live in the client SDK (`privchat-sdk`), not here — the server side is
@@ -770,7 +766,7 @@ heartbeat + session lifecycle, which is implemented.
 **Ready or mostly ready**: persistence, dedup, auth/session/device management, structured logging, `/metrics`, core IM workflows, QR login, transfer, Push pipeline.
 
 **Still required before production sign-off**: full integration test refresh, long-run
-load/soak, Grafana dashboard + alert rules, distributed tracing export, backup/restore,
+load/soak, deployed dashboard and alert delivery checks, distributed tracing export, backup/restore,
 DR plan.
 
 **Learned the hard way (2026-08-24)**: every health signal can be green while the
@@ -790,9 +786,8 @@ upstream (an edge nginx forwarding the bare-TCP gateway through `http {}` instea
 
 ### Near-term (P0)
 1. Refresh failing tests/examples after FlatBuffers and transfer refactors
-2. Grafana dashboard, alert rules, and production scrape examples.
-   **Start with `在线会话 = 0` sustained for 5 minutes** — see the 2026-08-24 note under
-   Project status for why a process-liveness check is not enough.
+2. Validate the [Grafana dashboard](deploy/grafana/regional-raft.json) and delivery of
+   [regional alerts](deploy/prometheus/regional-raft.rules.yml) during coordinator failover.
 3. Long-run load/soak and DB/query/cache/pool tuning
    (harness exists: `scripts/pre-loadtest-check.sh`, `scripts/ci_gate.sh`)
 4. Distributed tracing export (OpenTelemetry) — `tracing` is wired, export is not
@@ -845,7 +840,7 @@ Design docs live under **privchat-docs** or **privchat/docs**; see repo layout.
 
 ## 📄 License
 
-MIT. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).
 
 ## 🤝 Contributing
 
@@ -874,12 +869,12 @@ Contribution guide is not yet checked into this package. Please open an issue or
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![Test Coverage](https://img.shields.io/badge/coverage-95%25-brightgreen)]()
-[![License](https://img.shields.io/badge/license-MIT-blue)]()
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Rust Version](https://img.shields.io/badge/rust-1.90%2B-orange)]()
 
 **Core**: high coverage | **Production**: in progress | **Tests**: lib tests pass, full suite needs refresh | **SDK alignment**: high
 
-*Last updated: 2026-05-28*
+
 *Status: core library tests pass; integration tests/examples need refresh after protocol and transfer refactors*
 *Done: Messaging, groups, friends, @mention, reply, Reaction, presence, typing, notifications, file up/down, conversations, QR login, bot follow, transfer, Push*
 *Recent: unified token API, QR keys, server-event dispatch, room tickets, multi-vendor Push*

@@ -1,0 +1,284 @@
+{
+  "profile": "phase3-20261228145847",
+  "results": [
+    {
+      "path": "direct",
+      "round": 1,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10"
+      ],
+      "worker_p99_ms": [
+        271.742,
+        279.597,
+        288.596,
+        271.586
+      ],
+      "worst_batch": {
+        "p99_ms": 375.851,
+        "submit_rpc_p99_ms": 274.842,
+        "get_pts_p99_ms": 217.372
+      },
+      "verified_per_second": 97.28
+    },
+    {
+      "path": "transparent",
+      "round": 1,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10",
+        "--pool"
+      ],
+      "worker_p99_ms": [
+        264.026,
+        279.837,
+        254.597,
+        273.609
+      ],
+      "worst_batch": {
+        "p99_ms": 508.802,
+        "submit_rpc_p99_ms": 252.903,
+        "get_pts_p99_ms": 335.369
+      },
+      "verified_per_second": 95.09
+    },
+    {
+      "path": "routed",
+      "round": 1,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10",
+        "--pool",
+        "--routed-ingress"
+      ],
+      "worker_p99_ms": [
+        294.004,
+        294.195,
+        289.374,
+        295.486
+      ],
+      "worst_batch": {
+        "p99_ms": 507.223,
+        "submit_rpc_p99_ms": 360.365,
+        "get_pts_p99_ms": 244.489
+      },
+      "verified_per_second": 95.81
+    },
+    {
+      "path": "transparent",
+      "round": 2,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10",
+        "--pool"
+      ],
+      "worker_p99_ms": [
+        275.157,
+        276.653,
+        277.861,
+        274.549
+      ],
+      "worst_batch": {
+        "p99_ms": 525.123,
+        "submit_rpc_p99_ms": 323.983,
+        "get_pts_p99_ms": 375.388
+      },
+      "verified_per_second": 95.46
+    },
+    {
+      "path": "routed",
+      "round": 2,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10",
+        "--pool",
+        "--routed-ingress"
+      ],
+      "worker_p99_ms": [
+        259.121,
+        288.855,
+        280.26,
+        286.624
+      ],
+      "worst_batch": {
+        "p99_ms": 482.805,
+        "submit_rpc_p99_ms": 348.961,
+        "get_pts_p99_ms": 368.448
+      },
+      "verified_per_second": 97.5
+    },
+    {
+      "path": "direct",
+      "round": 2,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10"
+      ],
+      "worker_p99_ms": [
+        250.941,
+        252.099,
+        256.243,
+        252.15
+      ],
+      "worst_batch": {
+        "p99_ms": 736.843,
+        "submit_rpc_p99_ms": 469.438,
+        "get_pts_p99_ms": 337.615
+      },
+      "verified_per_second": 98.22
+    },
+    {
+      "path": "routed",
+      "round": 3,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10",
+        "--pool",
+        "--routed-ingress"
+      ],
+      "worker_p99_ms": [
+        290.882,
+        262.897,
+        262.903,
+        262.975
+      ],
+      "worst_batch": {
+        "p99_ms": 467.399,
+        "submit_rpc_p99_ms": 277.521,
+        "get_pts_p99_ms": 321.487
+      },
+      "verified_per_second": 95.72
+    },
+    {
+      "path": "direct",
+      "round": 3,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10"
+      ],
+      "worker_p99_ms": [
+        289.174,
+        271.153,
+        271.873,
+        268.977
+      ],
+      "worst_batch": {
+        "p99_ms": 524.408,
+        "submit_rpc_p99_ms": 284.757,
+        "get_pts_p99_ms": 292.144
+      },
+      "verified_per_second": 98.25
+    },
+    {
+      "path": "transparent",
+      "round": 3,
+      "command": [
+        "bash",
+        "scripts/gate-msg-e2e.sh",
+        "multi",
+        "--raft-release",
+        "--raft-groups",
+        "2",
+        "--capacity",
+        "group",
+        "--groups",
+        "4",
+        "--group-rounds",
+        "10",
+        "--pool"
+      ],
+      "worker_p99_ms": [
+        261.539,
+        290.148,
+        261.62,
+        279.723
+      ],
+      "worst_batch": {
+        "p99_ms": 485.323,
+        "submit_rpc_p99_ms": 366.721,
+        "get_pts_p99_ms": 243.721
+      },
+      "verified_per_second": 95.22
+    }
+  ]
+}

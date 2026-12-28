@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef" }
 privchat = { path = "../.." }
 privchat-internal = { path = "../privchat-internal" }
 anyhow = "1"
@@ -25,3 +26,6 @@ tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+rcgen = "0.14"

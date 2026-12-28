@@ -48,16 +48,36 @@ async fn connect(seed: &str, pins: Vec<String>) -> Result<Pending> {
     Ok(pending)
 }
 
-async fn register(client: &TransportClient, registration: Bytes) -> Result<(ClientEvents, Lease)> {
-    let events = client.events().await?;
-    let answer = client
-        .request_with_options(registration, control(REGISTER))
-        .await?;
-    let lease: Lease = serde_json::from_slice(&answer).context("Msg rejected registration")?;
+fn validate(lease: &Lease, floor: u64, revision: u64) -> Result<()> {
+    lease.validate_contract(false)?;
     ensure!(
         lease.generation > 0 && lease.endpoints.len() <= 32,
         "invalid lease"
     );
+    ensure!(
+        lease.topology_term >= floor && lease.revision >= revision,
+        "stale Msg topology"
+    );
+    if lease.revision != 0 {
+        privchat_internal::Advertisement {
+            revision: lease.revision,
+            endpoints: lease.endpoints.clone(),
+        }
+        .validate()?;
+    }
+    Ok(())
+}
+
+async fn register(
+    client: &TransportClient,
+    registration: Bytes,
+    floor: u64,
+    revision: u64,
+) -> Result<(ClientEvents, Lease)> {
+    let events = client.events().await?;
+    let answer = control(client, REGISTER, registration).await?;
+    let lease: Lease = serde_json::from_slice(&answer).context("Msg rejected registration")?;
+    validate(&lease, floor, revision)?;
     Ok((events, lease))
 }
 
@@ -65,10 +85,26 @@ pub(super) async fn open(
     candidates: Vec<String>,
     cfg: &Config,
     secret: &str,
-) -> Result<(String, TransportClient, ClientEvents, Lease)> {
+    min_topology_term: u64,
+    min_revision: u64,
+    known: &[String],
+    instance: [u8; 16],
+    slot: u8,
+) -> Result<(
+    String,
+    TransportClient,
+    ClientEvents,
+    Lease,
+    std::time::Instant,
+)> {
     let registration: Bytes = serde_json::to_vec(&Registration {
+        versions: vec![privchat_internal::LINK_VERSION],
         gate: cfg.node_id.clone(),
+        instance: Some(instance),
+        slot,
         secret: secret.to_owned(),
+        min_topology_term,
+        min_revision,
     })?
     .into();
     let mut seeds = candidates.into_iter().peekable();
@@ -87,8 +123,13 @@ pub(super) async fn open(
                     Ok(p) => p,
                     Err(e) => { eprintln!("Msg unavailable at {seed}: {e}"); continue; }
                 };
-                match register(pending.0.as_ref().unwrap(), registration.clone()).await {
-                    Ok((events,lease)) => return Ok((seed,pending.0.take().unwrap(),events,lease)),
+                let sent = std::time::Instant::now();
+                match register(pending.0.as_ref().unwrap(), registration.clone(), min_topology_term, min_revision).await {
+                    Ok((_, ref lease)) if lease.slot != slot => eprintln!("Msg refused pool slot {slot}"),
+                    Ok((_, ref lease)) if min_revision != 0 && lease.revision == min_revision && lease.endpoints != known => {
+                        eprintln!("Msg topology conflict at {seed} for revision {min_revision}");
+                    }
+                    Ok((events,lease)) => return Ok((seed,pending.0.take().unwrap(),events,lease,sent)),
                     Err(e) => eprintln!("Msg registration failed at {seed}: {e}"),
                 }
             }
@@ -112,13 +153,33 @@ mod tests {
     use super::*;
     use tokio::{io::AsyncReadExt, net::TcpListener};
 
+    #[test]
+    fn reconnect_rejects_older_or_unversioned_topology() {
+        let mut lease: Lease = serde_json::from_str(r#"{"generation":1,"endpoints":[]}"#).unwrap();
+        assert!(validate(&lease, 0, 0).is_ok());
+        assert!(validate(&lease, 1, 0).is_err());
+        lease.topology_term = 8;
+        assert!(validate(&lease, 9, 0).is_err());
+        assert!(validate(&lease, 8, 0).is_ok());
+        assert!(validate(&lease, 7, 0).is_ok());
+        lease.revision = 3;
+        lease.endpoints = vec!["127.0.0.1:9301".into()];
+        assert!(validate(&lease, 7, 4).is_err());
+        assert!(validate(&lease, 7, 3).is_ok());
+        lease.endpoints.push("127.0.0.1:9301".into());
+        assert!(validate(&lease, 7, 3).is_err());
+        lease.endpoints = vec!["0.0.0.0:9301".into()];
+        assert!(validate(&lease, 7, 3).is_err());
+    }
+
     #[tokio::test]
     async fn stalled_handshakes_are_bounded_and_cancelled() -> Result<()> {
         let mut cfg: Config = toml::from_str(include_str!("../../../gate.example.toml"))?;
         cfg.pins = vec!["00".repeat(32)];
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let seeds = vec![listener.local_addr()?.to_string(); WIDTH + 1];
-        let attempt = tokio::spawn(async move { open(seeds, &cfg, "unused").await });
+        let attempt =
+            tokio::spawn(async move { open(seeds, &cfg, "unused", 0, 0, &[], [1; 16], 0).await });
         let mut peers = Vec::new();
         timeout(Duration::from_secs(3), async {
             for _ in 0..WIDTH {

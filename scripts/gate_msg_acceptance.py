@@ -846,6 +846,12 @@ class Acceptance:
         text=path.read_text()
         metrics={key:int(value) for key,value in re.findall(
             r'^privchat_raft_(\w+)\{[^}]+\} (\d+)$',text,re.MULTILINE)}
+        if deadlines is not None:
+            keys="throttled projection_deadlines_total projection_failures_total projection_consecutive_failures sample_timestamp_seconds projection_warning journal_read_slots_used hot_page_bytes pending_entries pending_bytes stall_seconds".split()
+            sample=tuple(metrics.get(k) for k in keys)
+            if sample!=getattr(self,"last_projection_sample",None):
+                self.last_projection_sample=sample
+                print("projection metric sample",dict(zip(keys,sample)),flush=True)
         if metrics.get("throttled")!=int(throttled): return False
         if deadlines is not None:
             if metrics.get("projection_deadlines_total")!=deadlines: return False

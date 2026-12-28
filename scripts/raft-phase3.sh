@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Isolated single-region Release. No external cluster or user data.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+unset PROTOC PRIVCHAT_RAFT_GROUP_COMMIT PRIVCHAT_RAFT_CHANNEL_BATCH PRIVCHAT_BURST_TRACE PRIVCHAT_BURST_IO
+profile=${2:-phase3-$(date +%Y%m%d%H%M%S)}
+if [[ $# -gt 2 || ! $profile =~ ^phase3-[0-9]{14}$ || -n ${PYTHONOPTIMIZE:-} ]]; then
+    echo "expected phase3-YYYYMMDDhhmmss and enabled Python assertions" >&2
+    exit 2
+fi
+export PRIVCHAT_CAPACITY_BUILD="$profile"
+dir=".artifacts/$profile"
+release="target/$profile/release"
+
+snapshot_sources() {
+    local repo
+    for repo in privchat privchat-sdk msgtrans privchat-protocol; do
+        (
+            cd "../$repo"
+            git ls-files -co --exclude-standard -z -- '*.rs' '*.toml' '*.sql' '*.fbs' |
+                xargs -0 shasum -a 256
+            if [[ -f Cargo.lock ]]; then shasum -a 256 Cargo.lock; fi
+        ) >"$dir/$repo.$1"
+    done
+}
+
+fixture_hashes() {
+    shasum -a 256 scripts/raft-phase3.sh scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
+        scripts/raft_{fault,recovery,capacity,soak}_release.py scripts/gate-msg-{capacity,e2e}.sh \
+        scripts/{gate_msg_e2e,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
+        ../privchat-sdk/scripts/restart-fault-proxy.py
+}
+
+binary_hashes() {
+    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,examples/capacity_ping,examples/raft_native_probe} \
+        "../privchat-sdk/$release/examples/accounts"
+}
+
+check_inputs() {
+    fixture_hashes | cmp "$dir/scripts.sha256" -
+    binary_hashes | cmp "$dir/builds.sha256" -
+}
+
+compile_release() {
+    if [[ $OSTYPE == darwin* ]]; then
+        local llvm
+        llvm="$(rustc --print sysroot)/lib"
+        if [[ -f "$llvm/libLLVM.dylib" ]]; then
+            export DYLD_FALLBACK_LIBRARY_PATH="$llvm${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
+        fi
+    fi
+    cargo build --locked --release --target-dir "target/$profile" -p privchat -p privchat-msg \
+        -p privchat-gate --bins --example capacity_ping --example raft_native_probe
+    (cd ../privchat-sdk && cargo build --locked --release --target-dir "target/$profile" \
+        -p privchat-sdk --example accounts)
+}
+
+step() {
+    local name=$1
+    shift
+    check_inputs
+    echo "$name" | tee -a "$dir/acceptance.status"
+    "$@" >"$dir/$name.log" 2>&1
+    check_inputs
+}
+
+case "${1:-}" in
+    preflight)
+        if [[ -e target/$profile || -e ../privchat-sdk/target/$profile ]]; then
+            echo "choose an unused build directory" >&2
+            exit 2
+        fi
+        mkdir -p .artifacts
+        mkdir "$dir"
+        echo "$profile" | tee "$dir/profile"
+        fixture_hashes >"$dir/scripts.sha256"
+        snapshot_sources sources
+        compile_release >"$dir/build.log" 2>&1
+        snapshot_sources after
+        for repo in privchat privchat-sdk msgtrans privchat-protocol; do
+            cmp "$dir/$repo.sources" "$dir/$repo.after"
+        done
+        binary_hashes >"$dir/builds.sha256"
+        step frozen python3 scripts/raft_frozen_ingress.py --raft-release
+        step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
+        step native python3 scripts/raft_native_ingress.py --raft-release
+        step faults python3 scripts/raft_fault_release.py "$profile" "$dir/faults"
+        step recovery python3 scripts/raft_recovery_release.py "$profile" "$dir/recovery"
+        base=(bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2)
+        step archive "${base[@]}" --acceptance migrate --archive-restore
+        step migrate "${base[@]}" --acceptance migrate --routed-ingress
+        step capacity python3 scripts/raft_capacity_release.py "$profile" "$dir/capacity"
+        step pool "${base[@]}" --reconnect-gates 16 --pool-cut --routed-ingress
+        step smoke python3 scripts/raft_soak_release.py "$profile" "$dir/smoke" --smoke
+        step routed-smoke python3 scripts/raft_routed_soak.py "$profile" "$dir/routed-smoke" --smoke
+        echo passed | tee -a "$dir/acceptance.status"
+        ;;
+    verify-inputs)
+        check_inputs
+        ;;
+    *)
+        echo "usage: $0 preflight [phase3-YYYYMMDDhhmmss] | verify-inputs phase3-YYYYMMDDhhmmss" >&2
+        exit 2
+        ;;
+esac

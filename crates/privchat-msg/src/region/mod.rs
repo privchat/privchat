@@ -12,6 +12,8 @@ const CHECKPOINT: &[u8] = b"pg-checkpoint-v1";
 fn checkpoint_default() -> u64 {
     8192
 }
+mod ingress;
+mod router;
 mod net;
 mod wire;
 mod pressure;
@@ -52,6 +54,9 @@ struct Peer {
     addr: String,
     pin: String,
     msg: String,
+    ingress: Option<String>,
+    #[serde(default)]
+    routed: bool,
     #[serde(default)]
     spare: bool,
 }
@@ -162,8 +167,9 @@ impl Config {
                 p.region == self.region && p.id > 0 && ids.insert(p.id),
                 "invalid, duplicate or cross-region voter"
             );
+            ensure!(!p.routed || p.ingress.is_some(), "routed Msg requires ingress");
             ensure!(!p.pin.is_empty(), "missing voter pin");
-            for s in [&p.addr, &p.msg] {
+            for s in [&p.addr, &p.msg].into_iter().chain(&p.ingress) {
                 let a = s.parse::<std::net::SocketAddr>()?;
                 ensure!(
                     a.port() != 0 && !a.ip().is_unspecified() && endpoints.insert(a),
@@ -533,6 +539,7 @@ fn batch_deadline_is_bounded_and_preserves_shard_order() {
 }
 
 struct Client {
+    leaders: router::directory::Leaders,
     waits: Vec<metrics::Waits>,
     paths: Vec<PathBuf>,
     readers: Budget,
@@ -544,6 +551,29 @@ struct Client {
 }
 #[async_trait::async_trait]
 impl Authority for Client {
+    fn ingress_route(&self, channel: u64) -> Option<regional::ingress::Route> {
+        let (group, epoch) = if self.persisted.len() == 1 {
+            (0, 0)
+        } else {
+            (*self.routes[channel_partition(channel)].try_read().ok()?)?
+        };
+        if group >= self.persisted.len() { return None; }
+        let current = self.leaders.route(channel, group, epoch);
+        (current.leader != 0 && current.term != 0).then_some(current)
+    }
+
+    async fn wait_ingress_route(&self, channel: u64) -> Option<regional::ingress::Route> {
+        if self.persisted.len() == 1 {
+            return self.ingress_route(channel);
+        }
+        let guard = self.read_route(channel_partition(channel)).await.ok()?;
+        let (group, epoch) = (*guard)?;
+        if group >= self.persisted.len() { return None; }
+        // Sample the election after obtaining the published placement.
+        let current = self.leaders.route(channel, group, epoch);
+        (current.leader != 0 && current.term != 0).then_some(current)
+    }
+
     fn quiet_generation(&self) -> Option<u64> {
         self.budget.generation.quiet()
     }
@@ -1771,7 +1801,11 @@ pub async fn run(
         });
         (permits, net::hold_snapshot_slots(&tx[net::SNAPSHOT]))
     });
-    let outbound = net::serve(&c, &cfg, tx, receive_budget.clone(), lost).await?;
+    let leaders = router::directory::Leaders::default();
+    let (outbound, ingress_keys) =
+        net::serve(&c, &cfg, tx, receive_budget.clone(), lost, &keys).await?;
+    let mut ingress =
+        ingress::Ingress::start(&c, &cfg, &keys, leaders.clone(), &ingress_keys).await?;
     #[cfg(test)]
     let _snapshot_outbound = saturate.then(|| {
         outbound
@@ -1843,6 +1877,7 @@ pub async fn run(
         });
     }
     let client = Arc::new(Client {
+        leaders,
         waits: nodes.iter().map(|_| metrics::Waits::default()).collect(),
         paths: nodes.iter().map(|n| n.config.path()).collect(),
         readers: Arc::new(tokio::sync::Semaphore::new(8)),
@@ -1865,6 +1900,8 @@ pub async fn run(
     loop {
         drive_groups(&mut nodes, &mut incoming).await?;
         let owner = (nodes[0].raw.raft.term, nodes[0].raw.raft.leader_id);
+        client.leaders.update(nodes.iter().map(|n| (n.raw.raft.term, n.raw.raft.leader_id)));
+        ingress.update(owner);
         let primary = nodes[0].raw.raft.state == StateRole::Leader;
         if serving
             .as_ref()
@@ -1897,6 +1934,7 @@ pub async fn run(
             serving = Some(terms.clone());
             regional::install(client.clone())?;
             let (cfg, bind, keys) = (cfg.clone(), bind.clone(), keys.clone());
+            let ingress_keys = ingress_keys.clone();
             // Try alternate voters before the last coordinator on disconnect.
             // Include the coordinator last, even if the original seed was a
             // different voter. Only a serving leader can issue a new lease.
@@ -1904,8 +1942,8 @@ pub async fn run(
                 .peers
                 .iter()
                 .filter(|p| p.id != c.node_id)
-                .map(|p| p.msg.clone())
-                .chain(std::iter::once(bind.clone()))
+                .chain(c.peers.iter().filter(|p| p.id == c.node_id))
+                .map(|p| p.ingress.as_ref().unwrap_or(&p.msg).clone())
                 .collect();
             let projects: Vec<_> = nodes
                 .iter()
@@ -1944,7 +1982,7 @@ pub async fn run(
                     projection::repair_sequences(&pool, terms[0]).await?;
                     directory.load(&pool).await?;
                     tokio::select! {
-                        result=app.run_msg_with_endpoints(bind,keys,endpoints)=>result?,
+                        result=app.run_msg_with_routes(bind,keys,endpoints,terms[0],ingress_keys)=>result?,
                         result=directory.monitor(plan)=>result?,
                     }
                     Ok::<_, anyhow::Error>(())
@@ -2042,6 +2080,7 @@ pub async fn run(
                     return Ok(())
                 }
             }
+            result=ingress.stopped()=>anyhow::bail!("Msg ingress stopped: {result:?}"),
             Some((group,id))=failures.recv()=>{
                 let node=&mut nodes[group];
                 node.raw.report_unreachable(id);
@@ -2107,6 +2146,8 @@ mod tests {
                     addr: format!("127.0.0.1:{}", 9200 + id),
                     msg: format!("127.0.0.1:{}", 9300 + id),
                     pin: "test".into(),
+                    ingress: None,
+                    routed: false,
                     spare: false,
                 })
                 .collect(),
@@ -4250,6 +4291,7 @@ async fn delivery_read_pins_route_waits_for_owner_and_coordinator() -> Result<()
     let ch = 77;
     let p = channel_partition(ch);
     let client = Client {
+        leaders: Default::default(),
         waits: (0..3).map(|_| metrics::Waits::default()).collect(),
         paths: vec![],
         readers: byte_budget(),

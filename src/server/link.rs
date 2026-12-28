@@ -46,20 +46,7 @@ fn unavailable_rpc_preserves_gate_binding_and_has_no_success_payload() -> Result
     Ok(())
 }
 
-fn wire_refusal(
-    binding: &Option<Binding>,
-    client_seq: u32,
-    code: privchat_protocol::ErrorCode,
-) -> Result<Bytes> {
-    let body =
-        privchat_protocol::encode_message(&privchat_protocol::protocol::SendMessageResponse {
-            client_seq,
-            reason_code: code.code(),
-            server_message_id: 0,
-            message_seq: 0,
-        })?;
-    response(binding, body.into())
-}
+use crate::regional::ingress::wire_refusal;
 
 #[test]
 fn wire_refusal_echoes_only_sequence_and_binding() -> Result<()> {
@@ -152,6 +139,7 @@ fn pending_wire_receipt_is_bound_to_claim_and_channel() {
 }
 
 pub(super) struct Preflight {
+    deadline: Option<Instant>,
     wire_send: bool,
     pub(super) trace: Option<([u8; 16], Instant)>,
     backend: Arc<PrivchatSessionHandler>,
@@ -269,11 +257,19 @@ impl Preflight {
         rpc: bool,
         payload: &Bytes,
     ) -> Result<Option<crate::regional::submit_view::View>, Bytes> {
-        tokio::select! {
-            biased;
-            _ = self.retired.cancelled() => Err(Bytes::new()),
-            result = self.check_live(id, rpc, payload) => result,
-        }
+        let check = async {
+            tokio::select! {
+                biased;
+                _ = self.retired.cancelled() => Err(Bytes::new()),
+                result = self.check_live(id, rpc, payload) => result,
+            }
+        };
+        let Some(end) = self.deadline else { return check.await };
+        // Only bound pre-dispatch reads. A handed-off write may still commit.
+        if Instant::now() >= end { return Err(Bytes::new()); }
+        let result = tokio::time::timeout_at(end.into(), check).await.map_err(|_| Bytes::new())?;
+        if Instant::now() >= end { return Err(Bytes::new()); }
+        result
     }
 
     async fn check_live(
@@ -478,7 +474,16 @@ impl Retirements {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct RegisterFrame {
+    #[serde(default)]
+    via: Option<RoutedHop>,
+    #[serde(flatten)]
+    registration: Registration,
+}
+
 struct Node {
+    routed: bool,
     id: String,
     generation: u64,
     last: Instant,
@@ -487,12 +492,56 @@ struct Node {
 #[derive(Default)]
 pub(super) struct Routes {
     nodes: DashMap<SessionId, Node>,
-    owners: DashMap<String, SessionId>,
+    owners: DashMap<String, GateOwner>,
     sessions: DashMap<(SessionId, u64), SessionId>,
     reverse: DashMap<SessionId, (SessionId, Origin, CancellationToken)>,
     next: AtomicU64,
 }
+struct GateOwner {
+    instance: Option<[u8; 16]>,
+    links: [Option<SessionId>; 2],
+}
+
 impl Routes {
+    fn attach(&self, reg: &Registration, link: SessionId) -> Result<()> {
+        ensure!(reg.slot < 2 && (reg.slot == 0 || reg.instance.is_some()), "invalid Gate slot");
+        let mut owner = self.owners.entry(reg.gate.clone()).or_insert_with(|| GateOwner {
+            instance: reg.instance,
+            links: [None; 2],
+        });
+        ensure!(owner.instance == reg.instance, "duplicate gate instance");
+        let slot = &mut owner.links[reg.slot as usize];
+        ensure!(slot.is_none(), "duplicate gate slot");
+        *slot = Some(link);
+        Ok(())
+    }
+
+    fn detach(&self, gate: &str, link: SessionId) {
+        self.owners.remove_if_mut(gate, |_, owner| {
+            for slot in &mut owner.links {
+                if *slot == Some(link) { *slot = None; }
+            }
+            owner.links.iter().all(Option::is_none)
+        });
+    }
+
+    // A reverse map entry may outlive its registration until the link
+    // actor drains callbacks. Never hold a map guard across transport I/O.
+    fn delivery_live(&self, id: SessionId, link: SessionId, origin: &Origin, closing_ack: bool) -> bool {
+        let registered = self.nodes.get(&link).is_some_and(|node| {
+            node.id == origin.gate && node.generation == origin.generation
+                && node.last.elapsed().as_secs() < LEASE_SECS
+        });
+        if !registered {
+            return false;
+        }
+        match self.sessions.get(&(link, origin.session)) {
+            Some(current) => *current == id,
+            // CLOSE may be received before the response to DROP_SESSION.
+            None => closing_ack,
+        }
+    }
+
     fn retire(&self, id: SessionId) {
         if let Some((_, (_, _, token))) = self.reverse.remove(&id) {
             token.cancel();
@@ -523,30 +572,34 @@ impl GateDelivery {
         biz: u8,
         data: Bytes,
     ) -> Result<Bytes, TransportError> {
-        let (link, origin, _) = self
-            .routes
-            .as_ref()
-            .unwrap()
-            .reverse
+        let routes = self.routes.as_ref().unwrap();
+        let (link, origin, retired) = routes.reverse
             .get(&id)
             .ok_or_else(dead)?
             .clone();
+        if retired.is_cancelled() || !routes.delivery_live(id, link, &origin, false) {
+            return Err(dead());
+        }
         let mut buf = BytesMut::with_capacity(10 + data.len());
         buf.put_u8(op);
         buf.put_u64(origin.session);
         buf.put_u8(biz);
         buf.extend_from_slice(&data);
-        let result = self
-            .server
-            .upgrade()
-            .ok_or_else(dead)?
+        let server = self.server.upgrade().ok_or_else(dead)?;
+        let pending = server
             .request_with_options(
                 link,
                 buf.freeze(),
                 RequestOptions::new().timeout(Duration::from_secs(12)),
-            )
-            .await?;
-        if result.first() != Some(&1) {
+            );
+        let result = tokio::select! {
+            biased;
+            _ = retired.cancelled(), if op != DROP_SESSION => return Err(dead()),
+            reply = tokio::time::timeout(Duration::from_secs(12), pending) => {
+                reply.map_err(|_| dead())??
+            },
+        };
+        if result.first() != Some(&1) || !routes.delivery_live(id, link, &origin, op == DROP_SESSION) {
             return Err(dead());
         }
         Ok(result.slice(1..))
@@ -614,8 +667,10 @@ pub(super) struct Ingress {
     pub routes: Arc<Routes>,
     pub keys: HashMap<String, String>,
     pub server: OnceLock<Weak<TransportServer>>,
-    pub pending: DashMap<SessionId, Instant>,
-    pub endpoints: Vec<String>,
+    pub pending: DashMap<SessionId, (Instant, Option<[u8; 32]>)>,
+    pub ingress_keys: crate::regional::ingress_peer::PeerKeys,
+    pub topology: tokio::sync::watch::Receiver<Advertisement>,
+    pub topology_term: u64,
 }
 impl Ingress {
     pub fn watch(self: &Arc<Self>) {
@@ -630,7 +685,7 @@ impl Ingress {
                 let expired: Vec<_> = this
                     .pending
                     .iter()
-                    .filter(|n| n.elapsed().as_secs() > 6)
+                    .filter(|n| n.value().0.elapsed().as_secs() > 6)
                     .map(|n| *n.key())
                     .chain(
                         this.routes
@@ -657,57 +712,87 @@ impl Ingress {
         }
     }
     async fn handle(&self, link: SessionId, p: Packet, reply: Option<Responder>) -> Result<()> {
-        let arrival = crate::regional::submit_timing::trace_enabled().then(Instant::now);
+        let received = Instant::now();
+        let arrival = crate::regional::submit_timing::trace_enabled().then_some(received);
         let ext = p.ext_header();
+        if ext == ROUTE_CHALLENGE {
+            ensure!(!self.ingress_keys.is_empty() && p.payload().is_empty(), "unexpected Msg challenge");
+            let r = reply.context("challenge requires request")?;
+            let nonce = rand::random::<[u8; 32]>();
+            {
+                let mut pending = self.pending.get_mut(&link).context("not pending")?;
+                ensure!(pending.1.is_none(), "duplicate Msg challenge");
+                pending.1 = Some(nonce);
+            }
+            r.respond(nonce.to_vec()).await?;
+            return Ok(());
+        }
         if ext == REGISTER {
             let r = reply.context("registration requires request")?;
             ensure!(
                 self.pending.contains_key(&link) && p.payload().len() < 4096,
                 "unexpected register"
             );
-            let reg: Registration = serde_json::from_slice(p.payload())
+            let RegisterFrame { via, registration: reg } = serde_json::from_slice(p.payload())
                 .map_err(|_| anyhow::anyhow!("registration format"))?;
             ensure!(
                 self.keys.get(&reg.gate) == Some(&reg.secret),
                 "gate credentials"
             );
+            ensure!(
+                self.topology_term >= reg.min_topology_term,
+                "stale Msg topology"
+            );
+            let contract = reg.negotiate(via.is_some())?;
+            let challenge = self.pending.get(&link).context("registration expired")?.1;
+            crate::regional::ingress_peer::verify_role(
+                &self.ingress_keys, challenge, &reg, self.topology_term, via.as_ref(),
+            )?;
+            let snapshot = self.topology.borrow().clone();
+            ensure!(snapshot.revision >= reg.min_revision, "stale Msg advertisement");
             let generation = rand::random::<u64>().max(1);
-            match self.routes.owners.entry(reg.gate.clone()) {
-                dashmap::mapref::entry::Entry::Vacant(e) => {
-                    e.insert(link);
-                }
-                _ => anyhow::bail!("duplicate gate"),
-            }
+            self.routes.attach(&reg, link)?;
             self.pending.remove(&link);
             self.routes.nodes.insert(
                 link,
                 Node {
                     id: reg.gate,
+                    routed: via.is_some(),
                     generation,
                     last: Instant::now(),
                     retirements: Retirements::default(),
                 },
             );
             r.respond(serde_json::to_vec(&Lease {
+                contract: Some(contract),
+                slot: reg.slot,
                 generation,
-                endpoints: self.endpoints.clone(),
+                endpoints: snapshot.endpoints,
+                revision: snapshot.revision,
+                topology_term: self.topology_term,
             })?)
             .await?;
             return Ok(());
         }
-        let (gate, generation) = {
+        let (gate, generation, routed) = {
             let mut node = self.routes.nodes.get_mut(&link).context("not registered")?;
             ensure!(node.last.elapsed().as_secs() < LEASE_SECS, "lease expired");
             if ext == HEARTBEAT {
                 node.last = Instant::now();
             }
-            (node.id.clone(), node.generation)
+            (node.id.clone(), node.generation, node.routed)
         };
         if ext == HEARTBEAT {
-            reply
-                .context("heartbeat")?
-                .respond(Bytes::from_static(b"ok"))
-                .await?;
+            let mut response = Bytes::from_static(b"ok");
+            if !p.payload().is_empty() {
+                let revision = u64::from_be_bytes(p.payload().as_ref().try_into()?);
+                let snapshot = self.topology.borrow();
+                ensure!(revision <= snapshot.revision, "stale Msg advertisement");
+                if revision < snapshot.revision {
+                    response = serde_json::to_vec(&*snapshot)?.into();
+                }
+            }
+            reply.context("heartbeat")?.respond(response).await?;
             return Ok(());
         }
         if ext == CLOSE {
@@ -715,8 +800,17 @@ impl Ingress {
             self.disconnect(link, sid).await;
             return Ok(());
         }
+        use crate::regional::ingress::{ingress_channel, Route, FROZEN};
+        let (hint, ext) = match Route::parse(ext)? {
+            Some((hint, origin)) => {
+                ensure!(routed && reply.is_some(), "unexpected routed frame");
+                (Some(hint), origin)
+            }
+            None => (None, ext),
+        };
         let open = ext == OPEN;
-        let (o, trace) = Origin::decode_traced(if open { p.payload() } else { ext })?;
+        ensure!(!open || hint.is_none(), "routed open");
+        let (o, trace, budget) = Origin::decode_link(if open { p.payload() } else { ext }, routed)?;
         ensure!(
             o.gate == gate && o.generation == generation,
             "gate identity mismatch"
@@ -797,6 +891,50 @@ impl Ingress {
             self.disconnect(link, key.1).await;
             return Ok(());
         }
+        if let Some(hint) = hint {
+            ensure!(ingress_channel(p.biz_type(), p.payload()) == Some(hint.channel),
+                "route does not match channel");
+            let current = crate::regional::ingress_route(hint.channel);
+            if current != Some(hint) {
+                // No application request has been dispatched. Only this
+                // branch can authorize the ingress to retry a stale route.
+                let responder = reply.context("missing route responder")?;
+                if let Some(route) = current {
+                    responder.respond(route.refresh()).await?;
+                    return Ok(());
+                }
+                // Do not retain the application frame or block the multiplexed
+                // link. A thawed placement is only a hint for a fresh attempt.
+                let Some(wait) = crate::regional::ingress::RouteWait::acquire() else {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100), responder.respond(Bytes::from_static(FROZEN))
+                    ).await;
+                    return Ok(());
+                };
+                let limit = Duration::from_secs(2);
+                let end = received + budget.map_or(limit, |b| b.remaining.min(limit));
+                let routes = self.routes.clone();
+                tokio::spawn(async move {
+                    let route = tokio::select! {
+                        biased;
+                        _ = retired.cancelled() => return,
+                        _ = tokio::time::sleep_until(end.into()) => None,
+                        result = crate::regional::wait_ingress_route(hint.channel) => result,
+                    };
+                    if !routes.delivery_live(id, link, &o, false) {
+                        return;
+                    }
+                    let route = route.filter(|_| Instant::now() < end);
+                    let answer = route.map(Route::refresh).unwrap_or_else(|| Bytes::from_static(FROZEN));
+                    if let Ok(Ok(RespondOutcome::Written)) =
+                        tokio::time::timeout(Duration::from_millis(100), responder.respond(answer)).await
+                    {
+                        wait.written(route.is_some());
+                    }
+                });
+                return Ok(());
+            }
+        }
         if o.transport == 2 {
             if let Some(mut info) = self.backend.peers.get_mut(&id) {
                 info.peer_addr = o.peer;
@@ -807,6 +945,7 @@ impl Ingress {
         let preflight = (crate::regional::enabled()
             && p.biz_type() != super::MessageType::PingRequest as u8)
             .then(|| Preflight {
+                deadline: budget.map(|b| received + b.remaining),
                 wire_send: p.biz_type() == super::MessageType::SendMessageRequest as u8
                     && reply.is_some(),
                 trace: trace.zip(arrival),
@@ -833,18 +972,23 @@ impl Ingress {
 #[async_trait::async_trait]
 impl SessionHandler for Ingress {
     async fn on_connected(&self, id: SessionId, _: ConnectionInfo) {
-        self.pending.insert(id, Instant::now());
+        self.pending.insert(id, (Instant::now(), None));
     }
     async fn on_request(&self, id: SessionId, p: Packet, r: Responder) {
         self.receive(id, p, Some(r)).await
     }
     async fn on_message(&self, id: SessionId, p: Packet, _: SessionSender) {
+        // msgtrans also delivers unmatched responses here after cancellation.
+        // A late receipt must never be dispatched as a new one-way frame.
+        if p.packet_type() != msgtrans::PacketType::OneWay {
+            return;
+        }
         self.receive(id, p, None).await
     }
     async fn on_disconnected(&self, link: SessionId, _: CloseReason) {
         self.pending.remove(&link);
         if let Some((_, n)) = self.routes.nodes.remove(&link) {
-            self.routes.owners.remove_if(&n.id, |_, s| *s == link);
+            self.routes.detach(&n.id, link);
             let ids: Vec<_> = self
                 .routes
                 .sessions
@@ -872,6 +1016,33 @@ impl SessionHandler for Ingress {
 
 #[cfg(test)]
 mod retirement_tests {
+    #[test]
+    fn pool_rejects_duplicate_instances_and_ignores_late_disconnects() {
+        let routes = Routes::default();
+        let mut reg: Registration = serde_json::from_str(r#"{"gate":"test","secret":"unused"}"#).unwrap();
+        let first = SessionId::new(1);
+        let second = SessionId::new(2);
+        let replacement = SessionId::new(3);
+        routes.attach(&reg, first).unwrap();
+        reg.slot = 1;
+        assert!(routes.attach(&reg, second).is_err());
+        reg.instance = Some([1; 16]);
+        assert!(routes.attach(&reg, second).is_err());
+        routes.detach("test", first);
+        routes.attach(&reg, second).unwrap();
+        assert!(routes.attach(&reg, first).is_err());
+        reg.slot = 0;
+        routes.attach(&reg, first).unwrap();
+        routes.detach("test", first);
+        routes.attach(&reg, replacement).unwrap();
+        routes.detach("test", first);
+        routes.detach("test", second);
+        reg.instance = Some([2; 16]);
+        assert!(routes.attach(&reg, first).is_err());
+        routes.detach("test", replacement);
+        routes.attach(&reg, first).unwrap();
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -901,6 +1072,40 @@ mod retirement_tests {
             .await
             .unwrap();
         assert_eq!(seen.lock().unwrap().len(), total);
+    }
+
+    #[test]
+    fn reverse_delivery_fences_late_receipts_and_expired_leases() {
+        let routes = Routes::default();
+        let link = SessionId::new(1);
+        let id = SessionId::new(2);
+        let origin = Origin {
+            gate: "g".into(), generation: 3, session: 4,
+            client: "127.0.0.1:1".parse().unwrap(), peer: "127.0.0.1:1".parse().unwrap(),
+            transport: 1, source: 1, binding: None,
+        };
+        let key = (link, origin.session);
+        routes.sessions.insert(key, id);
+        let live = |closing| routes.delivery_live(id, link, &origin, closing);
+        assert!(!live(false));
+        routes.nodes.insert(link, Node {
+            id: origin.gate.clone(), generation: 3, last: Instant::now(),
+            routed: true, retirements: Default::default(),
+        });
+        assert!(live(false));
+        routes.sessions.remove(&key);
+        assert!(!live(false));
+        assert!(live(true));
+        routes.sessions.insert(key, SessionId::new(5));
+        assert!(!live(true));
+        assert!(!live(false));
+        routes.sessions.insert(key, id);
+        routes.nodes.get_mut(&link).unwrap().generation = 6;
+        assert!(!live(false));
+        routes.nodes.get_mut(&link).unwrap().generation = 3;
+        routes.nodes.get_mut(&link).unwrap().last -= Duration::from_secs(LEASE_SECS);
+        assert!(!live(false));
+        assert!(!live(true));
     }
 
     #[tokio::test]

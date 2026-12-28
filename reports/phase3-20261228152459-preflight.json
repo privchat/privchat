@@ -1,0 +1,167 @@
+{
+  "profile": "phase3-20261228152459",
+  "faults": {
+    "gate": [
+      20,
+      10,
+      13,
+      6
+    ],
+    "leader": [
+      20,
+      11,
+      14,
+      8
+    ],
+    "uncommitted": [
+      28,
+      9,
+      11,
+      12
+    ],
+    "lost-receipt": [
+      28,
+      9,
+      11,
+      12
+    ],
+    "outage": [
+      42
+    ]
+  },
+  "recovery": {
+    "timeout-rollback": [
+      38
+    ],
+    "timeout-committed": [
+      38
+    ],
+    "quorum": [
+      21,
+      10,
+      12,
+      8
+    ],
+    "shard": [
+      52,
+      29
+    ],
+    "rolling": [
+      293,
+      280,
+      258,
+      268
+    ],
+    "cold": [
+      44,
+      22,
+      25,
+      20
+    ],
+    "voter": [
+      341,
+      714
+    ],
+    "leader": [
+      345,
+      716
+    ]
+  },
+  "capacity": {
+    "profile": "phase3-20261228152459",
+    "raft-burst": [
+      {
+        "round": 1,
+        "groups": 1,
+        "p99_ms": 27.927
+      },
+      {
+        "round": 1,
+        "groups": 4,
+        "p99_ms": 63.083
+      },
+      {
+        "round": 2,
+        "groups": 1,
+        "p99_ms": 40.774
+      },
+      {
+        "round": 2,
+        "groups": 4,
+        "p99_ms": 60.445
+      },
+      {
+        "round": 3,
+        "groups": 1,
+        "p99_ms": 36.194
+      },
+      {
+        "round": 3,
+        "groups": 4,
+        "p99_ms": 72.38
+      }
+    ],
+    "raft-short": {
+      "worker_p99_ms": [
+        263.592,
+        275.874,
+        263.769,
+        262.453
+      ],
+      "worst_batch_p99_ms": 351.051
+    }
+  },
+  "smoke": {
+    "rss_growth_kib": null,
+    "batches": 2,
+    "messages": 200,
+    "p99_ms": 141.017,
+    "elapsed_s": 77.96073041700001,
+    "result": "smoke-only"
+  },
+  "evidence": {
+    "archive": [
+      "identical applied prefixes across all voters through [117, 776]",
+      "restored PG backup and replayed archived messages, PTS, routes, outbox, cursor versions and unread counts",
+      "identical applied prefixes across all voters through [125, 778]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "migrate": [
+      "identical applied prefixes across all voters through [93, 745]",
+      "['Msg ingress refreshed partition=1337 group=0 epoch=1', 'Msg ingress refreshed partition=1337 group=1 epoch=2']",
+      "identical applied prefixes across all voters through [94, 747]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "pool": [
+      "PASS live topology 1 -> 3, rejected 2",
+      "pool isolation: healthy links 16 surviving SDK sockets 27 of 48",
+      "pool isolation: healthy links 16 surviving SDK sockets 27 of 48",
+      "recovered per second {4: 12, 5: 4} last_s 5.09",
+      "difference samples 16 p99_ms 57.819",
+      "submit samples 16 p99_ms 201.09",
+      "stable read cursors, unread advanced from 0 to 2 16",
+      "PASS follower-only bootstrap and ingress reconnect 16",
+      "identical applied prefixes across all voters through [322, 298]",
+      "PASS coordinator reconnect 16"
+    ]
+  },
+  "sha256": {
+    "target/phase3-20261228152459/release/privchat": "6f8005c4a4fb17cd8f8876826de593ae41d3c3d200de8a278d11273b931ac713",
+    "target/phase3-20261228152459/release/privchat-msg": "9420192d87014b145a86df349c293d1602f1314dbbe00792142b665b72476910",
+    "target/phase3-20261228152459/release/privchat-gate": "58279e2d827bb3ddf82addccc598ff4a937d9d7519bc736255cbfe58a1826bfe",
+    "target/phase3-20261228152459/release/examples/capacity_ping": "8dfefe4d4fff861952daa3372065931bf08f3ce01788d22a36e347baa5460b9a",
+    "../privchat-sdk/target/phase3-20261228152459/release/examples/accounts": "cba318a88128ed83b0354455ac394bb9847e8465c8fe57dece56e284b33411a9",
+    "scripts/raft_soak_release.py": "797f6b47a4e880f19b56e5b9e4c40a205f9c82fff42288cc76c355aa344be9da",
+    "scripts/gate-msg-capacity.sh": "d48d195d6f1a8bb52d78056a4bc17fd7eb77b49899adda0e8e850cfa87129b64",
+    "scripts/gate-msg-e2e.sh": "d10ec72781b3ba2ecbd64741841bfb3385cf84a5dac113c05cbd7e541a7b4eba",
+    "scripts/gate_msg_acceptance.py": "abe89823178d3c94a670b21e86ec5ec81b945a3c008e341cc733ab6189f34e88",
+    "scripts/gate_msg_e2e.py": "041ab2761ffe8a9930a1fe816550bcf22d491264dc1fd3df3b80fbf894625467",
+    "scripts/gate_capacity.py": "716dc077176e71b1b1754d08a2edd23be0c28d0acc8bde8cc59dfd7414135cce",
+    "scripts/gate_soak_status.py": "8c6eb75550730a88b7ea58b5a46670b78bec43f05acba4b8047fd891d8c6edf2",
+    "scripts/raft_wal.py": "2db6bd175cde1d6841b38c6ee4681cf85f0ac210f0ef7f05e7684c157ef0c7d9",
+    "scripts/raft_prefix_audit.py": "5bff41f0db01cdf0505e634a898f88e9950e7a5e3e97ba6cf3ef2d1eedf16126",
+    "scripts/gate_burst_io.py": "fa828c35bb96a46e9a286ee1db85ffd8d6a375c894c3d7aec2a699603a6dcf0c"
+  }
+}

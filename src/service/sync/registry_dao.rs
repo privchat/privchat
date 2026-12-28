@@ -71,16 +71,27 @@ impl ClientMsgRegistryDao {
             channel_id: i64,
             channel_type: i16,
             decision: String,
-            created_at: i64,
+            receipt_timestamp: i64,
         }
 
+        // Registry creation time controls retention. It can be later than
+        // the ACK timestamp, especially after waiting for a Raft barrier.
+        // Probe the timeline only on a claim hit. Older installations can
+        // retain claims after pruning the commit or even the message.
         let row = sqlx::query_as::<_, RegistryRow>(
             r#"
-            SELECT
-                server_msg_id, pts, channel_id, channel_type,
-                decision, created_at
-            FROM privchat_client_msg_registry
-            WHERE sender_id = $1 AND device_id = $2 AND local_message_id = $3
+            SELECT r.server_msg_id, r.pts, r.channel_id, r.channel_type, r.decision,
+                COALESCE(
+                    (SELECT c.server_timestamp FROM privchat_commit_log c
+                     WHERE c.channel_id = r.channel_id AND c.pts = r.pts
+                       AND c.server_msg_id = r.server_msg_id AND c.sender_id = r.sender_id),
+                    (SELECT m.created_at FROM privchat_messages m
+                     WHERE m.message_id = r.server_msg_id AND m.channel_id = r.channel_id
+                       AND m.pts = r.pts AND m.sender_id = r.sender_id),
+                    r.created_at
+                ) AS receipt_timestamp
+            FROM privchat_client_msg_registry r
+            WHERE r.sender_id = $1 AND r.device_id = $2 AND r.local_message_id = $3
             "#,
         )
         .bind(sender_id as i64)
@@ -116,7 +127,7 @@ impl ClientMsgRegistryDao {
                     decision,
                     pts: Some(row.pts as u64),
                     server_msg_id: Some(row.server_msg_id as u64),
-                    server_timestamp: row.created_at,
+                    server_timestamp: row.receipt_timestamp,
                     local_message_id,
                     has_gap: false,
                     current_pts: row.pts as u64,
@@ -245,14 +256,42 @@ impl ClientMsgRegistryDao {
 }
 
 #[cfg(test)]
-mod tests {
-    #[tokio::test]
-    async fn test_register_and_check_duplicate() {
-        // 测试注册和幂等性检查
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL from scripts/raft-marker-recovery.sh"]
+async fn projected_receipt_retains_canonical_timestamp() -> anyhow::Result<()> {
+    let config = crate::config::DatabaseConfig {
+        max_connections: 1,
+        min_connections: 1,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::new_with_config(
+        &std::env::var("PRIVCHAT_TEST_DATABASE_URL")?, &config,
+    ).await?);
+    // Keep all mutations in this connection's private tables.
+    sqlx::raw_sql(r#"
+        CREATE TEMP TABLE privchat_client_msg_registry AS TABLE public.privchat_client_msg_registry WITH NO DATA;
+        CREATE TEMP TABLE privchat_commit_log AS TABLE public.privchat_commit_log WITH NO DATA;
+        CREATE TEMP TABLE privchat_messages AS TABLE public.privchat_messages WITH NO DATA;
+        INSERT INTO pg_temp.privchat_client_msg_registry
+            (local_message_id,server_msg_id,pts,channel_id,channel_type,sender_id,device_id,decision,created_at)
+            VALUES (11,22,33,44,1,55,'phone','accepted',1004);
+        INSERT INTO pg_temp.privchat_commit_log
+            (server_msg_id,pts,channel_id,sender_id,server_timestamp) VALUES
+            (22,33,44,55,1000), (22,33,45,55,2000);
+        INSERT INTO pg_temp.privchat_messages
+            (message_id,pts,channel_id,sender_id,created_at) VALUES (22,33,44,55,1000);
+    "#).execute(db.pool()).await?;
+    let dao = ClientMsgRegistryDao::new(db.clone());
+    assert!(dao.check_duplicate(55, "tablet", 11).await?.is_none());
+    assert!(dao.check_duplicate(56, "phone", 11).await?.is_none());
+    for expected in [1000, 1000, 1004] {
+        let receipt = dao.check_duplicate(55, "phone", 11).await?.unwrap();
+        assert_eq!(receipt.server_timestamp, expected);
+        assert_eq!((receipt.server_msg_id, receipt.pts), (Some(22), Some(33)));
+        if sqlx::query("DELETE FROM pg_temp.privchat_commit_log WHERE channel_id=44")
+            .execute(db.pool()).await?.rows_affected() == 0 {
+            sqlx::query("DELETE FROM pg_temp.privchat_messages").execute(db.pool()).await?;
+        }
     }
-
-    #[tokio::test]
-    async fn test_cleanup_old_records() {
-        // 测试清理旧记录
-    }
+    Ok(())
 }

@@ -1,0 +1,37 @@
+--- a/scripts/gate_msg_e2e.py
++++ b/scripts/gate_msg_e2e.py
+@@ -138,11 +138,15 @@
+     args.follower_ingress = True
+ if args.pool_cut and not args.reconnect_gates:
+     parser.error("--pool-cut requires --reconnect-gates")
++proxy_route = (args.routed_ingress and args.proxy and args.mode == "multi"
++               and args.raft_groups == 2 and not args.live_topology and not args.capacity
++               and not args.reconnect_gates and not args.acceptance and not args.restart
++               and not args.membership_client and not args.replace_voter and __debug__)
+ if args.follower_ingress and not args.reconnect_gates:
+     migration = (args.routed_ingress and args.acceptance=="migrate"
+                  and not args.pool and not args.archive_restore)
+-    if not migration and not (args.raft_release and args.capacity in ("group", "soak")):
+-        parser.error("follower ingress requires reconnect, routed migration or isolated Raft group/soak capacity")
++    if not proxy_route and not migration and not (args.raft_release and args.capacity in ("group", "soak")):
++        parser.error("follower ingress requires reconnect, routed migration, two-group routed proxy or isolated Raft group/soak capacity")
+     if args.live_topology and not args.pool:
+         parser.error("capacity with dynamic topology requires --pool")
+ if args.reconnect_gates:
+@@ -1442,6 +1446,16 @@
+     if args.proxy:
+         ips=subprocess.check_output(["psql",db["DATABASE_URL"],"-Atc","select distinct ip_address from privchat_login_logs"],cwd=tmp,env=env,text=True)
+         assert ips.strip()=="203.0.113.10",repr(ips)
++        if proxy_route:
++            for i, endpoint in enumerate(followers):
++                registrations = [line.split("registered at ")[1] for line in
++                                 (tmp/f"gate-{i}.log").read_text().splitlines() if "registered at " in line]
++                assert registrations == [endpoint], (endpoint, registrations)
++            classified = [peer["id"] for peer in peers if peer["id"] != args.leader and
++                          "Msg ingress classified first channel write" in
++                          (tmp/f"raft-{peer['id']}.log").read_text()]
++            assert classified, "no routed SDK send through a follower"
++            print("verified routed proxy", args.proxy, ips.strip(), "writers via", classified, flush=True)
+     if args.replace_voter:
+         from gate_msg_acceptance import until
+         def floor(i):

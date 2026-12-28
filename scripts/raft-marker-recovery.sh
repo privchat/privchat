@@ -36,3 +36,5 @@ do
     cargo test --locked -p privchat-msg "$case_name" -- --ignored | tee "$root/$case_name"
     grep -q 'test result: ok. 1 passed;' "$root/$case_name"
 done
+cargo test --locked -p privchat --lib projected_receipt_retains_canonical_timestamp -- --ignored | tee "$root/receipt"
+grep -q 'test result: ok. 1 passed;' "$root/receipt"

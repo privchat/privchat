@@ -1,0 +1,185 @@
+{
+  "profile": "phase3-20261228172052",
+  "preflight": {
+    "faults": {
+      "gate": [
+        20,
+        10,
+        13,
+        6
+      ],
+      "leader": [
+        20,
+        11,
+        14,
+        8
+      ],
+      "uncommitted": [
+        28,
+        9,
+        11,
+        12
+      ],
+      "lost-receipt": [
+        28,
+        9,
+        11,
+        12
+      ],
+      "outage": [
+        43
+      ]
+    },
+    "recovery": {
+      "timeout-rollback": [
+        37
+      ],
+      "timeout-committed": [
+        38
+      ],
+      "quorum": [
+        21,
+        10,
+        12,
+        8
+      ],
+      "shard": [
+        51,
+        27
+      ],
+      "rolling": [
+        293,
+        280,
+        258,
+        268
+      ],
+      "cold": [
+        44,
+        21,
+        25,
+        20
+      ],
+      "voter": [
+        343,
+        714
+      ],
+      "leader": [
+        347,
+        717
+      ]
+    },
+    "capacity": {
+      "raft-burst": [
+        {
+          "round": 1,
+          "groups": 1,
+          "p99_ms": 52.42
+        },
+        {
+          "round": 1,
+          "groups": 4,
+          "p99_ms": 88.862
+        },
+        {
+          "round": 2,
+          "groups": 1,
+          "p99_ms": 57.544
+        },
+        {
+          "round": 2,
+          "groups": 4,
+          "p99_ms": 61.65
+        },
+        {
+          "round": 3,
+          "groups": 1,
+          "p99_ms": 40.023
+        },
+        {
+          "round": 3,
+          "groups": 4,
+          "p99_ms": 73.722
+        }
+      ],
+      "raft-short": {
+        "worker_p99_ms": [
+          373.977,
+          371.118,
+          355.09,
+          366.719
+        ],
+        "worst_batch_p99_ms": 546.325
+      }
+    },
+    "timings": {
+      "timeout_refusal_ms": 2003,
+      "native_refusal_ms": 2003,
+      "reconnect": {
+        "registered": {
+          "per_second": {
+            "3": 16
+          },
+          "last_s": 3.301
+        },
+        "authenticated": {
+          "per_second": {
+            "3": 11,
+            "4": 5
+          },
+          "last_s": 4.62
+        },
+        "difference": {
+          "per_second": {
+            "3": 11,
+            "4": 5
+          },
+          "last_s": 4.62
+        },
+        "recovered": {
+          "per_second": {
+            "3": 10,
+            "4": 6
+          },
+          "last_s": 4.648
+        },
+        "difference_p99_ms": 9.968,
+        "submit_p99_ms": 61.499
+      }
+    }
+  },
+  "smoke": {
+    "direct": {
+      "rss_growth_kib": null,
+      "batches": 2,
+      "messages": 200,
+      "p99_ms": 193.393,
+      "elapsed_s": 76.734188667,
+      "result": "smoke-only"
+    },
+    "routed": {
+      "rss_growth_kib": null,
+      "batches": 2,
+      "messages": 200,
+      "p99_ms": 111.183,
+      "elapsed_s": 76.105209125,
+      "result": "smoke-only",
+      "ingress": {
+        "term": 1,
+        "leader": 1,
+        "slots_per_gate": [
+          2,
+          2
+        ],
+        "classified": [
+          2,
+          3
+        ]
+      }
+    }
+  },
+  "manifests": {
+    "scripts.sha256": "7c7f8c664f8056b8f973a050af3b939f94e12f969002084449d3acb062e74f0e",
+    "builds.sha256": "fa2d9d693a2bb3fe87e260ae6f93f88b06e6159455298ad2a85e09013393bfd9",
+    "raft_phase3_audit.py": "a29db75c2512841c6ae70f9f9c97b974813777bc7d7a17f3ca849646d99167be"
+  }
+}

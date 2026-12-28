@@ -1,0 +1,231 @@
+{
+  "profile": "phase3-20261228165802",
+  "faults": {
+    "gate": [
+      20,
+      10,
+      13,
+      6
+    ],
+    "leader": [
+      20,
+      11,
+      14,
+      8
+    ],
+    "uncommitted": [
+      28,
+      9,
+      11,
+      12
+    ],
+    "lost-receipt": [
+      28,
+      9,
+      11,
+      12
+    ],
+    "outage": [
+      42
+    ]
+  },
+  "recovery": {
+    "timeout-rollback": [
+      38
+    ],
+    "timeout-committed": [
+      38
+    ],
+    "quorum": [
+      21,
+      10,
+      12,
+      8
+    ],
+    "shard": [
+      51,
+      29
+    ],
+    "rolling": [
+      294,
+      281,
+      258,
+      268
+    ],
+    "cold": [
+      46,
+      20,
+      25,
+      20
+    ],
+    "voter": [
+      343,
+      714
+    ],
+    "leader": [
+      347,
+      716
+    ]
+  },
+  "capacity": {
+    "raft-burst": [
+      {
+        "round": 1,
+        "groups": 1,
+        "p99_ms": 91.586
+      },
+      {
+        "round": 1,
+        "groups": 4,
+        "p99_ms": 83.611
+      },
+      {
+        "round": 2,
+        "groups": 1,
+        "p99_ms": 59.511
+      },
+      {
+        "round": 2,
+        "groups": 4,
+        "p99_ms": 103.042
+      },
+      {
+        "round": 3,
+        "groups": 1,
+        "p99_ms": 60.952
+      },
+      {
+        "round": 3,
+        "groups": 4,
+        "p99_ms": 75.587
+      }
+    ],
+    "raft-short": {
+      "worker_p99_ms": [
+        466.787,
+        453.762,
+        431.44,
+        494.873
+      ],
+      "worst_batch_p99_ms": 732.923
+    }
+  },
+  "smoke": {
+    "groups": 2,
+    "seconds": 60,
+    "rss_growth_kib": null,
+    "batches": 2,
+    "messages": 200,
+    "p99_ms": 236.545,
+    "elapsed_s": 79.271682583,
+    "result": "smoke-only"
+  },
+  "routed-smoke": {
+    "path": "routed",
+    "seconds": 60,
+    "groups": 2,
+    "rss_growth_kib": null,
+    "batches": 2,
+    "messages": 200,
+    "p99_ms": 176.644,
+    "elapsed_s": 78.953579041,
+    "result": "smoke-only",
+    "ingress": {
+      "term": 1,
+      "leader": 1,
+      "slots_per_gate": [
+        2,
+        2
+      ],
+      "classified": [
+        2,
+        3
+      ]
+    }
+  },
+  "evidence": {
+    "frozen": [
+      "confirmed route wait outcomes {'active': 0, 'started_total': 1, 'saturated_total': 0, 'corrected_total': 1, 'unavailable_total': 0, 'aborted_total': 0}",
+      "identical applied prefixes across all voters through [90, 748]",
+      "['Msg ingress refreshed partition=465 group=0 epoch=1', 'Msg ingress refreshed partition=465 group=1 epoch=2']",
+      "identical applied prefixes across all voters through [91, 750]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "timeout": [
+      "confirmed pre-dispatch refusal after ms 2003",
+      "confirmed one durable retry and identical replay receipt",
+      "confirmed route wait outcomes {'active': 0, 'started_total': 1, 'saturated_total': 0, 'corrected_total': 0, 'unavailable_total': 1, 'aborted_total': 0}",
+      "identical applied prefixes across all voters through [82, 756]",
+      "['Msg ingress refreshed partition=465 group=0 epoch=1', 'Msg ingress refreshed partition=465 group=1 epoch=2']",
+      "identical applied prefixes across all voters through [83, 758]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "native": [
+      "native refusal and same-connection pong after 2003 ms",
+      "native rejection without PTS, commit or registry entry {'active': 0, 'started_total': 1, 'saturated_total': 0, 'corrected_total': 0, 'unavailable_total': 1, 'aborted_total': 0}",
+      "identical applied prefixes across all voters through [120, 724]",
+      "['Msg ingress refreshed partition=3625 group=0 epoch=1', 'Msg ingress refreshed partition=3625 group=1 epoch=2']",
+      "identical applied prefixes across all voters through [121, 726]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "archive": [
+      "identical applied prefixes across all voters through [125, 770]",
+      "restored PG backup and replayed archived messages, PTS, routes, outbox, cursor versions and unread counts",
+      "identical applied prefixes across all voters through [133, 772]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "migrate": [
+      "identical applied prefixes across all voters through [92, 746]",
+      "['Msg ingress refreshed partition=2237 group=0 epoch=1', 'Msg ingress refreshed partition=2237 group=1 epoch=2']",
+      "identical applied prefixes across all voters through [93, 748]",
+      "cold restart preserved mapping, missing directory refused",
+      "PASS"
+    ],
+    "pool": [
+      "routed ingress classified writes on followers [2, 3]",
+      "PASS live topology 1 -> 3, rejected 2",
+      "pool isolation: healthy links 16 surviving SDK sockets 27 of 48",
+      "pool isolation: healthy links 16 surviving SDK sockets 27 of 48",
+      "pre-cut SDK differences verified before projection 16",
+      "all Gates observed coordinator terms {(1, 2)}",
+      "registered per second {3: 16} last_s 3.399",
+      "authenticated per second {3: 5, 4: 11} last_s 4.597",
+      "difference per second {3: 5, 4: 11} last_s 4.613",
+      "recovered per second {3: 4, 4: 12} last_s 4.63",
+      "difference samples 16 p99_ms 23.461",
+      "submit samples 16 p99_ms 100.61",
+      "stable read cursors, unread advanced from 0 to 2 16",
+      "PASS follower-only bootstrap and ingress reconnect 16",
+      "identical applied prefixes across all voters through [328, 294]",
+      "PASS coordinator reconnect 16"
+    ]
+  },
+  "sha256": {
+    "target/phase3-20261228165802/release/privchat": "6bef7d42da6986a5c8c8623348248955f78464fa5a9e8fae8d631dab1e8b9796",
+    "target/phase3-20261228165802/release/privchat-msg": "2c7ef93aaac93e67323b5ba1f6f2f893003c2a699329b32f7767ee03d76f279c",
+    "target/phase3-20261228165802/release/privchat-gate": "0eebc65c78fb4e4a9d64d123c7c5f53e6c808fb52d17e23af3278e436bec9f83",
+    "target/phase3-20261228165802/release/examples/capacity_ping": "8dfefe4d4fff861952daa3372065931bf08f3ce01788d22a36e347baa5460b9a",
+    "target/phase3-20261228165802/release/examples/raft_native_probe": "458cd207040045e09cc87ff43f8900a0d7cb654df3b927dee11ac29acc307d62",
+    "../privchat-sdk/target/phase3-20261228165802/release/examples/accounts": "54e1811d2253c2ada9c4055d1fc9882719de5b967d8f8bc75f63826f4ecc0524",
+    "scripts/raft_native_ingress.py": "5ff9c38f9d55134127b8705239499e21c8d0c01680c61de93bd73b1829ca4c90",
+    "scripts/raft_frozen_ingress.py": "6dd265c2830fdc0912ad3f51f0d9e77a517d7bd4786d52659f419db9ccf10970",
+    "scripts/raft_reconnect.py": "ce158d0481f8c00b517715c8b7604047ea01ca3355d222df213b3f999cdcfcc6",
+    "scripts/raft_fault_release.py": "e6c80d0f3a64b915a803eb6e4585aa664b1f68926e249fea7606f0224b6123ee",
+    "scripts/raft_recovery_release.py": "9b4a515c0cce0cc105ff299cea80948fb45060c95fb3a597b6481fbf3aa490cb",
+    "scripts/raft_capacity_release.py": "e70bb08b6c98d713eabef284d4f837982ed72119a41806aea463b417aaaa0672",
+    "scripts/raft_soak_release.py": "797f6b47a4e880f19b56e5b9e4c40a205f9c82fff42288cc76c355aa344be9da",
+    "scripts/gate-msg-capacity.sh": "d48d195d6f1a8bb52d78056a4bc17fd7eb77b49899adda0e8e850cfa87129b64",
+    "scripts/gate-msg-e2e.sh": "d10ec72781b3ba2ecbd64741841bfb3385cf84a5dac113c05cbd7e541a7b4eba",
+    "scripts/gate_msg_e2e.py": "041ab2761ffe8a9930a1fe816550bcf22d491264dc1fd3df3b80fbf894625467",
+    "scripts/gate_msg_acceptance.py": "abe89823178d3c94a670b21e86ec5ec81b945a3c008e341cc733ab6189f34e88",
+    "scripts/gate_capacity.py": "716dc077176e71b1b1754d08a2edd23be0c28d0acc8bde8cc59dfd7414135cce",
+    "scripts/gate_soak_status.py": "8c6eb75550730a88b7ea58b5a46670b78bec43f05acba4b8047fd891d8c6edf2",
+    "scripts/raft_wal.py": "2db6bd175cde1d6841b38c6ee4681cf85f0ac210f0ef7f05e7684c157ef0c7d9",
+    "scripts/raft_prefix_audit.py": "5bff41f0db01cdf0505e634a898f88e9950e7a5e3e97ba6cf3ef2d1eedf16126",
+    "scripts/gate_burst_io.py": "fa828c35bb96a46e9a286ee1db85ffd8d6a375c894c3d7aec2a699603a6dcf0c"
+  }
+}

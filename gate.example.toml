@@ -1,6 +1,8 @@
 # privchat-gate --config-file gate.toml
 # Use a different registered name and PRIVCHAT_GATE_SECRET for each Gate.
 node_id = "gate-a"
+# Optional second connection. Use Msg with pool support on all candidates.
+# pool_size = 2
 seeds = ["127.0.0.1:9100"]
 # Optional private directory (create with mode 0700, one per Gate).
 # discovery_dir = "./gate-a-discovery"

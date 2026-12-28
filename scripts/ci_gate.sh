@@ -41,6 +41,9 @@ if [[ -z "${PRIVCHAT_TEST_REDIS_URL:-}" ]]; then
   exit 1
 fi
 
+echo "[gate] checking server runtime and build dependencies"
+bash scripts/check-server-deps.sh
+
 echo "[gate 1/4] cargo check --lib --bin privchat"
 cargo check --quiet --lib --bin privchat
 

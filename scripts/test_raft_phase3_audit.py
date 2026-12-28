@@ -1,0 +1,81 @@
+"""Faults in the combined report must not promote a single run to dual coverage."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import raft_phase3_audit as audit
+
+
+class Pair(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.profile = "phase3-20261228172052"
+        ingress = dict(term=1, leader=1, slots_per_gate=[2, 2], classified=[2, 3])
+        direct = dict(build="a")
+        routed = dict(build="a", runner="b")
+        outcome = dict(elapsed_s=75, result="smoke-only")
+        for name, value in (("pins", routed), ("fingerprints", direct), ("verify", outcome)):
+            mock = patch.object(audit, name, return_value=value.copy())
+            mock.start()
+            self.addCleanup(mock.stop)
+        for name, hashes in (("smoke", direct), ("routed-smoke", routed)):
+            path = self.root/name
+            path.mkdir()
+            meta = dict(profile=self.profile, groups=2, seconds=60, sha256=hashes)
+            result = outcome.copy()
+            row = {}
+            if name == "routed-smoke":
+                meta["path"] = "routed"
+                result["ingress"] = row["routed"] = ingress
+            (path/"inputs.json").write_text(json.dumps(meta))
+            (path/"result.json").write_text(json.dumps({**meta, **result}))
+            (path/"raft.log").write_text(json.dumps(dict(raft_audit=row)))
+
+    def test_smoke_cannot_pass_long(self):
+        self.assertEqual(set(audit.check_pair(self.root, self.profile, 60)), {"direct", "routed"})
+        for folder in ("smoke", "routed-smoke"):
+            (self.root/folder).rename(self.root/folder.replace("smoke", "long"))
+        with self.assertRaisesRegex(ValueError, "input mismatch"):
+            audit.check_pair(self.root, self.profile, 86400)
+
+    def test_different_build(self):
+        audit.pins.return_value["build"] = "c"
+        with self.assertRaisesRegex(ValueError, "build changed"):
+            audit.check_pair(self.root, self.profile, 60)
+
+    def test_duplicate_routed_log(self):
+        (self.root/"smoke/raft.log").write_bytes((self.root/"routed-smoke/raft.log").read_bytes())
+        with self.assertRaisesRegex(ValueError, "routed samples"):
+            audit.check_pair(self.root, self.profile, 60)
+
+    def test_wrong_result(self):
+        p = self.root/"routed-smoke/result.json"
+        p.write_text(p.read_text().replace("smoke-only", "passed-24h"))
+        with self.assertRaisesRegex(ValueError, "summary mismatch"):
+            audit.check_pair(self.root, self.profile, 60)
+
+    def test_no_preflight(self):
+        (self.root/"acceptance.status").write_text("passed")
+        with self.assertRaisesRegex(ValueError, "incomplete preflight"):
+            audit.check_preflight(self.root)
+
+
+class Reconnect(unittest.TestCase):
+    def setUp(self):
+        self.lines = [name+" per second {2: 5, 3: 11} last_s 4.0"
+                      for name in ("registered", "authenticated", "difference", "recovered")]
+        self.lines += ["difference samples 16 p99_ms 11.2", "submit samples 16 p99_ms 27.5"]
+
+    def test_rounding_to_next_second(self):
+        self.assertEqual(audit.reconnect(self.lines)["recovered"]["per_second"], {2: 5, 3: 11})
+
+    def test_incomplete_recovery(self):
+        for change in ("{2: 5, 3: 10} last_s 4.0", "{3: 1, 3: 16} last_s 4.0", "{3: 16} last_s 4.1"):
+            with self.assertRaises(ValueError):
+                audit.reconnect(["registered per second " + change] + self.lines[1:])
+        with self.assertRaises(ValueError):
+            audit.reconnect(self.lines[:-1])

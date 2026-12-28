@@ -38,6 +38,7 @@ rcgen = "0.14"
 msgtrans = { version = "2.0.0-beta.3", path = "../msgtrans/crates/msgtrans" }
 
 # 协议
+flatbuffers = "=25.12.19"
 privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef" }
 
 # 异步运行时
@@ -143,6 +144,10 @@ privchat-protocol = { path = "../privchat-protocol" }
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "raft_native_probe"
+path = "examples/raft_native_probe.rs"
 
 [[example]]
 name = "capacity_ping"

@@ -76,12 +76,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zoujiaqing/msgtrans
-          ref: 2c3086dc3b12da75aa20f0fbec448620b9a126e9
+          ref: 533505f5e04561aa70d4af054667aeaeff52dd34
           path: msgtrans
       - uses: actions/checkout@v4
         with:
           repository: privchat/privchat-protocol
-          ref: c5cbe557090deeb8b9f41d53ff0414ce949bb8ef
+          ref: 2c5c039ba6aa9c651bdc1391ca491b4937391937
           path: privchat-protocol
 
       - uses: actions/checkout@v4

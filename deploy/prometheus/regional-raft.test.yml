@@ -1,0 +1,121 @@
+rule_files: [regional-raft.rules.yml]
+evaluation_interval: 15s
+tests:
+  - name: Reject stale files even when exporter is up
+    interval: 15s
+    input_series:
+      - series: 'up{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '1x9'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '0x8 135'
+      - series: 'privchat_raft_leader_id{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '0x9'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PrivChatRaftLeaderUnknown
+        exp_alerts:
+          - exp_labels: {cluster: c, region: r, group: '0', severity: critical}
+            exp_annotations: {summary: 'No fresh observer reports a leader for group 0'}
+      - eval_time: 2m
+        alertname: PrivChatRaftLeaderUnknown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: PrivChatRaftSampleUnavailable
+        exp_alerts:
+          - exp_labels: {cluster: c, region: r, job: privchat-raft, instance: a, node: '1', severity: warning}
+            exp_annotations: {summary: 'Inspect Msg, clock and textfile collector on voter 1'}
+      - eval_time: 135s
+        alertname: PrivChatRaftSampleUnavailable
+        exp_alerts: []
+  - name: Ignore idle projection and keep distinct groups
+    interval: 15s
+    input_series:
+      - series: 'up{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '1x4'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '0+15x4'
+      - series: 'privchat_raft_pending_entries{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '0x4'
+      - series: 'privchat_raft_stall_seconds{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '30+15x4'
+      - series: 'privchat_raft_pending_entries{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
+        values: '4x3 0'
+      - series: 'privchat_raft_stall_seconds{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
+        values: '30+15x4'
+      - series: 'privchat_raft_wal_index_throttled{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
+        values: '1x3 0'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: PrivChatRaftProjectionStalled
+        exp_alerts:
+          - exp_labels: &pressure {cluster: c, region: r, node: '1', group: '1', instance: a, job: privchat-raft, severity: critical}
+            exp_annotations: {summary: 'Check PostgreSQL writer and projection for group 1'}
+      - eval_time: 45s
+        alertname: PrivChatRaftWritePressure
+        exp_alerts:
+          - exp_labels: *pressure
+            exp_annotations: {summary: 'Check disk, WAL index and projection limits on voter 1'}
+      - eval_time: 60s
+        alertname: PrivChatRaftProjectionStalled
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: PrivChatRaftWritePressure
+        exp_alerts: []
+  - name: Coordinator failover and complete loss of metrics
+    interval: 15s
+    input_series:
+      - series: 'up{job="privchat-coordinator",cluster="c",region="r",instance="a",expect_traffic="true"}'
+        values: '1x10 0x22'
+      - series: 'up{job="privchat-coordinator",cluster="c",region="r",instance="b",expect_traffic="true"}'
+        values: '0x10 1x9 0x12'
+      - series: 'privchat_connection_online_sessions{job="privchat-coordinator",cluster="c",region="r",instance="a",expect_traffic="true"}'
+        values: '0x10 stale'
+      - series: 'privchat_connection_online_sessions{job="privchat-coordinator",cluster="c",region="r",instance="b",expect_traffic="true"}'
+        values: '_x11 0x9 stale'
+    alert_rule_test:
+      - eval_time: 285s
+        alertname: PrivChatNoOnlineSessions
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrivChatNoOnlineSessions
+        exp_alerts:
+          - exp_labels: &coordinator {cluster: c, region: r, severity: critical}
+            exp_annotations: {summary: 'No online sessions for five minutes in r'}
+      - eval_time: 5m
+        alertname: PrivChatCoordinatorMetricsMissing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: PrivChatCoordinatorMetricsMissing
+        exp_alerts:
+          - exp_labels: *coordinator
+            exp_annotations: {summary: 'No coordinator session metrics in r'}
+      - eval_time: 8m
+        alertname: PrivChatNoOnlineSessions
+        exp_alerts: []
+  - name: Wrong voter identity, down scrape and an idle deployment
+    interval: 15s
+    input_series:
+      - series: 'up{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '1x24'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="a",cluster="c",region="r",node="2"}'
+        values: '0+15x24'
+      - series: 'up{job="privchat-raft",instance="b",cluster="c",region="r",node="2"}'
+        values: '0x24'
+      - series: 'up{job="privchat-coordinator",instance="c",cluster="c",region="r",expect_traffic="false"}'
+        values: '1x24'
+      - series: 'privchat_connection_online_sessions{job="privchat-coordinator",instance="c",cluster="c",region="r",expect_traffic="false"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PrivChatRaftSampleUnavailable
+        exp_alerts:
+          - exp_labels: {cluster: c, region: r, job: privchat-raft, instance: a, node: '1', severity: warning}
+            exp_annotations: {summary: 'Inspect Msg, clock and textfile collector on voter 1'}
+          - exp_labels: {cluster: c, region: r, job: privchat-raft, instance: b, node: '2', severity: warning}
+            exp_annotations: {summary: 'Inspect Msg, clock and textfile collector on voter 2'}
+      - eval_time: 6m
+        alertname: PrivChatNoOnlineSessions
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PrivChatCoordinatorMetricsMissing
+        exp_alerts: []

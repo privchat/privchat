@@ -296,6 +296,9 @@ impl Snapshot {
             .as_secs();
         let mut body = format!("privchat_raft_sample_timestamp_seconds{{{labels}}} {timestamp}\n");
         scheduling.publish(&labels, &mut body);
+        for (key, value) in regional::ingress::route_wait_metrics() {
+            writeln!(body, "privchat_raft_route_wait_{key}{{{labels}}} {value}").unwrap();
+        }
         for (direction, lanes) in [("send", send), ("receive", receive)] {
             for group in 0..c.groups {
                 writeln!(body,r#"privchat_raft_transport_refusals_total{{{labels},group="{group}",direction="{direction}"}} {}"#,lanes.refused(group)).unwrap();

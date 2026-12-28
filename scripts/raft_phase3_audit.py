@@ -1,0 +1,145 @@
+"""Recheck both single-region paths against one isolated preflight and its original logs."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+import raft_recovery_release as recovery
+from raft_capacity_release import burst, short
+from raft_routed_soak import pins, route_series
+from raft_soak_release import fingerprints, verify
+
+STAGES = "frozen timeout native faults recovery archive migrate capacity pool smoke routed-smoke passed".split()
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def check_pair(root, profile, seconds):
+    if seconds not in (60, 86400):
+        raise ValueError("unexpected duration")
+    direct = fingerprints(profile)
+    routed = pins(profile)
+    if any(routed.get(k) != v for k, v in direct.items()):
+        raise ValueError("build changed during verification")
+    result = {}
+    suffix = "smoke" if seconds == 60 else "long"
+    for name, hashes in (("direct", direct), ("routed", routed)):
+        d = root / (suffix if name == "direct" else "routed-" + suffix)
+        expected = dict(profile=profile, seconds=seconds, groups=2, sha256=hashes)
+        if name == "routed":
+            expected["path"] = name
+        if read(d/"inputs.json") != expected:
+            raise ValueError(f"{name} input mismatch")
+        recorded = read(d/"result.json")
+        log = d/"raft.log"
+        outcome = verify(log, profile, 2, seconds, recorded["elapsed_s"])
+        with log.open() as stream:
+            rows = (json.loads(line) for line in stream if line.startswith("{"))
+            if name == "routed":
+                outcome["ingress"] = route_series(rows)
+            elif any("routed" in row["raft_audit"] for row in rows):
+                raise ValueError("routed samples in direct run")
+        if recorded != {**expected, **outcome}:
+            raise ValueError(f"{name} summary mismatch")
+        result[name] = outcome
+    return result
+
+
+def reconnect(lines):
+    """Preserve the recovery slope, accounting for millisecond rounding at bucket edges."""
+    result = {}
+    for metric in ("registered", "authenticated", "difference", "recovered"):
+        samples = [line for line in lines if line.startswith(metric+" per second ")]
+        match = len(samples) == 1 and re.fullmatch(
+            metric + r" per second \{(\d+: \d+(?:, \d+: \d+)*)\} last_s (\d+(?:\.\d+)?)", samples[0])
+        if not match:
+            raise ValueError(f"missing or malformed {metric}")
+        pairs = [tuple(map(int, pair.split(": "))) for pair in match[1].split(", ")]
+        buckets = dict(pairs)
+        last = float(match[2])
+        if (len(buckets) != len(pairs) or min(buckets.values()) < 1 or sum(buckets.values()) != 16
+                or max(buckets) >= 75 or not max(buckets) <= last <= max(buckets)+1):
+            raise ValueError(f"inconsistent {metric} samples")
+        result[metric] = dict(per_second=buckets, last_s=last)
+    for metric in ("difference", "submit"):
+        values = [line for line in lines if line.startswith(metric+" samples ")]
+        match = len(values) == 1 and re.fullmatch(metric + r" samples 16 p99_ms (\d+(?:\.\d+)?)", values[0])
+        if not match:
+            raise ValueError(f"missing {metric} latency")
+        result[metric+"_p99_ms"] = float(match[1])
+    return result
+
+
+def check_preflight(root):
+    if (root/"acceptance.status").read_text().splitlines() != STAGES:
+        raise ValueError("incomplete preflight")
+    evidence = {
+        "frozen": ["confirmed route wait outcomes "],
+        "timeout": ["confirmed pre-dispatch refusal after ms ", "confirmed one durable retry"],
+        "native": ["native refusal and same-connection pong after ", "native rejection without PTS"],
+        "archive": ["restored PG backup and replayed archived messages"],
+        "migrate": ["['Msg ingress refreshed partition="],
+        "pool": ["routed ingress classified writes on followers", "pre-cut SDK differences verified before projection 16",
+                 "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
+    }
+    timings = {}
+    for step, markers in evidence.items():
+        lines = (root/(step+".log")).read_text().splitlines()
+        expected = "PASS coordinator reconnect 16" if step == "pool" else "PASS"
+        if (lines[-1:] != [expected] or lines[0] != f"isolated {root.name} release"
+                or not recovery.positions(lines, 2)
+                or any(sum(line.startswith(m) for line in lines) != 1 for m in markers)):
+            raise ValueError(f"incomplete {step}")
+        if step == "pool":
+            timings["reconnect"] = reconnect(lines)
+        if step in ("timeout", "native"):
+            line = next(s for s in lines if s.startswith(markers[0]))
+            ms = int(line[len(markers[0]):].removesuffix(" ms"))
+            if not 1900 <= ms < 3250:
+                raise ValueError(f"unexpected {step} refusal time")
+            timings[step+"_refusal_ms"] = ms
+    hashes = recovery.inputs(root.name)
+    faults = recovery.check_faults(root, hashes)
+    for case in ("recovery", "capacity"):
+        if read(root/case/"inputs.json") != hashes:
+            raise ValueError(f"{case} input mismatch")
+    verifier = hashlib.sha256(Path(recovery.__file__).read_bytes()).hexdigest()
+    if (root/"recovery/verifier.sha256").read_text() != verifier + "  scripts/raft_recovery_release.py\n":
+        raise ValueError("recovery verifier changed")
+    applied = {case: recovery.verify((root/"recovery"/(case+".log")).read_text().splitlines(),
+                                     root.name, case) for case in recovery.CASES}
+    if read(root/"recovery/result.json") != dict(profile=root.name, faults=faults, recovery=applied):
+        raise ValueError("recovery evidence mismatch")
+    capacity = {name: check((root/"capacity"/(name+".log")).read_text().splitlines(), root.name)
+                for name, check in (("raft-burst", burst), ("raft-short", short))}
+    if read(root/"capacity/result.json") != dict(profile=root.name, **capacity):
+        raise ValueError("capacity evidence mismatch")
+    return dict(faults=faults, recovery=applied, capacity=capacity, timings=timings)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile")
+    parser.add_argument("--preflight-only", action="store_true")
+    args = parser.parse_args()
+    if not __debug__ or os.getenv("PYTHONOPTIMIZE") or not re.fullmatch(r"phase3-[0-9]{14}", args.profile):
+        parser.error("expected isolated release and enabled assertions")
+    root = Path(".artifacts")/args.profile
+    check = ["bash", "scripts/raft-phase3.sh", "verify-inputs", args.profile]
+    subprocess.run(check, check=True)
+    report = dict(profile=args.profile, preflight=check_preflight(root), smoke=check_pair(root, args.profile, 60))
+    if not args.preflight_only:
+        report["soak"] = check_pair(root, args.profile, 86400)
+    report["manifests"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                           for p in (root/"scripts.sha256", root/"builds.sha256", Path(__file__))}
+    subprocess.run(check, check=True)
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

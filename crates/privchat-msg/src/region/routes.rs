@@ -537,6 +537,7 @@ async fn handoff_retries_refusal_but_fences_unknown_outcome() -> Result<()> {
     let (calls, mut queue) = mpsc::channel(8);
     let (_progress, rx) = watch::channel(9);
     let client = Client {
+        leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
         readers: byte_budget(),
@@ -588,6 +589,7 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
     let (calls, mut queue) = mpsc::channel(16);
     let (_progress, rx) = watch::channel(1);
     let client = Client {
+        leaders: Default::default(),
         waits: (0..4).map(|_| metrics::Waits::default()).collect(),
         paths: vec![],
         readers: byte_budget(),
@@ -697,11 +699,55 @@ pub(super) fn series_item(id: u64, pts: i64, claim: i64) -> Result<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn frozen_ingress_waits_for_publication_and_resamples_election() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(8);
+    let (_tx, pos) = watch::channel(1);
+    let client = Client {
+        leaders: Default::default(),
+        waits: vec![metrics::Waits::default(), metrics::Waits::default()],
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: (0..4096).map(|_| RwLock::new(Some((1, 7)))).collect(),
+        budget: pressure::Admission::new(2),
+        calls,
+        persisted: vec![pos.clone(), pos],
+    };
+    client.leaders.update([(2, 1), (3, 2)].into_iter());
+    let channel = 7;
+    let lock = &client.routes[channel_partition(channel)];
+    let mut owner = lock.write().await;
+    *owner = None;
+    assert!(client.ingress_route(channel).is_none());
+    let mut waiter = client.wait_ingress_route(channel);
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(client.ingress_route(8).unwrap().epoch, 7);
+    // A cancelled request cannot hold the directory or delay the move.
+    let mut expired = client.wait_ingress_route(channel);
+    assert!(futures::poll!(&mut expired).is_pending());
+    drop(expired);
+    client.leaders.update([(4, 3), (3, 2)].into_iter());
+    *owner = Some((0, 8));
+    drop(owner);
+    let route = waiter.await.unwrap();
+    assert_eq!((route.group, route.epoch, route.term, route.leader), (0, 8, 4, 3));
+    assert_eq!(client.ingress_route(channel), Some(route));
+    client.leaders.update([(5, 0), (3, 2)].into_iter());
+    assert!(client.wait_ingress_route(channel).await.is_none());
+    *lock.try_write().unwrap() = None;
+    client.leaders.update([(5, 1), (3, 2)].into_iter());
+    assert!(client.wait_ingress_route(channel).await.is_none());
+    assert!(queue.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Result<()> {
     use self::series_item as item;
     let (calls, mut queue) = mpsc::channel(8);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
         readers: byte_budget(),
@@ -803,6 +849,7 @@ async fn receipt_burst_leaves_foreground_and_other_groups_available() -> Result<
     let (calls, mut queue) = mpsc::channel(8);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
         readers: byte_budget(),
@@ -851,6 +898,7 @@ async fn ingress_generation_invalidated_at_queue_handoff_even_if_caller_drops() 
     let (calls, mut queue) = mpsc::channel(1);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
         readers: byte_budget(),

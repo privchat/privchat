@@ -12,9 +12,9 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 
 ### 核心目标
 
-- 🔒 **隐私优先**：端到端加密、完整的隐私控制、数据安全
-- ⚡ **极致性能**：百万级并发、毫秒级延迟、高可用架构
-- 🌍 **全球覆盖**：多地部署、智能路由、就近接入
+- 🔒 **附件静态加密**。服务端向有权限的用户发放文件密钥。消息正文端到端加密仍在规划中。
+- ⚡ **单区高可用**。多 Gate 和多 Msg 使用区内 Raft。[本机长稳与故障验收记录](reports/regional-raft.md)列出了负载和限制。
+- 🌍 **就近接入**。多地 Gate 可接入同一个 Msg Region。多 Region 写入仍在规划中。
 - 🎨 **用户友好**：直观易用、功能丰富、体验流畅
 - 🔧 **开发者友好**：清晰架构、完整文档、易于扩展
 
@@ -143,7 +143,7 @@ export PATH="$PWD/flatbuffers/build:$PATH"
 ```bash
 git clone --depth 1 https://github.com/privchat/privchat.git
 git init -q msgtrans
-git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git a87c190e0d0a7443bf63dbf5ee384102fac2c842
+git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 533505f5e04561aa70d4af054667aeaeff52dd34
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
 git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 2c5c039ba6aa9c651bdc1391ca491b4937391937
@@ -374,8 +374,6 @@ l1_ttl_secs = 3600
 # url = "从环境变量 REDIS_URL 读取"
 # pool_size = 10
 
-[file]
-default_storage_source_id = 0
 # 至少配置一个 [[file.storage_sources]]；支持 local 与 s3（S3/OSS/COS/MinIO/Garage）
 [[file.storage_sources]]
 id = 0
@@ -1067,8 +1065,8 @@ privchat/
 - **服务端核心功能覆盖度**: 高（核心 IM 能力处于 95%+ 区间，但不以 99% 标注）
 - **SDK 完成度**: 95% ✅ (所有核心功能完成，媒体预处理/缩略图已实现)
 - **生产就绪度**: 进行中。缺口是**运维侧**而非功能侧——`/metrics` 与结构化 tracing
-  （`tracing` + `tracing-subscriber` JSON + `tracing-appender`）已就位，待补的是 Grafana
-  面板、告警规则、分布式追踪导出（尚无 OpenTelemetry 依赖）、长时压测、备份与容灾。
+  （`tracing` + `tracing-subscriber` JSON + `tracing-appender`）已就位，仍需验证生产环境的 Grafana
+  展示与告警送达，并完成分布式追踪导出（尚无 OpenTelemetry 依赖）、长时压测、备份与容灾。
 - **测试状态**: 单元测试跑 `cargo test --lib`；依赖数据库的集成测试（`tests/*_db_test.rs`）需要
   `PRIVCHAT_TEST_DATABASE_URL` 或 `DATABASE_URL`，**缺库时是失败而不是跳过**——跳过却记
   「通过」的绿灯证明不了 SQL 契约。完整 `cargo test --no-fail-fast` 仍有过期测试/示例需修复。
@@ -1147,9 +1145,7 @@ privchat/
 
 ### 近期 (P0) — 缺口在运维，不在功能
 
-1. **告警与看板**：`/metrics` 与结构化 tracing（`tracing` + `tracing-subscriber` JSON
-   + `tracing-appender`）已就位，缺 Grafana 面板与告警规则。
-   **第一条要加的告警：`在线会话 = 0` 持续 5 分钟**——理由见「项目状态」里 2026-08-24 那段。
+1. [单区告警与看板](docs/REGIONAL_RAFT.md#单区指标采集与告警)已提供采集示例与规则。持续有流量的集群启用 `expect_traffic="true"` 后，在线会话连续五分钟为零会告警。上线前需核验面板展示和切主期间的实际通知送达。
 2. **集成测试刷新**：协议与 transfer 重构后部分测试/示例仍需更新
 3. **长时压测与调优**：harness 已有（`scripts/pre-loadtest-check.sh`、`scripts/ci_gate.sh`），
    缺的是长跑 soak 与 DB/查询/缓存/连接池调优
@@ -1210,7 +1206,7 @@ privchat/
 
 ## 📄 许可证
 
-本项目使用 MIT 许可证。详见 [LICENSE](LICENSE) 文件。
+本项目使用 Apache-2.0 许可证。详见 [LICENSE](LICENSE) 文件。
 
 ## 🤝 贡献
 
@@ -1244,12 +1240,12 @@ privchat/
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![Test Coverage](https://img.shields.io/badge/coverage-95%25-brightgreen)]()
-[![License](https://img.shields.io/badge/license-MIT-blue)]()
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Rust Version](https://img.shields.io/badge/rust-1.90%2B-orange)]()
 
 **核心功能**: 高覆盖 | **生产就绪**: 进行中 | **测试**: 库单测通过，全量需刷新 | **SDK对齐**: 高
 
-*最后更新：2026-05-28*
+
 *项目状态：核心库单测通过；FlatBuffers/transfer 重构后的部分集成测试和示例需要刷新*
 *已完成功能：消息、群组、好友、@提及、回复、Reaction、在线状态、输入状态、系统通知、文件上传/下载、会话管理、扫码登录、Bot follow、Channel Transfer、Push*
 *最新改进：统一 Token API、QR key、server-event、room ticket、多厂商 Push*

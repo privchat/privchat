@@ -371,7 +371,64 @@ impl Inbox {
     }
 }
 
+// One round trip per TCP lane, never part of a Raft acknowledgment.
+// Keep PCR1 credentials readable so a pre-handshake peer can be diagnosed.
+const HELLO: &[u8] = b"PCRW\x01\xf7";
+const INCOMPATIBLE: &[u8] = b"PCRW-incompatible";
+
+#[derive(Default)]
+struct PeerSessions {
+    accepted: std::sync::Mutex<BTreeMap<SessionId, u64>>,
+    server: std::sync::OnceLock<std::sync::Weak<TransportServer>>,
+}
+
+impl PeerSessions {
+    fn accept(&self, session: SessionId, peer: u64, hello: &[u8]) -> bool {
+        let mut accepted = self.accepted.lock().unwrap();
+        if hello != HELLO || accepted.contains_key(&session) {
+            accepted.remove(&session);
+            return false;
+        }
+        accepted.insert(session, peer);
+        true
+    }
+
+    fn allows(&self, session: SessionId, peer: u64) -> bool {
+        self.accepted.lock().unwrap().get(&session) == Some(&peer)
+    }
+
+    fn forget(&self, session: SessionId) {
+        self.accepted.lock().unwrap().remove(&session);
+    }
+
+    async fn close(&self, session: SessionId) {
+        self.forget(session);
+        if let Some(server) = self.server.get().and_then(std::sync::Weak::upgrade) {
+            let _ = server.close_session(session).await;
+        }
+    }
+}
+
+#[test]
+fn require_matching_wire_hello_per_connection_and_peer() {
+    let sessions = PeerSessions::default();
+    let id = SessionId::new(9);
+    assert!(!sessions.allows(id, 1));
+    assert!(!sessions.accept(id, 1, b"PCRW\x00"));
+    assert!(!sessions.allows(id, 1));
+    assert!(sessions.accept(id, 1, HELLO));
+    assert!(sessions.allows(id, 1));
+    assert!(!sessions.allows(id, 2));
+    assert!(!sessions.allows(id.next(), 1));
+    assert!(!sessions.accept(id, 2, HELLO));
+    assert!(!sessions.allows(id, 1));
+    assert!(sessions.accept(id.next(), 1, HELLO));
+    sessions.forget(id.next());
+    assert!(!sessions.allows(id.next(), 1));
+}
+
 struct Listener {
+    sessions: Arc<PeerSessions>,
     budget: Arc<Limits>,
     id: u64,
     headers: BTreeMap<u64, Bytes>,
@@ -380,13 +437,49 @@ struct Listener {
 }
 #[async_trait::async_trait]
 impl SessionHandler for Listener {
-    async fn on_request(&self, _: SessionId, _: Packet, _: Responder) {}
-    async fn on_message(&self, _: SessionId, p: Packet, _: SessionSender) {
-        let allowed = self
+    async fn on_request(&self, session: SessionId, p: Packet, reply: Responder) {
+        let Some((&from, _)) = self
             .headers
             .iter()
-            .find(|(_, h)| h.as_ref() == p.ext_header());
-        let Some((&from, _)) = allowed else { return };
+            .find(|(_, h)| h.as_ref() == p.ext_header())
+        else {
+            self.sessions.close(session).await;
+            return;
+        };
+        let ok = self.sessions.accept(session, from, p.payload());
+        let response = if ok { HELLO } else { INCOMPATIBLE };
+        let sent = tokio::time::timeout(Duration::from_secs(1), reply.respond(response)).await;
+        if !ok || !matches!(sent, Ok(Ok(_))) {
+            eprintln!("Raft peer {from} failed PCRW/1 handshake; check voter versions");
+            self.sessions.close(session).await;
+        }
+    }
+
+    async fn on_disconnected(&self, session: SessionId, _: CloseReason) {
+        self.sessions.forget(session);
+    }
+
+    async fn on_message(&self, session: SessionId, p: Packet, _: SessionSender) {
+        // msgtrans also delivers unmatched responses here after cancellation.
+        // A late receipt must never be dispatched as a new one-way frame.
+        if p.packet_type() != msgtrans::PacketType::OneWay {
+            return;
+        }
+        let Some((&from, _)) = self
+            .headers
+            .iter()
+            .find(|(_, h)| h.as_ref() == p.ext_header())
+        else {
+            self.sessions.close(session).await;
+            return;
+        };
+        if !self.sessions.allows(session, from) {
+            eprintln!(
+                "Raft peer {from} sent data without PCRW/1 handshake; upgrade all voters together"
+            );
+            self.sessions.close(session).await;
+            return;
+        }
         if p.payload().len() > super::FRAME_LIMIT {
             return;
         }
@@ -404,6 +497,8 @@ impl SessionHandler for Listener {
             0
         };
         let Ok(m) = super::wire::decode(data) else {
+            eprintln!("Raft peer {from} sent invalid PCRW/1 frame; closing lane");
+            self.sessions.close(session).await;
             return;
         };
         if m.to != self.id
@@ -443,7 +538,8 @@ pub async fn serve(
     tx: Lanes<Sender<Inbound>>,
     budget: Arc<Limits>,
     failures: Sender<(usize, u64)>,
-) -> Result<BTreeMap<u64, Links>> {
+    gates: &std::collections::HashMap<String, String>,
+) -> Result<(BTreeMap<u64, Links>, privchat::regional::ingress_peer::PeerKeys)> {
     let keys: BTreeMap<String, String> =
         serde_json::from_str(&std::env::var("PRIVCHAT_RAFT_KEYS")?)
             .context("invalid Raft credentials")?;
@@ -456,12 +552,19 @@ pub async fn serve(
                 == keys.len(),
         "require distinct peer credentials"
     );
+    let mut ingress_keys = privchat::regional::ingress_peer::PeerKeys::new();
     let mut headers = BTreeMap::new();
     for peer in &c.peers {
         let key = keys
             .get(&peer.id.to_string())
             .context("missing voter key")?;
         ensure!((32..=128).contains(&key.len()), "invalid voter key size");
+        ensure!(!gates.values().any(|gate| gate == key), "Gate and voter keys must be distinct");
+        if peer.routed {
+            ingress_keys.insert(peer.id, privchat::regional::ingress_peer::PeerKey::derive(
+                &c.identity(), peer.id, key.as_bytes(),
+            )?);
+        }
         headers.insert(
             peer.id,
             Bytes::from(serde_json::to_vec(&("PCR1", c.identity(), peer.id, key))?),
@@ -478,11 +581,13 @@ pub async fn serve(
         .key_pem(std::fs::read_to_string(
             cfg.tls_key_path.as_ref().context("missing TLS key")?,
         )?);
+    let sessions = Arc::new(PeerSessions::default());
     let server = Arc::new(
         TransportServerBuilder::new()
             .protocol(proto)
             .max_connections(4 * c.peers.len())
             .build(Arc::new(Listener {
+                sessions: sessions.clone(),
                 budget,
                 id: c.node_id,
                 headers,
@@ -491,6 +596,7 @@ pub async fn serve(
             }))
             .await?,
     );
+    let _ = sessions.server.set(Arc::downgrade(&server));
     tokio::spawn(async move {
         let result = server.serve().await;
         eprintln!("Raft listener stopped: {result:?}");
@@ -515,6 +621,7 @@ pub async fn serve(
                 .connect_timeout(Duration::from_millis(600));
             tokio::spawn(async move {
                 let mut active: Option<TransportClient> = None;
+                let mut retry_after = tokio::time::Instant::now();
                 while let Some((data, _permit)) = receive.recv().await {
                     let group = if multi { data[0] as usize } else { 0 };
                     // Snapshot errors lack attempt IDs. A delayed error must
@@ -525,6 +632,10 @@ pub async fn serve(
                         }
                     };
                     if active.is_none() {
+                        if tokio::time::Instant::now() < retry_after {
+                            failed();
+                            continue;
+                        }
                         let Ok(mut client) = TransportClientBuilder::new()
                             .protocol(proto.clone())
                             .build()
@@ -537,6 +648,20 @@ pub async fn serve(
                             tokio::time::timeout(Duration::from_secs(1), client.connect()).await,
                             Ok(Ok(_))
                         ) {
+                            failed();
+                            retire(client).await;
+                            continue;
+                        }
+                        let hello = client.request_with_options(
+                            Bytes::from_static(HELLO),
+                            RequestOptions::new().ext_header(header.clone()),
+                        );
+                        if !matches!(
+                            tokio::time::timeout(Duration::from_secs(1), hello).await,
+                            Ok(Ok(reply)) if reply.as_ref() == HELLO
+                        ) {
+                            eprintln!("Raft peer {id} lane {class}: PCRW/1 handshake failed or timed out; check connectivity and voter versions");
+                            retry_after = tokio::time::Instant::now() + Duration::from_secs(2);
                             failed();
                             retire(client).await;
                             continue;
@@ -564,7 +689,7 @@ pub async fn serve(
                 .map_err(|_| anyhow::anyhow!("invalid Raft lane count"))?,
         );
     }
-    Ok(output)
+    Ok((output, ingress_keys))
 }
 
 #[cfg(test)]

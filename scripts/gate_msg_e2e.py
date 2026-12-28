@@ -1,4 +1,5 @@
 """Isolated SDK smoke. No application credentials or existing databases used."""
+from raft_prefix_audit import compare as compare_prefix
 from raft_wal import Journal, fields as wal_fields
 import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
@@ -6,6 +7,12 @@ from contextlib import ExitStack, closing, contextmanager
 
 parser = argparse.ArgumentParser()
 parser.add_argument("mode", choices=["monolith", "multi"])
+parser.add_argument("--routed-ingress", action="store_true", help="terminate msgtrans on each follower and relay application requests")
+parser.add_argument("--pool-cut", action="store_true", help="drop one active link per Gate before coordinator loss")
+parser.add_argument("--pool", action="store_true", help="two registered links per Gate with live topology updates")
+parser.add_argument("--live-topology", action="store_true", help="update the Msg address list during live SDK sessions")
+parser.add_argument("--follower-ingress", action="store_true", help="cold start each Gate behind a single non-coordinator Msg")
+parser.add_argument("--reconnect-gates", type=int, choices=range(2, 17), help="isolated coordinator loss with one SDK workload per Gate")
 parser.add_argument("--transport", choices=["tcp","websocket","quic"], default="tcp")
 parser.add_argument("--phases", default="phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14")
 parser.add_argument("--proxy",choices=["v1","v2","xff"])
@@ -123,6 +130,28 @@ if args.acceptance:
     if args.acceptance == "gate" and args.mode != "multi":
         parser.error("gate loss requires multi")
     args.phases = "phase1,phase2" if args.acceptance not in ("load", "stall") else "phase1,phase2,phase3,phase4,phase5"
+if args.pool_cut:
+    args.pool = True
+if args.pool:
+    args.live_topology = True
+if args.live_topology or args.routed_ingress:
+    args.follower_ingress = True
+if args.pool_cut and not args.reconnect_gates:
+    parser.error("--pool-cut requires --reconnect-gates")
+if args.follower_ingress and not args.reconnect_gates:
+    migration = (args.routed_ingress and args.acceptance=="migrate"
+                 and not args.pool and not args.archive_restore)
+    if not migration and not (args.raft_release and args.capacity in ("group", "soak")):
+        parser.error("follower ingress requires reconnect, routed migration or isolated Raft group/soak capacity")
+    if args.live_topology and not args.pool:
+        parser.error("capacity with dynamic topology requires --pool")
+if args.reconnect_gates:
+    if (not __debug__ or args.raft_groups != 2 or not args.raft or args.mode != "multi" or args.transport != "tcp"
+            or args.acceptance or args.capacity or args.proxy or args.restart or args.membership_client
+            or args.restart_all or args.replace_voter or args.shard_failover or args.quorum_loss
+            or args.pg_failover or args.partition_fixture or args.db_tests):
+        parser.error("--reconnect-gates requires isolated multi TCP --raft-groups 2")
+    args.phases = "phase1,phase2"
 proxy_env = {}
 if args.proxy:
     if args.transport != ("websocket" if args.proxy=="xff" else "tcp"):
@@ -157,13 +186,24 @@ host = "127.0.0.1"
 env = {k: os.environ[k] for k in ["PATH","HOME","TMPDIR","LANG"] if k in os.environ}
 ports = set()
 def port():
-    while True:
-        with socket.socket() as s:
-            s.bind((host,0))
-            p = s.getsockname()[1]
-            if p not in ports:
-                ports.add(p)
-                return p
+    # Gate and monolith share a TCP/QUIC port. Check both before publishing
+    # the number. A bind race after release must still fail the test.
+    import errno
+    for _ in range(256):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind((host, 0))
+            p = tcp.getsockname()[1]
+            if p in ports:
+                continue
+            try:
+                udp.bind((host, p))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            ports.add(p)
+            return p
+    raise RuntimeError("no common TCP/UDP fixture port found after 256 attempts")
 
 def copy(src,dst, hold=None):
     try:
@@ -227,7 +267,13 @@ with ExitStack() as stack:
                 except ProcessLookupError: pass
                 child.wait()
             if child.poll() is None:
-                child.terminate()
+                # SIGTERM waits for connected clients. A restarted fixture DB
+                # is stopped before its clients by ExitStack. Ask this exact
+                # postmaster for fast shutdown so it can release shared memory.
+                if cmd[0] == "postgres":
+                    child.send_signal(signal.SIGINT)
+                else:
+                    child.terminate()
                 try: child.wait(timeout=8)
                 except subprocess.TimeoutExpired:
                     child.kill()
@@ -369,7 +415,6 @@ with ExitStack() as stack:
 
     if args.db_tests:
         test_env={**env,**db,"PRIVCHAT_TEST_DATABASE_URL":db["DATABASE_URL"],"PRIVCHAT_TEST_REDIS_URL":db["REDIS_URL"]}
-        if os.environ.get("PROTOC"): test_env["PROTOC"]=os.environ["PROTOC"]
         ignored = [
             "regional_proposal_rechecks_policy_in_postgres",
             "regional_series_prefix_retry_in_postgres",
@@ -417,7 +462,7 @@ with ExitStack() as stack:
             if args.transport=="websocket": ws=port()
             else: tcp=port()
     else:
-        keys={f"gate-{i}":secrets.token_hex(32) for i in range(2)}
+        keys={f"gate-{i}":secrets.token_hex(32) for i in range(args.reconnect_gates or 2)}
         def start_msg():
             return start("msg.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
                          {**db,"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
@@ -429,6 +474,22 @@ with ExitStack() as stack:
             if args.replace_voter:
                 seeds.append(f"{host}:{port()}")
                 peers.append(dict(id=4,region="local",msg=seeds[-1],addr=f"{host}:{port()}",pin=pin,spare=True))
+            if args.follower_ingress:
+                for peer in peers:
+                    peer["ingress"] = f"{host}:{port()}"
+                    if args.routed_ingress:
+                        peer["routed"] = True
+            if args.live_topology:
+                topology = tmp / "advertisement.json"
+                published = {p["id"]: p["ingress"] for p in peers}
+                if args.pool_cut:
+                    from raft_reconnect import ObservedLink
+                    relays = {}
+                    for node, address in published.items():
+                        relay = ObservedLink(stack, int(address.split(":")[1]))
+                        published[node] = f"{host}:{relay.port}"
+                        relays[published[node]] = relay
+                topology.write_text(json.dumps(dict(revision=1, endpoints=list(published.values()))))
             archive_config = ""
             if args.replace_voter or args.archive_restore or args.archive_stall:
                 archive_config='archive_dir="archive"\ncheckpoint_entries=4\n'
@@ -453,6 +514,7 @@ with ExitStack() as stack:
                     {**db, **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
                      **({"PRIVCHAT_SNAPSHOT_LOSS_FIXTURE":"1"} if args.drop_first_snapshot else {}),
                      **({"PRIVCHAT_PARTITION_FIXTURE":"1"} if args.partition_fixture else {}), "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
+                     **({"PRIVCHAT_MSG_ADVERTISE_FILE":str(topology)} if args.live_topology else {}),
                      **({"PRIVCHAT_MSG_ADVERTISE":""} if args.capacity=="link" else {}),
                      "PRIVCHAT_RAFT_CONFIG":str(path), "PRIVCHAT_RAFT_KEYS":json.dumps(credentials),
                      **({"PRIVCHAT_RAFT_CHANNEL_BATCH":"1"} if os.getenv("PRIVCHAT_RAFT_CHANNEL_BATCH")=="1" else {}),
@@ -486,6 +548,13 @@ with ExitStack() as stack:
             seed = link.port if args.capacity == "link" and not targets else msg
             config=dict(node_id=node,seeds=seeds if args.raft and not (args.capacity=="link" and not targets) else [f"{host}:{seed}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
                         quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=12000 if args.capacity else 32 if args.acceptance else 50)
+            if args.follower_ingress:
+                followers = [p["ingress"] for p in peers if p["id"] != args.leader]
+                if args.pool_cut:
+                    followers = [address for node_id, address in published.items() if node_id != args.leader]
+                config["seeds"] = [followers[len(targets) % len(followers)]]
+                if args.pool:
+                    config.update(pool_size=2, seeds=followers)
             if args.single_seed:
                 config["seeds"] = [original_seed]
                 config["discovery_dir"] = node + "-discovery"
@@ -493,6 +562,8 @@ with ExitStack() as stack:
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],{**proxy_env,"PRIVCHAT_GATE_SECRET":key})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
+            if args.pool:
+                wait(gate,node+".log",lambda: "Gate pool active=2" in (tmp/(node+".log")).read_text())
             targets.append(w if args.transport=="websocket" else t)
             children.append(gate)
         if args.restart:
@@ -504,27 +575,13 @@ with ExitStack() as stack:
                 wait(children[i+1],node+".log",lambda: (tmp/(node+".log")).read_text().count("registered at")>=2)
         if args.transport=="quic":
             tcp=targets[0]
-    def journal(i, prefix=None, group=0):
+    def voter_wal(i, group):
         directory = tmp/f"node-{i}"
         if group: directory = directory/f"group-{group}"
-        wal = Journal(directory/"raft.wal")
-        if prefix is None:
-            return wal.applied
-        if wal.applied < prefix:
-            return None
-        digest = hashlib.sha256()
-        if wal.floor:
-            cert=wal.anchor[1]
-            digest.update(cert)
-            archive=(tmp/"archive"/(cert[-32:].hex()+".raft")).read_bytes()
-            assert hashlib.sha256(archive).digest()==cert[-32:]
-            _,identity,first,last=json.loads(archive[4:4+int.from_bytes(archive[:4],"big")])
-            assert identity.encode()==cert[:-48] and 0<first<=last==wal.floor<=prefix
-        for idx, data in wal.entries.items():
-            if idx>prefix: break
-            digest.update(idx.to_bytes(8,"big"))
-            digest.update(data)
-        return digest.digest()
+        return Journal(directory/"raft.wal")
+
+    def journal(i, group=0):
+        return voter_wal(i, group).applied
 
     def audit_batch(sample):
         # Freeze a finite target after the message SQL checks. Checkpoints
@@ -565,10 +622,14 @@ with ExitStack() as stack:
             for g,n in enumerate(positions):
                 if not n or n != journal(args.leader,group=g):
                     return False
-                digests = [journal(i,n,g) for i in voters]
-                if None in digests:
+                # Compaction runs independently. Compare identical entry
+                # ranges, including the archived portion of each voter.
+                wals = [voter_wal(i, g) for i in voters]
+                if any(w.applied < n for w in wals):
                     return False
-                assert len(set(digests)) == 1
+                audit = compare_prefix(wals, tmp/"archive", n)
+                if len(set(audit["floors"])) > 1:
+                    print("verified unequal checkpoint floors", g, audit, flush=True)
             return positions
         print("identical applied prefixes across all voters through",until(caught_up,20),flush=True)
 
@@ -603,6 +664,52 @@ with ExitStack() as stack:
                  PRIVCHAT_WS_PORT=str(ws),PRIVCHAT_WS_PATH="/gate",PRIVCHAT_SPKI_PINS=pin,PRIVCHAT_PHASES=args.phases)
     if args.raft:
         assert sql("SELECT count(*) FROM privchat_users WHERE user_id=1 AND user_type=1")=="1"
+    if args.reconnect_gates:
+        from raft_reconnect import exercise
+        def change_topology():
+            from gate_msg_acceptance import until
+            if args.routed_ingress:
+                classified = [p["id"] for p in peers if p["id"] != args.leader and
+                              "Msg ingress classified first channel write" in
+                              (tmp / f"raft-{p['id']}.log").read_text()]
+                assert classified, "no follower classified an SDK send"
+                if args.pool and len(targets) == 16:
+                    assert len(classified) == 2, classified
+                print("routed ingress classified writes on followers", classified, flush=True)
+            def publish(revision, endpoint):
+                staging = topology.with_suffix(".new")
+                staging.write_text(json.dumps(dict(revision=revision, endpoints=[endpoint])))
+                staging.replace(topology)
+            publish(3, followers[0])
+            until(lambda: all("Msg topology refreshed revision=3" in (tmp/f"gate-{i}.log").read_text()
+                              for i in range(len(targets))), 30)
+            publish(2, followers[1])
+            until(lambda: "stale or conflicting Msg topology" in (tmp/f"raft-{args.leader}.log").read_text(), 15)
+            publish(3, followers[0])
+            print("PASS live topology 1 -> 3, rejected 2", flush=True)
+        observed = None
+        if args.pool_cut:
+            from raft_reconnect import Isolation
+            observed = Isolation(stack, targets, relays[followers[0]], relays[followers[1]])
+        exercise(tmp, sdk, {**env, **sdk_env}, observed.ports if observed else targets, start, children, sql, start_msg,
+                 change_topology if args.live_topology else None, 2 if args.pool else 1, observed)
+        if args.follower_ingress:
+            allowed = {p["ingress"] for p in peers}
+            for i in range(len(targets)):
+                log = (tmp / f"gate-{i}.log").read_text().splitlines()
+                addresses = [line.split("registered at ")[1] for line in log if "registered at " in line]
+                if args.pool:
+                    assert set(addresses[:2]) == set(followers), addresses
+                    assert addresses[2:] == [followers[0]] * (3 if observed else 2), addresses
+                    continue
+                assert len(addresses) == 2 and addresses[0] == followers[i % len(followers)]
+                assert addresses[1] in allowed, addresses
+                if args.live_topology:
+                    assert addresses[1] == followers[0], addresses
+            print("PASS follower-only bootstrap and ingress reconnect", len(targets))
+        verify_voters()
+        print("PASS coordinator reconnect", len(targets), flush=True)
+        raise SystemExit(0)
     if args.capacity:
         Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
                  targets, link, f"postgres://fixture@{host}:{pg}/postgres", voters if args.raft else None,
@@ -670,6 +777,10 @@ with ExitStack() as stack:
         if args.acceptance=="migrate":
             from gate_msg_acceptance import until
             routes="SELECT partition_id,owner_group,epoch,previous_group,source_index FROM privchat_raft_routes WHERE epoch>0"
+            if args.routed_ingress:
+                evidence = [line for i in voters if i != args.leader for line in (tmp/f"raft-{i}.log").read_text().splitlines() if "Msg ingress refreshed partition=" in line]
+                print(evidence, flush=True)
+                assert {int(line.split("epoch=")[1]) for line in evidence} == {1, 2}
             before=sql(routes)
             assert before and len(before.splitlines())==1
             def stop_all():

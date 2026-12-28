@@ -109,6 +109,18 @@ impl HotPages {
 }
 
 impl Client {
+    // A transient collision must not turn into a six-second PostgreSQL
+    // wait for data that is already available in the applied WAL. The
+    // ingress limit bounds callers and the same eight permits bound jobs.
+    async fn journal_slot(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Ok(timeout(
+            Duration::from_millis(40),
+            self.readers.clone().acquire_owned(),
+        )
+        .await
+        .context("journal reader busy")??)
+    }
+
     pub(super) async fn batch_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
         let positions = self.read_positions().await?;
         let from: Vec<u64> = self.persisted.iter().map(|p| *p.borrow()).collect();
@@ -177,7 +189,7 @@ impl Client {
         positions: &[ReadPosition],
         from: &[u64],
     ) -> Result<HashMap<u64, u64>> {
-        let permit = self.readers.clone().try_acquire_owned()?;
+        let permit = self.journal_slot().await?;
         let mut locked = BTreeMap::new();
         let mut groups = BTreeMap::new();
         for &id in ids {
@@ -264,7 +276,7 @@ impl Client {
             return Ok(None);
         }
         if others_ready && from >= positions[group].required {
-            if let Ok(permit) = self.readers.clone().try_acquire_owned() {
+            if let Ok(permit) = self.journal_slot().await {
                 let path = self.paths[group].clone();
                 let cache = self.hot_pages[group].clone();
                 let key = PageKey {
@@ -304,89 +316,125 @@ impl Client {
 // every lagging group, never just the currently routed channel owner.
 const MAX_WRITE_CHECK: u64 = 64;
 const WRITE_CHECK_BYTES: usize = 1 << 20;
+// A moving applied tip invalidates a speculative suffix read. Never
+// retry an application error or reuse receipts from a discarded read.
+#[derive(Debug)]
+struct MovingTip;
+
+impl std::fmt::Display for MovingTip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("write prefix changed")
+    }
+}
+
+impl std::error::Error for MovingTip {}
+
 impl Client {
     pub(super) async fn wait_message(
         &self,
         channel: u64,
         sender: u64,
     ) -> Result<(regional::SubmitRead, Option<(i64, i64)>)> {
-        let positions = self.read_positions().await?;
-        regional::submit_read_index_reached();
-        ensure!(
-            positions.len() == self.persisted.len(),
-            "incomplete write vector"
-        );
-        let mut ranges = vec![];
-        let mut remaining = MAX_WRITE_CHECK;
-        let mut safe = true;
-        for (g, p) in positions.iter().enumerate() {
-            let from = *self.persisted[g].borrow();
-            if from >= p.index {
-                continue;
+        // Concurrent appends can advance the log between ReadIndex and
+        // the final pin check. Refresh every group, route and policy floor
+        // under the original six-second RPC deadline. No write is retried.
+        let mut retries = 3;
+        let until = tokio::time::Instant::now() + Duration::from_millis(250);
+        let positions = loop {
+            let positions = self.read_positions().await?;
+            regional::submit_read_index_reached();
+            ensure!(
+                positions.len() == self.persisted.len(),
+                "incomplete write vector"
+            );
+            let mut ranges = vec![];
+            let mut remaining = MAX_WRITE_CHECK;
+            let mut safe = true;
+            for (g, p) in positions.iter().enumerate() {
+                let from = *self.persisted[g].borrow();
+                if from >= p.index {
+                    continue;
+                }
+                if from < p.required || p.index - from > remaining {
+                    safe = false;
+                    break;
+                }
+                remaining -= p.index - from;
+                ranges.push((g, from, p.index));
             }
-            if from < p.required || p.index - from > remaining {
-                safe = false;
-                break;
+            if safe && ranges.is_empty() {
+                return Ok((regional::SubmitRead::Projected, None));
             }
-            remaining -= p.index - from;
-            ranges.push((g, from, p.index));
-        }
-        if safe && ranges.is_empty() {
-            return Ok((regional::SubmitRead::Projected, None));
-        }
-        if safe {
-            if let Ok(permit) = self.readers.clone().try_acquire_owned() {
-                let route = if channel != 0 && positions.len() > 1 {
-                    Some(self.read_route(channel_partition(channel)).await?)
-                } else {
-                    None
-                };
-                let (owner, epoch) = match &route {
-                    Some(guard) => (**guard).context("missing write route")?,
-                    None => (0, 0),
-                };
-                ensure!(owner < positions.len(), "invalid write owner");
-                let paths = self.paths.clone();
-                let pages = self.hot_pages.clone();
-                let check = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let mut prefix = None;
-                    let mut receipts = Vec::new();
-                    let _permit = permit;
-                    let mut bytes = WRITE_CHECK_BYTES;
-                    for (g, from, end) in ranges {
-                        let _reader = pages.get(g).context("missing group")?.reserve()?;
-                        let observed = independent_suffix(
-                            paths.get(g).context("missing journal")?,
-                            from,
-                            end,
-                            (channel, g == owner, epoch),
-                            sender,
-                            &mut bytes,
-                            &mut receipts,
-                        )?;
-                        if observed.is_some() {
-                            prefix = observed;
+            if safe {
+                if let Ok(permit) = self.journal_slot().await {
+                    let route = if channel != 0 && positions.len() > 1 {
+                        Some(self.read_route(channel_partition(channel)).await?)
+                    } else {
+                        None
+                    };
+                    let (owner, epoch) = match &route {
+                        Some(guard) => (**guard).context("missing write route")?,
+                        None => (0, 0),
+                    };
+                    ensure!(owner < positions.len(), "invalid write owner");
+                    let paths = self.paths.clone();
+                    let pages = self.hot_pages.clone();
+                    let check = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let mut prefix = None;
+                        let mut receipts = Vec::new();
+                        let _permit = permit;
+                        let mut bytes = WRITE_CHECK_BYTES;
+                        for (g, from, end) in ranges {
+                            let _reader = pages.get(g).context("missing group")?.reserve()?;
+                            let observed = independent_suffix(
+                                paths.get(g).context("missing journal")?,
+                                from,
+                                end,
+                                (channel, g == owner, epoch),
+                                sender,
+                                &mut bytes,
+                                &mut receipts,
+                            )?;
+                            if observed.is_some() {
+                                prefix = observed;
+                            }
+                        }
+                        Ok((receipts, prefix))
+                    });
+                    let checked = timeout(Duration::from_millis(250), check).await;
+                    if let Ok(Ok(Err(e))) = &checked {
+                        let busy = matches!(
+                            e.downcast_ref::<tokio::sync::TryAcquireError>(),
+                            Some(tokio::sync::TryAcquireError::NoPermits)
+                        );
+                        if (busy || e.is::<MovingTip>())
+                            && retries > 0
+                            && tokio::time::Instant::now() < until
+                        {
+                            if busy {
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            retries -= 1;
+                            continue;
                         }
                     }
-                    Ok((receipts, prefix))
-                });
-                if let Ok(Ok(Ok((receipts, prefix)))) =
-                    timeout(Duration::from_millis(250), check).await
-                {
-                    if channel == 0 {
-                        return Ok((
-                            regional::SubmitRead::CatchingUp {
-                                sender,
-                                receipts,
-                                indexes: positions.iter().map(|p| p.index).collect(),
-                            },
-                            None,
-                        ));
+                    if let Ok(Ok(Ok((receipts, prefix)))) = checked {
+                        if channel == 0 {
+                            return Ok((
+                                regional::SubmitRead::CatchingUp {
+                                    sender,
+                                    receipts,
+                                    indexes: positions.iter().map(|p| p.index).collect(),
+                                },
+                                None,
+                            ));
+                        }
+                        return Ok((regional::SubmitRead::Tail(receipts), prefix));
                     }
-                    return Ok((regional::SubmitRead::Tail(receipts), prefix));
                 }
             }
-        }
+            break positions;
+        };
         self.wait_projection(positions.into_iter().map(|p| p.index).collect())
             .await?;
         Ok((regional::SubmitRead::Projected, None))
@@ -406,7 +454,7 @@ fn independent_suffix(
     let tx = handle.read().unwrap();
     // A write checks the full suffix for conflicting claims, including
     // those from other channels. It must not accept a moving applied tip.
-    ensure!(covered_position(&tx, from)? == end, "write prefix changed");
+    ensure!(covered_position(&tx, from)? == end, MovingTip);
     ensure!(
         end > from && end - from <= MAX_WRITE_CHECK,
         "invalid write check range"
@@ -510,7 +558,7 @@ fn independent_suffix(
     }
     ensure!(seen == end, "missing write suffix");
     let tx = handle.read().unwrap();
-    ensure!(covered_position(&tx, from)? == end, "write prefix changed");
+    ensure!(covered_position(&tx, from)? == end, MovingTip);
     if channel != 0 && owner {
         let indexed = pending_range(&tx, channel, epoch, from, end)?;
         ensure!(
@@ -726,6 +774,7 @@ pub(super) mod tests {
         let (_a, first) = watch::channel(2);
         let (b, second) = watch::channel(1);
         let client = Client {
+            leaders: Default::default(),
             waits: (0..2).map(|_| metrics::Waits::default()).collect(),
             paths: vec![PathBuf::new(), path.clone()],
             hot_pages: (0..2).map(|_| Arc::new(HotPages::new(2))).collect(),
@@ -813,6 +862,53 @@ pub(super) mod tests {
             }
             timeout(Duration::from_secs(1), &mut read).await??;
         }
+
+        // The first ReadIndex covers only entry 2 while disk has already
+        // applied entry 3. The second read must refresh both groups, even
+        // though only one group raced. No PostgreSQL progress is needed.
+        b.send_replace(1);
+        let next = [Entry {
+            index: 3,
+            term: 1,
+            ..Default::default()
+        }];
+        disk.save(
+            &next,
+            Some(HardState {
+                term: 1,
+                commit: 3,
+                ..Default::default()
+            }),
+            &next,
+            &BTreeMap::new(),
+        )?;
+        let answer = async {
+            for end in [2, 3] {
+                let mut seen = [false; 2];
+                for _ in 0..2 {
+                    let (group, Call::Read(reply)) = queue.recv().await.unwrap() else {
+                        panic!("expected fresh read barrier")
+                    };
+                    assert!(!seen[group]);
+                    seen[group] = true;
+                    let index = if group == 1 { end } else { 2 };
+                    assert!(reply.send(ReadPosition::new(index, index, 0)).is_ok());
+                }
+            }
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(client.submit_ingress(Some(2)), answer)
+        })
+        .await?;
+        let regional::SubmitRead::CatchingUp {
+            indexes, receipts, ..
+        } = result?
+        else {
+            panic!("expected a fresh suffix")
+        };
+        assert_eq!(indexes, [2, 3]);
+        assert!(receipts.is_empty());
+        assert_eq!(*b.borrow(), 1);
         drop(disk);
 
         assert!(check(8, 2, WRITE_CHECK_BYTES).is_err());
@@ -826,6 +922,7 @@ pub(super) mod tests {
         let (_first, first) = watch::channel(9);
         let (second_tx, second) = watch::channel(7);
         let client = Client {
+            leaders: Default::default(),
             waits: (0..2).map(|_| metrics::Waits::default()).collect(),
             paths: vec![],
             readers: byte_budget(),
@@ -890,6 +987,7 @@ pub(super) mod tests {
         let (a, first) = watch::channel(8);
         let (b, second) = watch::channel(7);
         let client = Client {
+            leaders: Default::default(),
             waits: (0..2).map(|_| metrics::Waits::default()).collect(),
             paths: vec![],
             readers: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -968,6 +1066,7 @@ pub(super) mod tests {
         let (calls, mut queue) = mpsc::channel(4);
         let (progress, rx) = watch::channel(1);
         let client = Client {
+            leaders: Default::default(),
             waits: vec![metrics::Waits::default()],
             paths: vec![path.clone()],
             readers: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1116,6 +1215,7 @@ pub(super) mod tests {
             &mut vec![],
         )
         .unwrap_err();
+        assert!(error.is::<MovingTip>());
         assert!(
             error.to_string().contains("write prefix changed"),
             "{error}"
@@ -1212,6 +1312,7 @@ pub(super) mod tests {
         let (calls, mut queue) = mpsc::channel(4);
         let (progress, rx) = watch::channel(1);
         let client = Client {
+            leaders: Default::default(),
             waits: vec![metrics::Waits::default()],
             paths: vec![path.clone()],
             readers: Arc::new(tokio::sync::Semaphore::new(1)),
