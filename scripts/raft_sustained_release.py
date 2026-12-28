@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import runpy
 import sys
+import threading
 import time
 
 import gate_capacity
@@ -34,9 +35,51 @@ def drained(audit, metrics, leader):
     return True
 
 
+def backlog(samples):
+    """Summarize SDK batch boundaries only. A zero peak cannot prove a drain."""
+    peaks = {str(i): dict(entries=0, bytes=0) for i in range(2)}
+    fresh = 0
+    for sample in samples:
+        if not -1 <= sample.get("sample_age_s", 99) <= 5:
+            continue
+        groups = sample.get("groups", {})
+        if set(groups) != set(peaks):
+            continue
+        fresh += 1
+        for group, peak in peaks.items():
+            row = groups[group]
+            for key in peak:
+                peak[key] = max(peak[key], row["pending_" + key])
+    return dict(batch_samples=len(samples), fresh_samples=fresh, sampled_peaks=peaks,
+                backlog_observed=any(any(peak.values()) for peak in peaks.values()))
+
+
 class Sustained(RoutedCapacity):
+    def groups(self, *args, **kwargs):
+        self.local.in_group = True
+        try:
+            return super().groups(*args, **kwargs)
+        finally:
+            self.local.in_group = False
+
+    def raft_sample(self):
+        sample = super().raft_sample()
+        if getattr(self.local, "in_group", False):
+            with self.lock:
+                self.samples.append(sample)
+        return sample
+
     def run(self, kind, seconds, groups, group_rounds=10, verify=None):
+        self.local = threading.local()
+        self.lock = threading.Lock()
+        self.samples = []
+
         def check():
+            summary = backlog(self.samples)
+            print("batch backlog", json.dumps(summary), flush=True)
+            if summary["batch_samples"] != groups * group_rounds or not summary["fresh_samples"]:
+                raise ValueError("missing batch projection evidence")
+
             path = self.tmp / "metrics" / f"privchat_raft.fixture.local.{self.leader}.prom"
             started = time.monotonic()
             previous = path.stat().st_mtime_ns
@@ -56,7 +99,9 @@ class Sustained(RoutedCapacity):
                 if observations and (observations[-1]["target"] != audit["target"]
                                      or observations[-1]["terms"] != terms):
                     observations.clear()
-                observations.append(dict(audit, sample_ns=stamp, terms=terms))
+                observations.append(dict(audit, sample_ns=stamp, terms=terms,
+                                         pending={k: [g["pending_entries"], g["pending_bytes"]]
+                                                  for k, g in metrics["groups"].items()}))
                 return len(observations) == 2
 
             until(observe, 20)

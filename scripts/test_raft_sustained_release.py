@@ -37,3 +37,20 @@ class DrainTest(unittest.TestCase):
                 self.sample["groups"]["1"][key] = 1
                 self.assertFalse(drained(self.audit, self.sample, 1))
                 self.sample["groups"]["1"][key] = 0
+
+    def test_batch_peaks_exclude_stale_samples(self):
+        from copy import deepcopy
+        from raft_sustained_release import backlog
+
+        stale = deepcopy(self.sample)
+        stale["sample_age_s"] = 6
+        stale["groups"]["1"]["pending_entries"] = 999
+        self.assertFalse(backlog([stale, self.sample])["backlog_observed"])
+        self.sample["groups"]["0"].update(pending_entries=8, pending_bytes=350)
+        newer = deepcopy(self.sample)
+        newer["groups"]["0"].update(pending_entries=3, pending_bytes=600)
+        result = backlog([{}, stale, self.sample, newer])
+        self.assertEqual((result["batch_samples"], result["fresh_samples"]), (4, 2))
+        self.assertTrue(result["backlog_observed"])
+        self.assertEqual(result["sampled_peaks"], {
+            "0": {"entries": 8, "bytes": 600}, "1": {"entries": 0, "bytes": 0}})
