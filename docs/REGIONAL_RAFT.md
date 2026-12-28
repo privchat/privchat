@@ -154,12 +154,11 @@ shasum -a 256 /path/to/privchat-msg
 
 两台 Gate 的本机长测开始后，可用 `python3 scripts/raft_link_watch.py "$fixture" "$output"` 独立观察断链。第一个参数是本次 SDK 进程实际使用的 `/tmp/pc-gate-*` 工作目录，第二个是该目录之外尚不存在的 JSONL 文件。脚本只读两个 Gate、三个 Msg 和一个 SDK 驱动日志。首条记录汇总已有数据，后续按进程输出新增的固定事件计数，每分钟至少记录一次。测试夹具清理时利用已打开的文件描述符读取最后一批数据，然后退出。输出不含地址、账户、令牌或原始错误文本。时间戳是观察时间，同一轮内不能推断进程间因果关系。此记录用于诊断，不能替代长测通过判定。
 
-内置账号的令牌过期演练使用本机两个 Gate、三个投票节点和两个 Raft 组。先构建含 `refresh_host` 的 SDK 示例，再指定已构建的服务端 Release。脚本会单独打印 SDK 二进制摘要。
+内置账号的令牌过期演练使用本机 2 或 16 个 Gate、三个投票节点和两个 Raft 组。使用含 `refresh_host` 的同一套预检 Release，脚本在演练前后核对固定输入并打印 SDK 二进制摘要。诊断时可通过 `--sdk` 指定其他构建的 accounts，混合版本结果须单独标记。
 
 ```sh
-(cd ../privchat-sdk && cargo build --locked -p privchat-sdk --example accounts)
 python3 scripts/raft_expired_reconnect.py "$profile"
-python3 scripts/raft_expired_reconnect.py "$profile" --routed
+python3 scripts/raft_expired_reconnect.py "$profile" --routed --gates 16
 ```
 
 该脚本只将隔离集群访问令牌有效期改为 15 秒，等初始会话全部就绪后再等待 22 秒，覆盖服务端 5 秒时钟宽限。随后暂停投影，在 ACK 与补差完成后强杀协调者。每个 Gate 的三个账号均须收到 10002 续期事件，宿主通过内置刷新接口取得新凭据并对原账号、原设备显式认证一次。显式认证使 SDK 会话代次增加 1。普通重连仍要求代次不变。测试检查补差、游标、未读数、新写入和三票前缀。此逻辑仅在本机长测和过期夹具的 SDK 示例中启用。外部账号系统仍由宿主调用其业务后台续期。
