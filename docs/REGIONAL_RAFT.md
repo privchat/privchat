@@ -157,11 +157,19 @@ shasum -a 256 /path/to/privchat-msg
 内置账号的令牌过期演练使用本机 2 或 16 个 Gate、三个投票节点和两个 Raft 组。使用含 `refresh_host` 的同一套预检 Release，脚本在演练前后核对固定输入并打印 SDK 二进制摘要。诊断时可通过 `--sdk` 指定其他构建的 accounts，混合版本结果须单独标记。
 
 ```sh
-python3 scripts/raft_expired_reconnect.py "$profile"
-python3 scripts/raft_expired_reconnect.py "$profile" --routed --gates 16
+dir=".artifacts/$profile"
+(
+  set -eC
+  python3 scripts/raft_phase3_audit.py "$profile" --preflight-only > "$dir/verified-preflight.json"
+  python3 scripts/raft_expired_reconnect.py "$profile" --gates 16 > "$dir/expired-direct.log" 2>&1
+  python3 scripts/raft_expired_reconnect.py "$profile" --routed --gates 16 > "$dir/expired-routed.log" 2>&1
+  python3 scripts/raft_expiry_audit.py "$profile"
+)
 ```
 
-该脚本只将隔离集群访问令牌有效期改为 15 秒，等初始会话全部就绪后再等待 22 秒，覆盖服务端 5 秒时钟宽限。随后暂停投影，在 ACK 与补差完成后强杀协调者。每个 Gate 的三个账号均须收到 10002 续期事件，宿主通过内置刷新接口取得新凭据并对原账号、原设备显式认证一次。显式认证使 SDK 会话代次增加 1。普通重连仍要求代次不变。测试检查补差、游标、未读数、新写入和三票前缀。此逻辑仅在本机长测和过期夹具的 SDK 示例中启用。外部账号系统仍由宿主调用其业务后台续期。
+上述命令在已完成预检、尚未写入复核报告的目录中执行，拒绝覆盖已有文件。已有完整记录时直接运行最后一条复核命令。复核会重新读取预检数据，核对两路的构建、账号续期总数、协调者切换、分秒恢复分布和三票前缀。两台 Gate 的快速诊断不计入 16 Gate 结果。
+
+演练只将隔离集群访问令牌有效期改为 15 秒，等初始会话全部就绪后再等待 22 秒，覆盖服务端 5 秒时钟宽限。随后暂停投影，在 ACK 与补差完成后强杀协调者。每个 Gate 的三个账号均须收到 10002 续期事件，宿主通过内置刷新接口取得新凭据并对原账号、原设备显式认证一次。显式认证使 SDK 会话代次增加 1。普通重连仍要求代次不变。测试检查补差、游标、未读数、新写入和三票前缀。此逻辑仅在本机长测和过期夹具的 SDK 示例中启用。外部账号系统仍由宿主调用其业务后台续期。
 
 - 在 PostgreSQL 投影暂停且已收到 ACK 时杀掉协调者，持续提交和补拉，记录最后成功 PTS、已读游标及对应消息集合。允许明确的暂不可用，禁止返回缺口后声明追平。用相同消息和已读操作重算未读数，区分真实已读与旧读回退。核对投影恢复后原键重试只有一个结果。
 - 以秒为单位记录 Gate 注册、SDK 首次认证、重试、补差和恢复完成数，以及请求 P99、排队深度与失败数。从旧主停止前采到新主恢复稳定，分别报告峰值及恢复时间。两台 Gate 的切主测试不能证明大规模重连容量。
