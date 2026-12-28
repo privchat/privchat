@@ -119,3 +119,32 @@ tests:
       - eval_time: 6m
         alertname: PrivChatCoordinatorMetricsMissing
         exp_alerts: []
+  - name: Repeated incomplete waits on a small backlog, reset and stale samples
+    interval: 15s
+    input_series:
+      - series: 'up{job="privchat-raft",instance="v",cluster="c",region="r",node="1"}'
+        values: '1x14'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="v",cluster="c",region="r",node="1"}'
+        values: '0+15x14'
+      - series: 'privchat_raft_projection_wait_incomplete_total{job="privchat-raft",instance="v",cluster="c",region="r",node="1",group="1"}'
+        values: '0 1 3 5 8 8x9'
+      - series: 'privchat_raft_projection_wait_incomplete_total{job="privchat-raft",instance="v",cluster="c",region="r",node="1",group="0"}'
+        values: '90 90 0 1 1x10'
+      - series: 'up{job="privchat-raft",instance="b",cluster="c",region="r",node="2"}'
+        values: '1x14'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="b",cluster="c",region="r",node="2"}'
+        values: '0x14'
+      - series: 'privchat_raft_projection_wait_incomplete_total{job="privchat-raft",instance="b",cluster="c",region="r",node="2",group="1"}'
+        values: '0+4x14'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: PrivChatRaftProjectionWaitIncomplete
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PrivChatRaftProjectionWaitIncomplete
+        exp_alerts:
+          - exp_labels: {cluster: c, region: r, job: privchat-raft, instance: v, node: '1', group: '1', severity: warning}
+            exp_annotations: {summary: 'Check incomplete projection waits on voter 1 group 1'}
+      - eval_time: 2m
+        alertname: PrivChatRaftProjectionWaitIncomplete
+        exp_alerts: []

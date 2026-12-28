@@ -35,6 +35,17 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: 'Check PostgreSQL writer and projection for group {{ $labels.group }}'
+      # Short waits can fail before a backlog triggers ProjectionStalled.
+      # Keep the group and voter dimensions and require a full scrape window.
+      - alert: PrivChatRaftProjectionWaitIncomplete
+        expr: |
+          (increase(privchat_raft_projection_wait_incomplete_total{job="privchat-raft"}[1m]) >= 3)
+          and (count_over_time(privchat_raft_projection_wait_incomplete_total{job="privchat-raft"}[1m]) >= 4)
+          and on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check incomplete projection waits on voter {{ $labels.node }} group {{ $labels.group }}'
       - alert: PrivChatRaftWritePressure
         expr: |
           (

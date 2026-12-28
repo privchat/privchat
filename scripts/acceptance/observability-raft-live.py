@@ -15,6 +15,7 @@ ALERTS = {
     "PrivChatRaftSampleUnavailable": "warning",
     "PrivChatRaftLeaderUnknown": "critical",
     "PrivChatRaftProjectionStalled": "critical",
+    "PrivChatRaftProjectionWaitIncomplete": "warning",
     "PrivChatRaftWritePressure": "critical",
     "PrivChatCoordinatorMetricsMissing": "critical",
     "PrivChatNoOnlineSessions": "critical",
@@ -32,6 +33,7 @@ def expose(role, failed):
     pressure = int(failed and role == "2")
     timestamp = int(time.time()) - (120 if stale else 0)
     values = dict(leader_id=int(not failed or stale), pending_entries=4*pressure,
+                  projection_wait_incomplete_total=int(time.monotonic()) * pressure,
                   stall_seconds=40*pressure, wal_index_throttled=pressure)
     return (f'privchat_raft_sample_timestamp_seconds{{{labels}}} {timestamp}\n' +
             "".join(f'privchat_raft_{key}{{{labels},group="0"}} {value}\n'
