@@ -16,10 +16,10 @@ python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --raft-vote
 直连容量对照使用相同发布二进制，分别指定 3 或 5 票。选择空闲的专用测试机，多轮交替先后顺序，保留每轮失败与尾延迟。只有五票组负载和双故障用例支持此扩展，三票长测、换票等原有用例保持原配置。
 
 ```bash
-for n in 3 5 5 3; do
-  python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --raft-voters "$n" --capacity group --groups 4 --group-rounds 10 || exit 1
-done
+python3 scripts/raft_voter_comparison.py "$profile" ".artifacts/$profile/voter-comparison"
 ```
+
+按 3、5、5、3 票顺序启动四个独立集群，每次 4 个 SDK 发送组，每组 10 批，每批 100 条。每轮核验 32,000 条接收记录、两个 Gate、每票两组 WAL 指标、排空和所有投票节点的日志前缀。每个发送组的整体 P99 必须小于 1 秒。失败时保留日志并停止，输出目录不可复用。四轮均通过时生成 `result.json`，按票数分别汇总 8 个发送组 P99 的中位数和两轮核验吞吐的中位数。每轮的主机负载峰值、进程常驻内存总量峰值和分片应用位置用于检查干扰和分片偏斜。该测试不测饱和吞吐或最大在线人数。
 
 ## 启动三副本
 
