@@ -1,0 +1,99 @@
+{
+  "profile": "phase3-20261228192055",
+  "sdk_sha256": "758303b3c598c9b1be7fd63cbc845b3b517f1855dbb64c45a0f0b49fa5645317",
+  "preflight_sha256": "c300f1330581afec496c78d495e577fb9b2db4914fdf706341f5874aacf9db02",
+  "direct": {
+    "log_sha256": "04fe851d0ca6a42851795cef3965995f20af8a1700e855f7a228410c0f79e090",
+    "accounts": 48,
+    "leaders": [
+      1,
+      2
+    ],
+    "terms": [
+      1,
+      2
+    ],
+    "applied": [
+      345,
+      325
+    ],
+    "timing": {
+      "registered": {
+        "per_second": {
+          "2": 16
+        },
+        "last_s": 2.814
+      },
+      "authenticated": {
+        "per_second": {
+          "4": 15,
+          "5": 1
+        },
+        "last_s": 5.038
+      },
+      "difference": {
+        "per_second": {
+          "4": 14,
+          "5": 2
+        },
+        "last_s": 5.077
+      },
+      "recovered": {
+        "per_second": {
+          "4": 14,
+          "5": 2
+        },
+        "last_s": 5.148
+      },
+      "difference_p99_ms": 34.018,
+      "submit_p99_ms": 118.42
+    }
+  },
+  "routed": {
+    "log_sha256": "f4bfd70e8e68aaa87814961babe06022ede04c37a4315c2a93ef47b5064cac94",
+    "accounts": 48,
+    "leaders": [
+      1,
+      2
+    ],
+    "terms": [
+      1,
+      2
+    ],
+    "applied": [
+      347,
+      324
+    ],
+    "timing": {
+      "registered": {
+        "per_second": {
+          "2": 16
+        },
+        "last_s": 2.417
+      },
+      "authenticated": {
+        "per_second": {
+          "3": 8,
+          "4": 8
+        },
+        "last_s": 4.632
+      },
+      "difference": {
+        "per_second": {
+          "3": 7,
+          "4": 9
+        },
+        "last_s": 4.632
+      },
+      "recovered": {
+        "per_second": {
+          "3": 6,
+          "4": 10
+        },
+        "last_s": 4.704
+      },
+      "difference_p99_ms": 40.723,
+      "submit_p99_ms": 128.834
+    }
+  }
+}
