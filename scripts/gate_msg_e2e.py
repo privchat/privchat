@@ -361,9 +361,21 @@ with ExitStack() as stack:
     wait(cache,"redis.log",lambda: up(redis))
     run(binary/"privchat","generate-config","config.toml")
     run(binary/"privchat","migrate")
+    if args.capacity:
+        # Repeated psql audits should not compete with SDK/Gate TCP traffic
+        # for ephemeral ports. Keep the application's DATABASE_URL unchanged.
+        from urllib.parse import urlencode
+        audit_url = "postgresql:///postgres?" + urlencode(dict(host=str(tmp), port=pg, user="fixture"))
+        local = subprocess.check_output(
+            ["psql", audit_url, "-XAt", "-v", "ON_ERROR_STOP=1", "-c",
+             "SELECT inet_client_addr() IS NULL AND current_setting('port')::int=" + str(pg)],
+            cwd=tmp, env=env, text=True, timeout=10).strip()
+        if local != "t":
+            raise RuntimeError("capacity audit did not reach the fixture over its Unix socket")
+        print("capacity PostgreSQL audit via Unix socket", flush=True)
     if args.raft:
         def sql(statement):
-            url=f"postgres://fixture@{host}:{pg}/postgres" if args.capacity else db["DATABASE_URL"]
+            url=audit_url if args.capacity else db["DATABASE_URL"]
             return subprocess.check_output(["psql",url,"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
                                            cwd=tmp,env=env,text=True,timeout=10).strip()
     def auth_call(op, payload, reject=False, *, bump=None, unavailable=False):
@@ -753,7 +765,7 @@ with ExitStack() as stack:
         raise SystemExit(0)
     if args.capacity:
         Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
-                 targets, link, f"postgres://fixture@{host}:{pg}/postgres", voters if args.raft else None,
+                 targets, link, audit_url, voters if args.raft else None,
                  args.leader if args.raft else None,audit_batch).run(
                      args.capacity, args.seconds, args.groups, args.group_rounds or 10,
                      verify=verify_voters if args.raft else None)
