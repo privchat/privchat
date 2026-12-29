@@ -9,7 +9,7 @@ import subprocess
 
 from gate_soak_status import worker_quantiles
 from raft_recovery_release import positions, require
-from raft_sustained_release import backlog
+from raft_sustained_release import backlog, drained
 
 
 def verify(lines, profile):
@@ -46,12 +46,18 @@ def verify(lines, profile):
     ingress = drain["ingress"]
     require(leader in (1, 2, 3) and ingress["leader"] == leader and ingress["slots_per_gate"] == [2, 2]
             and ingress["classified"] == sorted({1, 2, 3} - {leader}), "missing routed paths")
-    require(0 <= drain["audit_ms"] <= 20000 and 0 < a["sample_ns"] < b["sample_ns"]
+    require(0 <= drain["audit_ms"] <= 20000 and all(type(x["sample_ns"]) is int for x in (a, b))
+            and 0 < a["sample_ns"] < b["sample_ns"]
             and a["terms"] == b["terms"] and len(a["terms"]) == 2
             and all(node in (1, 2, 3) and term > 0 for node, term in a["terms"])
             and a["terms"][0] == [leader, ingress["term"]], "unstable drain or coordinator")
     target, = positions(lines, 2)
     for sample in (a, b):
+        metrics = sample.get("metrics", {})
+        require(set(metrics.get("groups", {})) == {"0", "1"} and drained(sample, metrics, leader),
+                "missing or invalid drain metrics")
+        require([[metrics["groups"][k][field] for field in ("leader_id", "term")]
+                 for k in ("0", "1")] == sample["terms"], "drain term mismatch")
         require(sample["target"] == sample["persisted"] == target
                 and sample["applied"] == {str(i): target for i in range(1, 4)}
                 and sample["pending"] == {"0": [0, 0], "1": [0, 0]}, "inconsistent drain")

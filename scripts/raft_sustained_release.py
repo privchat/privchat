@@ -15,16 +15,29 @@ from gate_msg_acceptance import until
 from raft_routed_soak import RoutedCapacity
 
 
+DRAIN_FIELDS = ("leader_id", "term", "disk_probe_ok", "persisted_index", "applied_index",
+                "committed_index", "pending_entries", "pending_bytes", "inflight_writes",
+                "throttled", "disk_throttled", "wal_index_throttled", "projection_consecutive_failures")
+
+
+def drain_metrics(metrics):
+    return dict(sample_age_s=metrics["sample_age_s"],
+                groups={k: {field: g[field] for field in DRAIN_FIELDS}
+                        for k, g in metrics["groups"].items()})
+
+
 def drained(audit, metrics, leader):
     target = audit["target"]
     if len(target) != 2 or min(target) <= 0 or set(metrics["groups"]) != {"0", "1"}:
         raise ValueError("expected two populated Raft groups")
-    if not -1 <= metrics["sample_age_s"] <= 5 or set(audit["applied"]) != {"1", "2", "3"}:
+    if type(metrics.get("sample_age_s")) not in (int, float) or not -1 <= metrics["sample_age_s"] <= 5 or set(audit["applied"]) != {"1", "2", "3"}:
         return False
     if any(row != target for row in [audit["persisted"], *audit["applied"].values()]):
         return False
     for i, n in enumerate(target):
         g = metrics["groups"][str(i)]
+        if any(type(g.get(k)) is not int for k in DRAIN_FIELDS) or g["term"] <= 0:
+            return False
         if g["leader_id"] not in (1, 2, 3) or (i == 0 and g["leader_id"] != leader) or g["disk_probe_ok"] != 1:
             return False
         if any(g[k] != n for k in ("persisted_index", "applied_index", "committed_index")):
@@ -40,11 +53,16 @@ def backlog(samples):
     peaks = {str(i): dict(entries=0, bytes=0) for i in range(2)}
     fresh = 0
     for sample in samples:
-        if not -1 <= sample.get("sample_age_s", 99) <= 5:
+        age = sample.get("sample_age_s")
+        if type(age) not in (int, float) or not -1 <= age <= 5:
             continue
         groups = sample.get("groups", {})
         if set(groups) != set(peaks):
             continue
+        for row in groups.values():
+            for field in ("pending_entries", "pending_bytes"):
+                if type(row.get(field)) is not int or row[field] < 0:
+                    raise ValueError("invalid projection counter " + field)
         fresh += 1
         for group, peak in peaks.items():
             row = groups[group]
@@ -99,7 +117,7 @@ class Sustained(RoutedCapacity):
                 if observations and (observations[-1]["target"] != audit["target"]
                                      or observations[-1]["terms"] != terms):
                     observations.clear()
-                observations.append(dict(audit, sample_ns=stamp, terms=terms,
+                observations.append(dict(audit, sample_ns=stamp, terms=terms, metrics=drain_metrics(metrics),
                                          pending={k: [g["pending_entries"], g["pending_bytes"]]
                                                   for k, g in metrics["groups"].items()}))
                 return len(observations) == 2

@@ -18,6 +18,34 @@ class SustainedAuditTest(unittest.TestCase):
                                         persisted=self.target, pending={"0": [0, 0], "1": [0, 0]})
                                    for i in (10, 20)])
 
+        for sample in self.drain["samples"]:
+            sample["metrics"] = dict(sample_age_s=1, groups={
+                str(i): dict(leader_id=node, term=term, disk_probe_ok=1,
+                             persisted_index=n, applied_index=n, committed_index=n,
+                             pending_entries=0, pending_bytes=0, inflight_writes=0,
+                             throttled=0, disk_throttled=0, wal_index_throttled=0,
+                             projection_consecutive_failures=0)
+                for i, ((node, term), n) in enumerate(zip(sample["terms"], self.target))})
+
+    def test_replay_drain_metrics(self):
+        metrics = self.drain["samples"][1]["metrics"]
+        for field, bad in (("disk_probe_ok", 0), ("pending_bytes", False), ("term", 5),
+                           ("inflight_writes", 1), ("persisted_index", 12000)):
+            group = metrics["groups"]["1"]
+            old, group[field] = group[field], bad
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify(self.log(), "test")
+            group[field] = old
+        metrics["sample_age_s"] = 6
+        with self.assertRaises(ValueError):
+            verify(self.log(), "test")
+
+    def test_invalid_backlog(self):
+        for bad in (-1, True, float("nan")):
+            self.sample["groups"]["0"]["pending_entries"] = bad
+            with self.assertRaises(ValueError):
+                backlog([self.sample])
+
     def log(self):
         rows = [json.dumps(dict(worker=w, round=r, p99_ms=1100 if r == 1 else 900,
                                 latency_us=[10000]*50 + [20000]*45 + [900000]*3

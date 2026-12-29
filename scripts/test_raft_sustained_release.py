@@ -8,7 +8,7 @@ class DrainTest(unittest.TestCase):
         self.audit = dict(target=[11, 23], persisted=[11, 23],
                           applied={str(i): [11, 23] for i in range(1, 4)})
         self.sample = dict(sample_age_s=1, groups={
-            str(i): dict(leader_id=i+1, disk_probe_ok=1, persisted_index=n,
+            str(i): dict(term=1, leader_id=i+1, disk_probe_ok=1, persisted_index=n,
                          applied_index=n, committed_index=n, pending_entries=0,
                          pending_bytes=0, inflight_writes=0, throttled=0,
                          disk_throttled=0, wal_index_throttled=0,
