@@ -567,7 +567,7 @@ class Acceptance:
             return {}
         result={}
         for stage, key, group, value in re.findall(
-                r'^privchat_raft_(read_index|projection_wait|proposal|proposal_regular|proposal_delivery)_(completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)\{[^}]*group="(\d+)"\} (\d+)$',
+                r'^privchat_raft_(read_index|projection_wait|proposal|proposal_regular|proposal_delivery)_(completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)\{[^}]*group="(\d+)"\} (\d+)$',
                 path.read_text(), re.M):
             result.setdefault((group,stage),{})[key]=int(value)
         return result
@@ -802,7 +802,8 @@ class Acceptance:
                     print("barrier delta",group,stage,"samples",delta["completed_total"],
                           "avg_us",delta["microseconds_total"]//delta["completed_total"],
                           "slow",delta["slow_total"],"incomplete",delta["incomplete_total"],
-                          "retries",delta.get("retries_total",0),"process_max_us",current["max_microseconds"],flush=True)
+                          "retries",delta.get("retries_total",0),
+                          "late_confirmations",delta.get("late_confirmations_total",0),"process_max_us",current["max_microseconds"],flush=True)
                 phases_after = {}
                 journals = self.journal_samples(phases_after)
                 report_journal_phases(phases_before, phases_after)

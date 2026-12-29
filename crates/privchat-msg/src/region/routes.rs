@@ -548,7 +548,10 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
             assert!(matches!(group, 1 | 2));
             assert!(replacements.insert(group, reply).is_none());
         }
-        assert!(held[1].is_closed() && held[2].is_closed());
+        assert!(!held[1].is_closed() && !held[2].is_closed());
+        // Both confirmations for group 2 will be ready on the next poll.
+        // Prefer the fresh one and drop the unused group 1 receiver on success.
+        held.pop().unwrap().send(ReadPosition::new(9, 9, 9)).unwrap();
         replacements
             .remove(&2)
             .unwrap()
@@ -560,12 +563,14 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
             .send(ReadPosition::new(11, 11, 11))
             .unwrap();
         held.remove(0).send(ReadPosition::new(10, 10, 10)).unwrap();
+        held.pop().unwrap()
     };
-    let (result, ()) = timeout(Duration::from_secs(2), async {
+    let (result, unused) = timeout(Duration::from_secs(2), async {
         tokio::join!(client.read_indexes(), drive)
     })
     .await?;
     assert_eq!(result?, vec![10, 11, 12, 13]);
+    assert!(unused.is_closed());
     assert!(queue.try_recv().is_err());
     let retries: Vec<_> = client
         .waits

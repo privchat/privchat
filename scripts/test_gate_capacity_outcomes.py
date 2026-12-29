@@ -384,6 +384,7 @@ class CapacityOutcomes(unittest.TestCase):
             metrics.mkdir()
             self.assertEqual(Acceptance.wait_samples(fixture), {})
             (metrics / "privchat_raft.fixture.local.2.prom").write_text(
+                'privchat_raft_read_index_late_confirmations_total{node="2",group="1"} 2\n'
                 'privchat_raft_read_index_retries_total{node="2",group="1"} 4\n'
                 'privchat_raft_proposal_regular_slow_total{node="2",group="1"} 2\n'
                 'privchat_raft_proposal_delivery_slow_total{node="2",group="1"} 5\n'
@@ -392,7 +393,7 @@ class CapacityOutcomes(unittest.TestCase):
                 'privchat_raft_journal_flushes_total{node="2",group="0"} 22\n'
             )
             self.assertEqual(Acceptance.wait_samples(fixture), {
-                ("1","read_index"): {"retries_total": 4},
+                ("1","read_index"): {"retries_total": 4, "late_confirmations_total": 2},
                 ("1","proposal"): {"slow_total": 7},
                 ("1","proposal_regular"): {"slow_total": 2},
                 ("1","proposal_delivery"): {"slow_total": 5},
@@ -412,6 +413,7 @@ class CapacityOutcomes(unittest.TestCase):
             })
             groups = snapshot["groups"]
             self.assertEqual(groups["1"]["read_index_retries_total"], 4)
+            self.assertEqual(groups["1"]["read_index_late_confirmations_total"], 2)
             self.assertEqual(groups["1"]["proposal_slow_total"], 7)
             self.assertEqual(groups["1"]["proposal_regular_slow_total"], 2)
             self.assertEqual(groups["1"]["proposal_delivery_slow_total"], 5)

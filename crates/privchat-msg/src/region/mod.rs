@@ -662,6 +662,7 @@ async fn committed_projection_uses_only_original_group_and_exact_index() -> Resu
 }
 impl Client {
     async fn read_group(&self, group: usize) -> Result<ReadPosition> {
+        let mut previous: Option<oneshot::Receiver<ReadPosition>> = None;
         let mut retry = false;
         loop {
             let (tx, rx) = oneshot::channel();
@@ -676,12 +677,31 @@ impl Client {
             if group == 0 {
                 return Ok(rx.await?);
             }
-            // A shard election can lose a ReadIndex. Only repeat this read,
-            // with a fresh nonce, under the original shared deadline.
-            match timeout(Duration::from_millis(300), rx).await {
+            // Both nonces belong to this invocation and were issued after
+            // its barrier began. A retry does not invalidate an earlier
+            // quorum confirmation. Bound overlap to one prior window and
+            // prefer the newer response when both are already available.
+            let mut current = rx;
+            let read = async {
+                if let Some(old) = previous.take() {
+                    tokio::select! {
+                        biased;
+                        result = &mut current => return result,
+                        result = old => {
+                            if result.is_ok() {
+                                self.waits[group].late_reads.fetch_add(
+                                    1, std::sync::atomic::Ordering::Relaxed);
+                                return result;
+                            }
+                        }
+                    }
+                }
+                (&mut current).await
+            };
+            match timeout(Duration::from_millis(300), read).await {
                 Ok(Ok(index)) => return Ok(index),
                 Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
-                Err(_) => (),
+                Err(_) => previous = Some(current),
             }
             retry = true;
         }
@@ -4165,6 +4185,61 @@ fn receipt_deadlines_are_bounded_and_do_not_delay_foreground() {
     assert!(b.due(at(131)));
     assert_eq!(b.take().len(), 2);
     assert!(b.writes.is_empty());
+}
+
+#[tokio::test]
+async fn shard_read_accepts_only_one_previous_quorum_window() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(8);
+    let client = Client {
+        leaders: Default::default(),
+        waits: (0..2).map(|_| metrics::Waits::default()).collect(),
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: vec![],
+        budget: pressure::Admission::new(2),
+        calls,
+        persisted: vec![],
+    };
+    let next = |queued| match queued {
+        Some((1, Call::Read(tx))) => tx,
+        _ => panic!("expected shard read"),
+    };
+    let position = ReadPosition::new(81, 80, 7);
+    let (confirmed, last) = tokio::join!(client.read_group(1), async {
+        let first = next(queue.recv().await);
+        let second = next(queue.recv().await);
+        let third = next(queue.recv().await);
+        assert!(first.is_closed());
+        second.send(position).unwrap();
+        third
+    });
+    assert_eq!(confirmed?, position);
+    assert!(last.is_closed());
+    let waits = &client.waits[1];
+    assert_eq!(waits.late_reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(waits.retries.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+    // A dropped earlier attempt cannot cancel the live retry.
+    let (confirmed, ()) = tokio::join!(client.read_group(1), async {
+        let first = next(queue.recv().await);
+        let second = next(queue.recv().await);
+        drop(first);
+        tokio::task::yield_now().await;
+        second.send(position).unwrap();
+    });
+    assert_eq!(confirmed?, position);
+    assert!(queue.try_recv().is_err());
+
+    let mut pending = Box::pin(client.read_group(1));
+    let (first, second) = tokio::select! {
+        _ = &mut pending => panic!("read succeeded without confirmation"),
+        pair = async { (next(queue.recv().await), next(queue.recv().await)) } => pair,
+    };
+    drop(pending);
+    assert!(first.is_closed() && second.is_closed());
+    assert!(queue.try_recv().is_err());
+    Ok(())
 }
 
 #[tokio::test]

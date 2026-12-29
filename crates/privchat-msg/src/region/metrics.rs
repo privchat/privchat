@@ -189,6 +189,7 @@ pub(super) struct Waits {
     pub(super) proposal: Wait,
     pub(super) delivery: Wait,
     pub(super) retries: AtomicU64,
+    pub(super) late_reads: AtomicU64,
     pub(super) reused: AtomicU64,
     pub(super) caught_up: AtomicU64,
 }
@@ -352,6 +353,7 @@ impl Snapshot {
             waits.caught_up.load(Relaxed),
         );
         gauge("read_index_retries_total", waits.retries.load(Relaxed));
+        gauge("read_index_late_confirmations_total", waits.late_reads.load(Relaxed));
         let (slots, bytes) = pages.usage();
         gauge("journal_read_slots_used", slots as u64);
         let (retained, limit, bypasses) = pages.retention();
