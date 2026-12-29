@@ -53,9 +53,13 @@ parser.add_argument("--lost-commit-receipt",action="store_true",
 parser.add_argument("--quorum-loss", action="store_true")
 parser.add_argument("--raft", action="store_true")
 parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
+parser.add_argument("--verify-gate-traces", action="store_true",
+                    help="join per-request Gate and Msg IDs during a traced Raft burst or migration")
 args = parser.parse_args()
 args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
                           and os.getenv("PRIVCHAT_BURST_TRACE")=="1" else None)
+if args.verify_gate_traces and (not args.burst_trace_nonce or not (args.raft or args.raft_release)):
+    parser.error("--verify-gate-traces requires PRIVCHAT_BURST_TRACE=1 and a Raft burst or migration")
 if args.projector_exit or args.cursor_fence:
     if (bool(args.partition_fixture)!=args.projector_exit or args.raft_groups!=2 or args.membership_client or args.replace_leader
             or args.replace_voter or args.restart or args.acceptance or args.pg_failover or args.capacity
@@ -582,7 +586,9 @@ with ExitStack() as stack:
                 config["discovery_dir"] = node + "-discovery"
                 (tmp/config["discovery_dir"]).mkdir(mode=0o700)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
-            gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],{**proxy_env,"PRIVCHAT_GATE_SECRET":key})
+            gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],
+                       {**proxy_env,"PRIVCHAT_GATE_SECRET":key,
+                        **({"PRIVCHAT_GATE_TIMING":"1"} if args.verify_gate_traces else {})})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
             if args.pool:
                 wait(gate,node+".log",lambda: "Gate pool active=2" in (tmp/(node+".log")).read_text())

@@ -82,9 +82,13 @@ impl RemoteMsgBackend {
     }
     async fn call(&self, sid: SessionId, p: Packet, r: Option<Responder>) -> Result<()> {
         let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
-        tokio::time::timeout_at(deadline, self.call_until(sid, p, r, deadline))
+        // Only the trusted ingress creates this ID. Never copy client extensions.
+        let trace = uuid::Uuid::new_v4();
+        tokio::time::timeout_at(deadline, self.call_until(sid, p, r, deadline, trace))
             .await
-            .context("Gate request deadline")?
+            .context("Gate request deadline")
+            .and_then(|result| result)
+            .map_err(|e| anyhow::anyhow!("traceId={} {e}", trace.simple()))
     }
     async fn call_until(
         &self,
@@ -92,6 +96,7 @@ impl RemoteMsgBackend {
         p: Packet,
         r: Option<Responder>,
         deadline: tokio::time::Instant,
+        trace: uuid::Uuid,
     ) -> Result<()> {
         let (mut origin, info) = self.sessions.get(&sid).context("missing session")?.clone();
         if origin.transport == 2 {
@@ -104,14 +109,12 @@ impl RemoteMsgBackend {
             .await
             .find(origin.generation)
             .context("retired link")?;
-        let trace =
-            (r.is_some() && origin.binding.is_some() && timing::enabled()).then(uuid::Uuid::new_v4);
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         ensure!(remaining.as_millis() > 0, "expired Gate request");
-        let ext = origin.encode_request(trace.map(|id| *id.as_bytes()), Some(remaining))?;
+        let ext = origin.encode_request(Some(trace.into_bytes()), Some(remaining))?;
         let _permit = self.requests.clone().try_acquire_owned()?;
         if let Some(reply) = r {
-            let started = trace.map(|_| std::time::Instant::now());
+            let started = (origin.binding.is_some() && timing::enabled()).then(std::time::Instant::now);
             let data = link
                 .client
                 .request_with_options(
@@ -122,10 +125,10 @@ impl RemoteMsgBackend {
                         .timeout(remaining),
                 )
                 .await?;
-            if let (Some(id), Some(start)) = (trace, started) {
+            if let Some(start) = started {
                 timing::write(format!(
                     "gate_rpc_us {} {}",
-                    id.simple(),
+                    trace.simple(),
                     start.elapsed().as_micros()
                 ));
             }
@@ -454,7 +457,8 @@ impl SessionHandler for RemoteMsgBackend {
         if p.packet_type() != msgtrans::PacketType::OneWay {
             return;
         }
-        if self.call(sid, p, None).await.is_err() {
+        if let Err(error) = self.call(sid, p, None).await {
+            eprintln!("one-way failed: {error}");
             let _ = self.server().force_close_session(sid).await;
         }
     }

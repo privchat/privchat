@@ -67,21 +67,25 @@ tokio::task_local! {static HOP_ACK: std::cell::Cell<Option<u64>>;}
 // Measure nested elapsed times, without comparing clocks across hosts.
 // No trace ID is copied into the SDK response or persisted with the message.
 pub(crate) async fn measure_hop<T>(
-    hop: Option<([u8; 16], Instant)>,
+    arrival: Option<Instant>,
     dispatch: impl Future<Output = T>,
 ) -> T {
-    let Some((id, start)) = hop else {
+    let Some(start) = arrival else {
         return dispatch.await;
     };
     HOP_ACK
         .scope(std::cell::Cell::new(None), async {
             let result = dispatch.await;
             let us = start.elapsed().as_micros();
-            if let (Some(nonce), Some(mid)) = (trace_nonce(), HOP_ACK.with(std::cell::Cell::get)) {
+            if let (Some(nonce), Some(mid), Some(id)) = (
+                trace_nonce(),
+                HOP_ACK.with(std::cell::Cell::get),
+                crate::context::current_trace_id(),
+            ) {
                 privchat_internal::timing::write(format!(
                     "regional_hop_us {} {} {us}",
                     trace_tag(nonce, mid),
-                    hex::encode(id)
+                    id.simple()
                 ));
             }
             result

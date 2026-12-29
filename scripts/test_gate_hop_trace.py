@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from gate_hop_trace import STAGES, join, tail_breakdown
+from gate_hop_trace import STAGES, join, tail_breakdown, verify_request_traces
 
 
 class HopTrace(unittest.TestCase):
@@ -24,6 +24,23 @@ class HopTrace(unittest.TestCase):
     def spans(self):
         return join(self.root, self.nonce, [([(7, 1, 31)], [(5, 25)])],
                     [dict(worker=0, index=0, total=31, head=5, submit=25, outside=14)])
+
+    def test_request_traces_do_not_need_gate_timing(self):
+        sample = [([(7, 1, 31)], [(5, 25)])]
+        self.assertEqual(verify_request_traces(self.root, self.nonce, sample, require_gate=True), 1)
+        self.gate.unlink()
+        with self.assertRaises(ValueError):
+            verify_request_traces(self.root, self.nonce, sample, require_gate=True)
+        self.assertEqual(verify_request_traces(self.root, self.nonce, sample), 1)
+        original = self.msg.read_text()
+        second = hashlib.sha256(self.nonce.encode() + (8).to_bytes(8, "big")).hexdigest()[:32]
+        self.msg.write_text(original + f"regional_hop_us {second} {'b'*32} 14\n")
+        with self.assertRaises(ValueError):
+            verify_request_traces(self.root, self.nonce, sample + [([(8, 2, 31)], [(5, 25)])])
+        for data in ("", original * 2, original.replace("b" * 32, "0" * 32)):
+            self.msg.write_text(data)
+            with self.assertRaises(ValueError):
+                verify_request_traces(self.root, self.nonce, sample)
 
     def test_nested_durations(self):
         self.assertEqual(self.spans(), [dict(head_queue=1, head_rpc=2, head_other=2,

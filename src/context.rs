@@ -19,6 +19,26 @@ use msgtrans::SessionId;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+tokio::task_local! {
+    static REQUEST_TRACE: uuid::Uuid;
+}
+
+/// Capture explicitly before handing work to a separate task. A connection
+/// can carry many concurrent requests and never owns a trace ID.
+pub fn current_trace_id() -> Option<uuid::Uuid> {
+    REQUEST_TRACE.try_with(|id| *id).ok()
+}
+
+pub(crate) async fn scope_request<T>(
+    id: uuid::Uuid,
+    biz_type: u8,
+    request: impl std::future::Future<Output = T>,
+) -> T {
+    use tracing::Instrument;
+    let span = tracing::debug_span!("msg_dispatch", traceId = %id.simple(), biz_type);
+    REQUEST_TRACE.scope(id, request).instrument(span).await
+}
+
 /// 请求上下文
 #[derive(Debug, Clone)]
 pub struct RequestContext {
@@ -180,5 +200,54 @@ mod shared_payload_tests {
         let context = RequestContext::new(SessionId::new(1), data, "127.0.0.1:1".parse().unwrap());
         assert_eq!(context.data.as_ptr(), address);
         assert_eq!(context.clone().data.as_ptr(), address);
+    }
+}
+
+#[cfg(test)]
+mod request_trace_tests {
+    use super::*;
+    use crate::server_event::ServerEvent;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn concurrent_requests_keep_distinct_traces_across_yields_and_events() {
+        assert_eq!(current_trace_id(), None);
+        let run = |id| {
+            scope_request(id, 1, async move {
+                tokio::task::yield_now().await;
+                assert_eq!(current_trace_id(), Some(id));
+                let first = ServerEvent::new("test.first", &(), 1).unwrap();
+                let second = ServerEvent::new("test.second", &(), 2).unwrap();
+                assert_eq!(first.trace_id, format!("trace_{}", id.simple()));
+                assert_eq!(first.trace_id, second.trace_id);
+                assert_ne!(first.internal_event_id, second.internal_event_id);
+                assert_eq!(
+                    tokio::spawn(async { current_trace_id() }).await.unwrap(),
+                    None
+                );
+                assert_eq!(current_trace_id(), Some(id));
+            })
+        };
+        tokio::join!(run(Uuid::from_u128(1)), run(Uuid::from_u128(2)));
+        assert_eq!(current_trace_id(), None);
+    }
+
+    #[tokio::test]
+    async fn cancellation_restores_the_outer_trace() {
+        let outer = Uuid::new_v4();
+        scope_request(outer, 1, async {
+            let inner = Uuid::new_v4();
+            tokio::select! {
+                biased;
+                _ = scope_request(inner, 2, async {
+                    assert_eq!(current_trace_id(), Some(inner));
+                    std::future::pending::<()>().await
+                }) => unreachable!(),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(current_trace_id(), Some(outer));
+        })
+        .await;
+        assert_eq!(current_trace_id(), None);
     }
 }

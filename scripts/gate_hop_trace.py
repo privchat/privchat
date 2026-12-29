@@ -25,6 +25,27 @@ def unique(paths, pattern):
     return result
 
 
+def verify_request_traces(root, nonce, workers, *, require_gate=False):
+    """Require one propagated PCFH trace per ACK, without Gate timing logs."""
+    msg = unique(root.glob("raft-*.log"), MSG)
+    gate = unique(root.glob("gate-*.log"), GATE) if require_gate else None
+    seen = set()
+    for acks, _ in workers:
+        for mid, _, _ in acks:
+            tag = hashlib.sha256(nonce.encode("ascii") + int(mid).to_bytes(8, "big")).hexdigest()[:32].encode()
+            if tag not in msg:
+                raise ValueError("missing propagated request trace")
+            trace, _ = msg[tag]
+            if trace == b"0" * 32 or trace in seen:
+                raise ValueError("invalid or reused request trace")
+            if gate is not None and trace not in gate:
+                raise ValueError("Msg trace did not originate at Gate")
+            seen.add(trace)
+    if not seen:
+        raise ValueError("empty request trace sample")
+    return len(seen)
+
+
 def join(root, nonce, workers, rows):
     # Each actor issues exactly one head followed by one submit per message.
     # Never align a partial trace by shifting the remaining calls.

@@ -283,6 +283,7 @@ impl Origin {
             tlv(&mut b, 137, &x.epoch.to_be_bytes());
         }
         if let Some(id) = trace {
+            ensure!(id != [0; 16], "zero trace id");
             tlv(&mut b, 10, &id);
         }
         if let Some(budget) = remaining {
@@ -398,9 +399,9 @@ impl Origin {
             None
         };
         ensure!(
-            f[10].is_none_or(|v| v.len() == 16)
+            f[10].is_none_or(|v| v.len() == 16 && v != [0; 16])
                 && f[11].is_none_or(|v| (1..=256).contains(&v.len())),
-            "extension length"
+            "invalid trace or client extension"
         );
         Ok((
             Self {
@@ -479,6 +480,16 @@ mod tests {
             let x = Origin::decode(&b).unwrap();
             assert_eq!(x.encode().unwrap(), b);
             assert_eq!(Origin::decode_traced(&b).unwrap().1, None);
+            let golden = std::array::from_fn(|n| n as u8);
+            let wire = x.encode_traced(Some(golden)).unwrap();
+            assert_eq!(&wire[b.len()..b.len() + 3], &[10, 0, 16]);
+            assert_eq!(&wire[b.len() + 3..], &golden);
+            assert!(x.encode_traced(Some([0; 16])).is_err());
+            let mut zero = wire.to_vec();
+            zero[b.len() + 3..].fill(0);
+            assert!(Origin::decode_request(&zero).is_err());
+            zero[6] = 1;
+            assert!(Origin::decode_link(&zero, true).is_err());
             let traced = x.encode_traced(Some([21; 16])).unwrap();
             assert_eq!(Origin::decode(&traced).unwrap(), x);
             assert_eq!(
@@ -550,6 +561,6 @@ pub fn split_response(b: Bytes) -> Result<(Option<Binding>, Bytes)> {
     Ok((serde_json::from_slice(&b[2..n])?, b.slice(n..)))
 }
 
+pub mod timeline;
 /// Opt-in diagnostics shared by the Gate and Msg binaries.
 pub mod timing;
-pub mod timeline;

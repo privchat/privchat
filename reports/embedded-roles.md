@@ -327,3 +327,44 @@ Debug runs with two groups and three voters agreed through [420, 470]
 after routed migration and [286, 688] after archive restoration. Both
 preserved routes on restart and refused a missing directory. This covers
 embedded startup only, not remote registration or a production soak.
+
+## Request tracing on the existing message path
+
+Gate generates a new random ID for each business request and one-way
+frame, including login, independently of the optional timing collector.
+PCFH carries 16 bytes in TLV 0x0A (19 bytes including type and length).
+Gate builds the internal header from its own connection record. Client
+headers cannot select the ID. A routed Msg preserves the field on retry.
+The server rejects malformed, duplicate or all-zero IDs. An older Gate
+may omit the field. Msg then starts a local trace. Standalone starts one
+at the client boundary.
+
+The dispatch task exposes `context::current_trace_id()` and a debug span
+named `msg_dispatch` with `traceId` and `biz_type`. The ID is scoped to
+the handler future, including preflight and response handling. An event
+created inside the scope uses the existing `trace_<32 hex digits>` format
+with the same ID and a fresh internal event ID. A detached Tokio task
+does not inherit the scope. Durable projection, background jobs and the
+planned remote Logic and File calls still require explicit propagation.
+No tracing fields are added to client responses, application messages or WAL.
+
+With the isolated Raft test binaries and SDK in place, run both modes.
+
+```sh
+PRIVCHAT_BURST_TRACE=1 python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --acceptance migrate --routed-ingress
+PRIVCHAT_BURST_TRACE=1 python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --acceptance migrate --routed-ingress --verify-gate-traces
+```
+
+The first checks one distinct nonzero trace per SDK acknowledgment from
+the dispatch scope. Only requests carrying the PCFH trace can emit this
+diagnostic. The second also joins every observed ID against Gate's
+per-request timing records. These diagnostics are opt-in and check
+correlation, not production throughput.
+
+On 2026-12-30, two local Debug migration runs used two Gates, three
+voters and two Raft groups. With Gate timing disabled, all 400 SDK ACKs
+had distinct propagated IDs. With Gate timing enabled, all 400 in the
+second run also matched the Gate logs. Each run reconciled 400 durable
+message IDs, PTS and dispatch rows. Both passed migration and restart
+checks. The workspace library, binaries and selected integrations passed
+864 tests with 30 ignored. All 47 Gate script tests passed.

@@ -783,6 +783,12 @@ class Acceptance:
                     if len(timed_workers)!=len(worker_rows):
                         raise AssertionError("missing SDK timing file")
                     correlated_burst(self.tmp,self.args.burst_trace_nonce,timed_workers)
+                    from gate_hop_trace import verify_request_traces
+                    count = verify_request_traces(self.tmp, self.args.burst_trace_nonce, timed_workers,
+                                                  require_gate=self.args.verify_gate_traces)
+                    if count != len(rows):
+                        raise AssertionError("incomplete request trace coverage")
+                    print("verified unique propagated request traces", count, "Gate matched", self.args.verify_gate_traces, flush=True)
             # Collect diagnostics only after the hold, so slow SQL or log IO
             # cannot accidentally extend the admission window for senders.
             if self.args.raft:

@@ -2725,6 +2725,7 @@ impl PrivchatSessionHandler {
         msg_data: bytes::Bytes,
         responder: Option<msgtrans::Responder>,
         preflight: Option<link::Preflight>,
+        trace_id: uuid::Uuid,
     ) {
         let Some(connection) = self.peers.get(&session_id).map(|x| x.clone()) else {
             return;
@@ -2807,6 +2808,7 @@ impl PrivchatSessionHandler {
         // matrix used to be declared but never applied to inbound message types).
         if !crate::middleware::auth_middleware::inbound_allowed(dispatch_session_info.as_ref(), &msg_type) {
             warn!(
+                traceId = %trace_id.simple(),
                 "⛔ inbound {:?} outside the token scope: session={}; dropped",
                 msg_type, session_id
             );
@@ -2817,9 +2819,9 @@ impl PrivchatSessionHandler {
         // try_acquire: 非阻塞获取 permit，不阻塞连接层 read loop
         match self.handler_limiter.try_acquire() {
             Ok(permit) => {
-                self.session_tasks.spawn(session_id, async move {
+                self.session_tasks.spawn(session_id, crate::context::scope_request(trace_id, biz_type, async move {
                     let _permit = permit;
-                    let hop = preflight.as_ref().and_then(|check| check.trace);
+                    let hop = preflight.as_ref().and_then(|check| check.timed_arrival);
                     let submit_view = if let Some(check) = preflight {
                         match check.check(session_id, matches!(msg_type, MessageType::RpcRequest), &msg_data).await {
                             Ok(view) => view,
@@ -2912,10 +2914,10 @@ impl PrivchatSessionHandler {
                             );
                         }
                         Err(e) => {
-                            error!("❌ 消息分发器处理失败: {:?} - {}", msg_type, e);
+                            error!(traceId = %trace_id.simple(), "❌ 消息分发器处理失败: {:?} - {}", msg_type, e);
                         }
                     }
-                });
+                }));
             }
             Err(_) => {
                 // 限流触发：handler 并发已满。有 responder 才回 SERVER_BUSY。
@@ -2945,6 +2947,7 @@ impl PrivchatSessionHandler {
                     }
                 }
                 warn!(
+                    traceId = %trace_id.simple(),
                     "🚫 Handler 限流触发，已返回 SERVER_BUSY: session={}, biz_type={}",
                     session_id, biz_type
                 );
@@ -3005,6 +3008,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             packet.payload().clone(),
             None,
             None,
+            uuid::Uuid::new_v4(),
         )
         .await;
     }
@@ -3023,6 +3027,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             request.payload().clone(),
             Some(responder),
             None,
+            uuid::Uuid::new_v4(),
         )
         .await;
     }

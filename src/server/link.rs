@@ -141,7 +141,7 @@ fn pending_wire_receipt_is_bound_to_claim_and_channel() {
 pub(super) struct Preflight {
     deadline: Option<Instant>,
     wire_send: bool,
-    pub(super) trace: Option<([u8; 16], Instant)>,
+    pub(super) timed_arrival: Option<Instant>,
     backend: Arc<PrivchatSessionHandler>,
     routes: Arc<Routes>,
     link: SessionId,
@@ -940,6 +940,12 @@ impl Ingress {
                 info.peer_addr = o.peer;
             }
         }
+        // Session state never retains per-request metadata. A legacy Gate
+        // can omit the optional PCFH field, even on a routed link.
+        let trace_id = trace.map(uuid::Uuid::from_bytes).unwrap_or_else(uuid::Uuid::new_v4);
+        if trace.is_none() {
+            tracing::debug!(traceId = %trace_id.simple(), "legacy Gate trace context missing");
+        }
         // SessionActor awaits this callback serially for every multiplexed
         // client. Never wait for quorum or SQL here, including on overload.
         let preflight = (crate::regional::enabled()
@@ -948,7 +954,7 @@ impl Ingress {
                 deadline: budget.map(|b| received + b.remaining),
                 wire_send: p.biz_type() == super::MessageType::SendMessageRequest as u8
                     && reply.is_some(),
-                trace: trace.zip(arrival),
+                timed_arrival: trace.and(arrival),
                 backend: self.backend.clone(),
                 routes: self.routes.clone(),
                 link,
@@ -956,7 +962,7 @@ impl Ingress {
                 retired,
             });
         self.backend
-            .handle_inbound(id, p.biz_type(), p.payload().clone(), reply, preflight)
+            .handle_inbound(id, p.biz_type(), p.payload().clone(), reply, preflight, trace_id)
             .await;
         Ok(())
     }
