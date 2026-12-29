@@ -17,6 +17,7 @@ use std::{
 use tokio::{sync::watch, time::timeout};
 
 pub trait Journal: Sized {
+    fn anchor(&self) -> Result<raft::prelude::Snapshot>;
     fn open(path: &Path) -> Result<Self>;
     fn applied(&self, index: u64) -> Result<Vec<u8>>;
     fn entry(&self, index: u64) -> Result<Entry>;

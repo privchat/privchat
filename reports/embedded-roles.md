@@ -112,13 +112,27 @@ messages. It contains a coordinator binding and four routed entries. Entries
 2 and 3 use epoch 0. Entry 4 starts epoch 2 at PTS 10. Entry 5 is committed
 but unapplied. Preserve these bytes when changing the current writer.
 
+## Starting the projection workers
+
+The Msg library checks the complete ordered group set, local voter identity,
+bootstrap membership and coordinator term before opening a Logic session.
+It verifies each cursor against the applied WAL or a certified archive.
+An empty database requires a verifiable initial prefix in every group.
+The first slot must fence at the exact coordinator term. Older installations
+can have higher per-group terms in the other slots, which remain monotonic.
+
+Logic implements Internal's `ProjectionBootstrap` in one PostgreSQL
+transaction. Only after a successful commit does Msg publish the observed
+positions and return runnable workers to the supervisor. A failed bind or
+an ambiguous commit returns no workers. The next attempt must reconcile
+the database under a new coordinator term. This interface runs in process.
+
 ## Projection receipts
 
 The Msg library owns applied-prefix reads, archive selection, retry limits,
 and the decision to publish a cursor. The embedded application supplies
 the business decoder and the Logic projection target. Both use Internal's
-typed fence error. The coordinator still performs database startup through
-the embedded adapter.
+typed fence error. The embedded adapter supplies the Logic startup implementation.
 
 A transaction may read the cursor once. An idle cursor or a previously
 attempted commit recovered from PostgreSQL can only acknowledge the
@@ -296,3 +310,20 @@ after routed migration and [122, 827] after PostgreSQL backup restoration
 and archive replay. Both retained routing on restart and refused a missing
 directory. These are functional checks only. The harness used its release
 directory layout with Debug server binaries.
+
+## Startup verification (2026-12-30)
+
+The kernel and the binary recovery fixture must use the same journal
+reader for bootstrap and replay. The first test run caught a separate
+process-local WAL registry in the fault-injection build. Passing the
+journal implementation into bootstrap restored both archive and marker
+recovery. The marker test now rejects both a mixed set before opening
+the transaction and a consistent foreign set against the stored identity.
+
+After the fix, workspace library, binary and selected integration tests
+passed 862 cases with 30 ignored. Three ignored PostgreSQL cases passed
+separately. The isolated kernel passed 34 tests with one ignored. Local
+Debug runs with two groups and three voters agreed through [420, 470]
+after routed migration and [286, 688] after archive restoration. Both
+preserved routes on restart and refused a missing directory. This covers
+embedded startup only, not remote registration or a production soak.

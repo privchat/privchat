@@ -167,7 +167,19 @@ async fn postgres_ahead_of_all_three_apply_markers() -> Result<()> {
         .err()
         .context("accepted different cluster")?;
     assert!(
-        format!("{err:#}").contains("PostgreSQL cursor identity mismatch at group=1"),
+        format!("{err:#}").contains("mixed projection voter identities"),
+        "{err:#}"
+    );
+    assert!(!format!("{err:#}").contains("different-cluster"));
+    // A consistent but foreign voter set must also fail against durable identity.
+    primary[1].config.cluster = nodes[1].config.cluster.clone();
+    let err = bind([&primary[1], &nodes[1]], &url)
+        .await
+        .err()
+        .context("accepted foreign voter set")?;
+    primary[1].config.cluster = cluster.clone();
+    assert!(
+        format!("{err:#}").contains("PostgreSQL cursor identity mismatch at group=0"),
         "{err:#}"
     );
     assert!(!format!("{err:#}").contains("different-cluster"));

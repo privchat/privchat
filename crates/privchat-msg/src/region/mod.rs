@@ -1855,7 +1855,7 @@ pub async fn run(
                     }
                 };
                 let (pool, mut workers) = projection::start(projects, &url).await?;
-                let serve = async {
+                let serve = async move {
                     while let Err(e) = regional::barrier().await {
                         eprintln!("waiting for durable prefix: {e}");
                         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -93,3 +93,26 @@ pub trait RouteDirectory {
         &self,
     ) -> impl std::future::Future<Output = anyhow::Result<Vec<PartitionRoute>>> + Send;
 }
+
+/// One transaction across every group. Dropping a partially bound session
+/// must abort it. The verifier returns a log term plus an opaque Msg proof.
+pub trait ProjectionBootstrap: Sized + Send {
+    type Source: ?Sized + Sync;
+    type Store: Send;
+    fn open(
+        source: &Self::Source,
+        groups: usize,
+        verify_empty: impl std::future::Future<Output = anyhow::Result<()>> + Send,
+    ) -> impl std::future::Future<Output = anyhow::Result<Self>> + Send;
+    fn fence<T: Send, F>(
+        self,
+        group: usize,
+        identity: String,
+        term: i64,
+        applied: i64,
+        verify: impl FnOnce(i64) -> F + Send,
+    ) -> impl std::future::Future<Output = anyhow::Result<(Self, i64, T)>> + Send
+    where
+        F: std::future::Future<Output = anyhow::Result<(i64, T)>> + Send;
+    fn finish(self) -> impl std::future::Future<Output = anyhow::Result<Self::Store>> + Send;
+}

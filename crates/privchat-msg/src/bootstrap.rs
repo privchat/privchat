@@ -1,0 +1,285 @@
+//! Validate the complete voter layout and bind all projection cursors atomically.
+use crate::{
+    archive,
+    config::Config,
+    projector::{log_term, run_projector, verify_initial_prefix, Decode, Journal, Stats},
+};
+use anyhow::{ensure, Result};
+use privchat_internal::ports::{ProjectionBootstrap, ProjectionTarget};
+use prost::Message as _;
+use raft::prelude::Entry;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+pub type Projector = (
+    Config,
+    u64,
+    watch::Receiver<u64>,
+    watch::Sender<u64>,
+    u64,
+    Arc<Stats>,
+);
+
+pub struct Bound {
+    config: Config,
+    term: i64,
+    applied: watch::Receiver<u64>,
+    persisted: watch::Sender<u64>,
+    expected: i64,
+    recovery: Option<archive::Recovery>,
+    stats: Arc<Stats>,
+}
+impl Bound {
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub async fn run<D: Decode>(self, db: impl ProjectionTarget<D::Image>) {
+        run_projector::<D>(
+            db,
+            self.config,
+            self.term,
+            self.applied,
+            self.persisted,
+            self.expected,
+            self.recovery,
+            self.stats,
+        )
+        .await;
+    }
+}
+
+fn validate(projects: &[Projector]) -> Result<()> {
+    let count = projects.len();
+    ensure!(
+        count.is_power_of_two() && count <= 16,
+        "invalid projection group count"
+    );
+    let (first, coordinator, ..) = &projects[0];
+    let voters = first.bootstrap();
+    for (id, (config, term, applied, _, _, _)) in projects.iter().enumerate() {
+        ensure!(
+            config.groups == count && config.group == id,
+            "incomplete projection group set"
+        );
+        ensure!(
+            config.cluster == first.cluster
+                && config.region == first.region
+                && config.node_id == first.node_id
+                && config.dir == first.dir
+                && config.bootstrap() == voters,
+            "mixed projection voter identities"
+        );
+        ensure!(*term > 0 && term == coordinator, "mixed coordinator terms");
+        i64::try_from(*term)?;
+        i64::try_from(*applied.borrow())?;
+    }
+    Ok(())
+}
+
+pub fn recover<J: Journal>(config: Config, pos: u64, floor: u64) -> Result<archive::Recovery> {
+    let anchor = J::open(&config.path())?.anchor()?;
+    archive::recover(&config, pos, floor, &anchor)
+}
+
+pub async fn prepare<B: ProjectionBootstrap, J: Journal>(
+    projects: Vec<Projector>,
+    source: &B::Source,
+) -> Result<(B::Store, Vec<Bound>)> {
+    validate(&projects)?;
+    let mut startup = B::open(source, projects.len(), async {
+        for (config, _, applied, _, floor, _) in &projects {
+            ensure!(
+                *floor == 0,
+                "missing PostgreSQL baseline for compacted Raft history"
+            );
+            let end = *applied.borrow();
+            if end > 0 {
+                let path = config.path();
+                let group = config.group;
+                tokio::task::spawn_blocking(move || verify_initial_prefix::<J>(path, group, end))
+                    .await??;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    // Pre-upgrade slots used each group's term. Keep that column monotonic
+    // and fence all projectors against the group-zero term in slot 1.
+    let mut ready = Vec::new();
+    for (c, term, rx, persisted, floor, stats) in projects {
+        let term = i64::try_from(term)?;
+        let applied = i64::try_from(*rx.borrow())?;
+        let config = c.clone();
+        let (next, slot_term, (pos, expected, recovery)) = startup
+            .fence(c.group, c.identity(), term, applied, |pos| async move {
+                ensure!(
+                    (0..=applied).contains(&pos),
+                    "projection cursor outside applied prefix"
+                );
+                let recovery = if (pos as u64) < floor {
+                    ensure!(
+                        pos > 0
+                            && std::env::var("PRIVCHAT_RAFT_RECOVER_ARCHIVE").as_deref() == Ok("1"),
+                        "PostgreSQL is behind compacted prefix"
+                    );
+                    let cfg = config.clone();
+                    Some(
+                        tokio::task::spawn_blocking(move || {
+                            recover::<J>(cfg, pos as u64 - 1, floor)
+                        })
+                        .await??,
+                    )
+                } else {
+                    None
+                };
+                let expected = if pos == 0 {
+                    0
+                } else {
+                    let stage = recovery.clone();
+                    let path = config.path();
+                    tokio::task::spawn_blocking(move || match stage {
+                        None => log_term::<J>(path, pos as u64, floor),
+                        Some(stage) => {
+                            let entry = Entry::decode(stage.raw(pos as u64)?.as_slice())?;
+                            ensure!(
+                                entry.index == pos as u64 && entry.term > 0,
+                                "invalid archived log ID"
+                            );
+                            Ok(i64::try_from(entry.term)?)
+                        }
+                    })
+                    .await??
+                };
+                Ok((expected, (pos, expected, recovery)))
+            })
+            .await?;
+        startup = next;
+        ensure!(
+            slot_term >= term && (c.group != 0 || slot_term == term),
+            "invalid projection fence term"
+        );
+        ready.push((c, slot_term, rx, persisted, pos, expected, recovery, stats));
+    }
+
+    let store = startup.finish().await?;
+    let workers = ready
+        .into_iter()
+        .map(
+            |(config, term, applied, persisted, pos, expected, recovery, stats)| {
+                persisted.send_replace(pos as u64);
+                Bound {
+                    config,
+                    term,
+                    applied,
+                    persisted,
+                    expected,
+                    recovery,
+                    stats,
+                }
+            },
+        )
+        .collect();
+    Ok((store, workers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        None,
+        Ahead,
+        WrongTerm,
+        Second,
+        Commit,
+    }
+    struct Session(Fault);
+    impl ProjectionBootstrap for Session {
+        type Source = Fault;
+        type Store = ();
+        async fn open(
+            fault: &Fault,
+            count: usize,
+            check: impl Future<Output = Result<()>> + Send,
+        ) -> Result<Self> {
+            assert_eq!(count, 2);
+            check.await?;
+            Ok(Self(*fault))
+        }
+        async fn fence<T: Send, F>(
+            self,
+            group: usize,
+            _: String,
+            term: i64,
+            _: i64,
+            verify: impl FnOnce(i64) -> F + Send,
+        ) -> Result<(Self, i64, T)>
+        where
+            F: Future<Output = Result<(i64, T)>> + Send,
+        {
+            let pos = i64::from(matches!(self.0, Fault::Ahead));
+            let (_, proof) = verify(pos).await?;
+            ensure!(
+                group != 1 || !matches!(self.0, Fault::Second),
+                "second slot failed"
+            );
+            let term = term + i64::from(matches!(self.0, Fault::WrongTerm));
+            Ok((self, term, proof))
+        }
+        async fn finish(self) -> Result<()> {
+            ensure!(!matches!(self.0, Fault::Commit), "lost COMMIT");
+            Ok(())
+        }
+    }
+
+    fn pair() -> Vec<Projector> {
+        (0..2).map(|group|{
+            let mut config:Config=serde_json::from_str(r#"{"cluster":"test","region":"one","groups":2,"dir":"unused","node_id":1,"peers":[]}"#).unwrap();
+            config.group=group;
+            (config,7,watch::channel(0).1,watch::channel(0).0,0,Arc::default())
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn no_group_publishes_until_every_fence_and_commit_succeed() {
+        for fault in [
+            Fault::Ahead,
+            Fault::WrongTerm,
+            Fault::Second,
+            Fault::Commit,
+            Fault::None,
+        ] {
+            let input = pair();
+            let cursors: Vec<_> = input.iter().map(|p| p.3.subscribe()).collect();
+            let result = prepare::<Session, crate::storage::Reader>(input, &fault).await;
+            let committed = matches!(fault, Fault::None);
+            assert_eq!(result.is_ok(), committed);
+            for cursor in cursors {
+                assert_eq!(cursor.borrow().has_changed(), committed);
+            }
+        }
+    }
+
+    #[test]
+    fn reject_incomplete_or_mixed_voter_sets_before_opening_a_transaction() {
+        assert!(validate(&[]).is_err());
+        assert!(validate(&pair()[..1]).is_err());
+        let changes: [fn(&mut Projector); 8] = [
+            |p| p.0.group = 0,
+            |p| p.0.cluster.push('x'),
+            |p| p.0.region.push('x'),
+            |p| p.0.dir.push("other"),
+            |p| p.0.node_id = 2,
+            |p| p.1 = 8,
+            |p| p.0.groups = 4,
+            |p| p.2 = watch::channel(u64::MAX).1,
+        ];
+        for change in changes {
+            let mut input = pair();
+            change(&mut input[1]);
+            assert!(validate(&input).is_err());
+        }
+    }
+}

@@ -3,7 +3,9 @@ use super::*;
 use super::disk::BusinessImage;
 use privchat::regional::{Image, ProjectionStore};
 use privchat_internal::ports::{SequenceRepair, RouteWrite};
-use privchat_msg::projector::{Decode, run_projector, verify_initial_prefix, log_term};
+use privchat_msg::projector::Decode;
+#[cfg(test)]
+use privchat_msg::projector::{run_projector, verify_initial_prefix, log_term};
 pub(super) use privchat_msg::projector::Stats;
 use tokio::task::JoinSet;
 #[cfg(test)]
@@ -42,98 +44,24 @@ pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Resul
     pool.repair_sequences(term).await
 }
 
-type Projector = (
-    Config,
-    u64,
-    watch::Receiver<u64>,
-    watch::Sender<u64>,
-    u64,
-    Arc<Stats>,
-);
+use privchat_msg::bootstrap::{prepare, Projector};
 
 // Fence every group in one transaction before allowing any replay.
 pub(super) async fn start(
     projects: Vec<Projector>,
     url: &str,
 ) -> Result<(ProjectionStore, Workers)> {
-    let mut startup = privchat::regional::ProjectionStartup::begin(url, projects.len(), async {
-        for (config, _, applied, _, floor, _) in &projects {
-            ensure!(
-                *floor == 0,
-                "missing PostgreSQL baseline for compacted Raft history"
-            );
-            let end = *applied.borrow();
-            if end > 0 {
-                let path = config.path();
-                let group = config.group;
-                tokio::task::spawn_blocking(move || verify_initial_prefix::<storage::Reader>(path, group, end))
-                    .await??;
-            }
-        }
-        Ok(())
-    })
-    .await?;
-    // Pre-upgrade slots used each group's term. Keep that column monotonic
-    // and fence all projectors against the group-zero term in slot 1.
-    let mut ready = Vec::new();
-    for (c, term, rx, persisted, floor, stats) in projects {
-        let term = i64::try_from(term)?;
-        let applied = i64::try_from(*rx.borrow())?;
-        let config = &c;
-        let (next, term, (pos, expected, recovery)) = startup
-            .bind(c.group, c.identity(), term, applied, |pos| async move {
-                let recovery = if (pos as u64) < floor {
-                    ensure!(
-                        pos > 0
-                            && std::env::var("PRIVCHAT_RAFT_RECOVER_ARCHIVE").as_deref() == Ok("1"),
-                        "PostgreSQL is behind compacted prefix"
-                    );
-                    let cfg = config.clone();
-                    Some(
-                        tokio::task::spawn_blocking(move || {
-                            archive::recover(cfg, pos as u64 - 1, floor)
-                        })
-                        .await??,
-                    )
-                } else {
-                    None
-                };
-                let expected = if pos == 0 {
-                    0
-                } else {
-                    let stage = recovery.clone();
-                    let path = config.path();
-                    tokio::task::spawn_blocking(move || match stage {
-                        None => log_term::<storage::Reader>(path, pos as u64, floor),
-                        Some(stage) => {
-                            let entry = Entry::decode(stage.raw(pos as u64)?.as_slice())?;
-                            ensure!(
-                                entry.index == pos as u64 && entry.term > 0,
-                                "invalid archived log ID"
-                            );
-                            Ok(i64::try_from(entry.term)?)
-                        }
-                    })
-                    .await??
-                };
-                Ok((expected, (pos, expected, recovery)))
-            })
-            .await?;
-        startup = next;
-        ready.push((c, term, rx, persisted, pos, expected, recovery, stats));
-    }
-    let pool = ProjectionStore::from(startup.commit().await?);
+    let (pool, ready) = prepare::<privchat::regional::ProjectionStartup, storage::Reader>(projects, url).await?;
     let mut workers = JoinSet::new();
-    for (c, term, rx, persisted, pos, expected, recovery, stats) in ready {
-        persisted.send_replace(pos as u64);
+    for worker in ready {
         let db = pool.clone();
         workers.spawn(async move {
-            let group = c.group;
+            let group = worker.config().group;
             #[cfg(test)]
             if group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
-                let marker = c.dir.join("stop-projector");
+                let marker = worker.config().dir.join("stop-projector");
                 tokio::select! {
-                    _=run_projector::<BusinessImage>(db,c,term,rx,persisted,expected,recovery,stats)=>{},
+                    _=worker.run::<BusinessImage>(db)=>{},
                     _=async {
                         while std::fs::remove_file(&marker).is_err() {
                             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -142,7 +70,7 @@ pub(super) async fn start(
                 }
                 return group;
             }
-            run_projector::<BusinessImage>(db, c, term, rx, persisted, expected, recovery, stats).await;
+            worker.run::<BusinessImage>(db).await;
             group
         });
     }

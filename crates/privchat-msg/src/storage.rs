@@ -42,6 +42,15 @@ impl Reader {
 }
 
 impl super::projector::Journal for Reader {
+    fn anchor(&self) -> Result<Snapshot> {
+        Ok(self
+            .read()
+            .map_err(|_| anyhow::anyhow!("poisoned Raft journal"))?
+            .log
+            .state
+            .anchor
+            .clone())
+    }
     fn open(path: &Path) -> Result<Self> {
         view(path)
     }

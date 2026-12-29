@@ -241,3 +241,34 @@ impl ProjectionStartup {
         Ok(pool)
     }
 }
+
+impl privchat_internal::ports::ProjectionBootstrap for ProjectionStartup {
+    type Source = str;
+    type Store = crate::batch::ProjectionStore;
+
+    async fn open(
+        url: &str,
+        groups: usize,
+        verify_empty: impl Future<Output = Result<()>> + Send,
+    ) -> Result<Self> {
+        Self::begin(url, groups, verify_empty).await
+    }
+
+    async fn fence<T: Send, F>(
+        self,
+        group: usize,
+        identity: String,
+        term: i64,
+        applied: i64,
+        verify: impl FnOnce(i64) -> F + Send,
+    ) -> Result<(Self, i64, T)>
+    where
+        F: Future<Output = Result<(i64, T)>> + Send,
+    {
+        self.bind(group, identity, term, applied, verify).await
+    }
+
+    async fn finish(self) -> Result<Self::Store> {
+        self.commit().await.map(Into::into)
+    }
+}
