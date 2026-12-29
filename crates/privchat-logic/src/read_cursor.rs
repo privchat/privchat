@@ -1,0 +1,99 @@
+//! A cursor and unread count are a single projection.
+use anyhow::{ensure, Context, Result};
+use privchat_internal::timeline::ReadCursor;
+use sqlx::{Postgres, Transaction};
+
+pub async fn state(
+    tx: &mut Transaction<'_, Postgres>,
+    reader: i64,
+    channel: i64,
+) -> Result<(i64, i64, i32)> {
+    Ok(sqlx::query_as("SELECT p.current_pts,COALESCE(r.last_read_pts,0),COALESCE(u.unread_count,0)
+            FROM privchat_channels c JOIN privchat_channel_pts p USING(channel_id)
+            LEFT JOIN privchat_channel_read_cursor r ON r.channel_id=c.channel_id AND r.user_id=$1
+            LEFT JOIN privchat_user_channels u ON u.channel_id=c.channel_id AND u.user_id=$1
+            WHERE c.channel_id=$2 AND ((c.channel_type=0 AND $1 IN (c.direct_user1_id,c.direct_user2_id))
+                OR (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members m WHERE m.group_id=c.group_id
+                AND m.user_id=$1 AND m.left_at IS NULL))) FOR UPDATE OF c,p")
+            .bind(reader).bind(channel).fetch_one(&mut **tx).await?)
+}
+
+pub async fn plan(
+    tx: &mut Transaction<'_, Postgres>,
+    reader: i64,
+    channel: i64,
+    pts: i64,
+    system_type: i16,
+) -> Result<(i64, Option<ReadCursor>)> {
+    let (head, previous, existing) = state(tx, reader, channel).await?;
+    ensure!(pts <= head, "read position exceeds channel head");
+    if pts <= previous {
+        return Ok((previous, None));
+    }
+    // Count only eligible messages remaining above a partial read. Cap
+    // at the stored count to avoid resurrecting previously cleared rows.
+    let unread = if pts == head || existing == 0 {
+        0
+    } else {
+        sqlx::query_scalar(
+            "SELECT count(*)::int FROM (
+                SELECT 1 FROM privchat_commit_log c JOIN privchat_messages m
+                ON m.message_id=c.server_msg_id AND m.channel_id=c.channel_id AND m.pts=c.pts
+                JOIN privchat_message_dispatch_recipient r ON r.event_id=c.id AND r.user_id=$1
+                WHERE c.channel_id=$2 AND c.pts>$3 AND c.pts<=$4 AND c.sender_id<>$1
+                AND NOT COALESCE(m.revoked,false) AND NOT COALESCE(m.deleted,false)
+                AND m.message_type<>$5 LIMIT $6) eligible",
+        )
+        .bind(reader)
+        .bind(channel)
+        .bind(pts)
+        .bind(head)
+        .bind(system_type)
+        .bind(existing as i64)
+        .fetch_one(&mut **tx)
+        .await?
+    };
+    let version =
+        sqlx::query_scalar("SELECT nextval('privchat_channel_read_cursor_sync_version_seq')")
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok((
+        previous,
+        Some(ReadCursor {
+            reader,
+            channel,
+            previous,
+            pts,
+            head,
+            unread,
+            version,
+            ts: chrono::Utc::now().timestamp_millis(),
+        }),
+    ))
+}
+
+pub async fn persist(cursor: &ReadCursor, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    let (head, previous, _) = state(tx, cursor.reader, cursor.channel).await?;
+    ensure!(
+        (head, previous) == (cursor.head, cursor.previous),
+        "read cursor predecessor changed"
+    );
+    let version:i64=sqlx::query_scalar("INSERT INTO privchat_channel_read_cursor
+            (user_id,channel_id,last_read_pts,updated_at,sync_version)
+            VALUES ($1,$2,$3,$4,$5)
+            ON CONFLICT(user_id,channel_id) DO UPDATE SET last_read_pts=excluded.last_read_pts,
+            last_read_message_id=NULL,updated_at=excluded.updated_at,sync_version=excluded.sync_version
+            WHERE privchat_channel_read_cursor.last_read_pts=$6 RETURNING sync_version")
+            .bind(cursor.reader).bind(cursor.channel).bind(cursor.pts)
+            .bind(chrono::DateTime::from_timestamp_millis(cursor.ts).context("invalid cursor timestamp")?)
+            .bind(cursor.version).bind(previous).fetch_one(&mut **tx).await?;
+    ensure!(
+        version == cursor.version,
+        "read cursor version mismatch; verify migration 006"
+    );
+    sqlx::query("INSERT INTO privchat_user_channels(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
+            VALUES($1,$2,$3,false,false,$4) ON CONFLICT(user_id,channel_id)
+            DO UPDATE SET unread_count=excluded.unread_count,updated_at=excluded.updated_at")
+            .bind(cursor.reader).bind(cursor.channel).bind(cursor.unread).bind(cursor.ts).execute(&mut **tx).await?;
+    Ok(())
+}

@@ -7,7 +7,7 @@ manifest format is required.
 
 | Owner | Current responsibility |
 | --- | --- |
-| Core and Internal | Session binding, Gate source codes and typed publication lookup and recovery calls |
+| Core and Internal | Session binding, Gate source codes, timeline payloads and projection interfaces |
 | File | Upload sessions, locks, manifests, numbered parts, S3 direct transport, object probes and cleanup |
 | Logic | PostgreSQL pool, instance lock, migration runner, fenced sequence repair, projection cursor and partition directory writes |
 | Msg | Regional election, native WAL, state machine, batch selection, handoff validation, commit proof and readiness |
@@ -28,9 +28,26 @@ ID immediately before COMMIT. A timeout discards the connection. The next
 attempt checks the durable cursor before publishing progress.
 
 SQLx is a test-only direct dependency of Msg. The root server still links SQLx
-and implements image persistence through the embedded Logic adapter. Msg
-still depends on that root server.
+and dispatches images through the embedded Logic adapter. Msg still depends
+on that root server. Account, device, group membership and relationship
+projection code remains in the root server.
 This extraction does not extend which domain writes enter Raft.
+
+## Timeline ownership
+
+Msg retains ordering, admission barriers and the choice of the next PTS
+relative to the applied prefix. Logic locks the channel and recipient set,
+reads the PostgreSQL baseline, checks current sending permissions and
+allocates the commit row ID. The root adapter supplies the existing privacy
+settings decoder and protocol system-message discriminator.
+
+The V1 event, read cursor and delivery receipt have shared payload definitions
+in Internal. Logic replays the frozen event without consulting current sending
+permissions. Channel PTS, message head, attachment claims, deduplication,
+commit log, outbox, recipient rows and unread counts use the same transaction
+as the group checkpoint. A rename notice reuses the same V1 projection.
+Read-cursor replay checks the previous cursor and channel head before applying
+the captured unread count. Receipt replay checks the direct-channel participants.
 
 Run `bash scripts/check-server-deps.sh` to check active dependency edges.
 With a disposable PostgreSQL fixture and the build schema configured, run
@@ -68,3 +85,12 @@ The Msg suite passed 134 tests with six ignored. Three of those six ran
 separately against disposable PostgreSQL databases and passed, including
 recovery when PostgreSQL is ahead of all three local apply markers.
 The earlier soak jobs use other binaries and cannot certify this change.
+
+After moving the timeline SQL into Logic, the same four Debug runs passed
+again with 200 messages per deployment and matching voter prefixes of
+211 and 7. The workspace library, binary and embedded projection suite
+passed 840 tests with 30 ignored. Twelve ignored cases passed separately
+against isolated PostgreSQL, including the first delivery receipt, prefix
+retry, authorization changes and three-voter recovery. Eleven read-cursor
+tests and one atomic group-rename test also passed. The fixed JSON fixtures
+check the existing image shape independently of the Rust payload definitions.

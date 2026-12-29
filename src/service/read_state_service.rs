@@ -223,7 +223,7 @@ impl ReadStateService {
         }
 
         let upserted = if guard.is_some() {
-            let (previous_pts, unread) = crate::regional::read_cursor::ReadCursor::advance(
+            let (previous_pts, unread) = crate::regional::read_cursor::advance(
                 self.pool.as_ref(),
                 reader_id,
                 channel_id,

@@ -104,3 +104,24 @@ async fn startup_fences_every_group_or_none() -> anyhow::Result<()> {
     pool.close().await;
     Ok(())
 }
+
+#[test]
+fn frozen_timeline_images_keep_their_wal_shape() -> anyhow::Result<()> {
+    use privchat::regional::Image;
+    // Keep the fixtures independent of the Rust structs so field renames are visible.
+    for raw in [
+        r#"{"ReadCursor":{"channel":9,"reader":42,"previous":1,"pts":2,"head":3,"unread":1,"version":7,"ts":100}}"#,
+        r#"{"Delivered":{"server_message_id":77,"channel_id":9,"sender_id":41,"recipient_user_id":42,"ack_session_id":18446744073709551615,"delivered_at":100}}"#,
+        r#"{"V1":{"commit":{"canonical_event":"abc","channel_id":9,"created_at":100,"id":7,"pts":2,"sender_id":41,"server_msg_id":77},"message":{"channel_id":9,"message_id":77,"pts":2,"sender_id":41},"registry":null,"dedup":null,"outbox":{"channel_id":9,"event_id":7,"event_kind":1,"pts":2,"sender_id":41},"recipients":[42],"files":[],"revoke":null,"rename":null}}"#,
+    ] {
+        let image: Image = serde_json::from_str(raw)?;
+        image.validate()?;
+        assert_eq!(serde_json::to_string(&image)?, raw);
+        if let Image::V1(mut event) = image {
+            assert_eq!(event.position(), Some((9, 2)));
+            event.outbox["pts"] = 3.into();
+            assert!(event.validate().is_err());
+        }
+    }
+    Ok(())
+}

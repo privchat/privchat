@@ -24,36 +24,7 @@ pub(super) fn validate(r: &Receipt) -> Result<()> {
     Ok(())
 }
 
-async fn plan(
-    pool: &PgPool,
-    message: u64,
-    peer: u64,
-    session: u64,
-    at: u64,
-) -> Result<Option<Receipt>> {
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT m.channel_id,m.sender_id FROM privchat_messages m
-         JOIN privchat_channels c ON c.channel_id=m.channel_id
-         WHERE m.message_id=$1 AND c.channel_type=0
-         AND ((c.direct_user1_id=m.sender_id AND c.direct_user2_id=$2)
-           OR (c.direct_user2_id=m.sender_id AND c.direct_user1_id=$2))
-         AND m.sender_id<>$2 AND NOT EXISTS (
-            SELECT 1 FROM privchat_message_delivery_receipts
-            WHERE server_message_id=$1 AND receipt_type='delivered')",
-    )
-    .bind(i64::try_from(message)?)
-    .bind(i64::try_from(peer)?)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|(channel, sender)| Receipt {
-        channel_id: channel as u64,
-        sender_id: sender as u64,
-        server_message_id: message,
-        recipient_user_id: peer,
-        ack_session_id: session,
-        delivered_at: at,
-    }))
-}
+use privchat_logic::proposal::plan_delivery as plan;
 
 pub(crate) async fn record(
     pool: &PgPool,
@@ -90,55 +61,8 @@ pub(crate) async fn record(
     );
     Image::Delivered(r.clone()).submit_projected().await?;
     // A previous proposal may have completed after an ambiguous timeout.
-    let won: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM privchat_message_delivery_receipts
-         WHERE server_message_id=$1 AND receipt_type='delivered' AND ack_session_id=$2
-         AND delivered_at=$3 AND recipient_user_id=$4 AND sender_id=$5 AND channel_id=$6)",
-    )
-    .bind(message as i64)
-    .bind(session as i64)
-    .bind(at as i64)
-    .bind(peer as i64)
-    .bind(r.sender_id as i64)
-    .bind(r.channel_id as i64)
-    .fetch_one(pool)
-    .await?;
+    let won = proposal::delivery_won(pool, &r).await?;
     Ok(won.then_some(r))
-}
-
-pub(super) async fn persist(tx: &mut Transaction<'_, Postgres>, r: &Receipt) -> Result<()> {
-    // The source message must already be present in this partition's prefix.
-    // Do not silently advance the projection on a missing or conflicting row.
-    let inserted = sqlx::query(
-        "INSERT INTO privchat_message_delivery_receipts
-          (server_message_id,receipt_type,channel_id,sender_id,recipient_user_id,ack_session_id,delivered_at,created_at)
-         SELECT m.message_id,'delivered',m.channel_id,m.sender_id,$4,$5,$6,$6
-         FROM privchat_messages m JOIN privchat_channels c ON m.channel_id=c.channel_id
-         WHERE m.message_id=$1 AND m.channel_id=$2 AND m.sender_id=$3 AND c.channel_type=0
-         AND ((c.direct_user1_id=$3 AND c.direct_user2_id=$4)
-           OR (c.direct_user2_id=$3 AND c.direct_user1_id=$4))
-         ON CONFLICT (server_message_id,receipt_type) DO NOTHING")
-        .bind(r.server_message_id as i64).bind(r.channel_id as i64).bind(r.sender_id as i64)
-        .bind(r.recipient_user_id as i64).bind(r.ack_session_id as i64).bind(r.delivered_at as i64)
-        .execute(&mut **tx).await?.rows_affected();
-    if inserted == 0 {
-        let same: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM privchat_message_delivery_receipts
-             WHERE server_message_id=$1 AND receipt_type='delivered'
-             AND channel_id=$2 AND sender_id=$3 AND recipient_user_id=$4)",
-        )
-        .bind(r.server_message_id as i64)
-        .bind(r.channel_id as i64)
-        .bind(r.sender_id as i64)
-        .bind(r.recipient_user_id as i64)
-        .fetch_one(&mut **tx)
-        .await?;
-        ensure!(
-            same,
-            "delivery receipt missing source or conflicting participants"
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]

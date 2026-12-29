@@ -71,7 +71,7 @@ impl GroupProfile {
             "group profile predecessor or version mismatch"
         );
         if let Some(Image::V1(event)) = self.notice.as_deref() {
-            event.persist(tx).await?;
+            persist_event(event, tx).await?;
         }
         Ok(())
     }

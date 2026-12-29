@@ -545,3 +545,4 @@ pub fn split_response(b: Bytes) -> Result<(Option<Binding>, Bytes)> {
 
 /// Opt-in diagnostics shared by the Gate and Msg binaries.
 pub mod timing;
+pub mod timeline;

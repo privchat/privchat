@@ -387,18 +387,8 @@ pub enum Image {
     },
     Rejected,
 }
-#[derive(Serialize, Deserialize)]
-pub struct Event {
-    pub commit: Value,
-    pub message: Option<Value>,
-    pub registry: Option<Value>,
-    pub dedup: Option<Value>,
-    pub outbox: Value,
-    pub recipients: Vec<i64>,
-    pub files: Vec<Value>,
-    pub revoke: Option<(i64, i64, i64)>,
-    pub rename: Option<(String, Option<String>, i64)>,
-}
+pub use privchat_internal::timeline::Event;
+
 impl Image {
     /// Called only by the regional projector, before cascading deletes.
     /// The slot cursor and its retired IDs must commit atomically.
@@ -424,34 +414,14 @@ impl Image {
             },
             _ => return Ok(()),
         };
-        let updated = sqlx::query(
-            "UPDATE public.privchat_raft_retired SET
-                channel_id=GREATEST(channel_id,$2),
-                group_version=GREATEST(group_version,$3),
-                member_version=GREATEST(member_version,$4),
-                entity_version=GREATEST(entity_version,$5),
-                device_id=GREATEST(device_id,$6)
-             WHERE slot=$1",
-        )
-        .bind(slot)
-        .bind(channel)
-        .bind(group)
-        .bind(member)
-        .bind(entity)
-        .bind(device)
-        .execute(&mut **tx)
-        .await?;
-        ensure!(
-            updated.rows_affected() == 1,
-            "missing retired sequence floors"
-        );
-        Ok(())
+        privchat_logic::timeline::record_retired(tx, slot, (channel, group, member, entity, device))
+            .await
     }
 
     pub fn position(&self) -> Option<(i64, i64)> {
         match self {
             Self::GroupProfile(p) => p.position(),
-            Self::V1(e) => Some((e.commit["channel_id"].as_i64()?, e.commit["pts"].as_i64()?)),
+            Self::V1(e) => e.position(),
             _ => None,
         }
     }
@@ -504,49 +474,7 @@ impl Image {
             return change.validate();
         }
         if let Self::V1(e) = self {
-            let (ch, pts) = self.position().context("missing timeline identity")?;
-            ensure!(
-                ch > 0
-                    && pts > 0
-                    && e.commit["id"].as_i64().is_some_and(|n| n > 0)
-                    && e.outbox["event_id"] == e.commit["id"]
-                    && e.outbox["channel_id"] == ch
-                    && e.outbox["pts"] == pts
-                    && e.commit["sender_id"].as_i64().is_some()
-                    && e.commit["sender_id"] == e.outbox["sender_id"]
-                    && e.commit["created_at"].as_i64().is_some()
-                    && e.commit["server_msg_id"].as_i64().is_some()
-                    && e.commit["canonical_event"].is_string()
-                    && (e.outbox["event_kind"] == 1) == e.message.is_some()
-                    && (e.outbox["event_kind"] == 2) == e.revoke.is_some()
-                    && !e.recipients.is_empty(),
-                "invalid dispatch identity"
-            );
-            if let Some(m) = &e.message {
-                ensure!(
-                    m["channel_id"] == ch
-                        && m["sender_id"] == e.commit["sender_id"]
-                        && m["pts"] == pts
-                        && m["message_id"] == e.commit["server_msg_id"],
-                    "invalid message identity"
-                );
-            }
-            if let Some(r) = &e.registry {
-                ensure!(
-                    r["device_id"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128)
-                        && r["decision"]
-                            .as_str()
-                            .is_some_and(|s| s.chars().count() <= 20)
-                        && r["sender_id"] == e.commit["sender_id"]
-                        && r["local_message_id"] == e.commit["local_message_id"]
-                        && r["server_msg_id"] == e.commit["server_msg_id"]
-                        && r["pts"] == pts
-                        && r["channel_id"] == ch,
-                    "invalid client claim"
-                );
-            }
+            return e.validate();
         }
         Ok(())
     }
@@ -580,144 +508,36 @@ impl Image {
             Self::Relationship(r) => r.persist(tx).await,
             Self::CreateDirect(direct) => direct.persist(tx).await,
             Self::CreateGroup(group) => group.persist(tx).await,
-            Self::ReadCursor(change) => change.persist(tx).await,
-            Self::Delivered(receipt) => delivery::persist(tx, receipt).await,
+            Self::ReadCursor(change) => privchat_logic::read_cursor::persist(change, tx).await,
+            Self::Delivered(receipt) => privchat_logic::timeline::delivered(tx, receipt).await,
             Self::Mute {
                 channel,
                 user,
                 until,
                 ts,
-            } => {
-                let n=sqlx::query("UPDATE privchat_group_members SET mute_until=$3,updated_at=$4 WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL")
-                    .bind(channel).bind(user).bind(until).bind(ts).execute(&mut **tx).await?;
-                ensure!(n.rows_affected() == 1, "mute target changed");
-                Ok(())
-            }
-            Self::V1(e) => e.persist(tx).await,
+            } => privchat_logic::timeline::mute(tx, *channel, *user, *until, *ts).await,
+            Self::V1(e) => persist_event(e, tx).await,
         }
     }
-}
-impl Event {
-    // The less common attachment, revoke and group-rename paths use the
-    // original SQL validation in an uncommitted transaction. Freeze its rows
-    // before releasing locks, including recipients, file references and IDs.
+
     pub(crate) async fn capture(
         tx: &mut Transaction<'_, Postgres>,
         id: i64,
         revoke: Option<(i64, i64, i64)>,
         rename: Option<(String, Option<String>, i64)>,
-    ) -> Result<Image> {
-        let (commit,message,registry,dedup,outbox,recipients,files):(Value,Option<Value>,Option<Value>,Option<Value>,Value,Vec<i64>,Value)=
-            sqlx::query_as("SELECT to_jsonb(c),
-            (SELECT to_jsonb(m) FROM privchat_messages m WHERE m.message_id=c.server_msg_id AND m.pts=c.pts),
-            (SELECT to_jsonb(r) FROM privchat_client_msg_registry r WHERE r.server_msg_id=c.server_msg_id),
-            (SELECT to_jsonb(d) FROM privchat_message_dedup d WHERE d.message_id=c.server_msg_id),
-            to_jsonb(o), ARRAY(SELECT user_id FROM privchat_message_dispatch_recipient WHERE event_id=c.id ORDER BY user_id),
-            COALESCE((SELECT jsonb_agg(to_jsonb(f)) FROM privchat_message_file_refs f WHERE f.message_id=c.server_msg_id),'[]')
-            FROM privchat_commit_log c JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id WHERE c.id=$1")
-            .bind(id).fetch_one(&mut **tx).await?;
-        Ok(Image::V1(Box::new(Self {
-            commit,
-            message,
-            registry,
-            dedup,
-            outbox,
-            recipients,
-            files: serde_json::from_value(files)?,
-            revoke,
-            rename,
-        })))
+    ) -> Result<Self> {
+        let event = privchat_logic::timeline::capture(tx, id, revoke, rename).await?;
+        Ok(Self::V1(Box::new(event)))
     }
-    async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-        let c = &self.commit;
-        let ch = c["channel_id"].as_i64().unwrap();
-        let pts = c["pts"].as_i64().unwrap();
-        let id = c["id"].as_i64().unwrap();
-        let ts = c["created_at"].as_i64().context("missing commit time")?;
-        let n=sqlx::query("INSERT INTO privchat_channel_pts(channel_id,current_pts,created_at,updated_at)
-            SELECT $1::bigint,$2::bigint,$3::bigint,$3 WHERE $2=1 OR EXISTS(SELECT FROM privchat_channel_pts WHERE channel_id=$1)
-            ON CONFLICT(channel_id) DO UPDATE SET current_pts=excluded.current_pts,updated_at=excluded.updated_at
-            WHERE privchat_channel_pts.current_pts=excluded.current_pts-1")
-           .bind(ch).bind(pts).bind(ts).execute(&mut **tx).await?;
-        ensure!(n.rows_affected() == 1, "unexpected previous channel PTS");
-        if let Some((name, description, at)) = &self.rename {
-            let changed = sqlx::query(
-                "UPDATE privchat_groups SET name=$2,description=$3,updated_at=$4 WHERE group_id=$1",
-            )
-            .bind(ch)
-            .bind(name)
-            .bind(description)
-            .bind(at)
-            .execute(&mut **tx)
-            .await?;
-            ensure!(changed.rows_affected() == 1, "missing group profile");
-        }
-        macro_rules! insert {
-            ($table:literal,$value:expr) => {
-                sqlx::query(concat!(
-                    "INSERT INTO ",
-                    $table,
-                    " SELECT * FROM jsonb_populate_record(NULL::",
-                    $table,
-                    ",$1)"
-                ))
-                .bind($value)
-                .execute(&mut **tx)
-                .await?
-            };
-        }
-        if let Some(m) = &self.message {
-            insert!("privchat_messages", m);
-            if m["message_type"] != privchat_protocol::ContentMessageType::System.as_u32() {
-                sqlx::query("INSERT INTO privchat_user_channels(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
-                    SELECT u,$2,1,false,false,$3 FROM unnest($1::bigint[]) u WHERE u<>$4 ORDER BY u
-                    ON CONFLICT(user_id,channel_id) DO UPDATE SET unread_count=COALESCE(privchat_user_channels.unread_count,0)+1,
-                    updated_at=excluded.updated_at")
-                    .bind(&self.recipients).bind(ch).bind(ts).bind(m["sender_id"].as_i64().context("sender")?)
-                    .execute(&mut **tx).await?;
-            }
-            let mid = m["message_id"].as_i64().context("missing message id")?;
-            for f in &self.files {
-                let changed=sqlx::query("UPDATE privchat_file_uploads SET business_type='message',business_id=$1
-                    WHERE file_id=$2 AND uploader_id=$3 AND (business_type IS NULL OR business_type=''
-                    OR business_id IS NULL OR business_id='' OR (business_type='message' AND business_id=$1))")
-                    .bind(mid.to_string()).bind(f["file_id"].as_i64().context("missing file")?)
-                    .bind(m["sender_id"].as_i64().context("sender")?).execute(&mut **tx).await?;
-                ensure!(changed.rows_affected() == 1, "attachment ownership changed");
-                insert!("privchat_message_file_refs", f);
-            }
-            sqlx::query(crate::repository::message_repo::PROJECT_CHANNEL_MESSAGE_HEAD_SQL)
-                .bind(ch)
-                .bind(pts)
-                .bind(mid)
-                .bind(m["created_at"].as_i64().context("missing message time")?)
-                .execute(&mut **tx)
-                .await?;
-        }
-        if let Some((target, at, by)) = self.revoke {
-            let n=sqlx::query("UPDATE privchat_messages SET revoked=true,revoked_at=$1,revoked_by=$2,updated_at=$1 WHERE message_id=$3 AND channel_id=$4")
-                .bind(at).bind(by).bind(target).bind(ch).execute(&mut **tx).await?;
-            ensure!(n.rows_affected() == 1, "revoke target missing");
-            sqlx::query("UPDATE privchat_user_channels uc SET unread_count=GREATEST(0,uc.unread_count-1),updated_at=$3
-                FROM privchat_messages m WHERE m.message_id=$1 AND m.channel_id=$2 AND uc.channel_id=m.channel_id
-                AND uc.user_id<>m.sender_id AND uc.unread_count>0 AND m.message_type<>$4
-                AND COALESCE((SELECT last_read_pts FROM privchat_channel_read_cursor rc
-                WHERE rc.user_id=uc.user_id AND rc.channel_id=uc.channel_id),0)<m.pts")
-                .bind(target).bind(ch).bind(at).bind(privchat_protocol::ContentMessageType::System.as_u32() as i16)
-                .execute(&mut **tx).await?;
-        }
-        insert!("privchat_commit_log", c);
-        if let Some(r) = &self.registry {
-            insert!("privchat_client_msg_registry", r);
-        }
-        if let Some(d) = &self.dedup {
-            insert!("privchat_message_dedup", d);
-        }
-        insert!("privchat_message_dispatch_outbox", &self.outbox);
-        sqlx::query("INSERT INTO privchat_message_dispatch_recipient(event_id,user_id,next_attempt_at) SELECT $1,u,$3 FROM unnest($2::bigint[]) u")
-            .bind(id).bind(&self.recipients).bind(ts).execute(&mut **tx).await?;
-        Ok(())
-    }
+}
+
+async fn persist_event(event: &Event, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    privchat_logic::timeline::persist(
+        event,
+        tx,
+        privchat_protocol::ContentMessageType::System.as_u32(),
+    )
+    .await
 }
 
 use crate::repository::message_repo::{
@@ -728,28 +548,7 @@ use privchat_protocol::{
 };
 use serde_json::json;
 
-// Recheck after acquiring the ordering guards. The RPC may have passed
-// authorization just before a policy change or member demotion.
-async fn group_post_allowed(
-    tx: &mut Transaction<'_, Postgres>,
-    channel: i64,
-    sender: i64,
-    now: i64,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT g.status=0 AND COALESCE(m.mute_until,0)<=$3
-            AND (m.role IN (0,1) OR (m.role=2 AND NOT g.all_muted AND g.allow_member_post))
-            AND COALESCE(m.permissions->>'can_send_message','true')='true'
-         FROM privchat_groups g JOIN privchat_group_members m ON m.group_id=g.group_id
-         WHERE g.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF g,m",
-    )
-    .bind(channel)
-    .bind(sender)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?
-    .unwrap_or(false))
-}
+use privchat_logic::proposal::{self, group_post_allowed};
 
 /// Order permission refusals with grants and revocations. Only authenticated
 /// group members reach this path. A stale cache refusal is retriable.
@@ -767,15 +566,7 @@ pub(crate) async fn confirm_group_refusal(
     barrier().await?;
     let (channel, sender) = (i64::try_from(channel)?, i64::try_from(sender)?);
     let mut tx = pool.begin().await?;
-    let membership_version = sqlx::query_scalar::<_, i64>(
-        "SELECT c.membership_version FROM privchat_channels c JOIN privchat_group_members m
-         ON m.group_id=c.channel_id WHERE c.channel_id=$1 AND c.channel_type=1
-         AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF c,m",
-    )
-    .bind(channel)
-    .bind(sender)
-    .fetch_one(&mut *tx)
-    .await?;
+    let membership_version = proposal::refusal_version(&mut tx, channel, sender).await?;
     ensure!(
         !group_post_allowed(
             &mut tx,
@@ -830,26 +621,10 @@ pub(crate) async fn authorize_proposal<'db>(
     if let Some(fence) = fence {
         fence.check(&mut tx, sender_id).await?;
     }
-    // The projection may already be updating non-key channel head columns.
-    // ORDER excludes policy changes and the channel guard serializes sends.
-    let channel_sql = if pending_head {
-        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR KEY SHARE"
-    } else {
-        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE"
-    };
-    let (ty,version,a,b):(i16,i64,Option<i64>,Option<i64>)=sqlx::query_as(channel_sql)
-            .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
-    if crate::model::channel::ChannelType::from_wire_u8(wire_type).map(|t| t.to_i16()) != Some(ty) {
-        return Err(failure("channel type mismatch"));
-    }
-    let mut recipients:Vec<i64>=match ty {
-            0=>[a,b].into_iter().flatten().collect(),
-            1=>sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
-                .bind(ch).fetch_all(&mut *tx).await.map_err(failure)?,
-            _=>sqlx::query_scalar("SELECT user_id FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
-                .bind(ch).fetch_all(&mut *tx).await.map_err(failure)?,
-        };
-    recipients.dedup();
+    let expected_type = crate::model::channel::ChannelType::from_wire_u8(wire_type).map(|t| t.to_i16());
+    let (ty, version, recipients) = proposal::lock_recipients(&mut tx, ch, expected_type, pending_head)
+        .await
+        .map_err(failure)?;
     if !crate::config::is_system_user(sender_id) {
         let sender = sender_id as i64;
         if !send_policy::allowed(&mut tx, ch, sender, ty, &recipients)
@@ -964,8 +739,7 @@ impl PgMessageRepository {
             authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence, prefix.is_some()).await?;
         mark(Stage::Authorize);
         let now = chrono::Utc::now().timestamp_millis();
-        let (base,id):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1),0)+1,nextval('privchat_commit_log_id_seq')")
-            .bind(ch).fetch_one(&mut *tx).await.map_err(failure)?;
+        let (base, id) = proposal::next_position(&mut tx, ch).await.map_err(failure)?;
         let pts = proposal_pts(base, offset, prefix).map_err(failure)?;
         m.pts = Some(pts);
         let (

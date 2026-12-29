@@ -8,36 +8,18 @@ async fn direct_allowed(
     sender: i64,
     peer: i64,
 ) -> Result<bool> {
-    let (owner_pair,assistant,blocked,friends,removed,privacy):
-        (bool,bool,bool,bool,bool,Value)=sqlx::query_as(
-        "SELECT COALESCE(c.create_source=$4 AND c.create_source_id=
-              (CASE WHEN s.user_type=0 AND p.user_type=3 THEN s.user_id
-                    WHEN p.user_type=0 AND s.user_type=3 THEN p.user_id END)::text,false),
-           3 IN (s.user_type,p.user_type),
-           EXISTS(SELECT FROM privchat_blacklist WHERE (user_id,blocked_user_id) IN (($1,$2),($2,$1))),
-           EXISTS(SELECT FROM privchat_friendships WHERE (user_id,friend_id) IN (($1,$2),($2,$1)) AND status=1),
-           EXISTS(SELECT FROM privchat_friendships WHERE (user_id,friend_id) IN (($1,$2),($2,$1)) AND status=2),
-           COALESCE(p.privacy_settings,'{}'::jsonb)
-         FROM privchat_channels c
-         JOIN privchat_users s ON s.user_id=$1 AND s.status=0
-         JOIN privchat_users p ON p.user_id=$2 AND p.status=0
-         WHERE c.channel_id=$3 AND c.channel_type=0
-           AND (c.direct_user1_id,c.direct_user2_id) IN (($1,$2),($2,$1))
-         FOR SHARE OF s,p")
-        .bind(sender).bind(peer).bind(channel).bind(crate::service::assistant_direct::SOURCE)
-        .fetch_optional(&mut **tx).await?.unwrap_or_default();
-    if blocked || privacy.is_null() {
-        return Ok(false);
-    }
-    if assistant {
-        return Ok(owner_pair);
-    }
-    if friends || peer == sender {
-        return Ok(true);
-    }
-    Ok(!removed
-        && crate::service::PrivacyService::settings_from_stored(peer as u64, Some(privacy))?
-            .allow_receive_message_from_non_friend)
+    proposal::direct_allowed(
+        tx,
+        channel,
+        sender,
+        peer,
+        crate::service::assistant_direct::SOURCE,
+        |privacy| {
+            Ok(crate::service::PrivacyService::settings_from_stored(peer as u64, Some(privacy))?
+                .allow_receive_message_from_non_friend)
+        },
+    )
+    .await
 }
 
 pub(super) async fn allowed(
@@ -58,12 +40,7 @@ pub(super) async fn allowed(
             .unwrap_or(sender);
         return direct_allowed(tx, channel, sender, peer).await;
     }
-    let active: Option<bool> =
-        sqlx::query_scalar("SELECT status=0 FROM privchat_users WHERE user_id=$1 FOR SHARE")
-            .bind(sender)
-            .fetch_optional(&mut **tx)
-            .await?;
-    Ok(active == Some(true)
+    Ok(proposal::active_sender(tx, sender).await?
         && (ty != 1
             || group_post_allowed(tx, channel, sender, chrono::Utc::now().timestamp_millis())
                 .await?))

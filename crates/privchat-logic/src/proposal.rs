@@ -1,0 +1,177 @@
+//! Database inputs for ordered sends. These reads run before replication.
+use anyhow::Result;
+use privchat_internal::timeline::MessageDeliveryReceiptRecord as Receipt;
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Transaction};
+
+// Recheck after acquiring the ordering guards. The RPC may have passed
+// authorization just before a policy change or member demotion.
+pub async fn group_post_allowed(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    sender: i64,
+    now: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT g.status=0 AND COALESCE(m.mute_until,0)<=$3
+            AND (m.role IN (0,1) OR (m.role=2 AND NOT g.all_muted AND g.allow_member_post))
+            AND COALESCE(m.permissions->>'can_send_message','true')='true'
+         FROM privchat_groups g JOIN privchat_group_members m ON m.group_id=g.group_id
+         WHERE g.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF g,m",
+    )
+    .bind(channel)
+    .bind(sender)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(false))
+}
+
+pub async fn refusal_version(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    sender: i64,
+) -> Result<i64> {
+    let membership_version = sqlx::query_scalar::<_, i64>(
+        "SELECT c.membership_version FROM privchat_channels c JOIN privchat_group_members m
+         ON m.group_id=c.channel_id WHERE c.channel_id=$1 AND c.channel_type=1
+         AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF c,m",
+    )
+    .bind(channel)
+    .bind(sender)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(membership_version)
+}
+
+pub async fn lock_recipients(
+    tx: &mut Transaction<'_, Postgres>,
+    ch: i64,
+    expected_type: Option<i16>,
+    pending_head: bool,
+) -> Result<(i16, i64, Vec<i64>)> {
+    // The projection may already be updating non-key channel head columns.
+    // ORDER excludes policy changes and the channel guard serializes sends.
+    let channel_sql = if pending_head {
+        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR KEY SHARE"
+    } else {
+        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE"
+    };
+    let (ty, version, a, b): (i16, i64, Option<i64>, Option<i64>) = sqlx::query_as(channel_sql)
+        .bind(ch)
+        .fetch_one(&mut **tx)
+        .await?;
+    if expected_type != Some(ty) {
+        anyhow::bail!("channel type mismatch");
+    }
+    let mut recipients:Vec<i64>=match ty {
+            0=>[a,b].into_iter().flatten().collect(),
+            1=>sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
+                .bind(ch).fetch_all(&mut **tx).await?,
+            _=>sqlx::query_scalar("SELECT user_id FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
+                .bind(ch).fetch_all(&mut **tx).await?,
+        };
+    recipients.dedup();
+    Ok((ty, version, recipients))
+}
+
+pub async fn next_position(tx: &mut Transaction<'_, Postgres>, ch: i64) -> Result<(i64, i64)> {
+    let (base,id):(i64,i64)=sqlx::query_as("SELECT COALESCE((SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1),0)+1,nextval('privchat_commit_log_id_seq')")
+            .bind(ch).fetch_one(&mut **tx).await?;
+    Ok((base, id))
+}
+
+pub async fn direct_allowed(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    sender: i64,
+    peer: i64,
+    assistant_source: &str,
+    non_friend_allowed: impl FnOnce(Value) -> Result<bool>,
+) -> Result<bool> {
+    let (owner_pair,assistant,blocked,friends,removed,privacy):
+        (bool,bool,bool,bool,bool,Value)=sqlx::query_as(
+        "SELECT COALESCE(c.create_source=$4 AND c.create_source_id=
+              (CASE WHEN s.user_type=0 AND p.user_type=3 THEN s.user_id
+                    WHEN p.user_type=0 AND s.user_type=3 THEN p.user_id END)::text,false),
+           3 IN (s.user_type,p.user_type),
+           EXISTS(SELECT FROM privchat_blacklist WHERE (user_id,blocked_user_id) IN (($1,$2),($2,$1))),
+           EXISTS(SELECT FROM privchat_friendships WHERE (user_id,friend_id) IN (($1,$2),($2,$1)) AND status=1),
+           EXISTS(SELECT FROM privchat_friendships WHERE (user_id,friend_id) IN (($1,$2),($2,$1)) AND status=2),
+           COALESCE(p.privacy_settings,'{}'::jsonb)
+         FROM privchat_channels c
+         JOIN privchat_users s ON s.user_id=$1 AND s.status=0
+         JOIN privchat_users p ON p.user_id=$2 AND p.status=0
+         WHERE c.channel_id=$3 AND c.channel_type=0
+           AND (c.direct_user1_id,c.direct_user2_id) IN (($1,$2),($2,$1))
+         FOR SHARE OF s,p")
+        .bind(sender).bind(peer).bind(channel).bind(assistant_source)
+        .fetch_optional(&mut **tx).await?.unwrap_or_default();
+    if blocked || privacy.is_null() {
+        return Ok(false);
+    }
+    if assistant {
+        return Ok(owner_pair);
+    }
+    if friends || peer == sender {
+        return Ok(true);
+    }
+    Ok(!removed && non_friend_allowed(privacy)?)
+}
+
+pub async fn active_sender(tx: &mut Transaction<'_, Postgres>, sender: i64) -> Result<bool> {
+    let active: Option<bool> =
+        sqlx::query_scalar("SELECT status=0 FROM privchat_users WHERE user_id=$1 FOR SHARE")
+            .bind(sender)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(active == Some(true))
+}
+
+pub async fn plan_delivery(
+    pool: &PgPool,
+    message: u64,
+    peer: u64,
+    session: u64,
+    at: u64,
+) -> Result<Option<Receipt>> {
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT m.channel_id,m.sender_id FROM privchat_messages m
+         JOIN privchat_channels c ON c.channel_id=m.channel_id
+         WHERE m.message_id=$1 AND c.channel_type=0
+         AND ((c.direct_user1_id=m.sender_id AND c.direct_user2_id=$2)
+           OR (c.direct_user2_id=m.sender_id AND c.direct_user1_id=$2))
+         AND m.sender_id<>$2 AND NOT EXISTS (
+            SELECT 1 FROM privchat_message_delivery_receipts
+            WHERE server_message_id=$1 AND receipt_type='delivered')",
+    )
+    .bind(i64::try_from(message)?)
+    .bind(i64::try_from(peer)?)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(channel, sender)| Receipt {
+        channel_id: channel as u64,
+        sender_id: sender as u64,
+        server_message_id: message,
+        recipient_user_id: peer,
+        ack_session_id: session,
+        delivered_at: at,
+    }))
+}
+
+pub async fn delivery_won(pool: &PgPool, r: &Receipt) -> Result<bool> {
+    let won: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM privchat_message_delivery_receipts
+         WHERE server_message_id=$1 AND receipt_type='delivered' AND ack_session_id=$2
+         AND delivered_at=$3 AND recipient_user_id=$4 AND sender_id=$5 AND channel_id=$6)",
+    )
+    .bind(r.server_message_id as i64)
+    .bind(r.ack_session_id as i64)
+    .bind(r.delivered_at as i64)
+    .bind(r.recipient_user_id as i64)
+    .bind(r.sender_id as i64)
+    .bind(r.channel_id as i64)
+    .fetch_one(pool)
+    .await?;
+    Ok(won)
+}

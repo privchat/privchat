@@ -94,7 +94,7 @@ async fn update_profile_with_rename(
         .map_err(|error| RpcError::internal(format!("Group rename notice failed: {error}")))?;
         if crate::regional::enabled() {
             Some(Box::new(
-                crate::regional::Event::capture(&mut tx, id as i64, None, None)
+                crate::regional::Image::capture(&mut tx, id as i64, None, None)
                     .await
                     .map_err(regional_error)?,
             ))

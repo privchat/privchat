@@ -142,49 +142,10 @@ pub struct AtomicMessageCommitResult {
     pub canonical_event: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MessageDeliveryReceiptRecord {
-    pub server_message_id: u64,
-    pub channel_id: u64,
-    pub sender_id: u64,
-    pub recipient_user_id: u64,
-    pub ack_session_id: u64,
-    pub delivered_at: u64,
-}
-
-/// 把频道的 message head 推进到这条消息（V019）。
-///
-/// 三条产生消息的路径共用同一段 SQL，别各写各的：排序键一旦漂移，回填值与运行期值
-/// 就会从此对不上，而这种不一致只在客户端补历史时才显形。
-///
-/// - `deleted = false` 由调用方保证（新消息不可能是软删的）；
-/// - revoked 仍算数：撤回只清内容，消息仍占时间线位置；
-/// - 只在真的更靠前时才写。`privchat_channels` 上有 BEFORE UPDATE 触发器会重分配
-///   sync_version，无谓的写会让该频道所有在线成员重新同步一遍。
-macro_rules! advance_channel_head {
-    ($extra:literal) => {
-        concat!(r#"
-    UPDATE privchat_channels
-    SET server_latest_message_pts = $2,
-        server_latest_message_id  = $3
-    "#, $extra, r#"
-    WHERE channel_id = $1
-      AND (server_latest_message_pts, server_latest_message_id)
-          IS DISTINCT FROM ($2, $3)
-      AND ($2, $3) > (
-            COALESCE(server_latest_message_pts, -1),
-            COALESCE(server_latest_message_id, -1)
-          )
-"#)
-    };
-}
-pub(crate) const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = advance_channel_head!("");
-// The projector advances exactly one contiguous PTS at a time. Include the
-// legacy fields in the same UPDATE so retries never bump the count or version.
-pub(crate) const PROJECT_CHANNEL_MESSAGE_HEAD_SQL: &str = advance_channel_head!(
-    ", last_message_id = $3, last_message_at = $4, message_count = COALESCE(message_count, 0) + 1,
-       updated_at = GREATEST(updated_at, $4)"
-);
+pub use privchat_internal::timeline::MessageDeliveryReceiptRecord;
+pub(crate) use privchat_logic::timeline::ADVANCE_CHANNEL_MESSAGE_HEAD_SQL;
+#[cfg(test)]
+use privchat_logic::timeline::PROJECT_CHANNEL_MESSAGE_HEAD_SQL;
 
 const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
             SELECT
@@ -512,7 +473,7 @@ impl PgMessageRepository {
         }
         if crate::regional::enabled() && result.inserted {
             let id = result.event_id.ok_or_else(|| crate::regional::failure("missing event id"))?;
-            let image = crate::regional::Event::capture(&mut tx, id as i64, None, None)
+            let image = crate::regional::Image::capture(&mut tx, id as i64, None, None)
                 .await.map_err(crate::regional::failure)?;
             image.submit().await.map_err(crate::regional::failure)?;
             drop(tx);
@@ -1018,7 +979,7 @@ impl PgMessageRepository {
                 CanonicalTimelineEvent::Revoke(r) => Some((r.target_server_message_id as i64, r.revoked_at, r.revoked_by as i64)),
                 _ => None,
             };
-            let image = crate::regional::Event::capture(&mut tx, event_id, revoke, None)
+            let image = crate::regional::Image::capture(&mut tx, event_id, revoke, None)
                 .await.map_err(crate::regional::failure)?;
             image.submit().await.map_err(crate::regional::failure)?;
             drop(tx);
