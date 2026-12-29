@@ -19,9 +19,10 @@ class ReleaseTest(unittest.TestCase):
                                         journal_wal_file_bytes=12, committed_index=1,
                                         applied_index=1, persisted_index=1)})
         audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
-        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v2"]
+        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v3"]
         for i in (1, 2):
             self.lines.append(json.dumps(dict(worker=0, round=i, ts=i*60, rss_kib=[1],
+                                              latency_us=[1000]*50 + [2000]*45 + [3000]*5,
                                               p99_ms=3, raft_journal_bytes=12, raft_segments=0,
                                               projection_sample=sample, raft_audit=audit)))
         self.lines.extend(["group 200 verified receiver rows 1600 p50/p95/p99_ms 1 2 3 worker 0",
@@ -52,6 +53,30 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.run_check()
             self.lines[index] = old
+
+    def test_tail_is_recomputed_across_batches(self):
+        row = json.loads(self.lines[4])
+        row["latency_us"][-2:] = [1_000_000, 2_000_000]
+        row["p99_ms"] = 1000
+        self.lines[4] = json.dumps(row)
+        result = self.run_check()
+        self.assertEqual(result["p99_ms"], 3)
+        self.assertEqual(result["tail"], dict(worst_batch=2, worst_batch_p99_ms=1000,
+                                              batches_p99_ge_1s=1, messages_ge_1s=2, max_ms=2000))
+        self.lines[-4] = self.lines[-4].replace("1 2 3 worker", "1 2 4 worker")
+        with self.assertRaisesRegex(ValueError, "aggregate latency"):
+            self.run_check()
+
+    def test_reject_corrupt_batch_latencies(self):
+        row = json.loads(self.lines[3])
+        good = row["latency_us"]
+        for bad in (None, good[:-1], good[::-1], [True]+good[1:], [-1]+good[1:], [2]*100):
+            self.lines[3] = json.dumps(dict(row, latency_us=bad))
+            with self.assertRaisesRegex(ValueError, "latency batch"):
+                self.run_check()
+        self.lines[2] = "raft_batch_audit v2"
+        with self.assertRaisesRegex(ValueError, "raft_batch_audit"):
+            self.run_check()
 
     def test_growth_counts_all_voters_and_gates(self):
         rows = [dict(rss_kib=[100] * 5) for _ in range(1441)]

@@ -62,6 +62,17 @@ def batch_evidence(rows, native=False):
     return f"max batch audit {maximum} ms", 0
 
 
+def batch_latencies(row):
+    samples = row.get("latency_us")
+    if (not isinstance(samples, list) or len(samples) != 100
+            or any(type(n) is not int or not 0 <= n < 2**64 for n in samples)
+            or samples != sorted(samples)
+            or type(row.get("p99_ms")) not in (int, float)
+            or row["p99_ms"] != samples[98] / 1000):
+        raise ValueError("invalid batch latency evidence")
+    return samples
+
+
 def status(path):
     if not path.is_file():
         return "MISSING", 1
@@ -92,6 +103,12 @@ def status(path):
     if len(rows) > expected or any(row.get("worker") != 0 or row.get("round") != i
                                    for i, row in enumerate(rows, 1)):
         return "INVALID batch sequence", 1
+    if raft and "raft_batch_audit v3" in lines:
+        for i, row in enumerate(rows, 1):
+            try:
+                batch_latencies(row)
+            except ValueError:
+                return f"INVALID latency batch {i}", 1
     latest = rows[-1]
     summary = (f"{len(rows)}/{expected} batches, {len(rows)*100} verified messages, "
                f"RSS MiB {[round(k/1024,1) for k in latest['rss_kib']]}, "
@@ -106,9 +123,9 @@ def status(path):
                     f"segments {latest['raft_segments']}")
         headers = [line for line in lines if line.startswith("raft_batch_audit")]
         if headers or any("raft_audit" in row for row in rows):
-            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"]):
+            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"], ["raft_batch_audit v3"]):
                 return "INVALID Raft audit header", 1
-            audit, code = batch_evidence(rows, native=headers == ["raft_batch_audit v2"])
+            audit, code = batch_evidence(rows, native=headers != ["raft_batch_audit v1"])
             if code:
                 return audit, code
             summary += ", "+audit

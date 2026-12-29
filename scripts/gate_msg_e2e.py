@@ -517,7 +517,7 @@ with ExitStack() as stack:
         def start_msg():
             return start("msg.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
                          {**db,"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
-        directory, gate_ports = {}, {}
+        discovery_env, gate_ports = {}, {}
         seeds = [f"{host}:{msg}"]
         if args.raft:
             seeds += [f"{host}:{port()}" for _ in range(args.raft_voters - 1)]
@@ -554,7 +554,7 @@ with ExitStack() as stack:
             if args.directory:
                 from directory_fixture import configure
                 gate_ports = {node: port() for node in keys}
-                directory = configure(tmp, f"{host}:{port()}", seeds,
+                discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                       {node: f"{host}:{t}" for node,t in gate_ports.items()})
                 start("logic.log", [binary/"privchat-logic", "--directory-only", "--config-file", "logic.json"], db)
             voters = {}
@@ -569,7 +569,7 @@ with ExitStack() as stack:
                 if args.partition_fixture:
                     node_cmd=[args.partition_fixture.resolve(),"--ignored","--exact","partition_fixture_node","--nocapture"]
                 voters[i] = start(f"raft-{i}.log",node_cmd,
-                    {**db, **directory.get(str(i), {}), **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
+                    {**db, **discovery_env.get(str(i), {}), **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
                      **({"PRIVCHAT_SNAPSHOT_LOSS_FIXTURE":"1"} if args.drop_first_snapshot else {}),
                      **({"PRIVCHAT_PARTITION_FIXTURE":"1"} if args.partition_fixture else {}), "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
                      **({"PRIVCHAT_MSG_ADVERTISE_FILE":str(topology)} if args.live_topology else {}),
@@ -621,7 +621,7 @@ with ExitStack() as stack:
                 (tmp/config["discovery_dir"]).mkdir(mode=0o700)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],
-                       {**proxy_env,**directory.get(node, {}),"PRIVCHAT_GATE_SECRET":key,
+                       {**proxy_env,**discovery_env.get(node, {}),"PRIVCHAT_GATE_SECRET":key,
                         **({"PRIVCHAT_GATE_TIMING":"1"} if args.verify_gate_traces else {})})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
             if args.pool:

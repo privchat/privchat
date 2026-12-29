@@ -332,7 +332,7 @@ class Capacity:
         if kind=="soak": report_line("soak_seconds", seconds, "raft", int(self.raft), flush=True)
         if kind=="soak" and self.raft:
             assert self.audit is not None
-            report_line("raft_batch_audit v2",flush=True)
+            report_line("raft_batch_audit v3",flush=True)
         report_line(kind, "listeners",len(self.targets),"initial_rss_KiB",self.rss(),flush=True)
         try:
             with concurrent.futures.ThreadPoolExecutor(32) as pool:
@@ -470,6 +470,8 @@ class Capacity:
                             text=True).stdout.strip() or 0)
                     if self.raft:
                         if seconds:
+                            # Retain timings only. No message IDs, contents or user identifiers.
+                            extra["latency_us"] = sorted(row[2] for row in rows)
                             extra["raft_audit"],extra["projection_sample"]=self.audit(self.raft_sample)
                             check_native_wal(extra["projection_sample"],len(extra["raft_audit"]["target"]))
                         else:

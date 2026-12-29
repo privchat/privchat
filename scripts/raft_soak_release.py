@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import time
 
-from gate_soak_status import status
+from gate_soak_status import batch_latencies, status
 
 
 def fingerprints(profile):
@@ -52,7 +52,7 @@ def verify(path, profile, groups, seconds, elapsed):
     lines = path.read_text().splitlines()
     for prefix, expected in (("isolated ", f"isolated {profile} release"),
                              ("soak_seconds ", f"soak_seconds {seconds} raft 1"),
-                             ("raft_batch_audit", "raft_batch_audit v2")):
+                             ("raft_batch_audit", "raft_batch_audit v3")):
         if [line for line in lines if line.startswith(prefix)] != [expected]:
             raise ValueError("unexpected " + prefix)
     message, code = status(path)
@@ -72,16 +72,26 @@ def verify(path, profile, groups, seconds, elapsed):
     summaries = [line for line in lines if line.startswith(prefix)]
     if len(summaries) != 1:
         raise ValueError("missing aggregate delivery evidence")
-    p99 = float(summaries[0].split()[9])
-    if not 0 <= p99 < 1000:
+    samples = sorted(n for row in rows for n in batch_latencies(row))
+    quantiles = [samples[total * p // 100 - 1] / 1000 for p in (50, 95, 99)]
+    fields = summaries[0][len(prefix):].split()
+    if len(fields) != 5 or fields[3:] != ["worker", "0"] or list(map(float, fields[:3])) != quantiles:
+        raise ValueError("aggregate latency evidence mismatch")
+    p99 = quantiles[-1]
+    if p99 >= 1000:
         raise ValueError("invalid aggregate P99")
+    worst = max(rows, key=lambda row: row["p99_ms"])
+    tail = dict(worst_batch=worst["round"], worst_batch_p99_ms=worst["p99_ms"],
+                batches_p99_ge_1s=sum(row["p99_ms"] >= 1000 for row in rows),
+                messages_ge_1s=sum(n >= 1_000_000 for n in samples),
+                max_ms=samples[-1] / 1000)
     growth = rss_growth(rows) if seconds == 86400 else None
     if growth is not None:
         recorded = [float(line.split()[-1]) for line in lines
                     if line.startswith("RSS growth after warmup KiB ")]
         if growth != recorded:
             raise ValueError("inconsistent RSS growth")
-    return dict(rss_growth_kib=growth, batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
+    return dict(rss_growth_kib=growth, tail=tail, batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
                 result="passed-24h" if seconds == 86400 else "smoke-only")
 
 
