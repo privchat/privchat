@@ -34,6 +34,23 @@ profiles. The root server still assembles a profile edit and its timeline
 notice in one transaction.
 This extraction does not extend which domain writes enter Raft.
 
+## Single-region deployment
+
+Gate, Msg, Logic and File are four ownership boundaries. Deployment can
+combine roles. The current single-region path embeds Logic in the serving
+Msg process. A three-voter cluster tolerates one lost voter while a five-voter
+cluster tolerates two, assuming a connected majority and the required
+storage remain available. Adding voters does not add business API replicas.
+Only the group-zero coordinator starts the full application after binding
+groups, acquiring the PostgreSQL writer lock and passing the recovery barrier.
+
+Start with multiple Gates and three voters on independent failure domains.
+Budget projection, foreground work and background tasks independently.
+Independent File deployment should follow attachment load. Remote Logic
+replicas should follow measured API or task pressure. They must still
+fence each projection writer, preserve idempotency and bound total database
+connections. Both remote deployments require separate acceptance.
+
 ## Standalone Raft library boundary
 
 The default `privchat-msg` binary still assembles the root application. The
@@ -62,8 +79,22 @@ The archive adapter pins one applied record under the timeline lock, releases
 the lock and then reads the file. Recovery validates the exact cluster
 identity and snapshot shape before staging the certified chain. Binary
 recovery tests compile the same WAL source with private fault hooks. These
-hooks are absent from production builds. The disk timeline index, application
-image validation, coordinator and runtime still need the embedded adapter.
+hooks are absent from production builds. The coordinator, business image decoder and application runtime still
+need the embedded adapter.
+
+The Msg library now implements Raft Storage in `storage.rs`. The previous
+`region/disk.rs` injects business image validation through `Inspect`.
+Both live apply and cold reconstruction call the same decoder. WAL
+ownership, membership, checkpoints, the read floor, and per-channel
+positions remain in the library. Readers can pin applied entries but cannot
+mutate the live index. Shard tickets and epoch decoding moved to
+`log_context.rs`, shared by forwarding, routing and recovery.
+
+The 2,141-byte fixture `crates/privchat-msg/tests/fixtures/5afe47f-wal.bin`
+was written by the WAL implementation at commit 5afe47f using synthetic
+messages. It contains a coordinator binding and four routed entries. Entries
+2 and 3 use epoch 0. Entry 4 starts epoch 2 at PTS 10. Entry 5 is committed
+but unapplied. Preserve these bytes when changing the current writer.
 
 ## Ordered identity and channel changes
 
@@ -194,3 +225,14 @@ library and binary contexts. The two projector fault cases and the
 three-voter marker recovery case passed separately on isolated PostgreSQL.
 All six dependency guard tests passed. These checks do not certify the
 earlier Release build or substitute for live cluster acceptance.
+
+After moving the Storage implementation, 856 test executions passed with
+30 ignored, including three WAL tests run in two contexts. The isolated
+kernel subset passed 25 tests. The business adapter opened the 5afe47f
+fixture unchanged, hid the unapplied entry and preserved its PTS after
+apply and a second restart. The kernel also rejected a malformed suffix
+without publishing its valid prefix. Three ignored PostgreSQL recovery
+cases passed separately. In a local three-voter Debug archive test, cold
+restart restored messages, PTS, routes, outbox, cursor versions and unread
+counts. All voters agreed through [310, 599]. This does not measure
+production capacity or demonstrate a rolling upgrade.

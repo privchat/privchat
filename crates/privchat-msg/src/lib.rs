@@ -3,9 +3,12 @@
 pub const FRAME_LIMIT: usize = 2 * 1024 * 1024;
 pub mod archive;
 pub mod config;
-pub mod metrics;
+pub mod log_context;
+pub mod storage;
+use archive::{validate_snapshot, CHECKPOINT};
 #[path = "region/local_file.rs"]
 pub mod local_file;
+pub mod metrics;
 #[path = "region/net.rs"]
 pub mod net;
 #[path = "region/plan_file.rs"]
@@ -58,7 +61,10 @@ mod tests {
             assert_eq!(index.entry(1)?, append.entries[0]);
         }
         let len = path.metadata()?.len();
-        OpenOptions::new().append(true).open(&path)?.write_all(b"PCWAL")?;
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"PCWAL")?;
         let mut foreign = initial.clone();
         foreign.identity = "test-region/2".into();
         assert!(wal::Wal::open(&path, foreign, 64, false).is_err());
@@ -69,6 +75,76 @@ mod tests {
         assert_eq!(recovered.state.applied, 0);
         assert!(recovered.pin(1).is_err());
         assert_eq!(recovered.entry(1)?, append.entries[0]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use crate::storage::{self, Disk, Effects, Inspect};
+    use anyhow::Result;
+    use privchat_internal::timeline::Event;
+    use raft::prelude::{Entry, HardState};
+    use std::collections::BTreeMap;
+
+    // This fixture contains only V1 timeline images. Reject all other images.
+    struct Timeline;
+    impl Inspect for Timeline {
+        fn inspect(bytes: &[u8]) -> Result<Effects> {
+            #[derive(serde::Deserialize)]
+            enum Record {
+                V1(Event),
+            }
+            let Record::V1(event) = serde_json::from_slice(bytes)?;
+            event.validate()?;
+            Ok(Effects {
+                position: event.position(),
+                requires_projection: event.message.is_none()
+                    || event.revoke.is_some()
+                    || event.rename.is_some(),
+            })
+        }
+    }
+
+    #[test]
+    fn previous_wal_rejects_bad_tail_before_advancing_the_index() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("raft.wal");
+        let original = include_bytes!("../tests/fixtures/5afe47f-wal.bin");
+        std::fs::write(&path, original)?;
+        std::fs::write(temp.path().join("owner"), [])?;
+        let mut disk =
+            Disk::<Timeline>::open_bounded(&path, "group/1", vec![1, 2, 3], 1024, false)?;
+        let pending = disk.test_view().read().unwrap().log.entry(5)?;
+        let reader = storage::view(&path)?;
+        let invalid = Entry {
+            index: 6,
+            term: 5,
+            data: b"{}".to_vec(),
+            ..Default::default()
+        };
+        let hard = HardState {
+            term: 5,
+            commit: 6,
+            ..Default::default()
+        };
+        let batch = [pending.clone(), invalid.clone()];
+        let configs = BTreeMap::new();
+        assert!(disk
+            .save_ready(true, &[invalid], Some(hard), &batch, &configs)
+            .is_err());
+        assert_eq!(std::fs::read(&path)?, original.as_slice());
+        assert_eq!(
+            reader.read().unwrap().timeline[&7].positions,
+            BTreeMap::from([(10, 4)])
+        );
+        assert_eq!((disk.applied, disk.hard.commit), (4, 5));
+        assert!(!disk.test_writer().due(std::time::Instant::now()));
+        disk.save_ready(true, &[], None, &[pending], &configs)?;
+        assert_eq!(
+            reader.read().unwrap().timeline[&7].positions,
+            BTreeMap::from([(10, 4), (11, 5)])
+        );
         Ok(())
     }
 }

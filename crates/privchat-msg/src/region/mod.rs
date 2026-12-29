@@ -9,8 +9,13 @@ mod metrics;
 // Compile the same WAL with test-only fault hooks for binary recovery fixtures.
 #[cfg(test)]
 mod wal;
+#[cfg(test)]
+#[path = "../storage.rs"]
+mod storage;
+#[cfg(test)]
+use privchat_msg::{config, log_context, archive::validate_snapshot};
 #[cfg(not(test))]
-use privchat_msg::wal;
+use privchat_msg::storage;
 #[cfg(test)]
 use privchat_msg::local_file;
 use privchat_msg::{net, plan_file, wire, FRAME_LIMIT};

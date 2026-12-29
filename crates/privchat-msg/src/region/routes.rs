@@ -5,7 +5,7 @@ use privchat::regional::ProjectionStore;
 use privchat_internal::ports::RouteWrite;
 use tokio::sync::RwLock;
 pub(super) const MOVE: &[u8] = b"partition-move-v1:";
-const DATA: &[u8] = b"partition-data-v1:";
+pub(super) use privchat_msg::log_context::{DATA, epoch};
 type Route = (usize, i64);
 pub(super) type Routes = Vec<RwLock<Option<Route>>>;
 
@@ -59,18 +59,6 @@ pub(super) fn partition(image: &regional::Image) -> Result<usize> {
         regional::Image::Rejected => 0,
     };
     Ok(channel_partition(ch))
-}
-pub(super) fn epoch(ctx: &[u8]) -> Result<i64> {
-    if ctx.is_empty() {
-        return Ok(0);
-    }
-    let n = i64::from_be_bytes(
-        ctx.strip_prefix(DATA)
-            .context("unknown route context")?
-            .try_into()?,
-    );
-    ensure!(n >= 0, "invalid epoch");
-    Ok(n)
 }
 
 pub(super) fn projection_write(
