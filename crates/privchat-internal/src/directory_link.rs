@@ -1,0 +1,450 @@
+//! Binary service-directory control channel. The peer identity and permitted
+//! endpoint come from the authenticated session, never from a wire field.
+use crate::directory::*;
+use anyhow::{bail, ensure, Result};
+use bytes::{BufMut, Bytes, BytesMut};
+use msgtrans::{RequestOptions, TcpClientConfig, TransportClient, TransportClientBuilder};
+use std::{net::SocketAddr, time::Duration};
+use uuid::Uuid;
+
+pub const HEADER: &[u8] = b"PC/directory/1";
+pub const DEADLINE: Duration = Duration::from_secs(5);
+const MAX_RESPONSE: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub enum Call {
+    Version,
+    Register {
+        epoch: Uuid,
+        boot: Uuid,
+        previous: Option<Token>,
+    },
+    Renew {
+        token: Token,
+        seq: i64,
+        ready: i64,
+    },
+    Discover {
+        token: Token,
+        role: Role,
+        from: Option<Version>,
+    },
+    Drain(Token),
+    Unregister(Token),
+}
+
+pub enum Answer {
+    Version(Version),
+    Granted(Grant),
+    Directory(Update),
+    Withdrawn(i64),
+    Denied,
+    Busy,
+}
+
+#[derive(Clone, Copy)]
+pub struct Request {
+    pub id: Uuid,
+    pub call: Call,
+}
+
+fn put_token(b: &mut BytesMut, t: Token) {
+    b.put_slice(t.epoch.as_bytes());
+    b.put_i64(t.generation);
+    b.put_slice(t.lease.as_bytes());
+    b.put_slice(t.boot.as_bytes());
+}
+fn put_version(b: &mut BytesMut, v: Version) {
+    b.put_slice(v.epoch.as_bytes());
+    b.put_i64(v.revision);
+}
+fn put_from(b: &mut BytesMut, v: Option<Version>) {
+    b.put_u8(v.is_some() as u8);
+    if let Some(v) = v {
+        put_version(b, v);
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let Some((bytes, rest)) = self.0.split_at_checked(n) else {
+            bail!("short directory frame")
+        };
+        self.0 = rest;
+        Ok(bytes)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn flag(&mut self) -> Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => bail!("invalid flag"),
+        }
+    }
+    fn number(&mut self) -> Result<i64> {
+        Ok(i64::from_be_bytes(self.take(8)?.try_into()?))
+    }
+    fn id(&mut self) -> Result<Uuid> {
+        let id = Uuid::from_slice(self.take(16)?)?;
+        ensure!(!id.is_nil(), "zero identifier");
+        Ok(id)
+    }
+    fn token(&mut self) -> Result<Token> {
+        let t = Token {
+            epoch: self.id()?,
+            generation: self.number()?,
+            lease: self.id()?,
+            boot: self.id()?,
+        };
+        ensure!(t.generation > 0, "invalid generation");
+        Ok(t)
+    }
+    fn version(&mut self) -> Result<Version> {
+        let v = Version {
+            epoch: self.id()?,
+            revision: self.number()?,
+        };
+        ensure!(v.revision >= 0, "invalid revision");
+        Ok(v)
+    }
+    fn from(&mut self) -> Result<Option<Version>> {
+        if self.flag()? {
+            Ok(Some(self.version()?))
+        } else {
+            Ok(None)
+        }
+    }
+    fn role(&mut self) -> Result<Role> {
+        match self.byte()? {
+            1 => Ok(Role::Gate),
+            2 => Ok(Role::Msg),
+            3 => Ok(Role::File),
+            4 => Ok(Role::Logic),
+            _ => bail!("invalid role"),
+        }
+    }
+    fn text(&mut self) -> Result<&'a str> {
+        let n = self.byte()? as usize;
+        ensure!((1..=128).contains(&n), "bad string length");
+        Ok(std::str::from_utf8(self.take(n)?)?)
+    }
+    fn ttl(&mut self) -> Result<u32> {
+        let ttl = u32::from_be_bytes(self.take(4)?.try_into()?);
+        ensure!((1..=TTL_MS).contains(&ttl), "invalid TTL");
+        Ok(ttl)
+    }
+}
+
+impl Request {
+    pub fn new(call: Call) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            call,
+        }
+    }
+    pub fn encode(&self) -> Result<Bytes> {
+        ensure!(!self.id.is_nil(), "missing correlation");
+        let mut b = BytesMut::with_capacity(160);
+        b.put_slice(self.id.as_bytes());
+        match self.call {
+            Call::Version => b.put_u8(1),
+            Call::Register {
+                epoch,
+                boot,
+                previous,
+            } => {
+                b.put_u8(2);
+                b.put_slice(epoch.as_bytes());
+                b.put_slice(boot.as_bytes());
+                b.put_u8(previous.is_some() as u8);
+                if let Some(t) = previous {
+                    put_token(&mut b, t);
+                }
+            }
+            Call::Renew { token, seq, ready } => {
+                b.put_u8(3);
+                put_token(&mut b, token);
+                b.put_i64(seq);
+                b.put_i64(ready);
+            }
+            Call::Discover { token, role, from } => {
+                b.put_u8(4);
+                put_token(&mut b, token);
+                b.put_u8(role as u8);
+                put_from(&mut b, from);
+            }
+            Call::Drain(t) => {
+                b.put_u8(5);
+                put_token(&mut b, t);
+            }
+            Call::Unregister(t) => {
+                b.put_u8(6);
+                put_token(&mut b, t);
+            }
+        }
+        Ok(b.freeze())
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        ensure!(data.len() <= 160, "oversize directory request");
+        let mut r = Reader(data);
+        let id = r.id()?;
+        let call = match r.byte()? {
+            1 => Call::Version,
+            2 => Call::Register {
+                epoch: r.id()?,
+                boot: r.id()?,
+                previous: if r.flag()? { Some(r.token()?) } else { None },
+            },
+            3 => Call::Renew {
+                token: r.token()?,
+                seq: r.number()?,
+                ready: r.number()?,
+            },
+            4 => Call::Discover {
+                token: r.token()?,
+                role: r.role()?,
+                from: r.from()?,
+            },
+            5 => Call::Drain(r.token()?),
+            6 => Call::Unregister(r.token()?),
+            _ => bail!("unknown directory method"),
+        };
+        ensure!(r.0.is_empty(), "trailing request bytes");
+        Ok(Self { id, call })
+    }
+
+    pub fn reply(&self, answer: Answer) -> Result<Bytes> {
+        let mut b = BytesMut::with_capacity(160);
+        b.put_slice(self.id.as_bytes());
+        match answer {
+            Answer::Denied => b.put_u8(0),
+            Answer::Busy => b.put_u8(255),
+            Answer::Version(v) => {
+                b.put_u8(1);
+                put_version(&mut b, v);
+            }
+            Answer::Granted(g) => {
+                b.put_u8(2);
+                put_token(&mut b, g.token);
+                b.put_i64(g.revision);
+                b.put_u32(g.remaining_ms);
+            }
+            Answer::Withdrawn(rev) => {
+                b.put_u8(3);
+                b.put_i64(rev);
+            }
+            Answer::Directory(update) => {
+                ensure!(update.changes.len() <= MAX_NODES, "oversize directory");
+                b.put_u8(4);
+                b.put_u8(update.role as u8);
+                put_from(&mut b, update.from);
+                put_version(&mut b, update.through);
+                b.put_u16(update.changes.len() as u16);
+                for change in update.changes {
+                    ensure!((1..=128).contains(&change.node.len()), "invalid node");
+                    b.put_u8(change.node.len() as u8);
+                    b.put_slice(change.node.as_bytes());
+                    b.put_i64(change.generation);
+                    b.put_u8(change.endpoint.is_some() as u8);
+                    if let Some(e) = change.endpoint {
+                        let addr = e.address.to_string();
+                        b.put_u8(addr.len() as u8);
+                        b.put_slice(addr.as_bytes());
+                        b.put_i64(e.ready);
+                        b.put_u32(e.remaining_ms);
+                    }
+                }
+            }
+        }
+        ensure!(b.len() <= MAX_RESPONSE, "oversize reply");
+        Ok(b.freeze())
+    }
+    pub fn answer(&self, data: &[u8]) -> Result<Answer> {
+        ensure!(data.len() <= MAX_RESPONSE, "oversize directory response");
+        let mut r = Reader(data);
+        ensure!(r.id()? == self.id, "mismatched directory response");
+        let answer = match (r.byte()?, self.call) {
+            (0, _) => Answer::Denied,
+            (255, _) => Answer::Busy,
+            (1, Call::Version) => Answer::Version(r.version()?),
+            (2, Call::Register { .. } | Call::Renew { .. }) => {
+                let token = r.token()?;
+                match self.call {
+                    Call::Register { epoch, boot, .. } => ensure!(
+                        epoch == token.epoch && boot == token.boot,
+                        "foreign registration"
+                    ),
+                    Call::Renew { token: old, .. } => ensure!(old == token, "foreign renewal"),
+                    _ => unreachable!(),
+                }
+                let revision = r.number()?;
+                ensure!(revision > 0, "invalid revision");
+                Answer::Granted(Grant {
+                    token,
+                    revision,
+                    remaining_ms: r.ttl()?,
+                })
+            }
+            (3, Call::Drain(_) | Call::Unregister(_)) => Answer::Withdrawn(r.number()?),
+            (4, Call::Discover { token, role, from }) => {
+                ensure!(
+                    r.role()? == role && r.from()? == from,
+                    "foreign directory scope"
+                );
+                let through = r.version()?;
+                ensure!(through.epoch == token.epoch, "foreign epoch");
+                let count = u16::from_be_bytes(r.take(2)?.try_into()?) as usize;
+                ensure!(count <= MAX_NODES, "oversize directory");
+                let mut changes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let node = r.text()?.to_owned();
+                    let generation = r.number()?;
+                    let endpoint = if r.flag()? {
+                        Some(Endpoint {
+                            address: r.text()?.parse()?,
+                            ready: r.number()?,
+                            remaining_ms: r.ttl()?,
+                        })
+                    } else {
+                        None
+                    };
+                    changes.push(Change {
+                        node,
+                        generation,
+                        endpoint,
+                    });
+                }
+                Answer::Directory(Update {
+                    role,
+                    from,
+                    through,
+                    changes,
+                })
+            }
+            _ => bail!("unexpected directory result"),
+        };
+        ensure!(r.0.is_empty(), "trailing response bytes");
+        Ok(answer)
+    }
+}
+
+/// The caller retains the original Request across an ambiguous retry.
+pub struct Client(TransportClient);
+impl Client {
+    pub async fn connect(
+        addr: SocketAddr,
+        name: &str,
+        ca: &str,
+        cert: &str,
+        key: &str,
+    ) -> Result<Self> {
+        let tcp = TcpClientConfig::new(&addr.to_string())?
+            .ca_cert_pem(ca)
+            .server_name(name)
+            .client_identity_pem(cert, key)
+            .connect_timeout(DEADLINE);
+        let mut client = TransportClientBuilder::new().protocol(tcp).build().await?;
+        client.connect().await?;
+        Ok(Self(client))
+    }
+    pub async fn call(&self, request: &Request, trace: Uuid) -> Result<Answer> {
+        let opts = RequestOptions::new()
+            .ext_header(crate::trace_header::encode(HEADER, trace)?)
+            .timeout(DEADLINE);
+        let data = tokio::time::timeout(
+            DEADLINE,
+            self.0.request_with_options(request.encode()?, opts),
+        )
+        .await??;
+        request.answer(&data)
+    }
+    pub async fn shutdown(self) -> Result<()> {
+        self.0.shutdown().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace_header;
+
+    #[test]
+    fn tracing_changes_only_the_extension() -> Result<()> {
+        let req = Request::new(Call::Version);
+        let wire = req.encode()?;
+        assert_eq!(wire.len(), 17);
+        let version = Version {
+            epoch: Uuid::new_v4(),
+            revision: 3,
+        };
+        let response = req.reply(Answer::Version(version))?;
+        assert_eq!(response.len(), 41);
+        for trace in [Uuid::from_u128(1), Uuid::from_u128(2)] {
+            let header = trace_header::encode(HEADER, trace)?;
+            assert_eq!(trace_header::decode(HEADER, &header)?, trace);
+            let received = Request::decode(&wire)?;
+            assert_eq!(received.encode()?, wire);
+            assert_eq!(received.reply(Answer::Version(version))?, response);
+        }
+        assert!(Request::new(Call::Version).answer(&response).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_truncated_or_mismatched_discovery() -> Result<()> {
+        let token = Token {
+            epoch: Uuid::new_v4(),
+            generation: 4,
+            lease: Uuid::new_v4(),
+            boot: Uuid::new_v4(),
+        };
+        let from = Version {
+            epoch: token.epoch,
+            revision: 5,
+        };
+        let req = Request::new(Call::Discover {
+            token,
+            role: Role::File,
+            from: Some(from),
+        });
+        let wire = req.encode()?;
+        for i in 0..wire.len() {
+            assert!(Request::decode(&wire[..i]).is_err());
+        }
+        assert!(Request::decode(&[wire.as_ref(), &[0]].concat()).is_err());
+        let reply = req.reply(Answer::Directory(Update {
+            role: Role::File,
+            from: Some(from),
+            through: Version {
+                revision: 6,
+                ..from
+            },
+            changes: vec![Change {
+                node: "file".into(),
+                generation: 1,
+                endpoint: Some(Endpoint {
+                    address: "[::1]:9876".parse()?,
+                    ready: 2,
+                    remaining_ms: 300,
+                }),
+            }],
+        }))?;
+        assert!(matches!(req.answer(&reply)?, Answer::Directory(_)));
+        for i in 0..reply.len() {
+            assert!(req.answer(&reply[..i]).is_err());
+        }
+        let mut other = req;
+        other.call = Call::Discover {
+            token,
+            role: Role::Gate,
+            from: Some(from),
+        };
+        assert!(other.answer(&reply).is_err());
+        Ok(())
+    }
+}

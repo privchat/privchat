@@ -98,11 +98,7 @@ impl ServerEvent {
         let payload_bytes = serde_json::to_vec(payload)?;
         Ok(Self {
             internal_event_id: format!("srv_evt_{}", Uuid::new_v4().simple()),
-            // Keep the existing event envelope prefix and a distinct idempotency ID.
-            trace_id: format!(
-                "trace_{}",
-                crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4).simple()
-            ),
+            trace_id: format!("trace_{}", Uuid::new_v4().simple()),
             event_type: event_type.to_string(),
             payload: BASE64_STD.encode(&payload_bytes),
             created_at: occurred_at_ms,

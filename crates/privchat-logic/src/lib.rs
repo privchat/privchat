@@ -3,6 +3,9 @@ pub mod application;
 pub mod batch;
 pub mod channel;
 pub mod database;
+pub mod directory;
+#[cfg(feature = "directory-link")]
+pub mod directory_link;
 pub mod identity;
 pub mod membership;
 pub mod migrate;

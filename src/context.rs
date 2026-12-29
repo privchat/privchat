@@ -218,8 +218,8 @@ mod request_trace_tests {
                 assert_eq!(current_trace_id(), Some(id));
                 let first = ServerEvent::new("test.first", &(), 1).unwrap();
                 let second = ServerEvent::new("test.second", &(), 2).unwrap();
-                assert_eq!(first.trace_id, format!("trace_{}", id.simple()));
-                assert_eq!(first.trace_id, second.trace_id);
+                assert_ne!(first.trace_id, format!("trace_{}", id.simple()));
+                assert_ne!(first.trace_id, second.trace_id);
                 assert_ne!(first.internal_event_id, second.internal_event_id);
                 assert_eq!(
                     tokio::spawn(async { current_trace_id() }).await.unwrap(),

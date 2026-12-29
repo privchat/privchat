@@ -341,9 +341,9 @@ at the client boundary.
 
 The dispatch task exposes `context::current_trace_id()` and a debug span
 named `msg_dispatch` with `traceId` and `biz_type`. The ID is scoped to
-the handler future, including preflight and response handling. An event
-created inside the scope uses the existing `trace_<32 hex digits>` format
-with the same ID and a fresh internal event ID. A detached Tokio task
+the handler future, including preflight and response handling. The external
+event envelope retains its independent legacy identifier. The internal
+trace ID travels only in the msgtrans extension header. A detached Tokio task
 does not inherit the scope. Durable projection, background jobs and the
 planned remote Logic and File calls still require explicit propagation.
 No tracing fields are added to client responses, application messages or WAL.
@@ -368,3 +368,88 @@ second run also matched the Gate logs. Each run reconciled 400 durable
 message IDs, PTS and dispatch rows. Both passed migration and restart
 checks. The workspace library, binaries and selected integrations passed
 864 tests with 30 ignored. All 47 Gate script tests passed.
+
+## Single-region directory prototype
+
+The opt-in `directory-link` feature provides a Logic listener and a
+shared msgtrans client. No existing binary starts a new listener by
+default. The production Gate, Msg and File startup paths have yet to
+adopt this client. Legacy static seeds and Gate delivery leases remain
+unchanged. This directory cannot elect a leader, authorize a projection
+or transfer upload ownership.
+
+Migration 013 creates the directory version, registration history and
+current slots. Logic serializes changes on the cluster row in PostgreSQL.
+Only registration and discovery use these tables. The first registration
+starts with no ready capabilities. A renewal advertises a subset of the
+operator-approved mask. The lease lasts 30 seconds and the suggested
+renewal interval is 10 seconds. A repeated sequence cannot extend its
+deadline. Drain immediately removes new routing eligibility and blocks
+renewal. Unregister retires the boot. Keep stable node names and new boot
+IDs on restart. The prototype supports up to 4096 distinct slot names
+per role per cluster, including tombstones. Registration history has no
+automatic pruning yet.
+
+A full snapshot and its watermark share a SQL statement. A delta returns
+the last state of each changed slot since the requested revision, including
+deletions. The consumer verifies the whole update before changing its
+cache. It checks both its own deadline and candidate deadlines even when
+no later revision arrives. Measure TTL from the local monotonic request
+start with a 250 ms margin. Discard expired grants. On a gap fetch a new
+snapshot. On epoch change discard all old data and register again.
+Before calling `rotate_after_restore`, isolate the former cluster and
+obtain the exact restored checkpoint. The method is local to Logic and
+is never a remote operation.
+
+### Directory transport
+
+Use a dedicated msgtrans TCP listener with mutual TLS. Logic maps the
+SHA-256 fingerprint of the verified client leaf DER to a configured
+principal. Role, node, endpoint and allowed capabilities come from that
+map. Use identical policies on every Logic replica. The bounded handler
+uses a 2.5 second operation budget. A timeout can leave an unknown commit
+outcome. Reuse the same registration request ID on retry.
+
+The msgtrans extension header consists of the ASCII selector
+`PC/directory/1` followed by `0a 00 10` and a nonzero 16-byte trace ID.
+The server echoes this header on replies. The pinned msgtrans Rust client
+returns only the payload. It retains local trace context and validates
+the request ID and expected response kind. The payload starts with a
+16-byte request ID and one method or result byte. Integers are big-endian.
+Changing trace IDs leaves both payloads identical.
+
+| Request | Code | Successful result |
+| --- | --- | --- |
+| Version | 1 | Epoch and revision |
+| Register | 2 | Lease and remaining TTL |
+| Renew | 3 | Lease and remaining TTL |
+| Discover | 4 | Snapshot or coalesced delta for an allowed role |
+| Drain | 5 | Revision |
+| Unregister | 6 | Revision |
+
+The listener rejects unknown peers and unsupported calls. A missing or
+malformed header cannot initiate a database operation. Responses carry
+no SQL error strings. Current scope uses explicit discovery requests.
+Autonomous renewal, watch push, capability negotiation, supervised
+rollout and production capacity verification remain outstanding.
+
+Run against a dedicated disposable PostgreSQL database. The ignored
+integration tests use the production migration runner and generate local
+test certificates in memory.
+
+```sh
+cargo test -p privchat-internal --features directory-link --lib
+PRIVCHAT_TEST_DIRECTORY_URL="$TEST_DB" cargo test -p privchat-logic \
+  --features directory-link --test directory -- --ignored --test-threads=1
+```
+
+Local verification on 2026-12-30 used the README-pinned msgtrans source
+533505f and PostgreSQL. The workspace library, binaries and selected
+integrations passed 879 tests including the 11 migration tests, with 30
+ignored. Both opt-in directory tests passed separately. One used two
+connection pools for competing registrations, expiry, replay, withdrawal
+and epoch rotation. The other used a real loopback msgtrans mTLS listener,
+three client certificates and a PostgreSQL-backed directory. It checked
+certificate allowlisting, cross-role renewal refusal, registration replay,
+discovery and withdrawal. No production volume or host failover claim
+follows from these tests.

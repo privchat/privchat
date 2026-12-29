@@ -1,6 +1,10 @@
 //! The internal link is authenticated separately from end-user login.
 #[cfg(feature = "msg-ingress")]
 pub mod authority;
+pub mod directory;
+pub mod trace_header;
+#[cfg(feature = "directory-link")]
+pub mod directory_link;
 #[cfg(feature = "msg-ingress")]
 pub mod ingress;
 #[cfg(feature = "msg-ingress")]
@@ -284,7 +288,7 @@ impl Origin {
         }
         if let Some(id) = trace {
             ensure!(id != [0; 16], "zero trace id");
-            tlv(&mut b, 10, &id);
+            tlv(&mut b, trace_header::FIELD, &id);
         }
         if let Some(budget) = remaining {
             ensure!(budget <= REQUEST_TIMEOUT, "excessive request budget");
