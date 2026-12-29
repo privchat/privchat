@@ -90,6 +90,7 @@ pub(super) async fn open(
     known: &[String],
     instance: [u8; 16],
     slot: u8,
+    authorized: impl Fn(&str) -> bool,
 ) -> Result<(
     String,
     TransportClient,
@@ -123,6 +124,7 @@ pub(super) async fn open(
                     Ok(p) => p,
                     Err(e) => { eprintln!("Msg unavailable at {seed}: {e}"); continue; }
                 };
+                if !authorized(&seed) {continue;}
                 let sent = std::time::Instant::now();
                 match register(pending.0.as_ref().unwrap(), registration.clone(), min_topology_term, min_revision).await {
                     Ok((_, ref lease)) if lease.slot != slot => eprintln!("Msg refused pool slot {slot}"),
@@ -136,6 +138,7 @@ pub(super) async fn open(
             _ = sleep(delay),
                 if attempts.len() < WIDTH && seeds.peek().is_some() => {
                 let seed = seeds.next().unwrap();
+                if !authorized(&seed) {continue;}
                 let pins = cfg.pins.clone();
                 attempts.spawn(async move {
                     let result = timeout(Duration::from_secs(6),connect(&seed,pins))
@@ -178,8 +181,9 @@ mod tests {
         cfg.pins = vec!["00".repeat(32)];
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let seeds = vec![listener.local_addr()?.to_string(); WIDTH + 1];
-        let attempt =
-            tokio::spawn(async move { open(seeds, &cfg, "unused", 0, 0, &[], [1; 16], 0).await });
+        let attempt = tokio::spawn(async move {
+            open(seeds, &cfg, "unused", 0, 0, &[], [1; 16], 0, |_| true).await
+        });
         let mut peers = Vec::new();
         timeout(Duration::from_secs(3), async {
             for _ in 0..WIDTH {

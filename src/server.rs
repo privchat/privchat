@@ -260,6 +260,7 @@ mod tests {
 
 /// 聊天服务器
 pub struct ChatServer {
+    msg_directory: Option<privchat_internal::directory_agent::View>,
     config: ServerConfig,
     /// Dedicated PostgreSQL session lock required by the single-instance
     /// CODEX-9 dispatch boundary.
@@ -337,6 +338,12 @@ pub struct ChatServer {
 }
 
 impl ChatServer {
+    /// Install discovery admission for the dedicated Msg listener only.
+    pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
+        self.msg_directory = directory;
+        self
+    }
+
     async fn ensure_system_user(repository: &UserRepository, pool: &sqlx::PgPool) -> Result<(), ServerError> {
         let id = crate::config::SYSTEM_USER_ID;
         // User::from_db_row infers a role for reserved IDs. Check the actual
@@ -1731,6 +1738,7 @@ impl ChatServer {
         info!("📋 已注册 6 个消息处理器");
 
         Ok(Self {
+            msg_directory: None,
             config,
             _single_instance_guard: single_instance_guard,
             token_auth,
@@ -1895,6 +1903,7 @@ impl ChatServer {
                 return Err(ServerError::Internal("too many Msg endpoints".into()));
             }
             let ingress = Arc::new(link::Ingress {
+                directory: self.msg_directory.clone(),
                 ingress_keys,
                 backend,
                 topology: topology::start(endpoints)
@@ -1944,6 +1953,19 @@ impl ChatServer {
                 .map_err(|e| ServerError::Internal(format!("传输层启动失败: {}", e)))
         };
 
+        // Only the serving coordinator reaches this point after binding all
+        // projection groups and completing the route and recovery barriers.
+        // A directory candidate still needs a live authenticated Gate lease.
+        struct ReadyGuard<'a>(&'a privchat_internal::directory_agent::View);
+        impl Drop for ReadyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_ready(false);
+            }
+        }
+        let ready_guard = self.msg_directory.as_ref().map(|view| {
+            view.set_ready(true);
+            ReadyGuard(view)
+        });
         let serve_result = tokio::select! {
             result = serve => result,
             signal = Self::wait_for_shutdown_signal() => {
@@ -1951,6 +1973,7 @@ impl ChatServer {
                 Ok(())
             }
         };
+        drop(ready_guard);
         let report = transport
             .shutdown_with_timeout(Duration::from_secs(30))
             .await;

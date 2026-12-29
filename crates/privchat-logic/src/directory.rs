@@ -72,6 +72,10 @@ fn valid_name(s: &str) -> bool {
 }
 
 impl Directory {
+    pub fn cluster(&self) -> &str {
+        &self.cluster
+    }
+
     pub async fn open(pool: PgPool, cluster: String) -> Result<Self> {
         ensure!(valid_name(&cluster), "invalid cluster");
         sqlx::query("INSERT INTO public.privchat_service_directory(cluster,epoch) VALUES($1,$2) ON CONFLICT DO NOTHING")

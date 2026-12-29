@@ -23,6 +23,7 @@ struct Config {
     node_id: String,
     #[serde(default = "single_link")]
     pool_size: u8,
+    #[serde(default)]
     seeds: Vec<String>,
     discovery_dir: Option<std::path::PathBuf>,
     pins: Vec<String>,
@@ -58,6 +59,7 @@ impl Pool {
 }
 
 struct Link {
+    target: Option<(directory_agent::View, directory_agent::Target)>,
     deadline: lease::Deadline,
     retired: tokio::sync::Notify,
     slot: u8,
@@ -65,7 +67,25 @@ struct Link {
     client: TransportClient,
     generation: u64,
 }
+impl Link {
+    fn authorized(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_none_or(|(view, target)| view.permits(target))
+    }
+
+    async fn withdrawn(&self) {
+        if self.target.is_none() {
+            return std::future::pending().await;
+        }
+        while self.authorized() {
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
 struct RemoteMsgBackend {
+    directory: Option<directory_agent::View>,
     id: String,
     discovery: discovery::Writer,
     server: OnceLock<Weak<TransportServer>>,
@@ -114,7 +134,8 @@ impl RemoteMsgBackend {
         let ext = origin.encode_request(Some(trace.into_bytes()), Some(remaining))?;
         let _permit = self.requests.clone().try_acquire_owned()?;
         if let Some(reply) = r {
-            let started = (origin.binding.is_some() && timing::enabled()).then(std::time::Instant::now);
+            let started =
+                (origin.binding.is_some() && timing::enabled()).then(std::time::Instant::now);
             let data = link
                 .client
                 .request_with_options(
@@ -210,6 +231,27 @@ impl RemoteMsgBackend {
         secret: &str,
         slot: u8,
     ) -> Result<()> {
+        // Directory mode ignores static and learned endpoints, including previously
+        // persisted hints. Revalidate the same generation before registration.
+        let allowed = self.directory.as_ref().map(|view| view.targets());
+        let candidates = if let Some(targets) = &allowed {
+            let mut discovered: Vec<_> = targets.iter().map(|t| t.address.to_string()).collect();
+            if slot > 0 && discovered.len() > 1 {
+                discovered.swap(0, 1);
+            }
+            discovered
+        } else {
+            candidates
+        };
+        ensure!(!candidates.is_empty(), "waiting for eligible Msg endpoints");
+        let authorized = |seed: &str| {
+            self.directory.as_ref().is_none_or(|view| {
+                allowed
+                    .iter()
+                    .flatten()
+                    .any(|t| t.address.to_string() == seed && view.permits(t))
+            })
+        };
         let (term, revision, known) = {
             let pool = self.pool.read().await;
             (pool.term, pool.revision, pool.endpoints.clone())
@@ -223,10 +265,25 @@ impl RemoteMsgBackend {
             &known,
             self.instance,
             slot,
+            authorized,
         )
         .await?;
         let generation = lease.generation;
+        let target = match (&self.directory, allowed) {
+            (Some(view), Some(nodes)) => {
+                let Some(node) = nodes
+                    .into_iter()
+                    .find(|t| t.address.to_string() == seed && view.permits(t))
+                else {
+                    let _ = client.shutdown().await;
+                    anyhow::bail!("Msg endpoint retired during registration");
+                };
+                Some((view.clone(), node))
+            }
+            _ => None,
+        };
         let link = Arc::new(Link {
+            target,
             deadline: lease::Deadline::new(sent),
             client,
             generation,
@@ -237,6 +294,7 @@ impl RemoteMsgBackend {
         {
             let mut pool = self.pool.write().await;
             if !link.deadline.live()
+                || !link.authorized()
                 || lease.topology_term < pool.term
                 || lease.revision < pool.revision
                 || (lease.revision != 0
@@ -265,6 +323,9 @@ impl RemoteMsgBackend {
                 anyhow::bail!("seed returned topology without its own address");
             }
             pool.links.push(link.clone());
+            if let Some(view) = &self.directory {
+                view.set_ready(true);
+            }
             eprintln!("Msg topology term={}", pool.term);
             eprintln!("Gate {} registered at {seed}", self.id);
             eprintln!("Gate pool active={} slot={slot}", pool.links.len());
@@ -349,16 +410,21 @@ impl RemoteMsgBackend {
             }
         };
         let reason = tokio::select! {
+            _ = link.withdrawn() => "directory_withdrawal",
             _ = reader => "upstream_disconnect",
             _ = renewal => "renewal_failed",
             _ = link.retired.notified() => "retired",
         };
         eprintln!("Gate link ended slot={slot} reason={reason}");
-        self.pool
-            .write()
-            .await
-            .links
-            .retain(|l| !Arc::ptr_eq(l, &link));
+        {
+            let mut pool = self.pool.write().await;
+            pool.links.retain(|l| !Arc::ptr_eq(l, &link));
+            if pool.links.is_empty() {
+                if let Some(view) = &self.directory {
+                    view.set_ready(false);
+                }
+            }
+        }
         let ids: Vec<_> = self
             .sessions
             .iter()
@@ -403,7 +469,7 @@ impl SessionHandler for RemoteMsgBackend {
             .cycle()
             .skip(index % active.links.len().max(1))
             .take(active.links.len())
-            .find(|l| l.deadline.live())
+            .find(|l| l.deadline.live() && l.authorized())
             .cloned()
         else {
             drop(active);
@@ -497,8 +563,19 @@ async fn main() -> Result<()> {
     };
     ensure!(args.next().is_none(), "unexpected argument");
     let cfg: Config = toml::from_str(&std::fs::read_to_string(file)?)?;
+    let settings = directory_agent::Settings::from_env()?;
+    if let Some(directory) = &settings {
+        ensure!(
+            directory.node == cfg.node_id,
+            "Gate directory identity mismatch"
+        );
+        ensure!(
+            cfg.seeds.is_empty() && cfg.discovery_dir.is_none(),
+            "directory mode excludes Msg seeds and persisted hints"
+        );
+    }
     ensure!(
-        !cfg.seeds.is_empty()
+        (settings.is_some() || !cfg.seeds.is_empty())
             && !cfg.pins.is_empty()
             && (1..=128).contains(&cfg.node_id.len())
             && (1..=2).contains(&cfg.pool_size)
@@ -515,7 +592,11 @@ async fn main() -> Result<()> {
     }
     let secret = std::env::var("PRIVCHAT_GATE_SECRET")?;
     ensure!(secret.len() >= 32, "gate secret too short");
+    let agent = settings
+        .map(|c| directory_agent::Agent::start(c, directory::Role::Gate, None))
+        .transpose()?;
     let gate = Arc::new(RemoteMsgBackend {
+        directory: agent.as_ref().map(directory_agent::Agent::view),
         id: cfg.node_id.clone(),
         discovery: discovery::Writer::new(&cfg),
         server: OnceLock::new(),
@@ -565,6 +646,15 @@ async fn main() -> Result<()> {
             let mut cold = true;
             let mut backoff = 250;
             loop {
+                if gate
+                    .directory
+                    .as_ref()
+                    .is_some_and(|view| view.targets().is_empty())
+                {
+                    sleep(Duration::from_millis(250)).await;
+                    backoff = 250;
+                    continue;
+                }
                 let (discovered, versioned) = {
                     let pool = gate.pool.read().await;
                     (pool.endpoints.clone(), pool.revision != 0)
@@ -611,6 +701,9 @@ async fn main() -> Result<()> {
         }
     };
     tokio::select! {r=server.serve()=>r?,_=connect=>{},_=tokio::signal::ctrl_c()=>{}}
+    if let Some(agent) = agent {
+        agent.shutdown().await;
+    }
     server.shutdown().await;
     Ok(())
 }
@@ -623,6 +716,7 @@ async fn retired_link_cannot_ack_on_reused_slot_or_generation() -> Result<()> {
             .build()
             .await?;
         Ok(Arc::new(Link {
+            target: None,
             deadline: lease::Deadline::new(sent),
             slot: 0,
             generation: 1,

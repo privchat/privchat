@@ -373,9 +373,9 @@ checks. The workspace library, binaries and selected integrations passed
 
 The opt-in `directory-link` feature provides a Logic listener and a
 shared msgtrans client. No existing binary starts a new listener by
-default. The production Gate, Msg and File startup paths have yet to
-adopt this client. Legacy static seeds and Gate delivery leases remain
-unchanged. This directory cannot elect a leader, authorize a projection
+default. Gate and Msg can opt in per process. File registration remains pending.
+Deployments without a directory keep static seeds. Gate delivery leases
+remain mandatory in both modes. This directory cannot elect a leader, authorize a projection
 or transfer upload ownership.
 
 Migration 013 creates the directory version, registration history and
@@ -426,16 +426,64 @@ Changing trace IDs leaves both payloads identical.
 | Discover | 4 | Snapshot or coalesced delta for an allowed role |
 | Drain | 5 | Revision |
 | Unregister | 6 | Revision |
+| Identity | 7 | Cluster, epoch, revision and peer mapping from the authenticated certificate |
 
 The listener rejects unknown peers and unsupported calls. A missing or
 malformed header cannot initiate a database operation. Responses carry
 no SQL error strings. Current scope uses explicit discovery requests.
-Autonomous renewal, watch push, capability negotiation, supervised
+Watch push, capability negotiation, supervised
 rollout and production capacity verification remain outstanding.
+
+### Opt-in registration and discovery
+
+Apply migration 013 before starting the directory. Build with
+`cargo build --workspace --bins --features privchat-logic/directory-link`.
+Run `privchat-logic --directory-only --config-file logic.json` with
+`DATABASE_URL` pointing at the same PostgreSQL database for each Logic
+replica. This command serves registration only. Business handlers still run
+inside the application. Operators supply Logic endpoints as seeds.
+
+```json
+{
+  "cluster": "example", "bind": "10.0.0.2:9200", "max_inflight": 64,
+  "ca": "ca.pem", "certificate": "logic.pem", "key": "logic.key",
+  "peers": [
+    {"fingerprint":"<gate leaf SHA256 hex>", "role":"gate", "node":"gate-1", "address":"10.0.0.3:9211", "capabilities":1},
+    {"fingerprint":"<voter leaf SHA256 hex>", "role":"msg", "node":"1", "address":"10.0.0.4:9311", "capabilities":1}
+  ]
+}
+```
+
+Use the 64 hexadecimal digits of each leaf certificate's DER SHA-256
+digest without separators. Give each process a distinct key (0600 on Unix).
+Set `PRIVCHAT_DIRECTORY_CLIENT` separately on Gate and Msg to a JSON file
+like this Gate example.
+
+```json
+{
+  "cluster":"example", "node":"gate-1", "seeds":["10.0.0.2:9200"],
+  "server_name":"logic.internal", "ca":"ca.pem",
+  "certificate":"gate.pem", "key":"gate.key"
+}
+```
+
+Use a server name covered by every seed's certificate. Omit Gate's static
+Msg seeds and discovery directory. Retain the normal Gate secrets and Msg
+pins. For each voter use its decimal node ID, Raft cluster name, own leaf
+and concrete Msg bind address matching the peer map. Register all voters.
+Only the coordinator advertises readiness for direct Gate connections.
+
+Agents renew leases with jitter and rotate through Logic seeds on failure.
+Gate polls Msg changes every 1.5–2 seconds. The cached caller and target
+leases must both be live. On expiry Gate withdraws affected links and
+cannot fall back to advertised or saved addresses. Msg checks its own
+lease on registration, heartbeat and session open. A restored directory
+with a rotated epoch requires restarting agents. Lease renewal and
+discovery stay off the message path.
 
 Run against a dedicated disposable PostgreSQL database. The ignored
 integration tests use the production migration runner and generate local
-test certificates in memory.
+test certificates. The process test uses a temporary directory for keys.
 
 ```sh
 cargo test -p privchat-internal --features directory-link --lib
@@ -446,10 +494,22 @@ PRIVCHAT_TEST_DIRECTORY_URL="$TEST_DB" cargo test -p privchat-logic \
 Local verification on 2026-12-30 used the README-pinned msgtrans source
 533505f and PostgreSQL. The workspace library, binaries and selected
 integrations passed 879 tests including the 11 migration tests, with 30
-ignored. Both opt-in directory tests passed separately. One used two
+ignored. Three opt-in directory tests passed separately. One used two
 connection pools for competing registrations, expiry, replay, withdrawal
-and epoch rotation. The other used a real loopback msgtrans mTLS listener,
+and epoch rotation. The second used a real loopback msgtrans mTLS listener,
 three client certificates and a PostgreSQL-backed directory. It checked
 certificate allowlisting, cross-role renewal refusal, registration replay,
-discovery and withdrawal. No production volume or host failover claim
-follows from these tests.
+discovery and withdrawal. The third started two Logic processes in
+succession, verified lease continuity, stopped both for 31 seconds and
+verified expiry, re-registration and rejection of the prior generation.
+
+For the SDK migration fixture, build the Logic binary alongside the server
+in the same profile and run
+`python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --acceptance migrate --directory`.
+The local run used debug server binaries in the fixture's release layout.
+Two Gates had empty Msg seed lists. The test checked 400 durable IDs,
+PTS and dispatch rows, migrated a partition in both directions and killed
+all three voters. Both Gates rediscovered the serving coordinator after
+restart. The two applied prefixes agreed across voters before and after
+restart. These checks cover local correctness only. Release throughput,
+cross-host failover and a 24-hour run of this build remain unverified.

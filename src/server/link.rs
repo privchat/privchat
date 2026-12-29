@@ -663,6 +663,7 @@ impl GateDelivery {
     }
 }
 pub(super) struct Ingress {
+    pub directory: Option<privchat_internal::directory_agent::View>,
     pub backend: Arc<PrivchatSessionHandler>,
     pub routes: Arc<Routes>,
     pub keys: HashMap<String, String>,
@@ -726,6 +727,9 @@ impl Ingress {
             }
             r.respond(nonce.to_vec()).await?;
             return Ok(());
+        }
+        if ext == REGISTER || ext == HEARTBEAT {
+            ensure!(self.directory.as_ref().is_none_or(|v| v.live()), "Msg directory lease expired");
         }
         if ext == REGISTER {
             let r = reply.context("registration requires request")?;
@@ -809,6 +813,9 @@ impl Ingress {
             None => (None, ext),
         };
         let open = ext == OPEN;
+        if open {
+            ensure!(self.directory.as_ref().is_none_or(|v| v.live()), "Msg directory lease expired");
+        }
         ensure!(!open || hint.is_none(), "routed open");
         let (o, trace, budget) = Origin::decode_link(if open { p.payload() } else { ext }, routed)?;
         ensure!(

@@ -25,12 +25,42 @@ async fn main() -> Result<()> {
         std::env::var("PRIVCHAT_CLUSTER_MODE").unwrap_or_else(|_| "single".into()) == "single",
         "native Msg uses single-writer mode, incompatible with Redis multi"
     );
-    if raft {
-        let file = std::env::var("PRIVCHAT_RAFT_CONFIG")?;
-        return region::run(file, cfg, bind, gates).await;
+    use privchat_internal::{
+        directory::Role,
+        directory_agent::{Agent, Settings},
+    };
+    let file = raft
+        .then(|| std::env::var("PRIVCHAT_RAFT_CONFIG"))
+        .transpose()?;
+    let agent = Settings::from_env()?
+        .map(|settings| -> Result<_> {
+            if let Some(file) = &file {
+                let regional: privchat_msg::config::Config =
+                    toml::from_str(&std::fs::read_to_string(file)?)?;
+                ensure!(
+                    regional.cluster == settings.cluster
+                        && settings.node == regional.node_id.to_string(),
+                    "directory identity does not match Raft voter"
+                );
+            }
+            Agent::start(settings, Role::Msg, Some(bind.parse()?))
+        })
+        .transpose()?;
+    let directory = agent.as_ref().map(Agent::view);
+    let result = if let Some(file) = file {
+        region::run(file, cfg, bind, gates, directory).await
+    } else {
+        ChatServer::new(cfg)
+            .await?
+            .with_msg_directory(directory)
+            .run_msg(bind, gates)
+            .await
+            .map_err(Into::into)
+    };
+    if let Some(agent) = agent {
+        agent.shutdown().await;
     }
-    ChatServer::new(cfg).await?.run_msg(bind, gates).await?;
-    Ok(())
+    result
 }
 
 // Only the test executable has an injectable group partition. No production
@@ -55,6 +85,7 @@ async fn partition_fixture_node() -> Result<()> {
         config,
         std::env::var("PRIVCHAT_MSG_BIND")?,
         serde_json::from_str(&std::env::var("PRIVCHAT_GATE_KEYS")?)?,
+        None,
     )
     .await
 }

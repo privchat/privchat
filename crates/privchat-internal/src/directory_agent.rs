@@ -1,0 +1,415 @@
+//! One process boot, one logical lease across all authenticated Logic seeds.
+use crate::directory::{Cache, Role, Token, RENEW_AFTER_MS};
+use crate::directory_link::{Answer, Call, Client, Request};
+use anyhow::{ensure, Context, Result};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub cluster: String,
+    pub node: String,
+    pub seeds: Vec<SocketAddr>,
+    pub server_name: String,
+    pub ca: PathBuf,
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+}
+
+impl Settings {
+    pub fn from_env() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os("PRIVCHAT_DIRECTORY_CLIENT") else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
+    }
+}
+
+struct Credentials {
+    config: Settings,
+    ca: String,
+    certificate: String,
+    key: String,
+    role: Role,
+    expected_address: Option<SocketAddr>,
+}
+
+pub fn private_key(path: &std::path::Path) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            file.metadata()?.permissions().mode() & 0o077 == 0,
+            "directory key must be private"
+        );
+    }
+    Ok(std::io::read_to_string(file)?)
+}
+
+struct State {
+    deadline: Instant,
+    generation: i64,
+    endpoints: Option<Cache>,
+}
+
+#[derive(Clone)]
+pub struct View {
+    state: Arc<RwLock<State>>,
+    readiness: watch::Sender<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Target {
+    pub address: SocketAddr,
+    node: String,
+    generation: i64,
+    caller: i64,
+}
+
+impl View {
+    pub fn set_ready(&self, ready: bool) {
+        self.readiness.send_if_modified(|v| {
+            if *v == ready {
+                false
+            } else {
+                *v = ready;
+                true
+            }
+        });
+    }
+    pub fn live(&self) -> bool {
+        let state = self.state.read().unwrap();
+        Instant::now() < state.deadline
+    }
+    pub fn targets(&self) -> Vec<Target> {
+        let state = self.state.read().unwrap();
+        let Some(cache) = &state.endpoints else {
+            return Vec::new();
+        };
+        cache
+            .eligible(Instant::now(), state.deadline, 1)
+            .map(|(name, address, generation)| Target {
+                address,
+                node: name.to_owned(),
+                generation,
+                caller: state.generation,
+            })
+            .collect()
+    }
+    pub fn permits(&self, target: &Target) -> bool {
+        let state = self.state.read().unwrap();
+        state.generation == target.caller
+            && state.endpoints.as_ref().is_some_and(|cache| {
+                cache.eligible(Instant::now(), state.deadline, 1).any(
+                    |(node, address, generation)| {
+                        node == target.node
+                            && address == target.address
+                            && generation == target.generation
+                    },
+                )
+            })
+    }
+    fn revoke(&self) {
+        let mut state = self.state.write().unwrap();
+        state.deadline = Instant::now();
+        state.endpoints = None;
+    }
+}
+
+pub struct Agent {
+    view: View,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+impl Agent {
+    pub fn start(
+        config: Settings,
+        role: Role,
+        expected_address: Option<SocketAddr>,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=16).contains(&config.seeds.len())
+                && !config.server_name.is_empty()
+                && !config.cluster.is_empty()
+                && !config.node.is_empty(),
+            "invalid directory configuration"
+        );
+        let credentials = Credentials {
+            ca: std::fs::read_to_string(&config.ca)?,
+            certificate: std::fs::read_to_string(&config.certificate)?,
+            key: private_key(&config.key)?,
+            config,
+            role,
+            expected_address,
+        };
+        let (readiness, ready) = watch::channel(false);
+        let (stop, shutdown) = watch::channel(false);
+        let view = View {
+            state: Arc::new(RwLock::new(State {
+                deadline: Instant::now(),
+                generation: 0,
+                endpoints: None,
+            })),
+            readiness,
+        };
+        let worker = Worker {
+            view: view.clone(),
+            credentials,
+            ready,
+            boot: Uuid::new_v4(),
+            epoch: None,
+            token: None,
+            registration: None,
+            seq: 0,
+        };
+        let task = tokio::spawn(worker.run(shutdown));
+        Ok(Self { view, stop, task })
+    }
+
+    pub fn view(&self) -> View {
+        self.view.clone()
+    }
+
+    pub async fn shutdown(mut self) {
+        self.view.revoke();
+        self.stop.send_replace(true);
+        if timeout(Duration::from_secs(4), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.view.revoke();
+        self.stop.send_replace(true);
+    }
+}
+
+struct Worker {
+    credentials: Credentials,
+    view: View,
+    ready: watch::Receiver<bool>,
+    boot: Uuid,
+    epoch: Option<Uuid>,
+    token: Option<Token>,
+    registration: Option<(Request, Uuid)>,
+    seq: i64,
+}
+
+fn jitter(limit: u64) -> u64 {
+    (Uuid::new_v4().as_u128() % limit as u128) as u64
+}
+
+impl Worker {
+    async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
+        let mut index = 0;
+        let mut backoff = 200;
+        while !*shutdown.borrow() {
+            let c = &self.credentials;
+            let addr = c.config.seeds[index];
+            index = (index + 1) % c.config.seeds.len();
+            let open = Client::connect(addr, &c.config.server_name, &c.ca, &c.certificate, &c.key);
+            let result = tokio::select! {
+                biased;
+                _=shutdown.changed()=>break,
+                result=open=>result,
+            };
+            if let Ok(client) = result {
+                let stopped = tokio::select! {
+                    biased;
+                    _=shutdown.changed()=>true,
+                    result=self.connected(&client,&mut backoff)=>{
+                        if let Err(error) = result {
+                            eprintln!("directory session at {addr} ended: {error}");
+                        }
+                        false
+                    },
+                };
+                if stopped {
+                    self.view.revoke();
+                    if let Some(token) = self.token {
+                        let _ = timeout(Duration::from_secs(3), async {
+                            if matches!(
+                                client
+                                    .call(&Request::new(Call::Drain(token)), Uuid::new_v4())
+                                    .await,
+                                Ok(Answer::Withdrawn(_))
+                            ) {
+                                let _ = client
+                                    .call(&Request::new(Call::Unregister(token)), Uuid::new_v4())
+                                    .await;
+                            }
+                        })
+                        .await;
+                    }
+                }
+                let _ = timeout(Duration::from_millis(500), client.shutdown()).await;
+                if stopped {
+                    break;
+                }
+            } else if backoff >= 3000 {
+                eprintln!("directory seed {addr} unavailable, retrying");
+            }
+            tokio::select! {
+                _=shutdown.changed()=>break,
+                _=sleep(Duration::from_millis(backoff+jitter(backoff)))=>{}
+            }
+            backoff = (backoff * 2).min(3000);
+        }
+        self.view.revoke();
+    }
+
+    async fn connected(&mut self, client: &Client, backoff: &mut u64) -> Result<()> {
+        let Answer::Identity {
+            version,
+            cluster,
+            role,
+            node,
+            address,
+        } = client
+            .call(&Request::new(Call::Identity), Uuid::new_v4())
+            .await?
+        else {
+            anyhow::bail!("directory identity refused")
+        };
+        let c = &self.credentials;
+        ensure!(
+            cluster == c.config.cluster
+                && role == c.role
+                && node == c.config.node
+                && c.expected_address.is_none_or(|a| a == address),
+            "directory certificate mapping mismatch"
+        );
+        if *self.epoch.get_or_insert(version.epoch) != version.epoch {
+            self.view.revoke();
+            eprintln!("directory epoch changed, restart required");
+            // Never rejoin an old seed after observing a restored cluster.
+            return std::future::pending().await;
+        }
+        if self.token.is_none() || self.registration.is_some() {
+            self.register(client, version.epoch).await?;
+        }
+        let mut next = Instant::now();
+        let mut full = true;
+        loop {
+            if self.ready.has_changed()? || Instant::now() >= next {
+                let ready = *self.ready.borrow_and_update();
+                let token = self.token.context("unregistered")?;
+                self.seq = self.seq.checked_add(1).context("heartbeat exhausted")?;
+                let sent = Instant::now();
+                match client
+                    .call(
+                        &Request::new(Call::Renew {
+                            token,
+                            seq: self.seq,
+                            ready: ready as i64,
+                        }),
+                        Uuid::new_v4(),
+                    )
+                    .await?
+                {
+                    Answer::Granted(grant) => {
+                        let deadline = grant.deadline(sent)?;
+                        ensure!(deadline > Instant::now(), "late directory heartbeat");
+                        self.view.state.write().unwrap().deadline = deadline;
+                        next = sent + Duration::from_millis(u64::from(RENEW_AFTER_MS) - jitter(1500));
+                    }
+                    Answer::Denied => {
+                        self.view.revoke();
+                        self.register(client, version.epoch).await?;
+                        full = true;
+                        continue;
+                    }
+                    _ => anyhow::bail!("renewal unavailable"),
+                }
+            }
+            if role == Role::Gate {
+                let token = self.token.context("unregistered")?;
+                let from = if full {
+                    None
+                } else {
+                    self.view
+                        .state
+                        .read()
+                        .unwrap()
+                        .endpoints
+                        .as_ref()
+                        .and_then(Cache::version)
+                };
+                let sent = Instant::now();
+                match client
+                    .call(
+                        &Request::new(Call::Discover {
+                            token,
+                            role: Role::Msg,
+                            from,
+                        }),
+                        Uuid::new_v4(),
+                    )
+                    .await?
+                {
+                    Answer::Directory(update) => {
+                        let mut state = self.view.state.write().unwrap();
+                        let cache = state
+                            .endpoints
+                            .get_or_insert_with(|| Cache::new(Role::Msg, version.epoch));
+                        cache.apply(update, sent, Instant::now())?;
+                        full = false;
+                    }
+                    Answer::Denied => {
+                        self.view.revoke();
+                        anyhow::bail!("directory discovery denied")
+                    }
+                    _ => anyhow::bail!("discovery unavailable"),
+                }
+            }
+            *backoff = 200;
+            let delay = next.saturating_duration_since(Instant::now());
+            let delay = if role == Role::Gate {
+                delay.min(Duration::from_millis(1500 + jitter(500)))
+            } else {
+                delay
+            };
+            tokio::select! {_=sleep(delay)=>{},result=self.ready.changed()=>{result?;next=Instant::now();}}
+        }
+    }
+
+    async fn register(&mut self, client: &Client, epoch: Uuid) -> Result<()> {
+        // A dropped acknowledgment must not mint a second request ID.
+        let (request, trace) = *self.registration.get_or_insert_with(|| {
+            (
+                Request::new(Call::Register {
+                    epoch,
+                    boot: self.boot,
+                    previous: self.token,
+                }),
+                Uuid::new_v4(),
+            )
+        });
+        let Answer::Granted(grant) = client.call(&request, trace).await? else {
+            anyhow::bail!("registration refused")
+        };
+        self.token = Some(grant.token);
+        self.seq = 0;
+        self.registration = None;
+        self.view.revoke();
+        self.view.state.write().unwrap().generation = grant.token.generation;
+        Ok(())
+    }
+}

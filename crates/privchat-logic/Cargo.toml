@@ -21,7 +21,13 @@ uuid = { version = "1", features = ["serde", "v4"] }
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", optional = true, default-features = false, features = ["tcp-tls"] }
 
 [features]
-directory-link = ["dep:msgtrans", "privchat-internal/directory-link"]
+directory-link = ["dep:msgtrans", "privchat-internal/directory-link", "tokio/signal"]
 
 [dev-dependencies]
 rcgen = "0.14"
+tempfile = "3"
+
+[[bin]]
+name = "privchat-logic"
+path = "src/bin/privchat-logic.rs"
+required-features = ["directory-link"]

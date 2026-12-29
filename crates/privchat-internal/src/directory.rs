@@ -2,7 +2,8 @@
 use std::net::SocketAddr;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(i16)]
 pub enum Role {
     Gate = 1,

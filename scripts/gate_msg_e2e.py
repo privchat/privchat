@@ -55,7 +55,11 @@ parser.add_argument("--raft", action="store_true")
 parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
 parser.add_argument("--verify-gate-traces", action="store_true",
                     help="join per-request Gate and Msg IDs during a traced Raft burst or migration")
+parser.add_argument("--directory", action="store_true", help="use Logic discovery for the direct Raft migration test")
 args = parser.parse_args()
+if args.directory and (not args.raft_release or args.acceptance != "migrate" or args.follower_ingress
+                       or args.routed_ingress or args.single_seed or args.pool or args.archive_restore):
+    parser.error("--directory requires --raft-release --acceptance migrate and direct ingress")
 args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
                           and os.getenv("PRIVCHAT_BURST_TRACE")=="1" else None)
 if args.verify_gate_traces and (not args.burst_trace_nonce or not (args.raft or args.raft_release)):
@@ -492,6 +496,7 @@ with ExitStack() as stack:
         def start_msg():
             return start("msg.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
                          {**db,"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
+        directory, gate_ports = {}, {}
         seeds = [f"{host}:{msg}"]
         if args.raft:
             seeds += [f"{host}:{port()}" for _ in range(args.raft_voters - 1)]
@@ -525,6 +530,12 @@ with ExitStack() as stack:
             if not args.archive_stall: (tmp/"archive").mkdir()
             sample_raft = args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
             if sample_raft: (tmp/"metrics").mkdir()
+            if args.directory:
+                from directory_fixture import configure
+                gate_ports = {node: port() for node in keys}
+                directory = configure(tmp, f"{host}:{port()}", seeds,
+                                      {node: f"{host}:{t}" for node,t in gate_ports.items()})
+                start("logic.log", [binary/"privchat-logic", "--directory-only", "--config-file", "logic.json"], db)
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
@@ -537,7 +548,7 @@ with ExitStack() as stack:
                 if args.partition_fixture:
                     node_cmd=[args.partition_fixture.resolve(),"--ignored","--exact","partition_fixture_node","--nocapture"]
                 voters[i] = start(f"raft-{i}.log",node_cmd,
-                    {**db, **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
+                    {**db, **directory.get(str(i), {}), **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
                      **({"PRIVCHAT_SNAPSHOT_LOSS_FIXTURE":"1"} if args.drop_first_snapshot else {}),
                      **({"PRIVCHAT_PARTITION_FIXTURE":"1"} if args.partition_fixture else {}), "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
                      **({"PRIVCHAT_MSG_ADVERTISE_FILE":str(topology)} if args.live_topology else {}),
@@ -570,7 +581,7 @@ with ExitStack() as stack:
         if args.single_seed:
             original_seed = seeds[args.leader-1]
         for node,key in keys.items():
-            t,w = port(),port()
+            t,w = gate_ports.get(node) or port(),port()
             seed = link.port if args.capacity == "link" and not targets else msg
             config=dict(node_id=node,seeds=seeds if args.raft and not (args.capacity=="link" and not targets) else [f"{host}:{seed}"],pins=[pin],tcp=f"{host}:{t}",ws=f"{host}:{w}",
                         quic=f"{host}:{t}",cert="certs/server.crt",key="certs/server.key",max_connections=12000 if args.capacity else 32 if args.acceptance else 50)
@@ -581,13 +592,15 @@ with ExitStack() as stack:
                 config["seeds"] = [followers[len(targets) % len(followers)]]
                 if args.pool:
                     config.update(pool_size=2, seeds=followers)
+            if args.directory:
+                config["seeds"] = []
             if args.single_seed:
                 config["seeds"] = [original_seed]
                 config["discovery_dir"] = node + "-discovery"
                 (tmp/config["discovery_dir"]).mkdir(mode=0o700)
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],
-                       {**proxy_env,"PRIVCHAT_GATE_SECRET":key,
+                       {**proxy_env,**directory.get(node, {}),"PRIVCHAT_GATE_SECRET":key,
                         **({"PRIVCHAT_GATE_TIMING":"1"} if args.verify_gate_traces else {})})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
             if args.pool:
@@ -809,6 +822,14 @@ with ExitStack() as stack:
                 evidence = [line for i in voters if i != args.leader for line in (tmp/f"raft-{i}.log").read_text().splitlines() if "Msg ingress refreshed partition=" in line]
                 print(evidence, flush=True)
                 assert {int(line.split("epoch=")[1]) for line in evidence} == {1, 2}
+            if args.directory:
+                def registrations(min_generation):
+                    live = sql(f"""SELECT role,node FROM privchat_service_slots WHERE cluster='fixture'
+                        AND expires_at>clock_timestamp() AND ready=1
+                        AND (role=1 OR generation>={min_generation})""")
+                    return set(live.splitlines()) == {f"1|{node}" for node in keys} | {f"2|{args.leader}"}
+                until(lambda: registrations(1))
+                offsets = {node: (tmp/(node+".log")).stat().st_size for node in keys}
             before=sql(routes)
             assert before and len(before.splitlines())==1
             def stop_all():
@@ -960,6 +981,11 @@ with ExitStack() as stack:
                 print("archive replay held group 1 while group 0 advanced",base_positions,"->",held,flush=True)
                 assert sql("UPDATE projection_fault SET hold=false")=="UPDATE 1"
             children[0]=start_msg()
+            if args.directory:
+                until(lambda: registrations(2) and all(
+                    f"registered at {seeds[args.leader-1]}".encode() in (tmp/(node+".log")).read_bytes()[offsets[node]:]
+                    for node in keys), 65)
+                print("directory rediscovered coordinator after voter restart", flush=True)
             if args.archive_restore:
                 assert int(sql(positions_query).splitlines()[1])>held[1]
                 sql("""DROP TRIGGER replay_dependency ON privchat_raft_cursor;

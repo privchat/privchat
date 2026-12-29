@@ -26,6 +26,13 @@ impl Handler {
     async fn dispatch(&self, who: &Principal, request: Request) -> Result<Answer> {
         let d = &self.directory;
         Ok(match request.call {
+            Call::Identity => Answer::Identity {
+                version: d.version().await?,
+                cluster: d.cluster().to_owned(),
+                role: who.role,
+                node: who.node.clone(),
+                address: who.address,
+            },
             Call::Version => Answer::Version(d.version().await?),
             Call::Register {
                 epoch,
@@ -125,6 +132,11 @@ pub async fn listener(
         .require_client_ca_pem(ca);
     Ok(TransportServerBuilder::new()
         .protocol(tcp)
+        .limits(
+            msgtrans::ServerLimits::new()
+                .max_payload_size(160)
+                .max_ext_header_size(64),
+        )
         .max_connections(allowed.len().saturating_mul(4).max(16))
         .build(Arc::new(Handler {
             directory,

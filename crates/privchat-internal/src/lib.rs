@@ -5,6 +5,8 @@ pub mod directory;
 pub mod trace_header;
 #[cfg(feature = "directory-link")]
 pub mod directory_link;
+#[cfg(feature = "directory-link")]
+pub mod directory_agent;
 #[cfg(feature = "msg-ingress")]
 pub mod ingress;
 #[cfg(feature = "msg-ingress")]

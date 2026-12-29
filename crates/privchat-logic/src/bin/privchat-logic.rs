@@ -1,0 +1,91 @@
+//! Standalone registration endpoint. Business handlers remain embedded.
+use anyhow::{ensure, Result};
+use privchat_internal::{directory::Role, directory_agent::private_key};
+use privchat_logic::{
+    directory::{Directory, Principal},
+    directory_link::listener,
+};
+use serde::Deserialize;
+use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, path::PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    cluster: String,
+    bind: SocketAddr,
+    ca: PathBuf,
+    certificate: PathBuf,
+    key: PathBuf,
+    max_inflight: usize,
+    peers: Vec<Peer>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Peer {
+    fingerprint: String,
+    role: Role,
+    node: String,
+    address: SocketAddr,
+    capabilities: i64,
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ensure!(
+        args.len() == 3 && args[0] == "--directory-only" && args[1] == "--config-file",
+        "usage: privchat-logic --directory-only --config-file PATH"
+    );
+    let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
+    let mut allowed = HashMap::new();
+    for p in cfg.peers {
+        let mut pin = [0u8; 32];
+        hex::decode_to_slice(p.fingerprint, &mut pin)?;
+        ensure!(
+            !p.node.is_empty()
+                && !p.address.ip().is_unspecified()
+                && p.address.port() != 0
+                && p.capabilities > 0,
+            "invalid directory peer"
+        );
+        ensure!(
+            allowed
+                .insert(
+                    pin,
+                    Principal {
+                        role: p.role,
+                        node: p.node,
+                        address: p.address,
+                        capabilities: p.capabilities
+                    }
+                )
+                .is_none(),
+            "duplicate peer fingerprint"
+        );
+    }
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&std::env::var("DATABASE_URL")?)
+        .await?;
+    let dir = Directory::open(pool, cfg.cluster).await?;
+    dir.version().await?;
+    let server = listener(
+        dir,
+        cfg.bind,
+        &read_to_string(cfg.certificate)?,
+        &private_key(&cfg.key)?,
+        &read_to_string(cfg.ca)?,
+        allowed,
+        cfg.max_inflight,
+    )
+    .await?;
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = async {
+        #[cfg(unix)]
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::select! { result=server.serve()=>{result?;},_=stop=>{ server.shutdown().await; } }
+    Ok(())
+}

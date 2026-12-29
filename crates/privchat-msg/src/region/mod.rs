@@ -1621,6 +1621,7 @@ pub async fn run(
     cfg: ServerConfig,
     bind: String,
     keys: HashMap<String, String>,
+    registration: Option<privchat_internal::directory_agent::View>,
 ) -> Result<()> {
     let mut c: Config = toml::from_str(&std::fs::read_to_string(file)?)?;
     c.validate(&bind)?;
@@ -1841,12 +1842,13 @@ pub async fn run(
                 })
                 .collect();
             let directory = client.clone();
+            let registration = registration.clone();
             let plan = c.dir.join("partition.toml");
             service = Some(tokio::spawn(async move {
                 let url = cfg.database_url.clone();
                 let app = loop {
                     match ChatServer::new(cfg.clone()).await {
-                        Ok(app) => break app,
+                        Ok(app) => break app.with_msg_directory(registration),
                         Err(e) if e.to_string().contains("单实例门禁失败") => {
                             eprintln!("waiting for previous PostgreSQL writer: {e}");
                             tokio::time::sleep(Duration::from_millis(500)).await;

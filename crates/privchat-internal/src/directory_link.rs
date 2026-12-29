@@ -13,6 +13,7 @@ const MAX_RESPONSE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub enum Call {
+    Identity,
     Version,
     Register {
         epoch: Uuid,
@@ -34,6 +35,13 @@ pub enum Call {
 }
 
 pub enum Answer {
+    Identity {
+        version: Version,
+        cluster: String,
+        role: Role,
+        node: String,
+        address: SocketAddr,
+    },
     Version(Version),
     Granted(Grant),
     Directory(Update),
@@ -150,6 +158,7 @@ impl Request {
         let mut b = BytesMut::with_capacity(160);
         b.put_slice(self.id.as_bytes());
         match self.call {
+            Call::Identity => b.put_u8(7),
             Call::Version => b.put_u8(1),
             Call::Register {
                 epoch,
@@ -193,6 +202,7 @@ impl Request {
         let mut r = Reader(data);
         let id = r.id()?;
         let call = match r.byte()? {
+            7 => Call::Identity,
             1 => Call::Version,
             2 => Call::Register {
                 epoch: r.id()?,
@@ -221,6 +231,25 @@ impl Request {
         let mut b = BytesMut::with_capacity(160);
         b.put_slice(self.id.as_bytes());
         match answer {
+            Answer::Identity {
+                version,
+                cluster,
+                role,
+                node,
+                address,
+            } => {
+                b.put_u8(5);
+                put_version(&mut b, version);
+                b.put_u8(role as u8);
+                for field in [cluster, node, address.to_string()] {
+                    ensure!(
+                        (1..=128).contains(&field.len()),
+                        "invalid directory identity"
+                    );
+                    b.put_u8(field.len() as u8);
+                    b.put_slice(field.as_bytes());
+                }
+            }
             Answer::Denied => b.put_u8(0),
             Answer::Busy => b.put_u8(255),
             Answer::Version(v) => {
@@ -270,6 +299,13 @@ impl Request {
         let answer = match (r.byte()?, self.call) {
             (0, _) => Answer::Denied,
             (255, _) => Answer::Busy,
+            (5, Call::Identity) => Answer::Identity {
+                version: r.version()?,
+                role: r.role()?,
+                cluster: r.text()?.into(),
+                node: r.text()?.into(),
+                address: r.text()?.parse()?,
+            },
             (1, Call::Version) => Answer::Version(r.version()?),
             (2, Call::Register { .. } | Call::Renew { .. }) => {
                 let token = r.token()?;

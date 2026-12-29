@@ -267,3 +267,109 @@ async fn mtls_principals_register_and_discover_over_msgtrans() -> Result<()> {
     task.await??;
     Ok(())
 }
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[tokio::test]
+#[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and real lease expiry"]
+async fn failover_and_expiry() -> Result<()> {
+    use privchat_internal::directory_agent::{Agent, Settings};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::{Child, Command},
+        time::Duration,
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    async fn wait(f: impl Fn() -> bool) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(18), async {
+            while !f() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+    let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
+    let pool = PgPool::connect(&db).await?;
+    let mut conn = pool.acquire().await?;
+    migrate::apply_pending(&mut conn, |_| {}).await?;
+    drop(conn);
+    let tmp = tempfile::tempdir()?;
+    let path = |name: &str| tmp.path().join(name);
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
+    fs::write(path("ca"), ca.pem())?;
+    let leaf = |name: &str| -> Result<String> {
+        let key = KeyPair::generate()?;
+        let cert = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &ca)?;
+        fs::write(path(name), cert.pem())?;
+        let file = path(&format!("{name}.key"));
+        fs::write(&file, key.serialize_pem())?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+        Ok(hex::encode(Sha256::digest(cert.der().as_ref())))
+    };
+    leaf("server")?;
+    let cluster = Uuid::new_v4().to_string();
+    let peers = json!([
+ {"role":"gate","node":"gate","address":"127.0.0.1:9211","fingerprint":leaf("gate")?,"capabilities":1},
+ {"role":"msg","node":"msg","address":"127.0.0.1:9311","fingerprint":leaf("msg")?,"capabilities":1}]);
+    let bind = || std::net::TcpListener::bind("127.0.0.1:0");
+    let sockets = [bind()?, bind()?];
+    let seeds = vec![sockets[0].local_addr()?, sockets[1].local_addr()?];
+    drop(sockets);
+    let launch = |i: usize| -> Result<Server> {
+        let cfg = json!({"cluster":cluster,"bind":seeds[i],"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":peers,"max_inflight":32});
+        let file = path(&format!("logic{i}.json"));
+        fs::write(&file, serde_json::to_vec(&cfg)?)?;
+        Ok(Server(
+            Command::new(env!("CARGO_BIN_EXE_privchat-logic"))
+                .env("DATABASE_URL", &db)
+                .args(["--directory-only", "--config-file"])
+                .arg(file)
+                .spawn()?,
+        ))
+    };
+    let settings = |name: &str| Settings {
+        cluster: cluster.clone(),
+        node: name.into(),
+        server_name: "localhost".into(),
+        seeds: seeds.clone(),
+        ca: path("ca"),
+        certificate: path(name),
+        key: path(&format!("{name}.key")),
+    };
+    let gate = Agent::start(settings("gate"), Role::Gate, None)?;
+    let view = gate.view();
+    assert!(view.targets().is_empty());
+    let first = launch(0)?;
+    let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
+    msg.view().set_ready(true);
+    wait(|| view.targets().len() == 1).await?;
+    let target = view.targets().remove(0);
+    drop(first);
+    let second = launch(1)?;
+    msg.view().set_ready(false);
+    wait(|| view.live() && view.targets().is_empty()).await?;
+    msg.view().set_ready(true);
+    wait(|| view.permits(&target)).await?;
+    drop(second);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert!(!view.live() && !msg.view().live() && view.targets().is_empty());
+    let _restart = launch(1)?;
+    wait(|| view.targets().len() == 1).await?;
+    assert!(!view.permits(&target));
+    msg.shutdown().await;
+    wait(|| view.targets().is_empty()).await?;
+    gate.shutdown().await;
+    Ok(())
+}
