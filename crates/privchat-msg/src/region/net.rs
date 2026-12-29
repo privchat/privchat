@@ -618,7 +618,7 @@ pub async fn serve(
                 .connect_timeout(Duration::from_millis(600));
             tokio::spawn(async move {
                 let mut active: Option<TransportClient> = None;
-                let mut retry_after = tokio::time::Instant::now();
+                let mut retry = LaneRetry::default();
                 while let Some((data, _permit)) = receive.recv().await {
                     let group = if multi { data[0] as usize } else { 0 };
                     // Snapshot errors lack attempt IDs. A delayed error must
@@ -629,7 +629,7 @@ pub async fn serve(
                         }
                     };
                     if active.is_none() {
-                        if tokio::time::Instant::now() < retry_after {
+                        if !retry.ready(tokio::time::Instant::now()) {
                             failed();
                             continue;
                         }
@@ -638,6 +638,7 @@ pub async fn serve(
                             .build()
                             .await
                         else {
+                            retry.failed(tokio::time::Instant::now());
                             failed();
                             continue;
                         };
@@ -645,6 +646,7 @@ pub async fn serve(
                             tokio::time::timeout(Duration::from_secs(1), client.connect()).await,
                             Ok(Ok(_))
                         ) {
+                            retry.failed(tokio::time::Instant::now());
                             failed();
                             retire(client).await;
                             continue;
@@ -658,7 +660,7 @@ pub async fn serve(
                             Ok(Ok(reply)) if reply.as_ref() == HELLO
                         ) {
                             eprintln!("Raft peer {id} lane {class}: PCRW/1 handshake failed or timed out; check connectivity and voter versions");
-                            retry_after = tokio::time::Instant::now() + Duration::from_secs(2);
+                            retry.reject_hello(tokio::time::Instant::now());
                             failed();
                             retire(client).await;
                             continue;
@@ -673,8 +675,13 @@ pub async fn serve(
                         tokio::time::timeout(Duration::from_millis(750), send).await,
                         Ok(Ok(()))
                     ) {
+                        retry.failed(tokio::time::Instant::now());
                         failed();
                         retire(active.take().unwrap()).await;
+                    } else if retry.until.is_some() {
+                        // A successful TLS handshake alone says nothing about
+                        // a peer that closes on the first application frame.
+                        retry = LaneRetry::default();
                     }
                 }
             });
@@ -689,6 +696,35 @@ pub async fn serve(
     Ok((output, ingress_keys))
 }
 
+// One schedule per peer and lane. Refuse stale frames via the existing
+// unreachable path instead of sleeping with their permits or replaying
+// earlier-term traffic. The next heartbeat can trigger a fresh dial.
+#[derive(Default)]
+struct LaneRetry {
+    until: Option<tokio::time::Instant>,
+    step: u32,
+}
+
+impl LaneRetry {
+    fn ready(&self, now: tokio::time::Instant) -> bool {
+        self.until.is_none_or(|at| now >= at)
+    }
+
+    fn failed(&mut self, now: tokio::time::Instant) {
+        use std::hash::BuildHasher;
+        // Independently jitter each failed attempt. Even at the cap the
+        // delay stays below two 100 ms non-coordinator heartbeat periods.
+        let floor = 10u64 << self.step;
+        let jitter = std::collections::hash_map::RandomState::new().hash_one(self.step) % floor;
+        self.until = Some(now + Duration::from_millis(floor + jitter));
+        self.step = (self.step + 1).min(3);
+    }
+
+    fn reject_hello(&mut self, now: tokio::time::Instant) {
+        self.until = Some(now + Duration::from_secs(2));
+    }
+}
+
 // msgtrans owns teardown after shutdown starts. Bound how long a lane
 // holds its byte permit and stalls reconnect waiting for the old socket.
 async fn retire(client: TransportClient) {
@@ -698,6 +734,25 @@ async fn retire(client: TransportClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lane_retry_caps_failures_without_extending_on_dropped_frames() {
+        let mut lanes: Lanes<LaneRetry> = Default::default();
+        let mut now = tokio::time::Instant::now();
+        for floor in [10, 20, 40, 80, 80, 80] {
+            assert!(lanes[LOG].ready(now));
+            lanes[LOG].failed(now);
+            let at = lanes[LOG].until.unwrap();
+            assert!((floor..2 * floor).contains(&(at - now).as_millis()));
+            assert!(!lanes[LOG].ready(at - Duration::from_millis(1)));
+            assert!(lanes[CONTROL].ready(now) && lanes[SNAPSHOT].ready(now));
+            now = at;
+        }
+        lanes[CONTROL].reject_hello(now);
+        assert!(!lanes[CONTROL].ready(now + Duration::from_millis(1999)));
+        assert!(lanes[CONTROL].ready(now + Duration::from_secs(2)));
+        assert!(lanes[LOG].ready(now));
+    }
 
     #[test]
     fn hot_group_cannot_take_the_last_peer_slots_or_lane_bytes() {
