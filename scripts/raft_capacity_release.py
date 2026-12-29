@@ -43,10 +43,20 @@ def short(lines, profile):
     for run in (connections, group, link):
         require(run[-1] == "PASS raft verified" and len(positions(run, 2)) == 1
                 and any(s.startswith("PASS drained rss_KiB ") for s in run), "incomplete capacity run")
-    require(sum(s.startswith("connected 10000 ") for s in connections) == 3
-            and any(s.startswith("responses 10000 ") for s in connections)
-            and [s.split()[1] for s in connections if s.startswith("cycle ")] == ["1", "2", "3"],
-            "missing connection cycles")
+    expected = []
+    for n in (1000, 5000, 10000):
+        expected.extend([f"connected {n}", f"responses {n}"])
+    for cycle in range(1, 4):
+        if cycle > 1:
+            expected.append("connected 10000")
+        expected.extend([f"cycle {cycle} responses 10000", f"cycle {cycle} drained_rss_KiB"])
+    events = []
+    for line in connections:
+        if line.startswith(("connected ", "responses ")):
+            events.append(" ".join(line.split()[:2]))
+        elif line.startswith("cycle "):
+            events.append(line.split(" [", 1)[0])
+    require(events == expected, "missing or out-of-order connection, response or drain evidence")
     require("peak=2048 responses 2048 closed 152 timed_out 0" in link
             and "fixed relay retained during interruption and registration recovery" in link,
             "missing relay recovery")

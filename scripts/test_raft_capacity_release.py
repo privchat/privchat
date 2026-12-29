@@ -11,8 +11,12 @@ def scenario(groups, *lines):
 
 
 def capacity():
-    return (scenario(2, "responses 10000 elapsed_s 1",
-                     *[s for n in range(1, 4) for s in ("connected 10000 ramp_s 1", f"cycle {n} drained")])
+    return (scenario(2, "connected 1000 ramp_s 1", "responses 1000 elapsed_s 1",
+                     "connected 5000 ramp_s 1", "responses 5000 elapsed_s 1",
+                     "connected 10000 ramp_s 1", "responses 10000 elapsed_s 1",
+                     "cycle 1 responses 10000", "cycle 1 drained_rss_KiB [1]",
+                     "connected 10000 ramp_s 1", "cycle 2 responses 10000", "cycle 2 drained_rss_KiB [1]",
+                     "connected 10000 ramp_s 1", "cycle 3 responses 10000", "cycle 3 drained_rss_KiB [1]")
             + scenario(2, *(json.dumps(dict(worker=w, round=r, p99_ms=1200))
                             for w in range(4) for r in range(1, 11)),
                        *(f"group 1000 verified receiver rows 8000 p50/p95/p99_ms 20 30 99 worker {w}"
@@ -29,6 +33,17 @@ class Capacity(unittest.TestCase):
         for prefix in ("cycle 3 ", "group 1000 ", "fixed relay", PREFIX, "PASS raft"):
             with self.subTest(prefix=prefix), self.assertRaises(ValueError):
                 short([s for s in capacity() if not s.startswith(prefix)], "test")
+
+    def test_each_cycle_requires_responses_before_drain(self):
+        for n in range(1, 4):
+            lines = capacity()
+            i = lines.index(f"cycle {n} responses 10000")
+            for replacement in ([], [f"cycle {n} responses 9999"], [lines[i]] * 2):
+                with self.subTest(n=n, replacement=replacement), self.assertRaises(ValueError):
+                    short(lines[:i] + replacement + lines[i+1:], "test")
+            lines[i], lines[i+1] = lines[i+1], lines[i]
+            with self.assertRaises(ValueError):
+                short(lines, "test")
 
     def test_repeated_and_slow(self):
         lines = capacity()

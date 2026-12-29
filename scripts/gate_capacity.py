@@ -243,12 +243,13 @@ class Capacity:
             report_line("responses",n,"elapsed_s",round(time.monotonic()-start,3),flush=True)
             assert self.backend()[0] == n
         time.sleep(5)
-        assert sum(pool.map(self.ping,self.sockets)) == 10000
         drained = []
         for cycle in range(3):
             if cycle:
                 self.ramp(pool,10000)
-                assert sum(pool.map(self.ping,self.sockets)) == 10000
+            responses = sum(pool.map(self.ping, self.sockets))
+            report_line("cycle", cycle+1, "responses", responses, flush=True)
+            assert responses == 10000
             self.close()
             until(lambda:self.backend()==[0,0,0],60)
             for i in range(len(self.children)-1):
