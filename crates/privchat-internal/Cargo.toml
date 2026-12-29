@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 hex = "0.4"
+url = { version = "2.5", optional = true }
 privchat-core = { path = "../privchat-core" }
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", optional = true }
 async-trait = "0.1"
@@ -24,6 +25,6 @@ tokio = { version = "1", features = ["sync"], optional = true }
 thiserror = { version = "1", optional = true }
 
 [features]
-directory-link = ["dep:msgtrans", "dep:tokio", "tokio/time", "tokio/rt", "tokio/macros"]
+directory-link = ["dep:url", "dep:msgtrans", "dep:tokio", "tokio/time", "tokio/rt", "tokio/macros"]
 msg-ingress = ["dep:tokio", "dep:thiserror", "dep:privchat-protocol", "dep:flatbuffers", "dep:hmac", "dep:sha2"]
 link = ["dep:msgtrans"]

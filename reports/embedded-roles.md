@@ -373,7 +373,7 @@ checks. The workspace library, binaries and selected integrations passed
 
 The opt-in `directory-link` feature provides a Logic listener and a
 shared msgtrans client. No existing binary starts a new listener by
-default. Gate and Msg can opt in per process. The resume-only File listener requires registration.
+default. Gate and Msg can opt in per process. Both standalone File modes require registration.
 Deployments without a directory keep static seeds. Gate delivery leases
 remain mandatory in both modes. This directory cannot elect a leader, authorize a projection
 or transfer upload ownership.
@@ -600,9 +600,10 @@ This optional step moves manifest creation for new local proxy sessions
 to File. Embedded Logic still authenticates the user, checks attachment
 policy, negotiates transport, reserves the file ID in PostgreSQL and
 handles publication. Whole uploads, S3 and existing-object claims keep
-their own code paths. Run one File owner per configured staging volume on
-the same host as the application. This step does not implement placement
-across multiple owners, cross-host publication or ownership transfer.
+their own code paths. Start with a single owner or configure the local
+pool below. All participating processes must see the same staging volume
+on the same host. Cross-host publication and ownership transfer remain
+outstanding.
 
 1. Provision a dedicated Logic client certificate and a File server
    certificate with a distinct DNS name for the private control endpoint.
@@ -657,7 +658,7 @@ across multiple owners, cross-host publication or ownership transfer.
 }
 ```
 
-Logic only uses the configured, eligible loopback owner and checks its
+Logic only uses configured, eligible loopback owners and checks the chosen
 generation before sending and after receiving. File verifies the mTLS
 client's leaf fingerprint, directory epoch, node, generation, local
 health and live lease. The application checks the returned manifest on
@@ -678,7 +679,7 @@ SDK request is a new issuance, outside this internal retry guarantee.
 
 To roll back, stop new issuance, drain calls, unset the opener and restart
 the application on the same volume. Keep existing tokens on that volume.
-The two process tests in `file_listener::` cover both File modes.
+The process tests in `file_listener::` cover both File modes and local placement.
 
 Local verification on 2026-12-30 passed 48 File, internal and Logic unit
 tests, 23 upload and S3 wiring regressions, two process tests and three
@@ -689,3 +690,67 @@ CA-valid unlisted peer and a mismatched generation, identical replies for
 different trace IDs, rejection after abort, and byte equality after
 embedded publication. This was a debug loopback test. It did not measure
 throughput or certify cross-host deployment.
+
+### Local placement across multiple File processes
+
+Run a separate `privchat-file --proxy` process for each owner. Assign
+distinct private control ports, HTTP ports, node IDs and certificates.
+Use one staging volume with working file locks. All workers in a pool must
+serve the same storage policy and have permission to use that volume.
+No dynamic storage-source selection is performed. In the opener JSON,
+replace the two single-owner fields with `files` while keeping `directory`
+unchanged. For example, the following is the pool portion of the file.
+
+```json
+{
+  "files": [
+    {
+      "node":"file-1",
+      "server_name":"file-1.internal",
+      "upload_url":"https://uploads-1.example.org/api/app/files"
+    },
+    {
+      "node":"file-2",
+      "server_name":"file-2.internal",
+      "upload_url":"https://uploads-2.example.org/api/app/files"
+    }
+  ]
+}
+```
+
+Each public HTTPS URL must identify exactly one owner. Route chunk PUT
+and status GET to its HTTP listener. Route complete and abort on **each**
+public host to the embedded application. Keep the normal file API URL
+configured for legacy and S3 requests. Never balance individual chunk
+requests across the pool. Neither directory advertisements nor clients
+supply the public URLs. Configuration rejects duplicate nodes, duplicate
+normalized URLs, user information, query strings and fragments.
+
+Logic intersects the pool with ready, unexpired File registrations. It
+prefers fewer outstanding open calls in this Logic process, rotating ties.
+This measures concurrent creation requests only. It does not measure
+transfer bandwidth, disk utilization or queueing across Logic replicas.
+A failed connection before sending can try another eligible owner within
+the connection budget. Once dispatched, retries stay with the exact same
+owner and generation. If no owner is usable, issuance returns code 3.
+
+The manifest stores the stable File node ID at creation. On the shared
+volume, a different worker returns HTTP 503 for both chunk and status.
+The embedded handler also rejects these requests while remote ownership
+is configured. Legacy unbound manifests keep their prior behavior.
+If a worker disappears, wait for its lease to expire before assuming it
+is excluded from new selection. Existing uploads wait for that node to
+return with its original volume. A new lease never moves a session.
+Keep old public URLs working for the lifetime of outstanding credentials.
+For rollback, drain the workers before restoring the embedded handler
+and preserve all existing public routes to that handler.
+
+Local verification on 2026-12-30 passed 45 File and internal unit tests,
+six negotiation tests, eleven resumable upload cases and nine S3 wiring
+tests. The two-worker case checked the returned HTTPS addresses and used
+loopback HTTP for actual transfers. It killed the second worker after
+one chunk, waited for directory expiry and observed three new uploads
+on the survivor. The survivor refused the old session. The original
+worker restarted, accepted the missing bytes and the embedded publisher
+stored the exact attachment once. No external HTTPS reverse proxy or
+independent storage failure domain was exercised.

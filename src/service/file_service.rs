@@ -647,7 +647,7 @@ impl FileService {
         }
     }
 
-    /// Bind this embedded Logic instance to a single node-local staging owner.
+    /// Bind embedded Logic to the configured owners of its staging volume.
     pub fn configure_proxy_owner(&self, cfg: privchat_internal::file_open::Config) -> Result<()> {
         let opener = privchat_internal::file_open::Opener::start(cfg)
             .map_err(|e| ServerError::Internal(format!("File control configuration: {e}")))?;
@@ -659,18 +659,27 @@ impl FileService {
         self.proxy_opener.get().is_none_or(|owner| owner.available())
     }
 
+    pub fn uses_proxy_owners(&self) -> bool {
+        self.proxy_opener.get().is_some()
+    }
+
+    pub fn eligible_proxy_owners(&self) -> usize {
+        self.proxy_opener.get().map_or(0, |opener| opener.eligible_count())
+    }
+
     pub(crate) async fn create_proxy_session(
         &self,
         root: &std::path::Path,
         input: privchat_file::chunked_upload::NewSession,
-    ) -> Result<(privchat_file::chunked_upload::ChunkedSession, String, i64)> {
+    ) -> Result<(privchat_file::chunked_upload::ChunkedSession, String, i64, Option<String>)> {
         use privchat_file::chunked_upload::{ChunkedSession, new_session_ids};
         let Some(owner) = self.proxy_opener.get() else {
-            return Ok(ChunkedSession::create(root, input)?);
+            let (session, token, expiry) = ChunkedSession::create(root, input)?;
+            return Ok((session, token, expiry, None));
         };
         let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
         let reservation = input.reserved_file_id;
-        let (token, expiry) = owner.create(new_session_ids(), input, trace).await.map_err(|e| {
+        let (token, expiry, node, upload_url) = owner.create(new_session_ids(), input, trace).await.map_err(|e| {
             tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
             ServerError::ServiceUnavailable("File session open unavailable".into())
         })?;
@@ -678,10 +687,13 @@ impl FileService {
         // credential if the two processes were mounted on different volumes.
         let session = ChunkedSession::open(root, &token)
             .map_err(|_| ServerError::ServiceUnavailable("File staging volume mismatch".into()))?;
-        if session.manifest().reserved_file_id != reservation || session.manifest().expires_at != expiry {
+        if session.manifest().reserved_file_id != reservation
+            || session.manifest().expires_at != expiry
+            || session.manifest().file_node.as_deref() != Some(node.as_str())
+        {
             return Err(ServerError::ServiceUnavailable("File reservation mismatch".into()));
         }
-        Ok((session, token, expiry))
+        Ok((session, token, expiry, upload_url))
     }
 
     pub fn source_count(&self) -> usize {

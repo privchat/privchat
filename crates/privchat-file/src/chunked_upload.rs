@@ -153,6 +153,9 @@ pub fn s3_part_geometry(total_size: u64) -> (u64, u32) {
 /// `file_service::RecordFields` 的每一个字段（`uploader_ip` 取自 complete 请求本身）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
+    /// Stable owner, independent of the process lease. Older manifests are unbound.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub file_node: Option<String>,
     pub secret_sha256: String,
     pub uploader_id: u64,
     pub total_size: u64,
@@ -409,6 +412,15 @@ impl ChunkedSession {
         ids: SessionIds,
         input: NewSession,
     ) -> Result<(Self, String, i64)> {
+        Self::create_for_owner(session_root,ids,input,None)
+    }
+
+    pub fn create_for_owner(
+        session_root: &Path,
+        ids: SessionIds,
+        input: NewSession,
+        file_node: Option<String>,
+    ) -> Result<(Self, String, i64)> {
         let root = chunked_root(session_root);
         std::fs::create_dir_all(&root)
             .map_err(|e| ServerError::Internal(format!("创建 {root:?} 失败: {e}")))?;
@@ -430,6 +442,7 @@ impl ChunkedSession {
         // 不再是测试夹具手改）；proxy 会话全 `None`。
         let s3 = input.s3.as_ref();
         let manifest = Manifest {
+            file_node,
             secret_sha256: sha256_hex(secret.as_bytes()),
             uploader_id: input.uploader_id,
             total_size: input.total_size,

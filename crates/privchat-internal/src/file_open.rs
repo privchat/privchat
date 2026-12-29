@@ -186,49 +186,137 @@ impl Open {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub directory: Settings,
-    pub file_node: String,
-    pub file_server_name: String,
+    #[serde(default)]
+    pub file_node: Option<String>,
+    #[serde(default)]
+    pub file_server_name: Option<String>,
+    #[serde(default)]
+    pub files: Vec<Endpoint>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Endpoint {
+    pub node: String,
+    pub server_name: String,
+    pub upload_url: String,
+}
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+struct Owner {
+    node: String,
+    name: String,
+    upload_url: Option<String>,
+    connection: Mutex<Option<(Target, Arc<TransportClient>)>>,
+    inflight: AtomicUsize,
+}
+impl Owner {
+    fn new(node: String, name: String, upload_url: Option<String>) -> Result<Self> {
+        ensure!(
+            !node.is_empty() && !name.is_empty(),
+            "missing File identity"
+        );
+        Ok(Self {
+            node,
+            name,
+            upload_url,
+            connection: Mutex::new(None),
+            inflight: AtomicUsize::new(0),
+        })
+    }
+}
+struct Admission<'a>(&'a Owner);
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        self.0.inflight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn owners(
+    single: Option<String>,
+    name: Option<String>,
+    files: Vec<Endpoint>,
+) -> Result<Vec<Owner>> {
+    if files.is_empty() {
+        return Ok(vec![Owner::new(
+            single.context("missing File node")?,
+            name.context("missing File server name")?,
+            None,
+        )?]);
+    }
+    ensure!(
+        single.is_none() && name.is_none() && files.len() <= 64,
+        "invalid File owner pool"
+    );
+    let mut nodes = std::collections::HashSet::new();
+    let mut urls = std::collections::HashSet::new();
+    files
+        .into_iter()
+        .map(|entry| {
+            let parsed = url::Url::parse(entry.upload_url.trim_end_matches('/'))?;
+            ensure!(
+                parsed.scheme() == "https"
+                    && parsed.host_str().is_some()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none()
+                    && parsed.path().ends_with("/files"),
+                "expected HTTPS files base URL"
+            );
+            let url = parsed.to_string();
+            ensure!(
+                nodes.insert(entry.node.clone()) && urls.insert(url.clone()),
+                "duplicate File node or public endpoint"
+            );
+            Owner::new(entry.node, entry.server_name, Some(url))
+        })
+        .collect()
 }
 pub struct Opener {
     agent: Agent,
-    node: String,
-    name: String,
+    owners: Vec<Owner>,
+    next: AtomicUsize,
     ca: String,
     cert: String,
     key: String,
-    connection: Mutex<Option<(Target, Arc<TransportClient>)>>,
 }
 impl Opener {
     pub fn start(cfg: Config) -> Result<Self> {
-        ensure!(
-            !cfg.file_node.is_empty() && !cfg.file_server_name.is_empty(),
-            "missing File identity"
-        );
         let c = cfg.directory;
         Ok(Self {
-            node: cfg.file_node,
-            name: cfg.file_server_name,
+            owners: owners(cfg.file_node, cfg.file_server_name, cfg.files)?,
+            next: AtomicUsize::new(0),
             ca: std::fs::read_to_string(&c.ca)?,
             cert: std::fs::read_to_string(&c.certificate)?,
             key: private_key(&c.key)?,
             agent: Agent::start(c, Role::Logic, None)?,
-            connection: Mutex::new(None),
         })
     }
-    fn target(&self) -> Option<Target> {
-        self.agent
+    fn candidates(&self) -> Vec<(&Owner, Target)> {
+        let mut live: std::collections::HashMap<_, _> = self
+            .agent
             .view()
             .targets()
             .into_iter()
-            .find(|t| t.node == self.node && t.address.ip().is_loopback())
+            .filter(|t| t.address.ip().is_loopback())
+            .map(|t| (t.node.clone(), t))
+            .collect();
+        self.owners
+            .iter()
+            .filter_map(|owner| live.remove(&owner.node).map(|target| (owner, target)))
+            .collect()
     }
     pub fn available(&self) -> bool {
-        self.target().is_some()
+        !self.candidates().is_empty()
     }
-    async fn connection(&self, target: &Target) -> Result<Arc<TransportClient>> {
-        let mut slot = self.connection.lock().await;
+    pub fn eligible_count(&self) -> usize {
+        self.candidates().len()
+    }
+    async fn connection(&self, owner: &Owner, target: &Target) -> Result<Arc<TransportClient>> {
+        let mut slot = owner.connection.lock().await;
         if let Some((current, c)) = slot.as_ref() {
-            if current == target {
+            if current == target && c.is_connected().await {
                 return Ok(c.clone());
             }
         }
@@ -237,7 +325,7 @@ impl Opener {
         }
         let tcp = TcpClientConfig::new(&target.address.to_string())?
             .ca_cert_pem(&self.ca)
-            .server_name(&self.name)
+            .server_name(&owner.name)
             .client_identity_pem(&self.cert, &self.key)
             .connect_timeout(TIMEOUT);
         let mut c = TransportClientBuilder::new().protocol(tcp).build().await?;
@@ -251,8 +339,43 @@ impl Opener {
         ids: SessionIds,
         input: NewSession,
         trace: Uuid,
-    ) -> Result<(String, i64)> {
-        let target = self.target().context("no eligible File owner")?;
+    ) -> Result<(String, i64, String, Option<String>)> {
+        // Only connection failures BEFORE sending can select another owner.
+        let mut candidates = self.candidates();
+        let n = candidates.len();
+        ensure!(n > 0, "no eligible File owner");
+        candidates.rotate_left(self.next.fetch_add(1, Ordering::Relaxed) % n);
+        // Concurrent requests change counters while sorting. Snapshot each
+        // key once to keep comparison transitive and ties in rotation order.
+        candidates.sort_by_cached_key(|(owner, _)| owner.inflight.load(Ordering::Relaxed));
+        let mut selected = None;
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        for (index, (owner, target)) in candidates.into_iter().enumerate() {
+            // Leave time for another owner if a TLS handshake stalls.
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let until = if index + 1 < n {
+                now + (deadline - now) / 2
+            } else {
+                deadline
+            };
+            if !self.agent.view().permits(&target) {
+                continue;
+            }
+            owner.inflight.fetch_add(1, Ordering::Relaxed);
+            let admission = Admission(owner);
+            if let Ok(Ok(c)) = tokio::time::timeout_at(until, self.connection(owner, &target)).await
+            {
+                if self.agent.view().permits(&target) {
+                    selected = Some((admission, target, c));
+                    break;
+                }
+            }
+        }
+        let (admission, target, mut c) = selected.context("no reachable File owner")?;
+        let owner = admission.0;
         let token = format!("{}.{}", ids.upload_id, ids.secret);
         let id = hex::decode(&ids.upload_id)?;
         let wire = Open {
@@ -264,8 +387,10 @@ impl Opener {
             input,
         }
         .encode()?;
-        for _ in 0..2 {
-            let c = tokio::time::timeout(TIMEOUT, self.connection(&target)).await??;
+        for attempt in 0..2 {
+            if attempt == 1 {
+                c = tokio::time::timeout(TIMEOUT, self.connection(owner, &target)).await??;
+            }
             ensure!(self.agent.view().permits(&target), "File owner expired");
             let opts = RequestOptions::new()
                 .ext_header(trace_header::encode(HEADER, trace)?)
@@ -279,9 +404,9 @@ impl Opener {
                 );
                 let expires = i64::from_be_bytes(reply[16..].try_into()?);
                 ensure!(expires > 0, "invalid upload expiry");
-                return Ok((token, expires));
+                return Ok((token, expires, owner.node.clone(), owner.upload_url.clone()));
             }
-            let mut slot = self.connection.lock().await;
+            let mut slot = owner.connection.lock().await;
             if slot.as_ref().is_some_and(|(_, old)| Arc::ptr_eq(old, &c)) {
                 slot.take();
                 drop(slot);
@@ -289,5 +414,47 @@ impl Opener {
             }
         }
         anyhow::bail!("File open outcome unknown")
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    fn endpoint(node: &str, url: &str) -> Endpoint {
+        Endpoint {
+            node: node.into(),
+            server_name: "control.internal".into(),
+            upload_url: url.into(),
+        }
+    }
+    #[test]
+    fn public_endpoints_are_unambiguous_and_never_contain_credentials() {
+        let url = "https://one.test/api/app/files";
+        for bad in [
+            "http://one.test/files",
+            "https://user:pass@one.test/files",
+            "https://one.test/files?secret=x",
+            "https://one.test/files#extra",
+            "https://one.test/other",
+        ] {
+            assert!(owners(None, None, vec![endpoint("one", bad)]).is_err());
+        }
+        for other in [
+            endpoint("one", "https://two.test/files"),
+            endpoint("two", "https://ONE.test:443/api/app/files/"),
+        ] {
+            assert!(owners(None, None, vec![endpoint("one", url), other]).is_err());
+        }
+        assert!(owners(
+            Some("old".into()),
+            Some("localhost".into()),
+            vec![endpoint("new", url)]
+        )
+        .is_err());
+        assert!(owners(None, None, vec![]).is_err());
+        assert_eq!(
+            owners(Some("old".into()), Some("localhost".into()), vec![]).unwrap()[0].upload_url,
+            None
+        );
     }
 }

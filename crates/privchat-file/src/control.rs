@@ -61,7 +61,7 @@ fn create(root: &Path, cmd: Open, digest: [u8; 32]) -> Result<Vec<u8>> {
             fd.write_all(&digest)?;
             fd.sync_all()?;
             fs::File::open(&claims)?.sync_all()?;
-            ChunkedSession::create_with_ids(root, cmd.ids, cmd.input)?.2
+            ChunkedSession::create_for_owner(root, cmd.ids, cmd.input, Some(cmd.node))?.2
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             ensure!(fs::read(&marker)? == digest, "conflicting retry");
@@ -69,7 +69,8 @@ fn create(root: &Path, cmd: Open, digest: [u8; 32]) -> Result<Vec<u8>> {
             let existing = ChunkedSession::open(root, &token)
                 .map_err(|_| anyhow::anyhow!("session unavailable"))?;
             ensure!(
-                existing.manifest().reserved_file_id == cmd.input.reserved_file_id,
+                existing.manifest().reserved_file_id == cmd.input.reserved_file_id
+                    && existing.manifest().file_node.as_deref() == Some(cmd.node.as_str()),
                 "wrong reservation"
             );
             existing.manifest().expires_at

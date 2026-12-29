@@ -222,7 +222,7 @@ pub async fn issue_chunked_upload_token(
     // metadata 写会话 id、声明逐片 SHA256）→ 🔴 立即落盘恢复锚点 → 再写 manifest
     // （含全部冻结字段，含 `storage_source_id`）。不变式：MPU 存在 ⇒ 锚点在或
     // manifest 可读；任何一步失败都不吞掉清理失败，错误带可恢复引用。
-    let (session, token, expires_at) = if transport == TRANSPORT_S3_MULTIPART_V1 {
+    let (session, token, expires_at, owner_url) = if transport == TRANSPORT_S3_MULTIPART_V1 {
         let wiring = s3_wiring.ok_or_else(|| {
             RpcError::internal("S3 直传门禁状态不一致：选中了 transport 但接线缺失".to_string())
         })?;
@@ -304,13 +304,13 @@ pub async fn issue_chunked_upload_token(
             },
         );
         match created {
-            Ok(triple) => {
+            Ok((session, token, expiry)) => {
                 // manifest 可读 ⇒ 锚点使命结束；删失败只告警，锚点 GC 会收（看到
                 // manifest 健在即删）。
                 if let Err(e) = remove_s3_anchor(&session_root, &upload_id) {
                     tracing::warn!("S3 签发成功但删除恢复锚点失败（扫描器会收掉）: {e}");
                 }
-                triple
+                (session, token, expiry, None)
             }
             Err(e) => {
                 // 🔴 §2.2：S3 调用成功但 manifest 写失败 → 先 AbortMultipartUpload。
@@ -393,7 +393,7 @@ pub async fn issue_chunked_upload_token(
         already_exists: false,
         claim_token: None,
         upload_token: Some(token),
-        upload_url: Some(upload_url),
+        upload_url: Some(owner_url.unwrap_or(upload_url)),
         base_unit: Some(BASE_UNIT),
         expires_at: Some(expires_at),
         transport: declared_transports.then_some(transport),

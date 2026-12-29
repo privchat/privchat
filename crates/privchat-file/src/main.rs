@@ -33,6 +33,7 @@ struct Config {
 
 #[derive(Clone)]
 struct Service {
+    node: String,
     root: PathBuf,
     lease: View,
     permits: Arc<Semaphore>,
@@ -88,7 +89,14 @@ impl Service {
         })
         .await
         .map_err(|_| Error::storage())??;
-        if !self.lease.locally_ready() {
+        // Shared staging visibility never implies permission to take over.
+        if session
+            .manifest()
+            .file_node
+            .as_ref()
+            .is_some_and(|owner| owner != &self.node)
+            || !self.lease.locally_ready()
+        {
             return Err(Error::unavailable());
         }
         Ok(session)
@@ -178,6 +186,7 @@ async fn main() -> Result<()> {
     };
     let lease = agent.view();
     let service = Service {
+        node: node.clone(),
         root: root.clone(),
         lease: lease.clone(),
         permits: Arc::new(Semaphore::new(cfg.max_inflight)),

@@ -581,6 +581,9 @@ async fn put_chunk(
     body: axum::body::Bytes,
 ) -> ApiResult<ChunkResponse> {
     let session = open_session(&state, &headers)?;
+    if session.manifest().file_node.is_some() && state.file_service.uses_proxy_owners() {
+        return Err(ServerError::ServiceUnavailable("Upload belongs to a File node".into()));
+    }
     privchat_file::proxy::put(&session, &headers, q.offset, body).await
         .map(ApiEnvelope::ok).map_err(proxy_error)
 }
@@ -725,6 +728,9 @@ async fn upload_status(
     headers: axum::http::HeaderMap,
 ) -> ApiResult<ChunkedStatusResponse> {
     let session = open_session(&state, &headers)?;
+    if session.manifest().file_node.is_some() && state.file_service.uses_proxy_owners() {
+        return Err(ServerError::ServiceUnavailable("Upload belongs to a File node".into()));
+    }
     // 按 manifest.transport 分流（§8.3）：status 协议不变，客户端零改动。
     if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
         return super::upload_s3::s3_status(&state, &session).await;
