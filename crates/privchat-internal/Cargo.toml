@@ -13,5 +13,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing-appender = "0.2"
 
+privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef", optional = true }
+flatbuffers = { version = "=25.12.19", optional = true }
+sha2 = { version = "0.10", optional = true }
+hmac = { version = "0.12", optional = true }
+
 [features]
+msg-ingress = ["dep:privchat-protocol", "dep:flatbuffers", "dep:hmac", "dep:sha2"]
 link = ["dep:msgtrans"]

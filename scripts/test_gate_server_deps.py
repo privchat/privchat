@@ -14,6 +14,7 @@ class ServerDeps(unittest.TestCase):
 set -eu
 [[ $1 == tree ]] || exit 2
 while [[ $1 != -p ]]; do shift; done
+if [[ $2 == privchat-internal && " $* " != *" --all-features "* ]]; then exit 9; fi
 echo "$2 v0.1.0"
 if [[ $2 == "$PACKAGE" ]]; then
     if [[ $DEP == unavailable ]]; then exit 7; fi
@@ -38,7 +39,8 @@ fi
 
     def test_role_boundaries(self):
         for package, dep in (("privchat-file", "sqlx-postgres"), ("privchat-logic", "raft"),
-                             ("privchat-gate", "privchat-logic"), ("privchat-core", "privchat")):
+                             ("privchat-gate", "privchat-logic"), ("privchat-gate", "privchat-protocol"),
+                             ("privchat-gate", "flatbuffers"), ("privchat-internal", "sqlx"), ("privchat-core", "privchat")):
             with self.subTest(package=package, dep=dep):
                 self.assertIn("forbidden role dependency", self.run_tree(dep, package).stderr)
         self.assertEqual(self.run_tree("sqlx-postgres", "privchat-logic").returncode, 0)

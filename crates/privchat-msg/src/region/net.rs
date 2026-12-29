@@ -539,7 +539,7 @@ pub async fn serve(
     budget: Arc<Limits>,
     failures: Sender<(usize, u64)>,
     gates: &std::collections::HashMap<String, String>,
-) -> Result<(BTreeMap<u64, Links>, privchat::regional::ingress_peer::PeerKeys)> {
+) -> Result<(BTreeMap<u64, Links>, privchat_internal::ingress_peer::PeerKeys)> {
     let keys: BTreeMap<String, String> =
         serde_json::from_str(&std::env::var("PRIVCHAT_RAFT_KEYS")?)
             .context("invalid Raft credentials")?;
@@ -552,7 +552,7 @@ pub async fn serve(
                 == keys.len(),
         "require distinct peer credentials"
     );
-    let mut ingress_keys = privchat::regional::ingress_peer::PeerKeys::new();
+    let mut ingress_keys = privchat_internal::ingress_peer::PeerKeys::new();
     let mut headers = BTreeMap::new();
     for peer in &c.peers {
         let key = keys
@@ -561,7 +561,7 @@ pub async fn serve(
         ensure!((32..=128).contains(&key.len()), "invalid voter key size");
         ensure!(!gates.values().any(|gate| gate == key), "Gate and voter keys must be distinct");
         if peer.routed {
-            ingress_keys.insert(peer.id, privchat::regional::ingress_peer::PeerKey::derive(
+            ingress_keys.insert(peer.id, privchat_internal::ingress_peer::PeerKey::derive(
                 &c.identity(), peer.id, key.as_bytes(),
             )?);
         }

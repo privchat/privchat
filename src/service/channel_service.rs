@@ -626,30 +626,9 @@ impl ChannelService {
         role: MemberRole,
         now_ms: i64,
     ) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_group_members (
-                group_id, user_id, role, joined_at, nickname, left_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, NULL, NULL, $4)
-            ON CONFLICT (group_id, user_id) DO UPDATE SET
-                role = EXCLUDED.role,
-                joined_at = CASE
-                    WHEN privchat_group_members.left_at IS NOT NULL THEN EXCLUDED.joined_at
-                    ELSE privchat_group_members.joined_at
-                END,
-                left_at = NULL,
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(group_id as i64)
-        .bind(user_id as i64)
-        .bind(role.to_i16())
-        .bind(now_ms)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("插入/复活群成员失败: {}", e)))?;
-        Ok(())
+        privchat_logic::membership::upsert_one_member_in_tx(tx, group_id, user_id, role, now_ms)
+            .await
+            .map_err(|e| ServerError::Database(e.to_string()))
     }
 
     /// 标记一个活跃成员为已离开（left_at = now）。如果该成员已不活跃则什么都不做。
@@ -660,41 +639,9 @@ impl ChannelService {
         user_id: u64,
         now_ms: i64,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            r#"
-            UPDATE privchat_group_members
-            SET left_at = $3, updated_at = $3
-            WHERE group_id = $1 AND user_id = $2 AND left_at IS NULL
-            "#,
-        )
-        .bind(group_id as i64)
-        .bind(user_id as i64)
-        .bind(now_ms)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("标记群成员离开失败: {}", e)))?;
-
-        // 在同一个事务里关闭成员区间（READ_STATUS_SPEC §6.5.3）。
-        //
-        // group_members.left_at 会在重新入群时被清空，留不住多次进出的历史；而
-        // 「这条消息发出时你在不在群里」需要历史。区间按 pts 记，与消息同一把尺子。
-        if result.rows_affected() > 0 {
-            sqlx::query(
-                r#"
-                UPDATE privchat_channel_membership_interval
-                SET left_pts = COALESCE(
-                    (SELECT current_pts FROM privchat_channel_pts WHERE channel_id = $1), 0
-                )
-                WHERE channel_id = $1 AND user_id = $2 AND left_pts IS NULL
-                "#,
-            )
-            .bind(group_id as i64)
-            .bind(user_id as i64)
-            .execute(&mut **tx)
+        privchat_logic::membership::mark_one_member_left_in_tx(tx, group_id, user_id, now_ms)
             .await
-            .map_err(|e| ServerError::Database(format!("关闭成员区间失败: {}", e)))?;
-        }
-        Ok(result.rows_affected() > 0)
+            .map_err(|e| ServerError::Database(e.to_string()))
     }
 
     /// 把 `privchat_groups.member_count` 重新刷成 `group_members WHERE left_at IS NULL` 的真实数量。

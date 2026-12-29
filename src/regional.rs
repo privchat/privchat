@@ -8,7 +8,7 @@ pub(crate) mod device;
 pub(crate) mod delivery;
 pub mod direct;
 pub mod ingress;
-pub mod ingress_peer;
+pub use privchat_internal::ingress_peer;
 pub(crate) mod login;
 pub(crate) mod membership;
 pub(crate) mod profile;

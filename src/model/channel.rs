@@ -181,45 +181,7 @@ impl ChannelStatus {
 // 成员角色和权限
 // ============================================================================
 
-/// 会话成员角色（简化版，参考微信）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[repr(u8)]
-pub enum MemberRole {
-    /// 群主（仅群聊）
-    Owner = 0,
-    /// 管理员
-    Admin = 1,
-    /// 普通成员
-    #[default]
-    Member = 2,
-}
-
-impl MemberRole {
-    /// 从 i16 转换
-    pub fn from_i16(value: i16) -> Self {
-        match value {
-            0 => MemberRole::Owner,
-            1 => MemberRole::Admin,
-            2 => MemberRole::Member,
-            _ => MemberRole::Member,
-        }
-    }
-
-    /// 转换为 i16（**DB 表示**：Direct=0, Group=1, Room=2）
-    pub fn to_i16(self) -> i16 {
-        self as i16
-    }
-
-    /// 转换为**线上（wire）表示**：Direct=1, Group=2, Room=3。
-    ///
-    /// DB 与 wire 的编号差 1，两者绝不能混用：把 DB 值当 wire 传下去时，
-    /// Group(DB 1) 会被读成 Direct(wire 1)、Room(DB 2) 会被读成 Group(wire 2)，
-    /// `message_repo` 的 channel-type 校验随即拒写（sync commit 静默失败，
-    /// 客户端收不到 revoke/reaction 更新）。任何需要 wire 值的地方都走这里。
-    pub fn to_wire_u8(self) -> u8 {
-        (self.to_i16() as u8) + 1
-    }
-}
+pub use privchat_logic::membership::{MemberRole, can_moderate_mute};
 
 /// 会话成员权限（完整版，预留未来功能）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,33 +313,6 @@ pub struct ChannelMember {
     pub last_read_pts: u64,
 }
 
-/// 禁言/解禁的操作权限矩阵（MEMBER_MUTE 规则，对标 QQ/TG 群管理）：
-/// 群主可操作任何非群主成员；管理员只能操作普通成员；普通成员不能操作任何人；
-/// 不能操作自己；不能操作群主。Ok(()) = 允许，Err(文案) = 拒绝原因。
-pub fn can_moderate_mute(
-    operator_id: u64,
-    target_id: u64,
-    operator_role: MemberRole,
-    target_role: MemberRole,
-) -> std::result::Result<(), &'static str> {
-    if operator_id == target_id {
-        return Err("不能对自己执行禁言操作");
-    }
-    if matches!(target_role, MemberRole::Owner) {
-        return Err("不能对群主执行禁言操作");
-    }
-    match operator_role {
-        MemberRole::Owner => Ok(()),
-        MemberRole::Admin => {
-            if matches!(target_role, MemberRole::Admin) {
-                Err("管理员不能对其他管理员执行禁言操作")
-            } else {
-                Ok(())
-            }
-        }
-        MemberRole::Member => Err("只有群主或管理员可以执行禁言操作"),
-    }
-}
 
 /// 禁言是否仍然生效（发送拦截的最终判定，MEMBER_MUTE 规则）：
 /// is_muted=false → 未禁言；mute_until=None → 永久（兼容旧缓存快照）；

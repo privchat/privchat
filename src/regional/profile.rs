@@ -50,26 +50,18 @@ impl GroupProfile {
         Ok(())
     }
     pub(super) async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-        let version: Option<i64> = sqlx::query_scalar(
-            "UPDATE privchat_groups g SET name=$2,description=$3,updated_at=$4,sync_version=$5
- WHERE g.group_id=$1 AND g.status=0 AND g.name=$6 AND g.description IS NOT DISTINCT FROM $7
- AND EXISTS (SELECT 1 FROM privchat_group_members m WHERE m.group_id=g.group_id
- AND m.user_id=$8 AND m.left_at IS NULL AND m.role IN (0,1)) RETURNING g.sync_version",
-        )
-        .bind(self.channel)
-        .bind(&self.name)
-        .bind(&self.description)
-        .bind(self.updated_at)
-        .bind(self.sync_version)
-        .bind(&self.previous_name)
-        .bind(&self.previous_description)
-        .bind(self.operator)
-        .fetch_optional(&mut **tx)
+        privchat_logic::profile::ProfileUpdate {
+            channel: self.channel,
+            operator: self.operator,
+            previous_name: self.previous_name.as_str(),
+            previous_description: self.previous_description.as_deref(),
+            name: self.name.as_str(),
+            description: self.description.as_deref(),
+            updated_at: self.updated_at,
+            sync_version: self.sync_version,
+        }
+        .persist(tx)
         .await?;
-        ensure!(
-            version == Some(self.sync_version),
-            "group profile predecessor or version mismatch"
-        );
         if let Some(Image::V1(event)) = self.notice.as_deref() {
             persist_event(event, tx).await?;
         }

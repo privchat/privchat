@@ -1,4 +1,9 @@
 //! The internal link is authenticated separately from end-user login.
+#[cfg(feature = "msg-ingress")]
+pub mod ingress;
+#[cfg(feature = "msg-ingress")]
+pub mod ingress_peer;
+
 use anyhow::{ensure, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};

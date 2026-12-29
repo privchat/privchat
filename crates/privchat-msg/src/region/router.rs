@@ -4,8 +4,8 @@
 pub(super) mod directory;
 use super::{Config, ServerConfig};
 use directory::{Directory, Leaders};
-use privchat::regional::ingress::{ingress_channel, Route, FROZEN};
-use privchat::regional::ingress_peer::PeerKey;
+use privchat_internal::ingress::{ingress_channel, Route, FROZEN};
+use privchat_internal::ingress_peer::PeerKey;
 use privchat_internal::{ForwardHeader, ROUTE_CHALLENGE};
 
 use anyhow::{ensure, Context, Result};
@@ -398,7 +398,7 @@ fn refusal(p: &Packet, gate: &str, generation: u64) -> Result<Bytes> {
         "foreign Gate frame"
     );
     if p.biz_type() == MessageType::SendMessageRequest as u8 {
-        return privchat::regional::ingress::refuse_unavailable_send(&origin.binding, p.payload());
+        return privchat_internal::ingress::refuse_unavailable_send(&origin.binding, p.payload());
     }
     if p.biz_type() != MessageType::RpcRequest as u8 {
         return Ok(Bytes::new());

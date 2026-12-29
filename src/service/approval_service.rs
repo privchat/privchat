@@ -15,8 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{Duration, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -26,39 +25,7 @@ use uuid::Uuid;
 use crate::error::{Result, ServerError};
 use crate::model::channel::{ChannelId, UserId};
 
-/// 加群请求状态
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum JoinRequestStatus {
-    Pending = 0,  // 待审批
-    Approved = 1, // 已同意
-    Rejected = 2, // 已拒绝
-    Expired = 3,  // 已过期
-}
-
-/// 加群方式
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum JoinMethod {
-    /// 成员邀请
-    MemberInvite { inviter_id: String },
-    /// 二维码
-    QRCode { qr_code_id: String },
-}
-
-/// 加群请求
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinRequest {
-    pub request_id: String,
-    pub group_id: ChannelId,
-    pub user_id: UserId,
-    pub method: JoinMethod,
-    pub status: JoinRequestStatus,
-    pub message: Option<String>, // 申请消息
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub handler_id: Option<UserId>,    // 处理人ID
-    pub reject_reason: Option<String>, // 拒绝原因
-}
+pub use privchat_logic::application::{JoinMethod, JoinRequest, JoinRequestStatus};
 
 /// 加群审批服务
 ///

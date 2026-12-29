@@ -24,7 +24,7 @@ impl Ingress {
         cfg: &super::ServerConfig,
         keys: &HashMap<String, String>,
         leaders: super::router::directory::Leaders,
-        ingress_keys: &privchat::regional::ingress_peer::PeerKeys,
+        ingress_keys: &privchat_internal::ingress_peer::PeerKeys,
     ) -> Result<Self> {
         let (owner, rx) = watch::channel((0, 0));
         let mut tasks = JoinSet::new();

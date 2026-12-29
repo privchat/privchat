@@ -7,7 +7,7 @@ manifest format is required.
 
 | Owner | Current responsibility |
 | --- | --- |
-| Core and Internal | Session binding, Gate source codes, timeline payloads and projection interfaces |
+| Core and Internal | Session binding, Gate source codes, Msg route frames and registration proofs, timeline payloads and projection interfaces |
 | File | Upload sessions, locks, manifests, numbered parts, S3 direct transport, object probes and cleanup |
 | Logic | PostgreSQL pool, instance lock, migration runner, fenced sequence repair, projection cursor and partition directory writes |
 | Msg | Regional election, native WAL, state machine, batch selection, handoff validation, commit proof and readiness |
@@ -29,8 +29,9 @@ attempt checks the durable cursor before publishing progress.
 
 SQLx is a test-only direct dependency of Msg. The root server still links SQLx
 and dispatches images through the embedded Logic adapter. Msg still depends
-on that root server. Group membership, approval and group profile changes
-still use root-server projection code.
+on that root server. Logic projects membership, approvals and group
+profiles. The root server still assembles a profile edit and its timeline
+notice in one transaction.
 This extraction does not extend which domain writes enter Raft.
 
 ## Ordered identity and channel changes
@@ -50,6 +51,22 @@ canonical pair before allocating an ID. Group creation freezes the initial
 members, versions and QR key before submission. The adapters still own the
 transaction lifetime for these previews. Persisted image types from Logic
 are temporarily re-exported through the root crate.
+
+## Group changes and Msg ingress
+
+Membership mutations use the same Logic implementation for rollback-only
+planning and replay. Approval checks the moderator and compares the pending
+request deadline with the recorded decision timestamp. Replay also checks
+the inviter's active role and current invitation policy. A predecessor
+mismatch aborts the projection transaction without advancing its cursor.
+Standalone and regional writes share the member upsert and interval-close
+operations. The root adapter retains the regional ordering guard.
+
+The optional Internal feature `msg-ingress` owns PMR1 frames, verified
+channel hints, pre-dispatch refusals and peer proofs. Msg imports these
+contracts directly. The root server re-exports them for existing callers
+and owns the route wait budget. Gate builds without that feature. The
+dependency check includes all Internal features and checks Gate separately.
 
 ## Timeline ownership
 
@@ -128,3 +145,12 @@ three voters and [213, 9] on five. In a separate three-voter interruption
 test both Gates restarted and registered while their sole seed was down.
 These local runs check correctness only. They do not establish capacity
 or replace a fresh 24-hour run.
+
+After the group and ingress extraction, 849 tests passed with 30 ignored.
+Eight regional tests and two Msg projector tests from the ignored set
+passed separately against disposable PostgreSQL. Five dependency guard
+tests passed. A local three-voter Debug run through routed ingress moved
+partition 3625 from group 1 to 0 and back. Ingress observed epochs 1 and 2.
+The stale plan was rejected. Cold restart preserved the mapping, counts,
+timestamps and PTS heads, with identical applied prefixes [95, 746].
+Startup refused a missing directory. This is a functional test only.

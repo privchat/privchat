@@ -9,10 +9,7 @@ use std::sync::{
     Arc, Mutex, Weak,
 };
 
-pub(super) enum Target {
-    Member { user: i64, until: i64 },
-    Group,
-}
+use privchat_logic::membership::Target;
 
 enum Audience {
     Member { user: i64, until: i64 },

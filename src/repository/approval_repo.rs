@@ -125,11 +125,9 @@ impl ApprovalRepository {
             .bind(req.group_id as i64).bind(req.user_id as i64).fetch_optional(self.pool.as_ref()).await.map_err(regional::failure)? {
             let existing=JoinRequest::from(row);
             if existing.expires_at.is_none_or(|end|end>=now) { return Ok(existing); }
-            Application::Expire{ request:existing.request_id, at:now }
-                .commit(&self.pool,req.group_id,req.user_id).await.map_err(regional::failure)?;
+            regional::application::commit(Application::Expire{ request:existing.request_id, at:now }, &self.pool,req.group_id,req.user_id).await.map_err(regional::failure)?;
         }
-        Application::Create(Box::new(req.clone()))
-            .commit(&self.pool, req.group_id, req.user_id)
+        regional::application::commit(Application::Create(Box::new(req.clone())), &self.pool, req.group_id, req.user_id)
             .await
             .map_err(regional::failure)?;
         Ok(req.clone())
@@ -266,8 +264,7 @@ impl ApprovalRepository {
                     ))
                 }
             };
-            command
-                .commit(&self.pool, current.group_id, current.user_id)
+            regional::application::commit(command, &self.pool, current.group_id, current.user_id)
                 .await
                 .map_err(regional::failure)?;
             return Ok(true);

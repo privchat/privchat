@@ -1,14 +1,14 @@
 //! Proof of Msg ingress authority, separate from the forwarded Gate identity.
 use anyhow::{ensure, Result};
 use hmac::{Hmac, Mac};
-use privchat_internal::{Registration, RoutedHop, ROUTE_FORMAT};
+use crate::{Registration, RoutedHop, ROUTE_FORMAT};
 use sha2::Sha256;
 use std::collections::HashMap;
 
 pub type PeerKeys = HashMap<u64, PeerKey>;
 
 /// A challenged connection cannot fall back to direct Gate registration.
-pub(crate) fn verify_role(
+pub fn verify_role(
     peers: &PeerKeys,
     challenge: Option<[u8; 32]>,
     registration: &Registration,

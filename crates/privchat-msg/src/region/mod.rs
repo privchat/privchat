@@ -551,7 +551,7 @@ struct Client {
 }
 #[async_trait::async_trait]
 impl Authority for Client {
-    fn ingress_route(&self, channel: u64) -> Option<regional::ingress::Route> {
+    fn ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
         let (group, epoch) = if self.persisted.len() == 1 {
             (0, 0)
         } else {
@@ -562,7 +562,7 @@ impl Authority for Client {
         (current.leader != 0 && current.term != 0).then_some(current)
     }
 
-    async fn wait_ingress_route(&self, channel: u64) -> Option<regional::ingress::Route> {
+    async fn wait_ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
         if self.persisted.len() == 1 {
             return self.ingress_route(channel);
         }
