@@ -165,6 +165,24 @@ tests:
         values: '128 129x6 128x5'
       - series: 'privchat_raft_hot_page_limit_bytes{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
         values: '128x13'
+      # Group 2 has only slow background deliveries. Group 3 has
+      # slow regular proposals masked by a fast delivery stream.
+      - series: 'privchat_raft_proposal_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="2"}'
+        values: '0+200x13'
+      - series: 'privchat_raft_proposal_slow_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="2"}'
+        values: '0+80x13'
+      - series: 'privchat_raft_proposal_regular_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="2"}'
+        values: '0+100x13'
+      - series: 'privchat_raft_proposal_regular_slow_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="2"}'
+        values: '0x13'
+      - series: 'privchat_raft_proposal_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="3"}'
+        values: '0+200x13'
+      - series: 'privchat_raft_proposal_slow_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="3"}'
+        values: '0+5x7 35x5'
+      - series: 'privchat_raft_proposal_regular_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="3"}'
+        values: '0+100x13'
+      - series: 'privchat_raft_proposal_regular_slow_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="3"}'
+        values: '0+5x7 35x5'
       # Every request is slow, but traffic is below the minimum.
       - series: 'privchat_raft_proposal_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
         values: '0+1x13'
@@ -211,6 +229,8 @@ tests:
         exp_alerts:
           - exp_labels: {job: privchat-raft, instance: a, cluster: c, region: r, node: '1', group: '0', severity: warning}
             exp_annotations: {summary: 'Check proposal latency on voter 1 group 0'}
+          - exp_labels: {job: privchat-raft, instance: a, cluster: c, region: r, node: '1', group: '3', severity: warning}
+            exp_annotations: {summary: 'Check proposal latency on voter 1 group 3'}
       - eval_time: 180s
         alertname: PrivChatRaftHotPageBudgetExceeded
         exp_alerts: []

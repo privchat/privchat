@@ -393,7 +393,7 @@ PostgreSQL 是唯一业务数据库。每个选民为每个 Raft 组独占一份
 
 下列规则按节点和组判断，沿用 15 秒采集周期和 45 秒样本新鲜度检查。两个计数器预警均要求最近一分钟内相应的每条序列至少有四个样本。Prometheus 通过 `increase` 估算窗口增量。以下阈值供初次部署使用，应结合实际流量和故障演练调整。
 
-慢提案告警沿用 `privchat_raft_proposal_*` 总量。排查时按同一节点和组对照 `privchat_raft_proposal_regular_*` 与 `privchat_raft_proposal_delivery_*`。后者仅统计多组模式走独立队列的投递回执，等待时间包含为合并刷盘而主动等待的时间。普通队列还包括批量提交、控制写入和单组模式的回执。批量提交按一次等待计数。两个队列的 `slow_total` 和 `completed_total` 分别相加得到总量，`max_microseconds` 取两者最大值。不要把总量与分项再次相加，也不能用该等待时间代替客户端发送延迟。
+慢提案告警与 Grafana 慢提案比例优先使用普通队列计数，避免独立回执队列的等待扭曲比例。未发布普通队列计数的旧版节点按同组 `privchat_raft_proposal_*` 总量计算。排查时按同一节点和组对照 `privchat_raft_proposal_regular_*` 与 `privchat_raft_proposal_delivery_*`。后者仅统计多组模式走独立队列的投递回执，等待时间包含为合并刷盘而主动等待的时间。普通队列还包括批量提交、控制写入和单组模式的回执。批量提交按一次等待计数。两个队列的 `slow_total` 和 `completed_total` 分别相加得到总量，`max_microseconds` 取两者最大值。不要把总量与分项再次相加，也不能用该等待时间代替客户端发送延迟。
 
 | 告警 | 默认条件 | 排查步骤 |
 |---|---|---|

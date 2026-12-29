@@ -574,7 +574,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "Slow proposal waits",
-      "description": "Share of completed waits lasting at least 100 ms over one minute, including failures and cancellations.",
+      "description": "Share of regular waits lasting at least 100 ms over one minute, including failures and cancellations. Older voters report all lanes.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -616,7 +616,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "(rate(privchat_raft_proposal_slow_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"}[1m]) / (rate(privchat_raft_proposal_completed_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"}[1m]) > 0)) and on(job,instance,cluster,region,node) privchat:raft_fresh",
+          "expr": "((rate(privchat_raft_proposal_regular_slow_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"}[1m]) / (rate(privchat_raft_proposal_regular_completed_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"}[1m]) > 0)) or ((rate(privchat_raft_proposal_slow_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"}[1m]) / (rate(privchat_raft_proposal_completed_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"}[1m]) > 0)) unless privchat_raft_proposal_regular_completed_total{job=\"privchat-raft\",cluster=\"$cluster\",region=\"$region\"})) and on(job,instance,cluster,region,node) privchat:raft_fresh",
           "legendFormat": "voter {{node}} · group {{group}}",
           "range": true
         }

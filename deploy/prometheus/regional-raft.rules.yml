@@ -51,12 +51,27 @@ groups:
       - alert: PrivChatRaftSlowProposals
         expr: |
           (
-            increase(privchat_raft_proposal_slow_total{job="privchat-raft"}[1m])
-            / increase(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 0.05
+            (
+              (
+                increase(privchat_raft_proposal_regular_slow_total{job="privchat-raft"}[1m])
+                / increase(privchat_raft_proposal_regular_completed_total{job="privchat-raft"}[1m]) >= 0.05
+              )
+              and (increase(privchat_raft_proposal_regular_completed_total{job="privchat-raft"}[1m]) >= 100)
+              and (count_over_time(privchat_raft_proposal_regular_completed_total{job="privchat-raft"}[1m]) >= 4)
+              and (count_over_time(privchat_raft_proposal_regular_slow_total{job="privchat-raft"}[1m]) >= 4)
+            )
+            or
+            (
+              (
+                increase(privchat_raft_proposal_slow_total{job="privchat-raft"}[1m])
+                / increase(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 0.05
+              )
+              and (increase(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 100)
+              and (count_over_time(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 4)
+              and (count_over_time(privchat_raft_proposal_slow_total{job="privchat-raft"}[1m]) >= 4)
+              unless privchat_raft_proposal_regular_completed_total{job="privchat-raft"}
+            )
           )
-          and (increase(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 100)
-          and (count_over_time(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 4)
-          and (count_over_time(privchat_raft_proposal_slow_total{job="privchat-raft"}[1m]) >= 4)
           and on(job, instance, cluster, region, node) privchat:raft_fresh
         for: 1m
         labels: {severity: warning}

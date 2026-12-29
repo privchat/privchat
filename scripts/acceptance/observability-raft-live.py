@@ -36,7 +36,8 @@ def expose(role, failed):
     pressure = int(failed and role == "2")
     timestamp = int(time.time()) - (120 if stale else 0)
     tick = int(time.monotonic())
-    values = dict(proposal_completed_total=10*tick, proposal_slow_total=tick*pressure,
+    values = dict(proposal_completed_total=30*tick, proposal_slow_total=tick*pressure,
+                  proposal_regular_completed_total=10*tick, proposal_regular_slow_total=tick*pressure,
                   headroom_rejections_total=tick*pressure,
                   hot_page_retained_bytes=1024+pressure, hot_page_limit_bytes=1024,
                   leader_id=int(not failed or stale), pending_entries=4*pressure,

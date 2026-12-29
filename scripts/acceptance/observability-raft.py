@@ -32,7 +32,8 @@ def main():
         sample("privchat_raft_"+name, group, str(value)+"x8")
     sample("privchat_raft_transport_refusals_total", group+',direction="send"', "0+15x8")
     sample("privchat_raft_transport_available_bytes", voter+',direction="send",lane="log"', "512x8")
-    for key, delta in dict(proposal_completed_total=300, proposal_slow_total=30,
+    for key, delta in dict(proposal_completed_total=300, proposal_slow_total=90,
+                           proposal_regular_completed_total=100, proposal_regular_slow_total=10,
                            headroom_rejections_total=15, hot_page_pinned_bypasses_total=45).items():
         sample("privchat_raft_"+key, group, f"0+{delta}x8")
     expected = {1: 12, 2: 0, 3: 1, 4: 2, 5: 5, 6: 8, 7: 1024, 8: .25, 9: 1, 10: 512,
