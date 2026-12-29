@@ -256,7 +256,7 @@ impl Client {
         &self,
         channel: u64,
         after: u64,
-    ) -> Result<Option<regional::DifferenceTail>> {
+    ) -> Result<Option<authority::DifferenceTail>> {
         let positions = self.read_positions().await?;
         let route = self.read_route(channel_partition(channel)).await?;
         let (group, epoch) = if positions.len() == 1 {
@@ -290,7 +290,7 @@ impl Client {
                     cache
                         .load(key, || journal(path, channel, epoch, from, end, after))
                         .map(|page| {
-                            page.map(|(target, commits)| regional::DifferenceTail {
+                            page.map(|(target, commits)| authority::DifferenceTail {
                                 target,
                                 commits,
                                 reservation: permit,
@@ -334,7 +334,7 @@ impl Client {
         &self,
         channel: u64,
         sender: u64,
-    ) -> Result<(regional::SubmitRead, Option<(i64, i64)>)> {
+    ) -> Result<(authority::SubmitRead, Option<(i64, i64)>)> {
         // Concurrent appends can advance the log between ReadIndex and
         // the final pin check. Refresh every group, route and policy floor
         // under the original six-second RPC deadline. No write is retried.
@@ -363,7 +363,7 @@ impl Client {
                 ranges.push((g, from, p.index));
             }
             if safe && ranges.is_empty() {
-                return Ok((regional::SubmitRead::Projected, None));
+                return Ok((authority::SubmitRead::Projected, None));
             }
             if safe {
                 if let Ok(permit) = self.journal_slot().await {
@@ -421,7 +421,7 @@ impl Client {
                     if let Ok(Ok(Ok((receipts, prefix)))) = checked {
                         if channel == 0 {
                             return Ok((
-                                regional::SubmitRead::CatchingUp {
+                                authority::SubmitRead::CatchingUp {
                                     sender,
                                     receipts,
                                     indexes: positions.iter().map(|p| p.index).collect(),
@@ -429,7 +429,7 @@ impl Client {
                                 None,
                             ));
                         }
-                        return Ok((regional::SubmitRead::Tail(receipts), prefix));
+                        return Ok((authority::SubmitRead::Tail(receipts), prefix));
                     }
                 }
             }
@@ -437,7 +437,7 @@ impl Client {
         };
         self.wait_projection(positions.into_iter().map(|p| p.index).collect())
             .await?;
-        Ok((regional::SubmitRead::Projected, None))
+        Ok((authority::SubmitRead::Projected, None))
     }
 }
 
@@ -448,7 +448,7 @@ fn independent_suffix(
     (channel, owner, epoch): (u64, bool, i64),
     sender: u64,
     bytes: &mut usize,
-    receipts: &mut Vec<regional::PendingReceipt>,
+    receipts: &mut Vec<authority::PendingReceipt>,
 ) -> Result<Option<(i64, i64)>> {
     let handle = disk::view(path)?;
     let tx = handle.read().unwrap();
@@ -527,7 +527,7 @@ fn independent_suffix(
                     && event.commit["server_timestamp"] == m["created_at"],
                 "inconsistent pending receipt"
             );
-            let receipt = regional::PendingReceipt {
+            let receipt = authority::PendingReceipt {
                 sender,
                 channel: other,
                 device: r["device_id"]
@@ -690,7 +690,7 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
     pub(in crate::region) fn entry(index: u64, pts: i64) -> Entry {
-        let image = regional::Image::V1(Box::new(regional::Event {
+        let image = regional::Image::V1(Box::new(privchat_internal::timeline::Event {
             commit: json!({"id":index,"channel_id":7,"pts":pts,"sender_id":1,"created_at":1,"server_msg_id":index,"canonical_event":"x"}),
             message: Some(json!({"channel_id":7,"pts":pts,"sender_id":1,"message_id":index})),
             registry: None,
@@ -799,7 +799,7 @@ pub(super) mod tests {
             let read = async {
                 if channel == 0 {
                     match client.submit_ingress(Some(sender)).await? {
-                        regional::SubmitRead::CatchingUp {
+                        authority::SubmitRead::CatchingUp {
                             sender: user,
                             indexes,
                             receipts,
@@ -900,7 +900,7 @@ pub(super) mod tests {
             tokio::join!(client.submit_ingress(Some(2)), answer)
         })
         .await?;
-        let regional::SubmitRead::CatchingUp {
+        let authority::SubmitRead::CatchingUp {
             indexes, receipts, ..
         } = result?
         else {
@@ -1265,7 +1265,7 @@ pub(super) mod tests {
                 index,
                 term: 1,
                 data: serde_json::to_vec(&regional::Image::Delivered(
-                    privchat::repository::MessageDeliveryReceiptRecord {
+                    privchat_internal::timeline::MessageDeliveryReceiptRecord {
                         server_message_id: message,
                         channel_id: 7,
                         sender_id: 1,

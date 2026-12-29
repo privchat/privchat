@@ -148,7 +148,7 @@ impl Node {
         for ticket in tickets {
             if let Some((tx, _)) = self.forward.pending.remove(&ticket) {
                 self.forward.refusals = self.forward.refusals.saturating_add(1);
-                let _ = tx.send(Err(regional::AdmissionRejected("shard pressure").into()));
+                let _ = tx.send(Err(authority::AdmissionRejected("shard pressure").into()));
             }
         }
         Ok(())
@@ -295,7 +295,7 @@ impl Node {
                 .queue_refusals
                 .saturating_add(pending.len() as u64);
             for (_, (tx, _)) in pending {
-                let _ = tx.send(Err(regional::AdmissionRejected("shard send queue").into()));
+                let _ = tx.send(Err(authority::AdmissionRejected("shard send queue").into()));
             }
             return Ok(());
         }

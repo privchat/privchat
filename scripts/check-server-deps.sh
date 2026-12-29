@@ -37,3 +37,13 @@ printf '%s\n' "$direct" | awk '
         failed = 1
     }
     END { if (failed) exit 1 }'
+
+# Audit the library's transitive graph separately from its default binary.
+kernel=$(cargo "${flags[@]}" -p privchat-msg --no-default-features --edges normal,build --prefix none --format '{p}')
+printf '%s\n' "$kernel" | awk '
+    $1 == "privchat-msg" { found = 1 }
+    $1 ~ /^(privchat|privchat-logic|privchat-file|privchat-gate|sqlx|sqlx-postgres|tokio-postgres|postgres|redis)$/ {
+        print "privchat-msg: forbidden kernel dependency " $1 > "/dev/stderr"
+        failed = 1
+    }
+    END { if (!found || failed) exit 1 }'

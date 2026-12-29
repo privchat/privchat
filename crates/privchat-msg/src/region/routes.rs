@@ -108,7 +108,7 @@ async fn route_guard(
 ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<Route>>> {
     Ok(timeout(limit, lock.read())
         .await
-        .map_err(|_| regional::AdmissionRejected("partition frozen"))?)
+        .map_err(|_| authority::AdmissionRejected("partition frozen"))?)
 }
 
 // Keep every receiver and the route guard until the entire series resolves.
@@ -116,21 +116,21 @@ async fn route_guard(
 pub(super) async fn series_outcome(answers: Vec<oneshot::Receiver<Result<u64>>>) -> Result<()> {
     let results = futures::future::join_all(answers).await;
     if results.len() < 2 {
-        return Err(regional::ProposalUnconfirmed.into());
+        return Err(authority::ProposalUnconfirmed.into());
     }
     if results
         .iter()
-        .all(|r| matches!(r, Ok(Err(e)) if e.is::<regional::AdmissionRejected>()))
+        .all(|r| matches!(r, Ok(Err(e)) if e.is::<authority::AdmissionRejected>()))
     {
-        return Err(regional::AdmissionRejected("entire channel batch refused").into());
+        return Err(authority::AdmissionRejected("entire channel batch refused").into());
     }
     let mut last: Option<u64> = None;
     for result in results {
         let Ok(Ok(index)) = result else {
-            return Err(regional::ProposalUnconfirmed.into());
+            return Err(authority::ProposalUnconfirmed.into());
         };
         if index == 0 || last.is_some_and(|n| n.checked_add(1) != Some(index)) {
-            return Err(regional::ProposalUnconfirmed.into());
+            return Err(authority::ProposalUnconfirmed.into());
         }
         last = Some(index);
     }
@@ -202,7 +202,7 @@ impl Client {
         let permit = self
             .budget
             .reserve(group, data.len() + context.len())
-            .context(regional::AdmissionRejected("proposal budget"))?;
+            .context(authority::AdmissionRejected("proposal budget"))?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         // Bound waiters with the existing byte and slot reservations. Only
         // background work waits here. Keep the original end-to-end deadline.
@@ -210,7 +210,7 @@ impl Client {
             Some(
                 tokio::time::timeout_at(deadline, self.budget.receipts[group].acquire())
                     .await
-                    .context(regional::AdmissionRejected("receipt backlog"))??,
+                    .context(authority::AdmissionRejected("receipt backlog"))??,
             )
         } else {
             None
@@ -218,7 +218,7 @@ impl Client {
         let slot = self
             .calls
             .try_reserve()
-            .map_err(|_| regional::AdmissionRejected("proposal queue unavailable"))?;
+            .map_err(|_| authority::AdmissionRejected("proposal queue unavailable"))?;
         // Only the multi-group route for Image::Delivered sets delivery.
         // Its projection inserts a receipt and cannot affect authorization,
         // claims, PTS or ownership. Never exempt a generic/system write.
@@ -240,15 +240,15 @@ impl Client {
             .measure(async {
                 tokio::time::timeout_at(deadline, rx)
                     .await
-                    .context(regional::ProposalUnconfirmed)?
-                    .context(regional::ProposalUnconfirmed)?
+                    .context(authority::ProposalUnconfirmed)?
+                    .context(authority::ProposalUnconfirmed)?
             })
             .await;
         if !delivery
             && (result.is_ok()
                 || result
                     .as_ref()
-                    .is_err_and(|e| e.is::<regional::AdmissionRejected>()))
+                    .is_err_and(|e| e.is::<authority::AdmissionRejected>()))
         {
             self.budget.generation.update(keys, false);
         }
@@ -323,7 +323,7 @@ impl Client {
             let permit = self
                 .budget
                 .reserve(group, data.len() + context.len())
-                .context(regional::AdmissionRejected("channel batch queue budget"))?;
+                .context(authority::AdmissionRejected("channel batch queue budget"))?;
             let (tx, rx) = oneshot::channel();
             rows.push((
                 Entry {
@@ -340,7 +340,7 @@ impl Client {
         let slot = self
             .calls
             .try_reserve()
-            .map_err(|_| regional::AdmissionRejected("channel batch queue unavailable"))?;
+            .map_err(|_| authority::AdmissionRejected("channel batch queue unavailable"))?;
         self.budget.generation.start();
         let queued_at = tokio::time::Instant::now();
         for (_, _, permit) in &mut rows {
@@ -352,13 +352,13 @@ impl Client {
             .measure(async {
                 timeout(Duration::from_secs(6), series_outcome(answers))
                     .await
-                    .context(regional::ProposalUnconfirmed)?
+                    .context(authority::ProposalUnconfirmed)?
             })
             .await;
         if result.is_ok()
             || result
                 .as_ref()
-                .is_err_and(|e| e.is::<regional::AdmissionRejected>())
+                .is_err_and(|e| e.is::<authority::AdmissionRejected>())
         {
             self.budget.generation.resolved();
         }
@@ -455,7 +455,7 @@ impl Client {
             *guard = None;
             let index = match self.submit(plan.from, vec![], ctx).await {
                 Ok(index) => index,
-                Err(e) if e.is::<regional::AdmissionRejected>() => {
+                Err(e) if e.is::<authority::AdmissionRejected>() => {
                     *guard = Some((plan.from, plan.epoch));
                     eprintln!("partition handoff deferred: {e}");
                     continue;
@@ -497,7 +497,7 @@ async fn frozen_partition_times_out_without_reopening_old_route() -> Result<()> 
     let err = route_guard(&lock, Duration::from_millis(10))
         .await
         .unwrap_err();
-    assert!(err.is::<regional::AdmissionRejected>());
+    assert!(err.is::<authority::AdmissionRejected>());
     assert_eq!(*owner, None);
     *owner = Some((3, 8));
     drop(owner);
@@ -540,7 +540,7 @@ async fn handoff_retries_refusal_but_fences_unknown_outcome() -> Result<()> {
             assert_eq!(*client.routes[1].try_read().unwrap(), Some((1, 0)));
             if attempt == 0 {
                 reply
-                    .send(Err(regional::AdmissionRejected("test pressure").into()))
+                    .send(Err(authority::AdmissionRejected("test pressure").into()))
                     .unwrap();
                 assert_eq!(*client.read_route(0).await.unwrap(), Some((0, 7)));
             } else {
@@ -627,7 +627,7 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
 
 #[tokio::test]
 async fn partial_series_never_reports_definite_rejection_or_success() {
-    let reject = || Err(regional::AdmissionRejected("fixture pressure").into());
+    let reject = || Err(authority::AdmissionRejected("fixture pressure").into());
     for (first, last) in [
         (Some(Ok(10)), Some(reject())),
         (Some(reject()), Some(Ok(11))),
@@ -655,7 +655,7 @@ async fn partial_series_never_reports_definite_rejection_or_success() {
         assert!(pending
             .await
             .unwrap_err()
-            .is::<regional::ProposalUnconfirmed>());
+            .is::<authority::ProposalUnconfirmed>());
     }
 }
 
@@ -773,7 +773,7 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
         panic!()
     };
     let mut rows = rows.into_iter();
-    let reject = || Err(regional::AdmissionRejected("fixture pressure").into());
+    let reject = || Err(authority::AdmissionRejected("fixture pressure").into());
     rows.next().unwrap().1.send(reject()).unwrap();
     assert!(futures::poll!(&mut refused).is_pending());
     assert!(client.quiet_generation().is_none());
@@ -782,7 +782,7 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
     assert!(refused
         .await
         .unwrap_err()
-        .is::<regional::AdmissionRejected>());
+        .is::<authority::AdmissionRejected>());
     assert!(client.routes[partition].try_write().is_ok());
     assert!(client.quiet_generation().is_some());
     assert!(!client.reuse_generation(original));
@@ -816,7 +816,7 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
         if final_index == Some(11) {
             outcome?;
         } else {
-            assert!(outcome.unwrap_err().is::<regional::ProposalUnconfirmed>());
+            assert!(outcome.unwrap_err().is::<authority::ProposalUnconfirmed>());
         }
         assert!(client.routes[partition].try_write().is_ok());
     }

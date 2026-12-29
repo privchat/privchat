@@ -1,6 +1,10 @@
 //! Per-voter native journal. An entry frame is never visible until its
 //! terminating state frame. Checkpoint replacement publishes a whole file.
-use super::*;
+use super::{metrics, FRAME_LIMIT};
+use anyhow::{ensure, Context, Result};
+use prost::Message as _;
+use raft::prelude::*;
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -85,7 +89,7 @@ fn exit_at(stage: &str) {
     }
 }
 
-pub(super) fn validate_transition(old: &HardState, new: &HardState) -> Result<()> {
+pub fn validate_transition(old: &HardState, new: &HardState) -> Result<()> {
     ensure!(
         new.term >= old.term && new.commit >= old.commit,
         "hard state regression"
@@ -105,7 +109,7 @@ const ENTRY: u8 = 1;
 const STATE: u8 = 2;
 
 #[derive(Clone, PartialEq, prost::Message)]
-pub(super) struct State {
+pub struct State {
     #[prost(string, tag = "1")]
     pub identity: String,
     #[prost(message, required, tag = "2")]
@@ -134,7 +138,7 @@ struct Location {
 }
 // An applied record never changes in place. Retain its descriptor across
 // checkpoint rename without holding the mutable index lock during disk I/O.
-pub(super) struct Pinned {
+pub struct Pinned {
     file: Arc<File>,
     row: Location,
 }
@@ -159,14 +163,14 @@ impl Pinned {
     }
 }
 
-pub(super) struct Index {
+pub struct Index {
     file: Arc<File>,
     pub state: State,
     rows: BTreeMap<u64, Location>,
 }
 // Positional reads keep concurrent projection and compaction readers
 // independent of the append cursor and of one another.
-pub(super) fn read_at(file: &File, data: &mut [u8], offset: u64) -> Result<()> {
+pub fn read_at(file: &File, data: &mut [u8], offset: u64) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::FileExt::read_exact_at(file, data, offset)?;
     #[cfg(windows)]
@@ -301,7 +305,7 @@ impl Index {
     }
 }
 
-pub(super) struct Delta {
+pub struct Delta {
     state: State,
     rows: Vec<(u64, Location)>,
 }
@@ -370,7 +374,7 @@ struct Stats {
     recovered_tail: u64,
 }
 
-pub(super) struct Wal {
+pub struct Wal {
     current: std::sync::Weak<File>,
     stats: Stats,
     path: PathBuf,
@@ -498,7 +502,7 @@ impl Wal {
         ))
     }
 
-    pub(super) fn publish(&self, gauge: &mut impl FnMut(&str, u64)) {
+    pub fn publish(&self, gauge: &mut impl FnMut(&str, u64)) {
         self.stats.write.publish("wal_write", gauge);
         self.stats.standalone.publish("apply", gauge);
         gauge("journal_folded_apply_total", self.stats.folded);

@@ -1,5 +1,7 @@
 //! The internal link is authenticated separately from end-user login.
 #[cfg(feature = "msg-ingress")]
+pub mod authority;
+#[cfg(feature = "msg-ingress")]
 pub mod ingress;
 #[cfg(feature = "msg-ingress")]
 pub mod ingress_peer;

@@ -3,19 +3,23 @@
 mod archive;
 mod difference;
 mod disk;
-mod local_file;
 mod membership;
 mod metrics;
-mod plan_file;
+
+// Compile the same WAL with test-only fault hooks for binary recovery fixtures.
+#[cfg(test)]
 mod wal;
-const CHECKPOINT: &[u8] = b"pg-checkpoint-v1";
-fn checkpoint_default() -> u64 {
-    8192
-}
+#[cfg(not(test))]
+use privchat_msg::wal;
+#[cfg(test)]
+use privchat_msg::local_file;
+use privchat_msg::{net, plan_file, wire, FRAME_LIMIT};
+use privchat_msg::config::{channel_partition, Config};
+#[cfg(test)]
+use privchat_msg::config::Peer;
+use privchat_msg::archive::CHECKPOINT;
 mod ingress;
 mod router;
-mod net;
-mod wire;
 mod pressure;
 mod projection;
 #[cfg(test)]
@@ -28,14 +32,15 @@ use bytes::Bytes;
 use disk::Disk;
 use privchat::{
     config::ServerConfig,
-    regional::{self, Authority},
+    regional,
     ChatServer,
 };
+use privchat_internal::authority::{self, Authority};
 use prost::Message as _;
 use raft::{prelude::*, RawNode, StateRole, Storage};
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -45,155 +50,21 @@ use tokio::{
     time::timeout,
 };
 
-const FRAME_LIMIT: usize = 2 * 1024 * 1024;
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct Peer {
-    id: u64,
-    region: String,
-    addr: String,
-    pin: String,
-    msg: String,
-    ingress: Option<String>,
-    #[serde(default)]
-    routed: bool,
-    #[serde(default)]
-    spare: bool,
+#[cfg(test)]
+fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> {
+    let held = (0..queue.max_capacity())
+        .map(|_| {
+            queue
+                .clone()
+                .try_reserve_owned()
+                .expect("fixture snapshot lane must be empty")
+        })
+        .collect();
+    assert_eq!(queue.capacity(), 0);
+    held
 }
-#[derive(Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    cluster: String,
-    region: String,
-    node_id: u64,
-    dir: PathBuf,
-    peers: Vec<Peer>,
-    #[serde(default = "checkpoint_default")]
-    checkpoint_entries: u64,
-    #[serde(default)]
-    pressure: pressure::Limits,
-    archive_dir: Option<PathBuf>,
-    #[serde(default = "one")]
-    groups: usize,
-    #[serde(skip)]
-    group: usize,
-}
-fn one() -> usize {
-    1
-}
-impl Config {
-    fn path(&self) -> PathBuf {
-        if self.group == 0 {
-            self.dir.join("raft.wal")
-        } else {
-            self.dir
-                .join(format!("group-{}", self.group))
-                .join("raft.wal")
-        }
-    }
-    // Decide once for the whole voter, before creating even group zero.
-    fn new_voter(&self, bootstrap: bool) -> Result<bool> {
-        let mut present = 0;
-        for group in 0..self.groups {
-            let path = Self {
-                group,
-                ..self.clone()
-            }
-            .path();
-            if path.try_exists()? {
-                ensure!(
-                    std::fs::symlink_metadata(&path)?.is_file()
-                        && std::fs::symlink_metadata(path.with_file_name("owner"))?.is_file(),
-                    "invalid voter journal or owner"
-                );
-                present += 1;
-            } else {
-                ensure!(
-                    bootstrap && !path.parent().unwrap().join("owner").try_exists()?,
-                    "missing voter journal, bootstrap only on a new machine"
-                );
-            }
-        }
-        ensure!(
-            present == 0 || present == self.groups,
-            "incomplete voter journal set"
-        );
-        Ok(present == 0)
-    }
-    fn bootstrap(&self) -> Vec<u64> {
-        self.peers
-            .iter()
-            .filter(|p| !p.spare)
-            .map(|p| p.id)
-            .collect()
-    }
-    fn identity(&self) -> String {
-        let id =
-            serde_json::to_string(&("regional-v1", &self.cluster, &self.region, self.bootstrap()))
-                .unwrap();
-        if self.groups == 1 {
-            id
-        } else {
-            format!("{id}/groups-{}/{}", self.groups, self.group)
-        }
-    }
-    fn validate(&mut self, bind: &str) -> Result<()> {
-        self.pressure.validate()?;
-        ensure!(
-            self.groups.is_power_of_two() && self.groups <= 16,
-            "groups must be 1,2,4,8 or 16"
-        );
-        self.pressure
-            .validate_index(self.groups, self.checkpoint_entries)?;
-        for s in [&self.cluster, &self.region] {
-            ensure!(
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)),
-                "invalid cluster or region"
-            );
-        }
-        ensure!(
-            self.peers.len() <= 16
-                && self.checkpoint_entries >= 4
-                && matches!(self.bootstrap().len(), 3 | 5 | 7),
-            "require 3, 5 or 7 initial voters, <=16 endpoints and checkpoint_entries >=4"
-        );
-        let mut ids = HashSet::new();
-        let mut endpoints = HashSet::new();
-        for p in &self.peers {
-            ensure!(
-                p.region == self.region && p.id > 0 && ids.insert(p.id),
-                "invalid, duplicate or cross-region voter"
-            );
-            ensure!(!p.routed || p.ingress.is_some(), "routed Msg requires ingress");
-            ensure!(!p.pin.is_empty(), "missing voter pin");
-            for s in [&p.addr, &p.msg].into_iter().chain(&p.ingress) {
-                let a = s.parse::<std::net::SocketAddr>()?;
-                ensure!(
-                    a.port() != 0 && !a.ip().is_unspecified() && endpoints.insert(a),
-                    "invalid or shared endpoint"
-                );
-            }
-        }
-        ensure!(
-            self.peers
-                .iter()
-                .any(|p| p.id == self.node_id && p.msg == bind),
-            "missing local endpoint"
-        );
-        self.peers.sort_by_key(|p| p.id);
-        Ok(())
-    }
-}
-// Logical partition v1 is immutable across member and group count changes.
-fn channel_partition(channel: u64) -> usize {
-    let mut x = channel;
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    ((x ^ (x >> 31)) & 4095) as usize
-}
+
+
 type Permit = tokio::sync::OwnedSemaphorePermit;
 type Budget = Arc<tokio::sync::Semaphore>;
 fn byte_budget() -> Budget {
@@ -654,10 +525,10 @@ impl Authority for Client {
         .await
         .context("read barrier timed out")?
     }
-    async fn submit_ingress(&self, sender: Option<u64>) -> Result<regional::SubmitRead> {
+    async fn submit_ingress(&self, sender: Option<u64>) -> Result<authority::SubmitRead> {
         let Some(sender) = sender.filter(|s| *s > 0) else {
             self.barrier().await?;
-            return Ok(regional::SubmitRead::Projected);
+            return Ok(authority::SubmitRead::Projected);
         };
         // No channel has been authenticated yet. Only a fully projected
         // result can be reused. Otherwise recheck both keys under locks.
@@ -689,7 +560,7 @@ impl Authority for Client {
         let (view, prefix) = timeout(Duration::from_secs(6), self.wait_message(channel, sender))
             .await
             .context("message read barrier timed out")??;
-        if let regional::SubmitRead::Tail(receipts) = view {
+        if let authority::SubmitRead::Tail(receipts) = view {
             // Another request could have claimed this key between ingress
             // and lock acquisition. Never turn a lost race into a new PTS.
             ensure!(
@@ -742,7 +613,7 @@ impl Authority for Client {
         &self,
         channel: u64,
         after: u64,
-    ) -> Result<Option<regional::DifferenceTail>> {
+    ) -> Result<Option<authority::DifferenceTail>> {
         self.tail(channel, after).await
     }
 }
@@ -1651,7 +1522,7 @@ impl Node {
                         for (_, tx, _) in rows {
                             let _ = tx
                                 .send(Err(
-                                    regional::AdmissionRejected("channel batch budget").into()
+                                    authority::AdmissionRejected("channel batch budget").into()
                                 ));
                         }
                         continue;
@@ -1676,7 +1547,7 @@ impl Node {
                     if self.forward.pending.len() + self.writes.len() + entries.len() >= write_limit
                         || size + data.len() > FRAME_LIMIT / 2
                     {
-                        let _ = tx.send(Err(regional::AdmissionRejected("write limit").into()));
+                        let _ = tx.send(Err(authority::AdmissionRejected("write limit").into()));
                         continue;
                     }
                     let entry = Entry {
@@ -1687,7 +1558,7 @@ impl Node {
                     if !room.take(shard::proposal_bytes(&entry, self.config.group != 0)) {
                         self.lag.rejected = self.lag.rejected.saturating_add(1);
                         let _ =
-                            tx.send(Err(regional::AdmissionRejected("projection budget").into()));
+                            tx.send(Err(authority::AdmissionRejected("projection budget").into()));
                         continue;
                     }
                     size += entry.data.len();
@@ -1799,18 +1670,23 @@ pub async fn run(
             let count = budget.available_permits();
             budget.try_acquire_many_owned(count as u32).unwrap()
         });
-        (permits, net::hold_snapshot_slots(&tx[net::SNAPSHOT]))
+        (permits, hold_snapshot_slots(&tx[net::SNAPSHOT]))
     });
     let leaders = router::directory::Leaders::default();
     let (outbound, ingress_keys) =
-        net::serve(&c, &cfg, tx, receive_budget.clone(), lost, &keys).await?;
+        net::serve(
+            &c,
+            cfg.tls_cert_path.as_deref().context("missing TLS certificate")?,
+            cfg.tls_key_path.as_deref().context("missing TLS key")?,
+            tx, receive_budget.clone(), lost, &keys,
+        ).await?;
     let mut ingress =
         ingress::Ingress::start(&c, &cfg, &keys, leaders.clone(), &ingress_keys).await?;
     #[cfg(test)]
     let _snapshot_outbound = saturate.then(|| {
         outbound
             .values()
-            .map(|links| net::hold_snapshot_slots(&links[net::SNAPSHOT]))
+            .map(|links| hold_snapshot_slots(&links[net::SNAPSHOT]))
             .collect::<Vec<_>>()
     });
     for (config, disk) in disks {
@@ -2498,7 +2374,7 @@ mod tests {
         let before = nodes[0].raw.store().applied;
         let event = difference::tests::entry(before + 1, 1).data;
         let receipt = serde_json::to_vec(&regional::Image::Delivered(
-            privchat::repository::MessageDeliveryReceiptRecord {
+            privchat_internal::timeline::MessageDeliveryReceiptRecord {
                 server_message_id: 1,
                 channel_id: 7,
                 sender_id: 1,
@@ -3442,7 +3318,7 @@ mod tests {
         assert!(second
             .try_recv()?
             .unwrap_err()
-            .is::<regional::AdmissionRejected>());
+            .is::<authority::AdmissionRejected>());
         assert_eq!(
             available,
             nodes[0].send_budget.total[net::LOG].available_permits()
@@ -3458,7 +3334,7 @@ mod tests {
         assert!(third
             .try_recv()?
             .unwrap_err()
-            .is::<regional::AdmissionRejected>());
+            .is::<authority::AdmissionRejected>());
         assert_eq!(nodes[0].forward.queue_refusals, 2);
         assert_eq!(nodes[0].forward.pending.len(), 1);
         // Queue acceptance and a subsequent connectivity error are both
@@ -3707,7 +3583,7 @@ mod tests {
         assert!(routes::series_outcome(answers)
             .await
             .unwrap_err()
-            .is::<regional::ProposalUnconfirmed>());
+            .is::<authority::ProposalUnconfirmed>());
         nodes[1].raw.campaign()?;
         pump(&mut nodes, &mut queue, false)?;
         assert_eq!(nodes[1].raw.raft.state, StateRole::Leader);
@@ -3774,7 +3650,7 @@ mod tests {
                     assert!(rx
                         .try_recv()?
                         .unwrap_err()
-                        .is::<regional::AdmissionRejected>());
+                        .is::<authority::AdmissionRejected>());
                 }
             }
             for node in &nodes {
@@ -3935,7 +3811,7 @@ mod tests {
             assert!(rx
                 .try_recv()?
                 .unwrap_err()
-                .is::<regional::AdmissionRejected>());
+                .is::<authority::AdmissionRejected>());
         }
         nodes[1].lag.band.paused = false;
         nodes[1].receive_shard(request, owner)?;

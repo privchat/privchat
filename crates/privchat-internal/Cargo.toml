@@ -18,6 +18,9 @@ flatbuffers = { version = "=25.12.19", optional = true }
 sha2 = { version = "0.10", optional = true }
 hmac = { version = "0.12", optional = true }
 
+tokio = { version = "1", features = ["sync"], optional = true }
+thiserror = { version = "1", optional = true }
+
 [features]
-msg-ingress = ["dep:privchat-protocol", "dep:flatbuffers", "dep:hmac", "dep:sha2"]
+msg-ingress = ["dep:tokio", "dep:thiserror", "dep:privchat-protocol", "dep:flatbuffers", "dep:hmac", "dep:sha2"]
 link = ["dep:msgtrans"]

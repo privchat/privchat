@@ -1,61 +1,7 @@
 use super::*;
 use std::{collections::VecDeque, time::Instant};
 
-#[derive(Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct Limits {
-    wal_index_bytes: u64,
-    pending_entries: u64,
-    pending_bytes: u64,
-    pub(super) projection_timeout_seconds: u64,
-    stall_seconds: u64,
-    oldest_seconds: u64,
-    min_free_bytes: u64,
-    warning_percent: u8,
-    resume_percent: u8,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            wal_index_bytes: 1 << 30,
-            pending_entries: 4096,
-            pending_bytes: 64 << 20,
-            projection_timeout_seconds: 60,
-            stall_seconds: 10,
-            oldest_seconds: 30,
-            min_free_bytes: 512 << 20,
-            warning_percent: 80,
-            resume_percent: 60,
-        }
-    }
-}
-
-// Charge every retained entry, even if it has no timeline position. The
-// charge covers a Location, a one-entry channel tree, and overlap during
-// checkpoint replacement. This is an admission unit, not an RSS measurement.
-pub(super) const INDEX_CHARGE: u64 = 2048;
-
-impl Limits {
-    pub(super) fn index_slots(&self, groups: usize) -> u64 {
-        self.wal_index_bytes / INDEX_CHARGE / groups as u64
-    }
-
-    pub(super) fn validate_index(&self, groups: usize, checkpoint: u64) -> Result<()> {
-        let slots = self.index_slots(groups);
-        ensure!(
-            slots >= 1024
-                && checkpoint <= Self::admission(slots) * self.resume_percent as u64 / 100,
-            "wal_index_bytes too small for group count, checkpoint_entries and resume_percent"
-        );
-        Ok(())
-    }
-
-    fn admission(slots: u64) -> u64 {
-        // Keep control traffic and archive markers live under business pressure.
-        slots - (slots / 8).max(1)
-    }
-}
+pub(super) use privchat_msg::config::{Limits, INDEX_CHARGE};
 
 #[derive(Default)]
 pub(super) struct IndexGuard {
@@ -74,30 +20,6 @@ impl IndexGuard {
         } else {
             self.capacity.saturating_sub(retained)
         }
-    }
-}
-
-impl Limits {
-    pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            (1..=86400).contains(&self.projection_timeout_seconds),
-            "projection_timeout_seconds must be between 1 and 86400"
-        );
-        ensure!(
-            self.pending_entries > 0
-                && self.pending_bytes > 0
-                && self.min_free_bytes > 0
-                && self.stall_seconds > 0
-                && self.oldest_seconds > 0,
-            "all pressure thresholds must be positive"
-        );
-        ensure!(
-            self.resume_percent > 0
-                && self.resume_percent < self.warning_percent
-                && self.warning_percent < 100,
-            "pressure requires 0 < resume_percent < warning_percent < 100"
-        );
-        Ok(())
     }
 }
 

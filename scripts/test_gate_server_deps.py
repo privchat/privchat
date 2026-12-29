@@ -16,6 +16,9 @@ set -eu
 while [[ $1 != -p ]]; do shift; done
 if [[ $2 == privchat-internal && " $* " != *" --all-features "* ]]; then exit 9; fi
 echo "$2 v0.1.0"
+if [[ $2 == privchat-msg && "$PACKAGE" == kernel && " $* " == *" --no-default-features "* ]]; then
+    echo "$DEP v1.2.3 (*)"
+fi
 if [[ $2 == "$PACKAGE" ]]; then
     if [[ $DEP == unavailable ]]; then exit 7; fi
     echo "$DEP v1.2.3 (*)"
@@ -49,6 +52,13 @@ fi
         for dep in ("sqlx", "sqlx-postgres", "privchat-logic", "privchat-file"):
             with self.subTest(dep=dep):
                 self.assertIn("forbidden direct dependency", self.run_tree(dep).stderr)
+
+    def test_msg_kernel_does_not_link_the_embedded_server(self):
+        for dep in ("privchat", "privchat-logic", "privchat-gate", "privchat-file", "sqlx", "redis"):
+            with self.subTest(dep=dep):
+                result = self.run_tree(dep, "kernel")
+                self.assertIn("forbidden kernel dependency", result.stderr)
+        self.assertEqual(self.run_tree("privchat-internal", "kernel").returncode, 0)
 
     def test_tree_failure(self):
         self.assertEqual(self.run_tree("unavailable").returncode, 7)

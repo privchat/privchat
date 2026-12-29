@@ -7,6 +7,7 @@ on:
       - "deploy/prometheus/**"
       - "deploy/grafana/**"
       - "crates/privchat-msg/src/region/metrics.rs"
+      - "crates/privchat-msg/src/metrics.rs"
       - "scripts/acceptance/observability-*"
       - ".github/workflows/observability-gate.yml"
       - "migrations/**"

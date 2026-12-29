@@ -3,7 +3,7 @@
 use anyhow::{ensure, Result};
 use std::{fs, path::Path};
 
-pub(super) fn open(path: &Path, before: &fs::Metadata, writable: bool) -> Result<fs::File> {
+pub fn open(path: &Path, before: &fs::Metadata, writable: bool) -> Result<fs::File> {
     ensure!(before.is_file(), "expected regular Raft file");
     let mut opts = fs::OpenOptions::new();
     opts.read(true).write(writable);

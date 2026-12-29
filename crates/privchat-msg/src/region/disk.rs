@@ -197,7 +197,7 @@ impl Disk {
             .to_owned();
         let s = index.state.clone();
         if index.floor() > 0 {
-            Self::validate_snapshot(&s.anchor, &cluster)?;
+            privchat_msg::archive::validate_snapshot(&s.anchor, &cluster)?;
         }
         let owner = shard::decode(&s.owner)?;
         let view = Arc::new(RwLock::new(View::rebuild(index)?));
@@ -222,19 +222,6 @@ impl Disk {
             #[cfg(unix)]
             _directory_lock: directory_lock,
         })
-    }
-    fn validate_snapshot(s: &Snapshot, cluster: &str) -> Result<()> {
-        let m = s.get_metadata();
-        ensure!(
-            m.index > 0
-                && m.index < u64::MAX
-                && m.term > 0
-                && !m.get_conf_state().voters.is_empty()
-                && (s.data.len() == cluster.len() + 32 || s.data.len() == cluster.len() + 48)
-                && s.data.starts_with(cluster.as_bytes()),
-            "invalid PostgreSQL checkpoint"
-        );
-        Ok(())
     }
     pub fn floor(&self) -> u64 {
         self.anchor.get_metadata().index
@@ -281,7 +268,7 @@ impl Disk {
         Ok(())
     }
     pub fn install(&mut self, snapshot: Snapshot, mut hs: HardState) -> Result<()> {
-        Self::validate_snapshot(&snapshot, &self.cluster)?;
+        privchat_msg::archive::validate_snapshot(&snapshot, &self.cluster)?;
         let m = snapshot.get_metadata();
         ensure!(
             m.index > self.hard.commit && hs.term >= m.term,

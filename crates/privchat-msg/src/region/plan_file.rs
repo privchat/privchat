@@ -9,7 +9,7 @@ use std::{
 
 const LIMIT: u64 = 4096;
 
-pub(super) fn read(path: &Path) -> Result<Option<String>> {
+pub fn read(path: &Path) -> Result<Option<String>> {
     let before = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),

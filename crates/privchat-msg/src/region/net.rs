@@ -1,4 +1,6 @@
-use super::{Budget, Config, Permit};
+use crate::config::Config;
+type Budget = std::sync::Arc<tokio::sync::Semaphore>;
+type Permit = tokio::sync::OwnedSemaphorePermit;
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use msgtrans::*;
@@ -8,29 +10,29 @@ use tokio::sync::mpsc::{self, Sender};
 
 // Separate TCP connections prevent a snapshot or a slow AppendEntries
 // stream from occupying the heartbeat queue.
-pub(super) const CONTROL: usize = 0;
-pub(super) const LOG: usize = 1;
-pub(super) const SNAPSHOT: usize = 2;
-pub(super) type Lanes<T> = [T; 3];
-pub(super) type Links = Lanes<Sender<(Bytes, Transfer)>>;
+pub const CONTROL: usize = 0;
+pub const LOG: usize = 1;
+pub const SNAPSHOT: usize = 2;
+pub type Lanes<T> = [T; 3];
+pub type Links = Lanes<Sender<(Bytes, Transfer)>>;
 type Inbound = (usize, Message, Transfer);
 
 const BYTES: Lanes<usize> = [4 << 20, 52 << 20, 8 << 20];
 const SEND: Lanes<usize> = [32, 16, 4];
 const RECEIVE: Lanes<usize> = [64, 128, 8];
-pub(super) type Transfer = (Permit, Option<(Permit, Permit)>);
+pub type Transfer = (Permit, Option<(Permit, Permit)>);
 
 // A hot group can burst up to half the lane. Reserve outbound slots
 // per destination so one disconnected peer cannot consume another's slots.
-pub(super) struct Limits {
-    pub(super) total: Lanes<Budget>,
+pub struct Limits {
+    pub total: Lanes<Budget>,
     groups: Vec<Lanes<Budget>>,
     slots: BTreeMap<u64, Vec<Lanes<Budget>>>,
     refusals: Vec<std::sync::atomic::AtomicU64>,
 }
 
 impl Limits {
-    pub(super) fn new(groups: usize, peers: Option<impl Iterator<Item = u64>>) -> Arc<Self> {
+    pub fn new(groups: usize, peers: Option<impl Iterator<Item = u64>>) -> Arc<Self> {
         let lanes = |counts: Lanes<usize>| counts.map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
         let per_group =
             |counts: Lanes<usize>| (0..groups).map(|_| lanes(counts.map(|n| n / 2))).collect();
@@ -52,11 +54,11 @@ impl Limits {
         })
     }
 
-    pub(super) fn refused(&self, group: usize) -> u64 {
+    pub fn refused(&self, group: usize) -> u64 {
         self.refusals[group].load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(super) fn reserve(
+    pub fn reserve(
         &self,
         group: usize,
         peer: u64,
@@ -91,7 +93,7 @@ impl Limits {
     }
 }
 
-pub(super) fn lane(m: &Message) -> usize {
+pub fn lane(m: &Message) -> usize {
     match m.get_msg_type() {
         MsgSnapshot => SNAPSHOT,
         MsgAppend => LOG,
@@ -102,7 +104,7 @@ pub(super) fn lane(m: &Message) -> usize {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Idle {
+pub enum Idle {
     Follower {
         local: u64,
         term: u64,
@@ -115,7 +117,7 @@ pub(super) enum Idle {
     },
 }
 impl Idle {
-    pub(super) fn accepts_read(self, msg: &Message) -> bool {
+    pub fn accepts_read(self, msg: &Message) -> bool {
         if msg.reject {
             return false;
         }
@@ -181,7 +183,7 @@ impl Idle {
 // A batch only contains distinct non-coordinator groups. Even a higher
 // term in a heartbeat can only change that shard's own RawNode. Never
 // fold elections, membership management or forwarded writes into a batch.
-pub(super) fn batchable(group: usize, msg: &Message) -> bool {
+pub fn batchable(group: usize, msg: &Message) -> bool {
     group != 0
         && matches!(
             msg.get_msg_type(),
@@ -194,11 +196,11 @@ pub(super) fn batchable(group: usize, msg: &Message) -> bool {
         )
 }
 
-pub(super) struct Inbox {
+pub struct Inbox {
     lanes: Lanes<mpsc::Receiver<Inbound>>,
     pending: Lanes<Option<Inbound>>,
 }
-pub(super) fn inbox() -> (Lanes<Sender<Inbound>>, Inbox) {
+pub fn inbox() -> (Lanes<Sender<Inbound>>, Inbox) {
     let (control, c) = mpsc::channel(RECEIVE[CONTROL]);
     let (log, l) = mpsc::channel(RECEIVE[LOG]);
     let (snapshot, s) = mpsc::channel(RECEIVE[SNAPSHOT]);
@@ -211,7 +213,7 @@ pub(super) fn inbox() -> (Lanes<Sender<Inbound>>, Inbox) {
     )
 }
 impl Inbox {
-    pub(super) async fn recv(&mut self) -> Option<Inbound> {
+    pub async fn recv(&mut self) -> Option<Inbound> {
         // Keep lookahead in the lane's own select branch. An endless stream
         // of duplicate-group appends cannot take priority over heartbeats.
         async fn take(
@@ -234,7 +236,7 @@ impl Inbox {
     // Only take data for an idle group. Proposal tickets, authority and
     // backpressure are still checked by receive_shard. Never bypass FIFO. A
     // cancelled receive must leave both the message and its permits intact.
-    pub(super) async fn idle_frame(
+    pub async fn idle_frame(
         &mut self,
         eligible: &[Option<Idle>; 16],
         reads: u64,
@@ -284,7 +286,7 @@ impl Inbox {
 
     // Keep both lookahead slots and permits in the inbox when a worker
     // completes first. A parked frame blocks only its own FIFO lane.
-    pub(super) async fn completed_frame(
+    pub async fn completed_frame(
         &mut self,
         append: impl FnOnce(usize, &Message) -> Option<tokio::time::Instant>,
         read: impl Fn(usize, &Message) -> bool,
@@ -358,7 +360,7 @@ impl Inbox {
 
     // Only drain an already queued prefix of independent shard traffic.
     // Never wait to form a batch or pass an earlier frame in the same lane.
-    pub(super) fn next_independent(&mut self, class: usize, seen: u64) -> Option<Inbound> {
+    pub fn next_independent(&mut self, class: usize, seen: u64) -> Option<Inbound> {
         if self.pending[class].is_some() || seen.count_ones() >= 4 {
             return None;
         }
@@ -534,7 +536,8 @@ impl SessionHandler for Listener {
 
 pub async fn serve(
     c: &Config,
-    cfg: &privchat::config::ServerConfig,
+    certificate: &str,
+    private_key: &str,
     tx: Lanes<Sender<Inbound>>,
     budget: Arc<Limits>,
     failures: Sender<(usize, u64)>,
@@ -570,17 +573,11 @@ pub async fn serve(
             Bytes::from(serde_json::to_vec(&("PCR1", c.identity(), peer.id, key))?),
         );
     }
-    let header = headers.remove(&c.node_id).unwrap();
-    let own = c.peers.iter().find(|p| p.id == c.node_id).unwrap();
+    let header = headers.remove(&c.node_id).context("missing node header")?;
+    let own = c.peers.iter().find(|p| p.id == c.node_id).context("missing local peer")?;
     let proto = TcpServerConfig::new(&own.addr)?
-        .cert_pem(std::fs::read_to_string(
-            cfg.tls_cert_path
-                .as_ref()
-                .context("missing TLS certificate")?,
-        )?)
-        .key_pem(std::fs::read_to_string(
-            cfg.tls_key_path.as_ref().context("missing TLS key")?,
-        )?);
+        .cert_pem(std::fs::read_to_string(certificate)?)
+        .key_pem(std::fs::read_to_string(private_key)?);
     let sessions = Arc::new(PeerSessions::default());
     let server = Arc::new(
         TransportServerBuilder::new()
@@ -690,20 +687,6 @@ pub async fn serve(
         );
     }
     Ok((output, ingress_keys))
-}
-
-#[cfg(test)]
-pub(super) fn hold_snapshot_slots<T>(queue: &Sender<T>) -> Vec<mpsc::OwnedPermit<T>> {
-    let held = (0..queue.max_capacity())
-        .map(|_| {
-            queue
-                .clone()
-                .try_reserve_owned()
-                .expect("fixture snapshot lane must be empty")
-        })
-        .collect();
-    assert_eq!(queue.capacity(), 0);
-    held
 }
 
 // msgtrans owns teardown after shutdown starts. Bound how long a lane

@@ -9,7 +9,7 @@ use sqlx::PgPool;
 fn submit(nodes: &mut [Node], wire: &mut TestQueue, leader: usize, pts: i64) -> Result<u64> {
     let before = nodes[leader].raw.store().applied;
     let id = 1000 + pts;
-    let data = serde_json::to_vec(&regional::Image::V1(Box::new(regional::Event {
+    let data = serde_json::to_vec(&regional::Image::V1(Box::new(privchat_internal::timeline::Event {
         commit: json!({"id":id,"channel_id":9,"channel_type":0,"pts":pts,"sender_id":41,
             "created_at":1,"server_timestamp":1,"message_type":"text","content":{"content":"test"},
             "server_msg_id":id,"local_message_id":pts,"canonical_event":"x"}),

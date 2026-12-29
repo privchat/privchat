@@ -8,6 +8,13 @@ on:
       - "src/repository/**"
       - "src/infra/**"
       - "src/context.rs"
+      - "src/regional.rs"
+      - "src/regional/**"
+      - "crates/privchat-msg/**"
+      - "crates/privchat-internal/**"
+      - "crates/privchat-logic/**"
+      - "scripts/check-server-deps.sh"
+      - "scripts/test_gate_server_deps.py"
       - "migrations/**"
       - "tests/channel_read_cursor_gate_test.rs"
       - "tests/protocol_non_db_gate_test.rs"
@@ -24,6 +31,13 @@ on:
       - "src/repository/**"
       - "src/infra/**"
       - "src/context.rs"
+      - "src/regional.rs"
+      - "src/regional/**"
+      - "crates/privchat-msg/**"
+      - "crates/privchat-internal/**"
+      - "crates/privchat-logic/**"
+      - "scripts/check-server-deps.sh"
+      - "scripts/test_gate_server_deps.py"
       - "migrations/**"
       - "tests/channel_read_cursor_gate_test.rs"
       - "tests/protocol_non_db_gate_test.rs"
@@ -101,6 +115,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: privchat-server
+
+      - name: Verify Msg kernel without the embedded server
+        run: |
+          bash scripts/check-server-deps.sh
+          PYTHONPATH=scripts python3 -m unittest test_gate_server_deps
+          env -u DATABASE_URL -u PRIVCHAT_TEST_DATABASE_URL -u PROTOC cargo test --locked -p privchat-msg --lib --no-default-features
 
       - name: Apply schema migrations
         run: |

@@ -28,11 +28,42 @@ ID immediately before COMMIT. A timeout discards the connection. The next
 attempt checks the durable cursor before publishing progress.
 
 SQLx is a test-only direct dependency of Msg. The root server still links SQLx
-and dispatches images through the embedded Logic adapter. Msg still depends
-on that root server. Logic projects membership, approvals and group
+and dispatches images through the embedded Logic adapter. The default Msg binary still depends
+on that root server via the embedded-server feature. Logic projects membership, approvals and group
 profiles. The root server still assembles a profile edit and its timeline
 notice in one transaction.
 This extraction does not extend which domain writes enter Raft.
+
+## Standalone Raft library boundary
+
+The default `privchat-msg` binary still assembles the root application. The
+library now builds without that assembly. The package keeps its application
+dependency optional so existing `cargo build -p privchat-msg` commands keep
+producing the binary. To test the kernel alone, run
+
+```sh
+cargo test -p privchat-msg --lib --no-default-features
+bash scripts/check-server-deps.sh
+```
+
+The dependency gate checks the full normal and build graph in that mode.
+The package's development dependencies still include SQLx for PostgreSQL
+fixtures in the binary tests. Library tests require no database connection.
+
+| Previous owner | Current owner | Callers |
+| --- | --- | --- |
+| Root regional authority, admission errors and quorum views | Internal authority | Regional adapters and Msg coordinator |
+| Region config, partition selection and pressure limits | Msg config | Startup, routing, retention and recovery |
+| Region network lanes, wire codec, plan and file access | Msg library modules under region/ | Voter loop, WAL and membership |
+| Region WAL and flush statistics | Msg library WAL and metrics | Disk, projection and metrics exporter |
+| Region archive implementation and Disk snapshot checks | Msg library archive | Disk and the regional archive adapter |
+
+The archive adapter pins one applied record under the timeline lock, releases
+the lock and then reads the file. Recovery validates the exact cluster
+identity and snapshot shape before staging the certified chain. Binary
+recovery tests compile the same WAL source with private fault hooks. These
+hooks are absent from production builds. The disk timeline index, application
+image validation, coordinator and runtime still need the embedded adapter.
 
 ## Ordered identity and channel changes
 
@@ -154,3 +185,12 @@ partition 3625 from group 1 to 0 and back. Ingress observed epochs 1 and 2.
 The stale plan was rejected. Cold restart preserved the mapping, counts,
 timestamps and PTS heads, with identical applied prefixes [95, 746].
 Startup refused a missing directory. This is a functional test only.
+
+The kernel-only suite passed 24 tests with DATABASE_URL,
+PRIVCHAT_TEST_DATABASE_URL and PROTOC unset. The Release-only wire benchmark
+was ignored. The workspace library, binary and selected integration suites
+passed 854 test executions with 30 ignored. Three WAL tests run in both
+library and binary contexts. The two projector fault cases and the
+three-voter marker recovery case passed separately on isolated PostgreSQL.
+All six dependency guard tests passed. These checks do not certify the
+earlier Release build or substitute for live cluster acceptance.

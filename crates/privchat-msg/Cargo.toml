@@ -3,9 +3,18 @@ name = "privchat-msg"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["embedded-server"]
+embedded-server = ["dep:privchat"]
+
+[[bin]]
+name = "privchat-msg"
+path = "src/main.rs"
+required-features = ["embedded-server"]
+
 [dependencies]
 privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef" }
-privchat = { path = "../.." }
+privchat = { path = "../..", optional = true }
 privchat-internal = { path = "../privchat-internal", features = ["msg-ingress"] }
 anyhow = "1"
 tokio = {version="1",features=["full"]}

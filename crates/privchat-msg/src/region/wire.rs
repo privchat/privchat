@@ -115,12 +115,12 @@ fn write(m: &Message, s: &mut impl Sink) {
         }
     }
 }
-pub(super) fn len(m: &Message) -> usize {
+pub fn len(m: &Message) -> usize {
     let mut n = 0;
     write(m, &mut n);
     n
 }
-pub(super) fn encode(m: &Message, out: &mut Vec<u8>) -> Result<()> {
+pub fn encode(m: &Message, out: &mut Vec<u8>) -> Result<()> {
     ensure!(m.entries.len() <= MAX_ENTRIES, "too many Raft entries");
     ensure!(
         MessageType::from_i32(m.msg_type).is_some()
@@ -199,7 +199,7 @@ impl<'a> Reader<'a> {
     }
 }
 #[allow(deprecated)]
-pub(super) fn decode(data: &[u8]) -> Result<Message> {
+pub fn decode(data: &[u8]) -> Result<Message> {
     ensure!(data.len() <= super::FRAME_LIMIT, "oversize Raft frame");
     let mut r = Reader(data);
     ensure!(r.byte()? == MAGIC, "wrong Raft format");
