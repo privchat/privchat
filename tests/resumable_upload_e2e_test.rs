@@ -557,3 +557,7 @@ async fn bad_credentials_and_bad_chunks_are_refused_up_front() {
     let (code, json) = rig.chunk(&token, UNIT * 2, &body[..10]).await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "越界：{json}");
 }
+
+#[cfg(unix)]
+#[path = "resumable_upload/file_listener.rs"]
+mod file_listener;

@@ -484,35 +484,20 @@ async fn upload_file(
 // ---------------------------------------------------------------- 分片上传（RESUMABLE_UPLOAD_SPEC §3）
 
 use crate::service::chunked_upload::{
-    AssembleError, ChunkError, ChunkedSession, OpenError, PartOutcome, Range,
+    AssembleError, ChunkedSession, OpenError,
 };
 
-/// `GET /files/status` 的响应：已收与缺失**都回**——`missing` 是客户端直接可用的工作
-/// 清单，让它自己求补集就是把区间运算实现两遍。
-#[derive(Debug, Serialize)]
-pub struct ChunkedStatusResponse {
-    pub received: Vec<Range>,
-    pub missing: Vec<Range>,
-    pub received_bytes: u64,
-    pub total_size: u64,
-    /// 已经完成（墓碑在）：客户端直接调 complete 拿 `file_id`。
-    pub completed: bool,
-}
+pub use privchat_file::proxy::{ChunkedStatusResponse, ChunkQuery, ChunkResponse};
 
-/// `PUT /files/chunk` 的响应。
-#[derive(Debug, Serialize)]
-pub struct ChunkResponse {
-    /// `written` / `already_present`。
-    pub outcome: &'static str,
-    pub received_bytes: u64,
-    pub total_size: u64,
-    /// 全部收齐 → 客户端该调 complete 了。
-    pub complete: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ChunkQuery {
-    pub offset: u64,
+fn proxy_error(error: privchat_file::proxy::Failure) -> ServerError {
+    match error {
+        privchat_file::proxy::Failure::Storage(e) => e.into(),
+        privchat_file::proxy::Failure::Coded(code, status, message) => coded(
+            privchat_protocol::ErrorCode::from_code(code).unwrap_or(privchat_protocol::ErrorCode::InternalError),
+            status,
+            message,
+        ),
+    }
 }
 
 /// `POST /files/complete` 请求体。
@@ -588,22 +573,6 @@ pub(super) async fn lock_or_busy(session: &ChunkedSession) -> Result<crate::serv
         })
 }
 
-/// 客户端声明的分片摘要，必须带（坏的那一片当场定位并单独重传）。
-fn declared_chunk_digest(headers: &axum::http::HeaderMap) -> Result<String, ServerError> {
-    headers
-        .get("X-Chunk-SHA256")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            coded(
-                privchat_protocol::ErrorCode::UploadChunkChecksumMismatch,
-                400,
-                "缺少或非法的 X-Chunk-SHA256（必须是 64 位十六进制）",
-            )
-        })
-}
-
 /// `PUT /api/app/files/chunk?offset=N` —— 请求体就是这一段的原始字节。
 async fn put_chunk(
     State(state): State<FileServerState>,
@@ -611,48 +580,9 @@ async fn put_chunk(
     Query(q): Query<ChunkQuery>,
     body: axum::body::Bytes,
 ) -> ApiResult<ChunkResponse> {
-    use privchat_protocol::ErrorCode as E;
     let session = open_session(&state, &headers)?;
-    // 🔴 端点与 transport 强绑定（RESUMABLE §8.3）：S3 会话的分片字节只能经
-    // part-url 直连 S3，绝不落本地 part——串用即终局 20616。
-    if session.manifest().transport != crate::service::chunked_upload::TRANSPORT_PROXY_OFFSET_V1 {
-        return Err(coded(
-            E::UploadModeConflict,
-            409,
-            "该会话是 s3_multipart_v1：分片字节只能经 /files/part-url 直传 S3",
-        ));
-    }
-    let declared = declared_chunk_digest(&headers)?;
-    let _lock = lock_or_busy(&session).await?;
-
-    // 已完成的会话不再收字节：迟到的分片对结果没有意义。
-    if session.completed_file_id_async().await?.is_some() {
-        return Err(coded(E::UploadSessionCompleted, 409, "该上传已完成"));
-    }
-
-    let outcome = match session.write_part_async(q.offset, body, declared).await {
-        Ok(PartOutcome::Written) => "written",
-        Ok(PartOutcome::AlreadyPresent) => "already_present",
-        Err(ChunkError::OutOfRange(m)) | Err(ChunkError::NotAligned(m)) => {
-            return Err(coded(E::UploadChunkNotAligned, 400, m))
-        }
-        Err(ChunkError::Digest) => {
-            return Err(coded(
-                E::UploadChunkChecksumMismatch,
-                422,
-                "分片内容与 X-Chunk-SHA256 不符，请重传这一片",
-            ))
-        }
-        Err(ChunkError::Overlap(m)) => return Err(coded(E::UploadRangeOverlap, 409, m)),
-        Err(ChunkError::Io(e)) => return Err(e.into()),
-    };
-    let (_, missing, received_bytes) = session.status_async().await?;
-    Ok(ApiEnvelope::ok(ChunkResponse {
-        outcome,
-        received_bytes,
-        total_size: session.manifest().total_size,
-        complete: missing.is_empty(),
-    }))
+    privchat_file::proxy::put(&session, &headers, q.offset, body).await
+        .map(ApiEnvelope::ok).map_err(proxy_error)
 }
 
 /// `POST /api/app/files/part-url` 请求体（RESUMABLE §8.3）：批量 ≤ 100。
@@ -799,15 +729,7 @@ async fn upload_status(
     if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
         return super::upload_s3::s3_status(&state, &session).await;
     }
-    let completed = session.completed_file_id_async().await?.is_some();
-    let (received, missing, received_bytes) = session.status_async().await?;
-    Ok(ApiEnvelope::ok(ChunkedStatusResponse {
-        received,
-        missing,
-        received_bytes,
-        total_size: session.manifest().total_size,
-        completed,
-    }))
+    privchat_file::proxy::status(&session).await.map(ApiEnvelope::ok).map_err(proxy_error)
 }
 
 /// 已完成的上传：按 `file_id` 回读、**核对身份**并构造与首次一致的响应。

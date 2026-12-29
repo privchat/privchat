@@ -4,12 +4,14 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+anyhow = "1"
+axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"
 hex = "0.4"
 base64 = "0.22"
-tokio = { version = "1", features = ["io-util", "rt", "time", "macros"] }
-privchat-internal = { path = "../privchat-internal" }
+tokio = { version = "1", features = ["signal", "io-util", "rt", "time", "macros"] }
+privchat-internal = { path = "../privchat-internal", features = ["directory-link"] }
 bytes = "1"
 serde_json = "1"
 sha2 = "0.10"

@@ -1,0 +1,207 @@
+//! Resume-only File listener for an existing, node-local upload volume.
+use anyhow::{ensure, Context, Result};
+use axum::{
+    body::{to_bytes, Body},
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, put},
+    Json, Router,
+};
+use privchat_file::{
+    chunked_upload::{chunked_root, ChunkedSession, OpenError, MAX_CHUNK_BYTES},
+    proxy::{self, ChunkQuery, Failure},
+};
+use privchat_internal::{
+    directory::Role,
+    directory_agent::{Agent, Settings, View},
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    bind: SocketAddr,
+    session_root: PathBuf,
+    max_inflight: usize,
+}
+
+#[derive(Clone)]
+struct Service {
+    root: PathBuf,
+    lease: View,
+    permits: Arc<Semaphore>,
+}
+
+struct Error(u16, u32, String);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({"code":self.1,"message":self.2,"data":null})),
+        )
+            .into_response()
+    }
+}
+impl From<Failure> for Error {
+    fn from(value: Failure) -> Self {
+        match value {
+            Failure::Coded(code, status, message) => Self(status, code, message),
+            Failure::Storage(_) => Self::storage(),
+        }
+    }
+}
+impl Error {
+    fn storage() -> Self {
+        Self(500, 4, "Upload storage unavailable".into())
+    }
+    fn unavailable() -> Self {
+        Self(503, 3, "File temporarily unavailable".into())
+    }
+}
+impl Service {
+    async fn open(&self, headers: HeaderMap) -> Result<ChunkedSession, Error> {
+        let token = headers
+            .get("X-Upload-Token")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Error(400, 10100, "Missing upload token".into()))?
+            .to_owned();
+        let root = self.root.clone();
+        let session = tokio::task::spawn_blocking(move || {
+            // An unavailable mount is retryable. A 410 would tell the SDK
+            // to discard an otherwise recoverable upload.
+            if !chunked_root(&root).is_dir() {
+                return Err(Error::unavailable());
+            }
+            ChunkedSession::open(&root, &token).map_err(|e| match e {
+                OpenError::Malformed => Error(400, 10100, "Invalid upload token".into()),
+                OpenError::Gone | OpenError::Expired | OpenError::BadSecret => {
+                    Error(410, 20613, "Upload session unavailable".into())
+                }
+                OpenError::Io(_) => Error::storage(),
+            })
+        })
+        .await
+        .map_err(|_| Error::storage())??;
+        if !self.lease.locally_ready() {
+            return Err(Error::unavailable());
+        }
+        Ok(session)
+    }
+}
+
+async fn admission(
+    State(service): State<Service>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, Error> {
+    if !service.lease.locally_ready() {
+        return Err(Error::unavailable());
+    }
+    let _permit = service
+        .permits
+        .try_acquire()
+        .map_err(|_| Error::unavailable())?;
+    Ok(next.run(request).await)
+}
+async fn chunk(
+    State(service): State<Service>,
+    headers: HeaderMap,
+    Query(q): Query<ChunkQuery>,
+    body: Body,
+) -> Result<Json<serde_json::Value>, Error> {
+    let bytes = tokio::time::timeout(Duration::from_secs(60), to_bytes(body, MAX_CHUNK_BYTES))
+        .await
+        .map_err(|_| Error(408, 10100, "Chunk read timed out".into()))?
+        .map_err(|_| Error(413, 10100, "Invalid chunk body".into()))?;
+    let session = service.open(headers.clone()).await?;
+    let data = proxy::put(&session, &headers, q.offset, bytes).await?;
+    Ok(Json(json!({"code":0,"message":"OK","data":data})))
+}
+async fn status(
+    State(service): State<Service>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Error> {
+    let session = service.open(headers).await?;
+    let data = proxy::status(&session).await?;
+    Ok(Json(json!({"code":0,"message":"OK","data":data})))
+}
+fn probe(root: &std::path::Path) -> Result<()> {
+    let file = chunked_root(root).join(format!(".probe-{}", uuid::Uuid::new_v4()));
+    let mut fd = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file)?;
+    use std::io::Write;
+    let result = fd.write_all(&[0]).and_then(|_| fd.sync_all());
+    drop(fd);
+    std::fs::remove_file(file)?;
+    result?;
+    Ok(())
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ensure!(
+        args.len() == 3 && args[0] == "--resume-only" && args[1] == "--config-file",
+        "usage: privchat-file --resume-only --config-file PATH"
+    );
+    let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
+    ensure!(
+        cfg.bind.ip().is_loopback()
+            && cfg.bind.port() != 0
+            && (1..=128).contains(&cfg.max_inflight),
+        "invalid local File listener"
+    );
+    let settings = Settings::from_env()?.context("missing PRIVCHAT_DIRECTORY_CLIENT")?;
+    let root = cfg.session_root.canonicalize()?;
+    probe(&root)?;
+    let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+    let agent = Agent::start(settings, Role::File, Some(cfg.bind))?;
+    let lease = agent.view();
+    let service = Service {
+        root: root.clone(),
+        lease: lease.clone(),
+        permits: Arc::new(Semaphore::new(cfg.max_inflight)),
+    };
+    let app = Router::new()
+        .route("/api/app/files/chunk", put(chunk))
+        .route("/api/app/files/status", get(status))
+        .layer(axum::middleware::from_fn_with_state(
+            service.clone(),
+            admission,
+        ))
+        .with_state(service);
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    lease.set_ready(true);
+    let monitor = lease.clone();
+    let health = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let volume = root.clone();
+            let ok = matches!(
+                tokio::task::spawn_blocking(move || probe(&volume)).await,
+                Ok(Ok(()))
+            );
+            monitor.set_ready(ok);
+        }
+    });
+    let stop = async move {
+        #[cfg(unix)]
+        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+        health.abort();
+        lease.set_ready(false);
+    };
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(stop)
+        .await;
+    agent.shutdown().await;
+    result?;
+    Ok(())
+}

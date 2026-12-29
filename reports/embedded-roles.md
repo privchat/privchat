@@ -219,7 +219,7 @@ cargo test -p privchat-msg --bin privchat-msg -- projection:: --ignored --test-t
 
 The scratch database tests require a role with CREATEDB and a test URL ending
 in the database name. S3 wiring tests do not certify a live storage provider.
-Separate Logic and File processes and remote failover remain future work.
+Full remote business calls, upload scheduling and owner failover remain future work.
 
 ## Local projection regression (2026-12-29)
 
@@ -373,7 +373,7 @@ checks. The workspace library, binaries and selected integrations passed
 
 The opt-in `directory-link` feature provides a Logic listener and a
 shared msgtrans client. No existing binary starts a new listener by
-default. Gate and Msg can opt in per process. File registration remains pending.
+default. Gate and Msg can opt in per process. The resume-only File listener requires registration.
 Deployments without a directory keep static seeds. Gate delivery leases
 remain mandatory in both modes. This directory cannot elect a leader, authorize a projection
 or transfer upload ownership.
@@ -532,3 +532,64 @@ all three voters. Both Gates rediscovered the serving coordinator after
 restart. The two applied prefixes agreed across voters before and after
 restart. These checks cover local correctness only. Release throughput,
 cross-host failover and a 24-hour run of this build remain unverified.
+
+## Local File process for existing proxy uploads
+
+The opt-in File binary serves `PUT /api/app/files/chunk?offset=N` and
+`GET /api/app/files/status` for existing `proxy_offset_v1` manifests.
+The embedded server still issues tokens and handles completion, abort,
+whole uploads, downloads and S3. Route just these two proxy operations
+to the new process on the same host. Keep S3 status on the embedded
+handler. The two processes must see the **same node-local volume** and
+honor its session locks. Keep each session on its original owner.
+
+Build with `cargo build -p privchat-file -p privchat-logic --bins --features privchat-logic/directory-link`.
+Provide a separate client configuration using the certificate format above.
+In the Logic peer list set `role` to `file`, `node` to the client node,
+`address` to the exact loopback listener and `capabilities` to 2.
+This bit permits reporting resume availability only. New upload placement
+must not select this endpoint. File needs neither database credentials nor
+the site attachment keys. Use an HTTPS reverse proxy for external access.
+
+Example file.json for a storage root at /srv/privchat/storage
+
+```json
+{
+  "bind":"127.0.0.1:9280",
+  "session_root":"/srv/privchat/storage/tmp/uploads",
+  "max_inflight":8
+}
+```
+
+```sh
+PRIVCHAT_DIRECTORY_CLIENT=/etc/privchat/file-client.json \
+  privchat-file --resume-only --config-file file.json
+```
+
+The existing chunked subdirectory must pass a create, write, sync and
+remove probe at startup and every ten seconds. A failed probe withdraws
+readiness. An unavailable volume returns a retryable HTTP 503. The
+listener also needs a live Logic lease. HTTP admission limits concurrent
+requests before buffering chunks of at most 8 MiB each. Use the same
+`X-Upload-Token` and `X-Chunk-SHA256` headers as the embedded server.
+To roll back, drain the listener and return both routes to the embedded
+process on that volume. Neither deployment changes upload ownership.
+
+Run the process test after applying migrations to disposable databases
+and building the two binaries above. Keep the test databases isolated
+from other upload tests because the fixture cleans unused objects.
+
+```sh
+PRIVCHAT_TEST_BIN_DIR="$PWD/target/debug" \
+PRIVCHAT_TEST_DATABASE_URL="$TEST_DB" PRIVCHAT_TEST_DIRECTORY_URL="$DIRECTORY_DB" \
+cargo test --test resumable_upload_e2e_test -- file_listener:: --ignored --test-threads=1
+```
+
+Local verification on 2026-12-30 passed 35 File library tests, nine
+resumable upload cases, seven multipart cases and nine S3 wiring cases.
+The process case launched File with a cleared environment and just its
+client configuration. It checked refusal before registration, wrong-secret
+handling, volume outage and recovery, digest failure, part replay and
+late writes after publication. The embedded server published one database
+row and the stored bytes matched the encrypted test attachment exactly.
+The multipart crash helper ran only through its parent cases.

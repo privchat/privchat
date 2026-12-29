@@ -36,6 +36,9 @@ impl Settings {
     }
 }
 
+/// File can serve existing proxy sessions. Bit 0 is reserved for new work.
+pub const FILE_RESUME: i64 = 2;
+
 struct Credentials {
     config: Settings,
     ca: String,
@@ -88,6 +91,9 @@ impl View {
                 true
             }
         });
+    }
+    pub fn locally_ready(&self) -> bool {
+        *self.readiness.borrow() && self.live()
     }
     pub fn live(&self) -> bool {
         let state = self.state.read().unwrap();
@@ -320,7 +326,13 @@ impl Worker {
                         let request = Request::new(Call::Renew {
                             token,
                             seq: self.seq,
-                            ready: ready as i64,
+                            ready: if !ready {
+                                0
+                            } else if role == Role::File {
+                                FILE_RESUME
+                            } else {
+                                1
+                            },
                         });
                         let pending = (request, Uuid::new_v4());
                         self.renewal = Some(pending);
