@@ -118,7 +118,7 @@ async fn build_with_limits(
     });
     let server = Arc::new(
         TransportServerBuilder::new()
-            .limits(ServerLimits::new().max_ext_header_size(1024))
+            .limits(ServerLimits::new().max_metadata_size(1024))
             .max_connections(keys.len().saturating_mul(4) + 16)
             .protocol(listener)
             .build(router.clone())
@@ -169,7 +169,7 @@ impl Router {
 
     async fn enqueue(&self, id: SessionId, packet: Packet, reply: Option<Responder>) {
         let arrival = Instant::now();
-        let heartbeat = packet.ext_header() == HEARTBEAT
+        let heartbeat = packet.metadata() == HEARTBEAT
             && reply.is_some()
             && matches!(packet.payload_len(), 0 | 8);
         let (tx, lease) = {
@@ -185,7 +185,7 @@ impl Router {
         // A link has at most one tiny queued renewal outside the data budget.
         let size = packet
             .payload_len()
-            .saturating_add(packet.ext_header_len())
+            .saturating_add(packet.metadata_length())
             .saturating_add(512);
         let permit = if heartbeat {
             None
@@ -260,7 +260,7 @@ impl SessionHandler for Router {
                 result = async {
                     let (gate, generation, mut events) = timeout(CONTROL, async {
                         let first: Work = rx.recv().await.context("closed before registration")?;
-                        ensure!(first.packet.ext_header() == REGISTER, "registration required");
+                        ensure!(first.packet.metadata() == REGISTER, "registration required");
                         let reply = first.reply.context("missing registration responder")?;
                         let reg = authorize(first.packet.payload(), &keys, term)?;
                         let tcp = TcpClientConfig::new(&address)?.server_name("privchat-msg")
@@ -269,10 +269,10 @@ impl SessionHandler for Router {
                         upstream.connect().await?;
                         let events = upstream.events().await?;
                         let nonce = upstream.request_with_options(Bytes::new(),
-                            RequestOptions::new().ext_header(Bytes::from_static(ROUTE_CHALLENGE)).timeout(CONTROL)).await?;
+                            RequestOptions::new().metadata(Bytes::from_static(ROUTE_CHALLENGE)).timeout(CONTROL)).await?;
                         let data = forward_registration(&reg, &key, nonce.as_ref().try_into()?)?;
                         let answer = upstream.request_with_options(data,
-                            RequestOptions::new().ext_header(Bytes::from_static(REGISTER)).timeout(CONTROL)).await?;
+                            RequestOptions::new().metadata(Bytes::from_static(REGISTER)).timeout(CONTROL)).await?;
                         let lease: Lease = serde_json::from_slice(&answer)?;
                         lease.validate_contract(true)?;
                         ensure!(lease.generation != 0 && lease.slot == reg.slot && lease.topology_term == term,
@@ -389,10 +389,10 @@ async fn deliver(
 // the original Gate binding without treating it as permission to execute.
 fn refusal(p: &Packet, gate: &str, generation: u64) -> Result<Bytes> {
     use privchat_protocol::{encode_message, protocol::MessageType, ErrorCode, RpcResponse};
-    if p.ext_header() == OPEN {
+    if p.metadata() == OPEN {
         return Ok(Bytes::new());
     }
-    let origin = Origin::decode(p.ext_header())?;
+    let origin = Origin::decode(p.metadata())?;
     ensure!(
         origin.gate == gate && origin.generation == generation,
         "foreign Gate frame"
@@ -430,7 +430,7 @@ async fn forward(
     work: Work,
 ) -> Result<()> {
     let p = &work.packet;
-    let ext = p.ext_header();
+    let ext = p.metadata();
     let control = matches!(ext, HEARTBEAT | OPEN | CLOSE);
     let mut forward = None;
     if ext != HEARTBEAT && ext != CLOSE {
@@ -502,7 +502,7 @@ async fn forward(
                     body.clone(),
                     RequestOptions::new()
                         .biz_type(p.biz_type())
-                        .ext_header(routed)
+                        .metadata(routed)
                         .timeout(deadline.saturating_duration_since(Instant::now())),
                 ),
             )
@@ -548,7 +548,7 @@ async fn forward(
                 body,
                 SendOptions::new()
                     .biz_type(p.biz_type())
-                    .ext_header(header()),
+                    .metadata(header()),
             ),
         )
         .await??;
@@ -581,7 +581,7 @@ mod tests {
         };
         let mut p = Packet::new(msgtrans::PacketType::Request, 17);
         p.set_biz_type(MessageType::SendMessageRequest as u8);
-        p.set_ext_header(origin.encode_request(None, Some(REQUEST))?);
+        p.set_metadata(origin.encode_request(None, Some(REQUEST))?);
         p.set_payload(privchat_protocol::encode_message(&SendMessageRequest {
             channel_id: 42,
             client_seq: u32::MAX,

@@ -73,7 +73,7 @@ impl SessionHandler for Handler {
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, packet: Packet, reply: Responder) {
-        let Ok(trace) = privchat_internal::trace_header::decode(HEADER, packet.ext_header()) else {
+        let Ok(trace) = privchat_internal::trace_header::decode(HEADER, packet.metadata()) else {
             return;
         };
         let Ok(request) = Request::decode(packet.payload()) else {
@@ -110,7 +110,7 @@ impl SessionHandler for Handler {
             let Ok(header) = privchat_internal::trace_header::encode(HEADER, trace) else {
                 return;
             };
-            let options = msgtrans::SendOptions::new().ext_header(header);
+            let options = msgtrans::SendOptions::new().metadata(header);
             let _ = tokio::time::timeout(DEADLINE / 2, reply.respond_with_options(frame, options))
                 .await;
         }
@@ -141,7 +141,7 @@ pub async fn listener(
         .limits(
             msgtrans::ServerLimits::new()
                 .max_payload_size(160)
-                .max_ext_header_size(64),
+                .max_metadata_size(64),
         )
         .max_connections(allowed.len().saturating_mul(4).max(16))
         .build(Arc::new(Handler {

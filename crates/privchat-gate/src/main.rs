@@ -142,7 +142,7 @@ impl RemoteMsgBackend {
                     p.payload().clone(),
                     RequestOptions::new()
                         .biz_type(p.biz_type())
-                        .ext_header(ext)
+                        .metadata(ext)
                         .timeout(remaining),
                 )
                 .await?;
@@ -168,7 +168,7 @@ impl RemoteMsgBackend {
             link.client
                 .send_with_options(
                     p.payload().clone(),
-                    SendOptions::new().biz_type(p.biz_type()).ext_header(ext),
+                    SendOptions::new().biz_type(p.biz_type()).metadata(ext),
                 )
                 .await?;
         }
@@ -450,7 +450,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 // the write itself so a wedged socket cannot pin the renewal loop.
 async fn control(client: &TransportClient, ext: &'static [u8], data: Bytes) -> Result<Bytes> {
     let opts = RequestOptions::new()
-        .ext_header(Bytes::from_static(ext))
+        .metadata(Bytes::from_static(ext))
         .timeout(CONTROL_TIMEOUT);
     Ok(
         timeout(CONTROL_TIMEOUT, client.request_with_options(data, opts))
@@ -534,7 +534,7 @@ impl SessionHandler for RemoteMsgBackend {
             if let Some(l) = link {
                 let close = l.client.send_with_options(
                     sid.as_u64().to_be_bytes().to_vec(),
-                    SendOptions::new().ext_header(Bytes::from_static(CLOSE)),
+                    SendOptions::new().metadata(Bytes::from_static(CLOSE)),
                 );
                 if !matches!(timeout(CONTROL_TIMEOUT, close).await, Ok(Ok(_))) {
                     // The Msg may still hold the virtual session. Retiring

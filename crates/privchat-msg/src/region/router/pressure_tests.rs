@@ -25,7 +25,7 @@ impl SessionHandler for Writer {
     async fn on_disconnected(&self, _: SessionId, _: CloseReason) {}
     async fn on_message(&self, _: SessionId, p: Packet, _: SessionSender) {
         if p.payload().as_ref() == b"proxy-origin" {
-            let (origin, _, _) = Origin::decode_link(p.ext_header(), true).unwrap();
+            let (origin, _, _) = Origin::decode_link(p.metadata(), true).unwrap();
             assert_eq!(origin.source, 3);
             assert_eq!(origin.client.to_string(), "203.0.113.10:6789");
             assert_eq!(origin.peer.to_string(), "127.0.0.1:3210");
@@ -33,7 +33,7 @@ impl SessionHandler for Writer {
         }
     }
     async fn on_request(&self, _: SessionId, p: Packet, r: Responder) {
-        match p.ext_header() {
+        match p.metadata() {
             ROUTE_CHALLENGE => r.respond_detached(vec![2; 32]),
             REGISTER => r.respond_detached(
                 serde_json::to_vec(&Lease {
@@ -55,7 +55,7 @@ impl SessionHandler for Writer {
             }
             HEARTBEAT => r.respond_detached(b"ok".to_vec()),
             _ => {
-                let (route, header) = Route::parse(p.ext_header()).unwrap().unwrap();
+                let (route, header) = Route::parse(p.metadata()).unwrap().unwrap();
                 let (_, trace, budget) = Origin::decode_link(header, true).unwrap();
                 if route.channel == 45 {
                     self.frozen.fetch_add(1, Ordering::Relaxed);
@@ -102,7 +102,7 @@ async fn expect_busy_send(gate: &TransportClient, origin: &Origin, channel_id: u
     })?;
     let opts = RequestOptions::new()
         .biz_type(MessageType::SendMessageRequest as u8)
-        .ext_header(origin.encode_request(None, Some(Duration::from_secs(2)))?)
+        .metadata(origin.encode_request(None, Some(Duration::from_secs(2)))?)
         .timeout(Duration::from_secs(3));
     let (binding, body) = split_response(gate.request_with_options(data.into(), opts).await?)?;
     assert_eq!(binding, origin.binding);
@@ -132,7 +132,7 @@ fn request(channel: u64, origin: &Origin) -> (Bytes, RequestOptions) {
         encode_message(&rpc).unwrap().into(),
         RequestOptions::new()
             .biz_type(MessageType::RpcRequest as u8)
-            .ext_header(origin.encode().unwrap())
+            .metadata(origin.encode().unwrap())
             .timeout(Duration::from_secs(18)),
     )
 }
@@ -213,7 +213,7 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
     let lease = gate
         .request_with_options(
             hello.into(),
-            RequestOptions::new().ext_header(Bytes::from_static(REGISTER)),
+            RequestOptions::new().metadata(Bytes::from_static(REGISTER)),
         )
         .await?;
     assert_eq!(serde_json::from_slice::<Lease>(&lease)?.generation, 7);
@@ -246,7 +246,7 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
         .request_with_options(
             Bytes::new(),
             RequestOptions::new()
-                .ext_header(Bytes::from_static(HEARTBEAT))
+                .metadata(Bytes::from_static(HEARTBEAT))
                 .timeout(Duration::from_secs(2)),
         )
         .await?;
@@ -272,14 +272,14 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
         .request_with_options(
             open.encode()?,
             RequestOptions::new()
-                .ext_header(Bytes::from_static(OPEN))
+                .metadata(Bytes::from_static(OPEN))
                 .timeout(Duration::from_secs(2)),
         )
         .await?;
     assert_eq!(opened.as_ref(), b"opened");
     gate.send_with_options(
         Bytes::from_static(b"proxy-origin"),
-        SendOptions::new().ext_header(origin.encode()?),
+        SendOptions::new().metadata(origin.encode()?),
     )
     .await?;
     timeout(Duration::from_secs(2), writer.forwarded.notified()).await?;
@@ -304,7 +304,7 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
         gate.request_with_options(
             Bytes::new(),
             RequestOptions::new()
-                .ext_header(Bytes::from_static(HEARTBEAT))
+                .metadata(Bytes::from_static(HEARTBEAT))
                 .timeout(Duration::from_secs(2)),
         )
     };
@@ -325,7 +325,7 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
     for _ in 0..2 {
         let (data, opts) = request(43, &origin);
         let opts =
-            opts.ext_header(origin.encode_request(Some([7; 16]), Some(Duration::from_secs(2)))?);
+            opts.metadata(origin.encode_request(Some([7; 16]), Some(Duration::from_secs(2)))?);
         assert_eq!(
             gate.request_with_options(data, opts).await?.as_ref(),
             b"other partition"
@@ -338,7 +338,7 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
         assert!(budgets[1] + Duration::from_millis(30) <= budgets[0]);
     }
     let (data, opts) = request(43, &origin);
-    let opts = opts.ext_header(origin.encode_request(None, Some(Duration::ZERO))?);
+    let opts = opts.metadata(origin.encode_request(None, Some(Duration::ZERO))?);
     assert_busy(gate.request_with_options(data, opts).await?, &origin)?;
     assert_eq!(writer.budgets.lock().unwrap().len(), 3);
     assert_eq!(writer.corrections.load(Ordering::Relaxed), 1);

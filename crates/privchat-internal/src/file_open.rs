@@ -393,7 +393,7 @@ impl Opener {
             }
             ensure!(self.agent.view().permits(&target), "File owner expired");
             let opts = RequestOptions::new()
-                .ext_header(trace_header::encode(HEADER, trace)?)
+                .metadata(trace_header::encode(HEADER, trace)?)
                 .timeout(TIMEOUT);
             if let Ok(Ok(reply)) =
                 tokio::time::timeout(TIMEOUT, c.request_with_options(wire.clone(), opts)).await

@@ -411,7 +411,7 @@ impl Client {
     }
     pub async fn call(&self, request: &Request, trace: Uuid) -> Result<Answer> {
         let opts = RequestOptions::new()
-            .ext_header(crate::trace_header::encode(HEADER, trace)?)
+            .metadata(crate::trace_header::encode(HEADER, trace)?)
             .timeout(DEADLINE);
         let data = tokio::time::timeout(
             DEADLINE,

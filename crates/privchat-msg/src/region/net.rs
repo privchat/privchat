@@ -443,7 +443,7 @@ impl SessionHandler for Listener {
         let Some((&from, _)) = self
             .headers
             .iter()
-            .find(|(_, h)| h.as_ref() == p.ext_header())
+            .find(|(_, h)| h.as_ref() == p.metadata())
         else {
             self.sessions.close(session).await;
             return;
@@ -470,7 +470,7 @@ impl SessionHandler for Listener {
         let Some((&from, _)) = self
             .headers
             .iter()
-            .find(|(_, h)| h.as_ref() == p.ext_header())
+            .find(|(_, h)| h.as_ref() == p.metadata())
         else {
             self.sessions.close(session).await;
             return;
@@ -661,7 +661,7 @@ fn outbound(
                         }
                         let hello = client.request_with_options(
                             Bytes::from_static(HELLO),
-                            RequestOptions::new().ext_header(header.clone()),
+                            RequestOptions::new().metadata(header.clone()),
                         );
                         if !matches!(
                             tokio::time::timeout(Duration::from_secs(1), hello).await,
@@ -678,7 +678,7 @@ fn outbound(
                     let send = active
                         .as_ref()
                         .unwrap()
-                        .send_with_options(data, SendOptions::new().ext_header(header.clone()));
+                        .send_with_options(data, SendOptions::new().metadata(header.clone()));
                     if !matches!(
                         tokio::time::timeout(Duration::from_millis(750), send).await,
                         Ok(Ok(()))

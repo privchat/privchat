@@ -1917,7 +1917,7 @@ impl ChatServer {
             });
             let server = Arc::new(
                 TransportServerBuilder::new()
-                    .limits(msgtrans::ServerLimits::new().max_ext_header_size(1024 + crate::regional::ingress::SIZE))
+                    .limits(msgtrans::ServerLimits::new().max_metadata_size(1024 + crate::regional::ingress::SIZE))
                     .max_connections(keys_count)
                     .protocol(cfg)
                     .build(ingress.clone())

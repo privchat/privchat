@@ -715,7 +715,7 @@ impl Ingress {
     async fn handle(&self, link: SessionId, p: Packet, reply: Option<Responder>) -> Result<()> {
         let received = Instant::now();
         let arrival = crate::regional::submit_timing::trace_enabled().then_some(received);
-        let ext = p.ext_header();
+        let ext = p.metadata();
         if ext == ROUTE_CHALLENGE {
             ensure!(!self.ingress_keys.is_empty() && p.payload().is_empty(), "unexpected Msg challenge");
             let r = reply.context("challenge requires request")?;

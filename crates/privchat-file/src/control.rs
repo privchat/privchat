@@ -118,7 +118,7 @@ impl SessionHandler for Handler {
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, p: Packet, reply: Responder) {
-        let Ok(trace) = trace_header::decode(HEADER, p.ext_header()) else {
+        let Ok(trace) = trace_header::decode(HEADER, p.metadata()) else {
             return;
         };
         let outcome = async {
@@ -145,7 +145,7 @@ impl SessionHandler for Handler {
             let _ = reply
                 .respond_with_options(
                     outcome.unwrap_or_else(|_| vec![0]),
-                    msgtrans::SendOptions::new().ext_header(h),
+                    msgtrans::SendOptions::new().metadata(h),
                 )
                 .await;
         }
@@ -179,7 +179,7 @@ pub async fn listener(
         .limits(
             msgtrans::ServerLimits::new()
                 .max_payload_size(LIMIT)
-                .max_ext_header_size(64),
+                .max_metadata_size(64),
         )
         .max_connections(64)
         .build(Arc::new(Handler {

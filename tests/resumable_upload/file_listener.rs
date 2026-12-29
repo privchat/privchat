@@ -427,7 +427,7 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
                 conn.request_with_options(
                     cmd.encode().unwrap(),
                     RequestOptions::new()
-                        .ext_header(
+                        .metadata(
                             privchat_internal::trace_header::encode(HEADER, uuid::Uuid::new_v4())
                                 .unwrap(),
                         )

@@ -143,7 +143,7 @@ export PATH="$PWD/flatbuffers/build:$PATH"
 ```bash
 git clone --depth 1 https://github.com/privchat/privchat.git
 git init -q msgtrans
-git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 533505f5e04561aa70d4af054667aeaeff52dd34
+git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git bc3f58e79c26f5b31164aa55a0aed323d2d302b7
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
 git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 2c5c039ba6aa9c651bdc1391ca491b4937391937
