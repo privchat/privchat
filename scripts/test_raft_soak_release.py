@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from gate_soak_status import PROPOSAL_FIELDS, check_proposal_lanes, status
 from raft_soak_release import rss_growth, verify
 
 
@@ -20,8 +21,11 @@ class ReleaseTest(unittest.TestCase):
                                         hot_page_pinned_bypasses_total=0,
                                         journal_wal_file_bytes=12, committed_index=1,
                                         applied_index=1, persisted_index=1)})
+        sample["groups"]["0"].update({
+            prefix + field: 0 for prefix in ("proposal_", "proposal_regular_", "proposal_delivery_")
+            for field in PROPOSAL_FIELDS})
         audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
-        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v3"]
+        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v4"]
         for i in (1, 2):
             self.lines.append(json.dumps(dict(worker=0, round=i, ts=i*60, rss_kib=[1],
                                               latency_us=[1000]*50 + [2000]*45 + [3000]*5,
@@ -40,6 +44,31 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.run_check()["result"], "smoke-only")
         with self.assertRaises(ValueError):
             self.run_check(seconds=86400, elapsed=86500)
+
+    def test_proposal_lane_snapshot_and_legacy_status(self):
+        row = json.loads(self.lines[3])
+        sample = row["projection_sample"]
+        group = sample["groups"]["0"]
+        group.update(proposal_regular_completed_total=4, proposal_delivery_completed_total=3,
+                     proposal_completed_total=7, proposal_regular_max_microseconds=8,
+                     proposal_delivery_max_microseconds=9, proposal_max_microseconds=9)
+        with self.assertRaises(ValueError):
+            check_proposal_lanes(sample, 1)
+        sample["groups"]["1"] = dict(group)
+        check_proposal_lanes(sample, 2)
+        for key, value in (("proposal_max_microseconds", 17), ("proposal_completed_total", 4),
+                           ("proposal_regular_active", False), ("proposal_delivery_slow_total", -1)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_proposal_lanes(dict(groups={"0": group, "1": {**group, key: value}}), 2)
+        row = json.loads(self.lines[3])
+        del row["projection_sample"]["groups"]["0"]["proposal_delivery_active"]
+        self.lines[3] = json.dumps(row)
+        with self.assertRaisesRegex(ValueError, "audit batch 1"):
+            self.run_check()
+        self.lines[2] = "raft_batch_audit v3"
+        with self.assertRaisesRegex(ValueError, "unexpected raft_batch_audit"):
+            self.run_check()
+        self.assertEqual(status(self.path)[1], 0)
 
     def test_verify_rejects_over_budget_retained_page(self):
         row = json.loads(self.lines[3])

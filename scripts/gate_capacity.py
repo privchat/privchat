@@ -14,7 +14,7 @@ import threading
 import time
 
 from gate_msg_acceptance import actor_sample, report_submit_waits, until
-from gate_soak_status import check_native_wal, check_hot_pages
+from gate_soak_status import check_native_wal, check_hot_pages, check_proposal_lanes
 
 
 # print can release the GIL between a large JSON payload and its newline.
@@ -137,7 +137,7 @@ class Capacity:
                 if direction and lane:
                     budgets=sample.setdefault("transport_available_bytes",{})
                     budgets.setdefault(direction[1],{})[lane[1]]=int(value)
-            elif re.fullmatch(r"(read_index|projection_wait|proposal)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)",key):
+            elif re.fullmatch(r"(read_index|projection_wait|proposal|proposal_regular|proposal_delivery)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)",key):
                 group=re.search(r'group="(\d+)"',labels)
                 if group: groups.setdefault(group[1],{})[key]=int(value)
             elif key in ("wal_index_charged_bytes","wal_index_admission_bytes","wal_index_warning","wal_index_throttled",
@@ -334,7 +334,7 @@ class Capacity:
         if kind=="soak": report_line("soak_seconds", seconds, "raft", int(self.raft), flush=True)
         if kind=="soak" and self.raft:
             assert self.audit is not None
-            report_line("raft_batch_audit v3",flush=True)
+            report_line("raft_batch_audit v4",flush=True)
         report_line(kind, "listeners",len(self.targets),"initial_rss_KiB",self.rss(),flush=True)
         try:
             with concurrent.futures.ThreadPoolExecutor(32) as pool:
@@ -478,6 +478,7 @@ class Capacity:
                             group_count = len(extra["raft_audit"]["target"])
                             check_native_wal(extra["projection_sample"], group_count)
                             check_hot_pages(extra["projection_sample"], group_count)
+                            check_proposal_lanes(extra["projection_sample"], group_count)
                         else:
                             extra["projection_sample"]=self.raft_sample()
                         extra["raft_journal_bytes"]=sum(f.stat().st_size for f in self.tmp.glob("node-*/**/raft.wal") if f.is_file())

@@ -385,6 +385,8 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(Acceptance.wait_samples(fixture), {})
             (metrics / "privchat_raft.fixture.local.2.prom").write_text(
                 'privchat_raft_read_index_retries_total{node="2",group="1"} 4\n'
+                'privchat_raft_proposal_regular_slow_total{node="2",group="1"} 2\n'
+                'privchat_raft_proposal_delivery_slow_total{node="2",group="1"} 5\n'
                 'privchat_raft_proposal_slow_total{node="2",group="1"} 7\n'
                 'privchat_raft_projection_wait_incomplete_total{node="2",group="0"} 3\n'
                 'privchat_raft_journal_flushes_total{node="2",group="0"} 22\n'
@@ -392,6 +394,8 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(Acceptance.wait_samples(fixture), {
                 ("1","read_index"): {"retries_total": 4},
                 ("1","proposal"): {"slow_total": 7},
+                ("1","proposal_regular"): {"slow_total": 2},
+                ("1","proposal_delivery"): {"slow_total": 5},
                 ("0","projection_wait"): {"incomplete_total": 3},
             })
             (metrics / "privchat_raft.fixture.local.3.prom").write_text(
@@ -409,6 +413,8 @@ class CapacityOutcomes(unittest.TestCase):
             groups = snapshot["groups"]
             self.assertEqual(groups["1"]["read_index_retries_total"], 4)
             self.assertEqual(groups["1"]["proposal_slow_total"], 7)
+            self.assertEqual(groups["1"]["proposal_regular_slow_total"], 2)
+            self.assertEqual(groups["1"]["proposal_delivery_slow_total"], 5)
             self.assertEqual(groups["0"]["projection_wait_incomplete_total"], 3)
 
     def test_native_wal_soak_requires_every_voter_and_balanced_phase_counts(self):

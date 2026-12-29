@@ -42,7 +42,30 @@ def check_native_wal(sample, count):
                 raise ValueError("invalid WAL phase counts")
 
 
-def batch_evidence(rows, native=False):
+PROPOSAL_FIELDS = ("active", "completed_total", "microseconds_total", "slow_total",
+                   "incomplete_total", "max_microseconds")
+
+
+def check_proposal_lanes(sample, count):
+    groups = sample["groups"]
+    if set(groups) != {str(g) for g in range(count)}:
+        raise ValueError("missing proposal group")
+    for group, row in groups.items():
+        for field in PROPOSAL_FIELDS:
+            values = [row.get(prefix + field) for prefix in
+                      ("proposal_", "proposal_regular_", "proposal_delivery_")]
+            if any(type(n) is not int or not 0 <= n < 2**64 for n in values):
+                raise ValueError(f"invalid proposal field {field} group {group}")
+            total, regular, delivery = values
+            # The exporter derives all three from the same pair of loads.
+            # Do not compare different fields sampled during concurrent updates.
+            expected = (max(regular, delivery) if field == "max_microseconds"
+                        else min(regular + delivery, 2**64 - 1))
+            if total != expected or (count == 1 and delivery):
+                raise ValueError(f"inconsistent proposal field {field} group {group}")
+
+
+def batch_evidence(rows, native=False, lanes=False):
     """Check direct PG and voter reads against each fixed post-batch target."""
     previous = {}
     maximum = 0
@@ -58,6 +81,8 @@ def batch_evidence(rows, native=False):
                 raise ValueError
             if set(sample["groups"]) != {str(g) for g in range(count)}:
                 raise ValueError
+            if lanes:
+                check_proposal_lanes(sample, count)
             if native:
                 check_native_wal(sample, count)
             for g, value in enumerate(target):
@@ -119,7 +144,7 @@ def status(path):
     if len(rows) > expected or any(row.get("worker") != 0 or row.get("round") != i
                                    for i, row in enumerate(rows, 1)):
         return "INVALID batch sequence", 1
-    if raft and "raft_batch_audit v3" in lines:
+    if raft and ("raft_batch_audit v3" in lines or "raft_batch_audit v4" in lines):
         for i, row in enumerate(rows, 1):
             try:
                 batch_latencies(row)
@@ -139,9 +164,10 @@ def status(path):
                     f"segments {latest['raft_segments']}")
         headers = [line for line in lines if line.startswith("raft_batch_audit")]
         if headers or any("raft_audit" in row for row in rows):
-            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"], ["raft_batch_audit v3"]):
+            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"], ["raft_batch_audit v3"], ["raft_batch_audit v4"]):
                 return "INVALID Raft audit header", 1
-            audit, code = batch_evidence(rows, native=headers != ["raft_batch_audit v1"])
+            audit, code = batch_evidence(rows, native=headers != ["raft_batch_audit v1"],
+                                         lanes=headers == ["raft_batch_audit v4"])
             if code:
                 return audit, code
             summary += ", "+audit
