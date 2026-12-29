@@ -36,15 +36,31 @@ This extraction does not extend which domain writes enter Raft.
 
 ## Single-region deployment
 
-Gate, Msg, Logic and File are four ownership boundaries. Deployment can
-combine roles. The current single-region path embeds Logic in the serving
-Msg process. A three-voter cluster tolerates one lost voter while a five-voter
+The cost-effective target runs multiple Gates, one Msg, one Logic and
+multiple File nodes as independent processes. Msg and Logic can share a host.
+Logic synchronously commits standalone writes to PostgreSQL before acknowledgment. Msg and Logic
+remain single points of failure. Verify separate
+startup, business calls, message persistence, upload and download, and
+database isolation before advertising this topology.
+
+Run at least two File nodes in separate failure domains per upload region.
+Route new sessions to healthy nodes with available bandwidth and access to
+the selected storage source. Changing Gates must preserve upload affinity.
+Stop one File and verify new uploads avoid it. Local sessions must wait for
+their owner or explicitly restart. Only negotiated takeover with the old
+writer fenced may resume elsewhere. Verify a single publication and count
+restarted uploads separately from successful resumes.
+
+The current two-role compatibility path embeds Logic and File in the
+serving Msg process. Standalone keeps all roles in one process.
+
+A three-voter cluster tolerates one lost voter while a five-voter
 cluster tolerates two, assuming a connected majority and the required
 storage remain available. Adding voters does not add business API replicas.
 Only the group-zero coordinator starts the full application after binding
 groups, acquiring the PostgreSQL writer lock and passing the recovery barrier.
 
-Start with multiple Gates and three voters on independent failure domains.
+For regional Raft, start with multiple Gates and three voters on independent failure domains.
 Budget projection, foreground work and background tasks independently.
 Independent File deployment should follow attachment load. Remote Logic
 replicas should follow measured API or task pressure. They must still

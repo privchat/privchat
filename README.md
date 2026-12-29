@@ -64,10 +64,17 @@ is in the code now and can be checked by reading it.*
 
 ## Global Gateway Server nodes and a regional Raft Message Server cluster
 
+**Cost-effective target deployment** uses multiple Gates, one Msg, one
+Logic and multiple File nodes in one region. Msg and Logic can share a
+host as separate processes. Place File nodes in separate failure domains
+and scale attachment bandwidth independently of Gate connections. Only Logic connects to PostgreSQL.
+Independent Logic and File executables are pending. The table and
+diagram below describe the current binaries.
+
 | Deployment | Processes | When to use it |
 |---|---|---|
 | Standalone (default) | `privchat` | Start locally with one process for connections and messaging. Writes use PostgreSQL transactions. |
-| Distributed ingress | Multiple `privchat-gate` nodes and one `privchat-msg` | Put entry points near users and scale connection capacity independently of the message writer. |
+| Distributed ingress (compatibility mode) | Multiple `privchat-gate` nodes and one `privchat-msg` | Put entry points near users and scale connection capacity independently of the message writer. |
 | Regional Raft (experimental) | Multiple Gates and 3, 5 or 7 voting Msg nodes | Exercise quorum commits, failover, shard migration and recovery in an isolated environment. |
 
 ```text
