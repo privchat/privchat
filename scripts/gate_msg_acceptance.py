@@ -567,7 +567,7 @@ class Acceptance:
             return {}
         result={}
         for stage, key, group, value in re.findall(
-                r'^privchat_raft_(read_index|projection_wait|proposal)_(completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)\{[^}]*group="(\d+)"\} (\d+)$',
+                r'^privchat_raft_(read_index|projection_wait|proposal|proposal_regular|proposal_delivery)_(completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total)\{[^}]*group="(\d+)"\} (\d+)$',
                 path.read_text(), re.M):
             result.setdefault((group,stage),{})[key]=int(value)
         return result

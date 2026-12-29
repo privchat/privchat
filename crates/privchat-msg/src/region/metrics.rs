@@ -34,16 +34,21 @@ impl Wait {
     }
 
     fn publish(&self, name: &str, gauge: &mut impl FnMut(&str, u64)) {
-        for (key, value) in [
+        for (key, value) in self.values() {
+            gauge(&format!("{name}_{key}"), value);
+        }
+    }
+
+    fn values(&self) -> [(&'static str, u64); 6] {
+        [
             ("active", &self.active),
             ("completed_total", &self.finished),
             ("microseconds_total", &self.micros),
             ("slow_total", &self.slow),
             ("incomplete_total", &self.incomplete),
             ("max_microseconds", &self.longest),
-        ] {
-            gauge(&format!("{name}_{key}"), value.load(Relaxed));
-        }
+        ]
+        .map(|(key, value)| (key, value.load(Relaxed)))
     }
 }
 struct Observation<'a> {
@@ -182,9 +187,52 @@ pub(super) struct Waits {
     pub(super) read: Wait,
     pub(super) projection: Wait,
     pub(super) proposal: Wait,
+    pub(super) delivery: Wait,
     pub(super) retries: AtomicU64,
     pub(super) reused: AtomicU64,
     pub(super) caught_up: AtomicU64,
+}
+
+impl Waits {
+    // Split by admission lane, not payload. Single-group receipts use
+    // the regular lane. Preserve the old total without a second timer.
+    fn publish_proposals(&self, gauge: &mut impl FnMut(&str, u64)) {
+        for ((key, regular), (_, delivery)) in self
+            .proposal
+            .values()
+            .into_iter()
+            .zip(self.delivery.values())
+        {
+            let total = if key == "max_microseconds" {
+                regular.max(delivery)
+            } else {
+                regular.saturating_add(delivery)
+            };
+            gauge(&format!("proposal_{key}"), total);
+            gauge(&format!("proposal_regular_{key}"), regular);
+            gauge(&format!("proposal_delivery_{key}"), delivery);
+        }
+    }
+}
+
+#[test]
+fn proposal_lanes_preserve_totals_and_peak() {
+    let waits = Waits::default();
+    waits.proposal.finished.store(100, Relaxed);
+    waits.delivery.finished.store(95, Relaxed);
+    waits.proposal.longest.store(70, Relaxed);
+    waits.delivery.longest.store(90, Relaxed);
+    waits.delivery.incomplete.store(3, Relaxed);
+    let mut values = BTreeMap::new();
+    waits.publish_proposals(&mut |key, n| {
+        assert!(values.insert(key.to_owned(), n).is_none());
+    });
+    assert_eq!(values.len(), 18);
+    assert_eq!(values["proposal_completed_total"], 195);
+    assert_eq!(values["proposal_regular_completed_total"], 100);
+    assert_eq!(values["proposal_delivery_completed_total"], 95);
+    assert_eq!(values["proposal_max_microseconds"], 90);
+    assert_eq!(values["proposal_incomplete_total"], 3);
 }
 
 // One observation per delivered tick, including a late tick only once
@@ -297,7 +345,7 @@ impl Snapshot {
         };
         waits.read.publish("read_index", &mut gauge);
         waits.projection.publish("projection_wait", &mut gauge);
-        waits.proposal.publish("proposal", &mut gauge);
+        waits.publish_proposals(&mut gauge);
         gauge("journal_reused_views_total", waits.reused.load(Relaxed));
         gauge(
             "journal_caught_up_views_total",

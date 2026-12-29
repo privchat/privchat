@@ -107,6 +107,20 @@ class CapacityOutcomes(unittest.TestCase):
             for field,value in [("quorum",80000),("projection",90000),("shared_lock",30000),("channel_lock",70000),("claim_locks",50000),("locks",100001)]:
                 self.assertIn(f"'{field}': {value}",output.getvalue())
 
+    def test_proposal_waits_keep_lane_and_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory))
+            fixture.args.leader = 2
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            expected = {("1", "proposal"): 200, ("1", "proposal_regular"): 100,
+                        ("1", "proposal_delivery"): 100, ("0", "proposal_regular"): 79}
+            (root / "privchat_raft.fixture.local.2.prom").write_text("\n".join(
+                f'privchat_raft_{stage}_completed_total{{node="2",group="{group}"}} {n}'
+                for (group, stage), n in expected.items()))
+            self.assertEqual(Acceptance.wait_samples(fixture),
+                             {k: {"completed_total": v} for k, v in expected.items()})
+
     def test_journal_phases_separate_group_and_voter_and_ignore_counter_reset(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Mock(tmp=Path(directory))

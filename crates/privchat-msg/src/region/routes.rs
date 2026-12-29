@@ -183,8 +183,12 @@ impl Client {
                 Call::Write(data, context, tx, queued)
             },
         ));
-        let result = self.waits[group]
-            .proposal
+        let lane = if delivery {
+            &self.waits[group].delivery
+        } else {
+            &self.waits[group].proposal
+        };
+        let result = lane
             .measure(async {
                 tokio::time::timeout_at(deadline, rx)
                     .await
