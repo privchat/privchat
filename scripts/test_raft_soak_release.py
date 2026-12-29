@@ -16,6 +16,8 @@ class ReleaseTest(unittest.TestCase):
                         wal_replace_completed_total=0)
         sample = dict(sample_age_s=0, journal_voters={v: {"0": counters} for v in "123"},
                       groups={"0": dict(wal_index_admission_bytes=10, wal_index_charged_bytes=1,
+                                        hot_page_limit_bytes=16 << 20, hot_page_retained_bytes=0,
+                                        hot_page_pinned_bypasses_total=0,
                                         journal_wal_file_bytes=12, committed_index=1,
                                         applied_index=1, persisted_index=1)})
         audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
@@ -38,6 +40,14 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.run_check()["result"], "smoke-only")
         with self.assertRaises(ValueError):
             self.run_check(seconds=86400, elapsed=86500)
+
+    def test_verify_rejects_over_budget_retained_page(self):
+        row = json.loads(self.lines[3])
+        group = row["projection_sample"]["groups"]["0"]
+        group.update(hot_page_bytes=0, hot_page_retained_bytes=(16 << 20) + 1)
+        self.lines[3] = json.dumps(row)
+        with self.assertRaisesRegex(ValueError, "hot page budget"):
+            self.run_check()
 
     def test_reject_mismatched_run(self):
         for args in (dict(profile="other"), dict(groups=2), dict(elapsed=59)):

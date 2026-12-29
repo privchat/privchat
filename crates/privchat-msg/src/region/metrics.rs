@@ -306,6 +306,10 @@ impl Snapshot {
         gauge("read_index_retries_total", waits.retries.load(Relaxed));
         let (slots, bytes) = pages.usage();
         gauge("journal_read_slots_used", slots as u64);
+        let (retained, limit, bypasses) = pages.retention();
+        gauge("hot_page_retained_bytes", retained as u64);
+        gauge("hot_page_limit_bytes", limit as u64);
+        gauge("hot_page_pinned_bypasses_total", bypasses);
         disk.publish_wal(&mut gauge);
         node.journal.queue.publish("foreground_queue", &mut gauge);
         node.journal

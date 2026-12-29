@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import time
 
-from gate_soak_status import batch_latencies, status
+from gate_soak_status import batch_latencies, check_hot_pages, status
 
 
 def fingerprints(profile):
@@ -63,6 +63,7 @@ def verify(path, profile, groups, seconds, elapsed):
     for row in rows:
         if len(row["raft_audit"]["target"]) != groups:
             raise ValueError("unexpected group count")
+        check_hot_pages(row["projection_sample"], groups)
         stamp = row["ts"]
         if not math.isfinite(stamp) or (previous is not None and stamp <= previous):
             raise ValueError("invalid batch timestamp")

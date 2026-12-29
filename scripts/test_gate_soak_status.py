@@ -11,6 +11,23 @@ from types import SimpleNamespace
 
 
 class SoakStatus(unittest.TestCase):
+    def test_retained_bytes_include_evicted_pages_and_respect_each_group_limit(self):
+        from gate_soak_status import check_hot_pages
+        limit = 8 << 20
+        row = dict(hot_page_retained_bytes=limit, hot_page_limit_bytes=limit,
+                   hot_page_pinned_bypasses_total=2)
+        sample = dict(groups={"0": row, "1": dict(row, hot_page_bytes=0)})
+        check_hot_pages(sample, 2)
+        for field, bad in (("hot_page_retained_bytes", limit + 1), ("hot_page_limit_bytes", limit * 2),
+                           ("hot_page_bytes", limit + 1), ("hot_page_pinned_bypasses_total", -1),
+                           ("hot_page_retained_bytes", True)):
+            sample["groups"]["1"] = dict(row, **{field: bad})
+            with self.assertRaises(ValueError):
+                check_hot_pages(sample, 2)
+        sample["groups"]["1"] = {}
+        with self.assertRaises(ValueError):
+            check_hot_pages(sample, 2)
+
     def test_transport_pressure_is_separate_from_projection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

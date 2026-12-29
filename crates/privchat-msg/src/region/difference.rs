@@ -3,7 +3,7 @@
 use super::*;
 
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 // The key identifies an immutable applied prefix, not just a channel.
 // Never reuse an authorization decision: the RPC checks membership after
@@ -17,13 +17,22 @@ struct PageKey {
     after: u64,
 }
 type Page = (u64, Vec<Value>);
+// A reader can outlive eviction. Release the byte charge only after the
+// last reference drops its payload, even across pressure and recovery.
+struct CachedPage {
+    data: Box<[u8]>,
+    _charge: tokio::sync::OwnedSemaphorePermit,
+}
+
 #[derive(Default)]
 struct Pages {
     bytes: usize,
-    rows: std::collections::VecDeque<(PageKey, Arc<[u8]>)>,
+    rows: std::collections::VecDeque<(PageKey, Arc<CachedPage>)>,
 }
 pub(super) struct HotPages {
     limit: usize,
+    retained: Arc<tokio::sync::Semaphore>,
+    pinned_bypasses: AtomicU64,
     constrained: AtomicBool,
     readers: tokio::sync::Semaphore,
     reader_limit: usize,
@@ -31,9 +40,14 @@ pub(super) struct HotPages {
 }
 impl HotPages {
     pub(super) fn new(groups: usize) -> Self {
+        Self::with_limit(groups, (16usize << 20) / groups)
+    }
+    fn with_limit(groups: usize, limit: usize) -> Self {
         let reader_limit = 8usize.div_ceil(groups).max(2);
         Self {
-            limit: (16usize << 20) / groups,
+            limit,
+            retained: Arc::new(tokio::sync::Semaphore::new(limit)),
+            pinned_bypasses: AtomicU64::new(0),
             constrained: AtomicBool::new(false),
             readers: tokio::sync::Semaphore::new(reader_limit),
             reader_limit,
@@ -53,6 +67,13 @@ impl HotPages {
         (
             self.reader_limit - self.readers.available_permits(),
             self.inner.try_lock().ok().map(|p| p.bytes),
+        )
+    }
+    pub(super) fn retention(&self) -> (usize, usize, u64) {
+        (
+            self.limit - self.retained.available_permits(),
+            self.limit,
+            self.pinned_bypasses.load(Ordering::Relaxed),
         )
     }
     fn reserve(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
@@ -79,12 +100,15 @@ impl HotPages {
                 .find(|(k, _)| *k == key)
                 .map(|(_, data)| data.clone())
         });
-        if let Some(data) = hit {
-            return Ok(Some(serde_json::from_slice(&data)?));
+        if let Some(cached) = hit {
+            return Ok(Some(serde_json::from_slice(&cached.data)?));
         }
         let page = read()?;
         if let Some(ref p) = page {
-            let data: Arc<[u8]> = serde_json::to_vec(p)?.into();
+            if self.constrained.load(Ordering::Acquire) {
+                return Ok(page);
+            }
+            let data = serde_json::to_vec(p)?.into_boxed_slice();
             if data.len() <= self.limit {
                 if let Ok(mut cache) = self.inner.try_lock() {
                     if self.constrained.load(Ordering::Acquire) {
@@ -96,10 +120,26 @@ impl HotPages {
                             let Some((_, old)) = cache.rows.pop_front() else {
                                 break;
                             };
-                            cache.bytes -= old.len();
+                            cache.bytes -= old.data.len();
                         }
+                        // Never wait on another reader or turn a successful WAL
+                        // read into a retry just because cache admission failed.
+                        let Ok(charge) = self
+                            .retained
+                            .clone()
+                            .try_acquire_many_owned(data.len() as u32)
+                        else {
+                            self.pinned_bypasses.fetch_add(1, Ordering::Relaxed);
+                            return Ok(page);
+                        };
                         cache.bytes += data.len();
-                        cache.rows.push_back((key, data));
+                        cache.rows.push_back((
+                            key,
+                            Arc::new(CachedPage {
+                                data,
+                                _charge: charge,
+                            }),
+                        ));
                     }
                 }
             }
@@ -1606,9 +1646,48 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn evicted_page_stays_charged_until_last_reader_releases_it() -> Result<()> {
+        let key = PageKey {
+            channel: 7,
+            epoch: 1,
+            from: 1,
+            end: 5,
+            after: 1,
+        };
+        let next = PageKey { channel: 8, ..key };
+        let page: Page = (5, vec![json!({"pts": 2})]);
+        let limit = serde_json::to_vec(&page)?.len();
+        for pressure in [false, true] {
+            let cache = HotPages::with_limit(2, limit);
+            let read = || Ok(Some(page.clone()));
+            cache.load(key, read)?;
+            // Exercise the same Arc lifetime as a cache hit decoding outside the mutex.
+            let held = cache.inner.lock().unwrap().rows[0].1.clone();
+            let second = held.clone();
+            if pressure {
+                cache.set_pressure(true);
+                cache.set_pressure(false);
+            }
+            assert_eq!(cache.load(next, read)?, Some(page.clone()));
+            assert_eq!(cache.usage(), (0, Some(0)));
+            assert_eq!(cache.retention(), (limit, limit, 1));
+            drop(held);
+            assert_eq!(cache.retention(), (limit, limit, 1));
+            drop(second);
+            assert_eq!(cache.retention(), (0, limit, 1));
+            cache.load(next, read)?;
+            assert_eq!(
+                cache.load(next, || panic!("expected cache hit"))?,
+                Some(page.clone())
+            );
+            assert_eq!(cache.retention(), (limit, limit, 1));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hot_pages_are_bounded_and_never_cross_views() -> Result<()> {
-        let mut cache = HotPages::new(16);
-        cache.limit = 80;
+        let cache = HotPages::with_limit(16, 80);
         let k = PageKey {
             channel: 7,
             epoch: 1,

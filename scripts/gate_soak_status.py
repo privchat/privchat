@@ -4,6 +4,22 @@ import sys
 import time
 from pathlib import Path
 
+def check_hot_pages(sample, count):
+    groups = sample["groups"]
+    if count not in (1, 2, 4, 8, 16) or set(groups) != {str(g) for g in range(count)}:
+        raise ValueError("missing hot page group")
+    for row in groups.values():
+        limit = row.get("hot_page_limit_bytes")
+        retained = row.get("hot_page_retained_bytes")
+        bypasses = row.get("hot_page_pinned_bypasses_total")
+        # The index lock may be busy. Resident and retained bytes are
+        # independently sampled, so compare each only with the hard limit.
+        resident = row.get("hot_page_bytes", 0)
+        if (any(type(n) is not int or n < 0 for n in (limit, retained, bypasses, resident))
+                or limit != (16 << 20) // count or max(resident, retained) > limit):
+            raise ValueError("invalid hot page budget")
+
+
 def check_native_wal(sample, count):
     """Each voter publishes its group counters in a single atomic file."""
     voters = sample["journal_voters"]

@@ -14,7 +14,7 @@ import threading
 import time
 
 from gate_msg_acceptance import actor_sample, report_submit_waits, until
-from gate_soak_status import check_native_wal
+from gate_soak_status import check_native_wal, check_hot_pages
 
 
 # print can release the GIL between a large JSON payload and its newline.
@@ -145,6 +145,7 @@ class Capacity:
                          "channel_batches_total","channel_batch_entries_total","leader_id","term","pending_entries","pending_bytes","oldest_seconds","inflight_reads",
                          "projection_failures_total","projection_deadlines_total","projection_consecutive_failures",
                          "headroom_rejections_total","shard_refusals_total","shard_queue_refusals_total","snapshot_timeouts_total","snapshots_inflight","stall_seconds",
+                         "hot_page_retained_bytes","hot_page_limit_bytes","hot_page_pinned_bypasses_total",
                          "hot_page_bytes","journal_read_slots_used","inflight_writes","throttled","projection_warning","disk_throttled","disk_warning","disk_probe_ok","committed_index","applied_index","persisted_index"):
                 group=re.search(r'group="(\d+)"',labels)
                 if group: groups.setdefault(group[1],{})[key]=int(value)
@@ -473,7 +474,9 @@ class Capacity:
                             # Retain timings only. No message IDs, contents or user identifiers.
                             extra["latency_us"] = sorted(row[2] for row in rows)
                             extra["raft_audit"],extra["projection_sample"]=self.audit(self.raft_sample)
-                            check_native_wal(extra["projection_sample"],len(extra["raft_audit"]["target"]))
+                            group_count = len(extra["raft_audit"]["target"])
+                            check_native_wal(extra["projection_sample"], group_count)
+                            check_hot_pages(extra["projection_sample"], group_count)
                         else:
                             extra["projection_sample"]=self.raft_sample()
                         extra["raft_journal_bytes"]=sum(f.stat().st_size for f in self.tmp.glob("node-*/**/raft.wal") if f.is_file())
