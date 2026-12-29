@@ -1276,6 +1276,7 @@ impl FileService {
 
         let file_path = self.generate_file_path(&stored_sha256, &file_type, &fields.filename);
 
+        session.begin_publication().await?;
         self.publish_and_record(
             StagedObject {
                 file_id: m.reserved_file_id,

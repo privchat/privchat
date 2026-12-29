@@ -140,6 +140,12 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
         .timeout(Duration::from_secs(4))
         .build()?;
     let base = format!("http://{file}/api/app/files");
+    let abort = |url: &str, token: &str| {
+        client
+            .post(format!("{url}/abort"))
+            .header("X-Upload-Token", token)
+            .send()
+    };
     let status = || {
         client
             .get(format!("{base}/status"))
@@ -182,6 +188,18 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
     .fetch_one(&directory)
     .await?;
     assert_eq!(ready, capabilities);
+    if !proxy {
+        let manifest = rig.session_dir(&token).join("manifest.json");
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("publication_guard")
+            .unwrap();
+        fs::write(manifest, serde_json::to_vec(&legacy)?)?;
+        assert_eq!(abort(&base, &token).await?.status(), 503);
+        assert_eq!(status().await?.status(), 200);
+    }
     if proxy {
         use privchat::rpc::file::request_chunked_upload_token::{
             issue_chunked_upload_token, ChunkedTokenServices,
@@ -274,6 +292,19 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             let b_session = ChunkedSession::open(&root, &b).unwrap();
             assert_eq!(b_session.manifest().file_node.as_deref(), Some("file-2"));
             let base_b = format!("http://{other}/api/app/files");
+            assert_eq!(abort(&base, &b).await?.status(), 503);
+            let held = b_session.try_lock()?.unwrap();
+            let busy = abort(&base_b, &b).await?;
+            assert_eq!(busy.status(), 409);
+            assert_eq!(busy.json::<serde_json::Value>().await?["code"], 20612);
+            drop(held);
+            let wrong = format!(
+                "{}.{}",
+                b.split_once('.').unwrap().0,
+                a.split_once('.').unwrap().1
+            );
+            assert_eq!(abort(&base_b, &wrong).await?.status(), 200);
+            assert!(b_session.dir().exists());
             let put = |url: &str, offset: usize, part: &[u8]| {
                 client
                     .put(format!("{url}/chunk?offset={offset}"))
@@ -319,7 +350,27 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             assert_eq!(code, StatusCode::OK, "{result}");
             assert_eq!(rig.stored_bytes(file_id_of(&result)).await, sealed);
             assert_eq!(rig.rows_of(&pool, uid).await, 1);
-            assert_eq!(rig.abort(&a).await.0, StatusCode::OK);
+            let completed = abort(&base_b, &b).await?;
+            assert_eq!(completed.status(), 409);
+            assert_eq!(completed.json::<serde_json::Value>().await?["code"], 20614);
+            fs::remove_file(b_session.dir().join("completed.json"))?;
+            let pending = abort(&base_b, &b).await?;
+            assert_eq!(pending.status(), 409);
+            assert_eq!(pending.json::<serde_json::Value>().await?["code"], 20612);
+            assert_eq!(put(&base_b, 0, &sealed[..UNIT]).await?.status(), 409);
+            let (code, recovered) = rig.complete(&b).await;
+            assert_eq!(code, StatusCode::OK, "{recovered}");
+            assert_eq!(file_id_of(&recovered), file_id_of(&result));
+            assert_eq!(rig.stored_bytes(file_id_of(&result)).await, sealed);
+            assert_eq!(rig.rows_of(&pool, uid).await, 1);
+            for _ in 0..2 {
+                let ack = abort(&base, &a).await?;
+                assert_eq!(ack.status(), 200);
+                assert_eq!(
+                    ack.json::<serde_json::Value>().await?["data"]["aborted"],
+                    true
+                );
+            }
             cleanup(&pool, &[uid]).await;
             return Ok(());
         }
@@ -394,7 +445,7 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
                 let first = send(&command).await?;
                 assert_eq!(first.len(), 24);
                 assert_eq!(send(&command).await?, first);
-                assert_eq!(rig.abort(&replay_token).await.0, StatusCode::OK);
+                assert_eq!(abort(&base, &replay_token).await?.status(), 200);
                 assert_eq!(send(&command).await?.as_ref(), &[0]);
                 assert!(!dir.exists());
             }

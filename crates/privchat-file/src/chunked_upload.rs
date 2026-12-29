@@ -156,6 +156,9 @@ pub struct Manifest {
     /// Stable owner, independent of the process lease. Older manifests are unbound.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub file_node: Option<String>,
+    /// Only publishers supporting the durable pre-publication fence may issue v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_guard: Option<u8>,
     pub secret_sha256: String,
     pub uploader_id: u64,
     pub total_size: u64,
@@ -443,6 +446,7 @@ impl ChunkedSession {
         let s3 = input.s3.as_ref();
         let manifest = Manifest {
             file_node,
+            publication_guard: (input.transport == TRANSPORT_PROXY_OFFSET_V1).then_some(1),
             secret_sha256: sha256_hex(secret.as_bytes()),
             uploader_id: input.uploader_id,
             total_size: input.total_size,
@@ -770,6 +774,25 @@ impl ChunkedSession {
         // 身份判据在 complete：`verify_attachment` 流式解密重算明文摘要，并顺带
         // 产出权威的密文摘要落进对象行。密文摘要证明不了身份，少这道预检不丢任何保证。
         Ok((out_path, total, sha))
+    }
+
+    pub fn publication_started(&self) -> Result<bool> {
+        self.dir.join("publishing.json").try_exists()
+            .map_err(|e| ServerError::Internal(format!("读取发布标记失败: {e}")))
+    }
+
+    /// Called with the session lock after verification, before any publish side effect.
+    pub async fn begin_publication(&self) -> Result<()> {
+        let dir = self.dir.clone();
+        let file_id = self.manifest.reserved_file_id;
+        tokio::task::spawn_blocking(move || {
+            write_json_atomic(&dir, "publishing.json", &Completed { file_id })
+        }).await.map_err(|e| ServerError::Internal(format!("写发布标记失败: {e}")))?
+    }
+
+    pub(crate) fn discard_durably(&self) -> Result<()> {
+        self.discard()?;
+        fsync_dir(self.dir.parent().expect("session directory has a parent"))
     }
 
     /// 删除整个会话目录。**调用方必须持锁**（锁文件随目录一起消失，锁随句柄释放）。

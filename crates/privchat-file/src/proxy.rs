@@ -99,9 +99,7 @@ pub async fn put(
             ));
         }
         // 已完成的会话不再收字节：迟到的分片对结果没有意义。
-        if session.completed_file_id()?.is_some() {
-            return Err(coded(20614, 409, "该上传已完成"));
-        }
+        ensure_mutable(&session)?;
 
         let outcome = match session.write_part(offset, &body, &declared) {
             Ok(PartOutcome::Written) => "written",
@@ -129,6 +127,34 @@ pub async fn put(
     })
     .await
     .map_err(|_| UploadError::Internal("分片写入任务失败".into()))?
+}
+
+fn ensure_mutable(session: &ChunkedSession) -> Result<(), Failure> {
+    if session.completed_file_id()?.is_some() {
+        return Err(coded(20614, 409, "该上传已完成"));
+    }
+    if session.publication_started()? {
+        return Err(coded(20612, 409, "发布结果待确认，请重试 complete"));
+    }
+    Ok(())
+}
+
+/// No database access here. An older publisher may have committed without a marker.
+pub async fn abort(session: ChunkedSession) -> Result<(), Failure> {
+    if session.manifest().transport != TRANSPORT_PROXY_OFFSET_V1 {
+        return Err(coded(20616, 409, "该会话不支持本地中止"));
+    }
+    if session.manifest().publication_guard != Some(1) {
+        return Err(coded(3, 503, "旧版会话请通过原服务中止"));
+    }
+    tokio::task::spawn_blocking(move || {
+        let _lock = session.try_lock()?.ok_or_else(|| coded(20612, 409, "上传正在使用中"))?;
+        ensure_mutable(&session)?;
+        session.discard_durably()?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| UploadError::Internal("中止上传任务失败".into()))?
 }
 
 pub async fn status(session: &ChunkedSession) -> Result<ChunkedStatusResponse, Failure> {

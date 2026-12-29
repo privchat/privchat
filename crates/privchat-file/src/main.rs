@@ -6,7 +6,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use privchat_file::{
@@ -131,6 +131,18 @@ async fn chunk(
     let data = proxy::put(&session, &headers, q.offset, bytes).await?;
     Ok(Json(json!({"code":0,"message":"OK","data":data})))
 }
+async fn abort(
+    State(service): State<Service>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Error> {
+    match service.open(headers).await {
+        Ok(session) => proxy::abort(session).await?,
+        Err(Error(410, 20613, _)) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(Json(json!({"code":0,"message":"OK","data":{"aborted":true}})))
+}
+
 async fn status(
     State(service): State<Service>,
     headers: HeaderMap,
@@ -194,6 +206,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/api/app/files/chunk", put(chunk))
         .route("/api/app/files/status", get(status))
+        .route("/api/app/files/abort", post(abort))
         .layer(axum::middleware::from_fn_with_state(
             service.clone(),
             admission,

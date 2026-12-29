@@ -537,9 +537,9 @@ cross-host failover and a 24-hour run of this build remain unverified.
 
 The opt-in File binary serves `PUT /api/app/files/chunk?offset=N` and
 `GET /api/app/files/status` for existing `proxy_offset_v1` manifests.
-The embedded server still issues tokens and handles completion, abort,
+The embedded server still issues tokens and handles completion, legacy abort,
 whole uploads, downloads and S3. Route just these two proxy operations
-to the new process on the same host. Keep S3 status on the embedded
+to the new process on the same host for legacy sessions. Keep S3 status on the embedded
 handler. The two processes must see the **same node-local volume** and
 honor its session locks. Keep each session on its original owner.
 
@@ -619,8 +619,8 @@ outstanding.
 3. Retain the File client configuration from the previous section.
    Use `privchat-file --proxy --config-file file.json` with the following
    File configuration. Create the session root first. Route external
-   proxy chunk and status requests only to the HTTP port. Keep complete
-   and abort on the embedded application.
+   proxy chunk and status requests to the HTTP port. Keep complete on
+   the embedded application. See the abort rollout below.
 
 ```json
 {
@@ -719,7 +719,7 @@ unchanged. For example, the following is the pool portion of the file.
 ```
 
 Each public HTTPS URL must identify exactly one owner. Route chunk PUT
-and status GET to its HTTP listener. Route complete and abort on **each**
+and status GET to its HTTP listener. Route complete on **each**
 public host to the embedded application. Keep the normal file API URL
 configured for legacy and S3 requests. Never balance individual chunk
 requests across the pool. Neither directory advertisements nor clients
@@ -735,8 +735,8 @@ the connection budget. Once dispatched, retries stay with the exact same
 owner and generation. If no owner is usable, issuance returns code 3.
 
 The manifest stores the stable File node ID at creation. On the shared
-volume, a different worker returns HTTP 503 for both chunk and status.
-The embedded handler also rejects these requests while remote ownership
+volume, a different worker returns HTTP 503 for chunk, status and abort.
+The embedded handler also rejects chunk and status while remote ownership
 is configured. Legacy unbound manifests keep their prior behavior.
 If a worker disappears, wait for its lease to expire before assuming it
 is excluded from new selection. Existing uploads wait for that node to
@@ -754,3 +754,38 @@ on the survivor. The survivor refused the old session. The original
 worker restarted, accepted the missing bytes and the embedded publisher
 stored the exact attachment once. No external HTTPS reverse proxy or
 independent storage failure domain was exercised.
+
+### Proxy abort rollout
+
+1. Drain old completion handlers and upgrade every publisher before
+   allowing new guarded sessions. An older publisher can commit without
+   writing the fence. Keep abort on the embedded application during the
+   transition. It can handle both manifest generations.
+2. Upgrade File workers. New proxy manifests carry `publication_guard=1`.
+   After old sessions drain, route `POST /api/app/files/abort` with
+   `X-Upload-Token` to the same worker as chunk and status. File returns
+   503 for unguarded proxy sessions. Keep S3 abort on the embedded service.
+3. Before rolling back publishers, restore the embedded abort route and
+   drain guarded sessions. Preserve the shared staging volume throughout.
+
+Under the session lock, the publisher writes and syncs `publishing.json`
+after attachment verification and before publishing the object or recording
+metadata. This adds a file and directory sync per publication attempt.
+The fence remains until session cleanup. A missing completion marker with
+a fence blocks abort and further chunks with HTTP 409 / 20612. Retry
+complete to recover through the reserved file ID. If publication cannot
+finish, leave cleanup to expiry. A confirmed completion returns 409 / 20614.
+
+File checks the same lease and owner as chunk requests. A busy lock returns
+409 / 20612. Deletion holds the lock through parent directory sync even if
+the HTTP client disconnects. Missing, expired and bad-secret tokens receive
+the same idempotent success envelope as embedded abort. An unavailable
+staging root returns 503. File needs no business database credentials.
+
+Local verification on 2026-12-30 exercised wrong-owner rejection, a
+wrong secret, lock contention, repeated abort and replay of the original
+open command after deletion. Removing the completion marker after a real
+PostgreSQL commit blocked abort and writes. Retrying complete returned
+the original ID, one row and the original bytes. This simulates a missing
+marker without killing the publisher. An unguarded manifest remained
+resumable through File while its direct abort was refused.

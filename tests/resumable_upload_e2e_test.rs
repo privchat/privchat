@@ -484,6 +484,9 @@ async fn a_lost_tombstone_is_recovered_through_the_reserved_file_id() {
     let id = file_id_of(&first);
     let dir = rig.session_dir(&token);
     std::fs::remove_file(dir.join("completed.json")).unwrap();
+    let (code, pending) = rig.abort(&token).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(pending["code"], 20612);
     let meta = rig.state.file_service.get_file_metadata(id).await.unwrap().unwrap();
     let obj = rig.root.join(meta.file_path().trim_start_matches('/'));
     let mtime = std::fs::metadata(&obj).unwrap().modified().unwrap();
