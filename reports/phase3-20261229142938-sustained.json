@@ -1,0 +1,138 @@
+{
+  "backlog": {
+    "backlog_observed": true,
+    "batch_samples": 120,
+    "fresh_samples": 120,
+    "sampled_peaks": {
+      "0": {
+        "bytes": 3416,
+        "entries": 2
+      },
+      "1": {
+        "bytes": 6920,
+        "entries": 4
+      }
+    }
+  },
+  "drain": {
+    "audit_ms": 1253,
+    "ingress": {
+      "classified": [
+        2,
+        3
+      ],
+      "leader": 1,
+      "slots_per_gate": [
+        2,
+        2
+      ],
+      "term": 1
+    },
+    "samples": [
+      {
+        "applied": {
+          "1": [
+            6207,
+            6163
+          ],
+          "2": [
+            6207,
+            6163
+          ],
+          "3": [
+            6207,
+            6163
+          ]
+        },
+        "elapsed_ms": 76,
+        "pending": {
+          "0": [
+            0,
+            0
+          ],
+          "1": [
+            0,
+            0
+          ]
+        },
+        "persisted": [
+          6207,
+          6163
+        ],
+        "sample_ns": 1798527735930284129,
+        "target": [
+          6207,
+          6163
+        ],
+        "terms": [
+          [
+            1,
+            1
+          ],
+          [
+            2,
+            1
+          ]
+        ]
+      },
+      {
+        "applied": {
+          "1": [
+            6207,
+            6163
+          ],
+          "2": [
+            6207,
+            6163
+          ],
+          "3": [
+            6207,
+            6163
+          ]
+        },
+        "elapsed_ms": 75,
+        "pending": {
+          "0": [
+            0,
+            0
+          ],
+          "1": [
+            0,
+            0
+          ]
+        },
+        "persisted": [
+          6207,
+          6163
+        ],
+        "sample_ns": 1798527736932679217,
+        "target": [
+          6207,
+          6163
+        ],
+        "terms": [
+          [
+            1,
+            1
+          ],
+          [
+            2,
+            1
+          ]
+        ]
+      }
+    ]
+  },
+  "log_sha256": "04e5883e447c13e9c2cda0554ce73bdf7bd9fc06e38799d802fe2b5e3c0ee699",
+  "messages": 12000,
+  "profile": "phase3-20261229142938",
+  "receiver_rows": 96000,
+  "script_sha256": "296ca3b94cf64b147eaa2a28933f211228395ad1577e457005d7e0acf81b2d87",
+  "worker_p99_ms": {
+    "0": 440.201,
+    "1": 467.554,
+    "2": 442.78,
+    "3": 435.321
+  },
+  "worst_batch_p99_ms": 806.633
+}
