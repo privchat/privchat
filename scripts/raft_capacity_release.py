@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from gate_soak_status import worker_quantiles
 from raft_recovery_release import check_faults, inputs, positions, require
 
 
@@ -64,9 +65,18 @@ def short(lines, profile):
     require(sorted((row["worker"], row["round"]) for row in rows)
             == [(w, r) for w in range(4) for r in range(1, 11)], "missing or duplicate batches")
     require(all(math.isfinite(row["p99_ms"]) and row["p99_ms"] >= 0 for row in rows), "invalid batch P99")
-    totals = sorted((int(s.split()[-1]), float(s.split()[-3])) for s in group
-                    if s.startswith("group 1000 verified receiver rows 8000 p50/p95/p99_ms "))
-    require([w for w, _ in totals] == list(range(4)) and all(0 <= p < 1000 for _, p in totals),
+    totals = []
+    for line in group:
+        if not line.startswith("group 1000 "):
+            continue
+        match = re.fullmatch(r"group 1000 verified receiver rows 8000 p50/p95/p99_ms (\S+) (\S+) (\S+) worker ([0-3])", line)
+        require(match, "invalid group summary")
+        worker = int(match[4])
+        expected = worker_quantiles(rows, worker, 10)
+        require(list(map(float, match.groups()[:3])) == expected, "worker percentile mismatch")
+        totals.append((worker, expected[2]))
+    totals.sort()
+    require([w for w, _ in totals] == list(range(4)) and all(p < 1000 for _, p in totals),
             "missing worker or aggregate P99 over budget")
     return dict(worker_p99_ms=[p for _, p in totals], worst_batch_p99_ms=max(row["p99_ms"] for row in rows))
 

@@ -114,6 +114,14 @@ def batch_latencies(row):
     return samples
 
 
+def worker_quantiles(rows, worker, rounds):
+    selected = [row for row in rows if row["worker"] == worker]
+    if [row["round"] for row in selected] != list(range(1, rounds + 1)):
+        raise ValueError("missing or reordered worker batches")
+    samples = sorted(n for row in selected for n in batch_latencies(row))
+    return [samples[len(samples) * p // 100 - 1] / 1000 for p in (50, 95, 99)]
+
+
 def status(path):
     if not path.is_file():
         return "MISSING", 1
@@ -144,16 +152,22 @@ def status(path):
     if len(rows) > expected or any(row.get("worker") != 0 or row.get("round") != i
                                    for i, row in enumerate(rows, 1)):
         return "INVALID batch sequence", 1
+    timings = []
     if raft and ("raft_batch_audit v3" in lines or "raft_batch_audit v4" in lines):
         for i, row in enumerate(rows, 1):
             try:
-                batch_latencies(row)
+                timings.extend(batch_latencies(row))
             except ValueError:
                 return f"INVALID latency batch {i}", 1
     latest = rows[-1]
     summary = (f"{len(rows)}/{expected} batches, {len(rows)*100} verified messages, "
                f"RSS MiB {[round(k/1024,1) for k in latest['rss_kib']]}, "
                f"last batch P99 {latest['p99_ms']:.1f} ms")
+    if timings:
+        timings.sort()
+        p99 = timings[len(timings) * 99 // 100 - 1] / 1000
+        summary += (f", cumulative P99 {p99:.3f} ms, "
+                    f"messages >=1s {sum(n >= 1_000_000 for n in timings)}")
     if "load_1m" in latest and "driver_rss_kib" in latest:
         summary += (f", host load {latest['load_1m']:.2f}, "
                     f"SDK RSS MiB {latest['driver_rss_kib']/1024:.1f}")

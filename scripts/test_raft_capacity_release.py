@@ -17,7 +17,9 @@ def capacity():
                      "cycle 1 responses 10000", "cycle 1 drained_rss_KiB [1]",
                      "connected 10000 ramp_s 1", "cycle 2 responses 10000", "cycle 2 drained_rss_KiB [1]",
                      "connected 10000 ramp_s 1", "cycle 3 responses 10000", "cycle 3 drained_rss_KiB [1]")
-            + scenario(2, *(json.dumps(dict(worker=w, round=r, p99_ms=1200))
+            + scenario(2, *(json.dumps(dict(worker=w, round=r, p99_ms=1200 if r == 1 else 99,
+                                      latency_us=[20000]*50 + [30000]*45 + [99000]*3
+                                      + [1200000 if r == 1 else 99000]*2))
                             for w in range(4) for r in range(1, 11)),
                        *(f"group 1000 verified receiver rows 8000 p50/p95/p99_ms 20 30 99 worker {w}"
                          for w in range(4)))
@@ -53,6 +55,12 @@ class Capacity(unittest.TestCase):
             short(lines, "test")
         with self.assertRaises(ValueError):
             short([s.replace("99 worker 2", "1000 worker 2") for s in capacity()], "test")
+
+    def test_short_rejects_forged_percentiles_within_budget(self):
+        for old, new in (("99 worker 1", "90 worker 1"), ("20 30 99", "19 30 99"),
+                         ("latency_us", "missing")):
+            with self.assertRaises(ValueError):
+                short([s.replace(old, new) for s in capacity()], "test")
 
     def test_burst_checks_every_run(self):
         lines = []

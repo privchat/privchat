@@ -19,7 +19,9 @@ class SustainedAuditTest(unittest.TestCase):
                                    for i in (10, 20)])
 
     def log(self):
-        rows = [json.dumps(dict(worker=w, round=r, p99_ms=1100, projection_sample=self.sample))
+        rows = [json.dumps(dict(worker=w, round=r, p99_ms=1100 if r == 1 else 900,
+                                latency_us=[10000]*50 + [20000]*45 + [900000]*3
+                                + [1100000 if r == 1 else 900000]*2, projection_sample=self.sample))
                 for r in range(1, 31) for w in range(4)]
         totals = [f"group 3000 verified receiver rows 24000 p50/p95/p99_ms 10 20 900 worker {w}"
                   for w in range(4)]
@@ -36,6 +38,8 @@ class SustainedAuditTest(unittest.TestCase):
     def test_missing_or_invalid_evidence(self):
         lines = self.log()
         for bad in (lines[:-1], lines[:3] + lines[4:], lines[:3] + [lines[7]] + lines[4:],
+                    [s.replace("900 worker", "899 worker") for s in lines],
+                    [s.replace("latency_us", "missing") for s in lines],
                     [s.replace("900 worker", "1000 worker") for s in lines],
                     [s.replace("rounds_per_worker=30", "rounds_per_worker=1") for s in lines],
                     [s.replace("stable drain", "missing") for s in lines]):

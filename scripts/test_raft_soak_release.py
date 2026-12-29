@@ -100,6 +100,9 @@ class ReleaseTest(unittest.TestCase):
         self.lines[4] = json.dumps(row)
         result = self.run_check()
         self.assertEqual(result["p99_ms"], 3)
+        summary, code = status(self.path)
+        self.assertEqual(code, 0)
+        self.assertIn("cumulative P99 3.000 ms, messages >=1s 2", summary)
         self.assertEqual(result["tail"], dict(worst_batch=2, worst_batch_p99_ms=1000,
                                               batches_p99_ge_1s=1, messages_ge_1s=2, max_ms=2000))
         self.lines[-4] = self.lines[-4].replace("1 2 3 worker", "1 2 4 worker")

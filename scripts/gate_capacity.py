@@ -471,9 +471,10 @@ class Capacity:
                             ["ps","-o","rss=","-p",str(driver.pid)],capture_output=True,
                             text=True).stdout.strip() or 0)
                     if self.raft:
+                        # Keep only sorted durations for independent per-worker
+                        # quantiles in short, sustained and day-long runs.
+                        extra["latency_us"] = sorted(row[2] for row in rows)
                         if seconds:
-                            # Retain timings only. No message IDs, contents or user identifiers.
-                            extra["latency_us"] = sorted(row[2] for row in rows)
                             extra["raft_audit"],extra["projection_sample"]=self.audit(self.raft_sample)
                             group_count = len(extra["raft_audit"]["target"])
                             check_native_wal(extra["projection_sample"], group_count)

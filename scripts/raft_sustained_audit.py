@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from gate_soak_status import worker_quantiles
 from raft_recovery_release import positions, require
 from raft_sustained_release import backlog
 
@@ -25,9 +26,6 @@ def verify(lines, profile):
     leader = int(one("Raft leader "))
     rows = [json.loads(s) for s in lines if s.startswith("{")]
     p99 = {}
-    for worker in range(4):
-        require([r["round"] for r in rows if r["worker"] == worker] == list(range(1, 31)),
-                "missing or reordered batches")
     require(len(rows) == 120 and all(math.isfinite(r["p99_ms"]) and r["p99_ms"] >= 0 for r in rows),
             "invalid batch evidence")
     for line in lines:
@@ -36,6 +34,8 @@ def verify(lines, profile):
             require(match and match[4] not in p99, "invalid worker totals")
             low, mid, high = map(float, match.groups()[:3])
             require(0 <= low <= mid <= high < 1000, "invalid percentiles or worker P99 over limit")
+            require([low, mid, high] == worker_quantiles(rows, int(match[4]), 30),
+                    "sustained worker percentile mismatch")
             p99[match[4]] = high
     require(len(p99) == 4, "incomplete worker totals")
     summary = backlog([r["projection_sample"] for r in rows])
