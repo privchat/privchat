@@ -20,6 +20,12 @@ class WatchTest(unittest.TestCase):
             self.assertIsNone(classify("gate-1", record + b"_unexpected"))
             self.assertIsNone(classify("driver-0", record))
 
+    def test_unconfirmed_close_is_a_fixed_gate_event(self):
+        line = b"Gate close unconfirmed slot=1"
+        self.assertEqual(classify("gate-0", line), "close_unconfirmed")
+        self.assertIsNone(classify("raft-1", line))
+        self.assertIsNone(classify("gate-0", line + b" private"))
+
     def test_partial_record(self):
         stream = BytesIO(b"Gate link ended slot=0 reason=renewal_")
         self.assertEqual(sample("gate-0", stream), {})

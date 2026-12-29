@@ -144,7 +144,7 @@ if args.capacity:
     def stop_capacity(signum, _frame):
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, stop_capacity)
-    from gate_capacity import Capacity, Link
+    from gate_capacity import Capacity, Link, direct_evidence
     if args.native_sender:
         from native_load import NativeCapacity as Capacity
     link = None
@@ -672,6 +672,8 @@ with ExitStack() as stack:
                         elapsed_ms=round((time.monotonic()-start)*1000)),metrics
         result=until(observed,20)
         assert result[0]["elapsed_ms"]<=20000
+        if args.capacity == "soak" and not args.follower_ingress:
+            result[0]["direct"] = direct_evidence(tmp, seeds, args.leader)
         return result
 
     def verify_voters():
@@ -694,6 +696,8 @@ with ExitStack() as stack:
                     print("verified unequal checkpoint floors", g, audit, flush=True)
             return positions
         print("identical applied prefixes across all voters through",until(caught_up,20),flush=True)
+        if args.capacity == "soak" and not args.follower_ingress:
+            direct_evidence(tmp, seeds, args.leader)
 
     if args.quorum_loss:
         def cursor():

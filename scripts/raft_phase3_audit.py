@@ -19,6 +19,28 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def check_direct(rows):
+    first = None
+    for row in rows:
+        audit = row["raft_audit"]
+        if "routed" in audit:
+            raise ValueError("routed samples in direct run")
+        links = audit.get("direct")
+        coordinator = row.get("projection_sample", {}).get("groups", {}).get("0", {})
+        if (not isinstance(links, dict) or type(links.get("term")) is not int or links["term"] < 1
+                or type(links.get("leader")) is not int or links["leader"] not in (1, 2, 3)
+                or links.get("slots_per_gate") != [1, 1]
+                or any(type(n) is not int for n in links["slots_per_gate"])
+                or type(coordinator.get("leader_id")) is not int or type(coordinator.get("term")) is not int
+                or coordinator["leader_id"] != links["leader"] or coordinator["term"] != links["term"]
+                or (first is not None and links != first)):
+            raise ValueError("missing or inconsistent direct Gate evidence")
+        first = links
+    if first is None:
+        raise ValueError("empty direct run")
+    return first
+
+
 def check_pair(root, profile, seconds):
     if seconds not in (60, 86400):
         raise ValueError("unexpected duration")
@@ -42,10 +64,12 @@ def check_pair(root, profile, seconds):
             rows = (json.loads(line) for line in stream if line.startswith("{"))
             if name == "routed":
                 outcome["ingress"] = route_series(rows)
-            elif any("routed" in row["raft_audit"] for row in rows):
-                raise ValueError("routed samples in direct run")
+            else:
+                direct_links = check_direct(rows)
         if recorded != {**expected, **outcome}:
             raise ValueError(f"{name} summary mismatch")
+        if name == "direct":
+            outcome["ingress"] = direct_links
         result[name] = outcome
     return result
 

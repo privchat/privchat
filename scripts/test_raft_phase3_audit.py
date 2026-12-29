@@ -31,9 +31,11 @@ class Pair(unittest.TestCase):
             if name == "routed-smoke":
                 meta["path"] = "routed"
                 result["ingress"] = row["routed"] = ingress
+            else:
+                row["direct"] = dict(term=1, leader=1, slots_per_gate=[1, 1])
             (path/"inputs.json").write_text(json.dumps(meta))
             (path/"result.json").write_text(json.dumps({**meta, **result}))
-            (path/"raft.log").write_text(json.dumps(dict(raft_audit=row)))
+            (path/"raft.log").write_text(json.dumps(dict(raft_audit=row, projection_sample={"groups": {"0": {"term": 1, "leader_id": 1}}})))
 
     def test_smoke_cannot_pass_long(self):
         self.assertEqual(set(audit.check_pair(self.root, self.profile, 60)), {"direct", "routed"})
@@ -51,6 +53,19 @@ class Pair(unittest.TestCase):
         (self.root/"smoke/raft.log").write_bytes((self.root/"routed-smoke/raft.log").read_bytes())
         with self.assertRaisesRegex(ValueError, "routed samples"):
             audit.check_pair(self.root, self.profile, 60)
+
+    def test_direct_requires_stable_confirmed_coordinator(self):
+        path = self.root/"smoke/raft.log"
+        row = json.loads(path.read_text())
+        self.assertEqual(audit.check_direct([row, row])["slots_per_gate"], [1, 1])
+        for field, value in (("term", 2), ("leader", 3), ("slots_per_gate", [1, 2]),
+                             ("slots_per_gate", [True, True])):
+            changed = json.loads(path.read_text())
+            changed["raft_audit"]["direct"][field] = value
+            with self.assertRaises(ValueError):
+                audit.check_direct([row, changed])
+        with self.assertRaises(ValueError):
+            audit.check_direct([{"raft_audit": {}}])
 
     def test_wrong_result(self):
         p = self.root/"routed-smoke/result.json"

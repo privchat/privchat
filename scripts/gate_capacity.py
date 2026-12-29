@@ -89,6 +89,34 @@ class Link:
                 sock.close()
 
 
+def gate_evidence(lines, gate, seeds):
+    if len(seeds) not in (1, 2) or len(set(seeds)) != len(seeds):
+        raise ValueError("expected one direct or two distinct routed endpoints")
+    registered = [line.split(" registered at ")[1] for line in lines
+                  if line.startswith(f"Gate gate-{gate} registered at ")]
+    slots = sorted(line.split("=")[-1] for line in lines
+                   if line.startswith("Gate pool first session slot="))
+    terms = [line.split("=")[1] for line in lines if line.startswith("Msg topology term=")]
+    if len(registered) != len(seeds) or set(registered) != set(seeds):
+        raise ValueError(f"Gate {gate} did not retain original links")
+    if slots != [str(i) for i in range(len(seeds))] or any(line.startswith(("Gate link ended", "Gate close unconfirmed"))
+                                  for line in lines):
+        raise ValueError(f"Gate {gate} lost a link or did not use every slot")
+    if len(terms) != len(seeds) or len(set(terms)) != 1 or not re.fullmatch("[1-9][0-9]*", terms[0]):
+        raise ValueError(f"Gate {gate} inconsistent registration terms")
+    return int(terms[0])
+
+
+def direct_evidence(root, seeds, leader):
+    if len(seeds) != 3 or len(set(seeds)) != 3 or leader not in (1, 2, 3):
+        raise ValueError("invalid direct voter endpoints")
+    terms = [gate_evidence((root / f"gate-{i}.log").read_text().splitlines(),
+                           i, [seeds[leader - 1]]) for i in range(2)]
+    if terms[0] != terms[1]:
+        raise ValueError("direct Gate terms differ")
+    return dict(term=terms[0], leader=leader, slots_per_gate=[1, 1])
+
+
 class Capacity:
     def __init__(self, tmp, binary, sdk, env, children, targets, link, url, voters=None, leader=None, audit=None):
         self.tmp, self.sdk, self.env, self.children = tmp, sdk, env, children

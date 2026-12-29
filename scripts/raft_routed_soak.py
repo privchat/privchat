@@ -11,23 +11,8 @@ import sys
 import time
 
 import gate_capacity
+from gate_capacity import gate_evidence
 from raft_soak_release import fingerprints, verify
-
-
-def gate_evidence(lines, gate, seeds):
-    registered = [line.split(" registered at ")[1] for line in lines
-                  if line.startswith(f"Gate gate-{gate} registered at ")]
-    slots = sorted(line.split("=")[-1] for line in lines
-                   if line.startswith("Gate pool first session slot="))
-    terms = [line.split("=")[1] for line in lines if line.startswith("Msg topology term=")]
-    if len(registered) != 2 or set(registered) != set(seeds) or len(set(seeds)) != 2:
-        raise ValueError(f"Gate {gate} did not retain both original follower links")
-    if slots != ["0", "1"] or any(line.startswith(("Gate link ended", "Gate close unconfirmed"))
-                                  for line in lines):
-        raise ValueError(f"Gate {gate} lost a link or did not use both slots")
-    if len(terms) != 2 or len(set(terms)) != 1 or not re.fullmatch("[1-9][0-9]*", terms[0]):
-        raise ValueError(f"Gate {gate} inconsistent registration terms")
-    return int(terms[0])
 
 
 class RoutedCapacity(gate_capacity.Capacity):
@@ -76,7 +61,7 @@ def route_series(rows):
     for row in rows:
         path = row["raft_audit"].get("routed", {})
         term, nodes, leader = path.get("term"), path.get("classified"), path.get("leader")
-        if (type(term) is not int or term < 1 or path.get("slots_per_gate") != [2, 2]
+        if ("direct" in row["raft_audit"] or type(term) is not int or term < 1 or path.get("slots_per_gate") != [2, 2]
                 or type(leader) is not int or leader not in (1, 2, 3)
                 or not isinstance(nodes, list) or len(nodes) != 2
                 or any(type(n) is not int or n not in (1, 2, 3) for n in nodes)

@@ -12,6 +12,14 @@ class RouteAudit(unittest.TestCase):
             self.log += ["Msg topology term=7", f"Gate gate-0 registered at {seed}",
                          f"Gate pool first session slot={i}"]
 
+    def test_direct_rejects_reconnection_and_follower_registration(self):
+        direct = self.log[:3]
+        self.assertEqual(gate_evidence(direct, 0, self.seeds[:1]), 7)
+        for lines in (direct[:-1], direct + direct, direct + ["Gate close unconfirmed slot=0"],
+                      [direct[0], self.log[4], direct[2]]):
+            with self.assertRaises(ValueError):
+                gate_evidence(lines, 0, self.seeds[:1])
+
     def test_pool_must_use_both_links_without_replacement(self):
         self.assertEqual(gate_evidence(self.log, 0, self.seeds), 7)
         for lines in (self.log[:-1], self.log + self.log[:3], self.log + ["Gate link ended slot=0"],

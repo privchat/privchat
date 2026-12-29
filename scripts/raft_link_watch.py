@@ -23,6 +23,8 @@ def classify(source, line):
     if source.startswith("gate-"):
         if line.startswith(b"Gate " + source.encode() + b" registered at "):
             return "registered"
+        if re.fullmatch(rb"Gate close unconfirmed slot=[0-9]+", line):
+            return "close_unconfirmed"
         match = GATE.fullmatch(line)
         if match:
             return match[1].decode("ascii")
