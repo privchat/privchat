@@ -290,7 +290,7 @@ async fn failover_and_expiry() -> Result<()> {
         }
     }
     async fn wait(f: impl Fn() -> bool) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(18), async {
+        tokio::time::timeout(Duration::from_secs(35), async {
             while !f() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -352,14 +352,130 @@ async fn failover_and_expiry() -> Result<()> {
     let view = gate.view();
     assert!(view.targets().is_empty());
     let first = launch(0)?;
-    let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
-    msg.view().set_ready(true);
+    wait(|| view.live()).await?;
+    // Hold only the history INSERT. Forward opaque TLS bytes until the
+    // registration reaches PostgreSQL, then stop forwarding the reply.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = settings("msg");
+    // First two attempts use a relay. The next one goes straight to replica B.
+    config.seeds = vec![relay.local_addr()?, relay.local_addr()?, seeds[1], seeds[0]];
+    let mut barrier = pool.begin().await?;
+    sqlx::query("LOCK TABLE public.privchat_service_registrations IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await?;
+    let msg = Agent::start(config, Role::Msg, Some("127.0.0.1:9311".parse()?))?;
+    async fn cut_reply(
+        relay: &tokio::net::TcpListener,
+        target: std::net::SocketAddr,
+        mut barrier: sqlx::Transaction<'_, sqlx::Postgres>,
+        table: &str,
+        ready: Option<&privchat_internal::directory_agent::View>,
+    ) -> Result<(tokio::net::TcpStream, tokio::net::TcpStream)> {
+        let (mut incoming, _) =
+            tokio::time::timeout(Duration::from_secs(6), relay.accept()).await??;
+        let mut upstream = tokio::net::TcpStream::connect(target).await?;
+        if let Some(view) = ready {
+            tokio::select! {
+                result=tokio::io::copy_bidirectional(&mut incoming,&mut upstream)=>anyhow::bail!("relay closed before readiness {result:?}"),
+                result=wait(||view.live())=>result?,
+            }
+            sqlx::query("LOCK TABLE public.privchat_service_slots IN SHARE MODE")
+                .execute(&mut *barrier)
+                .await?;
+            view.set_ready(true);
+        }
+        let blocked = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_locks WHERE
+            relation=$1::text::regclass AND NOT granted
+            AND mode='RowExclusiveLock' AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(table)
+            .fetch_one(&mut *barrier)
+            .await?
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result=tokio::io::copy_bidirectional(&mut incoming,&mut upstream)=>anyhow::bail!("relay closed early {result:?}"),
+            result=tokio::time::timeout(Duration::from_secs(4),blocked)=>result??,
+        }
+        barrier.commit().await?;
+        Ok((incoming, upstream))
+    }
+    let lost = cut_reply(
+        &relay,
+        seeds[0],
+        barrier,
+        "public.privchat_service_registrations",
+        None,
+    )
+    .await?;
+    let expire = async {
+        loop {
+            let result=sqlx::query("UPDATE public.privchat_service_slots SET expires_at=clock_timestamp()-interval '1 second'
+                WHERE cluster=$1 AND role=2 AND generation=1 AND seq=0 AND ready=0")
+                .bind(&cluster).execute(&pool).await?;
+            if result.rows_affected() == 1 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), expire).await??;
+    assert!(!msg.view().live() && view.targets().is_empty());
+    drop(lost);
+    let second = launch(1)?;
+    let lost = cut_reply(
+        &relay,
+        seeds[0],
+        pool.begin().await?,
+        "public.privchat_service_slots",
+        Some(&msg.view()),
+    )
+    .await?;
+    // The first heartbeat advertised zero. The second committed readiness,
+    // but its response is held by the relay. Record the exact lease deadline.
+    let state = || async {
+        sqlx::query_as::<_,(i64,i64,String)>("SELECT seq,revision,expires_at::text FROM public.privchat_service_slots WHERE cluster=$1 AND role=2 AND ready=1")
+            .bind(&cluster).fetch_optional(&pool).await
+    };
+    let committed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(value) = state().await? {
+                return Ok::<_, anyhow::Error>(value);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(committed.0, 2);
+    drop((lost, relay));
     wait(|| view.targets().len() == 1).await?;
+    let history: (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(DISTINCT boot_id),count(DISTINCT request_id)
+        FROM public.privchat_service_registrations WHERE cluster=$1 AND role=2",
+    )
+    .bind(&cluster)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(history, (2, 1, 2));
     let target = view.targets().remove(0);
     drop(first);
-    let second = launch(1)?;
+    // Force a subsequent heartbeat. A retry with a new sequence would either
+    // have extended the deadline or consumed sequence 3 before this change.
+    assert_eq!(state().await?, Some(committed));
     msg.view().set_ready(false);
     wait(|| view.live() && view.targets().is_empty()).await?;
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT seq FROM public.privchat_service_slots WHERE cluster=$1 AND role=2 AND ready=0",
+    )
+    .bind(&cluster)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(seq, 3);
     msg.view().set_ready(true);
     wait(|| view.permits(&target)).await?;
     drop(second);

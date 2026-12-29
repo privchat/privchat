@@ -44,6 +44,7 @@ pub enum Answer {
     },
     Version(Version),
     Granted(Grant),
+    ExpiredProof(Token),
     Directory(Update),
     Withdrawn(i64),
     Denied,
@@ -256,6 +257,10 @@ impl Request {
                 b.put_u8(1);
                 put_version(&mut b, v);
             }
+            Answer::ExpiredProof(token) => {
+                b.put_u8(6);
+                put_token(&mut b, token);
+            }
             Answer::Granted(g) => {
                 b.put_u8(2);
                 put_token(&mut b, g.token);
@@ -306,6 +311,23 @@ impl Request {
                 node: r.text()?.into(),
                 address: r.text()?.parse()?,
             },
+            (
+                6,
+                Call::Register {
+                    epoch,
+                    boot,
+                    previous,
+                },
+            ) => {
+                let proof = r.token()?;
+                ensure!(
+                    proof.epoch == epoch
+                        && proof.boot == boot
+                        && previous.is_none_or(|old| proof.generation > old.generation),
+                    "foreign registration proof"
+                );
+                Answer::ExpiredProof(proof)
+            }
             (1, Call::Version) => Answer::Version(r.version()?),
             (2, Call::Register { .. } | Call::Renew { .. }) => {
                 let token = r.token()?;
@@ -408,6 +430,54 @@ impl Client {
 mod tests {
     use super::*;
     use crate::trace_header;
+
+    #[test]
+    fn expired_proof_is_scoped_to_a_newer_registration() -> Result<()> {
+        let epoch = Uuid::new_v4();
+        let boot = Uuid::new_v4();
+        let old = Token {
+            epoch,
+            boot,
+            generation: 1,
+            lease: Uuid::new_v4(),
+        };
+        let proof = Token {
+            generation: 2,
+            lease: Uuid::new_v4(),
+            ..old
+        };
+        let req = Request::new(Call::Register {
+            epoch,
+            boot,
+            previous: Some(old),
+        });
+        let wire = req.reply(Answer::ExpiredProof(proof))?;
+        assert!(matches!(req.answer(&wire)?,Answer::ExpiredProof(t) if t==proof));
+        for invalid in [
+            old,
+            Token {
+                epoch: Uuid::new_v4(),
+                ..proof
+            },
+            Token {
+                boot: Uuid::new_v4(),
+                ..proof
+            },
+        ] {
+            assert!(req
+                .answer(&req.reply(Answer::ExpiredProof(invalid))?)
+                .is_err());
+        }
+        let renew = Request::new(Call::Renew {
+            token: old,
+            seq: 1,
+            ready: 1,
+        });
+        assert!(renew
+            .answer(&renew.reply(Answer::ExpiredProof(proof))?)
+            .is_err());
+        Ok(())
+    }
 
     #[test]
     fn tracing_changes_only_the_extension() -> Result<()> {

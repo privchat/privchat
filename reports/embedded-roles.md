@@ -390,6 +390,21 @@ IDs on restart. The prototype supports up to 4096 distinct slot names
 per role per cluster, including tombstones. Registration history has no
 automatic pruning yet.
 
+After a transport timeout the agent retries the same renewal request,
+including its sequence, readiness and trace, on the next replica. The
+remaining TTL bounds the next renewal delay. A readiness change during
+retry triggers a fresh sequence immediately after the retry succeeds.
+
+If the first registration reply is lost for a full TTL, the exact same
+request may receive an expired proof (response code 6, token only).
+Logic checks the authenticated peer, endpoint, capabilities, boot and
+request ID under the directory lock. Only the current, never renewed,
+undrained and unretired slot qualifies. This reply carries no deadline,
+does not change the directory and cannot authorize discovery or routing.
+The agent uses the proof with a fresh registration ID and the same boot.
+A concurrent replacement still fences that request. The new generation
+starts unready and requires its own successful renewal.
+
 A full snapshot and its watermark share a SQL statement. A delta returns
 the last state of each changed slot since the requested revision, including
 deletions. The consumer verifies the whole update before changing its
@@ -499,9 +514,13 @@ connection pools for competing registrations, expiry, replay, withdrawal
 and epoch rotation. The second used a real loopback msgtrans mTLS listener,
 three client certificates and a PostgreSQL-backed directory. It checked
 certificate allowlisting, cross-role renewal refusal, registration replay,
-discovery and withdrawal. The third started two Logic processes in
-succession, verified lease continuity, stopped both for 31 seconds and
-verified expiry, re-registration and rejection of the prior generation.
+discovery and withdrawal. The third used two Logic processes and a
+TCP relay. It held back the registration reply until the committed lease
+was expired in PostgreSQL. Recovery used one boot ID, two request IDs
+and two generations. It then dropped a committed readiness reply and
+checked the heartbeat sequence, revision and expiration across replica
+failover. Finally it stopped both replicas for 31 seconds and verified
+expiry, re-registration and rejection of the prior generation.
 
 For the SDK migration fixture, build the Logic binary alongside the server
 in the same profile and run

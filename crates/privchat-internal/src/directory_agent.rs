@@ -172,6 +172,7 @@ impl Agent {
             epoch: None,
             token: None,
             registration: None,
+            renewal: None,
             seq: 0,
         };
         let task = tokio::spawn(worker.run(shutdown));
@@ -209,6 +210,7 @@ struct Worker {
     epoch: Option<Uuid>,
     token: Option<Token>,
     registration: Option<(Request, Uuid)>,
+    renewal: Option<(Request, Uuid)>,
     seq: i64,
 }
 
@@ -309,29 +311,40 @@ impl Worker {
         let mut full = true;
         loop {
             if self.ready.has_changed()? || Instant::now() >= next {
-                let ready = *self.ready.borrow_and_update();
                 let token = self.token.context("unregistered")?;
-                self.seq = self.seq.checked_add(1).context("heartbeat exhausted")?;
-                let sent = Instant::now();
-                match client
-                    .call(
-                        &Request::new(Call::Renew {
+                let (request, trace) = match self.renewal {
+                    Some(pending) => pending,
+                    None => {
+                        let ready = *self.ready.borrow_and_update();
+                        self.seq = self.seq.checked_add(1).context("heartbeat exhausted")?;
+                        let request = Request::new(Call::Renew {
                             token,
                             seq: self.seq,
                             ready: ready as i64,
-                        }),
-                        Uuid::new_v4(),
-                    )
-                    .await?
-                {
+                        });
+                        let pending = (request, Uuid::new_v4());
+                        self.renewal = Some(pending);
+                        pending
+                    }
+                };
+                let sent = Instant::now();
+                match client.call(&request, trace).await? {
                     Answer::Granted(grant) => {
+                        self.renewal = None;
                         let deadline = grant.deadline(sent)?;
                         ensure!(deadline > Instant::now(), "late directory heartbeat");
                         self.view.state.write().unwrap().deadline = deadline;
-                        next = sent + Duration::from_millis(u64::from(RENEW_AFTER_MS) - jitter(1500));
+                        // An idempotent retry can return a nearly expired grant.
+                        let delay = (u64::from(RENEW_AFTER_MS) - jitter(1500))
+                            .min(u64::from(grant.remaining_ms) / 2);
+                        next = sent + Duration::from_millis(delay);
+                        if self.ready.has_changed()? {
+                            continue;
+                        }
                     }
                     Answer::Denied => {
                         self.view.revoke();
+                        self.renewal = None;
                         self.register(client, version.epoch).await?;
                         full = true;
                         continue;
@@ -391,19 +404,28 @@ impl Worker {
     }
 
     async fn register(&mut self, client: &Client, epoch: Uuid) -> Result<()> {
-        // A dropped acknowledgment must not mint a second request ID.
-        let (request, trace) = *self.registration.get_or_insert_with(|| {
-            (
-                Request::new(Call::Register {
-                    epoch,
-                    boot: self.boot,
-                    previous: self.token,
-                }),
-                Uuid::new_v4(),
-            )
-        });
-        let Answer::Granted(grant) = client.call(&request, trace).await? else {
-            anyhow::bail!("registration refused")
+        let grant = loop {
+            // Preserve the same request across timeouts and replica changes.
+            let (request, trace) = *self.registration.get_or_insert_with(|| {
+                (
+                    Request::new(Call::Register {
+                        epoch,
+                        boot: self.boot,
+                        previous: self.token,
+                    }),
+                    Uuid::new_v4(),
+                )
+            });
+            match client.call(&request, trace).await? {
+                Answer::Granted(grant) => break grant,
+                Answer::ExpiredProof(proof) => {
+                    self.view.revoke();
+                    // No deadline or readiness is installed from an expired proof.
+                    self.token = Some(proof);
+                    self.registration = None;
+                }
+                _ => anyhow::bail!("registration refused"),
+            }
         };
         self.token = Some(grant.token);
         self.seq = 0;

@@ -41,6 +41,11 @@ struct Slot {
     revision: i64,
 }
 
+pub(crate) enum Registration {
+    Live(Grant),
+    ExpiredProof(Token),
+}
+
 impl Slot {
     fn live(&self) -> bool {
         !self.retired && self.remaining > 0
@@ -133,6 +138,23 @@ impl Directory {
         request: Uuid,
         previous: Option<Token>,
     ) -> Result<Grant> {
+        match self
+            .register_or_prove(who, epoch, boot, request, previous)
+            .await?
+        {
+            Registration::Live(grant) => Ok(grant),
+            Registration::ExpiredProof(_) => anyhow::bail!("expired registration"),
+        }
+    }
+
+    pub(crate) async fn register_or_prove(
+        &self,
+        who: &Principal,
+        epoch: Uuid,
+        boot: Uuid,
+        request: Uuid,
+        previous: Option<Token>,
+    ) -> Result<Registration> {
         ensure!(
             valid_name(&who.node)
                 && who.capabilities > 0
@@ -156,7 +178,20 @@ impl Directory {
                 );
                 let grant = slot.grant(epoch);
                 tx.commit().await?;
-                return Ok(grant);
+                return Ok(Registration::Live(grant));
+            }
+            // A lost Register response may outlive the entire TTL. Only the
+            // unrenewed current slot can return a proof, never a live grant.
+            if slot.seq == 0
+                && !slot.retired
+                && !slot.draining
+                && slot.boot_id == boot
+                && slot.request_id == request
+                && slot.matches(who)
+            {
+                let token = slot.token(epoch);
+                tx.commit().await?;
+                return Ok(Registration::ExpiredProof(token));
             }
         }
         // The cluster lock serializes admission at the snapshot size limit.
@@ -208,7 +243,7 @@ impl Directory {
             .bind(&self.cluster).bind(who.role as i16).bind(&who.node).bind(generation).bind(lease)
             .bind(who.address.to_string()).bind(who.capabilities).bind(revision).execute(&mut *tx).await?;
         self.commit(tx, revision).await?;
-        Ok(Grant {
+        Ok(Registration::Live(Grant {
             token: Token {
                 epoch,
                 generation,
@@ -217,7 +252,7 @@ impl Directory {
             },
             revision,
             remaining_ms: TTL_MS,
-        })
+        }))
     }
 
     pub async fn renew(

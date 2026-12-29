@@ -38,7 +38,13 @@ impl Handler {
                 epoch,
                 boot,
                 previous,
-            } => Answer::Granted(d.register(who, epoch, boot, request.id, previous).await?),
+            } => match d
+                .register_or_prove(who, epoch, boot, request.id, previous)
+                .await?
+            {
+                crate::directory::Registration::Live(grant) => Answer::Granted(grant),
+                crate::directory::Registration::ExpiredProof(token) => Answer::ExpiredProof(token),
+            },
             Call::Renew { token, seq, ready } => {
                 Answer::Granted(d.renew(who, token, seq, ready).await?)
             }
