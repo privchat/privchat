@@ -21,6 +21,34 @@ def receipts(rows, count):
     return [f"{mid}|{pts}" for pts, mid, _ in rows]
 
 
+def failure_snapshot(root, monitored, workers):
+    """Retain counters before fixture cleanup without copying credentials or payloads."""
+    markers = {
+        "leaders": b"regional leader node=",
+        "registrations": b" registered at ",
+        "disconnects": b"upstream_disconnect",
+        "fences": b"fencing coordinator",
+        "projection_errors": b"raft projection failed:",
+        "panics": b"panicked at ",
+    }
+    logs = {}
+    for role in ("gate", "raft"):
+        for path in sorted(root.glob(role + "-*.log")):
+            if not path.stem[len(role) + 1:].isdigit():
+                continue
+            counts = dict.fromkeys(markers, 0)
+            try:
+                with path.open("rb") as lines:
+                    for line in lines:
+                        for key, token in markers.items():
+                            counts[key] += line.count(token)
+            except OSError:
+                counts = None
+            logs[path.stem] = counts
+    return dict(logs=logs, server_exit=[p.poll() for p in monitored],
+                sender_exit=[p.poll() for _, p in workers])
+
+
 class NativeCapacity(Capacity):
     def run(self, kind, seconds, groups, group_rounds=10, verify=None):
         count = group_rounds * 100
@@ -41,6 +69,17 @@ class NativeCapacity(Capacity):
                                          cwd=path, env=self.env)
                 stack.callback(stop, child)
                 workers.append((path, child))
+
+            def report_failure(exc_type, exc, traceback):
+                if exc_type is not None:
+                    try:
+                        print("native failure", json.dumps(
+                            failure_snapshot(self.tmp, self.monitored, workers)), flush=True)
+                    except Exception as error:
+                        print("native diagnostics unavailable", type(error).__name__, flush=True)
+
+            # Run before ExitStack stops the remaining workers.
+            stack.push(report_failure)
 
             def ready():
                 if any(child.poll() is not None for _, child in workers):

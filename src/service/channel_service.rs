@@ -1719,7 +1719,7 @@ impl ChannelService {
                 .await
                 .map_err(crate::regional::failure)?;
             let capacity = request.max_members.unwrap_or(self.config.max_group_members);
-            let id = crate::regional::create_group::CreateGroup::commit(
+            let id = crate::regional::create_group::commit(
                 self.pool(),
                 creator_id,
                 &request,

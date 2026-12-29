@@ -17,88 +17,12 @@
 
 use anyhow::Result;
 use moka::future::Cache;
-use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-/// 登录日志记录
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct LoginLog {
-    pub log_id: i64,
-    pub user_id: i64,
-    pub device_id: Uuid,
-
-    // Token 信息
-    pub token_jti: String,
-    pub token_created_at: i64,
-    pub token_first_used_at: i64,
-
-    // 设备信息
-    pub device_type: String,
-    pub device_name: Option<String>,
-    pub device_model: Option<String>,
-    pub os_version: Option<String>,
-    pub app_id: String,
-    pub app_version: Option<String>,
-
-    // 网络信息
-    pub ip_address: String,
-    pub user_agent: Option<String>,
-
-    // 登录方式
-    pub login_method: String,
-    pub auth_source: Option<String>,
-
-    // 安全信息
-    pub status: i16, // 0: Success, 1: Suspicious, 2: Blocked
-    pub risk_score: i16,
-    pub risk_factors: Option<serde_json::Value>, // JSONB
-    pub is_new_device: bool,
-    pub is_new_location: bool,
-
-    // 通知状态
-    pub notification_sent: bool,
-    pub notification_method: Option<String>,
-    pub notification_sent_at: Option<i64>,
-
-    // 其他
-    pub metadata: Option<serde_json::Value>, // JSONB
-    pub created_at: i64,
-}
-
-impl LoginLog {
-    /// 是否为可疑登录
-    pub fn is_suspicious(&self) -> bool {
-        self.status == 1 || self.risk_score > 70
-    }
-}
-
-/// 创建登录日志的请求（简化版）
-#[derive(Debug, Clone)]
-pub struct CreateLoginLogRequest {
-    pub user_id: i64,
-    pub device_id: Uuid,
-    pub token_jti: String,
-    pub token_created_at: i64,
-    pub device_type: String,
-    pub device_name: Option<String>,
-    pub device_model: Option<String>,
-    pub os_version: Option<String>,
-    pub app_id: String,
-    pub app_version: Option<String>,
-    pub ip_address: String,
-    pub user_agent: Option<String>,
-    pub login_method: String,
-    pub auth_source: Option<String>,
-    pub status: i16, // 0: Success, 1: Suspicious, 2: Blocked
-    pub risk_score: i16,
-    pub is_new_device: bool,
-    pub is_new_location: bool,
-    pub risk_factors: Option<Vec<String>>,
-    pub metadata: Option<serde_json::Value>,
-}
+pub use privchat_logic::identity::login::{CreateLoginLogRequest,LoginLog};
 
 /// 登录日志查询条件
 #[derive(Debug, Clone, Default)]

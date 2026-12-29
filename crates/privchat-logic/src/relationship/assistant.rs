@@ -1,7 +1,6 @@
 //! Provisioning is a single pair command, including a legacy Direct upgrade.
 //! Existing per-user rows (especially hidden state) must never be overwritten.
 use super::*;
-use crate::service::assistant_direct::SOURCE;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub(super) struct Direct {
@@ -119,22 +118,14 @@ impl Binding {
         Ok(())
     }
 }
-impl PairWrite {
-    pub(crate) async fn begin_assistant(
-        pool: &PgPool,
-        owner: u64,
-        assistant: u64,
-    ) -> ServiceResult<Self> {
-        let mut write = Self::begin(pool, owner, assistant).await?;
-        if write.before.is_some() {
-            write.previous = Direct::load(&mut write.tx, write.pair)
-                .await
-                .map_err(failure)?;
-        }
-        Ok(write)
-    }
-    async fn binding(&mut self, owner: i64, channel: i64) -> Result<Option<Binding>> {
-        let direct = Direct::load(&mut self.tx, self.pair)
+impl Pending {
+    pub(super) async fn binding(
+        &mut self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: i64,
+        channel: i64,
+    ) -> Result<Option<Binding>> {
+        let direct = Direct::load(tx, self.pair)
             .await?
             .context("missing assistant channel")?;
         ensure!(direct.channel_id == channel, "wrong assistant channel");
@@ -148,7 +139,7 @@ impl PairWrite {
             .bind(user)
             .bind(channel)
             .bind(timestamp)
-            .fetch_optional(&mut *self.tx)
+            .fetch_optional(&mut **tx)
             .await?;
         }
         if self.previous.as_ref() == Some(&direct) && inserted == [None; 2] {
@@ -161,11 +152,5 @@ impl PairWrite {
             inserted,
             timestamp,
         }))
-    }
-    pub(crate) async fn commit_assistant(mut self, owner: u64, channel: i64) -> ServiceResult<()> {
-        if self.before.is_some() {
-            self.assistant = self.binding(owner as i64, channel).await.map_err(failure)?;
-        }
-        self.commit().await
     }
 }

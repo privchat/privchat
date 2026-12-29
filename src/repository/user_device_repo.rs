@@ -38,7 +38,7 @@ pub struct UserDevice {
 }
 
 /// 推送偏好在 `privchat_user_settings` 里的 key。
-pub const PUSH_PREFERENCE_KEY: &str = "notifications.push";
+pub use privchat_logic::identity::push::PUSH_PREFERENCE_KEY;
 
 /// 账号级推送偏好。跨设备一致，所以存用户设置而不是设备表。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,11 +1,13 @@
 //! Loopback native sender for scripts/native_load.py. Never print auth data.
-use anyhow::{ensure, Result};
-use msgtrans::{RequestOptions, TcpClientConfig, TransportClientBuilder};
+use anyhow::{ensure, Context, Result};
+use msgtrans::{
+    ClientEvent, RequestOptions, RespondOutcome, TcpClientConfig, TransportClientBuilder,
+};
 use privchat_protocol::{
     decode_message, encode_message,
     protocol::{
-        AuthorizationRequest, AuthorizationResponse, DeviceType, MessageType, SendMessageRequest,
-        SendMessageResponse,
+        AuthorizationRequest, AuthorizationResponse, DeviceType, MessageType, PushMessageResponse,
+        SendMessageRequest, SendMessageResponse,
     },
     rpc::{
         auth::{AuthResponse, UserRegisterRequest},
@@ -25,7 +27,34 @@ async fn main() -> Result<()> {
         .build()
         .await?;
     client.connect().await?;
-    let _events = client.events().await?;
+    // Msg also initiates requests. Drain the bounded client event queue and
+    // acknowledge transport delivery exactly as the SDK does. This sender does
+    // not materialize a local timeline or claim a user read receipt.
+    let mut events = client.events().await?;
+    let ack = encode_message(&PushMessageResponse {
+        succeed: true,
+        message: None,
+    })?;
+    let inbound = tokio::spawn(async move {
+        let mut pushes = 0_u64;
+        while let Some(event) = events.next().await {
+            match event {
+                ClientEvent::Request(req)
+                    if req.biz_type() == MessageType::PushMessageRequest as u8 =>
+                {
+                    let outcome = req
+                        .respond(ack.clone())
+                        .await
+                        .context("push ACK transport failure")?;
+                    ensure!(matches!(outcome, RespondOutcome::Written), "late push ACK");
+                    pushes += 1;
+                }
+                ClientEvent::Disconnected { .. } => break,
+                _ => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(pushes)
+    });
     let request = |kind: MessageType, data: Vec<u8>| {
         client.request_with_options(
             data.into(),
@@ -105,7 +134,9 @@ async fn main() -> Result<()> {
         };
         let data = encode_message(&send)?;
         let start = Instant::now();
-        let raw = request(MessageType::SendMessageRequest, data).await?;
+        let raw = request(MessageType::SendMessageRequest, data)
+            .await
+            .with_context(|| format!("native send at seq={seq}"))?;
         let elapsed = start.elapsed().as_micros();
         let reply: SendMessageResponse = decode_message(&raw)?;
         ensure!(
@@ -121,5 +152,10 @@ async fn main() -> Result<()> {
     }
     std::fs::write("acks.json", serde_json::to_vec(&rows)?)?;
     client.shutdown().await?;
+    let pushes = timeout(Duration::from_secs(5), inbound)
+        .await
+        .context("event drain timeout")?
+        .context("event drain stopped")??;
+    eprintln!("native push ACKs={pushes}");
     Ok(())
 }

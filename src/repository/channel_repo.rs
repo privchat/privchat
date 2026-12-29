@@ -283,7 +283,7 @@ impl ChannelRepository for PgChannelRepository {
         };
 
         if crate::regional::enabled() {
-            let (id, created) = crate::regional::direct::CreateDirect::get_or_create(
+            let (id, created) = crate::regional::direct::get_or_create(
                 self.pool.as_ref(), left, right, source, source_id,
             )
             .await

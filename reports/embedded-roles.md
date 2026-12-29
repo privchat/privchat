@@ -29,9 +29,27 @@ attempt checks the durable cursor before publishing progress.
 
 SQLx is a test-only direct dependency of Msg. The root server still links SQLx
 and dispatches images through the embedded Logic adapter. Msg still depends
-on that root server. Account, device, group membership and relationship
-projection code remains in the root server.
+on that root server. Group membership, approval and group profile changes
+still use root-server projection code.
 This extraction does not extend which domain writes enter Raft.
+
+## Ordered identity and channel changes
+
+Logic owns account deltas, device version checks, refresh operations, login
+audits, push settings and device registration projections. The existing
+repository interfaces still supply the speculative business edits. An embedded
+adapter acquires the regional ordering guard before opening the transaction,
+keeps it while Logic captures the delta, rolls back the preview and waits for
+projected submission. Standalone edits commit directly. A replayed registration
+never restores a live connection.
+
+The same boundary covers friendship and block changes, including the assistant
+channel binding. Logic captures both directions under the same savepoint and
+validates the predecessor before replay. Private channel creation checks the
+canonical pair before allocating an ID. Group creation freezes the initial
+members, versions and QR key before submission. The adapters still own the
+transaction lifetime for these previews. Persisted image types from Logic
+are temporarily re-exported through the root crate.
 
 ## Timeline ownership
 
@@ -94,3 +112,19 @@ against isolated PostgreSQL, including the first delivery receipt, prefix
 retry, authorization changes and three-voter recovery. Eleven read-cursor
 tests and one atomic group-rename test also passed. The fixed JSON fixtures
 check the existing image shape independently of the Rust payload definitions.
+
+After extracting identity, relationship and channel operations, 847 tests
+passed with 30 ignored. Twelve of those ignored tests passed separately on
+PostgreSQL. A separate direct-channel test covered concurrent creation,
+reverse-order retry and replay.
+
+The native load client now drains incoming events and replies to push
+requests. Two five-voter runs of 1,000 writes each had disconnected with
+the earlier sender. Both reruns passed with matching voter prefixes and
+unchanged server deadlines. With the updated sender, 200 writes passed in
+each Debug topology (monolith, two Gates with one Msg, three voters and
+five voters). The two Raft groups reached matching prefixes [212, 8] on
+three voters and [213, 9] on five. In a separate three-voter interruption
+test both Gates restarted and registered while their sole seed was down.
+These local runs check correctness only. They do not establish capacity
+or replace a fresh 24-hour run.

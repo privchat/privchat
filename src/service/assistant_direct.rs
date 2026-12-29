@@ -2,7 +2,7 @@
 use crate::error::ServerError;
 use sqlx::PgPool;
 
-pub const SOURCE: &str = "personal_assistant";
+pub use privchat_logic::relationship::SOURCE;
 
 pub async fn guard_relationship_removal(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, a: u64, b: u64,
