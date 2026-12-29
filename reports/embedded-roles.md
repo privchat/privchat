@@ -593,3 +593,99 @@ handling, volume outage and recovery, digest failure, part replay and
 late writes after publication. The embedded server published one database
 row and the stored bytes matched the encrypted test attachment exactly.
 The multipart crash helper ran only through its parent cases.
+
+## Creating proxy sessions on a registered File worker
+
+This optional step moves manifest creation for new local proxy sessions
+to File. Embedded Logic still authenticates the user, checks attachment
+policy, negotiates transport, reserves the file ID in PostgreSQL and
+handles publication. Whole uploads, S3 and existing-object claims keep
+their own code paths. Run one File owner per configured staging volume on
+the same host as the application. This step does not implement placement
+across multiple owners, cross-host publication or ownership transfer.
+
+1. Provision a dedicated Logic client certificate and a File server
+   certificate with a distinct DNS name for the private control endpoint.
+   Use the same CA and peer policies on every directory replica. The File
+   directory identity and its control listener may use separate keys.
+2. In the directory peer map use the File registration certificate,
+   role `file`, node `file-1`, address `127.0.0.1:9281` and capabilities
+   `3` (open and resume). The address is the **private control listener**.
+   Also register the embedded Logic client's fingerprint with role
+   `logic`, its own node ID, configured service address and capabilities
+   `1`. This client does not advertise a public API. Do not share its
+   identity with another running instance.
+3. Retain the File client configuration from the previous section.
+   Use `privchat-file --proxy --config-file file.json` with the following
+   File configuration. Create the session root first. Route external
+   proxy chunk and status requests only to the HTTP port. Keep complete
+   and abort on the embedded application.
+
+```json
+{
+  "bind":"127.0.0.1:9280",
+  "session_root":"/srv/privchat/storage/tmp/uploads",
+  "max_inflight":8,
+  "control":{
+    "bind":"127.0.0.1:9281",
+    "certificate":"file-control.pem",
+    "key":"file-control.key",
+    "ca":"ca.pem",
+    "logic_fingerprints":["<embedded Logic leaf SHA256 hex>"]
+  }
+}
+```
+
+4. On the application process set `PRIVCHAT_FILE_OPENER` to a file with
+   the following contents. The nested identity is independent of Msg's
+   `PRIVCHAT_DIRECTORY_CLIENT`. With no opener configured, the original
+   embedded creation path stays active.
+
+```json
+{
+  "file_node":"file-1",
+  "file_server_name":"file-1.internal",
+  "directory":{
+    "cluster":"example",
+    "node":"logic-1",
+    "seeds":["127.0.0.1:9200"],
+    "server_name":"logic.internal",
+    "ca":"ca.pem",
+    "certificate":"embedded-logic.pem",
+    "key":"embedded-logic.key"
+  }
+}
+```
+
+Logic only uses the configured, eligible loopback owner and checks its
+generation before sending and after receiving. File verifies the mTLS
+client's leaf fingerprint, directory epoch, node, generation, local
+health and live lease. The application checks the returned manifest on
+its own mount before returning a token. Failure maps to retryable
+`ServiceUnavailable` without a second creation on another owner.
+
+The msgtrans selector is `PC/file/open/1`. The 16-byte trace ID stays in
+the extension header. The bounded binary body contains the File identity,
+issue timestamp, upload credentials and frozen metadata. No file content
+or database credentials travel on the link. One ambiguous transport
+failure permits an identical retry. A SHA-256 digest in `open-claims`
+reserves the upload ID before manifest creation. An identical request
+can return the existing expiry. A changed request or missing manifest
+cannot re-create the session. File rejects commands outside a 30-second
+clock window and sweeps reservations older than five minutes. An
+interrupted creation can therefore require a fresh issuance. A separate
+SDK request is a new issuance, outside this internal retry guarantee.
+
+To roll back, stop new issuance, drain calls, unset the opener and restart
+the application on the same volume. Keep existing tokens on that volume.
+The two process tests in `file_listener::` cover both File modes.
+
+Local verification on 2026-12-30 passed 48 File, internal and Logic unit
+tests, 23 upload and S3 wiring regressions, two process tests and three
+directory integration tests. The proxy case exercised the production token
+issuer, a PostgreSQL-backed directory and File with no database settings.
+It checked retryable failure before Logic registration, rejection of a
+CA-valid unlisted peer and a mismatched generation, identical replies for
+different trace IDs, rejection after abort, and byte equality after
+embedded publication. This was a debug loopback test. It did not measure
+throughput or certify cross-host deployment.

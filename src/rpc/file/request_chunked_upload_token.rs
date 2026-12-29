@@ -339,7 +339,7 @@ pub async fn issue_chunked_upload_token(
             }
         }
     } else {
-        ChunkedSession::create(
+        services.file_service.create_proxy_session(
             &session_root,
             NewSession {
                 uploader_id: user_id,
@@ -365,7 +365,7 @@ pub async fn issue_chunked_upload_token(
                 s3: None,
             },
         )
-        .map_err(|e| RpcError::internal(e.to_string()))?
+        .await?
     };
 
     tracing::info!(

@@ -1,4 +1,5 @@
 //! Resume-only File listener for an existing, node-local upload volume.
+mod control;
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -27,6 +28,7 @@ struct Config {
     bind: SocketAddr,
     session_root: PathBuf,
     max_inflight: usize,
+    control: Option<control::Config>,
 }
 
 #[derive(Clone)]
@@ -146,8 +148,10 @@ fn probe(root: &std::path::Path) -> Result<()> {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 3 && args[0] == "--resume-only" && args[1] == "--config-file",
-        "usage: privchat-file --resume-only --config-file PATH"
+        args.len() == 3
+            && (args[0] == "--resume-only" || args[0] == "--proxy")
+            && args[1] == "--config-file",
+        "usage: privchat-file (--resume-only | --proxy) --config-file PATH"
     );
     let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     ensure!(
@@ -156,11 +160,22 @@ async fn main() -> Result<()> {
             && (1..=128).contains(&cfg.max_inflight),
         "invalid local File listener"
     );
+    ensure!(
+        (args[0] == "--proxy") == cfg.control.is_some(),
+        "proxy mode requires an explicit control listener"
+    );
     let settings = Settings::from_env()?.context("missing PRIVCHAT_DIRECTORY_CLIENT")?;
+    let node = settings.node.clone();
     let root = cfg.session_root.canonicalize()?;
+    if cfg.control.is_some() {
+        std::fs::create_dir_all(chunked_root(&root))?;
+    }
     probe(&root)?;
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
-    let agent = Agent::start(settings, Role::File, Some(cfg.bind))?;
+    let agent = match &cfg.control {
+        Some(c) => Agent::start_proxy_file(settings, c.bind)?,
+        None => Agent::start(settings, Role::File, Some(cfg.bind))?,
+    };
     let lease = agent.view();
     let service = Service {
         root: root.clone(),
@@ -177,11 +192,25 @@ async fn main() -> Result<()> {
         .with_state(service);
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let control = match cfg.control {
+        Some(c) => {
+            Some(control::listener(c, root.clone(), node, lease.clone(), cfg.max_inflight).await?)
+        }
+        None => None,
+    };
+    let proxy = control.is_some();
     lease.set_ready(true);
     let monitor = lease.clone();
     let health = tokio::spawn(async move {
+        let mut ticks = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            ticks += 1;
+            if proxy && ticks == 30 {
+                ticks = 0;
+                let volume = root.clone();
+                let _ = tokio::task::spawn_blocking(move || control::purge(&volume)).await;
+            }
             let volume = root.clone();
             let ok = matches!(
                 tokio::task::spawn_blocking(move || probe(&volume)).await,
@@ -198,9 +227,18 @@ async fn main() -> Result<()> {
         health.abort();
         lease.set_ready(false);
     };
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(stop)
-        .await;
+    let http = axum::serve(listener, app).with_graceful_shutdown(stop);
+    let result = if let Some(server) = control {
+        let result = tokio::select! {
+            result=http=>result,
+            result=server.serve()=>result.map_err(std::io::Error::other),
+        };
+        agent.view().set_ready(false);
+        server.shutdown().await;
+        result
+    } else {
+        http.await
+    };
     agent.shutdown().await;
     result?;
     Ok(())

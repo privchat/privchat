@@ -45,6 +45,7 @@ struct Credentials {
     certificate: String,
     key: String,
     role: Role,
+    ready_mask: i64,
     expected_address: Option<SocketAddr>,
 }
 
@@ -63,6 +64,7 @@ pub fn private_key(path: &std::path::Path) -> Result<String> {
 
 struct State {
     deadline: Instant,
+    epoch: Uuid,
     generation: i64,
     endpoints: Option<Cache>,
 }
@@ -76,8 +78,9 @@ pub struct View {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Target {
     pub address: SocketAddr,
-    node: String,
-    generation: i64,
+    pub epoch: Uuid,
+    pub node: String,
+    pub generation: i64,
     caller: i64,
 }
 
@@ -99,6 +102,10 @@ impl View {
         let state = self.state.read().unwrap();
         Instant::now() < state.deadline
     }
+    pub fn owns(&self, epoch: Uuid, generation: i64) -> bool {
+        let state = self.state.read().unwrap();
+        state.epoch == epoch && state.generation == generation && Instant::now() < state.deadline
+    }
     pub fn targets(&self) -> Vec<Target> {
         let state = self.state.read().unwrap();
         let Some(cache) = &state.endpoints else {
@@ -108,6 +115,7 @@ impl View {
             .eligible(Instant::now(), state.deadline, 1)
             .map(|(name, address, generation)| Target {
                 address,
+                epoch: state.epoch,
                 node: name.to_owned(),
                 generation,
                 caller: state.generation,
@@ -116,7 +124,8 @@ impl View {
     }
     pub fn permits(&self, target: &Target) -> bool {
         let state = self.state.read().unwrap();
-        state.generation == target.caller
+        state.epoch == target.epoch
+            && state.generation == target.caller
             && state.endpoints.as_ref().is_some_and(|cache| {
                 cache.eligible(Instant::now(), state.deadline, 1).any(
                     |(node, address, generation)| {
@@ -145,6 +154,22 @@ impl Agent {
         role: Role,
         expected_address: Option<SocketAddr>,
     ) -> Result<Self> {
+        Self::start_mask(
+            config,
+            role,
+            expected_address,
+            if role == Role::File { FILE_RESUME } else { 1 },
+        )
+    }
+    pub fn start_proxy_file(config: Settings, address: SocketAddr) -> Result<Self> {
+        Self::start_mask(config, Role::File, Some(address), FILE_RESUME | 1)
+    }
+    fn start_mask(
+        config: Settings,
+        role: Role,
+        expected_address: Option<SocketAddr>,
+        ready_mask: i64,
+    ) -> Result<Self> {
         ensure!(
             (1..=16).contains(&config.seeds.len())
                 && !config.server_name.is_empty()
@@ -158,6 +183,7 @@ impl Agent {
             key: private_key(&config.key)?,
             config,
             role,
+            ready_mask,
             expected_address,
         };
         let (readiness, ready) = watch::channel(false);
@@ -165,6 +191,7 @@ impl Agent {
         let view = View {
             state: Arc::new(RwLock::new(State {
                 deadline: Instant::now(),
+                epoch: Uuid::nil(),
                 generation: 0,
                 endpoints: None,
             })),
@@ -326,12 +353,10 @@ impl Worker {
                         let request = Request::new(Call::Renew {
                             token,
                             seq: self.seq,
-                            ready: if !ready {
-                                0
-                            } else if role == Role::File {
-                                FILE_RESUME
+                            ready: if ready {
+                                self.credentials.ready_mask
                             } else {
-                                1
+                                0
                             },
                         });
                         let pending = (request, Uuid::new_v4());
@@ -364,7 +389,12 @@ impl Worker {
                     _ => anyhow::bail!("renewal unavailable"),
                 }
             }
-            if role == Role::Gate {
+            if matches!(role, Role::Gate | Role::Logic) {
+                let desired = if role == Role::Logic {
+                    Role::File
+                } else {
+                    Role::Msg
+                };
                 let token = self.token.context("unregistered")?;
                 let from = if full {
                     None
@@ -382,7 +412,7 @@ impl Worker {
                     .call(
                         &Request::new(Call::Discover {
                             token,
-                            role: Role::Msg,
+                            role: desired,
                             from,
                         }),
                         Uuid::new_v4(),
@@ -393,7 +423,7 @@ impl Worker {
                         let mut state = self.view.state.write().unwrap();
                         let cache = state
                             .endpoints
-                            .get_or_insert_with(|| Cache::new(Role::Msg, version.epoch));
+                            .get_or_insert_with(|| Cache::new(desired, version.epoch));
                         cache.apply(update, sent, Instant::now())?;
                         full = false;
                     }
@@ -406,7 +436,7 @@ impl Worker {
             }
             *backoff = 200;
             let delay = next.saturating_duration_since(Instant::now());
-            let delay = if role == Role::Gate {
+            let delay = if matches!(role, Role::Gate | Role::Logic) {
                 delay.min(Duration::from_millis(1500 + jitter(500)))
             } else {
                 delay
@@ -443,7 +473,9 @@ impl Worker {
         self.seq = 0;
         self.registration = None;
         self.view.revoke();
-        self.view.state.write().unwrap().generation = grant.token.generation;
+        let mut state = self.view.state.write().unwrap();
+        state.generation = grant.token.generation;
+        state.epoch = grant.token.epoch;
         Ok(())
     }
 }

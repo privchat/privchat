@@ -570,3 +570,5 @@ pub fn split_response(b: Bytes) -> Result<(Option<Binding>, Bytes)> {
 pub mod timeline;
 /// Opt-in diagnostics shared by the Gate and Msg binaries.
 pub mod timing;
+#[cfg(feature = "directory-link")]
+pub mod file_open;

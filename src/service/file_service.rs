@@ -100,6 +100,7 @@ pub fn authorize_file_access(facts: FileAccessFacts) -> bool {
 
 /// 文件服务（多存储源，按 default_storage_source_id 选择；存储层统一用 OpenDAL Operator）
 pub struct FileService {
+    proxy_opener: std::sync::OnceLock<privchat_internal::file_open::Opener>,
     sources_by_id: HashMap<u32, FileStorageSourceConfig>,
     /// 每个存储源对应一个 OpenDAL Operator（在 init 中按配置构建）
     operators: Arc<RwLock<HashMap<u32, Operator>>>,
@@ -638,11 +639,49 @@ impl FileService {
         let sources_by_id = sources.into_iter().map(|s| (s.id, s)).collect();
         Self {
             sources_by_id,
+            proxy_opener: std::sync::OnceLock::new(),
             operators: Arc::new(RwLock::new(HashMap::new())),
             default_storage_source_id,
             file_upload_repo: Arc::new(FileUploadRepository::new(pool)),
             s3_direct: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Bind this embedded Logic instance to a single node-local staging owner.
+    pub fn configure_proxy_owner(&self, cfg: privchat_internal::file_open::Config) -> Result<()> {
+        let opener = privchat_internal::file_open::Opener::start(cfg)
+            .map_err(|e| ServerError::Internal(format!("File control configuration: {e}")))?;
+        self.proxy_opener.set(opener)
+            .map_err(|_| ServerError::Internal("File owner already configured".into()))
+    }
+
+    pub fn proxy_owner_available(&self) -> bool {
+        self.proxy_opener.get().is_none_or(|owner| owner.available())
+    }
+
+    pub(crate) async fn create_proxy_session(
+        &self,
+        root: &std::path::Path,
+        input: privchat_file::chunked_upload::NewSession,
+    ) -> Result<(privchat_file::chunked_upload::ChunkedSession, String, i64)> {
+        use privchat_file::chunked_upload::{ChunkedSession, new_session_ids};
+        let Some(owner) = self.proxy_opener.get() else {
+            return Ok(ChunkedSession::create(root, input)?);
+        };
+        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+        let reservation = input.reserved_file_id;
+        let (token, expiry) = owner.create(new_session_ids(), input, trace).await.map_err(|e| {
+            tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
+            ServerError::ServiceUnavailable("File session open unavailable".into())
+        })?;
+        // Completion still reads the same manifest. Never issue an unusable
+        // credential if the two processes were mounted on different volumes.
+        let session = ChunkedSession::open(root, &token)
+            .map_err(|_| ServerError::ServiceUnavailable("File staging volume mismatch".into()))?;
+        if session.manifest().reserved_file_id != reservation || session.manifest().expires_at != expiry {
+            return Err(ServerError::ServiceUnavailable("File reservation mismatch".into()));
+        }
+        Ok((session, token, expiry))
     }
 
     pub fn source_count(&self) -> usize {
@@ -667,6 +706,11 @@ impl FileService {
 
     /// 初始化：为每个存储源构建 OpenDAL Operator（Fs 或 S3），本地 FS 预创建子目录
     pub async fn init(&self) -> Result<()> {
+        if let Some(path) = std::env::var_os("PRIVCHAT_FILE_OPENER") {
+            let bytes = std::fs::read(path).map_err(|e| ServerError::Internal(e.to_string()))?;
+            let cfg = serde_json::from_slice(&bytes).map_err(|e| ServerError::Internal(e.to_string()))?;
+            self.configure_proxy_owner(cfg)?;
+        }
         let subdirs = [
             "images/",
             "videos/",

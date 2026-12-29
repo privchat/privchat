@@ -21,13 +21,23 @@ impl Drop for Process {
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn file_resumes_embedded_session_without_database_credentials() -> Result<()> {
+    exercise(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
+async fn logic_opens_a_proxy_upload_on_registered_file() -> Result<()> {
+    exercise(true).await
+}
+
+async fn exercise(proxy: bool) -> Result<()> {
     let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
     let directory = sqlx::PgPool::connect(&db).await?;
     let binaries = std::env::var_os("PRIVCHAT_TEST_BIN_DIR")
         .map(PathBuf::from)
         .context("set PRIVCHAT_TEST_BIN_DIR to the built binary directory")?;
     let pool = pool().await.context("missing application database")?;
-    let uid = 9_971_011;
+    let uid = if proxy { 9_971_012 } else { 9_971_011 };
     cleanup(&pool, &[uid]).await;
     let rig = rig(pool.clone()).await;
     let (plain, body) = attachment(UNIT * 2 + 123, 0xc7);
@@ -52,7 +62,10 @@ async fn file_resumes_embedded_session_without_database_credentials() -> Result<
     let pin = leaf("file")?;
     let cluster = uuid::Uuid::new_v4().to_string();
     let bind = || std::net::TcpListener::bind("127.0.0.1:0");
-    let sockets = [bind()?, bind()?];
+    let sockets = [bind()?, bind()?, bind()?];
+    let control = sockets[2].local_addr()?;
+    let owner_pin = leaf("owner")?;
+    let capabilities = if proxy { 3 } else { 2 };
     let logic = sockets[0].local_addr()?;
     let file = sockets[1].local_addr()?;
     drop(sockets);
@@ -63,21 +76,26 @@ async fn file_resumes_embedded_session_without_database_credentials() -> Result<
     save(
         "logic.json",
         json!({"cluster":cluster,"bind":logic,"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"max_inflight":4,
- "peers":[{"role":"file","address":file,"node":"file-1","capabilities":2,"fingerprint":pin}]}),
+ "peers":[{"role":"file","address":if proxy {control} else {file},"node":"file-1","capabilities":capabilities,"fingerprint":pin},
+ {"role":"logic","address":logic,"node":"logic-1","capabilities":1,"fingerprint":owner_pin}]}),
     )?;
     save(
         "client.json",
         json!({"cluster":cluster,"node":"file-1","seeds":[logic],"server_name":"localhost","certificate":path("file"),"key":path("file.key"),"ca":path("ca")}),
     )?;
-    save(
-        "file.json",
-        json!({"bind":file,"session_root":rig.state.file_service.upload_session_root()?,"max_inflight":4}),
-    )?;
+    let mut file_cfg = json!({"bind":file,"session_root":rig.state.file_service.upload_session_root()?,"max_inflight":4});
+    if proxy {
+        file_cfg["control"] = json!({"bind":control,"certificate":path("file"),"key":path("file.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin]});
+    }
+    save("file.json", file_cfg)?;
     let _file = Process(
         Command::new(binaries.join("privchat-file"))
             .env_clear()
             .env("PRIVCHAT_DIRECTORY_CLIENT", path("client.json"))
-            .args(["--resume-only", "--config-file"])
+            .args([
+                if proxy { "--proxy" } else { "--resume-only" },
+                "--config-file",
+            ])
             .arg(path("file.json"))
             .spawn()?,
     );
@@ -127,7 +145,170 @@ async fn file_resumes_embedded_session_without_database_credentials() -> Result<
     .bind(&cluster)
     .fetch_one(&directory)
     .await?;
-    assert_eq!(ready, 2);
+    assert_eq!(ready, capabilities);
+    if proxy {
+        use privchat::rpc::file::request_chunked_upload_token::{
+            issue_chunked_upload_token, ChunkedTokenServices,
+        };
+        use privchat_protocol::rpc::FileRequestChunkedUploadTokenRequest;
+        let opener = serde_json::from_value(json!({
+            "file_node":"file-1","file_server_name":"localhost",
+            "directory":{"cluster":cluster,"node":"logic-1","seeds":[logic],"server_name":"localhost","certificate":path("owner"),"key":path("owner.key"),"ca":path("ca")}
+        }))?;
+        // Hold the directory row until the first attempt has failed. An
+        // unregistered Logic must never create a manifest locally.
+        let mut hold = directory.begin().await?;
+        sqlx::query("SELECT epoch FROM privchat_service_directory WHERE cluster=$1 FOR UPDATE")
+            .bind(&cluster)
+            .fetch_one(&mut *hold)
+            .await?;
+        rig.state.file_service.configure_proxy_owner(opener)?;
+        let config = privchat::config::ServerConfig {
+            attachment_keys: privchat::config::AttachmentKeys(vec![(1, site_key_b64())]),
+            ..Default::default()
+        };
+        let services = ChunkedTokenServices {
+            attachment_key: None,
+            file_service: &rig.state.file_service,
+            upload_token_service: &rig.state.upload_token_service,
+            file_api_base_url: Some("https://fixture.invalid/api/app"),
+            config: &config,
+        };
+        let (source, sealed) = attachment(UNIT + 130, 0xb7);
+        let issue = || {
+            issue_chunked_upload_token(
+                &services,
+                uid,
+                FileRequestChunkedUploadTokenRequest {
+                    plaintext_size: source.len() as i64,
+                    plaintext_sha256: sha256_hex(&source),
+                    file_type: "file".into(),
+                    business_type: "message".into(),
+                    mime_type: "application/octet-stream".into(),
+                    filename: None,
+                    force_upload: true,
+                    supported_upload_transports: Some(vec!["proxy_offset_v1".into()]),
+                },
+            )
+        };
+        // No local fallback while the new Logic client is still unregistered.
+        assert_eq!(
+            issue().await.expect_err("unregistered Logic").code_value(),
+            3
+        );
+        hold.commit().await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !rig.state.file_service.proxy_owner_available() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+        // Use a real control connection to distinguish directory registration
+        // from authorization to open a session. File's own leaf is CA-valid
+        // but absent from the control allowlist.
+        use msgtrans::{RequestOptions, TcpClientConfig, TransportClientBuilder};
+        use privchat_internal::file_open::{Open, HEADER};
+        let (epoch,generation):(uuid::Uuid,i64)=sqlx::query_as("SELECT d.epoch,s.generation FROM privchat_service_slots s JOIN privchat_service_directory d USING(cluster) WHERE s.cluster=$1 AND s.role=3")
+            .bind(&cluster).fetch_one(&directory).await?;
+        let mut command = Open {
+            node: "file-1".into(),
+            epoch,
+            generation,
+            issued: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+            ids: privchat_file::chunked_upload::new_session_ids(),
+            input: NewSession {
+                uploader_id: uid,
+                plaintext_sha256: sha256_hex(&plain),
+                plaintext_size: plain.len() as u64,
+                total_size: body.len() as u64,
+                format_version: 1,
+                encryption_key_id: 1,
+                chunk_plain_size: 1 << 20,
+                file_type: "file".into(),
+                business_type: "message".into(),
+                filename: "retry.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                reserved_file_id: rig.state.file_service.reserve_file_id().await?,
+                transport: "proxy_offset_v1".into(),
+                s3: None,
+            },
+        };
+        let replay_token = format!("{}.{}", command.ids.upload_id, command.ids.secret);
+        let dir = rig
+            .state
+            .file_service
+            .upload_session_root()?
+            .join("chunked")
+            .join(&command.ids.upload_id);
+        for leaf_name in ["file", "owner"] {
+            let tcp = TcpClientConfig::new(&control.to_string())?
+                .ca_cert_pem(&ca.pem())
+                .server_name("localhost")
+                .client_identity_pem(
+                    &fs::read_to_string(path(leaf_name))?,
+                    &fs::read_to_string(path(&format!("{leaf_name}.key")))?,
+                );
+            let mut conn = TransportClientBuilder::new().protocol(tcp).build().await?;
+            conn.connect().await?;
+            let send = |cmd: &Open| {
+                conn.request_with_options(
+                    cmd.encode().unwrap(),
+                    RequestOptions::new()
+                        .ext_header(
+                            privchat_internal::trace_header::encode(HEADER, uuid::Uuid::new_v4())
+                                .unwrap(),
+                        )
+                        .timeout(Duration::from_secs(4)),
+                )
+            };
+            if leaf_name == "file" {
+                assert_eq!(send(&command).await?.as_ref(), &[0]);
+                assert!(!dir.exists());
+            } else {
+                command.generation += 1;
+                assert_eq!(send(&command).await?.as_ref(), &[0]);
+                command.generation -= 1;
+                assert!(!dir.exists());
+                let first = send(&command).await?;
+                assert_eq!(first.len(), 24);
+                assert_eq!(send(&command).await?, first);
+                assert_eq!(rig.abort(&replay_token).await.0, StatusCode::OK);
+                assert_eq!(send(&command).await?.as_ref(), &[0]);
+                assert!(!dir.exists());
+            }
+            conn.shutdown().await?;
+        }
+        let response = issue().await.expect("remote proxy issuance");
+        let remote = response.upload_token.unwrap();
+        let marker = rig
+            .state
+            .file_service
+            .upload_session_root()?
+            .join("open-claims")
+            .join(remote.split_once('.').unwrap().0);
+        assert_eq!(fs::metadata(marker)?.len(), 32);
+        let ack = client
+            .put(format!("{base}/chunk?offset=0"))
+            .header("X-Upload-Token", &remote)
+            .header("X-Chunk-SHA256", sha256_hex(&sealed))
+            .body(sealed.clone())
+            .send()
+            .await?;
+        assert_eq!(ack.status(), 200);
+        let (code, result) = rig.complete(&remote).await;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        assert_eq!(rig.stored_bytes(file_id_of(&result)).await, sealed);
+        let again = issue()
+            .await
+            .expect("reuse control connection")
+            .upload_token
+            .unwrap();
+        assert_ne!(again, remote);
+        assert_eq!(rig.abort(&again).await.0, StatusCode::OK);
+        cleanup(&pool, &[uid]).await;
+    }
     let progress = status().await?.json::<serde_json::Value>().await?;
     assert_eq!(progress["data"], rig.status(&token).await);
     let mut wrong = token.clone();
@@ -160,7 +341,7 @@ async fn file_resumes_embedded_session_without_database_credentials() -> Result<
     };
     wait_ready(0).await?;
     fs::rename(&offline, &staging)?;
-    wait_ready(2).await?;
+    wait_ready(capabilities).await?;
     assert_eq!(status().await?.json::<serde_json::Value>().await?, progress);
     let upload = |digest: String| {
         client

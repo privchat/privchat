@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+hex = "0.4"
 privchat-core = { path = "../privchat-core" }
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", optional = true }
 async-trait = "0.1"

@@ -343,47 +343,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     }
 }
 
-/// 建会话时的输入：除 secret / id / 时间之外的全部冻结事实。
-pub struct NewSession {
-    pub uploader_id: u64,
-    /// token 冻结的身份，原样落进 manifest。
-    pub plaintext_sha256: String,
-    pub plaintext_size: u64,
-    pub format_version: u8,
-    pub encryption_key_id: u8,
-    pub chunk_plain_size: u32,
-    pub total_size: u64,
-    pub file_type: String,
-    pub business_type: String,
-    pub filename: String,
-    pub mime_type: String,
-    pub reserved_file_id: u64,
-    /// 协商选定的数据面（RESUMABLE §8.2）。
-    pub transport: String,
-    /// 仅 `s3_multipart_v1`：建会话时一次写齐的冻结字段（含 `storage_source_id`，
-    /// RESUMABLE §3.2）。proxy 会话恒 `None`。
-    pub s3: Option<S3SessionSetup>,
-}
-
-/// S3 会话的冻结字段（RESUMABLE §3.2）：建会话时一次写成，complete 建行按它校验，
-/// 🔴 绝不重新读取当前默认存储源。`provider_upload_id` 来自建会话前的
-/// `CreateMultipartUpload`（§2.2：先建 MPU 再写 manifest）。
-pub struct S3SessionSetup {
-    pub part_size: u64,
-    pub total_parts: u32,
-    pub bucket: String,
-    pub final_key: String,
-    pub provider_upload_id: String,
-    pub storage_source_id: u32,
-}
-
-/// 预生成的会话身份（第十六轮评审 P0）：S3 签发链路必须在写 manifest **之前**
-/// 拿 `CreateMultipartUpload`（对象 metadata 要写 `privchat-upload-id = session_id`，
-/// RESUMABLE §2.2），所以 id/secret 的生成从建目录里剖出来。
-pub struct SessionIds {
-    pub upload_id: String,
-    pub secret: String,
-}
+pub use privchat_internal::file_open::{NewSession,S3SessionSetup,SessionIds};
 
 pub fn new_session_ids() -> SessionIds {
     SessionIds {
