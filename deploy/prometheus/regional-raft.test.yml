@@ -148,3 +148,75 @@ tests:
       - eval_time: 2m
         alertname: PrivChatRaftProjectionWaitIncomplete
         exp_alerts: []
+  - name: Slow proposals, early refusals and retained pages remain scoped to fresh voters
+    interval: 15s
+    input_series:
+      - series: 'up{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '1x13'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="a",cluster="c",region="r",node="1"}'
+        values: '0+15x13'
+      - series: 'privchat_raft_proposal_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '0+100x13'
+      - series: 'privchat_raft_proposal_slow_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '0+5x7 35x5'
+      - series: 'privchat_raft_headroom_rejections_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '0+1x7 7x5'
+      - series: 'privchat_raft_hot_page_retained_bytes{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '128 129x6 128x5'
+      - series: 'privchat_raft_hot_page_limit_bytes{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="0"}'
+        values: '128x13'
+      # Every request is slow, but traffic is below the minimum.
+      - series: 'privchat_raft_proposal_completed_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
+        values: '0+1x13'
+      - series: 'privchat_raft_proposal_slow_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
+        values: '0+1x13'
+      - series: 'privchat_raft_headroom_rejections_total{job="privchat-raft",instance="a",cluster="c",region="r",node="1",group="1"}'
+        values: '120x3 0x9'
+      - series: 'up{job="privchat-raft",instance="b",cluster="c",region="r",node="2"}'
+        values: '1x13'
+      - series: 'privchat_raft_sample_timestamp_seconds{job="privchat-raft",instance="b",cluster="c",region="r",node="2"}'
+        values: '0x13'
+      - series: 'privchat_raft_headroom_rejections_total{job="privchat-raft",instance="b",cluster="c",region="r",node="2",group="0"}'
+        values: '0+10x13'
+      - series: 'privchat_raft_proposal_completed_total{job="privchat-raft",instance="b",cluster="c",region="r",node="2",group="0"}'
+        values: '0+100x13'
+      - series: 'privchat_raft_proposal_slow_total{job="privchat-raft",instance="b",cluster="c",region="r",node="2",group="0"}'
+        values: '0+50x13'
+      - series: 'privchat_raft_hot_page_retained_bytes{job="privchat-raft",instance="b",cluster="c",region="r",node="2",group="0"}'
+        values: '100x3 200x9'
+      - series: 'privchat_raft_hot_page_limit_bytes{job="privchat-raft",instance="b",cluster="c",region="r",node="2",group="0"}'
+        values: '128x13'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: PrivChatRaftHotPageBudgetExceeded
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: PrivChatRaftHotPageBudgetExceeded
+        exp_alerts:
+          - exp_labels: {job: privchat-raft, instance: a, cluster: c, region: r, node: '1', group: '0', severity: critical}
+            exp_annotations: {summary: 'Check retained page bytes on voter 1 group 0'}
+      - eval_time: 45s
+        alertname: PrivChatRaftHeadroomRejections
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: PrivChatRaftHeadroomRejections
+        exp_alerts:
+          - exp_labels: {job: privchat-raft, instance: a, cluster: c, region: r, node: '1', group: '0', severity: warning}
+            exp_annotations: {summary: 'Check rejected proposals on voter 1 group 0'}
+      - eval_time: 90s
+        alertname: PrivChatRaftSlowProposals
+        exp_alerts: []
+      - eval_time: 105s
+        alertname: PrivChatRaftSlowProposals
+        exp_alerts:
+          - exp_labels: {job: privchat-raft, instance: a, cluster: c, region: r, node: '1', group: '0', severity: warning}
+            exp_annotations: {summary: 'Check proposal latency on voter 1 group 0'}
+      - eval_time: 180s
+        alertname: PrivChatRaftHotPageBudgetExceeded
+        exp_alerts: []
+      - eval_time: 180s
+        alertname: PrivChatRaftSlowProposals
+        exp_alerts: []
+      - eval_time: 180s
+        alertname: PrivChatRaftHeadroomRejections
+        exp_alerts: []

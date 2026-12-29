@@ -382,10 +382,22 @@ PostgreSQL 是唯一业务数据库。每个选民为每个 Raft 组独占一份
 2. Prometheus 加载同目录的规则文件，已有配置可合并两个 job 与规则路径。保留所有投票节点的抓取目标。协调者才启动应用 HTTP 服务，切主期间旧地址可能无响应，区域读屏障失败也可能返回 503。按集群和区域判断是否存在可用的会话样本，避免对正常备用节点逐台触发应用端口离线告警。若整个目标清单被移除，需由外部配置监控发现。
 3. 确认 Grafana 已加载 Prometheus 数据源插件。某些发行包需要单独安装。如果面板提示找不到数据源且集群列表为空，先检查插件注册日志和数据源 UID。将 JSON 导入 Grafana，选择 Prometheus 数据源、集群和区域。除样本年龄外，Raft 面板只使用采集可达且时钟偏差在 45 秒内的样本。无 Leader 告警表示所有新鲜观察者都报告未知，不能据此判断多数派可用。投影停滞只在有积压时触发。对照同组的磁盘、索引、传输额度和 PostgreSQL 状态排查，禁止为恢复写入手动删除 WAL。
 4. 持续有流量的部署将 `expect_traffic` 设置为 `true`。会话连续五分钟为零时，检查公网入口、TLS 握手、Gate 注册及 SDK 登录。协调者指标缺失两分钟单独告警，先检查选举、读屏障与采集网络。空闲集群保留默认值，仍会报告采集失败。
-5. 运行 `python3 scripts/acceptance/observability-raft.py`，用 promtool 3.16.0 验证示例、规则和十个面板的 PromQL。该检查不验证 Grafana 渲染或外部通知送达。
-6. 运行 `python3 scripts/acceptance/observability-raft-live.py` 验证通知链路。通过 PATH 或 `PROMETHEUS_BIN`、`ALERTMANAGER_BIN` 指定 Prometheus 3.16.0 和 Alertmanager 0.35.0。测试使用临时数据目录、随机回环端口和模拟指标，不连接部署中的服务。保留规则中的实际等待时长，包括会话归零的五分钟。收到七类告警后恢复指标，逐条核对恢复通知的指纹、区域和严重程度。上线前仍需验证生产接收端和通知策略。
+5. 运行 `python3 scripts/acceptance/observability-raft.py`，用 promtool 3.16.0 验证示例、规则和十四个面板的 PromQL。该检查不验证 Grafana 渲染或外部通知送达。
+6. 运行 `python3 scripts/acceptance/observability-raft-live.py` 验证通知链路。通过 PATH 或 `PROMETHEUS_BIN`、`ALERTMANAGER_BIN` 指定 Prometheus 3.16.0 和 Alertmanager 0.35.0。测试使用临时数据目录、随机回环端口和模拟指标，不连接部署中的服务。保留规则中的实际等待时长，包括会话归零的五分钟。收到十类告警后恢复指标，逐条核对恢复通知的指纹、区域和严重程度。上线前仍需验证生产接收端和通知策略。
 
 `PrivChatRaftProjectionWaitIncomplete` 按投票节点和分片预警。每 15 秒采集时，要求最近一分钟至少有 4 个样本、未完成的投影等待次数估算增量至少为 3，且条件持续 15 秒。只使用新鲜指标。该计数包含等待失败和取消，即使积压条目很少也可能上升。它不等于投影事务失败数或丢消息数。先对比同组的 `read_index_incomplete_total`、`projection_deadlines_total` 和 `pending_entries`，再核对 PostgreSQL 提交时延、WAL 同步和 SDK 重试。不能从组级计数推断单个请求的具体错误。
+
+#### 识别慢提案和提前拒写
+
+下列规则按节点和组判断，沿用 15 秒采集周期和 45 秒样本新鲜度检查。两个计数器预警均要求最近一分钟内相应的每条序列至少有四个样本。Prometheus 通过 `increase` 估算窗口增量。以下阈值供初次部署使用，应结合实际流量和故障演练调整。
+
+| 告警 | 默认条件 | 排查步骤 |
+|---|---|---|
+| `PrivChatRaftSlowProposals` | 一分钟内结束的提案等待至少 100 次，其中至少 5% 耗时达到 100 毫秒，持续一分钟 | 比对同组提案排队、Raft 定时器延迟、WAL 同步、复制链路和选举状态。再看 SDK 与 Gate 分段确认影响范围 |
+| `PrivChatRaftHeadroomRejections` | 一分钟内本地余量不足拒绝至少 3 条，持续 15 秒 | 即使周期限流标记为零，也检查待投影条数、字节和最老年龄，再看 WAL 索引余量与 PostgreSQL 游标推进 |
+| `PrivChatRaftHotPageBudgetExceeded` | 仍被引用的序列化缓存正文超过组上限，持续 15 秒 | 核对同一进程的保留字节、上限、进程 RSS 和版本。等于额度或跳过缓存填充本身均不触发此告警 |
+
+慢提案比例包含失败与取消的等待，一次合批等待可以覆盖多条消息。不能据此推算 SDK 的消息 P99。Grafana 增加慢提案比例、每秒余量拒绝条数、热点页保留比例及每秒跳过填充次数。前两项和跳过填充次数以一分钟窗口计算。老版本缺少缓存保留指标时，对应面板无数据，不代表零占用。
 
 #### 节点指标文件
 

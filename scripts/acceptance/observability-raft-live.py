@@ -16,6 +16,9 @@ ALERTS = {
     "PrivChatRaftLeaderUnknown": "critical",
     "PrivChatRaftProjectionStalled": "critical",
     "PrivChatRaftProjectionWaitIncomplete": "warning",
+    "PrivChatRaftSlowProposals": "warning",
+    "PrivChatRaftHeadroomRejections": "warning",
+    "PrivChatRaftHotPageBudgetExceeded": "critical",
     "PrivChatRaftWritePressure": "critical",
     "PrivChatCoordinatorMetricsMissing": "critical",
     "PrivChatNoOnlineSessions": "critical",
@@ -32,7 +35,11 @@ def expose(role, failed):
     stale = failed and role == "1"
     pressure = int(failed and role == "2")
     timestamp = int(time.time()) - (120 if stale else 0)
-    values = dict(leader_id=int(not failed or stale), pending_entries=4*pressure,
+    tick = int(time.monotonic())
+    values = dict(proposal_completed_total=10*tick, proposal_slow_total=tick*pressure,
+                  headroom_rejections_total=tick*pressure,
+                  hot_page_retained_bytes=1024+pressure, hot_page_limit_bytes=1024,
+                  leader_id=int(not failed or stale), pending_entries=4*pressure,
                   projection_wait_incomplete_total=int(time.monotonic()) * pressure,
                   stall_seconds=40*pressure, wal_index_throttled=pressure)
     return (f'privchat_raft_sample_timestamp_seconds{{{labels}}} {timestamp}\n' +
@@ -107,6 +114,10 @@ def main():
                                 or labels["cluster"] != expected_cluster or labels["region"] != "local"
                                 or state not in ("firing", "resolved") or not alert["fingerprint"]):
                             raise ValueError("unexpected regional alert")
+                        if name in {"PrivChatRaftSlowProposals", "PrivChatRaftHeadroomRejections",
+                                    "PrivChatRaftHotPageBudgetExceeded"} and (
+                                labels.get("node"), labels.get("group")) != ("2", "0"):
+                            raise ValueError("unexpected alert voter or group")
                         if state == "resolved" and not recovered.is_set():
                             raise ValueError("premature resolution")
                         key = (name, state)

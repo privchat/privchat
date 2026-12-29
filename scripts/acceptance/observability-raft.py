@@ -27,11 +27,16 @@ def main():
     sample("privchat_raft_sample_timestamp_seconds", voter, "0+15x8")
     for name, value in dict(leader_id=1, committed_index=32, applied_index=30, pending_entries=5,
                             stall_seconds=8, disk_free_bytes=1024, disk_probe_ok=1,
+                            hot_page_retained_bytes=2048, hot_page_limit_bytes=4096,
                             wal_index_charged_bytes=100, wal_index_admission_bytes=400).items():
         sample("privchat_raft_"+name, group, str(value)+"x8")
     sample("privchat_raft_transport_refusals_total", group+',direction="send"', "0+15x8")
     sample("privchat_raft_transport_available_bytes", voter+',direction="send",lane="log"', "512x8")
-    expected = {1: 12, 2: 0, 3: 1, 4: 2, 5: 5, 6: 8, 7: 1024, 8: .25, 9: 1, 10: 512}
+    for key, delta in dict(proposal_completed_total=300, proposal_slow_total=30,
+                           headroom_rejections_total=15, hot_page_pinned_bypasses_total=45).items():
+        sample("privchat_raft_"+key, group, f"0+{delta}x8")
+    expected = {1: 12, 2: 0, 3: 1, 4: 2, 5: 5, 6: 8, 7: 1024, 8: .25, 9: 1, 10: 512,
+                11: .1, 12: 1, 13: .5, 14: 3}
     checks = []
     for panel in dashboard["panels"]:
         target, = panel["targets"]

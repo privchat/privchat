@@ -46,6 +46,41 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: 'Check incomplete projection waits on voter {{ $labels.node }} group {{ $labels.group }}'
+      # Msg measures completed proposal waits >= 100 ms, including failures.
+      # Avoid unstable ratios on idle groups and stale textfiles.
+      - alert: PrivChatRaftSlowProposals
+        expr: |
+          (
+            increase(privchat_raft_proposal_slow_total{job="privchat-raft"}[1m])
+            / increase(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 0.05
+          )
+          and (increase(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 100)
+          and (count_over_time(privchat_raft_proposal_completed_total{job="privchat-raft"}[1m]) >= 4)
+          and (count_over_time(privchat_raft_proposal_slow_total{job="privchat-raft"}[1m]) >= 4)
+          and on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check proposal latency on voter {{ $labels.node }} group {{ $labels.group }}'
+      # Between periodic pressure samples a full proposal batch can be refused.
+      - alert: PrivChatRaftHeadroomRejections
+        expr: |
+          (increase(privchat_raft_headroom_rejections_total{job="privchat-raft"}[1m]) >= 3)
+          and (count_over_time(privchat_raft_headroom_rejections_total{job="privchat-raft"}[1m]) >= 4)
+          and on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check rejected proposals on voter {{ $labels.node }} group {{ $labels.group }}'
+      - alert: PrivChatRaftHotPageBudgetExceeded
+        expr: |
+          (privchat_raft_hot_page_retained_bytes{job="privchat-raft"}
+           > privchat_raft_hot_page_limit_bytes{job="privchat-raft"})
+          and on(job, instance, cluster, region, node) privchat:raft_fresh
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: 'Check retained page bytes on voter {{ $labels.node }} group {{ $labels.group }}'
       - alert: PrivChatRaftWritePressure
         expr: |
           (
