@@ -26,7 +26,7 @@ snapshot_sources() {
 }
 
 fixture_hashes() {
-    shasum -a 256 scripts/raft-phase3.sh scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
+    shasum -a 256 scripts/raft-phase3.sh scripts/raft_phase3_audit.py scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
         scripts/raft_{fault,recovery,capacity,soak}_release.py scripts/gate-msg-{capacity,e2e}.sh \
         scripts/{gate_msg_e2e,pg_fixture_slots,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
         ../privchat-sdk/scripts/restart-fault-proxy.py
@@ -42,6 +42,33 @@ check_inputs() {
     binary_hashes | cmp "$dir/builds.sha256" -
 }
 
+# Never clean a release directory: it may be in use by a day-long run.
+# A private Cargo target per build also keeps failed compilations disposable.
+build_and_keep() (
+    local repo=$1
+    shift
+    local base work binary
+    base=$(mktemp -d "${TMPDIR:-/tmp}/privchat-phase3.XXXXXXXX")
+    # Cargo must create the target itself to install its CACHEDIR.TAG.
+    work="$base/target"
+    trap 'if [[ -e "$work" ]]; then cargo clean --offline --target-dir "$work" || exit 1; fi; rmdir "$base" || exit 1' EXIT
+    local files=()
+    case "$repo" in
+        server) files=(privchat privchat-msg privchat-gate examples/capacity_ping examples/raft_native_probe) ;;
+        sdk) files=(examples/accounts) ;;
+        *) return 2 ;;
+    esac
+    cargo build --locked --release --target-dir "$work" "$@"
+    mkdir -p target
+    mkdir "target/$profile"
+    mkdir -p "$release/examples"
+    for binary in "${files[@]}"; do
+        test -x "$work/release/$binary"
+        cp "$work/release/$binary" "$release/$binary"
+        cmp "$work/release/$binary" "$release/$binary"
+    done
+)
+
 compile_release() {
     if [[ $OSTYPE == darwin* ]]; then
         local llvm
@@ -50,9 +77,9 @@ compile_release() {
             export DYLD_FALLBACK_LIBRARY_PATH="$llvm${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
         fi
     fi
-    cargo build --locked --release --target-dir "target/$profile" -p privchat -p privchat-msg \
+    build_and_keep server -p privchat -p privchat-msg \
         -p privchat-gate --bins --example capacity_ping --example raft_native_probe
-    (cd ../privchat-sdk && cargo build --locked --release --target-dir "target/$profile" \
+    (cd ../privchat-sdk && build_and_keep sdk \
         -p privchat-sdk --example accounts)
 }
 

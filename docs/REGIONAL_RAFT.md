@@ -736,7 +736,9 @@ bash scripts/raft-phase3.sh preflight "$PRIVCHAT_CAPACITY_BUILD"
 bash scripts/raft-phase3.sh verify-inputs "$PRIVCHAT_CAPACITY_BUILD"
 ```
 
-预检同时构建三个入口、容量探针、原生发送探针及 SDK accounts。构建前后比较四个仓库的 Rust、SQL、TOML、FlatBuffers 源文件和 Cargo.lock 摘要。各阶段前后核对脚本和二进制。测试包括两种冻结时长、原生拒绝、五项故障、八项恢复、归档恢复与在线迁移、容量、16 Gate 单链路中断、直连和路由冒烟。日志在 `.artifacts/$PRIVCHAT_CAPACITY_BUILD`。只有 `acceptance.status` 末行为 `passed` 且进程成功退出才表示预检完成。单独运行 `verify-inputs` 只检查脚本与二进制是否仍然匹配。预检不包含 24 小时长稳或跨主机验收。
+预检构建三个入口、容量探针、原生发送探针及 SDK accounts。服务端与 SDK 各使用独立临时 Cargo 目录。构建成功后复制这六个可执行文件到对应仓库的 `target/$PRIVCHAT_CAPACITY_BUILD/release`，逐个比对内容。每次构建退出时执行 `cargo clean --offline --target-dir` 清理本次临时目录，失败时也执行。清理失败会中止预检。不要清理仍在长测的发布目录。
+
+构建前后比较四个仓库的 Rust、SQL、TOML、FlatBuffers 源文件和 Cargo.lock 摘要。各阶段前后核对脚本和二进制。测试包括两种冻结时长、原生拒绝、五项故障、八项恢复、归档恢复与在线迁移、容量、16 Gate 单链路中断、直连和路由冒烟。日志在 `.artifacts/$PRIVCHAT_CAPACITY_BUILD`。只有 `acceptance.status` 末行为 `passed` 且进程成功退出才表示预检完成。单独运行 `verify-inputs` 只检查脚本与二进制是否仍然匹配。预检不包含 24 小时长稳或跨主机验收。
 
 ### 同一构建的双路径复核
 
@@ -775,9 +777,9 @@ python3 scripts/raft_capacity_release.py "$PRIVCHAT_CAPACITY_BUILD" ".artifacts/
 
 每轮突发检查 400 条消息、阻塞期间其他三路完成、各票 WAL 采样和前缀一致性。短测检查三轮一万连接、四路共 40 批群消息、固定中继断线恢复和三票排空。每轮突发及每路群聊整场 P99 均须低于 1000 毫秒。汇总另列最慢单批 P99，供排查瞬时延迟。成功时原子发布 `result.json`，不可替代全天长测。
 
-长测入口要求使用带 14 位时间戳的独立 release 和不存在的输出目录，父目录需已创建。入口调用原有 `raft-soak`，执行前将五个二进制和九个验收脚本的 SHA-256 写到 `inputs.json`，执行后复核指纹。运行期间用 `python3 scripts/gate_soak_status.py <输出目录>` 查看进度。旧版状态检查兼容历史数据，单独显示 PASSED 不足以证明本次构建通过 24 小时验收。
+长测入口要求使用带 14 位时间戳的独立 release 和不存在的输出目录，父目录需已创建。入口调用原有 `raft-soak`，执行前将五个二进制和对应验收脚本的 SHA-256 写到 `inputs.json`，执行后复核指纹。运行期间用 `python3 scripts/gate_soak_status.py <输出目录>` 查看进度。旧版状态检查兼容历史数据，单独显示 PASSED 不足以证明本次构建通过 24 小时验收。
 
-入口还会检查实际耗时、构建和组数、v2 逐批审计、接收总数及整场 P99，从五个服务进程的逐批 RSS 重新计算第 61–120 批与最后 60 批的中位数差，并核对运行器输出。全部通过后原子发布 `result.json`，正式结果为 `passed-24h`。在独立目录使用 `--smoke` 可先跑 60 秒两批，只产生 `smoke-only`，不做全天 RSS 判定。
+入口还会检查实际耗时、构建和组数、v3 逐批审计、缓存保留字节上限、接收总数及整场 P99，从五个服务进程的逐批 RSS 重新计算第 61–120 批与最后 60 批的中位数差，并核对运行器输出。全部通过后原子发布 `result.json`，正式结果为 `passed-24h`。在独立目录使用 `--smoke` 可先跑 60 秒两批，只产生 `smoke-only`，不做全天 RSS 判定。
 
 每批 100 条消息，同时校验八个收件设备、连续 PTS、消息行和投递行。24 小时运行要求 1441 批，P99 低于 1 秒，预热后各服务进程 RSS 中位数增长小于 256 MiB。SDK RSS 和主机负载用于分析，不替代服务端验收。超时记录发送进度和接收端序号。不同负载、历史长度和编译模式下的结果应分开报告。
 

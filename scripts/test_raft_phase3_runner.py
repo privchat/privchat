@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -29,16 +30,31 @@ class Phase3Runner(unittest.TestCase):
         tools = root/"bin"
         tools.mkdir()
         self.env = dict(os.environ, PATH=str(tools)+":"+os.environ["PATH"])
+        self.env.update(TMPDIR=str(root), REAL_PYTHON=sys.executable)
         self.env.pop("PYTHONOPTIMIZE", None)
         for cmd, code in {
             "cargo": """
-            d=target/$PRIVCHAT_CAPACITY_BUILD/release
+            action=$1
+            while [[ $1 != --target-dir ]]; do shift; done
+            d=$2/release
+            if [[ $action == clean ]]; then
+                [[ $2 == "$TMPDIR"/privchat-phase3.*/target && -e "$2/CACHEDIR.TAG" ]]
+                if [[ ${FAIL:-} == cleanup ]]; then exit 9; fi
+                echo "$2" >>"$TMPDIR/cleaned"
+                exec "$REAL_PYTHON" -c 'import shutil,sys;shutil.rmtree(sys.argv[1])' "$2"
+            fi
+            [[ $action == build ]]
+            [[ ! -e $2 ]]
             mkdir -p "$d/examples"
+            touch "$2/CACHEDIR.TAG"
+            touch "$d/intermediate"
             if [[ $PWD == */privchat-sdk ]]; then
+                if [[ ${FAIL:-} == sdk-build ]]; then exit 17; fi
                 touch "$d/examples/accounts"
             else
                 touch "$d"/{privchat,privchat-msg,privchat-gate,examples/capacity_ping,examples/raft_native_probe}
-            fi""",
+            fi
+            chmod +x "$d"/* "$d"/examples/*""",
             "python3": """
             if [[ $1 == scripts/raft_fault_release.py ]]; then
                 if [[ ${FAIL:-} == exit ]]; then exit 5; fi
@@ -52,15 +68,39 @@ class Phase3Runner(unittest.TestCase):
         return subprocess.run(["bash", "scripts/raft-phase3.sh", action, self.profile],
                               cwd=self.repo, env=self.env, capture_output=True)
 
+    def check_cleanup(self):
+        paths = (self.repo.parent/"cleaned").read_text().splitlines()
+        self.assertEqual(len(set(paths)), 2)
+        self.assertEqual(len(paths), 2)
+        self.assertTrue(all(not Path(path).parent.exists() for path in paths))
+
+    def test_cleanup_on_partial_build_preserves_other_runs(self):
+        other = self.repo/"target"/"prior"/"release"
+        other.mkdir(parents=True)
+        (other/"privchat").write_text("running")
+        self.env["FAIL"] = "sdk-build"
+        self.assertEqual(self.invoke("preflight").returncode, 17)
+        self.check_cleanup()
+        self.assertEqual((other/"privchat").read_text(), "running")
+        self.assertFalse((self.out/"acceptance.status").exists())
+
     def test_success_and_tampered_sdk(self):
         result = self.invoke("preflight")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.check_cleanup()
+        for repo in (self.repo, self.repo.parent/"privchat-sdk"):
+            self.assertFalse((repo/"target"/self.profile/"release/intermediate").exists())
         self.assertEqual((self.out/"acceptance.status").read_text().splitlines(),
                          "frozen timeout native faults recovery archive migrate capacity pool smoke routed-smoke passed".split())
         self.assertEqual(self.invoke("verify-inputs").returncode, 0)
         (self.repo.parent/"privchat-sdk/target"/self.profile/"release/examples/accounts").write_text("edit")
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)
         self.assertNotEqual(self.invoke("preflight").returncode, 0)
+
+    def test_cleanup_failure_stops_before_preflight(self):
+        self.env["FAIL"] = "cleanup"
+        self.assertNotEqual(self.invoke("preflight").returncode, 0)
+        self.assertFalse((self.out/"acceptance.status").exists())
 
     def test_no_pass_after_failing_stage(self):
         self.env["FAIL"] = "exit"
