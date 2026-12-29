@@ -48,3 +48,59 @@ async fn partition_handoff_and_cursor_have_one_commit_point() -> anyhow::Result<
     tx.rollback().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn startup_fences_every_group_or_none() -> anyhow::Result<()> {
+    use privchat::regional::ProjectionStartup;
+    let Some(db) = common::ScratchDatabase::create("startup").await else {
+        return Ok(());
+    };
+    let url = db.url();
+    let empty = |pos| async move {
+        assert_eq!(pos, 0);
+        Ok((0, ()))
+    };
+    let start = ProjectionStartup::begin(&url, 2, async { Ok(()) }).await?;
+    let (start, _, _) = start.bind(0, "a".into(), 7, 0, empty).await?;
+    let (start, _, _) = start.bind(1, "b".into(), 7, 0, empty).await?;
+    let pool = start.commit().await?;
+    sqlx::query("UPDATE public.privchat_raft_cursor SET persisted=1,persisted_term=6 WHERE slot=2")
+        .execute(&pool)
+        .await?;
+    for fault in ["partial", "mixed", "wal", "valid"] {
+        let start =
+            ProjectionStartup::begin(&url, 2, async { anyhow::bail!("unexpected bootstrap") })
+                .await?;
+        let (start, _, _) = start.bind(0, "a".into(), 8, 0, empty).await?;
+        if fault == "partial" {
+            assert!(start.commit().await.is_err());
+        } else {
+            let term = if fault == "mixed" { 9 } else { 8 };
+            let bound = start
+                .bind(1, "b".into(), term, 1, |pos| async move {
+                    assert_eq!(pos, 1);
+                    Ok((if fault == "wal" { 5 } else { 6 }, ()))
+                })
+                .await;
+            if fault == "valid" {
+                bound?.0.commit().await?.close().await;
+            } else {
+                assert!(bound.is_err());
+            }
+        }
+        let terms: Vec<i64> =
+            sqlx::query_scalar("SELECT term FROM public.privchat_raft_cursor ORDER BY slot")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(
+            terms,
+            if fault == "valid" {
+                vec![8, 8]
+            } else {
+                vec![7, 7]
+            }
+        );
+    }
+    pool.close().await;
+    Ok(())
+}

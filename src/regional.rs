@@ -29,9 +29,13 @@ use sqlx::{Postgres, Transaction};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-/// Compatibility assembly for Msg until projection storage is fully ported.
-pub fn sequence_repair(pool: &sqlx::PgPool) -> impl privchat_internal::ports::SequenceRepair {
-    privchat_logic::projection::PostgresRepair(pool.clone())
+pub use privchat_logic::batch::ProjectionStore;
+
+impl privchat_logic::batch::PersistImage for Image {
+    async fn persist_image(self, tx: &mut Transaction<'_, Postgres>, slot: i16) -> Result<()> {
+        self.record_retired_ids(tx, slot).await?;
+        self.persist(tx).await
+    }
 }
 
 // A page may contain only a prefix of the journal. The high watermark
@@ -1022,3 +1026,4 @@ impl PgMessageRepository {
 }
 pub use privchat_logic::projection::{FenceLost, ProjectionCursor};
 pub use privchat_logic::route_projection;
+pub use privchat_logic::startup::ProjectionStartup;

@@ -33,7 +33,7 @@ fi
                 self.assertIn("privchat-msg: unexpected server dependency "+dep, result.stderr)
 
     def test_allowed(self):
-        for dep in ("prost", "protobuf", "privchat-protocol", "sqlx-postgres"):
+        for dep in ("prost", "protobuf", "privchat-protocol"):
             self.assertEqual(self.run_tree(dep).returncode, 0)
 
     def test_role_boundaries(self):
@@ -42,6 +42,11 @@ fi
             with self.subTest(package=package, dep=dep):
                 self.assertIn("forbidden role dependency", self.run_tree(dep, package).stderr)
         self.assertEqual(self.run_tree("sqlx-postgres", "privchat-logic").returncode, 0)
+
+    def test_msg_storage_boundary(self):
+        for dep in ("sqlx", "sqlx-postgres", "privchat-logic", "privchat-file"):
+            with self.subTest(dep=dep):
+                self.assertIn("forbidden direct dependency", self.run_tree(dep).stderr)
 
     def test_tree_failure(self):
         self.assertEqual(self.run_tree("unavailable").returncode, 7)

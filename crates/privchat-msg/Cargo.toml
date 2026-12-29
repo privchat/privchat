@@ -20,7 +20,6 @@ bytes = "1"
 msgtrans = {path="../../../msgtrans/crates/msgtrans"}
 serde = {version="1",features=["derive"]}
 toml = "0.8"
-sqlx = {version="0.8",default-features=false,features=["postgres","runtime-tokio"]}
 sha2 = "0.10"
 tempfile = "3"
 
@@ -28,4 +27,5 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
+sqlx = {version="0.8",default-features=false,features=["postgres","runtime-tokio"]}
 rcgen = "0.14"

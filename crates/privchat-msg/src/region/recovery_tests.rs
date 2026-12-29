@@ -62,7 +62,7 @@ async fn bind(
         })
         .collect();
     let (db, workers) = projection::start(projects, url).await?;
-    Ok((db, workers, receivers))
+    Ok((db.into(), workers, receivers))
 }
 
 async fn caught_up(pos: &mut [watch::Receiver<u64>], pair: [&Node; 2]) -> Result<()> {

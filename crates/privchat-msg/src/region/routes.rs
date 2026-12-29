@@ -1,7 +1,8 @@
 //! The source group's final entry fences the old route in the same transaction
 //! as its PG cursor. Until that transaction completes the partition stays frozen.
 use super::*;
-use sqlx::{PgPool, Postgres, Transaction};
+use privchat::regional::ProjectionStore;
+use privchat_internal::ports::RouteWrite;
 use tokio::sync::RwLock;
 pub(super) const MOVE: &[u8] = b"partition-move-v1:";
 const DATA: &[u8] = b"partition-data-v1:";
@@ -72,16 +73,11 @@ pub(super) fn epoch(ctx: &[u8]) -> Result<i64> {
     Ok(n)
 }
 
-pub(super) use privchat::regional::route_projection::init;
-use privchat::regional::route_projection;
-
-pub(super) async fn apply(
-    tx: &mut Transaction<'_, Postgres>,
+pub(super) fn projection_write(
     c: &Config,
-    idx: u64,
     ctx: &[u8],
     image: &regional::Image,
-) -> Result<()> {
+) -> Result<RouteWrite> {
     if let Some(data) = ctx.strip_prefix(MOVE) {
         let plan: Plan = serde_json::from_slice(data)?;
         plan.validate(c.groups)?;
@@ -89,11 +85,19 @@ pub(super) async fn apply(
             plan.from == c.group && matches!(image, regional::Image::Rejected),
             "misplaced handoff"
         );
-        route_projection::handoff(tx, plan.partition, plan.from, plan.to, plan.epoch, idx).await?;
+        Ok(RouteWrite::Move {
+            partition: plan.partition,
+            to: plan.to,
+            epoch: plan.epoch,
+        })
     } else if c.groups > 1 && !matches!(image, regional::Image::Rejected) {
-        route_projection::check_owner(tx, partition(image)?, c.group, epoch(ctx)?).await?;
+        Ok(RouteWrite::Check {
+            partition: partition(image)?,
+            epoch: epoch(ctx)?,
+        })
+    } else {
+        Ok(RouteWrite::None)
     }
-    Ok(())
 }
 
 const ROUTE_WAIT: Duration = Duration::from_secs(2);
@@ -389,14 +393,14 @@ impl Client {
         drop(lock);
         Ok((group, index))
     }
-    pub(super) async fn load(&self, pool: &PgPool) -> Result<()> {
+    pub(super) async fn load(&self, pool: &ProjectionStore) -> Result<()> {
         if self.persisted.len() == 1 {
             return Ok(());
         }
-        let rows:Vec<(i32,i32,i64)>=sqlx::query_as("SELECT partition_id,owner_group,epoch FROM public.privchat_raft_routes ORDER BY partition_id").fetch_all(pool).await?;
+        let rows = pool.directory(self.persisted.len()).await?;
         ensure!(rows.len() == self.routes.len(), "incomplete directory");
-        for (p, g, v) in rows {
-            *self.routes[p as usize].write().await = Some((g as usize, v));
+        for (route, owner) in self.routes.iter().zip(rows) {
+            *route.write().await = Some(owner);
         }
         Ok(())
     }
@@ -702,7 +706,10 @@ async fn frozen_ingress_waits_for_publication_and_resamples_election() -> Result
     *owner = Some((0, 8));
     drop(owner);
     let route = waiter.await.unwrap();
-    assert_eq!((route.group, route.epoch, route.term, route.leader), (0, 8, 4, 3));
+    assert_eq!(
+        (route.group, route.epoch, route.term, route.leader),
+        (0, 8, 4, 3)
+    );
     assert_eq!(client.ingress_route(channel), Some(route));
     client.leaders.update([(5, 0), (3, 2)].into_iter());
     assert!(client.wait_ingress_route(channel).await.is_none());

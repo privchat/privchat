@@ -26,3 +26,34 @@ impl<T: PublicationLookup + ?Sized> PublicationLookup for std::sync::Arc<T> {
         self.as_ref().published_object(file_id).await
     }
 }
+
+/// Msg interprets the WAL context. Logic applies this decision alongside the image.
+pub enum RouteWrite {
+    None,
+    Check {
+        partition: usize,
+        epoch: i64,
+    },
+    Move {
+        partition: usize,
+        epoch: i64,
+        to: usize,
+    },
+}
+
+pub struct ProjectionBatch<I> {
+    pub entries: Vec<(Vec<u8>, I)>,
+    pub last_term: i64,
+}
+
+/// Invoked under a fenced cursor. No SQL handles cross this interface.
+pub trait ProjectionSource: Send {
+    type Image: Send;
+    fn read_prefix(
+        &mut self,
+        durable: (u64, i64),
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<ProjectionBatch<Self::Image>>>> + Send;
+    fn route(&self, ctx: &[u8], image: &Self::Image) -> anyhow::Result<RouteWrite>;
+    /// Called immediately before COMMIT, even when its outcome will be unknown.
+    fn attempting(&mut self, next: (u64, i64));
+}

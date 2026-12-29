@@ -23,3 +23,13 @@ for package in privchat privchat-gate privchat-msg privchat-core privchat-intern
             if (failed || !found) exit 1
         }'
 done
+
+# The compatibility server still links Logic transitively. Msg may use SQL
+# fixtures in tests, but must never open its own production database connection.
+direct=$(cargo "${flags[@]}" -p privchat-msg --depth 1 --edges normal,build --prefix none --format '{p}')
+printf '%s\n' "$direct" | awk '
+    $1 ~ /^(sqlx|sqlx-postgres|tokio-postgres|postgres|redis|privchat-logic|privchat-file)$/ {
+        print "privchat-msg: forbidden direct dependency " $1 > "/dev/stderr"
+        failed = 1
+    }
+    END { if (failed) exit 1 }'
