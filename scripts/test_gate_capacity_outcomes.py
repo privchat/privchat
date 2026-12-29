@@ -341,6 +341,21 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(stats["total_slow_wait_ms"]["timeline"], 90)
             self.assertEqual(sum(stats["total_slow_wait_ms"].values()), 250)
 
+    def test_health_phases_are_exclusive_and_incomplete_rows_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)/"sdk.log"
+            prefix = "timeline_wait submit 0 0 1000 0 0 0 0 0 0 0 0"
+            log.write_text("timeline_rpc submit 151000 2000\n" +
+                           prefix + " 2000 140000 8000\n" +
+                           prefix + " 2000 140000\n" +
+                           prefix + " 2000 140000 8000 123\n")
+            stats = actor_sample(log)[0]["submit_actor"]
+            self.assertEqual(stats["slow_waits"], 1)
+            times = stats["longest_wait_ms"]
+            self.assertEqual([times[k] for k in ("health","cleanup","anti_entropy","outbox")],
+                             [1, 2, 140, 8])
+            self.assertEqual(sum(times.values()), 151)
+
     def test_wait_categories_are_bounded_and_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory)/"sdk.log"

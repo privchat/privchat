@@ -22,7 +22,12 @@ def actor_sample(path, offset=0):
         # Bound the decimal width too. Other log output must never be emitted.
         block=f.read()
         rpc = re.findall(rb"^timeline_rpc (head|submit) (\d{1,20}) (\d{1,20})$", block, re.MULTILINE)
-        waits = re.findall(rb"^timeline_wait (head|submit)" + rb" (\d{1,20})"*7 + rb"(?:" + rb" (\d{1,20})"*4 + rb")?$", block, re.MULTILINE)
+        # Fixed layouts only: 7 original counters, 11 with inbound detail,
+        # 14 with cleanup, anti-entropy and outbox split out of health.
+        number = rb" (\d{1,20})"
+        waits = re.findall(rb"^timeline_wait (head|submit)" + number*7 +
+                           rb"(?:" + number*4 + rb"(?:" + number*3 + rb")?)?$",
+                           block, re.MULTILINE)
         batches = [int(n) for n in re.findall(rb"^timeline_batch ([2-9]|1[0-6])$", block, re.MULTILINE)]
         receipts = [int(n) for n in re.findall(rb"^receipt_batch ([2-9]|1[0-6])$", block, re.MULTILINE)]
         end=f.tell()
@@ -42,7 +47,8 @@ def actor_sample(path, offset=0):
                 "max_execution_ms":max(t for _,t in calls)/1000}
             work=[tuple(int(v or 0) for v in row[1:]) for row in waits if row[0].decode()==kind]
             if work:
-                names=("inbound","repair","health","sync","reconnect","command","other","timeline","pending","receipt","rpc")
+                names=("inbound","repair","health","sync","reconnect","command","other","timeline","pending","receipt","rpc",
+                       "cleanup","anti_entropy","outbox")
                 stats=timings[kind+"_actor"]
                 stats["slow_waits"]=len(work)
                 stats["longest_wait_ms"]={k:v/1000 for k,v in zip(names,max(work,key=sum))}
