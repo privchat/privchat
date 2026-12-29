@@ -599,6 +599,14 @@ pub async fn serve(
         eprintln!("Raft listener stopped: {result:?}");
         std::process::exit(1);
     });
+    Ok((outbound(c, header, failures)?, ingress_keys))
+}
+
+fn outbound(
+    c: &Config,
+    header: Bytes,
+    failures: Sender<(usize, u64)>,
+) -> Result<BTreeMap<u64, Links>> {
     let mut output = BTreeMap::new();
     for peer in &c.peers {
         if peer.id == c.node_id {
@@ -693,7 +701,7 @@ pub async fn serve(
                 .map_err(|_| anyhow::anyhow!("invalid Raft lane count"))?,
         );
     }
-    Ok((output, ingress_keys))
+    Ok(output)
 }
 
 // One schedule per peer and lane. Refuse stale frames via the existing
@@ -734,6 +742,108 @@ async fn retire(client: TransportClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refused_voter_recovers_without_replaying_failed_frames() -> Result<()> {
+        use tokio::time::timeout;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["privchat-raft".into()])?;
+        let pin = spki_sha256_base64(cert.cert.der()).map_err(anyhow::Error::msg)?;
+        let address = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .to_string();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "cluster": "test", "region": "local", "node_id": 1, "dir": ".", "groups": 2,
+            "peers": [{"id": 2, "region": "local", "addr": address, "pin": pin, "msg": ""}]
+        }))?;
+        let header = Bytes::from_static(b"test-voter");
+        let (failed, mut errors) = mpsc::channel(32);
+        let links = outbound(&config, header.clone(), failed)?;
+        let budget = Limits::new(2, Some(std::iter::once(2)));
+        let send = |index, kind| -> Result<()> {
+            let mut msg = Message {
+                from: 1,
+                to: 2,
+                index,
+                ..Default::default()
+            };
+            msg.set_msg_type(kind);
+            let class = lane(&msg);
+            let mut frame = vec![1];
+            crate::wire::encode(&msg, &mut frame)?;
+            let permit = budget
+                .reserve(1, 2, class, frame.len())
+                .context("lane exhausted")?;
+            links[&2][class]
+                .try_send((frame.into(), permit))
+                .map_err(|_| anyhow::anyhow!("queue full"))
+        };
+        // No listener yet. Both frames must release their reservations and
+        // report the correct partition even when the second is suppressed.
+        send(1, MsgAppend)?;
+        send(2, MsgAppend)?;
+        for _ in 0..2 {
+            assert_eq!(
+                timeout(Duration::from_secs(4), errors.recv()).await?,
+                Some((1, 2))
+            );
+        }
+        let (inbound, mut inbox) = inbox();
+        let sessions = Arc::new(PeerSessions::default());
+        let server = Arc::new(
+            TransportServerBuilder::new()
+                .protocol(
+                    TcpServerConfig::new(&address)?
+                        .cert_pem(cert.cert.pem())
+                        .key_pem(cert.signing_key.serialize_pem()),
+                )
+                .build(Arc::new(Listener {
+                    sessions: sessions.clone(),
+                    budget: Limits::new(2, None::<std::iter::Empty<u64>>),
+                    id: 2,
+                    headers: BTreeMap::from([(1, header)]),
+                    inbound,
+                    groups: 2,
+                }))
+                .await?,
+        );
+        let _ = sessions.server.set(Arc::downgrade(&server));
+        let task = tokio::spawn(async move { server.serve().await });
+        timeout(Duration::from_secs(3), async {
+            while tokio::net::TcpStream::connect(&address).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        send(3, MsgHeartbeat)?;
+        let (g, heartbeat, _) = timeout(Duration::from_secs(4), inbox.recv())
+            .await?
+            .context("closed")?;
+        assert_eq!(
+            (g, heartbeat.index, heartbeat.get_msg_type()),
+            (1, 3, MsgHeartbeat)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for index in [4, 5] {
+            send(index, MsgAppend)?;
+            let (g, append, _) = timeout(Duration::from_secs(4), inbox.recv())
+                .await?
+                .context("closed")?;
+            assert_eq!(
+                (g, append.index, append.get_msg_type()),
+                (1, index, MsgAppend)
+            );
+        }
+        assert!(errors.try_recv().is_err());
+        timeout(Duration::from_secs(1), async {
+            while budget.total[LOG].available_permits() != BYTES[LOG] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        task.abort();
+        Ok(())
+    }
 
     #[test]
     fn lane_retry_caps_failures_without_extending_on_dropped_frames() {
