@@ -38,9 +38,9 @@ use async_trait::async_trait;
 use reqwest::StatusCode;
 
 use crate::config::FileStorageSourceConfig;
-use crate::error::ServerError;
-use crate::service::final_object_probe::{FinalObjectHead, FinalObjectProbe, ProbeError};
-use crate::service::numbered_parts::{
+use crate::UploadError as ServerError;
+use crate::final_object_probe::{FinalObjectHead, FinalObjectProbe, ProbeError};
+use crate::numbered_parts::{
     CompletedPart, ListedPart, NumberedPartBackend, NumberedPartError, UploadReference,
 };
 

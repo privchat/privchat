@@ -409,7 +409,7 @@ impl SessionHandler for RemoteMsgBackend {
         };
         let protocol = info.protocol.to_lowercase();
         let client = info.client_addr();
-        let Some(source) = privchat_gate::source_code(client.source) else {
+        let Some(source) = privchat_internal::link::source_code(client.source) else {
             let _ = self.server().force_close_session(sid).await;
             return;
         };

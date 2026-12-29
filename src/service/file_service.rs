@@ -3073,3 +3073,20 @@ mod storage_prefix_tests {
         assert_eq!(apply_storage_prefix(Some("chat"), "chatty/x.png"), "chat/chatty/x.png");
     }
 }
+
+#[async_trait::async_trait]
+impl privchat_internal::ports::PublicationLookup for FileService {
+    async fn published_object(
+        &self,
+        file_id: u64,
+    ) -> anyhow::Result<Option<privchat_internal::ports::PublishedObject>> {
+        let metadata = self.get_file_metadata(file_id).await?;
+        Ok(metadata.map(|meta| privchat_internal::ports::PublishedObject {
+            uploader_id: meta.uploader_id,
+            plaintext_size: meta.object.plaintext_size,
+            plaintext_sha256: meta.object.plaintext_sha256,
+            file_path: meta.object.file_path,
+            storage_source_id: meta.object.storage_source_id,
+        }))
+    }
+}

@@ -571,7 +571,7 @@ fn open_session(state: &FileServerState, headers: &axum::http::HeaderMap) -> Res
             410,
             "该上传的会话已不存在或已过期，请重新申请 token 从头上传",
         ),
-        OpenError::Io(e) => e,
+        OpenError::Io(e) => e.into(),
     })
 }
 
@@ -644,7 +644,7 @@ async fn put_chunk(
             ))
         }
         Err(ChunkError::Overlap(m)) => return Err(coded(E::UploadRangeOverlap, 409, m)),
-        Err(ChunkError::Io(e)) => return Err(e),
+        Err(ChunkError::Io(e)) => return Err(e.into()),
     };
     let (_, missing, received_bytes) = session.status_async().await?;
     Ok(ApiEnvelope::ok(ChunkResponse {
@@ -939,7 +939,7 @@ async fn complete_upload(
         Err(AssembleError::Overlap) => {
             return Err(coded(E::UploadRangeOverlap, 409, "分片区间有重叠，请 GET status 对齐"))
         }
-        Err(AssembleError::Io(e)) => return Err(e),
+        Err(AssembleError::Io(e)) => return Err(e.into()),
     };
 
     // 4. 发布 / 建行（与整包同一条路径，预留 id）

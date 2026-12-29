@@ -45,7 +45,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
-use crate::error::{Result, ServerError};
+use crate::{Result, UploadError as ServerError};
 
 /// `upload_id`：128-bit 随机值的十六进制。
 pub const UPLOAD_ID_HEX_LEN: usize = 32;
@@ -1076,7 +1076,7 @@ async fn s3_expired_session_ready(
     session_id: &str,
     backend: &std::sync::Arc<dyn super::numbered_parts::NumberedPartBackend>,
     probe: &std::sync::Arc<dyn super::final_object_probe::FinalObjectProbe>,
-    file_service: &super::FileService,
+    file_service: &dyn privchat_internal::ports::PublicationLookup,
 ) -> std::result::Result<bool, ()> {
     use super::numbered_parts::UploadReference;
 
@@ -1122,7 +1122,7 @@ async fn s3_expired_session_ready(
 
     // 4. 属于本会话：先查 PG——「PG 已提交、墓碑没写」的崩溃窗口里对象是
     // 正式数据，绝不能删；只有无行引用的对象才是冗余，才条件删除。
-    match file_service.get_file_metadata(manifest.reserved_file_id).await {
+    match file_service.published_object(manifest.reserved_file_id).await {
         // 🔴 同 `manifest_matches`：按冻结的**明文**身份认这一行。密文摘要在秒传
         // 命中之后必然对不上（那是别人那次封装的产物），拿它判会把一条正当的
         // PG 行当成"不是我的"，于是扫描器去删一个正在被引用的对象。
@@ -1136,13 +1136,12 @@ async fn s3_expired_session_ready(
         // 崩在墓碑之前"都在桶里多留一个永远没人引用的孤儿。
         Ok(Some(meta))
             if meta.uploader_id == manifest.uploader_id
-                && meta.object.plaintext_size == manifest.plaintext_size
+                && meta.plaintext_size == manifest.plaintext_size
                 && meta
-                    .object
                     .plaintext_sha256
                     .eq_ignore_ascii_case(&manifest.plaintext_sha256)
-                && manifest.final_key.as_deref() == Some(meta.object.file_path.as_str())
-                && manifest.storage_source_id == Some(meta.object.storage_source_id) =>
+                && manifest.final_key.as_deref() == Some(meta.file_path.as_str())
+                && manifest.storage_source_id == Some(meta.storage_source_id) =>
         {
             tracing::info!(
                 "扫描器：过期会话 {session_id} 的 final 对象已有 PG 行（file_id={}），保留对象，只删目录",
@@ -1180,7 +1179,7 @@ pub async fn sweep_expired_s3(
     session_root: &Path,
     backend: Option<&std::sync::Arc<dyn super::numbered_parts::NumberedPartBackend>>,
     probe: Option<&std::sync::Arc<dyn super::final_object_probe::FinalObjectProbe>>,
-    file_service: &super::FileService,
+    file_service: &dyn privchat_internal::ports::PublicationLookup,
 ) -> usize {
     // 锚点 GC 先行（第十七轮评审 P1）：清掉「MPU 已建但 manifest 不可读」的孤儿，
     // 同时把签发成功后的残留锚点收掉；主循环的损坏分支据此判断可否删目录。
@@ -1325,7 +1324,7 @@ fn flock_nb(_file: &File) -> Result<bool> {
 mod tests {
     use super::*;
 
-    fn new_input(total: u64, sha: &str) -> NewSession {
+    fn new_input(total: u64, _sha: &str) -> NewSession {
         NewSession {
             plaintext_sha256: "c".repeat(64),
             plaintext_size: 1,

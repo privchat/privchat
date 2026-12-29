@@ -173,8 +173,7 @@ pub fn checksum_b64_from_hex(hex_str: &str) -> Result<String, String> {
     if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("checksum_sha256_hex 必须是 64 位十六进制".to_string());
     }
-    let bytes =
-        hex::decode(s).map_err(|e| format!("checksum_sha256_hex 解码失败: {e}"))?;
+    let bytes = hex::decode(s).map_err(|e| format!("checksum_sha256_hex 解码失败: {e}"))?;
     use base64::Engine as _;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
@@ -281,7 +280,10 @@ mod tests {
             complete_recovery_for(&NumberedPartError::PreconditionFailed)
         );
         // NoSuchUpload / Backend 不属于这两个冻结分支。
-        assert_eq!(complete_recovery_for(&NumberedPartError::NoSuchUpload), None);
+        assert_eq!(
+            complete_recovery_for(&NumberedPartError::NoSuchUpload),
+            None
+        );
         assert_eq!(
             complete_recovery_for(&NumberedPartError::Backend("x".into())),
             None

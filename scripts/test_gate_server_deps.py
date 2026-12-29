@@ -7,7 +7,7 @@ import unittest
 
 
 class ServerDeps(unittest.TestCase):
-    def run_tree(self, dep):
+    def run_tree(self, dep, package="privchat-msg"):
         with tempfile.TemporaryDirectory() as tmp:
             cargo = Path(tmp)/"cargo"
             cargo.write_text("""#!/bin/bash
@@ -15,14 +15,14 @@ set -eu
 [[ $1 == tree ]] || exit 2
 while [[ $1 != -p ]]; do shift; done
 echo "$2 v0.1.0"
-if [[ $2 == privchat-msg ]]; then
+if [[ $2 == "$PACKAGE" ]]; then
     if [[ $DEP == unavailable ]]; then exit 7; fi
     echo "$DEP v1.2.3 (*)"
 fi
 """)
             cargo.chmod(0o700)
             return subprocess.run(["bash", Path(__file__).with_name("check-server-deps.sh")],
-                                  env=dict(os.environ, PATH=tmp+":"+os.environ["PATH"], DEP=dep),
+                                  env=dict(os.environ, PATH=tmp+":"+os.environ["PATH"], DEP=dep, PACKAGE=package),
                                   text=True, capture_output=True)
 
     def test_rejected(self):
@@ -35,6 +35,13 @@ fi
     def test_allowed(self):
         for dep in ("prost", "protobuf", "privchat-protocol", "sqlx-postgres"):
             self.assertEqual(self.run_tree(dep).returncode, 0)
+
+    def test_role_boundaries(self):
+        for package, dep in (("privchat-file", "sqlx-postgres"), ("privchat-logic", "raft"),
+                             ("privchat-gate", "privchat-logic"), ("privchat-core", "privchat")):
+            with self.subTest(package=package, dep=dep):
+                self.assertIn("forbidden role dependency", self.run_tree(dep, package).stderr)
+        self.assertEqual(self.run_tree("sqlx-postgres", "privchat-logic").returncode, 0)
 
     def test_tree_failure(self):
         self.assertEqual(self.run_tree("unavailable").returncode, 7)

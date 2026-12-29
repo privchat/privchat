@@ -29,6 +29,11 @@ use sqlx::{Postgres, Transaction};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
+/// Compatibility assembly for Msg until projection storage is fully ported.
+pub fn sequence_repair(pool: &sqlx::PgPool) -> impl privchat_internal::ports::SequenceRepair {
+    privchat_logic::projection::PostgresRepair(pool.clone())
+}
+
 // A page may contain only a prefix of the journal. The high watermark
 // belongs to the quorum view, never to the last row returned to this caller.
 pub struct DifferenceTail {
@@ -1015,3 +1020,5 @@ impl PgMessageRepository {
         }))
     }
 }
+pub use privchat_logic::projection::{FenceLost, ProjectionCursor};
+pub use privchat_logic::route_projection;

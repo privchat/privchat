@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, ServerError};
+use crate::{Result, UploadError as ServerError};
 
 /// 这次上传走哪条路。**一经选定不可更改。**
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

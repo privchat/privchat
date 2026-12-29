@@ -22,11 +22,11 @@ use sha2::{Digest, Sha256};
 use sqlx::{Acquire, PgConnection};
 use std::time::Duration;
 
-/// 编译期扫描 `migrations/` 生成，跳过 `000_` 开头的文件。
-///
-/// 🔴 **生产和测试必须读同一份**。测试自己扫一遍目录的话，它跑的迁移集合可以和
-/// 生产不同（比如把生产刻意跳过的 `000_drop_all_tables.sql` 也跑了），
-/// 于是"测过了"证明的是另一件事。
+// 编译期扫描 `migrations/` 生成，跳过 `000_` 开头的文件。
+//
+// 🔴 **生产和测试必须读同一份**。测试自己扫一遍目录的话，它跑的迁移集合可以和
+// 生产不同（比如把生产刻意跳过的 `000_drop_all_tables.sql` 也跑了），
+// 于是"测过了"证明的是另一件事。
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
 /// 迁移的全局互斥锁。

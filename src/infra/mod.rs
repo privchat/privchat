@@ -35,7 +35,7 @@ pub mod cache_manager;
 pub mod cache_manager_simple;
 pub mod connection_manager; // ✨ 新增
 pub mod cross_node_dispatch;
-pub mod database;
+pub use privchat_logic::database;
 pub mod delivery_trace;
 pub mod event_bus;
 pub mod handler_limiter;
@@ -48,7 +48,7 @@ pub mod presence_tracker;
 pub mod redis;
 pub mod session_manager;
 pub(crate) mod session_tasks;
-pub mod single_instance_guard;
+pub use privchat_logic::single_instance_guard;
 pub mod snowflake;
 pub mod subscribe_manager; // 频道事件订阅管理
 pub mod typing_rate_limiter; // typing 限频器 // ✨ 新增：事件总线

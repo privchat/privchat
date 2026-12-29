@@ -840,7 +840,7 @@ impl Ingress {
             info.peer_addr = o.peer;
             info.session_id = id;
             let source =
-                privchat_gate::decode_source(o.source).context("unknown address source")?;
+                privchat_internal::link::decode_source(o.source).context("unknown address source")?;
             if source != IngressSource::Direct {
                 info = info.with_ingress(IngressAddr {
                     addr: o.client,

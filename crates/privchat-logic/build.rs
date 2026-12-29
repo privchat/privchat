@@ -20,16 +20,17 @@ use std::io::Write;
 use std::path::Path;
 
 fn main() {
-    let migrations_dir = Path::new("migrations");
+    let migrations_dir = Path::new("../../migrations");
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("migrations.rs");
 
     // 告诉 cargo：migrations 目录变化时重新编译
-    println!("cargo:rerun-if-changed=migrations/");
+    println!("cargo:rerun-if-changed=../../migrations/");
 
     let mut entries: Vec<String> = Vec::new();
 
-    if migrations_dir.exists() {
+    assert!(migrations_dir.is_dir(), "missing server migrations");
+    {
         let mut files: Vec<_> = fs::read_dir(migrations_dir)
             .expect("无法读取 migrations 目录")
             .filter_map(|e| e.ok())

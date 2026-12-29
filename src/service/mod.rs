@@ -55,11 +55,11 @@ pub mod read_state_service;
 // 新增文件服务
 pub mod file_service;
 // 新增上传 token 服务
-pub mod chunked_upload;
-pub mod final_object_probe;
-pub mod numbered_parts;
-pub mod s3_backend;
-pub mod upload_session;
+pub use privchat_file::chunked_upload;
+pub use privchat_file::final_object_probe;
+pub use privchat_file::numbered_parts;
+pub use privchat_file::s3_backend;
+pub use privchat_file::upload_session;
 pub mod upload_token_service;
 // 新增表情包服务
 pub mod sticker_service;

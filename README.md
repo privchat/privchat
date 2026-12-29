@@ -85,6 +85,8 @@ is in the code now and can be checked by reading it.*
 
 **Commit and recovery.** Msg owns authorization, deduplication, ordering and delivery. Each voter has a private native WAL. For Raft-backed operations the leader acknowledges a write after a durable majority commit and ordered application. PostgreSQL projections can catch up asynchronously. Writes stop without quorum. A coordinator change disconnects sessions. The new coordinator must establish its term, acquire the PostgreSQL writer lock and catch up before accepting Gates. SDKs reauthenticate, reuse the original idempotency key for uncertain writes and resume from PTS.
 
+[Embedded Logic and File responsibilities and test commands](reports/embedded-roles.md)
+
 **Deployment paths.** Complete the sibling checkout and database preparation below first. Use `flatc` for the application protocol. Raft compiles [checked-in Rust bindings](vendor/raft-proto/README.md) directly. Run `cargo build --release --workspace` with the build schema in `DATABASE_URL`. Continue to run migrations through `privchat migrate`.
 
 1. Follow the [split deployment guide](docs/GATE_MSG.md) and [Gate example](gate.example.toml). Set `PRIVCHAT_MSG_BIND` and `PRIVCHAT_GATE_KEYS` on Msg. Give each Gate only its own `PRIVCHAT_GATE_SECRET`. Provision multiple seeds and matching pins. Optional `discovery_dir` retains discovered addresses across restarts. Verify registration before routing traffic.

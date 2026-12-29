@@ -543,3 +543,12 @@ mod refresh_subcode_tests {
         );
     }
 }
+
+impl From<privchat_file::UploadError> for ServerError {
+    fn from(error: privchat_file::UploadError) -> Self {
+        match error {
+            privchat_file::UploadError::Validation(message) => Self::Validation(message),
+            privchat_file::UploadError::Internal(message) => Self::Internal(message),
+        }
+    }
+}

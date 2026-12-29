@@ -157,13 +157,11 @@ impl Lease {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Binding {
-    pub generation: u64,
-    pub user: u64,
-    pub device: String,
-    pub epoch: u64,
-}
+#[cfg(feature = "link")]
+pub mod link;
+pub mod ports;
+pub use privchat_core::Binding;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {
     pub gate: String,

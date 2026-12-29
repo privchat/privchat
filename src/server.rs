@@ -2157,7 +2157,7 @@ impl ChatServer {
                         &root,
                         wiring.as_ref().map(|w| &w.backend),
                         wiring.as_ref().map(|w| &w.probe),
-                        &file_service,
+                        file_service.as_ref(),
                     )
                     .await;
                     if removed_s3 > 0 {
@@ -2732,7 +2732,7 @@ impl PrivchatSessionHandler {
         let direct = connection.current_peer_addr();
         let client = connection.client_addr();
         let peer = client.addr;
-        let Some(source) = privchat_gate::source_code(client.source) else {
+        let Some(source) = privchat_internal::link::source_code(client.source) else {
             return;
         };
         let remote = self.remote;

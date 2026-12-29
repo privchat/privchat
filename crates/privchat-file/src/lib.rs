@@ -1,0 +1,18 @@
+//! Physical multipart operations and final object verification.
+pub mod final_object_probe;
+pub mod numbered_parts;
+
+pub mod chunked_upload;
+pub mod upload_session;
+
+#[derive(Debug, thiserror::Error)]
+pub enum UploadError {
+    #[error("Internal error: {0}")]
+    Internal(String),
+    #[error("Validation error: {0}")]
+    Validation(String),
+}
+
+type Result<T> = std::result::Result<T, UploadError>;
+pub mod config;
+pub mod s3_backend;

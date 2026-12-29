@@ -17,7 +17,38 @@
 
 //! 数据库连接管理
 
-use crate::config::DatabaseConfig;
+use serde::{Deserialize, Serialize};
+
+/// 数据库连接池与查询保护配置
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseConfig {
+    /// 连接池最大连接数
+    pub max_connections: u32,
+    /// 连接池最小连接数
+    pub min_connections: u32,
+    /// 从连接池获取连接的超时时间（秒）
+    pub acquire_timeout_seconds: u64,
+    /// 空闲连接回收时间（秒）
+    pub idle_timeout_seconds: u64,
+    /// 单连接最大生命周期（秒）
+    pub max_lifetime_seconds: u64,
+    /// PostgreSQL statement_timeout（毫秒）；0 表示禁用。
+    pub statement_timeout_ms: u64,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: 20,
+            min_connections: 5,
+            acquire_timeout_seconds: 10,
+            idle_timeout_seconds: 600,
+            max_lifetime_seconds: 1800,
+            statement_timeout_ms: 5000,
+        }
+    }
+}
+
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::Duration;
 use tracing::{error, info};

@@ -35,7 +35,7 @@ use async_trait::async_trait;
 
 // 校验入口按 final key 定位对象，用的就是这个引用；从这里再导出一次，调用方不必
 // 为了一个坐标类型同时依赖 numbered_parts（MPU 控制面）。
-pub use crate::service::numbered_parts::UploadReference;
+pub use crate::numbered_parts::UploadReference;
 
 /// HEAD 到的 final 对象：长度 + 归属 metadata + ETag。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,7 +86,13 @@ pub trait FinalObjectProbe: Send + Sync {
     async fn open_stream(
         &self,
         reference: &UploadReference,
-    ) -> Result<(u64, std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>), ProbeError>;
+    ) -> Result<
+        (
+            u64,
+            std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+        ),
+        ProbeError,
+    >;
 
     /// 条件删除 final 对象：🔴 只有当前对象的 ETag 与 `etag`（来自归属核对时
     /// 的 HEAD）一致才执行删除，把「核对」与「删除」合成一个原子判定，消除两步
