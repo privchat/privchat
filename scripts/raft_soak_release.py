@@ -60,7 +60,16 @@ def verify(path, profile, groups, seconds, elapsed):
         raise ValueError(message)
     rows = [json.loads(line) for line in lines if line.startswith("{")]
     previous = None
-    for row in rows:
+    last_ms = max_gap_ms = 0
+    for index, row in enumerate(rows):
+        # SDK schedules round i at epoch + i minutes, after process startup.
+        # Check every gap even when a stalled driver subsequently catches up.
+        ms = row.get("driver_elapsed_ms")
+        if (type(ms) is not int or ms < index * 60000 or ms > elapsed * 1000
+                or not 0 < ms - last_ms <= 180000):
+            raise ValueError(f"invalid driver cadence at batch {index + 1}")
+        max_gap_ms = max(max_gap_ms, ms - last_ms)
+        last_ms = ms
         if len(row["raft_audit"]["target"]) != groups:
             raise ValueError("unexpected group count")
         check_hot_pages(row["projection_sample"], groups)
@@ -92,7 +101,8 @@ def verify(path, profile, groups, seconds, elapsed):
                     if line.startswith("RSS growth after warmup KiB ")]
         if growth != recorded:
             raise ValueError("inconsistent RSS growth")
-    return dict(rss_growth_kib=growth, tail=tail, batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
+    return dict(driver_elapsed_ms=last_ms, max_gap_ms=max_gap_ms,
+                rss_growth_kib=growth, tail=tail, batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
                 result="passed-24h" if seconds == 86400 else "smoke-only")
 
 

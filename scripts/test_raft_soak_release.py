@@ -27,7 +27,7 @@ class ReleaseTest(unittest.TestCase):
         audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
         self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v4"]
         for i in (1, 2):
-            self.lines.append(json.dumps(dict(worker=0, round=i, ts=i*60, rss_kib=[1],
+            self.lines.append(json.dumps(dict(worker=0, round=i, ts=i*60, driver_elapsed_ms=(i-1)*60000+2000, rss_kib=[1],
                                               latency_us=[1000]*50 + [2000]*45 + [3000]*5,
                                               p99_ms=3, raft_journal_bytes=12, raft_segments=0,
                                               projection_sample=sample, raft_audit=audit)))
@@ -44,6 +44,15 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.run_check()["result"], "smoke-only")
         with self.assertRaises(ValueError):
             self.run_check(seconds=86400, elapsed=86500)
+
+    def test_driver_cadence(self):
+        result = self.run_check()
+        self.assertEqual((result["driver_elapsed_ms"], result["max_gap_ms"]), (62000, 60000))
+        row = json.loads(self.lines[4])
+        for ms in (None, True, 2000, 59999, 65001, 182001):
+            self.lines[4] = json.dumps(dict(row, driver_elapsed_ms=ms))
+            with self.subTest(ms=ms), self.assertRaisesRegex(ValueError, "cadence at batch 2"):
+                self.run_check(elapsed=200 if ms == 182001 else 65)
 
     def test_proposal_lane_snapshot_and_legacy_status(self):
         row = json.loads(self.lines[3])
@@ -135,7 +144,7 @@ class ReleaseTest(unittest.TestCase):
         sample = json.loads(self.lines[3])
         sample["rss_kib"] = [100] * 5
         self.lines[1] = "soak_seconds 86400 raft 1"
-        self.lines[3:5] = [json.dumps(dict(sample, round=i, ts=60*i))
+        self.lines[3:5] = [json.dumps(dict(sample, round=i, ts=60*i, driver_elapsed_ms=(i-1)*60000+2000))
                            for i in range(1, 1442)]
         self.lines[-4] = "group 144100 verified receiver rows 1152800 p50/p95/p99_ms 1 2 3 worker 0"
         self.lines[-3:-3] = ["RSS growth after warmup KiB 0"] * 5

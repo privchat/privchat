@@ -512,6 +512,8 @@ class Capacity:
                             extra["projection_sample"]=self.raft_sample()
                         extra["raft_journal_bytes"]=sum(f.stat().st_size for f in self.tmp.glob("node-*/**/raft.wal") if f.is_file())
                         extra["raft_segments"]=sum(1 for _ in (self.tmp/"archive").glob("*.raft"))
+                    if seconds and self.raft:
+                        extra["driver_elapsed_ms"] = int((time.monotonic() - started) * 1000)
                     report_line(json.dumps(dict(**extra, worker=worker,round=i+1,ts=time.time(),submit_ms=submit_ms,
                         verified_ms=verify_ms,p99_ms=lat[98],rss_kib=rss,
                         disk_free_gib=shutil.disk_usage(d).free>>30)),flush=True)
