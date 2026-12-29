@@ -28,7 +28,7 @@ snapshot_sources() {
 fixture_hashes() {
     shasum -a 256 scripts/raft-phase3.sh scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
         scripts/raft_{fault,recovery,capacity,soak}_release.py scripts/gate-msg-{capacity,e2e}.sh \
-        scripts/{gate_msg_e2e,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
+        scripts/{gate_msg_e2e,pg_fixture_slots,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
         ../privchat-sdk/scripts/restart-fault-proxy.py
 }
 

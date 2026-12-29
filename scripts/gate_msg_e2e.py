@@ -1,5 +1,6 @@
 """Isolated SDK smoke. No application credentials or existing databases used."""
 from raft_prefix_audit import compare as compare_prefix
+import pg_fixture_slots
 from raft_wal import Journal, fields as wal_fields
 import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
@@ -322,6 +323,9 @@ with ExitStack() as stack:
         with socket.socket() as sock:
             return sock.connect_ex((host,p))==0
 
+    needs_standby = args.pg_failover or args.lost_commit_receipt
+    starting = stack.enter_context(ExitStack())
+    starting.enter_context(pg_fixture_slots.startup(needs_standby))
     pg,redis,tcp,ws,msg,admin,http = [port() for _ in range(7)]
     db = dict(DATABASE_URL=f"postgres://fixture@{host}:{pg}/postgres",
               REDIS_URL=f"redis://{host}:{redis}",SERVICE_MASTER_KEY=secrets.token_hex(32))
@@ -357,6 +361,10 @@ with ExitStack() as stack:
             env=env,stdout=subprocess.DEVNULL).returncode==0)
 
     wait(postgres,"postgres.log",lambda: up(pg))
+    # The outage case must reclaim its slot when restarting PostgreSQL.
+    # Keep other local runners out of that window without delaying the restart.
+    if not needs_standby and not args.pg_outage:
+        starting.close()
     cache = start("redis.log",["redis-server","--bind",host,"--port",str(redis),"--save",""],{})
     wait(cache,"redis.log",lambda: up(redis))
     run(binary/"privchat","generate-config","config.toml")
@@ -423,11 +431,12 @@ with ExitStack() as stack:
             print("verified refresh metadata, durable revocation and active renewal",flush=True)
         return verify
 
-    if args.pg_failover or args.lost_commit_receipt:
+    if needs_standby:
         standby, pg_front = port(), port()
         run("pg_basebackup","-D","standby","-R","-X","stream","-c","fast","-U","fixture","-h",host,"-p",str(pg))
         replica=start("standby.log",["postgres","-D","standby","-k",str(tmp),"-h",host,"-p",str(standby)],{})
         wait(replica,"standby.log",lambda: up(standby))
+        starting.close()
         sql("ALTER SYSTEM SET synchronous_standby_names='*'")
         sql("SELECT pg_reload_conf()")
         wait(replica,"standby.log",lambda: sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'")=="sync")

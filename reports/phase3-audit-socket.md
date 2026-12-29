@@ -24,3 +24,19 @@ python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 \
 The driver checked 200 submitted messages, 1,600 receiver rows and equal
 voter prefixes through [58, 232]. These results check the audit path only.
 A new uninterrupted 24-hour run must pass separately.
+
+## PostgreSQL startup on macOS
+
+On a host with 32 System V shared memory identifiers, a local primary
+could start while its standby failed at shmget. This happened before
+the fault injection. Those runs failed and must be repeated.
+
+The SDK fixture now checks the host limit and live segment count before
+allocating ports. It waits up to 15 minutes for one free identifier, or
+two for promotion and lost-commit-receipt tests. A per-user file lock
+serializes startup among cooperating fixtures sharing a temporary directory.
+It releases after the last PostgreSQL listener starts. The database outage
+case retains the lock through teardown so another fixture cannot consume
+its restart slot. Unrelated processes may still allocate segments.
+A timeout, probe failure or failed PostgreSQL launch fails the run.
+No database failure is retried or converted into a successful assertion.
