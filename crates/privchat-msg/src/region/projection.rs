@@ -1,26 +1,26 @@
+//! Compatibility assembly. Logic owns transactions, Msg verifies every prefix.
 use super::*;
-use privchat::regional::Image;
-use privchat::regional::ProjectionStore;
-use privchat_internal::ports::SequenceRepair;
-use privchat_internal::ports::{ProjectionBatch, ProjectionSource, RouteWrite};
-use std::sync::atomic::{AtomicU64, Ordering};
+use super::disk::BusinessImage;
+use privchat::regional::{Image, ProjectionStore};
+use privchat_internal::ports::{SequenceRepair, RouteWrite};
+use privchat_msg::projector::{Decode, run_projector, verify_initial_prefix, log_term};
+pub(super) use privchat_msg::projector::Stats;
 use tokio::task::JoinSet;
+#[cfg(test)]
+use privchat_internal::ports::FenceLost;
+#[cfg(test)]
+use privchat_msg::projector::project;
+#[cfg(test)]
+type Reader = privchat_msg::projector::Reader<BusinessImage>;
 
-use privchat::regional::FenceLost;
-#[derive(Default)]
-pub(super) struct Stats {
-    failures: AtomicU64,
-    deadlines: AtomicU64,
-    consecutive: AtomicU64,
-}
-
-impl Stats {
-    pub(super) fn snapshot(&self) -> (u64, u64, u64) {
-        (
-            self.failures.load(Ordering::Relaxed),
-            self.deadlines.load(Ordering::Relaxed),
-            self.consecutive.load(Ordering::Relaxed),
-        )
+impl Decode for BusinessImage {
+    type Journal = storage::Reader;
+    type Image = Image;
+    fn noop() -> Image { Image::Rejected }
+    fn decode(bytes: &[u8]) -> Result<Image> { Ok(serde_json::from_slice(bytes)?) }
+    fn boundary(image:&Image) -> bool { matches!(image, Image::Account(_)) }
+    fn route(config:&Config,ctx:&[u8],image:&Image) -> Result<RouteWrite> {
+        routes::projection_write(config,ctx,image)
     }
 }
 
@@ -38,202 +38,6 @@ impl Workers {
     }
 }
 
-type Batch = ProjectionBatch<Image>;
-
-// A worker owns exactly one PostgreSQL slot and serializes its transactions.
-// Keep both possible outcomes of the last COMMIT until the durable row is
-// observed again. Neither a later batch nor a partial prefix is a receipt.
-#[derive(Default)]
-struct CommitProof {
-    confirmed: (u64, i64),
-    attempted: Option<(u64, i64)>,
-}
-
-impl CommitProof {
-    fn check(&mut self, published: u64, durable: (u64, i64)) -> Result<()> {
-        if published != self.confirmed.0 {
-            let next = self
-                .attempted
-                .filter(|id| id.0 == published)
-                .ok_or(FenceLost("unrecognized published cursor"))?;
-            self.confirmed = next;
-            self.attempted = None;
-        }
-        if durable.0 == published {
-            ensure!(
-                durable == self.confirmed,
-                FenceLost("published log term changed")
-            );
-            // The previous COMMIT either succeeded and was already published,
-            // or rolled back. No unacknowledged advance remains.
-            self.attempted = None;
-        } else {
-            ensure!(
-                self.attempted == Some(durable),
-                FenceLost("unexpected durable log ID")
-            );
-        }
-        Ok(())
-    }
-}
-
-struct Reader {
-    proof: CommitProof,
-    path: PathBuf,
-    slot: Arc<tokio::sync::Semaphore>,
-}
-impl Reader {
-    fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            proof: CommitProof::default(),
-        }
-    }
-    async fn read(&self, archive: Option<archive::Recovery>, from: u64, end: u64) -> Result<Batch> {
-        self.run(move |path| batch(path, archive, from, end)).await
-    }
-
-    async fn run(
-        &self,
-        read: impl FnOnce(PathBuf) -> Result<Batch> + Send + 'static,
-    ) -> Result<Batch> {
-        // Cancelling the projection future cannot interrupt a blocking disk read.
-        // Keep the permit in the job itself, including time queued in Tokio.
-        // Do not wait for an earlier job while holding the PG cursor row lock.
-        let permit = self
-            .slot
-            .clone()
-            .try_acquire_owned()
-            .context("previous projection read still running")?;
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            read(path)
-        })
-        .await?
-    }
-}
-fn batch(path: PathBuf, archive: Option<archive::Recovery>, from: u64, end: u64) -> Result<Batch> {
-    let live = if archive.is_none() {
-        Some(disk::view(&path)?)
-    } else {
-        None
-    };
-    let mut result = vec![];
-    let mut last_term = 0;
-    let mut bytes = 0;
-    for i in from + 1..=end.min(from.saturating_add(32)) {
-        let data = match &archive {
-            Some(stage) => stage.raw(i)?,
-            None => {
-                let pinned = live.as_ref().unwrap().read().unwrap().log.pin(i)?;
-                pinned.read()?
-            }
-        };
-        let e = Entry::decode(data.as_slice())?;
-        ensure!(e.index == from + result.len() as u64 + 1, "projection gap");
-        ensure!(e.term > 0, "missing log term");
-        last_term = i64::try_from(e.term)?;
-        let (_, ctx) = shard::Ticket::unpack(&e.context)?;
-        result.push((
-            ctx.to_vec(),
-            if e.data.is_empty() || e.get_entry_type() == EntryType::EntryConfChangeV2 {
-                Image::Rejected
-            } else {
-                serde_json::from_slice(&e.data)?
-            },
-        ));
-        bytes += data.len();
-        // The destination can depend on this transition and a later entry
-        // here can depend on a move back. Never batch across that boundary.
-        // A different group may need this account before applying a dependent
-        // friendship or channel. Publish the prerequisite before later entries.
-        if ctx.starts_with(routes::MOVE)
-            || bytes >= FRAME_LIMIT
-            || matches!(result.last(), Some((_, Image::Account(_))))
-        {
-            break;
-        }
-    }
-    ensure!(!result.is_empty(), "missing committed suffix");
-    Ok(Batch {
-        entries: result,
-        last_term,
-    })
-}
-
-struct Prefix<'a> {
-    reader: &'a mut Reader,
-    config: &'a Config,
-    published: u64,
-    end: u64,
-    recovery: Option<&'a archive::Recovery>,
-    single: bool,
-}
-
-impl ProjectionSource for Prefix<'_> {
-    type Image = Image;
-    async fn read_prefix(&mut self, (from, log_term): (u64, i64)) -> Result<Option<Batch>> {
-        let (published, end, single, recovery) =
-            (self.published, self.end, self.single, self.recovery);
-        let reader = &mut self.reader;
-        ensure!(from <= end, FenceLost("cursor ahead of local application"));
-        ensure!(from >= published, FenceLost("projection cursor regressed"));
-        reader.proof.check(published, (from, log_term))?;
-        // COMMIT may have reached PostgreSQL even if its response never reached us.
-        // Publish that durable prefix independently of the next batch: its first
-        // dependency may itself be waiting for this group's published progress.
-        if from > published || from == end {
-            return Ok(None);
-        }
-        let end = if single { from + 1 } else { end };
-        let (archive, end) = match recovery {
-            Some(stage) if from < stage.floor => (Some(stage.clone()), end.min(stage.floor)),
-            _ => (None, end),
-        };
-
-        Ok(Some(reader.read(archive, from, end).await?))
-    }
-
-    fn route(&self, ctx: &[u8], image: &Image) -> Result<RouteWrite> {
-        routes::projection_write(self.config, ctx, image)
-    }
-
-    fn attempting(&mut self, next: (u64, i64)) {
-        self.reader.proof.attempted = Some(next);
-    }
-}
-
-async fn project(
-    reader: &mut Reader,
-    pool: &ProjectionStore,
-    c: &Config,
-    term: i64,
-    published: u64,
-    end: u64,
-    recovery: Option<&archive::Recovery>,
-    single: bool,
-) -> Result<u64> {
-    let deadline = Duration::from_secs(c.pressure.projection_timeout_seconds);
-
-    pool.project(
-        c.identity(),
-        c.group,
-        term,
-        deadline,
-        &mut Prefix {
-            reader,
-            config: c,
-            published,
-            end,
-            recovery,
-            single,
-        },
-    )
-    .await
-}
-
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
 }
@@ -246,47 +50,6 @@ type Projector = (
     u64,
     Arc<Stats>,
 );
-
-// The first leader has already applied election no-ops and group bindings.
-// Any other applied entry requires the original PostgreSQL baseline. The
-// journal alone cannot reconstruct business rows outside the Raft image.
-fn verify_initial_prefix(path: PathBuf, group: usize, end: u64) -> Result<()> {
-    let view = disk::view(&path)?;
-    let mut seen = 0;
-    for idx in 1..=end {
-        let entry = view.read().unwrap().log.entry(idx)?;
-        ensure!(
-            idx == seen + 1 && entry.index == idx,
-            "incomplete bootstrap prefix"
-        );
-        let binding = group != 0
-            && entry
-                .context
-                .strip_prefix(shard::BIND)
-                .and_then(|bytes| shard::decode(bytes).ok())
-                .is_some_and(|(term, id)| term > 0 && id > 0);
-        ensure!(
-            entry.entry_type == EntryType::EntryNormal as i32
-                && entry.data.is_empty()
-                && (entry.context.is_empty() || binding),
-            "missing PostgreSQL baseline for existing Raft history in group {group}"
-        );
-        seen = idx;
-    }
-    ensure!(seen == end, "incomplete bootstrap prefix");
-    Ok(())
-}
-
-// The cursor term fences a PG writer, not a Raft entry. Validate the
-// log ID separately before accepting an existing database prefix.
-fn log_term(path: PathBuf, index: u64, floor: u64) -> Result<i64> {
-    let handle = disk::view(&path)?;
-    let view = handle.read().unwrap();
-    ensure!(view.log.floor() == floor, "checkpoint position changed");
-    let term = view.log.term(index)?;
-    ensure!(term > 0, "missing log term at persisted index");
-    Ok(i64::try_from(term)?)
-}
 
 // Fence every group in one transaction before allowing any replay.
 pub(super) async fn start(
@@ -303,7 +66,7 @@ pub(super) async fn start(
             if end > 0 {
                 let path = config.path();
                 let group = config.group;
-                tokio::task::spawn_blocking(move || verify_initial_prefix(path, group, end))
+                tokio::task::spawn_blocking(move || verify_initial_prefix::<storage::Reader>(path, group, end))
                     .await??;
             }
         }
@@ -341,7 +104,7 @@ pub(super) async fn start(
                     let stage = recovery.clone();
                     let path = config.path();
                     tokio::task::spawn_blocking(move || match stage {
-                        None => log_term(path, pos as u64, floor),
+                        None => log_term::<storage::Reader>(path, pos as u64, floor),
                         Some(stage) => {
                             let entry = Entry::decode(stage.raw(pos as u64)?.as_slice())?;
                             ensure!(
@@ -370,7 +133,7 @@ pub(super) async fn start(
             if group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
                 let marker = c.dir.join("stop-projector");
                 tokio::select! {
-                    _=run_projector(db,c,term,rx,persisted,expected,recovery,stats)=>{},
+                    _=run_projector::<BusinessImage>(db,c,term,rx,persisted,expected,recovery,stats)=>{},
                     _=async {
                         while std::fs::remove_file(&marker).is_err() {
                             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -379,89 +142,11 @@ pub(super) async fn start(
                 }
                 return group;
             }
-            run_projector(db, c, term, rx, persisted, expected, recovery, stats).await;
+            run_projector::<BusinessImage>(db, c, term, rx, persisted, expected, recovery, stats).await;
             group
         });
     }
     Ok((pool, Workers(workers)))
-}
-
-// Dephase groups after a shared outage. The first failure may be a
-// transient cross-group dependency, so do not charge the full outage delay.
-fn retry_delay(group: usize, prior_failures: u64) -> Duration {
-    let skew = (group % 16) as u64;
-    let ms = (25 + skew) << prior_failures.min(5);
-    Duration::from_millis(ms.min(500 + skew))
-}
-
-async fn run_projector(
-    pool: ProjectionStore,
-    c: Config,
-    term: i64,
-    mut rx: watch::Receiver<u64>,
-    persisted: watch::Sender<u64>,
-    initial_log_term: i64,
-    mut recovery: Option<archive::Recovery>,
-    stats: Arc<Stats>,
-) {
-    let mut reader = Reader::new(c.path());
-    reader.proof.confirmed = (*persisted.borrow(), initial_log_term);
-    let mut single = false;
-    loop {
-        let end = *rx.borrow_and_update();
-        let published = *persisted.borrow();
-        if end <= published {
-            // Recheck even an idle shard. Use the normal fenced transaction:
-            // when caught up it only reads the cursor and rolls back.
-            match timeout(Duration::from_secs(5), rx.changed()).await {
-                Ok(Err(_)) => break,
-                Ok(Ok(())) => continue,
-                Err(_) => {}
-            }
-        }
-        match project(
-            &mut reader,
-            &pool,
-            &c,
-            term,
-            published,
-            end,
-            recovery.as_ref(),
-            single,
-        )
-        .await
-        {
-            Ok(next) => {
-                if recovery.as_ref().is_some_and(|r| next >= r.floor) {
-                    recovery = None;
-                }
-                if single {
-                    stats.consecutive.store(0, Ordering::Relaxed);
-                }
-                persisted.send_replace(next);
-                single = false;
-            }
-            Err(e) => {
-                if rx.has_changed().is_err() {
-                    break;
-                }
-                stats.failures.fetch_add(1, Ordering::Relaxed);
-                let prior = stats.consecutive.fetch_add(1, Ordering::Relaxed);
-                if e.is::<FenceLost>() {
-                    eprintln!("projection fenced group={} term={term}: {e}", c.group);
-                    return;
-                }
-                if e.is::<tokio::time::error::Elapsed>() {
-                    stats.deadlines.fetch_add(1, Ordering::Relaxed);
-                }
-                // A later entry may depend on another group which needs the
-                // beginning of this batch. Retry just the head, never skip it.
-                eprintln!("raft projection failed: group={} published={published} end={end} single={single}: {e:#}",c.group);
-                single = true;
-                tokio::time::sleep(retry_delay(c.group, prior)).await;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -471,42 +156,6 @@ mod scratch;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn cancelled_projection_cannot_queue_more_blocking_reads() -> Result<()> {
-        let reader = Arc::new(Reader::new(PathBuf::new()));
-        let (entered, started) = tokio::sync::oneshot::channel();
-        let (release, stalled) = std::sync::mpsc::channel();
-        let worker = reader.clone();
-        let task = tokio::spawn(async move {
-            worker
-                .run(move |_| {
-                    entered.send(()).unwrap();
-                    stalled.recv_timeout(Duration::from_secs(5))?;
-                    anyhow::bail!("old result must be discarded")
-                })
-                .await
-        });
-        timeout(Duration::from_secs(2), started).await??;
-        task.abort();
-        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
-        for _ in 0..32 {
-            let result = reader.run(|_| panic!("overlapping disk read")).await;
-            assert!(matches!(result, Err(e) if e.to_string().contains("still running")));
-        }
-        let empty = |_| {
-            Ok(Batch {
-                entries: vec![],
-                last_term: 42,
-            })
-        };
-        let independent = Reader::new(PathBuf::new());
-        assert_eq!(independent.run(empty).await?.last_term, 42);
-        release.send(())?;
-        drop(timeout(Duration::from_secs(2), reader.slot.acquire()).await??);
-        assert_eq!(reader.run(empty).await?.last_term, 42);
-        Ok(())
-    }
 
     #[tokio::test]
     async fn reader_requires_contiguous_applied_prefix() -> Result<()> {
@@ -584,36 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn uncertain_commit_only_accepts_the_confirmed_or_attempted_log_id() -> Result<()> {
-        let mut proof = CommitProof {
-            confirmed: (9, 3),
-            attempted: Some((14, 5)),
-        };
-        for wrong in [(9, 4), (11, 5), (14, 6), (15, 5)] {
-            assert!(proof.check(9, wrong).unwrap_err().is::<FenceLost>());
-        }
-        proof.check(9, (9, 3))?;
-        assert!(proof.check(9, (14, 5)).unwrap_err().is::<FenceLost>());
-        proof.attempted = Some((10, 4));
-        proof.check(9, (10, 4))?;
-        proof.check(10, (10, 4))?;
-        assert!(proof.check(10, (10, 3)).unwrap_err().is::<FenceLost>());
-        assert!(proof.check(11, (11, 4)).unwrap_err().is::<FenceLost>());
-        Ok(())
-    }
-
-    #[test]
-    fn projector_backoff_is_bounded_and_staggered() {
-        for group in 0..16 {
-            let delays = [0, 1, 2, 3, 4, 5, 6, u64::MAX].map(|n| retry_delay(group, n).as_millis());
-            assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
-            assert_eq!(delays[0], 25 + group as u128);
-            assert_eq!(delays[5], 500 + group as u128);
-            assert_eq!(delays[7], delays[5]);
-        }
-    }
-
-    #[test]
     fn log_term_at_checkpoint_uses_snapshot_metadata() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("raft.wal");
@@ -634,8 +253,8 @@ mod tests {
                 commit: 88,
             },
         )?;
-        assert_eq!(log_term(path.clone(), 88, 88)?, 7);
-        assert!(log_term(path, 89, 89).is_err());
+        assert_eq!(log_term::<storage::Reader>(path.clone(), 88, 88)?, 7);
+        assert!(log_term::<storage::Reader>(path, 89, 89).is_err());
         Ok(())
     }
 
@@ -662,21 +281,21 @@ mod tests {
             )
         };
         store(&entry)?;
-        verify_initial_prefix(path.clone(), 0, 1)?;
-        assert!(verify_initial_prefix(path.clone(), 0, 2).is_err());
+        verify_initial_prefix::<storage::Reader>(path.clone(), 0, 1)?;
+        assert!(verify_initial_prefix::<storage::Reader>(path.clone(), 0, 2).is_err());
         entry.index = 2;
         entry.context = [shard::BIND, &shard::encode((1, 2))].concat();
         store(&entry)?;
-        verify_initial_prefix(path.clone(), 1, 2)?;
-        assert!(verify_initial_prefix(path.clone(), 0, 2).is_err());
+        verify_initial_prefix::<storage::Reader>(path.clone(), 1, 2)?;
+        assert!(verify_initial_prefix::<storage::Reader>(path.clone(), 0, 2).is_err());
         entry.context = Vec::new();
         entry.data = b"prior business command".to_vec();
         store(&entry)?;
-        assert!(verify_initial_prefix(path.clone(), 1, 2).is_err());
+        assert!(verify_initial_prefix::<storage::Reader>(path.clone(), 1, 2).is_err());
         entry.data.clear();
         entry.set_entry_type(EntryType::EntryConfChangeV2);
         store(&entry)?;
-        assert!(verify_initial_prefix(path, 1, 2).is_err());
+        assert!(verify_initial_prefix::<storage::Reader>(path, 1, 2).is_err());
         Ok(())
     }
 
@@ -942,7 +561,7 @@ mod tests {
             let stats = Arc::new(Stats::default());
             timeout(
                 Duration::from_secs(9),
-                run_projector(
+                run_projector::<BusinessImage>(
                     store.clone(),
                     c.clone(),
                     7,
@@ -981,7 +600,7 @@ mod tests {
         let (applied, rx) = watch::channel(5);
         let (published, mut cursor) = watch::channel(3);
         let stats = Arc::new(Stats::default());
-        let worker = tokio::spawn(run_projector(
+        let worker = tokio::spawn(run_projector::<BusinessImage>(
             store.clone(),
             c,
             8,

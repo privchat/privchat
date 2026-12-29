@@ -3,6 +3,7 @@ use anyhow::{ensure, Context, Result};
 use prost::Message as _;
 use raft::prelude::Entry;
 
+pub const MOVE: &[u8] = b"partition-move-v1:";
 pub const DATA: &[u8] = b"partition-data-v1:";
 pub const BIND: &[u8] = b"owner-v1";
 const REQUEST: &[u8] = b"routed-v1";

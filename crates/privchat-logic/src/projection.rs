@@ -95,14 +95,7 @@ impl privchat_internal::ports::SequenceRepair for PostgresRepair {
 use anyhow::ensure;
 use sqlx::{Postgres, Transaction};
 use std::time::Duration;
-#[derive(Debug)]
-pub struct FenceLost(pub &'static str);
-impl std::fmt::Display for FenceLost {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-impl std::error::Error for FenceLost {}
+pub use privchat_internal::ports::FenceLost;
 
 /// Embedded adapter. Lock and advance share the transaction applying the images.
 pub struct ProjectionCursor {

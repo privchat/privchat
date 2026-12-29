@@ -1,7 +1,9 @@
 //! Embedded projection transaction and its bounded failure path.
 use crate::{projection::ProjectionCursor, route_projection};
 use anyhow::{ensure, Result};
-use privchat_internal::ports::{ProjectionSource, RouteWrite, SequenceRepair};
+use privchat_internal::ports::{
+    PartitionRoute, ProjectionSource, ProjectionTarget, RouteDirectory, RouteWrite, SequenceRepair,
+};
 use sqlx::{Connection, PgPool, Postgres, Transaction};
 use std::time::Duration;
 
@@ -37,35 +39,33 @@ impl SequenceRepair for ProjectionStore {
     }
 }
 
-impl ProjectionStore {
-    pub async fn directory(&self, groups: usize) -> Result<Vec<(usize, i64)>> {
+impl RouteDirectory for ProjectionStore {
+    async fn directory(&self) -> Result<Vec<PartitionRoute>> {
+        // One extra row distinguishes a malformed oversized directory from a full one.
         let rows: Vec<(i32,i32,i64)> = sqlx::query_as(
-            "SELECT partition_id,owner_group,epoch FROM public.privchat_raft_routes ORDER BY partition_id")
+            "SELECT partition_id,owner_group,epoch FROM public.privchat_raft_routes ORDER BY partition_id LIMIT 4097")
             .fetch_all(&self.0).await?;
-        ensure!(rows.len() == 4096, "incomplete directory");
         rows.into_iter()
-            .enumerate()
-            .map(|(index, (partition, group, epoch))| {
-                ensure!(
-                    partition == index as i32 && (0..groups as i32).contains(&group) && epoch >= 0,
-                    "invalid partition directory"
-                );
-                Ok((group as usize, epoch))
+            .map(|(partition, owner, epoch)| {
+                Ok(PartitionRoute {
+                    partition: partition.try_into()?,
+                    owner: owner.try_into()?,
+                    epoch,
+                })
             })
             .collect()
     }
+}
 
-    pub async fn project<S: ProjectionSource>(
+impl<I: PersistImage> ProjectionTarget<I> for ProjectionStore {
+    async fn project<S: ProjectionSource<Image = I>>(
         &self,
         identity: String,
         group: usize,
         term: i64,
         deadline: Duration,
         source: &mut S,
-    ) -> Result<u64>
-    where
-        S::Image: PersistImage,
-    {
+    ) -> Result<u64> {
         ensure!(group < 16, "invalid projection group");
         let slot = (group + 1) as i16;
         let expires = tokio::time::Instant::now() + deadline;
@@ -112,7 +112,7 @@ impl ProjectionStore {
                 image.persist_image(&mut tx, slot).await?;
             }
             cursor.advance(&mut tx, next, batch.last_term).await?;
-            source.attempting((next, batch.last_term));
+            source.attempting((next, batch.last_term))?;
             tx.commit().await?;
             Ok(next)
         };

@@ -55,5 +55,41 @@ pub trait ProjectionSource: Send {
     ) -> impl std::future::Future<Output = anyhow::Result<Option<ProjectionBatch<Self::Image>>>> + Send;
     fn route(&self, ctx: &[u8], image: &Self::Image) -> anyhow::Result<RouteWrite>;
     /// Called immediately before COMMIT, even when its outcome will be unknown.
-    fn attempting(&mut self, next: (u64, i64));
+    fn attempting(&mut self, next: (u64, i64)) -> anyhow::Result<()>;
+}
+
+#[derive(Debug)]
+pub struct FenceLost(pub &'static str);
+impl std::fmt::Display for FenceLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for FenceLost {}
+
+/// Transactional sink for an ordered prefix. The cursor and effects must
+/// commit together. Return the exact index observed or committed.
+pub trait ProjectionTarget<I: Send>: Send + Sync {
+    fn project<S: ProjectionSource<Image = I>>(
+        &self,
+        identity: String,
+        group: usize,
+        term: i64,
+        deadline: std::time::Duration,
+        source: &mut S,
+    ) -> impl std::future::Future<Output = anyhow::Result<u64>> + Send;
+}
+
+/// Explicit partition IDs let Msg reject out-of-order, duplicate or missing rows.
+#[derive(Clone, Copy, Debug)]
+pub struct PartitionRoute {
+    pub partition: usize,
+    pub owner: usize,
+    pub epoch: i64,
+}
+
+pub trait RouteDirectory {
+    fn directory(
+        &self,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<PartitionRoute>>> + Send;
 }

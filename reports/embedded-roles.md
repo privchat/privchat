@@ -96,6 +96,36 @@ messages. It contains a coordinator binding and four routed entries. Entries
 2 and 3 use epoch 0. Entry 4 starts epoch 2 at PTS 10. Entry 5 is committed
 but unapplied. Preserve these bytes when changing the current writer.
 
+## Projection receipts
+
+The Msg library owns applied-prefix reads, archive selection, retry limits,
+and the decision to publish a cursor. The embedded application supplies
+the business decoder and the Logic projection target. Both use Internal's
+typed fence error. The coordinator still performs database startup through
+the embedded adapter.
+
+A transaction may read the cursor once. An idle cursor or a previously
+attempted commit recovered from PostgreSQL can only acknowledge the
+observed index. A fresh batch fixes its end index and term before Logic
+applies the images. Logic must present that exact pair before COMMIT.
+A successful return must match the observed or attempted index before
+Msg advances its published cursor. A mismatch fences the worker.
+
+A lost COMMIT response leaves exactly two valid outcomes. The next
+transaction must find either the last confirmed pair or the attempted
+pair. In the latter case Msg publishes it separately so another group
+can make progress before the next batch.
+
+## Partition directory
+
+Logic reads up to 4097 ordered rows from PostgreSQL through the Internal
+directory interface. Msg accepts exactly 4096 rows with consecutive IDs
+starting at zero, owners in the configured group range and nonnegative
+epochs. It validates the entire directory before publishing routes. A
+duplicate cannot mask a missing partition even when the count matches.
+Only a control entry from the current source group may request a handoff.
+Logic still checks ownership and epoch in the projection transaction.
+
 ## Ordered identity and channel changes
 
 Logic owns account deltas, device version checks, refresh operations, login
@@ -236,3 +266,17 @@ cases passed separately. In a local three-voter Debug archive test, cold
 restart restored messages, PTS, routes, outbox, cursor versions and unread
 counts. All voters agreed through [310, 599]. This does not measure
 production capacity or demonstrate a rolling upgrade.
+
+## Projection and routing regression (2026-12-30)
+
+The workspace library, binary and selected regional integration suites
+passed 860 tests with 30 ignored. Three of those ignored PostgreSQL tests
+passed separately (lost receipt, retired sequence and all three apply
+markers behind PostgreSQL). The Msg library without default features or
+database URLs passed 32 tests with one ignored.
+
+Two local three-voter, two-group Debug runs agreed through [81, 766]
+after routed migration and [122, 827] after PostgreSQL backup restoration
+and archive replay. Both retained routing on restart and refused a missing
+directory. These are functional checks only. The harness used its release
+directory layout with Debug server binaries.

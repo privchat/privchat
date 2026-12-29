@@ -4,7 +4,7 @@
 //! completes a waiting client proposal.
 use super::*;
 
-pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, TICKET_SIZE, encode, decode, proposal_bytes};
+pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, TICKET_SIZE, encode, proposal_bytes};
 const REFUSED: &[u8] = b"shard-refused-v1";
 
 #[derive(Default)]

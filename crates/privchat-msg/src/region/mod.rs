@@ -13,7 +13,7 @@ mod wal;
 #[path = "../storage.rs"]
 mod storage;
 #[cfg(test)]
-use privchat_msg::{config, log_context, archive::validate_snapshot};
+use privchat_msg::{config, log_context, projector, archive::validate_snapshot};
 #[cfg(not(test))]
 use privchat_msg::storage;
 #[cfg(test)]

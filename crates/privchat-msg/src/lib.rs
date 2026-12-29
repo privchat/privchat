@@ -5,6 +5,8 @@ pub mod archive;
 pub mod config;
 pub mod log_context;
 pub mod storage;
+pub mod projector;
+pub mod routing;
 use archive::{validate_snapshot, CHECKPOINT};
 #[path = "region/local_file.rs"]
 pub mod local_file;

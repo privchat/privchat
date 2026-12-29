@@ -1,40 +1,14 @@
 //! The source group's final entry fences the old route in the same transaction
 //! as its PG cursor. Until that transaction completes the partition stays frozen.
 use super::*;
-use privchat::regional::ProjectionStore;
+use privchat_internal::ports::RouteDirectory;
 use privchat_internal::ports::RouteWrite;
+pub(super) use privchat_msg::log_context::MOVE;
+pub(super) use privchat_msg::log_context::{epoch, DATA};
+pub(super) use privchat_msg::routing::Plan;
 use tokio::sync::RwLock;
-pub(super) const MOVE: &[u8] = b"partition-move-v1:";
-pub(super) use privchat_msg::log_context::{DATA, epoch};
 type Route = (usize, i64);
 pub(super) type Routes = Vec<RwLock<Option<Route>>>;
-
-#[derive(serde::Serialize, Deserialize, Debug)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Plan {
-    partition: usize,
-    from: usize,
-    to: usize,
-    epoch: i64,
-}
-impl Plan {
-    pub(super) fn validate_source(&self, c: &Config) -> Result<()> {
-        self.validate(c.groups)?;
-        ensure!(self.from == c.group, "misrouted partition handoff");
-        Ok(())
-    }
-    fn validate(&self, groups: usize) -> Result<()> {
-        ensure!(
-            self.partition < 4096
-                && self.from < groups
-                && self.to < groups
-                && self.from != self.to
-                && (0..i64::MAX).contains(&self.epoch),
-            "invalid partition handoff"
-        );
-        Ok(())
-    }
-}
 
 pub(super) fn partition(image: &regional::Image) -> Result<usize> {
     let ch = match image {
@@ -66,26 +40,12 @@ pub(super) fn projection_write(
     ctx: &[u8],
     image: &regional::Image,
 ) -> Result<RouteWrite> {
-    if let Some(data) = ctx.strip_prefix(MOVE) {
-        let plan: Plan = serde_json::from_slice(data)?;
-        plan.validate(c.groups)?;
-        ensure!(
-            plan.from == c.group && matches!(image, regional::Image::Rejected),
-            "misplaced handoff"
-        );
-        Ok(RouteWrite::Move {
-            partition: plan.partition,
-            to: plan.to,
-            epoch: plan.epoch,
-        })
-    } else if c.groups > 1 && !matches!(image, regional::Image::Rejected) {
-        Ok(RouteWrite::Check {
-            partition: partition(image)?,
-            epoch: epoch(ctx)?,
-        })
-    } else {
-        Ok(RouteWrite::None)
-    }
+    let key = match image {
+        regional::Image::Rejected => None,
+        _ if c.groups == 1 => Some(0),
+        _ => Some(partition(image)?),
+    };
+    privchat_msg::routing::projection_write(c, ctx, key)
 }
 
 const ROUTE_WAIT: Duration = Duration::from_secs(2);
@@ -381,11 +341,11 @@ impl Client {
         drop(lock);
         Ok((group, index))
     }
-    pub(super) async fn load(&self, pool: &ProjectionStore) -> Result<()> {
+    pub(super) async fn load(&self, pool: &impl RouteDirectory) -> Result<()> {
         if self.persisted.len() == 1 {
             return Ok(());
         }
-        let rows = pool.directory(self.persisted.len()).await?;
+        let rows = privchat_msg::routing::load(pool, self.persisted.len()).await?;
         ensure!(rows.len() == self.routes.len(), "incomplete directory");
         for (route, owner) in self.routes.iter().zip(rows) {
             *route.write().await = Some(owner);

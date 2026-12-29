@@ -41,6 +41,24 @@ impl Reader {
     }
 }
 
+impl super::projector::Journal for Reader {
+    fn open(path: &Path) -> Result<Self> {
+        view(path)
+    }
+    fn applied(&self, index: u64) -> Result<Vec<u8>> {
+        let pinned = self.read().unwrap().log.pin(index)?;
+        pinned.read()
+    }
+    fn entry(&self, index: u64) -> Result<Entry> {
+        self.read().unwrap().log.entry(index)
+    }
+    fn term(&self, index: u64, floor: u64) -> Result<u64> {
+        let state = self.read().unwrap();
+        ensure!(state.log.floor() == floor, "checkpoint position changed");
+        state.log.term(index)
+    }
+}
+
 pub fn view(path: &Path) -> Result<Reader> {
     OPEN.lock()
         .unwrap()
