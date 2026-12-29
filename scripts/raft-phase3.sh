@@ -93,7 +93,7 @@ step() {
 }
 
 case "${1:-}" in
-    preflight)
+    preflight|build)
         if [[ -e target/$profile || -e ../privchat-sdk/target/$profile ]]; then
             echo "choose an unused build directory" >&2
             exit 2
@@ -109,25 +109,42 @@ case "${1:-}" in
             cmp "$dir/$repo.sources" "$dir/$repo.after"
         done
         binary_hashes >"$dir/builds.sha256"
-        step frozen python3 scripts/raft_frozen_ingress.py --raft-release
-        step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
-        step native python3 scripts/raft_native_ingress.py --raft-release
-        step faults python3 scripts/raft_fault_release.py "$profile" "$dir/faults"
-        step recovery python3 scripts/raft_recovery_release.py "$profile" "$dir/recovery"
-        base=(bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2)
-        step archive "${base[@]}" --acceptance migrate --archive-restore
-        step migrate "${base[@]}" --acceptance migrate --routed-ingress
-        step capacity python3 scripts/raft_capacity_release.py "$profile" "$dir/capacity"
-        step pool "${base[@]}" --reconnect-gates 16 --pool-cut --routed-ingress
-        step smoke python3 scripts/raft_soak_release.py "$profile" "$dir/smoke" --smoke
-        step routed-smoke python3 scripts/raft_routed_soak.py "$profile" "$dir/routed-smoke" --smoke
-        echo passed | tee -a "$dir/acceptance.status"
+        check_inputs
+        touch "$dir/build.ready"
+        if [[ $1 == build ]]; then exit 0; fi
+        ;;
+    run-built)
+        [[ $# == 2 && -f "$dir/build.ready" && $(cat "$dir/profile") == "$profile" ]] || exit 2
         ;;
     verify-inputs)
         check_inputs
+        exit 0
         ;;
     *)
-        echo "usage: $0 preflight [phase3-YYYYMMDDhhmmss] | verify-inputs phase3-YYYYMMDDhhmmss" >&2
+        echo "usage: $0 preflight|build [phase3-YYYYMMDDhhmmss] | run-built|verify-inputs phase3-YYYYMMDDhhmmss" >&2
         exit 2
         ;;
 esac
+
+# Claim before touching any logs. A second runner or failed test cannot
+# reuse this profile. Recheck the four source trees after any build pause.
+[[ ! -e "$dir/acceptance.status" ]]
+mkdir "$dir/preflight.started"
+check_inputs
+snapshot_sources start
+for repo in privchat privchat-sdk msgtrans privchat-protocol; do
+    cmp "$dir/$repo.sources" "$dir/$repo.start"
+done
+step frozen python3 scripts/raft_frozen_ingress.py --raft-release
+step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
+step native python3 scripts/raft_native_ingress.py --raft-release
+step faults python3 scripts/raft_fault_release.py "$profile" "$dir/faults"
+step recovery python3 scripts/raft_recovery_release.py "$profile" "$dir/recovery"
+base=(bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2)
+step archive "${base[@]}" --acceptance migrate --archive-restore
+step migrate "${base[@]}" --acceptance migrate --routed-ingress
+step capacity python3 scripts/raft_capacity_release.py "$profile" "$dir/capacity"
+step pool "${base[@]}" --reconnect-gates 16 --pool-cut --routed-ingress
+step smoke python3 scripts/raft_soak_release.py "$profile" "$dir/smoke" --smoke
+step routed-smoke python3 scripts/raft_routed_soak.py "$profile" "$dir/routed-smoke" --smoke
+echo passed | tee -a "$dir/acceptance.status"

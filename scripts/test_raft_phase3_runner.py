@@ -97,6 +97,31 @@ class Phase3Runner(unittest.TestCase):
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)
         self.assertNotEqual(self.invoke("preflight").returncode, 0)
 
+    def test_build_releases_resources_before_one_shot_run(self):
+        self.assertEqual(self.invoke("build").returncode, 0)
+        self.check_cleanup()
+        self.assertFalse((self.out/"acceptance.status").exists())
+        result = self.invoke("run-built")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.invoke("run-built").returncode, 1)
+        self.assertEqual((self.out/"acceptance.status").read_text().splitlines().count("passed"), 1)
+        self.check_cleanup()
+
+    def test_reject_source_change_during_pause(self):
+        self.assertEqual(self.invoke("build").returncode, 0)
+        (self.repo.parent/"msgtrans/source.rs").write_text("changed")
+        self.assertNotEqual(self.invoke("run-built").returncode, 0)
+        self.assertFalse((self.out/"acceptance.status").exists())
+
+    def test_run_built_requires_success_and_preserves_failures(self):
+        self.assertNotEqual(self.invoke("run-built").returncode, 0)
+        self.assertEqual(self.invoke("build").returncode, 0)
+        self.env["FAIL"] = "exit"
+        self.assertEqual(self.invoke("run-built").returncode, 5)
+        self.env.pop("FAIL")
+        self.assertNotEqual(self.invoke("run-built").returncode, 0)
+        self.assertEqual((self.out/"acceptance.status").read_text().splitlines()[-1], "faults")
+
     def test_cleanup_failure_stops_before_preflight(self):
         self.env["FAIL"] = "cleanup"
         self.assertNotEqual(self.invoke("preflight").returncode, 0)
