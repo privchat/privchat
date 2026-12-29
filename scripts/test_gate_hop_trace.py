@@ -96,6 +96,15 @@ class HopTrace(unittest.TestCase):
                     ("overlapping_responses", 2)]))
         a = completion_sample(self.root)
         b = completion_sample(self.root)
+        single = {key: value for key, value in a.items() if key[1] == 0}
+        self.assertEqual(completion_delta(single, single, group_count=1), (0, 0))
+        with self.assertRaises(ValueError):
+            completion_delta(single, single, group_count=4)
+        with self.assertRaises(ValueError):
+            completion_delta(a, b, group_count=1)
+        partial = dict(list(single.items())[:2])
+        with self.assertRaises(ValueError):
+            completion_delta(partial, partial, group_count=1)
         counts = b["1.prom", 3]
         counts["previous_tail_completions"] += 1
         with self.assertRaises(ValueError):

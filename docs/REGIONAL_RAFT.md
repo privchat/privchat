@@ -998,7 +998,7 @@ Raft Msg 的常规 stdout 日志交给一个独立线程，保留原过滤规则
 
 SDK 仅在启用 `PRIVCHAT_RPC_TIMING` 且首次记录前台 head 或 submit 时，为该 actor 启动一个 stderr 写线程。每个队列最多容纳 256 条计时记录，满时阻塞，正常销毁时关闭发送端并等待排空。采样仍在返回调用结果前完成，关闭计时时不创建队列或线程。强制终止进程可能丢失尾部记录。
 
-执行 `python3 scripts/raft_hop_burst.py` 可在标准四组突发场景内增加 Gate 分段，构建选择仍用 `PRIVCHAT_CAPACITY_BUILD`。独立诊断入口仅在本次测试的 Gate 子进程设置 `PRIVCHAT_GATE_TIMING=1`。Gate 为已绑定会话的每个双向请求新建随机 UUID，按 PCFH v1 的可选字段 0A 传递 16 字节。不会采用客户端提供的追踪值。追踪字段不参与身份比较，也不写入数据库或回传给客户端。关闭时保持原有报文。Msg 只在启用本轮提交追踪并取得提交回执时输出关联行。
+使用 `python3 scripts/raft_hop_burst.py --groups 1` 或 `python3 scripts/raft_hop_burst.py --groups 4` 可在单组或四组突发场景内增加 Gate 分段。默认四组，四个发送端须覆盖四个不同分组。单组仍使用四个发送端，所有路由指向同一组。两种场景都要求三票样本覆盖所有分组，保持相同的 12 秒门槛。独立诊断不替代六轮容量验收。构建选择仍用 `PRIVCHAT_CAPACITY_BUILD`。独立诊断入口仅在本次测试的 Gate 子进程设置 `PRIVCHAT_GATE_TIMING=1`。Gate 为已绑定会话的每个双向请求新建随机 UUID，按 PCFH v1 的可选字段 0A 传递 16 字节。不会采用客户端提供的追踪值。追踪字段不参与身份比较，也不写入数据库或回传给客户端。关闭时保持原有报文。Msg 只在启用本轮提交追踪并取得提交回执时输出关联行。
 
 每行 `sender_us` 汇总一个发送端按顺序执行的 100 次调用。0 号接收链路被暂停，12 秒门槛由 1–3 号实际发布的 ACK 文件判定。`calls` 不包含开始信号、循环间隙和发布文件的时间。各分段互斥，`sdk_queue` 包含查 PTS 和提交两次排队，`head_rpc` 包含查 PTS 的完整执行，`transport` 仅含提交时客户端至 Gate、Gate 至 Msg 的往返余量。`positive_write_quorum_samples` 为锁内多数派读取计时大于零的条数，零微秒不能证明已复用。实际复用次数看投票节点的计数器差值。
 

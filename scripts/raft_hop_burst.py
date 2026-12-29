@@ -1,8 +1,8 @@
-"""Trace the standard four-group burst without changing its workload or thresholds."""
+"""Trace the standard single-group or four-group burst without changing its workload or thresholds."""
+import argparse
 import os
 from pathlib import Path
 import runpy
-import subprocess
 import sys
 from unittest.mock import patch
 
@@ -11,15 +11,11 @@ from gate_hop_trace import join, tail_breakdown, sender_budget, completion_sampl
 
 
 def main():
-    if not __debug__ or len(sys.argv) != 1:
-        raise SystemExit("usage: python3 scripts/raft_hop_burst.py")
-    # The ordinary fixture deliberately passes a minimal environment. Add
-    # timing only to Gate children of this one isolated diagnostic run.
-    class TimedChild(subprocess.Popen):
-        def __init__(self, args, *a, **kw):
-            if isinstance(args, (list, tuple)) and Path(args[0]).name == "privchat-gate":
-                kw["env"] = {**kw["env"], "PRIVCHAT_GATE_TIMING": "1"}
-            super().__init__(args, *a, **kw)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--groups", type=int, choices=(1, 4), default=4)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("requires Python assertions")
 
     snapshots = []
     journal_samples = acceptance.Acceptance.journal_samples
@@ -29,7 +25,7 @@ def main():
         snapshots.append(completion_sample(fixture.tmp / "metrics"))
         # Keep the observation even if the unchanged capacity gate later fails.
         if len(snapshots) == 2:
-            counts = completion_delta(*snapshots)
+            counts = completion_delta(*snapshots, group_count=args.groups)
             if counts is not None:
                 print("journal previous_tail_frames", counts[0], "all_overlapping_completions", counts[1])
         return result
@@ -61,10 +57,11 @@ def main():
         return rows
 
     script = Path(__file__).resolve().with_name("gate_msg_e2e.py")
-    argv = [str(script), "multi", "--raft-release", "--raft-groups", "4",
-            "--spread-burst", "--acceptance", "burst"]
+    argv = [str(script), "multi", "--raft-release", "--raft-groups", str(args.groups),
+            "--acceptance", "burst", "--verify-gate-traces"]
+    if args.groups == 4:
+        argv.append("--spread-burst")
     with patch.object(sys, "argv", argv), patch.dict(os.environ, PRIVCHAT_BURST_TRACE="1"), \
-            patch.object(subprocess, "Popen", TimedChild), \
             patch.object(acceptance.Acceptance, "journal_samples", sample), \
             patch.object(acceptance, "correlated_burst", report):
         try:

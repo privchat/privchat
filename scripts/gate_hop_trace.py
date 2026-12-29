@@ -143,15 +143,15 @@ def completion_sample(directory):
     return sample
 
 
-def completion_delta(before, after):
+def completion_delta(before, after, *, group_count=4):
     # Older builds don't publish the previous-round subset. Never report
     # missing samples as zero hits or compare different voter populations.
     key = "previous_tail_completions"
     if not any(key in counts for snap in (before, after) for counts in snap.values()):
         return None
-    groups = {(name, g) for name, _ in before for g in range(4)}
-    if len(groups) != 12 or before.keys() != groups or after.keys() != groups:
-        raise ValueError("incomplete four-group voter samples")
+    groups = {(name, g) for name, _ in before for g in range(group_count)}
+    if group_count not in (1, 4) or len(groups) != 3 * group_count or before.keys() != groups or after.keys() != groups:
+        raise ValueError("incomplete voter or group samples")
     previous = overlap = 0
     for group in groups:
         a, b = before[group], after[group]
