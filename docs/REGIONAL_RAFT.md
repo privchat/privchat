@@ -1056,3 +1056,20 @@ python3 scripts/raft_prefix_audit.py "$fixture/archive" 100 \
 ```
 
 工具按归档证书逆向查找前驱，校验归档摘要、记录范围和任期，再按索引逐条比较原始 Entry 的 SHA-256。同一裁剪位置的快照证书必须完全一致；不同裁剪位置则分别验证归档链。输出各票裁剪位置和共同前缀的摘要。缺段、截断或内容不一致时失败。只用于有限规模的测试数据，内存随条目数增加。调用者必须先确认各路径属于同一集群同一组。此检查不校验快照中的完整成员配置、业务表或投递状态，不能替代原有验收。禁止修改现场或为让摘要一致而手工裁剪 WAL。
+
+## S0 原生发送基线
+
+在仓库根目录使用独立的临时 PostgreSQL、Redis 和回环 TCP。设置已编译服务端的 PRIVCHAT_CAPACITY_BUILD，编译发送器后分别运行以下命令。驱动不加载 SDK。
+
+```bash
+cargo build --locked --release --example native_load
+sender="$PWD/target/release/examples/native_load"
+args=(--capacity group --groups 2 --group-rounds 1 --native-sender "$sender")
+python3 scripts/gate_msg_e2e.py monolith "${args[@]}"
+python3 scripts/gate_msg_e2e.py multi "${args[@]}"
+for voters in 3 5; do
+  python3 scripts/gate_msg_e2e.py multi --raft-release --raft-groups 2 --raft-voters "$voters" "${args[@]}"
+done
+```
+
+每个发送进程经 msgtrans 注册、认证、创建独立群，再等待共同起跑信号。每组每轮顺序发送 100 条消息。延迟从发出编码后的 SendMessageRequest 到收到响应字节，包含接入及服务端处理。吞吐从共同起跑到全部客户端退出，含客户端收尾，不含建群与事后对账。每个 ACK 核对序号、消息 ID、连续 PTS，并与 PostgreSQL 的消息、Commit 和投递队列逐行比对。Raft 还核对各票日志。该用例不测收件人送达、热点群、独立 Msg 内核或饱和容量。

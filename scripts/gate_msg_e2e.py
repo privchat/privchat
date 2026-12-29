@@ -22,6 +22,7 @@ parser.add_argument("--acceptance", choices=["load", "crash", "gate", "stall", "
 parser.add_argument("--capacity", choices=["connections","link","group","soak"])
 parser.add_argument("--groups", type=int, default=1, choices=range(1,9))
 parser.add_argument("--group-rounds",type=int,help="consecutive batches of 100 messages per group (default 10)")
+parser.add_argument("--native-sender",type=Path,help="loopback native_load executable for --capacity group")
 parser.add_argument("--accounts-binary",type=Path,help="local SDK accounts executable for group and soak comparisons")
 parser.add_argument("--seconds", type=int, default=86400)
 parser.add_argument("--single-seed", action="store_true", help="bootstrap Gates only from the initial Raft coordinator")
@@ -120,6 +121,8 @@ if args.raft and args.capacity and (not args.raft_release or args.replace_voter 
     parser.error("Raft capacity requires an isolated --raft-release run")
 if args.group_rounds is not None and (args.capacity!="group" or args.group_rounds < 1):
     parser.error("--group-rounds requires --capacity group and a positive batch count")
+if args.native_sender and (args.capacity != "group" or args.accounts_binary or args.groups < 2):
+    parser.error("--native-sender requires --capacity group and at least two senders")
 if args.accounts_binary and args.capacity not in ("group","soak"):
     parser.error("--accounts-binary requires --capacity group or soak")
 if args.groups > 1 and args.capacity != "group":
@@ -133,6 +136,8 @@ if args.capacity:
         raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, stop_capacity)
     from gate_capacity import Capacity, Link
+    if args.native_sender:
+        from native_load import NativeCapacity as Capacity
     link = None
 if args.spread_burst and (args.raft_groups != 4 or args.acceptance not in ("burst","migrate")):
     parser.error("--spread-burst requires four groups and burst or migrate")
@@ -189,6 +194,8 @@ if (args.capacity or args.raft_release or (args.acceptance=="burst" and not args
     print("isolated",build,"release",flush=True)
 binary = root / "target" / profile
 sdk = root.parent / "privchat-sdk/target" / profile / "examples/accounts"
+if args.native_sender:
+    sdk = args.native_sender.resolve(strict=True)
 if args.accounts_binary:
     sdk=args.accounts_binary.resolve(strict=True)
     print("SDK accounts SHA256",hashlib.sha256(sdk.read_bytes()).hexdigest(),flush=True)

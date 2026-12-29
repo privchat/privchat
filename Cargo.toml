@@ -146,6 +146,10 @@ privchat-protocol = { path = "../privchat-protocol" }
 tempfile = "3"
 
 [[example]]
+name = "native_load"
+path = "examples/native_load.rs"
+
+[[example]]
 name = "raft_native_probe"
 path = "examples/raft_native_probe.rs"
 
