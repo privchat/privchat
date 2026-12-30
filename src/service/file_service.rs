@@ -1024,6 +1024,26 @@ impl FileService {
             .ok_or_else(|| ServerError::Internal(format!("未找到存储源 id={source_id} 的 Operator")))
     }
 
+    /// Both token RPCs use the configured issuer. An unavailable issuer must
+    /// never be interpreted as a miss or retried against a local database.
+    pub async fn attachment_exists(&self, sha256: &str) -> Result<bool> {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(sha256, &mut digest)
+            .map_err(|_| ServerError::Validation("Invalid attachment digest".into()))?;
+        if let Some(owner) = self.remote_file_issuer() {
+            let request = privchat_internal::directory_link::issuance::Request::Exists(digest);
+            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+            return match owner.issue_file(request, trace).await {
+                Ok(0) => Ok(false),
+                Ok(1) => Ok(true),
+                _ => Err(ServerError::ServiceUnavailable("File issuance unavailable".into())),
+            };
+        }
+        privchat_logic::file_upload::object_exists(self.file_upload_repo.pool(), digest)
+            .await
+            .map_err(|e| ServerError::Database(e.to_string()))
+    }
+
     /// 秒传预检：这份**明文**在不在。
     ///
     /// 🔴 判重键是明文摘要，不是密文摘要——每块都有独立的随机 nonce，同一份明文由

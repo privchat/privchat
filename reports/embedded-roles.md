@@ -17,12 +17,26 @@ starting a separate test issuer with a distinct identity. Once that
 issuer finishes three publication and claim checks and exits, the frozen
 SDK `chunked` example authenticates through Gate, requests a new upload
 via Msg, checks partial progress, finishes the upload, verifies the
-digest via `file/get_url` and checks deduplication. The audit matches the
+digest via `file/get_url` and checks deduplication. It also probes
+`file/request_upload_token` with the uppercase digest before and after
+publication. Both token APIs use the same Logic existence check.
+With remote grants enabled, loss of the issuer returns a service error
+even when the object is available in the local database. During the SDK
+upload, the fixture requires four existence queries on the Logic writer
+connection. PostgreSQL bind parameter logging is disabled.
+
+The audit matches the
 returned file ID to a fourth sealed Logic grant and its callback hash.
 The example maps two reserved `.invalid` URLs to loopback File listeners
 only when `PRIVCHAT_TEST_FILE_PORTS` is set. This test does not exercise
-public TLS termination or byte downloads. Msg still uses PostgreSQL
-directly. The following checks remain open.
+public TLS termination or byte downloads.
+
+For ordinary media sends, the handler checks typed references before
+commit. Logic checks ownership and previous binding in the conditional
+update inside the message transaction, including thumbnail references.
+The transaction still runs in the application process for messages with
+attachments. Those messages do not yet use the Raft proposal path.
+Msg still uses PostgreSQL directly. The following checks remain open.
 
 - [ ] Run multi-Gate, single Msg, single Logic and multiple File processes.
   Exercise login, permissions, business APIs, background jobs, upload,

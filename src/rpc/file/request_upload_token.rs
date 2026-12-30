@@ -129,10 +129,9 @@ pub async fn request_upload_token(
         //（放在这里的话，将来多一条签发入口就会漏）。这里的 `normalized` 只用于查库。
         already_exists = services
             .file_service
-            .find_object_by_plaintext_sha256(&normalized)
+            .attachment_exists(&normalized)
             .await
-            .map_err(|e| RpcError::internal(e.to_string()))?
-            .is_some();
+            .map_err(RpcError::from)?;
     }
 
     let now_secs = std::time::SystemTime::now()

@@ -363,7 +363,7 @@ with ExitStack() as stack:
         env["PGPASSWORD"] = password
     run("initdb","-U","fixture","-D","pg",*auth,"--locale=C","-E","UTF8")
     pg_logging = []
-    if args.remote_projection and args.acceptance == "crash":
+    if single_directory or (args.remote_projection and args.acceptance == "crash"):
         pg_logging.extend(["-c", "log_line_prefix=%a ", "-c", "log_parameter_max_length=0",
                        "-c", "log_parameter_max_length_on_error=0", "-c", "lc_messages=C"])
     def pg_command(data_dir, listen_port):
@@ -600,8 +600,11 @@ with ExitStack() as stack:
                                  PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
                                  PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
             if file_ports:
+                writer_url = db["DATABASE_URL"] + "?application_name=logic-publication"
+                if single_directory:
+                    writer_url += "&options=-c%20log_statement%3Dall"
                 logic_env.update(PRIVCHAT_PUBLICATION_DATABASE_URL=db["DATABASE_URL"],
-                                 PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-publication")
+                                 PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=writer_url)
             if split_soak:
                 from directory_fixture import SoakHA
                 ha = SoakHA(sql, direct)
@@ -1956,8 +1959,14 @@ with ExitStack() as stack:
         for part in range(3):
             uploads.advance(part)
         # The test issuer has exited. Only Msg can open this new session.
-        from phase3_upload import sdk_upload
+        from phase3_upload import sdk_upload, verify_issuer_queries
+        pg_log = tmp/"postgres.log"
+        offset = pg_log.stat().st_size
         sdk_upload(tmp, sdk.with_name("chunked"), {**env, **sdk_env}, file_ports, sql)
+        with pg_log.open("rb") as log:
+            log.seek(offset)
+            verify_issuer_queries(log.read().decode(errors="replace").splitlines())
+        print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
         print("PASS standalone discovery and two File publications", flush=True)

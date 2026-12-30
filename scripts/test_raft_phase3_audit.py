@@ -16,7 +16,9 @@ class FileEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",
+            "PASS whole upload preflight miss and hit",
             "PASS SDK chunked upload resume metadata and dedup through Msg",
+            "PASS Logic executed four SDK existence checks",
             "PASS standalone discovery and two File publications",
             "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
         ]

@@ -56,6 +56,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
         while uploads.len() < if stage == 1 { 3 } else { 2 } {
             let index = uploads.len();
             let (plain, sealed) = attachment(UNIT * 3, 71 + index as u8);
+            ensure!(!service.attachment_exists(&sha256_hex(&plain)).await?);
             let uid = 9971040 + index as u64;
             let issue = || {
                 issue_chunked_upload_token(
@@ -204,6 +205,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 )
                     .bind(*uid as i64).bind(*id as i64).bind(digest).fetch_one(pool.as_ref()).await?;
                 ensure!(rows == 1);
+                ensure!(service.attachment_exists(digest).await?);
                 let response = authorized_download(service, &config, *uid, *id)
                     .await.map_err(|_| anyhow::anyhow!("owner download failed"))?;
                 let origin = ["https://one.invalid/files/", "https://two.invalid/files/"][*owner];
@@ -213,6 +215,20 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 // Temporarily reference the original from an existing SDK message.
                 // Do not mutate its contents, PTS, delivery state or membership.
                 if stage == 2 && index == 0 {
+                    // A known local hit cannot mask the loss of the configured issuer.
+                    let disconnected = super::rig(pool.clone()).await;
+                    let files = &disconnected.state.file_service;
+                    ensure!(files.attachment_exists(digest).await?);
+                    let mut offline: privchat_internal::file_open::Config =
+                        serde_json::from_slice(&fs::read("issuer.json")?)?;
+                    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+                    offline.directory.seeds = vec![silent.local_addr()?];
+                    files.configure_proxy_owner(offline)?;
+                    ensure!(matches!(
+                        files.attachment_exists(digest).await,
+                        Err(privchat::ServerError::ServiceUnavailable(_))
+                    ));
+
                     let (mid, member): (i64, i64) = sqlx::query_as(
                         "SELECT m.message_id,m.sender_id FROM privchat_messages m
                          JOIN privchat_channels c USING(channel_id)

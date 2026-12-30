@@ -382,16 +382,22 @@ async fn attachment_file_and_thumbnail_bind_to_message() {
         .await
         .expect("insert thumb pending");
 
-    // 1) + 2) update_business 绑定主文件 + 缩略图到 message_id。
-    let bound_main = file_repo
-        .update_business(FILE_BIND_MAIN, "message", &MESSAGE_ID.to_string())
-        .await
-        .expect("bind main");
-    let bound_thumb = file_repo
-        .update_business(FILE_BIND_THUMB, "message", &MESSAGE_ID.to_string())
-        .await
-        .expect("bind thumb");
-    assert!(bound_main && bound_thumb, "both binds affected a row");
+    use privchat_logic::file_upload::bind_message;
+    let mut tx = pool.begin().await.unwrap();
+    for fid in [FILE_BIND_MAIN as i64, FILE_BIND_THUMB as i64] {
+        assert!(!bind_message(&mut tx, fid, STRANGER_UID, MESSAGE_ID).await.unwrap());
+        assert!(bind_message(&mut tx, fid, UPLOADER_UID, MESSAGE_ID).await.unwrap());
+        assert!(bind_message(&mut tx, fid, UPLOADER_UID, MESSAGE_ID).await.unwrap());
+        assert!(!bind_message(&mut tx, fid, UPLOADER_UID, MESSAGE_ID_2).await.unwrap());
+    }
+    tx.rollback().await.unwrap();
+
+    // A failed message transaction must leave both handles available.
+    let mut tx = pool.begin().await.unwrap();
+    for fid in [FILE_BIND_MAIN as i64, FILE_BIND_THUMB as i64] {
+        assert!(bind_message(&mut tx, fid, UPLOADER_UID, MESSAGE_ID_2).await.unwrap());
+    }
+    tx.commit().await.unwrap();
 
     for fid in [FILE_BIND_MAIN, FILE_BIND_THUMB] {
         let meta = file_repo
@@ -406,7 +412,7 @@ async fn attachment_file_and_thumbnail_bind_to_message() {
         );
         assert_eq!(
             meta.business_id.as_deref(),
-            Some(MESSAGE_ID.to_string().as_str()),
+            Some(MESSAGE_ID_2.to_string().as_str()),
             "file {fid} business_id == message_id"
         );
     }

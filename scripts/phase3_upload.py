@@ -6,6 +6,15 @@ import re
 import subprocess
 
 
+def verify_issuer_queries(lines):
+    # Two APIs, each probed before and after publication. Only count completed
+    # SDK windows on the independent Logic writer, never the local Msg pool.
+    query = "SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)"
+    count = sum(line.startswith("logic-publication ") and query in line for line in lines)
+    if count != 4:
+        raise RuntimeError(f"expected four Logic attachment lookups, observed {count}")
+
+
 def sdk_upload(tmp, binary, env, file_ports, sql):
     ports = [file_ports[name] for name in ("file-1", "file-2")]
     result = subprocess.run([binary], cwd=tmp, timeout=120, text=True, errors="replace",
@@ -14,7 +23,8 @@ def sdk_upload(tmp, binary, env, file_ports, sql):
     # Do not persist SDK logs or HTTP errors containing upload credentials.
     ids = re.findall(r"^PASS chunked upload resume metadata and dedup file_id=([1-9][0-9]{0,18})$",
                      result.stdout, re.MULTILINE)
-    if result.returncode or len(ids) != 1:
+    whole = "PASS whole upload preflight miss and hit"
+    if result.returncode or len(ids) != 1 or result.stdout.splitlines().count(whole) != 1:
         stages = re.findall(r"^([1-6])\)", result.stdout, re.MULTILINE)
         raise RuntimeError(f"SDK File upload failed at stage {stages[-1:]}, exit={result.returncode}")
     rows = sql(f"""
@@ -26,6 +36,7 @@ def sdk_upload(tmp, binary, env, file_ports, sql):
         WHERE g.cluster='fixture'""")
     if rows != "4|1" or sql("SELECT last_value FROM fixture_grant_attempt") != "5":
         raise RuntimeError("SDK upload did not seal exactly one new Logic grant")
+    print(whole, flush=True)
     print("PASS SDK chunked upload resume metadata and dedup through Msg", flush=True)
 
 

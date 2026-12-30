@@ -815,7 +815,6 @@ impl ChatServer {
         // 创建 SendMessageHandler（需要 FileService、ChannelService 和 MessageRouter）
         let mut send_handler_inner = SendMessageHandler::new(
             message_history_service.clone(),
-            file_service.clone(),
             channel_service.clone(),
             blacklist_service.clone(),
             pts_generator.clone(),

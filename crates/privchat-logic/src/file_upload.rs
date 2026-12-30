@@ -24,6 +24,16 @@ use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, PlacementError>;
 
+/// Preflight needs only existence, never the first uploader's object metadata.
+pub async fn object_exists(pool: &PgPool, digest: [u8; 32]) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)",
+    )
+    .bind(hex::encode(digest))
+    .fetch_one(pool)
+    .await
+}
+
 /// Completed private uploads bind their original bearer digest to the uploader.
 /// Legacy rows retain owner-only replay. Claims always use the claim path.
 pub async fn matches_callback(

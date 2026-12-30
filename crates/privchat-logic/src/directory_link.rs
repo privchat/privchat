@@ -78,9 +78,7 @@ impl PublicationService {
         d.require_issuer(who, token).await?;
         let value: i64 = match request {
             Command::Exists(hash) => {
-                let hit:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)")
-                    .bind(hex::encode(hash)).fetch_one(pool).await?;
-                i64::from(hit)
+                i64::from(crate::file_upload::object_exists(pool, hash).await?)
             }
             Command::Allocate => {
                 sqlx::query_scalar("SELECT nextval('public.privchat_file_uploads_id_seq')")

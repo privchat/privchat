@@ -154,23 +154,11 @@ pub async fn issue_chunked_upload_token(
         ))
     };
     if !request.force_upload {
-        let hit = if let Some(owner) = issuer {
-            let mut digest = [0; 32];
-            hex::decode_to_slice(&sha256, &mut digest)
-                .map_err(|_| RpcError::validation("Invalid plaintext digest"))?;
-            owner
-                .issue_file(Issue::Exists(digest), trace)
-                .await
-                .map_err(unavailable)?
-                == 1
-        } else {
-            services
-                .file_service
-                .find_object_by_plaintext_sha256(&sha256)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-                .is_some()
-        };
+        let hit = services
+            .file_service
+            .attachment_exists(&sha256)
+            .await
+            .map_err(RpcError::from)?;
         if hit {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

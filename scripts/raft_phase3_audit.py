@@ -108,7 +108,9 @@ def verify_standalone(lines, profile):
     ]
     if (lines[:1] != [f"isolated {profile} release"]
             or [line for line in lines if line == lease or line.startswith("remote File owners")] != checkpoints
-            or lines[-3:] != ["PASS SDK chunked upload resume metadata and dedup through Msg",
+            or lines[-5:] != ["PASS whole upload preflight miss and hit",
+                              "PASS SDK chunked upload resume metadata and dedup through Msg",
+                              "PASS Logic executed four SDK existence checks",
                               "PASS standalone discovery and two File publications",
                               "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):
         raise ValueError("incomplete standalone discovery or publication evidence")

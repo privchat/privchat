@@ -71,8 +71,6 @@ pub struct SendMessageHandler {
     // channel_service 已合并到 channel_service
     /// 消息历史服务
     message_history_service: Arc<MessageHistoryService>,
-    /// 文件服务（用于验证 file_id）
-    file_service: Arc<crate::service::FileService>,
     /// 会话服务（用于更新会话列表）
     channel_service: Arc<crate::service::ChannelService>,
     /// 黑名单服务（用于拦截被拉黑用户的消息）
@@ -137,7 +135,6 @@ impl SendMessageHandler {
     pub fn new(
         // channel_service 已合并到 channel_service
         message_history_service: Arc<MessageHistoryService>,
-        file_service: Arc<crate::service::FileService>,
         channel_service: Arc<crate::service::ChannelService>,
         blacklist_service: Arc<crate::service::BlacklistService>,
         pts_generator: Arc<PtsGenerator>,
@@ -152,7 +149,6 @@ impl SendMessageHandler {
         Self {
             // channel_service 已合并到 channel_service
             message_history_service,
-            file_service,
             channel_service,
             blacklist_service,
             pts_generator,
@@ -1046,7 +1042,7 @@ impl MessageHandler for SendMessageHandler {
 
         // 4.6. 验证消息类型和 metadata（特别是 file_id）
         if let Err(e) = self
-            .validate_message_metadata(content_message_type, &metadata, from_uid)
+            .validate_message_metadata(content_message_type, &metadata)
             .await
         {
             warn!("❌ SendMessageHandler: 消息验证失败: {}", e);
@@ -1751,7 +1747,6 @@ impl SendMessageHandler {
         &self,
         message_type: privchat_protocol::ContentMessageType,
         metadata_json: &Option<String>,
-        sender_id: u64,
     ) -> crate::Result<()> {
         let metadata_json = match metadata_json {
             Some(m) => m,
@@ -1781,8 +1776,7 @@ impl SendMessageHandler {
             | privchat_protocol::ContentMessageType::RedPacket
             | privchat_protocol::ContentMessageType::MoneyTransfer => Ok(()),
             privchat_protocol::ContentMessageType::Image => {
-                self.validate_file_metadata(&metadata, "image", sender_id)
-                    .await?;
+                Self::validate_file_metadata(message_type, &metadata)?;
                 // 图片消息必须带缩略图引用(thumbnail_file_id 或 legacy thumbnail_url)。
                 // 发送端生成失败时应把原图 file 引用为缩略图;接收端气泡只渲染缩略图,
                 // 缺失会落成永久占位。视频允许无缩略图(播放器自取首帧),此约束仅图片。
@@ -1806,16 +1800,13 @@ impl SendMessageHandler {
                 Ok(())
             }
             privchat_protocol::ContentMessageType::Video => {
-                self.validate_file_metadata(&metadata, "video", sender_id)
-                    .await
+                Self::validate_file_metadata(message_type, &metadata)
             }
             privchat_protocol::ContentMessageType::Voice => {
-                self.validate_file_metadata(&metadata, "voice", sender_id)
-                    .await
+                Self::validate_file_metadata(message_type, &metadata)
             }
             privchat_protocol::ContentMessageType::File => {
-                self.validate_file_metadata(&metadata, "file", sender_id)
-                    .await
+                Self::validate_file_metadata(message_type, &metadata)
             }
             privchat_protocol::ContentMessageType::Location => {
                 self.validate_location_metadata(&metadata).await
@@ -1876,79 +1867,23 @@ impl SendMessageHandler {
         ))
     }
 
-    /// 验证文件类型消息的 metadata（image/video/audio/file）
-    async fn validate_file_metadata(
-        &self,
+    // Use the exact typed references that will reach Logic's bind_message.
+    // Its conditional UPDATE checks ownership and previous binding in the
+    // message transaction. A preliminary read cannot authorize that write.
+    fn validate_file_metadata(
+        kind: privchat_protocol::ContentMessageType,
         metadata: &Value,
-        file_type_name: &str,
-        sender_id: u64,
     ) -> crate::Result<()> {
-        // 验证 file_id 字段存在（扁平结构，支持数字或字符串）
-        let file_id = metadata
-            .get("file_id")
-            .and_then(|v| {
-                v.as_u64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-            })
-            .ok_or_else(|| {
-                crate::error::ServerError::Validation(format!(
-                    "{} 消息缺少或无效的 metadata.file_id",
-                    file_type_name
-                ))
-            })?;
-
-        match self.file_service.get_file_metadata(file_id).await {
-            Ok(Some(file_metadata)) => {
-                // 验证文件所有权;非 uploader 时按 get_url 同款授权规则放行转发引用
-                // (ATTACHMENT_ENCRYPTION_SPEC §授权):文件已绑定某条消息且发送者是
-                // 该消息所在会话成员(= 能合法看到这份文件)→ 允许复用 file_id 转发,
-                // 与 Telegram/微信一致(转发复用媒体引用,不重新上传)。
-                if file_metadata.uploader_id != sender_id {
-                    let bound_message_id = file_metadata
-                        .business_id
-                        .as_deref()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|id| *id > 0);
-                    let member_of_message_channel = match bound_message_id {
-                        Some(message_id) => {
-                            match self.message_repository.get_channel_id(message_id).await {
-                                Ok(Some(channel_id)) => self
-                                    .channel_service
-                                    .is_channel_member(channel_id, sender_id)
-                                    .await
-                                    .unwrap_or(false),
-                                _ => false,
-                            }
-                        }
-                        None => false,
-                    };
-                    if !member_of_message_channel {
-                        return Err(crate::error::ServerError::Authorization(format!(
-                            "文件 {} 不属于发送者 {}",
-                            file_id, sender_id
-                        )));
-                    }
-                    info!(
-                        "✅ 文件消息验证通过(转发引用): type={}, file_id={}, uploader={}, sender={}",
-                        file_type_name, file_id, file_metadata.uploader_id, sender_id
-                    );
-                    return Ok(());
-                }
-                info!(
-                    "✅ 文件消息验证通过: type={}, file_id={}, uploader={}",
-                    file_type_name, file_id, file_metadata.uploader_id
-                );
-                Ok(())
-            }
-            Ok(None) => Err(crate::error::ServerError::NotFound(format!(
-                "文件 {} 不存在",
-                file_id
-            ))),
-            Err(e) => {
-                warn!("⚠️ 验证文件 {} 时出错: {}", file_id, e);
-                Err(crate::error::ServerError::Internal(e.to_string()))
-            }
+        let refs = Self::extract_attachment_refs(kind, metadata);
+        if !refs.iter().any(|r| r.role == privchat_protocol::MediaRole::Original)
+            || refs.iter().any(|r| r.file_id == 0 || r.file_id > i64::MAX as u64)
+        {
+            return Err(ServerError::Validation(format!(
+                "{} 消息缺少或无效的附件引用",
+                kind.as_str()
+            )));
         }
+        Ok(())
     }
 
     /// 验证位置消息 metadata
@@ -2236,6 +2171,15 @@ mod attachment_bind_tests {
     use serde_json::json;
 
     use privchat_protocol::ContentMessageType;
+
+    #[test]
+    fn requires_bindable_original_even_when_thumbnail_is_valid() {
+        let check = |meta| SendMessageHandler::validate_file_metadata(ContentMessageType::Image, &meta);
+        assert!(check(json!({"file_id": "321", "thumbnail_file_id": 123})).is_ok());
+        assert!(check(json!({"thumbnail_file_id": 123})).is_err());
+        assert!(check(json!({"file_id": 0, "thumbnail_file_id": 123})).is_err());
+        assert!(check(json!({"file_id": u64::MAX})).is_err());
+    }
 
     // 原图 + 缩略图都要被提取（缩略图同等绑定 → 接收方能授权下载缩略图）
     #[test]

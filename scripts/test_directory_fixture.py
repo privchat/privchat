@@ -7,12 +7,22 @@ from unittest.mock import Mock, patch
 
 
 class SDKUploadEvidence(unittest.TestCase):
+    def test_requires_four_independent_logic_queries(self):
+        from phase3_upload import verify_issuer_queries
+        line = ("logic-publication LOG: execute sqlx_s_2: SELECT EXISTS(SELECT 1 FROM "
+                "public.privchat_attachment_objects WHERE plaintext_sha256=$1)")
+        verify_issuer_queries([line] * 4)
+        for lines in ([line] * 2, [line] * 5, [line] * 3 + [line.replace("logic-publication", "msg")]):
+            with self.assertRaises(RuntimeError):
+                verify_issuer_queries(lines)
+
     @patch("phase3_upload.subprocess.run")
     def test_requires_fresh_sealed_grant_matching_sdk_and_redacts_output(self, run):
         from phase3_upload import sdk_upload
         ports = {"file-2": 4202, "file-1": 4201}
-        marker = "PASS chunked upload resume metadata and dedup file_id=123"
-        for output, rows in [(marker, "4|0"), (marker, "5|1"), (marker+"x", "4|1"),
+        chunked = "PASS chunked upload resume metadata and dedup file_id=123"
+        marker = "PASS whole upload preflight miss and hit\n" + chunked
+        for output, rows in [(chunked, "4|1"), (marker, "4|0"), (marker, "5|1"), (marker+"x", "4|1"),
                              (marker+"\n"+marker, "4|1"), ("", "4|1")]:
             run.return_value = Mock(returncode=0, stdout="secret\n"+output)
             with self.assertRaises(RuntimeError) as error:
