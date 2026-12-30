@@ -770,17 +770,16 @@ where
         };
         let result = exchange(attempt).await;
         ensure!(current(), "Msg lease changed");
-        if snapshot
-            && !matches!(&result, Ok(data) if data.first() == Some(&1))
+        if (snapshot || matches!(query, Query::Heads(..)))
             && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
                 || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some())
         {
+            let label = if snapshot { "msg_snapshot_failure" } else { "msg_heads_failure" };
             match &result {
-                Err(_) if tokio::time::Instant::now() >= attempt => {
-                    eprintln!("msg_snapshot_failure timeout")
-                }
-                Err(_) => eprintln!("msg_snapshot_failure transport"),
-                Ok(data) if data.first() != Some(&1) => eprintln!("msg_snapshot_failure refused"),
+                _ if tokio::time::Instant::now() >= deadline => eprintln!("{label} deadline"),
+                Err(_) if tokio::time::Instant::now() >= attempt => eprintln!("{label} timeout"),
+                Err(_) => eprintln!("{label} transport"),
+                Ok(data) if data.first() != Some(&1) => eprintln!("{label} refused"),
                 _ => (),
             }
         }
@@ -796,6 +795,7 @@ struct ModerationLink {
     tls: PublicationClient,
     slot: LookupSlot,
     delivery_slot: LookupSlot,
+    heads_slot: LookupSlot,
     delivery: DeliveryBudget,
     permits: tokio::sync::Semaphore,
 }
@@ -805,6 +805,7 @@ impl View {
         self.moderation = Some(Arc::new(ModerationLink {
             tls,
             slot: tokio::sync::Mutex::new((0, None)),
+            heads_slot: tokio::sync::Mutex::new((0, None)),
             delivery_slot: tokio::sync::Mutex::new((0, None)),
             delivery: DeliveryBudget::new(),
             permits: tokio::sync::Semaphore::new(32),
@@ -842,6 +843,10 @@ impl View {
         };
         let connection = if delivery.is_some() {
             &link.delivery_slot
+        } else if matches!(&query, Query::Heads(..)) {
+            // An unrelated plan timeout must not evict the connection used
+            // for difference authorization while the membership guard is held.
+            &link.heads_slot
         } else {
             &link.slot
         };

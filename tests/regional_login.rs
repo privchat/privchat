@@ -130,3 +130,34 @@ async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
     assert!(project(&dst, &journal[1]).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn system_sender_demotion_serializes_with_admission() -> Result<()> {
+    use privchat_logic::identity::system_sender::lock_authorized;
+    let (_db, pool) = fixture("sender_role").await?;
+    let update = "UPDATE privchat_users SET user_type=$1 WHERE user_id=$2";
+    sqlx::query(update).bind(2_i16).bind(USER as i64).execute(&pool).await?;
+
+    let mut admitted = pool.begin().await?;
+    assert!(lock_authorized(&mut admitted, USER).await?);
+    let mut demotion = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout='150ms'").execute(&mut *demotion).await?;
+    let blocked = sqlx::query(update).bind(0_i16).bind(USER as i64)
+        .execute(&mut *demotion).await.unwrap_err();
+    assert_eq!(blocked.as_database_error().unwrap().code().as_deref(), Some("55P03"));
+    demotion.rollback().await?;
+    admitted.commit().await?;
+
+    let mut demotion = pool.begin().await?;
+    sqlx::query(update).bind(0_i16).bind(USER as i64).execute(&mut *demotion).await?;
+    let mut racing = pool.begin().await?;
+    let blocked = lock_authorized(&mut racing, USER).await.unwrap_err();
+    let db = blocked.downcast_ref::<sqlx::Error>().unwrap().as_database_error().unwrap();
+    assert_eq!(db.code().as_deref(), Some("55P03"));
+    racing.rollback().await?;
+    demotion.commit().await?;
+    let mut rejected = pool.begin().await?;
+    assert!(!lock_authorized(&mut rejected, USER).await?);
+    rejected.rollback().await?;
+    Ok(())
+}

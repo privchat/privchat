@@ -385,7 +385,7 @@ def verify_projection_log(lines, *, promotion=False):
                 "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote login notice pending before crash", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
-                "remote receipt session verified", "remote login audit preserved", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
+                "remote receipt session verified", "remote login audit preserved", "remote system sender demotion fenced", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     if promotion:
@@ -402,8 +402,8 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
         raise ValueError("missing replacement delivery")
-    if [line for line in lines if line.startswith(("remote login history", "remote direct lookup", "remote system senders"))] != [
-            "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered"]:
+    if [line for line in lines if line.startswith(("remote login history", "remote direct lookup", "remote system sender"))] != [
+            "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote system sender demotion fenced", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered"]:
         raise ValueError("invalid login history evidence")
     if lines.count(LOGIN_VERIFIED) != 1 or lines.count("remote login audit preserved") != 1:
         raise ValueError("invalid login evidence")

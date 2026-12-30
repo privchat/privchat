@@ -148,12 +148,17 @@ def report_lookup_failures(directory, scenario="burst"):
         failures = logic_failures(directory/name)
         if failures:
             print(scenario, label, "failures", failures, flush=True)
-    tags = Counter()
+    counters = {name: Counter() for name in ("snapshot", "heads", "difference")}
     for path in directory.glob("raft-*.log"):
-        rows = re.findall(rb"(?m)^msg_snapshot_failure (timeout|transport|refused)\n", failure_tail(path))
-        tags.update(row.decode("ascii") for row in rows)
-    if tags:
-        print(scenario, "Msg snapshot failures", dict(tags), flush=True)
+        data = failure_tail(path)
+        for kind, reason in re.findall(
+                rb"(?m)^msg_(snapshot|heads)_failure (deadline|timeout|transport|refused)\n", data):
+            counters[kind.decode("ascii")][reason.decode("ascii")] += 1
+        stages = re.findall(rb"(?m)^msg_difference_failure (subject|heads|embedded|tail|batch)\n", data)
+        counters["difference"].update(stage.decode("ascii") for stage in stages)
+    for name, tags in counters.items():
+        if tags:
+            print(scenario, "Msg", name, "failures", dict(tags), flush=True)
 
 
 # Observe the SDK's atomic marker rename independently of plan polling.
@@ -427,6 +432,34 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False):
             attempt.result(timeout=2)
             lock.result(timeout=5)
         reject(ordinary, 400)
+        # A plain SELECT still sees the committed Bot while its demotion is
+        # uncommitted. Only the admission lock can reject the concurrent send.
+        bot = 9000000000000000001
+        # Use a real bot-owned Direct. A channel belonging to two other
+        # accounts would fail membership even without a concurrent demotion.
+        peer = 9000000000000000200
+        sql(f"""INSERT INTO privchat_users(user_id,username,user_type,qr_key,privacy_settings)
+                VALUES({peer},'sender_test_peer',0,'sender_peer',
+                       jsonb_build_object('allow_receive_message_from_non_friend',true))""")
+        create = admin_reader(db, admin, "system-messages/send-to-user")
+        initial = create("", payload=dict(sender_id=bot, user_id=peer, content="sender-fixture-start"))
+        channel = int(initial["channel_id"])
+        assert initial["success"] and initial["sender_id"] == bot
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
+            change = workers.submit(sql, f"""BEGIN; SET LOCAL application_name='fixture-demotion';
+                UPDATE privchat_users SET user_type=0 WHERE user_id={bot};
+                SELECT pg_sleep(4); ROLLBACK""")
+            until(lambda: sql("""SELECT EXISTS(SELECT FROM pg_stat_activity WHERE
+                application_name='fixture-demotion' AND wait_event='PgSleep')""") == "t", 2)
+            reject(bot, 500)
+            assert not change.done(), "admission must fail before demotion ends"
+            change.result(timeout=6)
+        allowed = "authorized-system-sender-fixture"
+        result = send("", payload=dict(sender_id=bot, channel_id=channel, content=allowed))
+        assert result["success"]
+        until(lambda: sql(f"""SELECT count(*) FROM privchat_messages WHERE
+            message_id={int(result['message_id'])} AND sender_id={bot} AND channel_id={channel}""") == "1")
+        print("remote system sender demotion fenced", flush=True)
     assert sql(f"SELECT count(*) FROM privchat_messages WHERE content::text LIKE '%{marker}%'") == "0"
 
 

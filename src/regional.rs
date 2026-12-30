@@ -413,6 +413,43 @@ impl PgMessageRepository {
         fence: Option<DeviceFence<'_>>,
         still_waiting: impl Fn() -> bool + Send,
     ) -> crate::error::Result<DeviceCommit> {
+        self.propose_checked(r, fence, still_waiting, false).await
+    }
+
+    pub(crate) async fn commit_admin_message(
+        &self,
+        r: AtomicMessageCommitRequest,
+    ) -> crate::error::Result<AtomicMessageCommitResult> {
+        if enabled() {
+            return match self.propose_checked(r, None, || true, true).await? {
+                DeviceCommit::Full(result) => Ok(result),
+                DeviceCommit::Replay(_) => Err(failure("unexpected admin device receipt")),
+            };
+        }
+        let mut tx = self.pool().begin().await.map_err(failure)?;
+        Self::lock_admin_sender(&mut tx, r.message.sender_id).await?;
+        let result = self.create_message_in_transaction(&mut tx, r).await?;
+        tx.commit().await.map_err(failure)?;
+        Ok(result)
+    }
+
+    async fn lock_admin_sender(
+        tx: &mut Transaction<'_, Postgres>,
+        sender: u64,
+    ) -> crate::error::Result<()> {
+        if !privchat_logic::identity::system_sender::lock_authorized(tx, sender).await.map_err(failure)? {
+            return Err(crate::error::ServerError::Authorization("system sender role changed".into()));
+        }
+        Ok(())
+    }
+
+    async fn propose_checked(
+        &self,
+        r: AtomicMessageCommitRequest,
+        fence: Option<DeviceFence<'_>>,
+        still_waiting: impl Fn() -> bool + Send,
+        require_admin_sender: bool,
+    ) -> crate::error::Result<DeviceCommit> {
         mark(Stage::Registry);
         // A handle is shared across channels and Raft groups. Keep the
         // exclusive order and full projection barrier of the capture path.
@@ -487,7 +524,10 @@ impl PgMessageRepository {
                     c.device_id == f.device && c.decision == "accepted"
                 })
         }).map(|f| DeviceFence { device: f.device, version: f.version });
-        let tx = self.pool().begin().await.map_err(failure)?;
+        let mut tx = self.pool().begin().await.map_err(failure)?;
+        if require_admin_sender {
+            Self::lock_admin_sender(&mut tx, r.message.sender_id).await?;
+        }
         let (tx,image,result) = self.prepare_message(tx,r,fence,0,checked.prefix).await?;
         // The channel worker outlives its callers. Only cancel before
         // handing off to Raft. An admitted write must resolve normally.

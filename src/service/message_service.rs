@@ -281,11 +281,31 @@ impl MessageService {
         &self,
         req: ServerSendMessageRequest,
     ) -> anyhow::Result<ServerSendMessageResult> {
-        let sender_type: Option<i16> =
-            sqlx::query_scalar("SELECT user_type FROM privchat_users WHERE user_id=$1")
-                .bind(req.sender_id as i64)
-                .fetch_optional(self.channel_service.pool())
-                .await?;
+        self.send_server_message(req, false).await
+    }
+
+    pub(crate) async fn send_system_as_admin(
+        &self,
+        req: ServerSendMessageRequest,
+    ) -> anyhow::Result<ServerSendMessageResult> {
+        let require_role = req.sender_id != crate::config::SYSTEM_USER_ID;
+        self.send_server_message(req, require_role).await
+    }
+
+    async fn send_server_message(
+        &self,
+        req: ServerSendMessageRequest,
+        require_role: bool,
+    ) -> anyhow::Result<ServerSendMessageResult> {
+        let sender_type = if require_role {
+            // The admin handler checked the role. Recheck under the write lock below.
+            None
+        } else {
+            privchat_logic::identity::system_sender::Reads {
+                pool: self.channel_service.pool(),
+                remote: None,
+            }.check(i64::try_from(req.sender_id)?).await?
+        };
         if sender_type == Some(3) {
             let owner = req.recipient_user_ids.iter().copied().find(|id| *id != req.sender_id)
                 .ok_or_else(|| ServerError::Authorization("assistant reply requires owner recipient".into()))?;
@@ -299,10 +319,11 @@ impl MessageService {
             }
         }
         let (request, commit_content) = Self::prepare_server_message(&req)?;
-        let tx_result = self
-            .message_repository
-            .create_message_and_commit_atomic(request)
-            .await
+        let tx_result = if require_role {
+            self.message_repository.commit_admin_message(request).await
+        } else {
+            self.message_repository.create_message_and_commit_atomic(request).await
+        }
             .map_err(|error| anyhow::anyhow!("事务化写入服务端消息失败: {error}"))?;
         let message = tx_result.message;
         let message_id = message.message_id;

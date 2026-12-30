@@ -2066,7 +2066,7 @@ async fn send_system_message(
 
     let result = state
         .message_service
-        .send_message(crate::service::ServerSendMessageRequest {
+        .send_system_as_admin(crate::service::ServerSendMessageRequest {
             channel_id: request.channel_id,
             sender_id,
             content: request.content.clone(),
@@ -2140,7 +2140,7 @@ async fn send_system_message_to_user(
 
     let result = state
         .message_service
-        .send_message(crate::service::ServerSendMessageRequest {
+        .send_system_as_admin(crate::service::ServerSendMessageRequest {
             channel_id,
             sender_id,
             content: request.content.clone(),

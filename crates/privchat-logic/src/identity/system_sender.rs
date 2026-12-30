@@ -4,6 +4,20 @@ use bincode::Options;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+/// Serialize new admin sends with changes to the sender's type. The caller
+/// holds this transaction through standalone commit or Raft submission.
+pub async fn lock_authorized(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, id: u64) -> Result<bool> {
+    let id = i64::try_from(id)?;
+    ensure!(id > 0, "invalid sender ID");
+    let allowed: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(user_type IN (1,2),false) FROM privchat_users WHERE user_id=$1 FOR SHARE NOWAIT",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(allowed == Some(true))
+}
+
 const PAGE: usize = 128;
 const MAX_BYTES: u64 = 512 * 1024;
 

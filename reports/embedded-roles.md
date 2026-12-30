@@ -2459,3 +2459,23 @@ message ID, one commit, reconciled reads and matching voter prefixes through
 [34, 15]. The fixture released the reminder after recovery and verified its
 message, receipt and drained queue. These timings cover message recovery,
 not the reminder retry interval or sustained capacity.
+
+### Difference read isolation and failure evidence
+
+The direct soak of 9cd3e7c stopped in batch 22 with SDK code 3 and
+`difference view unavailable`. Its last log did not distinguish the
+regional view from remote authorization. The routed run is independent.
+Do not count either preflight success or a partial soak as a 24-hour pass.
+
+Msg now keeps a separate lazy msgtrans connection for visible heads.
+Reconnecting a planning or receipt RPC cannot evict that connection.
+The 32-call admission limit, 500 ms page budget, lease checks and maximum
+of one transport retry across seeds still apply. This isolation does not
+establish the cause of the original failure.
+
+With `PRIVCHAT_LOOKUP_FAILURES=1`, the capacity failure summary separately
+counts failed transport attempts for heads and failed difference requests.
+The latter distinguish subject conversion, single-channel tail, batch view,
+remote heads and embedded SQL. A failed attempt can precede a successful
+retry. Counts cover only complete matching lines in the final MiB per log.
+They contain no request parameters or raw transport errors.

@@ -127,7 +127,7 @@ async fn visible_heads(
     ids: &[i64],
     user_id: u64,
 ) -> RpcResult<std::collections::HashMap<i64, i64>> {
-    let user = i64::try_from(user_id).map_err(view_unavailable)?;
+    let user = i64::try_from(user_id).map_err(|e| view_unavailable("subject", e))?;
     if let Some(view) = services.channel_service.moderation.get() {
         let remote = privchat_internal::directory_link::moderation::Remote {
             view,
@@ -140,16 +140,19 @@ async fn visible_heads(
         // a partial authorization result if a later page fails.
         let mut heads = std::collections::HashMap::new();
         for page in keys.chunks(privchat_internal::directory_link::moderation::MAX_HEADS) {
-            heads.extend(remote.visible_heads(user, page).await.map_err(view_unavailable)?);
+            heads.extend(remote.visible_heads(user, page).await.map_err(|e| view_unavailable("heads", e))?);
         }
         return Ok(heads);
     }
     privchat_logic::channel::heads::visible(services.channel_service.pool(), ids, user)
         .await
-        .map_err(view_unavailable)
+        .map_err(|e| view_unavailable("embedded", e))
 }
 
-fn view_unavailable(e: impl std::fmt::Display) -> RpcError {
+fn view_unavailable(stage: &'static str, e: impl std::fmt::Display) -> RpcError {
+    if std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
+        eprintln!("msg_difference_failure {stage}");
+    }
     warn!(error=%e,"difference view unavailable");
     RpcError::from(crate::error::ServerError::ServiceUnavailable(
         "difference view unavailable".into(),
@@ -171,7 +174,7 @@ async fn authorized_view(
 ) -> RpcResult<AuthorizedView> {
     let (guard, tail) = crate::regional::difference_view(channel_id, after)
         .await
-        .map_err(view_unavailable)?;
+        .map_err(|e| view_unavailable("tail", e))?;
     let head = if guard.is_some() {
         let id = channel_id as i64;
         let heads = visible_heads(services, &[id], user_id).await?;
@@ -438,7 +441,7 @@ async fn handle_batch_get_channel_pts_rpc(
     if crate::regional::enabled() {
         use privchat_protocol::rpc::sync::{BatchGetChannelPtsResponse, ChannelPtsInfo};
         let keys: Vec<_> = request.channels.iter().map(|ch| ch.channel_id).collect();
-        let (_guard, pending) = crate::regional::batch_view(&keys).await.map_err(view_unavailable)?;
+        let (_guard, pending) = crate::regional::batch_view(&keys).await.map_err(|e| view_unavailable("batch", e))?;
         let ids: Vec<_> = keys.into_iter().map(|id| id as i64).collect();
         let heads = visible_heads(&services, &ids, user_id).await?;
         let channel_pts_map = request.channels.into_iter().filter_map(|ch| {

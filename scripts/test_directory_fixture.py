@@ -287,7 +287,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote notice delivered by 3",
             "remote receipt session verified",
             "remote login audit preserved",
-            "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash",
+            "remote system sender demotion fenced", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash",
             "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",

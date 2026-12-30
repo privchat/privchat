@@ -841,7 +841,7 @@ Raft 模式下 sync/submit 在频道锁内为新消息分配连续 PTS，回执�
 
 管理接口 `GET /api/service/system-messages/senders` 和两条系统消息发送接口共用 Logic 的发送者查询。启用 `PRIVCHAT_REMOTE_MODERATION=plan` 时先升级所有 Logic，再升级 Msg。操作 31 通过 msgtrans 传递查询，主库规划账号需要读取 `privchat_users` 的 user_id、user_type、username、display_name 和 avatar_url。列表按 user_id 游标读取，每页最多 128 个账号，单次响应最多 512 KiB，超限时缩小页长，单行超限则报错。HTTP 仍按类型和 ID 排序。分页期间的账号变更可能反映在后续页。
 
-列表仅供展示。发送前对非默认 sender_id 重新等待投影屏障并查询账号类型，仅允许系统和机器人账号。账号不存在返回 404，普通用户返回 400。查询超时、响应与请求不匹配或远端不可用时拒绝发送，不再查本地库。默认系统账号沿用内置发送路径。账号检查与随后提交消息是两次操作，仍存在并发修改类型的时间窗口。
+列表仅供展示。发送前对非默认 sender_id 重新等待投影屏障并查询账号类型，仅允许系统和机器人账号。账号不存在返回 404，普通用户返回 400。查询超时、响应与请求不匹配或远端不可用时拒绝发送，不再查本地库。默认系统账号沿用内置发送路径。非默认发送者在写入前由内嵌 Logic 在消息事务中再次读取账号类型，使用 `FOR SHARE NOWAIT`。写入角色需要相应的行锁权限。若降权事务正在修改该行，当前发送立即失败。若发送先得到共享锁，降权等待单机提交或 Raft 提案返回并释放事务。已提交的消息重放不重新校验当前角色。行锁只保护同一 PostgreSQL 主库上的并发操作，主库故障仍需旧主隔离和写者租约。
 
 管理接口 `GET /api/service/direct-channels/lookup?user_a=…&user_b=…` 先校验 `X-Service-Key` 和两个不同的正整数用户 ID，再等待 Raft 投影屏障。启用 `PRIVCHAT_REMOTE_MODERATION=plan` 后，Msg 按用户 ID 升序通过 msgtrans 操作 30 查询 Logic。先升级全部 Logic，再升级 Msg。`PRIVCHAT_MODERATION_PLAN_DATABASE_URL` 对应的主库角色需要读取 `privchat_channels`。返回值必须匹配请求中的用户对。查无频道返回 404，不分配频道 ID 或同步版本。远端失败时返回错误，禁止回退到 Msg 查库。未启用远程规划时调用内嵌 Logic。HTTP 响应保留原始参数顺序。
 
