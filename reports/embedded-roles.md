@@ -2502,3 +2502,21 @@ their lease and deadline again after acquiring its lock. Dropping a pending
 handshake leaves the slot available. A failed RPC can evict and rotate only
 the exact client it used. A late failure from an earlier connection leaves
 the replacement and its seed preference intact.
+
+### PostgreSQL role checks after reconnect
+
+Logic checks every new physical connection used by standalone login history,
+administrative reads, login writes and regional planning. History and admin
+sessions enable read-only transactions on the primary. Login writers and
+regional planners require writable transactions. A connection to a physical
+standby is rejected even if read-only queries would otherwise succeed.
+Pool acquisition is bounded at three seconds. Shorter RPC deadlines still
+apply. This checks a new connection only. Operators must still fence the
+old primary and terminate its sessions during a promotion.
+
+Run `python3 scripts/test_logic_primary.py` with PostgreSQL tools and Cargo
+on PATH. The isolated test starts a local primary and a streaming replica
+on private Unix sockets. It redirects a one-connection pool after the first
+connection closes, checks that the replica is independently reachable but
+rejected by the pool, then switches back and verifies the transaction mode
+on the replacement session. It exercises both read and write pools.

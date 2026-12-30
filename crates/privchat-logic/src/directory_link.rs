@@ -131,6 +131,7 @@ impl PublicationService {
 }
 
 mod admission;
+mod primary;
 mod login_writer;
 pub use login_writer::mark_login_writer;
 
@@ -166,8 +167,7 @@ impl ModerationService {
     }
     pub async fn with_login_writer(mut self, url: &str) -> Result<Self> {
         ensure!(self.history.is_some(), "standalone login writer requires dedicated history");
-        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(8)
-            .connect(url).await?;
+        let pool = primary::connect(url, primary::Access::Write, 8).await?;
         let ready: bool = sqlx::query_scalar(
             "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'
                 AND has_table_privilege('privchat_login_logs','SELECT')
@@ -186,16 +186,7 @@ impl ModerationService {
 
     pub async fn with_admin_reads(mut self, url: &str) -> Result<Self> {
         ensure!(self.planner.is_none(), "planner already handles administrative reads");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .after_connect(|conn, _| Box::pin(async move {
-                sqlx::query("SET default_transaction_read_only = on").execute(conn).await?;
-                Ok(())
-            }))
-            .connect(url).await?;
-        let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
-            .fetch_one(&pool).await?;
-        ensure!(primary, "administrative reads require the primary");
+        let pool = primary::connect(url, primary::Access::Read, 4).await?;
         for sql in [
             "SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0",
             "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id FROM privchat_channels LIMIT 0",
@@ -208,16 +199,7 @@ impl ModerationService {
 
     pub async fn with_history(mut self, url: &str) -> Result<Self> {
         ensure!(self.planner.is_none(), "login history already uses the planner");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .after_connect(|conn, _| Box::pin(async move {
-                sqlx::query("SET default_transaction_read_only = on").execute(conn).await?;
-                Ok(())
-            }))
-            .connect(url).await?;
-        let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
-            .fetch_one(&pool).await?;
-        ensure!(primary, "login history requires the primary");
+        let pool = primary::connect(url, primary::Access::Read, 4).await?;
         sqlx::query("SELECT * FROM privchat_login_logs LIMIT 0").execute(&pool).await?;
         self.history = Some(pool);
         Ok(self)
@@ -225,16 +207,7 @@ impl ModerationService {
 
     pub async fn with_planner(mut self, url: &str) -> Result<Self> {
         ensure!(self.history.is_none() && self.admin_reads.is_none(), "planner includes login history and administrative reads");
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .connect(url)
-            .await?;
-        let writer: bool = sqlx::query_scalar(
-            "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'",
-        )
-        .fetch_one(&pool)
-        .await?;
-        ensure!(writer, "moderation requires a writable primary");
+        let pool = primary::connect(url, primary::Access::Write, 4).await?;
         sqlx::query("SELECT * FROM privchat_group_join_requests LIMIT 0")
             .execute(&self.pool)
             .await?;
