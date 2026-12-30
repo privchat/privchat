@@ -15,7 +15,7 @@ use privchat_file::{
 };
 use privchat_internal::{
     directory::Role,
-    directory_agent::{Agent, Settings, View},
+    directory_agent::{Agent, PublicationClient, Settings, View},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -29,10 +29,13 @@ struct Config {
     session_root: PathBuf,
     max_inflight: usize,
     control: Option<control::Config>,
+    #[serde(default)]
+    publication_lookup: bool,
 }
 
 #[derive(Clone)]
 struct Service {
+    publication: Option<Arc<PublicationClient>>,
     node: String,
     root: PathBuf,
     lease: View,
@@ -140,7 +143,9 @@ async fn abort(
         Err(Error(410, 20613, _)) => {}
         Err(e) => return Err(e),
     }
-    Ok(Json(json!({"code":0,"message":"OK","data":{"aborted":true}})))
+    Ok(Json(
+        json!({"code":0,"message":"OK","data":{"aborted":true}}),
+    ))
 }
 
 async fn status(
@@ -148,7 +153,34 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Error> {
     let session = service.open(headers).await?;
-    let data = proxy::status(&session).await?;
+    let mut data = proxy::status(&session).await?;
+    if let Some(logic) = &service.publication {
+        let m = session.manifest();
+        if !data.completed
+            && m.file_node.as_deref() == Some(service.node.as_str())
+            && m.publication_guard == Some(1)
+            && {
+                let pending = session.clone();
+                tokio::task::spawn_blocking(move || pending.publication_started())
+                    .await
+                    .map_err(|_| Error::storage())?
+                    .map_err(|_| Error::storage())?
+            }
+        {
+            let mut sha256 = [0; 32];
+            hex::decode_to_slice(&m.plaintext_sha256, &mut sha256).map_err(|_| Error::storage())?;
+            let query = privchat_internal::directory_link::Publication {
+                file_id: m.reserved_file_id,
+                uploader: m.uploader_id,
+                size: m.plaintext_size,
+                sha256,
+            };
+            data.completed = logic
+                .published(&service.lease, &query, uuid::Uuid::new_v4())
+                .await
+                .map_err(|_| Error::unavailable())?;
+        }
+    }
     Ok(Json(json!({"code":0,"message":"OK","data":data})))
 }
 fn probe(root: &std::path::Path) -> Result<()> {
@@ -185,6 +217,15 @@ async fn main() -> Result<()> {
         "proxy mode requires an explicit control listener"
     );
     let settings = Settings::from_env()?.context("missing PRIVCHAT_DIRECTORY_CLIENT")?;
+    let publication = if cfg.publication_lookup {
+        ensure!(
+            cfg.control.is_some(),
+            "publication lookup requires proxy mode"
+        );
+        Some(Arc::new(PublicationClient::new(&settings)?))
+    } else {
+        None
+    };
     let node = settings.node.clone();
     let root = cfg.session_root.canonicalize()?;
     if cfg.control.is_some() {
@@ -198,6 +239,7 @@ async fn main() -> Result<()> {
     };
     let lease = agent.view();
     let service = Service {
+        publication,
         node: node.clone(),
         root: root.clone(),
         lease: lease.clone(),

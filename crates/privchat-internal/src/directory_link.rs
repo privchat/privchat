@@ -554,3 +554,95 @@ mod tests {
         Ok(())
     }
 }
+
+/// Independent business selector. This never participates in directory revisioning.
+pub const PUBLICATION: &[u8] = b"PC/logic/publication/1";
+
+pub struct Publication {
+    pub file_id: u64,
+    pub uploader: u64,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+impl Publication {
+    pub fn encode(&self, token: Token) -> Result<Bytes> {
+        let mut b = BytesMut::with_capacity(112);
+        put_token(&mut b, token);
+        b.put_u64(self.file_id);
+        b.put_u64(self.uploader);
+        b.put_u64(self.size);
+        b.put_slice(&self.sha256);
+        let bytes = b.freeze();
+        Self::decode(&bytes)?;
+        Ok(bytes)
+    }
+    pub fn decode(data: &[u8]) -> Result<(Token, Self)> {
+        ensure!(data.len() == 112, "invalid publication frame");
+        let mut r = Reader(data);
+        let token = r.token()?;
+        let (file_id, uploader, size) = (r.number()?, r.number()?, r.number()?);
+        ensure!(
+            file_id > 0 && uploader > 0 && size >= 0,
+            "invalid publication identity"
+        );
+        Ok((
+            token,
+            Self {
+                file_id: file_id as u64,
+                uploader: uploader as u64,
+                size: size as u64,
+                sha256: r.take(32)?.try_into()?,
+            },
+        ))
+    }
+}
+
+impl Client {
+    pub(crate) async fn published(
+        &self,
+        query: &Publication,
+        token: Token,
+        trace: Uuid,
+    ) -> Result<bool> {
+        let options = RequestOptions::new()
+            .metadata(crate::trace_header::encode(PUBLICATION, trace)?)
+            .timeout(DEADLINE / 2);
+        let response = self
+            .0
+            .request_with_options(query.encode(token)?, options)
+            .await?;
+        match response.as_ref() {
+            [1] => Ok(true),
+            [2] => Ok(false),
+            _ => bail!("publication lookup unavailable"),
+        }
+    }
+}
+
+#[test]
+fn publication_frame_has_no_optional_identity_fields() {
+    let token = Token {
+        epoch: Uuid::new_v4(),
+        generation: 2,
+        boot: Uuid::new_v4(),
+        lease: Uuid::new_v4(),
+    };
+    let mut q = Publication {
+        file_id: 7,
+        uploader: 99,
+        size: 42,
+        sha256: [5; 32],
+    };
+    let b = q.encode(token).unwrap();
+    let (t, decoded) = Publication::decode(&b).unwrap();
+    assert!(t == token);
+    assert_eq!(decoded.encode(t).unwrap(), b);
+    for n in 0..b.len() {
+        assert!(Publication::decode(&b[..n]).is_err());
+    }
+    let mut bad = b.to_vec();
+    bad.push(0);
+    assert!(Publication::decode(&bad).is_err());
+    q.file_id = u64::MAX;
+    assert!(q.encode(token).is_err());
+}

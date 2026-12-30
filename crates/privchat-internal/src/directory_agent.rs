@@ -63,6 +63,7 @@ pub fn private_key(path: &std::path::Path) -> Result<String> {
 }
 
 struct State {
+    grant: Option<Token>,
     deadline: Instant,
     epoch: Uuid,
     generation: i64,
@@ -138,6 +139,7 @@ impl View {
     }
     fn revoke(&self) {
         let mut state = self.state.write().unwrap();
+        state.grant = None;
         state.deadline = Instant::now();
         state.endpoints = None;
     }
@@ -193,6 +195,7 @@ impl Agent {
                 deadline: Instant::now(),
                 epoch: Uuid::nil(),
                 generation: 0,
+                grant: None,
                 endpoints: None,
             })),
             readiness,
@@ -474,8 +477,72 @@ impl Worker {
         self.registration = None;
         self.view.revoke();
         let mut state = self.view.state.write().unwrap();
+        state.grant = Some(grant.token);
         state.generation = grant.token.generation;
         state.epoch = grant.token.epoch;
         Ok(())
+    }
+}
+
+/// Keep publication traffic off the registration connection. Only used for
+/// interrupted publications, never on the normal chunk-write path.
+pub struct PublicationClient {
+    seeds: Vec<SocketAddr>,
+    name: String,
+    ca: String,
+    cert: String,
+    key: String,
+}
+impl PublicationClient {
+    pub fn new(cfg: &Settings) -> Result<Self> {
+        ensure!(!cfg.seeds.is_empty(), "no Logic seed");
+        Ok(Self {
+            seeds: cfg.seeds.clone(),
+            name: cfg.server_name.clone(),
+            ca: std::fs::read_to_string(&cfg.ca)?,
+            cert: std::fs::read_to_string(&cfg.certificate)?,
+            key: private_key(&cfg.key)?,
+        })
+    }
+    pub async fn published(
+        &self,
+        view: &View,
+        query: &crate::directory_link::Publication,
+        trace: Uuid,
+    ) -> Result<bool> {
+        ensure!(view.locally_ready(), "inactive File");
+        let grant = view
+            .state
+            .read()
+            .unwrap()
+            .grant
+            .context("missing registration")?;
+        let end = tokio::time::Instant::now() + Duration::from_secs(3);
+        for (index, seed) in self.seeds.iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= end {
+                break;
+            }
+            let until = if index + 1 == self.seeds.len() {
+                end
+            } else {
+                now + (end - now) / 2
+            };
+            let check = async {
+                let client =
+                    Client::connect(*seed, &self.name, &self.ca, &self.cert, &self.key).await?;
+                let result = client.published(query, grant, trace).await;
+                let _ = client.shutdown().await;
+                result
+            };
+            if let Ok(Ok(done)) = tokio::time::timeout_at(until, check).await {
+                ensure!(
+                    view.locally_ready() && view.owns(grant.epoch, grant.generation),
+                    "File lease changed"
+                );
+                return Ok(done);
+            }
+        }
+        anyhow::bail!("publication authority unavailable")
     }
 }

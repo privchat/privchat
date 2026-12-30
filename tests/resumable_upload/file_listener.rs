@@ -124,7 +124,7 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
         )?;
         save(
             "file-b.json",
-            json!({"bind":other,"session_root":rig.state.file_service.upload_session_root()?,"max_inflight":4,
+            json!({"bind":other,"publication_lookup":true,"session_root":rig.state.file_service.upload_session_root()?,"max_inflight":4,
             "control":{"bind":control_b,"certificate":path("file2"),"key":path("file2.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin]}}),
         )?;
         Ok(Process(
@@ -168,7 +168,8 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
         Command::new(binaries.join("privchat-logic"))
             .env_clear()
             .env("DATABASE_URL", &db)
-            .args(["--directory-only", "--config-file"])
+            .env("PRIVCHAT_PUBLICATION_DATABASE_URL", privchat::require_test_database_url().unwrap())
+            .args([if multi { "--publication" } else { "--directory-only" }, "--config-file"])
             .arg(path("logic.json"))
             .spawn()?,
     );
@@ -356,6 +357,15 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             assert_eq!(completed.status(), 409);
             assert_eq!(completed.json::<serde_json::Value>().await?["code"], 20614);
             fs::remove_file(b_session.dir().join("completed.json"))?;
+            // Only Logic can see the publication database. The File process
+            // must confirm the committed identity without clearing the fence.
+            let progress = client
+                .get(format!("{base_b}/status"))
+                .header("X-Upload-Token", &b)
+                .send().await?;
+            assert_eq!(progress.status(), 200);
+            assert_eq!(progress.json::<serde_json::Value>().await?["data"]["completed"], true);
+            assert!(!b_session.dir().join("completed.json").exists());
             let pending = abort(&base_b, &b).await?;
             assert_eq!(pending.status(), 409);
             assert_eq!(pending.json::<serde_json::Value>().await?["code"], 20612);

@@ -454,3 +454,33 @@ impl Directory {
         })
     }
 }
+
+impl Directory {
+    #[cfg(feature = "directory-link")]
+    pub(crate) async fn require_live_file(&self, who: &Principal, t: Token) -> Result<()> {
+        ensure!(who.role == Role::File, "File credentials required");
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+          SELECT 1 FROM public.privchat_service_directory d
+          JOIN public.privchat_service_slots s USING(cluster)
+          JOIN public.privchat_service_registrations r USING(cluster,role,node,generation)
+          WHERE d.cluster=$1 AND d.epoch=$2 AND s.role=$3 AND s.node=$4
+            AND s.generation=$5 AND s.lease_id=$6 AND r.boot_id=$7
+            AND s.endpoint=$8 AND s.capabilities=$9 AND (s.ready & 2)=2
+            AND NOT s.draining AND NOT s.retired AND s.expires_at>statement_timestamp())",
+        )
+        .bind(&self.cluster)
+        .bind(t.epoch)
+        .bind(who.role as i16)
+        .bind(&who.node)
+        .bind(t.generation)
+        .bind(t.lease)
+        .bind(t.boot)
+        .bind(who.address.to_string())
+        .bind(who.capabilities)
+        .fetch_one(&self.pool)
+        .await?;
+        ensure!(live, "inactive File grant");
+        Ok(())
+    }
+}

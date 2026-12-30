@@ -1,9 +1,9 @@
-//! Standalone registration endpoint. Business handlers remain embedded.
+//! Registration and optional publication verification on authenticated msgtrans.
 use anyhow::{ensure, Result};
 use privchat_internal::{directory::Role, directory_agent::private_key};
 use privchat_logic::{
     directory::{Directory, Principal},
-    directory_link::listener,
+    directory_link::{listener_with_publication, PublicationService},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, path::PathBuf};
@@ -32,8 +32,10 @@ struct Peer {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 3 && args[0] == "--directory-only" && args[1] == "--config-file",
-        "usage: privchat-logic --directory-only --config-file PATH"
+        args.len() == 3
+            && (args[0] == "--directory-only" || args[0] == "--publication")
+            && args[1] == "--config-file",
+        "usage: privchat-logic (--directory-only | --publication) --config-file PATH"
     );
     let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     let mut allowed = HashMap::new();
@@ -68,7 +70,15 @@ async fn main() -> Result<()> {
         .await?;
     let dir = Directory::open(pool, cfg.cluster).await?;
     dir.version().await?;
-    let server = listener(
+    let publication = if args[0] == "--publication" {
+        Some(
+            PublicationService::connect(&std::env::var("PRIVCHAT_PUBLICATION_DATABASE_URL")?)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let server = listener_with_publication(
         dir,
         cfg.bind,
         &read_to_string(cfg.certificate)?,
@@ -76,6 +86,7 @@ async fn main() -> Result<()> {
         &read_to_string(cfg.ca)?,
         allowed,
         cfg.max_inflight,
+        publication,
     )
     .await?;
     #[cfg(unix)]

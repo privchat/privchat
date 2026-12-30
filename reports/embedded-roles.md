@@ -843,3 +843,34 @@ zero byte. Neither user credentials nor attachment keys cross this link.
 This step delegates signing. Object publication and the access decision
 still use embedded services. Existing URLs can remain valid for up to
 15 minutes. Do not use this path where immediate revocation is required.
+
+## Independent Logic publication checks
+
+Start `privchat-logic --publication --config-file logic.json` with the same
+registration configuration as directory-only mode. Keep `DATABASE_URL` on
+the directory database. Set `PRIVCHAT_PUBLICATION_DATABASE_URL` only on
+Logic to a read-only principal on the authoritative application database
+with SELECT on the required columns of `privchat_file_uploads` and
+`privchat_attachment_objects`. The publication pool and its four permits
+are separate from registration. Lease validation uses the directory.
+Deploy this mode on all seeds before setting `"publication_lookup": true`
+in the File proxy configuration. Both sides default to the old behavior.
+
+When a guarded session on its assigned File has a durable publishing
+fence but no completion marker, the status route asks Logic to confirm
+the reserved file ID, uploader, plaintext size and SHA-256 digest. An
+authenticated File uses a separate msgtrans mTLS connection with the
+`PC/logic/publication/1` selector and trace ID in metadata. The fixed
+112-byte payload contains the directory token (56 bytes), three 64-bit
+big-endian values and the 32-byte digest. Logic checks the certificate
+identity, File role, live lease, boot, endpoint and readiness before
+querying PostgreSQL. Only a matching record returns byte 1. An absent
+upload returns 2. Byte 0, malformed replies, mismatches and exhausted
+deadlines produce a retryable failure. The caller rechecks its lease.
+
+Confirmation only sets the status response's completed flag. It never
+clears the fence, removes staged bytes, grants access to a different
+node or writes a completion marker. The client can retry complete to
+recover the original file ID. File receives no database credentials.
+For rollback disable publication lookup on File before reverting Logic
+to `--directory-only`.

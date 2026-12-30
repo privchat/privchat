@@ -15,7 +15,38 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+pub struct PublicationService {
+    pool: sqlx::PgPool,
+    permits: Semaphore,
+}
+impl PublicationService {
+    pub async fn connect(url: &str) -> Result<Self> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await?;
+        sqlx::query("SELECT u.file_id,u.uploader_id,o.plaintext_size,o.plaintext_sha256 FROM public.privchat_file_uploads u JOIN public.privchat_attachment_objects o USING(object_id) LIMIT 0").execute(&pool).await?;
+        Ok(Self {
+            pool,
+            permits: Semaphore::new(4),
+        })
+    }
+    async fn check(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<bool> {
+        let _permit = self.permits.try_acquire()?;
+        let (token, q) = privchat_internal::directory_link::Publication::decode(wire)?;
+        d.require_live_file(who, token).await?;
+        let row:Option<bool>=sqlx::query_scalar("SELECT u.uploader_id=$2 AND o.plaintext_size=$3 AND o.plaintext_sha256=$4
+            FROM public.privchat_file_uploads u LEFT JOIN public.privchat_attachment_objects o USING(object_id)
+            WHERE u.file_id=$1")
+            .bind(q.file_id as i64).bind(q.uploader as i64).bind(q.size as i64).bind(hex::encode(q.sha256))
+            .fetch_optional(&self.pool).await?;
+        ensure!(row != Some(false), "publication identity mismatch");
+        Ok(row.is_some())
+    }
+}
+
 struct Handler {
+    publication: Option<PublicationService>,
     directory: Directory,
     allowed: HashMap<[u8; 32], Principal>,
     peers: Mutex<HashMap<SessionId, Principal>>,
@@ -73,7 +104,36 @@ impl SessionHandler for Handler {
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, packet: Packet, reply: Responder) {
-        let Ok(trace) = privchat_internal::trace_header::decode(HEADER, packet.metadata()) else {
+        use privchat_internal::{directory_link::PUBLICATION, trace_header};
+        if let Ok(trace) = trace_header::decode(PUBLICATION, packet.metadata()) {
+            let who = self.peers.lock().unwrap().get(&id).cloned();
+            let result = match (&self.publication, who) {
+                (Some(service), Some(who)) => match tokio::time::timeout(
+                    DEADLINE / 2,
+                    service.check(&self.directory, &who, packet.payload()),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => 1u8,
+                    Ok(Ok(false)) => 2,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            if let Ok(h) = trace_header::encode(PUBLICATION, trace) {
+                tracing::debug!(traceId=%trace.simple(),available=result!=0,"publication lookup");
+                let _ = tokio::time::timeout(
+                    DEADLINE / 2,
+                    reply.respond_with_options(
+                        vec![result],
+                        msgtrans::SendOptions::new().metadata(h),
+                    ),
+                )
+                .await;
+            }
+            return;
+        }
+        let Ok(trace) = trace_header::decode(HEADER, packet.metadata()) else {
             return;
         };
         let Ok(request) = Request::decode(packet.payload()) else {
@@ -128,6 +188,20 @@ pub async fn listener(
     allowed: HashMap<[u8; 32], Principal>,
     max_inflight: usize,
 ) -> Result<TransportServer> {
+    listener_with_publication(directory, addr, cert, key, ca, allowed, max_inflight, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn listener_with_publication(
+    directory: Directory,
+    addr: SocketAddr,
+    cert: &str,
+    key: &str,
+    ca: &str,
+    allowed: HashMap<[u8; 32], Principal>,
+    max_inflight: usize,
+    publication: Option<PublicationService>,
+) -> Result<TransportServer> {
     ensure!(
         !allowed.is_empty() && (1..=4096).contains(&max_inflight),
         "invalid directory listener limits"
@@ -145,6 +219,7 @@ pub async fn listener(
         )
         .max_connections(allowed.len().saturating_mul(4).max(16))
         .build(Arc::new(Handler {
+            publication,
             directory,
             allowed,
             peers: Mutex::default(),
