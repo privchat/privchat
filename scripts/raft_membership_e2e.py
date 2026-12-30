@@ -35,7 +35,7 @@ sdk = root.parent / "privchat-sdk"
 examples = sdk / "crates/privchat-sdk/examples"
 with tempfile.TemporaryDirectory(dir=examples, prefix="regional_membership_") as directory:
     client = Path(directory)
-    for name in ("account_manager.rs", "types.rs"):
+    for name in ("account_manager.rs", "types.rs", "refresh_host.rs"):
         shutil.copyfile(examples / "accounts" / name, client / name)
     for name in ("raft_wal.py", "raft_mute_audit.py"):
         shutil.copyfile(root / "scripts" / name, client / name)

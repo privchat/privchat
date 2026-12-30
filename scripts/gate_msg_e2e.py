@@ -1390,6 +1390,7 @@ with ExitStack() as stack:
         assert code==0,output[-1500:]
         if args.partition_fixture:
             assert not (tmp/"drop-apply-receipt").exists()
+            assert output.splitlines().count("confirmed dropped apply receipt on first submit") == 1
             assert sql("SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='after-rejoin'")=="1"
             print("lost apply receipt recovered with the original key and one commit")
         assert sql(login_state)==original_logins

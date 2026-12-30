@@ -426,7 +426,7 @@ mod tests {
         assert!(matches!(cancelled, Err(ServerError::ServiceUnavailable(_))));
         assert_eq!(polls.into_inner(), 2);
 
-        let (tx, first, _) = repo.prepare_message(
+        let (tx, first, expected) = repo.prepare_message(
             pool.begin().await?,
             request(101, 71),
             fence(),
@@ -441,6 +441,29 @@ mod tests {
         let mut tx = pool.begin().await?;
         first.persist(&mut tx).await?;
         tx.commit().await?;
+        let fresh = || std::future::ready(Ok(()));
+        assert!(repo.confirm_applied(&expected, fence().unwrap(), fresh()).await);
+        assert!(!repo.confirm_applied(&expected, fence().unwrap(),
+            std::future::ready(Err(anyhow::anyhow!("no quorum")))).await);
+        assert!(!repo.confirm_applied(&expected, DeviceFence { device: &device, version: 2 },
+            fresh()).await);
+        assert!(!repo.confirm_applied(&expected, fence().unwrap(),
+            std::future::pending()).await);
+        let wrong_device = crate::auth::generate_device_id();
+        assert!(!repo.confirm_applied(&expected, DeviceFence {
+            device: &wrong_device, version: 1,
+        }, fresh()).await);
+        for i in 0..5 {
+            let mut mismatch = expected.clone();
+            match i {
+                0 => mismatch.message.message_id += 1,
+                1 => mismatch.message.pts = Some(2),
+                2 => mismatch.message.channel_id += 1,
+                3 => mismatch.message.local_message_id = Some(72),
+                _ => mismatch.message.sender_id += 1,
+            }
+            assert!(!repo.confirm_applied(&mismatch, fence().unwrap(), fresh()).await);
+        }
         let duplicate = repo.propose_one(request(104, 71), fence()).await?;
         assert!(!duplicate.inserted);
         assert_eq!(

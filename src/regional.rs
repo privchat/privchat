@@ -459,6 +459,12 @@ impl PgMessageRepository {
             });
         }
         let keyed = r.dedup_key.is_some() || (r.client_registry_claim.is_some() && local!=0);
+        let recovery_fence = fence.as_ref().filter(|f| {
+            local != 0 && r.attachment_refs.is_empty() && r.dedup_key.is_none()
+                && r.client_registry_claim.as_ref().is_some_and(|c| {
+                    c.device_id == f.device && c.decision == "accepted"
+                })
+        }).map(|f| DeviceFence { device: f.device, version: f.version });
         let tx = self.pool().begin().await.map_err(failure)?;
         let (tx,image,result) = self.prepare_message(tx,r,fence,0,prefix).await?;
         // The channel worker outlives its callers. Only cancel before
@@ -466,10 +472,57 @@ impl PgMessageRepository {
         if !still_waiting() {
             return Err(channel_batch::busy());
         }
-        image.submit().await.map_err(|e| message_proposal_failure(e, keyed))?;
-        mark(Stage::Proposal);
+        let outcome = image.submit().await;
         drop(tx);
+        if let Err(error) = outcome {
+            // Retain the channel and claim guards, but release the transaction
+            // before waiting for the projector or checking the session again.
+            if error.is::<ProposalUnconfirmed>() && still_waiting() {
+                if let Some(fence) = recovery_fence {
+                    let read = async {
+                        ACTIVE.get().context("missing recovery authority")?.barrier().await
+                    };
+                    if self.confirm_applied(&result, fence, read).await {
+                        mark(Stage::Proposal);
+                        return Ok(result);
+                    }
+                }
+            }
+            return Err(message_proposal_failure(error, keyed));
+        }
+        mark(Stage::Proposal);
         Ok(result)
+    }
+
+    // A missing receipt can never justify proposing again. Only confirm
+    // this exact write after a fresh quorum read and complete projection.
+    async fn confirm_applied(
+        &self,
+        proposed: &AtomicMessageCommitResult,
+        fence: DeviceFence<'_>,
+        read: impl std::future::Future<Output = Result<()>> + Send,
+    ) -> bool {
+        let m = &proposed.message;
+        let (Some(local), Some(pts)) = (m.local_message_id, m.pts) else {
+            return false;
+        };
+        if local == 0 || pts <= 0 || m.message_id == 0 {
+            return false;
+        }
+        let check = async {
+            read.await.ok()?;
+            let row = self.find_message_by_client_registry(m.sender_id, fence.device, local)
+                .await.ok()??;
+            if row.message_id != m.message_id || row.channel_id != m.channel_id
+                || row.sender_id != m.sender_id || row.local_message_id != Some(local)
+                || row.pts != Some(pts) || row.deleted || row.revoked
+            {
+                return None;
+            }
+            fence.check_receipt(self, m.sender_id).await.ok()
+        };
+        matches!(tokio::time::timeout(std::time::Duration::from_millis(500), check).await,
+            Ok(Some(())))
     }
 
     pub(crate) async fn prepare_message<'db>(

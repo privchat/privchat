@@ -2582,3 +2582,30 @@ an unknown message outcome and the routed worker exited. This fails the
 and a maximum head queue wait of 873.953 ms. Neither metric proves causation.
 The retained client error does not establish whether the proposal committed.
 The separate direct run cannot replace routed evidence.
+
+### Confirming an ambiguous single-message apply
+
+If the apply reply disappears after admission, Msg can confirm an ordinary
+single send without proposing it again. This requires an accepted device
+claim with a nonzero local ID matching the authenticated device, no other
+deduplication key and no attachments. Msg releases the preparation transaction
+while retaining the ordering and claim guards. It allows at most 500 ms for
+one new quorum and projection barrier, the existing PostgreSQL registry
+lookup and a fresh session fence. Sender, device, local ID, channel, server
+message ID and PTS must agree. Deleted and revoked rows are ineligible.
+The successful path continues with the original proposal result and event.
+
+Missing proof, stale session, expiry or a failed barrier preserves the
+unknown outcome. The caller must retry with the original key. Series retain
+their existing prefix recovery rules. Normal successful sends still do
+not wait for PostgreSQL. This check can recover a lost reply after apply.
+It cannot establish the cause of the 03e9fdd interruption or recover a
+proposal that never reached quorum.
+
+Two local partition fixture runs with three voters and two groups removed
+the apply reply for the post-rejoin send. Both required success on the
+first SDK submit, verified stable ID and PTS on replay and found one commit.
+Voter prefixes agreed through [41, 58] and [41, 57] respectively. Both
+restored PostgreSQL through group dissolution. The fixture used a test Msg
+binary and a disposable client compiled from SDK 3bf5488 with the account
+refresh helper. These fault checks do not qualify release throughput or soak.

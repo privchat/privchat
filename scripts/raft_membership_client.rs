@@ -1,7 +1,9 @@
 //! Compile as a temporary example alongside the real SDK accounts fixture.
 #![allow(dead_code)]
 mod account_manager;
+mod refresh_host;
 mod types;
+type BoxResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 use account_manager::{MultiAccountManager, GROUP_SYNC_CHANNEL_TYPE};
 use privchat_protocol::rpc::ServerDecision;
 
@@ -362,18 +364,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let submit = privchat_protocol::rpc::routes::sync::SUBMIT;
     let marker = std::path::Path::new("drop-apply-receipt");
-    if marker.exists() {
-        let err = m
-            .rpc_typed::<_, ClientSubmitResponse>("charlie", submit, &request)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err.downcast_ref::<privchat_sdk::Error>(),Some(privchat_sdk::Error::Server{code,..}) if *code==privchat_protocol::ErrorCode::ServiceUnavailable as u32),
-            "{err:?}"
-        );
-        assert!(!marker.exists());
-    }
+    let injected = marker.exists();
     let second: ClientSubmitResponse = m.rpc_typed("charlie", submit, &request).await?;
+    if injected {
+        assert!(!marker.exists());
+        assert_eq!(second.local_message_id, request.local_message_id);
+        assert_eq!(second.pts, Some(head.current_pts + 1));
+        assert!(second.server_msg_id.is_some());
+        println!("confirmed dropped apply receipt on first submit");
+    }
     let duplicate: ClientSubmitResponse = m.rpc_typed("charlie", submit, &request).await?;
     assert!(second.server_msg_id.is_some());
     let restored: BatchGetChannelPtsResponse = m.rpc_typed("charlie", batch_route, &batch).await?;
