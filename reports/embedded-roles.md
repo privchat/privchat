@@ -27,8 +27,9 @@ connection. PostgreSQL bind parameter logging is disabled.
 
 The audit matches the returned file ID to a fourth sealed Logic grant and its callback hash.
 The example maps two reserved `.invalid` URLs to loopback File listeners
-only when `PRIVCHAT_TEST_FILE_PORTS` is set. This test does not exercise
-public TLS termination or byte downloads.
+only when `PRIVCHAT_TEST_FILE_PORTS` is set. The SDK example checks
+metadata. The separate issuer fixture checks encrypted byte downloads
+on both File nodes. Neither exercises public TLS termination.
 
 In regional mode, ordinary media sends use the same Raft timeline event
 as text. Previously the coordinator captured that event from a provisional
@@ -2828,3 +2829,33 @@ timestamp and version matched the WAL. Reads reconciled in 27.367 seconds
 and all three voters agreed through [52, 15]. This development build
 used frozen Gate, File and SDK fixtures. It does not cover failure between
 the two Direct RPC steps or replace the release soak.
+
+## Private File downloads
+
+A Unix File with independent completion can serve its own encrypted
+objects. See [deployment and rollback](../docs/GATE_MSG.md) for the
+optional download key and remote read source configuration. External
+origins remain the default. S3 continues to use its own signature format.
+
+After Logic authorizes the record, the issuer sends the object key and
+source scope over the existing authenticated msgtrans File read link.
+Only the endpoint assigned to that volume may sign. The issuer checks
+the exact HTTPS base, object and expiry before returning the URL. An
+enabled signer failure cannot fall back to an unsigned URL. File checks
+the ticket at request start. A previously issued bearer remains usable
+until expiry or key replacement. Download streams retain their own
+concurrency permit until closed and serve one byte range per request.
+
+The standalone audit requires three distinct signed object downloads
+across two owners. The native issuer checked full and partial ciphertext
+against the original buffers and rejected unsigned URLs, tickets sent to
+the wrong node and invalid ranges. Ten SDK phases passed. This run used
+development Msg, Logic, File and issuer binaries with frozen Gate and SDK
+fixtures. It used loopback HTTP for the data path. The selected Rust
+suites passed 52 tests and the Python suites passed 84.
+
+The two-group crash fixture repeated the signed downloads with PostgreSQL
+promotion and Logic replacement. A lost acknowledgement and forced exit
+produced one message commit and the same ID on retry. Reads reconciled in
+21.992 seconds and all three voters agreed through [52, 15]. This is a
+functional regression, not the release soak.

@@ -44,6 +44,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()?;
+    let mut downloads = std::collections::HashSet::new();
     let mut uploads = Vec::new();
     for stage in 0..3 {
         tokio::time::timeout(Duration::from_secs(120), async {
@@ -210,6 +211,21 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                     .await.map_err(|_| anyhow::anyhow!("owner download failed"))?;
                 let origin = ["https://one.invalid/files/", "https://two.invalid/files/"][*owner];
                 ensure!(response.file_url.starts_with(origin));
+                let signed = reqwest::Url::parse(&response.file_url)?;
+                let query = signed.query().context("unsigned private download")?;
+                let object_url = response.file_url.split_once('?').context("missing signature")?.0;
+                let fetch = |i: usize| format!("http://127.0.0.1:{}{}", ports[i], signed.path());
+                let local = format!("{}?{query}", fetch(*owner));
+                let redact = reqwest::Error::without_url;
+                let full = client.get(&local).send().await.map_err(redact)?;
+                ensure!(full.status() == 200 && full.bytes().await.map_err(redact)?.as_ref() == sealed.as_slice());
+                let partial = client.get(&local).header("range","bytes=2-17")
+                    .send().await.map_err(redact)?;
+                ensure!(partial.status() == 206 && partial.bytes().await.map_err(redact)?.as_ref() == &sealed[2..18]);
+                ensure!(client.get(&local).header("range","bytes=-0").send().await.map_err(redact)?.status() == 416);
+                ensure!(client.get(fetch(*owner)).send().await.map_err(redact)?.status() == 400);
+                ensure!(client.get(format!("{}?{query}",fetch(1-*owner))).send().await.map_err(redact)?.status() == 403);
+                ensure!(downloads.insert(*id));
                 ensure!(response.attachment_key.is_some());
                 ensure!(response.plaintext_sha256.as_deref() == Some(digest.as_str()));
                 // Temporarily reference the original from an existing SDK message.
@@ -252,7 +268,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                     ensure!(inserted.rows_affected() == 1);
                     let shared = authorized_download(service, &config, member as u64, *id)
                         .await.map_err(|_| anyhow::anyhow!("shared download failed"))?;
-                    ensure!(shared.file_url == response.file_url && shared.attachment_key.is_some());
+                    ensure!(shared.file_url.split_once('?').map(|(path, _)| path) == Some(object_url) && shared.attachment_key.is_some());
                     ensure!(denied(*uid).await);
                     let removed = sqlx::query(
                         "DELETE FROM privchat_message_file_refs WHERE message_id=$1 AND file_id=$2 AND role=0 AND ordinal=999"
@@ -319,7 +335,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 ensure!(claimed.object.object_id == meta.object.object_id);
                 let received = authorized_download(service, &config, claimant, claimed.file_id)
                     .await.map_err(|_| anyhow::anyhow!("claimant download failed"))?;
-                ensure!(received.file_url == response.file_url && received.attachment_key.is_some());
+                ensure!(received.file_url.split_once('?').map(|(path, _)| path) == Some(object_url) && received.attachment_key.is_some());
                 ensure!(received.original_filename == claimed.original_filename);
                 ensure!(authorized_download(service, &config, *uid, claimed.file_id).await.is_err());
                 ensure!(verify_published_callback(service, claimant, token, claimed.file_id)
@@ -353,6 +369,10 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 ).bind(claimant as i64).bind(meta.object.object_id as i64).fetch_one(pool.as_ref()).await?;
                 ensure!(references == 1);
             }
+        }
+        if stage == 2 {
+            ensure!(downloads.len() == 3);
+            fs::write("signed-downloads", downloads.len().to_string())?;
         }
         fs::write(format!("upload-done-{stage}"), [])?;
         uploads.truncate(2);

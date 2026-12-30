@@ -146,6 +146,22 @@ class ProjectionEvidence(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "claim count"):
                     probe.advance(2)
 
+    def test_requires_three_signed_downloads(self):
+        from phase3_upload import UploadProbe
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = UploadProbe.__new__(UploadProbe)
+            probe.tmp = Path(tmp)
+            probe.ready = Mock(return_value=True)
+            probe.issuer = Mock()
+            probe.issuer.wait.return_value = 0
+            (probe.tmp/"upload-done-2").touch()
+            for count in (None, "2", "4"):
+                if count is not None:
+                    (probe.tmp/"signed-downloads").write_text(count)
+                probe.sql = Mock(side_effect=["3|2|3|3", "4", "3|3|3|3"])
+                with self.assertRaisesRegex(RuntimeError, "signed File downloads"):
+                    probe.advance(2)
+
     def test_burst_requires_distinct_valid_first_receipts(self):
         for rows in ("0|0|0|0", "2|1|2|1", "2|2|1|1", "401|401|401|1", "2|2|2|0", "2|2|2|3"):
             with self.subTest(rows=rows):

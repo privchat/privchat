@@ -463,10 +463,14 @@ impl Opener {
         scope: [u8; 32],
         key: &str,
         trace: Uuid,
+        node_base: Option<&str>,
     ) -> Result<(String, i64)> {
         use crate::file_read::{parse_reply, Read, HEADER as READ};
         ensure!(self.remote_read(source), "remote signing disabled");
         let mut candidates = self.candidates();
+        if node_base.is_some() {
+            candidates.retain(|(owner, _)| owner.storage_source_id == Some(source));
+        }
         let n = candidates.len();
         ensure!(n > 0, "no File signer");
         candidates.rotate_left(self.next.fetch_add(1, Ordering::Relaxed) % n);
@@ -503,10 +507,11 @@ impl Opener {
                 ensure!(self.agent.view().permits(&target), "stale File");
                 let reply = c.request_with_options(wire, opts).await?;
                 ensure!(self.agent.view().permits(&target), "expired File");
-                parse_reply(
-                    &reply,
-                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
-                )
+                let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+                match node_base {
+                    Some(base) => crate::file_read::parse_node_reply(&reply, now, base, key),
+                    None => parse_reply(&reply, now),
+                }
             };
             if let Ok(Ok(signed)) = tokio::time::timeout_at(until, attempt).await {
                 return Ok(signed);

@@ -1,6 +1,7 @@
 //! File proxy and resume listener for an existing, node-local upload volume.
 mod complete;
 mod control;
+mod origin;
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -43,6 +44,7 @@ struct Service {
     root: PathBuf,
     lease: View,
     permits: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
 }
 
 struct Error(u16, u32, String);
@@ -265,6 +267,9 @@ async fn main() -> Result<()> {
         .map(|c| c.open(&root).map(Arc::new))
         .transpose()?;
     let mut app = Router::new();
+    if worker.as_ref().is_some_and(|w| w.origin.is_some()) {
+        app = app.route("/files/{*key}", get(origin::serve));
+    }
     if worker.is_some() {
         app = app.route("/api/app/files/complete", post(complete::complete));
     }
@@ -275,6 +280,7 @@ async fn main() -> Result<()> {
         root: root.clone(),
         lease: lease.clone(),
         permits: Arc::new(Semaphore::new(cfg.max_inflight)),
+        downloads: Arc::new(Semaphore::new(cfg.max_inflight)),
     };
     let app = app
         .route("/api/app/files/chunk", put(chunk))

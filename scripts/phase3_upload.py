@@ -1,5 +1,6 @@
 """Exercise private File owners and the Logic publication pool across Msg loss."""
 import base64
+import secrets
 import json
 import time
 import re
@@ -62,7 +63,11 @@ class UploadProbe:
             control = dict(bind=peers[node]["address"], certificate=str(tmp/(node+".pem")),
                            key=str(tmp/(node+".key")), ca=str(tmp/"directory-ca.pem"),
                            logic_fingerprints=[peers[name]["fingerprint"] for name in issuers])
-            completion = dict(source=15+i, storage_root=str(volume), base_urls=bases, keys={1:str(key)})
+            signing = tmp/f"{node}-download.key"
+            signing.touch(mode=0o600)
+            signing.write_bytes(base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"="))
+            completion = dict(source=15+i, storage_root=str(volume), base_urls=bases,
+                              keys={1:str(key)}, download_key=str(signing))
             config = tmp/(node+"-listener.json")
             config.write_text(json.dumps(dict(bind=f"127.0.0.1:{port}", session_root=str(staging),
                                               max_inflight=4, control=control, completion=completion,
@@ -74,7 +79,7 @@ class UploadProbe:
         for name in issuers:
             path = tmp/(name+".json")
             settings = dict(directory=json.loads(path.read_text()), files=files,
-                            independent_completion=True, remote_grants=True)
+                            independent_completion=True, remote_grants=True, remote_read_sources=[16,17])
             path.write_text(json.dumps(settings))
         if "msg-issuer" in peers:
             with (tmp/"config.toml").open("a") as config:
@@ -156,5 +161,10 @@ class UploadProbe:
         expected = (0,1,3)[part]
         if claims != "|".join([str(expected)]*4):
             raise RuntimeError("incorrect claim count or identity")
+        if part == 2:
+            downloads = self.tmp/"signed-downloads"
+            if not downloads.is_file() or downloads.read_text() != "3":
+                raise RuntimeError("missing signed File downloads")
+            print("PASS signed File downloads and byte ranges on three objects", flush=True)
         print("remote File owners 2 bytes each", (part+1)*65536, "published", expected,
               "claimed", expected, flush=True)

@@ -142,6 +142,19 @@ impl SessionHandler for Handler {
             let permit = self.permits.clone().try_acquire_owned()?;
             if selector == file_read::HEADER {
                 let cmd = file_read::Read::decode(p.payload())?;
+                if let Some(origin) = self.worker.as_ref().and_then(|w| w.origin.as_ref()) {
+                    if let Some(scope) = origin.scope(cmd.source) {
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                        cmd.check(&self.node, scope, now)?;
+                        let (url, expires) = origin.sign(&cmd.key, now as i64)?;
+                        ensure!(
+                            self.lease.locally_ready()
+                                && self.lease.owns(cmd.epoch, cmd.generation),
+                            "expired File"
+                        );
+                        return file_read::reply(&url, expires);
+                    }
+                }
                 let (source, op) = self
                     .reads
                     .get(&cmd.source)
@@ -219,6 +232,14 @@ pub async fn listener(
     );
     let mut reads = std::collections::HashMap::new();
     for source in cfg.read_sources {
+        ensure!(
+            worker
+                .as_ref()
+                .and_then(|w| w.origin.as_ref())
+                .and_then(|o| o.scope(source.id))
+                .is_none(),
+            "duplicate local and S3 File source"
+        );
         ensure!(
             source
                 .endpoint

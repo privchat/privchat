@@ -70,6 +70,32 @@ pub fn reply(url: &str, expires: i64) -> Result<Vec<u8>> {
     b.extend_from_slice(url.as_bytes());
     Ok(b)
 }
+/// Private volumes use their own bearer format. Bind the reply to the
+/// exact configured origin, object and expiry, independently of S3.
+pub fn parse_node_reply(mut b: &[u8], now: i64, base: &str, key: &str) -> Result<(String, i64)> {
+    ensure!(b.len() <= LIMIT, "oversize File response");
+    let expires = i64::from_be_bytes(take(&mut b, 8)?.try_into()?);
+    ensure!(
+        expires > now && expires <= now.saturating_add(930),
+        "invalid File expiry"
+    );
+    let raw = std::str::from_utf8(b)?;
+    let prefix = format!(
+        "{}/{key}?expires={expires}&sig=",
+        base.trim_end_matches('/')
+    );
+    let tag = raw
+        .strip_prefix(&prefix)
+        .ok_or_else(|| anyhow::anyhow!("wrong File origin"))?;
+    ensure!(
+        base.starts_with("https://")
+            && tag.len() == 64
+            && tag.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid File URL"
+    );
+    Ok((raw.to_owned(), expires))
+}
+
 pub fn parse_reply(mut b: &[u8], now: i64) -> Result<(String, i64)> {
     ensure!(b.len() <= LIMIT, "oversize File response");
     let expires = i64::from_be_bytes(take(&mut b, 8)?.try_into()?);

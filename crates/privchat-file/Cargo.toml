@@ -13,10 +13,11 @@ serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"
 hex = "0.4"
 base64 = "0.22"
-tokio = { version = "1", features = ["signal", "io-util", "rt", "time", "macros"] }
+tokio = { version = "1", features = ["signal", "fs", "io-util", "rt", "time", "macros"] }
 privchat-internal = { path = "../privchat-internal", features = ["directory-link"] }
 bytes = "1"
 serde_json = "1"
+hmac = "0.12"
 sha2 = "0.10"
 chrono = "0.4"
 libc = "0.2"
@@ -30,6 +31,9 @@ uuid = { version = "1.0", features = ["v4", "v5", "serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2"] }
 reqsign = "0.16.5"
 quick-xml = "0.38"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"

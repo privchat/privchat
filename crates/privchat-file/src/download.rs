@@ -4,6 +4,11 @@ use opendal::Operator;
 
 pub const SIGNED_URL_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+pub fn node_scope(id: u32, base: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("file_node/{id}/{}", base.trim_end_matches('/'))).into()
+}
+
 /// Match the bucket namespace without sharing S3 credentials across services.
 pub fn scope(src: &FileStorageSourceConfig) -> [u8; 32] {
     use sha2::{Digest, Sha256};

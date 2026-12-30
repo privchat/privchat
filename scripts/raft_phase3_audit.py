@@ -122,13 +122,14 @@ def verify_standalone(lines, profile):
     ]
     if (lines[:1] != [f"isolated {profile} release"]
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, demotion, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
+            or lines.count("PASS signed File downloads and byte ranges on three objects") != 1
             or lines[-5:] != ["PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS Logic executed four SDK existence checks",
                               "PASS standalone discovery and two File publications",
                               "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):
         raise ValueError("incomplete standalone discovery or publication evidence")
-    return dict(gates=2, msg=1, logic=1, files=2, remote_direct=True, remote_channels=True, sdk_phases=10, sdk_uploads=1, published=4, claimed=3,
+    return dict(gates=2, msg=1, logic=1, files=2, remote_direct=True, remote_channels=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
                 login_retry_ms=[int(match[1]), int(match[2])])
 
 

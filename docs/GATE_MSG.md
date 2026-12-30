@@ -6,6 +6,17 @@
 
 仅启动 Gate 和 Msg 时保留内嵌处理路径。四服务构建后还需按[注册与独立服务配置](../reports/embedded-roles.md)配置服务身份、监听地址和调用方。独立 File 使用 `privchat-file --proxy --config-file file.json`，多节点各自注册，保留已有上传会话的归属。
 
+### 独立 File 作为私有下载源站
+
+默认保留已有外部 HTTPS 源站。使用私有卷的 Unix File 可选择自己提供密文下载。先部署 File，再切换签发方。
+
+1. 每个节点的 `completion` 增加 `"download_key": "/run/secrets/file-download.key"`。文件仅服务账号可读，内容为独立随机 32 字节的无填充 Base64URL 编码。每个卷单独配置，禁止复用附件密钥。当前节点的 `base_urls` 项使用 `https://media-1.example.org/files` 这样的地址。
+2. 在 TLS 入口把对应域名的 `/files/` 原样转给该节点的 File HTTP 监听端口，保留查询参数和 Range。访问日志去除查询串。禁止把同一目录作为匿名静态资源暴露。后端仅挂载自己的卷，保持密钥和上传临时区私有。
+3. 在 `PRIVCHAT_FILE_OPENER` 指向的 JSON 中，将这些 `file_node` 源 ID 加入 `"remote_read_sources": [16, 17]`。使用独立完成模式，每个 ID 对应一个 File，来源配置的 HTTPS 基址必须与节点一致。每个源只覆盖本节点发布的标准密文路径。迁移存量数据前先核对路径和归属。
+4. 客户端通过 `file/get_url` 获取有效期 15 分钟的下载地址。完成上传返回的路径本身不授予下载权限。支持 GET、HEAD 和单段 Range。授权或签发失败时返回错误。切换密钥后旧链接失效，需要重新申请。已签地址在过期前可重复使用，权限撤销会阻止再次签发。
+
+回退时先恢复原有受保护的 HTTPS 源站及路由，确认可读后从签发方移除对应 ID，再停用 File 的下载配置。保留仍在有效期内的签名地址所需的转发规则。
+
 单 Msg 仍在本地处理投影和审核。只有已注册的 Raft Msg 可以配置 `PRIVCHAT_PROJECTION_SEEDS` 启用远程投影，或设置 `PRIVCHAT_REMOTE_MODERATION=1` 或 `plan` 启用远程审核。即使两项均启用，Msg 仍需要 PostgreSQL 连接和写入者锁。请保留 Msg 的数据库配置。
 
 ### 单 Msg 会话业务

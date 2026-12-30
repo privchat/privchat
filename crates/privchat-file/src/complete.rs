@@ -14,10 +14,12 @@ use std::collections::HashMap;
 pub struct Config {
     source: u32,
     storage_root: PathBuf,
+    download_key: Option<PathBuf>,
     base_urls: HashMap<u32, String>,
     keys: HashMap<u8, PathBuf>,
 }
 pub struct Worker {
+    pub(super) origin: Option<super::origin::Origin>,
     source: u32,
     root: String,
     op: opendal::Operator,
@@ -60,7 +62,26 @@ impl Config {
             ensure!(key.len() == 32, "invalid attachment key");
             keys.insert(id, key);
         }
+        let origin = if let Some(path) = self.download_key {
+            let raw = privchat_internal::directory_agent::private_key(&path)?;
+            let secret = URL_SAFE_NO_PAD.decode(raw.trim())?;
+            ensure!(
+                secret.len() == 32 && !keys.values().any(|k| *k == secret),
+                "invalid or reused download key"
+            );
+            Some(super::origin::Origin::new(
+                self.source,
+                &self.base_urls[&self.source],
+                PathBuf::from(&root),
+                secret
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid download key"))?,
+            )?)
+        } else {
+            None
+        };
         Ok(Worker {
+            origin,
             source: self.source,
             root,
             op,

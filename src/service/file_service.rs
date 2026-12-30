@@ -212,7 +212,12 @@ impl FileService {
             }
         }
         for id in &cfg.remote_read_sources {
-            if !self.sources_by_id.get(id).is_some_and(|src| src.storage_type == "s3") {
+            let owned_volume = cfg.independent_completion
+                && cfg.files.iter().filter(|f| f.storage_source_id == Some(*id)).count() == 1;
+            if !self.sources_by_id.get(id).is_some_and(|src| {
+                src.storage_type == "s3" || (src.storage_type == "file_node" && owned_volume
+                    && src.path_prefix.as_deref().unwrap_or_default().is_empty())
+            }) {
                 return Err(ServerError::Internal(format!("invalid remote File read source {id}")));
             }
         }
@@ -1382,6 +1387,15 @@ impl FileService {
             "暂时无法生成下载地址，请稍后重试".to_string(),
         );
         let source = self.sources_by_id.get(&storage_source_id).ok_or_else(unavailable)?;
+        if source.storage_type == "file_node" {
+            if let Some(signer) = self.proxy_opener.get().filter(|o| o.remote_read(storage_source_id)) {
+                let base = source.base_url.as_deref().ok_or_else(unavailable)?;
+                let scope = privchat_file::download::node_scope(storage_source_id, base);
+                let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+                return signer.sign_read(storage_source_id, scope, file_path, trace, Some(base))
+                    .await.map_err(|_| unavailable());
+            }
+        }
         if matches!(source.storage_type.as_str(), "local" | "file_node") {
             return Ok((
                 self.build_access_url(file_path, storage_source_id),
@@ -1390,7 +1404,7 @@ impl FileService {
         }
         if let Some(signer) = self.proxy_opener.get().filter(|o| o.remote_read(storage_source_id)) {
             let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-            return signer.sign_read(storage_source_id, privchat_file::download::scope(source), file_path, trace)
+            return signer.sign_read(storage_source_id, privchat_file::download::scope(source), file_path, trace, None)
                 .await.map_err(|_| unavailable());
         }
         let op = self.operator_for_source(storage_source_id).await.map_err(|_| unavailable())?;
