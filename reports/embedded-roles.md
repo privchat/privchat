@@ -1661,3 +1661,16 @@ all five File cases against the diagnostic Logic and File binaries from
 fe7ea20 in 109.07 s. The verifier accepted the five distinct case records.
 This validates the File stage separately. A full preflight still requires
 every artifact to come from the same frozen build.
+
+### Repeat of the mixed SDK burst
+
+The repeat used the same diagnostic binaries (server fe7ea20 and
+SDK a237044) after waiting for active rustc processes to exit at
+startup. The original 12 s unaffected-worker and sub-second P99 gates
+were unchanged. All six runs passed and verified 400 projected commits
+each. The P99s in milliseconds for one and four groups respectively
+were 78.794 / 149.041, 79.513 / 158.655 and 71.155 / 146.054.
+In the last four-group run the unaffected workers finished in 5.845,
+5.840 and 5.761 seconds at one-minute host load 7.05. The earlier
+failure remains relevant under contention. These runs use a shared
+host and cannot attribute the difference to a single change.
