@@ -517,28 +517,15 @@ impl ConnectMessageHandler {
 
         // 1. 检查 token 是否已被记录（防止重复记录）
         let token_jti = &claims.jti;
-        if !crate::regional::enabled()
-            && self.login_log_repository.is_token_logged(token_jti).await?
-        {
-            debug!(user_id, "login audit already recorded");
-            return Ok((false, false));
-        }
-
-        debug!(user_id, "checking login audit");
-
         // 2. 解析设备 ID
         let device_uuid = crate::auth::parse_device_id(device_id)
             .map_err(|e| anyhow::anyhow!("Invalid device_id: {}", e))?;
 
-        // 2.1 在写入当前条目之前先查 (user, device) 是否有过历史记录——这样查询
-        // 不会算上即将写入的这一条。refresh 时该值为 true（已存在），用于跳过提醒。
-        // Regional creation determines this under the same barrier as the insert.
-        let first_device_login = !crate::regional::enabled()
-            && !self
-                .login_log_repository
-                .has_prior_device_login(user_id as i64, device_uuid)
-                .await
-                .unwrap_or(false);
+        if !crate::regional::enabled()
+            && self.login_log_repository.cached_login(token_jti, user_id as i64, device_uuid).await
+        {
+            return Ok((false, false));
+        }
 
         // 3. 提取设备信息
         let device_info = &connect_request.device_info;
@@ -573,7 +560,7 @@ impl ConnectMessageHandler {
             auth_source: Some("privchat-internal".to_string()),
             status,
             risk_score: risk_score as i16,
-            is_new_device: first_device_login,
+            is_new_device: false, // Logic determines this under the insert barrier.
             is_new_location: false, // TODO: 检查是否为新 IP 地址
             risk_factors: if risk_score > 50 {
                 Some(vec!["high_risk_ip".to_string()]) // TODO: 实现风险因素收集
@@ -583,38 +570,11 @@ impl ConnectMessageHandler {
             metadata: None,
         };
 
-        if crate::regional::enabled() {
-            let (log, created) = self.login_log_repository.create_once(log_request).await?;
-            if created && log.is_suspicious() {
-                warn!(user_id, risk_score, "suspicious login recorded");
-            }
-            return Ok((created, created && log.is_new_device));
+        let (log, created) = self.login_log_repository.create_once(log_request).await?;
+        if created && log.is_suspicious() {
+            warn!(user_id, risk_score, "suspicious login recorded");
         }
-
-        // 7. 保存登录日志（spawn 到后台，不阻塞认证响应）
-        let log_repo = self.login_log_repository.clone();
-        let device_id_owned = device_id.to_string();
-        tokio::spawn(async move {
-            match log_repo.create(log_request).await {
-                Ok(log) => {
-                    info!(
-                        "✅ 登录日志已记录: log_id={}, user={}, device={}",
-                        log.log_id, user_id, device_id_owned
-                    );
-                    if log.is_suspicious() {
-                        warn!(
-                            "🚨 检测到可疑登录: user={}, device={}, risk_score={}",
-                            user_id, device_id_owned, risk_score
-                        );
-                    }
-                }
-                Err(e) => {
-                    warn!("⚠️ 异步记录登录日志失败: user={}, error={}", user_id, e);
-                }
-            }
-        });
-
-        Ok((true, first_device_login))
+        Ok((created, created && log.is_new_device))
     }
 
     /// 计算登录风险评分 (0-100)

@@ -17,12 +17,13 @@
 
 use anyhow::Result;
 use moka::future::Cache;
+use privchat_logic::identity::login::history::{Answer, Request, Summary};
+use privchat_logic::identity::login::standalone;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
-use privchat_logic::identity::login::history::{Answer, Request, Summary};
 
-pub use privchat_logic::identity::login::{CreateLoginLogRequest,LoginLog};
+pub use privchat_logic::identity::login::{CreateLoginLogRequest, LoginLog};
 
 pub use privchat_logic::identity::login::history::LoginLogQuery;
 
@@ -30,8 +31,8 @@ pub use privchat_logic::identity::login::history::LoginLogQuery;
 pub struct LoginLogRepository {
     db_pool: Arc<PgPool>,
     pub(crate) planner: std::sync::OnceLock<privchat_internal::directory_agent::View>,
-    /// token_jti → true 的本地缓存（L1-only，TTL 30s）
-    token_logged_cache: Cache<String, bool>,
+    /// token_jti → (user_id, device_id) 的本地缓存（L1-only，TTL 30s）
+    token_logged_cache: Cache<String, (i64, uuid::Uuid)>,
 }
 
 impl LoginLogRepository {
@@ -58,74 +59,18 @@ impl LoginLogRepository {
     }
 
     pub(crate) async fn create_once(&self, req: CreateLoginLogRequest) -> Result<(LoginLog, bool)> {
-        if crate::regional::enabled() {
-            let result = crate::regional::login::create(self, req).await?;
-            self.token_logged_cache
-                .insert(result.0.token_jti.clone(), true)
-                .await;
-            return Ok(result);
-        }
-        let risk_factors_json = req
-            .risk_factors
-            .as_ref()
-            .map(|factors| serde_json::to_value(factors).ok())
-            .flatten();
-
-        let record = sqlx::query_as!(
-            LoginLog,
-            r#"
-            INSERT INTO privchat_login_logs (
-                user_id, device_id, token_jti, token_created_at,
-                device_type, device_name, device_model, os_version,
-                app_id, app_version, ip_address, user_agent,
-                login_method, auth_source,
-                status, risk_score, is_new_device, is_new_location, risk_factors, metadata
-            ) VALUES (
-                $1, $2, $3, $4,
-                $5, $6, $7, $8,
-                $9, $10, $11, $12,
-                $13, $14,
-                $15, $16, $17, $18, $19, $20
-            )
-            RETURNING
-                log_id, user_id, device_id, token_jti, token_created_at, token_first_used_at,
-                device_type, device_name, device_model, os_version,
-                app_id, app_version, ip_address, user_agent,
-                login_method, auth_source,
-                status, risk_score, is_new_device, is_new_location, risk_factors,
-                notification_sent, notification_method, notification_sent_at,
-                metadata, created_at
-            "#,
-            req.user_id,
-            req.device_id,
-            req.token_jti,
-            req.token_created_at,
-            req.device_type,
-            req.device_name,
-            req.device_model,
-            req.os_version,
-            req.app_id,
-            req.app_version,
-            req.ip_address,
-            req.user_agent,
-            req.login_method,
-            req.auth_source,
-            req.status,
-            req.risk_score,
-            req.is_new_device,
-            req.is_new_location,
-            risk_factors_json,
-            req.metadata,
-        )
-        .fetch_one(&*self.db_pool)
-        .await?;
-
-        // 写入缓存，后续 is_token_logged 直接命中
+        let result = if crate::regional::enabled() {
+            crate::regional::login::create(self, req).await?
+        } else {
+            standalone::create(&self.db_pool, req).await?
+        };
         self.token_logged_cache
-            .insert(record.token_jti.clone(), true)
+            .insert(
+                result.0.token_jti.clone(),
+                (result.0.user_id, result.0.device_id),
+            )
             .await;
-
-        Ok((record, true))
+        Ok(result)
     }
 
     /// 同一 user × device 是否已经登录过其他 token（用于判定是否首次设备登录）。
@@ -138,19 +83,7 @@ impl LoginLogRepository {
         user_id: i64,
         device_id: uuid::Uuid,
     ) -> Result<bool> {
-        let result = sqlx::query!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1 FROM privchat_login_logs
-                WHERE user_id = $1 AND device_id = $2
-            ) as "exists!"
-            "#,
-            user_id,
-            device_id
-        )
-        .fetch_one(&*self.db_pool)
-        .await?;
-        Ok(result.exists)
+        standalone::prior_device(&self.db_pool, user_id, device_id).await
     }
 
     /// 检查 token 是否已被记录（防止重复记录）
@@ -161,27 +94,17 @@ impl LoginLogRepository {
             return Ok(true);
         }
 
-        // 缓存 miss，查 DB
-        let result = sqlx::query!(
-            r#"
-            SELECT EXISTS(
-                SELECT 1 FROM privchat_login_logs
-                WHERE token_jti = $1
-            ) as "exists!"
-            "#,
-            token_jti
-        )
-        .fetch_one(&*self.db_pool)
-        .await?;
-
-        // DB 命中则回填缓存
-        if result.exists {
+        let owner = standalone::token_owner(&self.db_pool, token_jti).await?;
+        if let Some(owner) = owner {
             self.token_logged_cache
-                .insert(token_jti.to_string(), true)
+                .insert(token_jti.to_string(), owner)
                 .await;
         }
+        Ok(owner.is_some())
+    }
 
-        Ok(result.exists)
+    pub(crate) async fn cached_login(&self, token: &str, user: i64, device: uuid::Uuid) -> bool {
+        self.token_logged_cache.get(token).await == Some((user, device))
     }
 
     /// 获取用户的登录日志
@@ -228,68 +151,18 @@ impl LoginLogRepository {
         if crate::regional::enabled() {
             return crate::regional::login::notify(self, log_id, method, sent_at).await;
         }
-        sqlx::query!(
-            r#"
-            UPDATE privchat_login_logs
-            SET notification_sent = true,
-                notification_method = $1,
-                notification_sent_at = $2
-            WHERE log_id = $3
-            "#,
-            method,
-            sent_at,
-            log_id
-        )
-        .execute(&*self.db_pool)
-        .await?;
-
-        Ok(())
+        standalone::notify(&self.db_pool, log_id, method, sent_at).await
     }
 
     /// 获取最近的登录 IP（用于判断是否为新 IP）
     pub async fn get_recent_login_ips(&self, user_id: i64, days: i32) -> Result<Vec<String>> {
         let since = chrono::Utc::now().timestamp_millis() - (days as i64 * 24 * 3600 * 1000);
 
-        let records = sqlx::query!(
-            r#"
-            SELECT DISTINCT ip_address
-            FROM privchat_login_logs
-            WHERE user_id = $1
-              AND created_at >= $2
-            ORDER BY ip_address
-            "#,
-            user_id,
-            since
-        )
-        .fetch_all(&*self.db_pool)
-        .await?;
-
-        Ok(records.into_iter().map(|r| r.ip_address).collect())
+        standalone::recent_ips(&self.db_pool, user_id, since).await
     }
 
     /// 获取可疑登录（用于安全监控）
     pub async fn get_suspicious_logins(&self, limit: i64) -> Result<Vec<LoginLog>> {
-        let logs = sqlx::query_as!(
-            LoginLog,
-            r#"
-            SELECT
-                log_id, user_id, device_id, token_jti, token_created_at, token_first_used_at,
-                device_type, device_name, device_model, os_version,
-                app_id, app_version, ip_address, user_agent,
-                login_method, auth_source,
-                status, risk_score, is_new_device, is_new_location, risk_factors,
-                notification_sent, notification_method, notification_sent_at,
-                metadata, created_at
-            FROM privchat_login_logs
-            WHERE status = 1 OR risk_score > 70
-            ORDER BY created_at DESC
-            LIMIT $1
-            "#,
-            limit
-        )
-        .fetch_all(&*self.db_pool)
-        .await?;
-
-        Ok(logs)
+        standalone::suspicious(&self.db_pool, limit).await
     }
 }

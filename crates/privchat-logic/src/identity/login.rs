@@ -4,6 +4,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 pub mod history;
 pub mod planning;
+pub mod standalone;
 /// 登录日志记录
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct LoginLog {

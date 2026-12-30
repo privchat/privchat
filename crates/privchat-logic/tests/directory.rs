@@ -2045,6 +2045,7 @@ async fn audit_planning(
     };
     assert_eq!(old, row);
     audit_history(pool, remote, &row).await?;
+    standalone_login_race(pool, req.clone()).await?;
     let mut conflict = req.clone();
     conflict.device_id = Uuid::new_v4();
     assert!(remote
@@ -2190,5 +2191,54 @@ async fn audit_history(
     trailing.push(1);
     assert!(remote.login_history(&trailing).await.is_err());
     assert!(remote.login_history(&vec![1; 1025]).await.is_err());
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn standalone_login_race(
+    pool: &PgPool,
+    mut first: privchat_logic::identity::login::CreateLoginLogRequest,
+) -> Result<()> {
+    use privchat_logic::identity::login::standalone::{self, create as create_standalone};
+    first.device_id = Uuid::new_v4();
+    first.token_jti = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'test')")
+        .bind(first.device_id)
+        .bind(first.user_id)
+        .execute(pool)
+        .await?;
+    let mut refresh = first.clone();
+    refresh.token_jti = Uuid::new_v4().to_string();
+    refresh.risk_score = 80;
+    let (a, retry, b) = tokio::try_join!(
+        create_standalone(pool, first.clone()),
+        create_standalone(pool, first.clone()),
+        create_standalone(pool, refresh),
+    )?;
+    assert_eq!(a.0, retry.0);
+    assert_ne!(a.1, retry.1);
+    assert!(b.1);
+    assert_ne!(a.0.is_new_device, b.0.is_new_device);
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE is_new_device) FROM privchat_login_logs WHERE device_id=$1",
+    ).bind(first.device_id).fetch_one(pool).await?;
+    assert_eq!(counts, (2, 1));
+    assert!(standalone::prior_device(pool, first.user_id, first.device_id).await?);
+    assert_eq!(
+        standalone::token_owner(pool, &first.token_jti).await?,
+        Some((first.user_id, first.device_id))
+    );
+    assert!(standalone::recent_ips(pool, first.user_id, 0)
+        .await?
+        .contains(&first.ip_address));
+    assert!(standalone::suspicious(pool, 100).await?.contains(&b.0));
+    standalone::notify(pool, a.0.log_id, "push", 42).await?;
+    standalone::notify(pool, a.0.log_id, "push", 42).await?;
+    assert!(standalone::notify(pool, a.0.log_id, "other", 42)
+        .await
+        .is_err());
+    first.device_id = Uuid::new_v4();
+    let err = create_standalone(pool, first).await.unwrap_err();
+    assert!(err.to_string().contains("audit identity mismatch"));
     Ok(())
 }

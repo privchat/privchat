@@ -2298,3 +2298,24 @@ after Logic replacement and again after coordinator loss. Recovery took
 18.976 s with PostgreSQL promotion and 16.840 s with the same primary.
 Both runs verified the original log records, one message commit and
 voter prefixes [34, 14]. These are local functional checks.
+
+### Standalone login audit concurrency
+
+The monolith and single Msg use the embedded Logic login service. On a
+positive cache hit the token, user and device must all match. On a miss,
+the connection handler waits for the PostgreSQL transaction before deciding
+whether to send a new-device notice. As before, an audit error on this path
+is logged and suppresses the notice without revoking the authenticated session.
+
+Logic takes transaction-scoped locks in token then device order and reads
+history in a subsequent READ COMMITTED statement. Concurrent retries of one
+token return the original record. Concurrent tokens on one device can create
+two records but only the first is marked new. The lock hashes only serialize
+work. The database lookup checks the actual identities. This requires every
+writer to use the updated path. It does not repair historical duplicates.
+Notification retries must match the stored method and timestamp.
+
+The PostgreSQL test in `remote_moderation_checks_claim_role_and_lease` also
+exercises these embedded operations against a separate device. This does
+not move single Msg audit traffic to a separate process. Regional creation
+continues to use the Raft barrier and the existing projection contract.
