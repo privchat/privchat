@@ -362,6 +362,8 @@ impl ChatServer {
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             // Shared by all standalone operations for this Msg boot.
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
+            anyhow::ensure!(self.channel_repository.direct_view.set(view.clone()).is_ok(),
+                "duplicate standalone Direct writer");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }

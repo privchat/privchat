@@ -2753,3 +2753,31 @@ The two-group regional regression with Logic replacement and PostgreSQL
 promotion converged in 19.051 seconds with matching applied prefixes
 [50, 15] on three voters. It used the regional planner and projector
 without the standalone channel pool. These were functional checks only.
+
+### Standalone Direct creation and repair (2026-12-31)
+
+Operation 36 extends the standalone channel pool to open ordinary Direct
+channels. It uses the same pair lock as the old repository and the same
+creation and repair plans as the regional path. Both embedded and remote
+standalone calls now hydrate the cache from the committed row. The separate
+private-assistant provisioning path remains unchanged. Deploy the expanded
+[role grants](../docs/GATE_MSG.md) and upgrade Logic before enabling the
+new Msg path. A failed remote call never falls back to a local insert.
+
+The disposable PostgreSQL test rejected the second user view, verified
+rollback, raced two opens and saw one creation and one reuse. Repair
+preserved the original ID, pin and nine unread messages. Missing writer
+markers, Raft metadata and a drained grant all rejected the standalone
+operation. The selected Rust suites passed 48 tests and the three Python
+audit and fixture suites passed 65.
+
+The two-Gate single-Msg directory scenario passed ten SDK phases. Its
+native probe opened each Direct twice. Database triggers required one
+channel, two participants and two user views in a single transaction
+under channel_writer. The fixture also verified the permission revocation
+case, four File publications and three claims. It used development builds
+of Msg, Logic and the probe with frozen Gate, File and SDK fixtures.
+
+The two-group remote projection regression with PostgreSQL promotion
+and Logic replacement reconciled in 27.711 seconds. All voters agreed
+through [50, 15]. This was a functional test, not the 24-hour gate.

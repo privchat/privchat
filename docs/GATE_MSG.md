@@ -10,10 +10,15 @@
 
 ### 单 Msg 会话业务
 
-已注册的单 Msg 可将频道、群组、群成员同步分页和隐藏、置顶、免打扰写入交给独立 Logic。先为同一 PostgreSQL 主库上的专用角色授权。以下示例假定角色已有数据库连接权限及 public 模式使用权限。
+已注册的单 Msg 可将普通私聊创建与修复、频道和群组及群成员同步分页、隐藏、置顶和免打扰写入交给独立 Logic。先为同一 PostgreSQL 主库上的专用角色授权。以下示例假定角色已有数据库连接权限及 public 模式使用权限。
 
 ```sql
-GRANT SELECT(user_id,username,display_name,avatar_url) ON privchat_users TO channel_writer;
+GRANT SELECT(user_id,username,display_name,avatar_url,user_type) ON privchat_users TO channel_writer;
+GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
+GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;
+GRANT INSERT(channel_id,user_id,role,joined_at) ON privchat_channel_participants TO channel_writer;
+GRANT INSERT(unread_count) ON privchat_user_channels TO channel_writer;
+GRANT USAGE ON SEQUENCE privchat_channels_channel_id_seq TO channel_writer;
 GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
 GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version) ON privchat_groups TO channel_writer;
 GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
@@ -30,6 +35,8 @@ GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
 所有 Logic 以 `--reads` 启动，配置 `PRIVCHAT_MODERATION_DATABASE_URL` 和专用的 `PRIVCHAT_CHANNEL_DATABASE_URL`。Logic 就绪后，在已注册的单 Msg 上设置 `PRIVCHAT_REMOTE_CHANNELS=1` 并重启。该开关独立于管理查询和登录审计，无需开启 Raft。未设置时沿用进程内 Logic。Msg 仍负责其他业务数据库操作，保留原有权限。
 
 分页走 msgtrans 操作 34。设置写入走操作 35，与 Raft 规划操作 33 分离。操作 35 在 PostgreSQL 提交后回显频道、用户及操作码。相同值的重试不会更新已有记录的同步版本。写入事务检查当前 Msg 持有的单写者锁、进程标识和目录租约。远程失败向客户端返回错误，禁止改用本地写入。响应丢失时客户端可以按目标值重试。
+
+私聊打开使用操作 36。请求包含规范排序的两个用户 ID、来源及来源 ID。Logic 在单写者事务中获取用户对的事务锁，按无序用户对查找已有频道。新建时，频道、两条参与者记录和双方的用户会话必须一次提交。已有频道缺少一侧或两侧用户会话时仅补缺行，保留已有设置、未读数和频道 ID。重复打开返回 `created=false`。该操作不处理私人助理的专用绑定流程。服务端可能在提交完成后丢失响应，调用方可按同一用户对重试。先补齐上述列和序列权限、升级全部 Logic，再更新 Msg。低版本 Logic 不提供操作 36。
 
 回退时先在 Msg 关闭开关并重启，再撤销 Logic 的会话连接池。切换到 Raft 前停止单 Msg 写入并关闭该连接池。Raft 规划和单机会话写入不能共用同一 Logic 实例，数据库已有 Raft 元数据时禁止启动单机会话写入。
 

@@ -230,7 +230,8 @@ impl ModerationService {
         ensure!(!sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
             .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
         for sql in [
-            "SELECT user_id,username,display_name,avatar_url FROM privchat_users LIMIT 0",
+            "SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0",
+            "SELECT last_message_id,message_count,created_at,updated_at FROM privchat_channels LIMIT 0",
             "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version FROM privchat_channels LIMIT 0",
             "SELECT group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version FROM privchat_groups LIMIT 0",
             "SELECT group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version FROM privchat_group_members LIMIT 0",
@@ -241,6 +242,13 @@ impl ModerationService {
         }
         let ready: bool = sqlx::query_scalar(
             "SELECT has_sequence_privilege('privchat_channel_entity_sync_version_seq','USAGE')
+                AND has_sequence_privilege('privchat_channels_channel_id_seq','USAGE')
+                AND (SELECT bool_and(has_column_privilege('privchat_channels',col,'INSERT'))
+                    FROM unnest(ARRAY['channel_id','channel_type','direct_user1_id','direct_user2_id',
+                        'create_source','create_source_id','created_at','updated_at','sync_version']) col)
+                AND (SELECT bool_and(has_column_privilege('privchat_channel_participants',col,'INSERT'))
+                    FROM unnest(ARRAY['channel_id','user_id','role','joined_at']) col)
+                AND has_column_privilege('privchat_user_channels','unread_count','INSERT')
                 AND has_column_privilege('privchat_user_channels','channel_id','INSERT')
                 AND has_column_privilege('privchat_user_channels','user_id','INSERT')
                 AND has_column_privilege('privchat_service_directory','revision','UPDATE')
@@ -392,6 +400,12 @@ impl ModerationService {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
                 crate::channel::detail::serve(pool, request).await?
+            }
+            Query::OpenDirect(left, right, source, source_id) => {
+                let pool = self.channels.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("standalone Direct disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::OpenDirect(left, right, source, source_id)).await?
             }
             Query::WritePreference(channel, user, op) => {
                 let pool = self.channels.as_ref()

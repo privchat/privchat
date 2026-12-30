@@ -3642,21 +3642,13 @@ impl ChannelService {
             .await
             .map_err(|e| ServerError::Database(format!("get_or_create_direct_channel: {}", e)))?;
         let channel_id = channel.id;
-        // Both new and repaired regional user views arrive through projection.
-        let regional = regional::enabled();
-        if !regional {
-            self.ensure_user_channel_rows(channel_id, &[user_id, target_user_id])
-                .await?;
-        }
-        if regional {
+        // Logic returns the committed pair with both user views. Populate
+        // a cold cache from that row without a second database round trip.
+        if regional::enabled() {
             self.channels.write().await.insert(channel_id, channel);
-        } else if created || self.get_channel_opt(channel_id).await.is_none() {
-            if let Err(e) = self
-                .create_private_chat_with_id(user_id, target_user_id, channel_id)
-                .await
-            {
-                tracing::warn!("同步私聊频道到缓存失败: {}，channel_id={}", e, channel_id);
-            }
+        } else {
+            self.update_user_channel_index(&channel).await;
+            self.channels.write().await.entry(channel_id).or_insert(channel);
         }
         if created {
             self.announce_direct_channel_created(user_id, target_user_id, channel_id)

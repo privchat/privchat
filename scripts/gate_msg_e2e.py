@@ -622,7 +622,12 @@ with ExitStack() as stack:
                 print("PASS prepared login clock advanced across transactions", flush=True)
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
-                       GRANT SELECT(user_id,username,display_name,avatar_url) ON privchat_users TO channel_writer;
+                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type) ON privchat_users TO channel_writer;
+                       GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
+                       GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;
+                       GRANT INSERT(channel_id,user_id,role,joined_at) ON privchat_channel_participants TO channel_writer;
+                       GRANT INSERT(unread_count) ON privchat_user_channels TO channel_writer;
+                       GRANT USAGE ON SEQUENCE privchat_channels_channel_id_seq TO channel_writer;
                        GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
                        GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version) ON privchat_groups TO channel_writer;
                        GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
@@ -634,6 +639,19 @@ with ExitStack() as stack:
                        GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO channel_writer;
                        GRANT UPDATE(revision) ON privchat_service_directory TO channel_writer;
                        GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
+                       CREATE TABLE direct_changes(actor text,channel bigint,relation text,transaction_id bigint);
+                       GRANT INSERT ON direct_changes TO channel_writer;
+                       CREATE FUNCTION record_direct() RETURNS trigger LANGUAGE plpgsql AS $$
+                       BEGIN
+                           INSERT INTO direct_changes VALUES(current_user,NEW.channel_id,TG_TABLE_NAME,txid_current());
+                           RETURN NEW;
+                       END $$;
+                       CREATE TRIGGER direct_created AFTER INSERT ON privchat_channels
+                           FOR EACH ROW EXECUTE FUNCTION record_direct();
+                       CREATE TRIGGER participant_created AFTER INSERT ON privchat_channel_participants
+                           FOR EACH ROW EXECUTE FUNCTION record_direct();
+                       CREATE TRIGGER view_created AFTER INSERT ON privchat_user_channels
+                           FOR EACH ROW EXECUTE FUNCTION record_direct();
                        CREATE TABLE preference_changes(actor text,uid bigint,channel bigint);
                        GRANT INSERT ON preference_changes TO channel_writer;
                        CREATE FUNCTION record_preference() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -2284,6 +2302,11 @@ with ExitStack() as stack:
             row = sql(f"""SELECT is_pinned,is_muted,is_hidden FROM privchat_user_channels
                 WHERE user_id={uid} AND channel_id={channel}""")
             assert row == ("f|f|f" if denied else "t|t|t")
+            assert sql(f"""SELECT count(*),count(DISTINCT transaction_id),
+                count(*) FILTER (WHERE relation='privchat_channels'),
+                count(*) FILTER (WHERE relation='privchat_channel_participants'),
+                count(*) FILTER (WHERE relation='privchat_user_channels'),
+                bool_and(actor='channel_writer') FROM direct_changes WHERE channel={channel}""") == "5|1|1|2|2|t"
             changes = sql(f"""SELECT actor FROM preference_changes
                 WHERE uid={uid} AND channel={channel}""").splitlines()
             assert changes == ([] if denied else ["channel_writer"] * 3)
@@ -2298,6 +2321,7 @@ with ExitStack() as stack:
             channel_probe(True)
         finally:
             sql("GRANT UPDATE(is_pinned) ON privchat_user_channels TO channel_writer")
+        print("PASS standalone Logic Direct atomic creation and retry", flush=True)
         print("PASS standalone Logic channel sync and fenced preference writes", flush=True)
         uploads.issue()
         for part in range(3):

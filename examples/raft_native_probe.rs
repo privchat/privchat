@@ -108,6 +108,15 @@ async fn main() -> Result<()> {
             channel > 0 && direct["created"] == true,
             "expected new direct"
         );
+        let reopened = call(
+            routes::channel::DIRECT_GET_OR_CREATE,
+            serde_json::json!({"target_user_id":target_user_id}),
+        )
+        .await?;
+        ensure!(
+            reopened["channel_id"] == channel && reopened["created"] == false,
+            "Direct retry changed identity"
+        );
         if std::env::args().nth(4).as_deref() == Some("expect-denied") {
             let rpc = RpcRequest {
                 route: routes::channel::PIN.into(),

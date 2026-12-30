@@ -33,6 +33,7 @@ pub(super) async fn commit(
 pub(super) enum Command<'a> {
     Login(&'a [u8]),
     Preference(i64, i64, u8),
+    OpenDirect(i64, i64, Option<&'a str>, Option<&'a str>),
 }
 
 pub(super) async fn commit_command(
@@ -65,6 +66,13 @@ pub(super) async fn commit_command(
     );
     let reply = match command {
         Command::Login(data) => planning::write(&mut tx, data).await?,
+        Command::OpenDirect(left, right, source, source_id) => {
+            let (row, created) =
+                crate::channel::DirectRow::open_in(&mut tx, left, right, source, source_id).await?;
+            let mut reply = row.reply()?;
+            reply[0] = if created { 2 } else { 1 };
+            reply
+        }
         Command::Preference(channel, user, op) => {
             crate::channel::preference::write_standalone(&mut tx, channel, user, op).await?;
             let mut reply = Vec::with_capacity(17);
@@ -188,7 +196,19 @@ mod tests {
         let state = || {
             sqlx::query_as::<_,(bool,i64)>("SELECT is_pinned,sync_version FROM privchat_user_channels WHERE channel_id=234 AND user_id=45678910").fetch_one(&pool)
         };
+        let open = || {
+            commit_command(
+                &pool,
+                &d,
+                &who,
+                grant,
+                Command::OpenDirect(user, user + 2, Some("search"), Some("id")),
+            )
+        };
+        sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES(45678912,'other','otherqr')")
+            .execute(&pool).await?;
         let guard = SingleInstanceGuard::acquire(&url).await?;
+        assert!(open().await.is_err());
         assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
         assert!(set_pin(4).await.is_err());
         mark_login_writer(&guard, d.cluster(), &who.node, boot).await?;
@@ -198,10 +218,40 @@ mod tests {
                 .await?;
             assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
             assert!(set_pin(4).await.is_err());
+            assert!(open().await.is_err());
             sqlx::query(&format!("DROP TABLE privchat_raft_{table}"))
                 .execute(&pool)
                 .await?;
         }
+        sqlx::query("ALTER TABLE privchat_user_channels ADD CONSTRAINT fail_second CHECK(user_id<>45678912)")
+            .execute(&pool).await?;
+        assert!(open().await.is_err());
+        let counts = || {
+            sqlx::query_as::<_, (i64, i64, i64)>(
+                "SELECT
+            (SELECT count(*) FROM privchat_channels WHERE direct_user2_id=45678912),
+            (SELECT count(*) FROM privchat_channel_participants WHERE user_id=45678912),
+            (SELECT count(*) FROM privchat_user_channels WHERE user_id IN (45678910,45678912))",
+            )
+            .fetch_one(&pool)
+        };
+        assert_eq!(counts().await?, (0, 0, 0));
+        sqlx::query("ALTER TABLE privchat_user_channels DROP CONSTRAINT fail_second")
+            .execute(&pool)
+            .await?;
+        let (a, b) = tokio::try_join!(open(), open())?;
+        assert!(matches!((a[0], b[0]), (1, 2) | (2, 1)));
+        assert_eq!(a[1..], b[1..]);
+        assert_eq!(counts().await?, (1, 1, 2));
+        sqlx::query("UPDATE privchat_user_channels SET is_pinned=true,unread_count=9 WHERE user_id=45678910").execute(&pool).await?;
+        sqlx::query("DELETE FROM privchat_user_channels WHERE user_id=45678912")
+            .execute(&pool)
+            .await?;
+        let repaired = open().await?;
+        assert_eq!(repaired[0], 1);
+        assert_eq!(repaired[1..], a[1..]);
+        assert_eq!(counts().await?, (1, 1, 2));
+        assert!(sqlx::query_scalar::<_,bool>("SELECT is_pinned AND unread_count=9 FROM privchat_user_channels WHERE user_id=45678910").fetch_one(&pool).await?);
         assert!(state().await.is_err());
         assert_eq!(set_pin(4).await?.len(), 17);
         let pinned = state().await?;
@@ -253,6 +303,7 @@ mod tests {
         assert_eq!(left, 0);
         d.drain(&who, grant).await?;
         assert!(set_pin(3).await.is_err());
+        assert!(open().await.is_err());
         assert_eq!(state().await?, pinned);
         assert!(commit(&pool, &d, &who, grant, &request().encode()?)
             .await

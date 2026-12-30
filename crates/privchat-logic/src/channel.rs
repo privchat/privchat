@@ -20,6 +20,7 @@ pub async fn lookup_direct(pool: &sqlx::PgPool, left: i64, right: i64) -> Result
     Ok(id)
 }
 
+mod standalone_direct;
 mod group_plan;
 pub mod cursors;
 pub mod detail;
@@ -493,10 +494,13 @@ impl DirectRow {
         Ok(())
     }
     pub async fn read(pool: &sqlx::PgPool, left: i64, right: i64, id: i64) -> Result<Self> {
+        Self::read_from(pool, left, right, id).await
+    }
+    async fn read_from<'a>(conn: impl sqlx::Executor<'a,Database=Postgres>, left:i64, right:i64, id:i64)->Result<Self>{
         let row=sqlx::query_as::<_,Self>("SELECT channel_id,direct_user1_id,direct_user2_id,last_message_id,last_message_at,message_count,created_at,updated_at,sync_version FROM privchat_channels c WHERE c.channel_id=$1 AND c.channel_type=0
              AND EXISTS (SELECT FROM privchat_user_channels WHERE channel_id=c.channel_id AND user_id=$2)
              AND EXISTS (SELECT FROM privchat_user_channels WHERE channel_id=c.channel_id AND user_id=$3)")
-            .bind(id).bind(left).bind(right).fetch_one(pool).await?;
+            .bind(id).bind(left).bind(right).fetch_one(conn).await?;
         row.check(left, right, id)?;
         Ok(row)
     }

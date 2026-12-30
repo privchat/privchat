@@ -283,169 +283,26 @@ impl ChannelRepository for PgChannelRepository {
             (user2_id, user1_id)
         };
 
-        if crate::regional::enabled() {
-            let (row, created) = crate::regional::direct::get_or_create(
+        use privchat_logic::channel::DirectRow;
+        let (row, created) = if crate::regional::enabled() {
+            crate::regional::direct::get_or_create(
                 self.pool.as_ref(), self.direct_view.get(), left, right, source, source_id,
-            )
-            .await
-            .map_err(|e| DatabaseError::Database(format!("regional direct channel: {e}")))?;
-            let channel = Channel::from_db_row(
-                row.channel_id, 0, Some(row.direct_user1_id), Some(row.direct_user2_id),
-                None, row.last_message_id, row.last_message_at, row.message_count,
-                row.created_at, row.updated_at, row.sync_version,
-            );
-            return Ok((channel, created));
-        }
-
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to begin tx: {}", e)))?;
-
-        // 使用事务级 advisory lock，避免并发创建同一对私聊会话导致重复 channel。
-        let lock_key: i64 = ((left as i64) << 32) ^ ((right as i64) & 0xFFFF_FFFF);
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                DatabaseError::Database(format!("Failed to acquire direct-channel lock: {}", e))
-            })?;
-
-        // 先尝试查找已存在的会话（两个方向都要检查）
-        let existing = sqlx::query_as::<_, (i64,)>(
-            r#"
-            SELECT channel_id
-            FROM privchat_channels
-            WHERE channel_type = 0
-            AND (
-                (direct_user1_id = $1 AND direct_user2_id = $2)
-                OR (direct_user1_id = $2 AND direct_user2_id = $1)
-            )
-            LIMIT 1
-            "#,
-        )
-        .bind(left as i64)
-        .bind(right as i64)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query existing channel: {}", e)))?;
-
-        if let Some((conv_id,)) = existing {
-            tx.commit()
-                .await
-                .map_err(|e| DatabaseError::Database(format!("Failed to commit tx: {}", e)))?;
-            // 返回已存在的会话（非本次创建）
-            let ch = self.find_by_id(conv_id as u64).await.and_then(|opt| {
-                opt.ok_or_else(|| DatabaseError::NotFound("Channel not found".to_string()))
-            })?;
-            return Ok((ch, false));
-        }
-
-        // 创建新会话 - channel_id 由数据库自动生成（BIGSERIAL），写入来源
-        // 使用 ON CONFLICT DO NOTHING 兜底：若唯一部分索引已有记录，则不写入，
-        // 下面回退到按 (left, right) / (right, left) 反查已存在行。
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let inserted = sqlx::query_as::<_, (i64,)>(
-            r#"
-            INSERT INTO privchat_channels (
-                channel_type, direct_user1_id, direct_user2_id,
-                create_source, create_source_id,
-                created_at, updated_at
-            )
-            VALUES (0, $1, $2, $3, $4, $5, $5)
-            ON CONFLICT DO NOTHING
-            RETURNING channel_id
-            "#,
-        )
-        .bind(left as i64)
-        .bind(right as i64)
-        .bind(source)
-        .bind(source_id)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to create channel: {}", e)))?;
-
-        let conv_id_u64 = match inserted {
-            Some((id,)) => id as u64,
-            None => {
-                // 并发窗口下另一个事务抢先插入，按规范化方向回查
-                let existing = sqlx::query_as::<_, (i64,)>(
-                    r#"
-                    SELECT channel_id
-                    FROM privchat_channels
-                    WHERE channel_type = 0
-                      AND (
-                          (direct_user1_id = $1 AND direct_user2_id = $2)
-                          OR (direct_user1_id = $2 AND direct_user2_id = $1)
-                      )
-                    LIMIT 1
-                    "#,
-                )
-                .bind(left as i64)
-                .bind(right as i64)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| {
-                    DatabaseError::Database(format!(
-                        "Failed to re-query channel after conflict: {}",
-                        e
-                    ))
-                })?;
-
-                match existing {
-                    Some((id,)) => {
-                        tx.commit().await.map_err(|e| {
-                            DatabaseError::Database(format!("Failed to commit tx: {}", e))
-                        })?;
-                        let ch = self.find_by_id(id as u64).await.and_then(|opt| {
-                            opt.ok_or_else(|| {
-                                DatabaseError::NotFound("Channel not found".to_string())
-                            })
-                        })?;
-                        return Ok((ch, false));
-                    }
-                    None => {
-                        return Err(DatabaseError::Database(
-                            "INSERT returned no row but no existing direct channel found"
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
-        };
-
-        // 创建参与者记录
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_channel_participants (
-                channel_id, user_id, role, joined_at
-            )
-            VALUES ($1, $2, 2, $3), ($1, $4, 2, $3)
-            ON CONFLICT DO NOTHING
-            "#,
-        )
-        .bind(conv_id_u64 as i64)
-        .bind(user1_id as i64)
-        .bind(now)
-        .bind(user2_id as i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to create participants: {}", e)))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to commit tx: {}", e)))?;
-
-        let ch = self.find_by_id(conv_id_u64).await.and_then(|opt| {
-            opt.ok_or_else(|| {
-                DatabaseError::NotFound("Channel not found after creation".to_string())
-            })
-        })?;
-        Ok((ch, true))
+            ).await
+        } else if let Some(view) = self.direct_view.get() {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            DirectRow::open_remote(&remote, left as i64, right as i64, source, source_id).await
+        } else {
+            DirectRow::open(self.pool.as_ref(), left as i64, right as i64, source, source_id).await
+        }.map_err(|e| DatabaseError::Database(format!("open Direct: {e}")))?;
+        let channel = Channel::from_db_row(
+            row.channel_id, 0, Some(row.direct_user1_id), Some(row.direct_user2_id),
+            None, row.last_message_id, row.last_message_at, row.message_count,
+            row.created_at, row.updated_at, row.sync_version,
+        );
+        Ok((channel, created))
     }
 
     /// 创建群聊会话

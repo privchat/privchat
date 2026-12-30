@@ -41,6 +41,7 @@ pub enum Query<'a> {
     AdminRecipients(i64),
     DirectRead(i64, i64, i64),
     Direct(i64, i64, Option<&'a str>, Option<&'a str>),
+    OpenDirect(i64, i64, Option<&'a str>, Option<&'a str>),
     Device(i64, i64, Uuid),
     Refusal(i64, i64),
     Until(i64, i64),
@@ -192,8 +193,8 @@ impl<'a> Query<'a> {
                 b.put_i64(right);
                 b.put_i64(id);
             }
-            Self::Direct(left, right, source, id) => {
-                b.put_u8(8);
+            Self::Direct(left, right, source, id) | Self::OpenDirect(left, right, source, id) => {
+                b.put_u8(if matches!(self, Self::OpenDirect(..)) { 36 } else { 8 });
                 b.put_i64(left);
                 b.put_i64(right);
                 for field in [source, id] {
@@ -476,11 +477,11 @@ impl<'a> Query<'a> {
                     ensure!(id > 0, "invalid direct ID");
                     Self::DirectRead(a, b, id)
                 }
-                8 if a < b => {
+                8 | 36 if a < b => {
                     let source = direct_field(&mut r, 64)?;
                     let id = direct_field(&mut r, 256)?;
                     ensure!(r.0.is_empty(), "trailing direct request");
-                    Self::Direct(a, b, source, id)
+                    if kind == 36 { Self::OpenDirect(a, b, source, id) } else { Self::Direct(a, b, source, id) }
                 }
                 7 if b > 0 && r.0.len() == 16 => Self::Device(a, b, r.id()?),
                 6 if b > 0 && r.0.is_empty() => Self::Refusal(a, b),
@@ -759,6 +760,11 @@ impl Remote<'_> {
             .await?;
         ensure!(reply.first() == Some(&1), "group planning unavailable");
         Ok(reply)
+    }
+    pub async fn open_direct(
+        &self, left: i64, right: i64, source: Option<&str>, source_id: Option<&str>,
+    ) -> Result<Bytes> {
+        self.view.moderation_call(Query::OpenDirect(left, right, source, source_id), self.trace).await
     }
     pub async fn direct(
         &self,
@@ -1111,6 +1117,12 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::WritePreference(1, 2, 0).encode(t).is_err());
     assert!(Query::Preference(1, 2, 7).encode(t).is_err());
     assert!(Query::Preference(1, 0, 1).encode(t).is_err());
+    let mut open = Query::OpenDirect(1, 2, Some("source"), None).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&open)?.1, Query::OpenDirect(1,2,Some("source"),None)));
+    open.push(0);
+    assert!(Query::decode(&open).is_err());
+    assert!(Query::OpenDirect(2, 1, None, None).encode(t).is_err());
+    assert!(Query::OpenDirect(1, 2, Some(&"a".repeat(65)), None).encode(t).is_err());
     let mut lookup = Query::DirectLookup(1, 2).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&lookup)?.1, Query::DirectLookup(1, 2)));
     lookup.push(0);
