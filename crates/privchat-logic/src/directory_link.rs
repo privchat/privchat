@@ -92,6 +92,13 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Membership(channel, user, data) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                crate::membership::Membership::extended_preflight(pool, channel, user, data).await?
+            }
             Query::Plan(channel, user, action) => {
                 let pool = self
                     .planner
@@ -334,7 +341,13 @@ pub async fn listener_with_reads(
         .protocol(tcp)
         .limits(
             msgtrans::ServerLimits::new()
-                .max_payload_size(160)
+                .max_payload_size(
+                    if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
+                        privchat_internal::directory_link::moderation::MAX_CHANGE + 73
+                    } else {
+                        160
+                    },
+                )
                 .max_metadata_size(64),
         )
         .max_connections(allowed.len().saturating_mul(4).max(16))

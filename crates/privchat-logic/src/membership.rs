@@ -866,3 +866,184 @@ impl Membership {
         .transpose()
     }
 }
+
+// The change is request-only. Never deserialize a peer-supplied WAL image.
+// New enum variants must be appended, or the request version must change.
+fn membership_codec() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_big_endian()
+        .with_fixint_encoding()
+        .with_limit(65535)
+        .reject_trailing_bytes()
+}
+
+impl Change {
+    pub fn encode_extended(&self) -> Result<Vec<u8>> {
+        use bincode::Options;
+        ensure!(
+            self.moderation_action().is_none(),
+            "expected extended change"
+        );
+        let mut data = vec![1];
+        membership_codec().serialize_into(&mut data, self)?;
+        Ok(data)
+    }
+    fn decode_extended(data: &[u8]) -> Result<Self> {
+        use bincode::Options;
+        ensure!(
+            data.first() == Some(&1) && data.len() <= 65536,
+            "invalid membership format"
+        );
+        let change: Self = membership_codec().deserialize(&data[1..])?;
+        ensure!(
+            change.encode_extended()? == data,
+            "noncanonical membership change"
+        );
+        Ok(change)
+    }
+}
+
+impl Membership {
+    pub async fn extended_preflight(
+        pool: &sqlx::PgPool,
+        channel: i64,
+        user: i64,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let change = Change::decode_extended(data)?;
+        let mut tx = pool.begin().await?;
+        let Some(command) = Self::plan(&mut tx, channel, user, change).await? else {
+            tx.rollback().await?;
+            return Ok(vec![2]);
+        };
+        command.persist(&mut tx).await?;
+        tx.rollback().await?;
+        let mut reply = privchat_internal::moderation::encode_predecessor(Some(Predecessor {
+            ts: command.ts,
+            version: command.version,
+            pts: command.pts,
+            owner: command.owner,
+            role: command.prior_role,
+            group_version: command.group_version,
+        }));
+        if let Some(v) = command.retired {
+            for value in [v.group, v.member, v.entity] {
+                reply.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        Ok(reply)
+    }
+
+    pub fn from_extended(
+        channel: i64,
+        user: i64,
+        change: Change,
+        reply: &[u8],
+    ) -> Result<Option<Self>> {
+        ensure!(
+            change.moderation_action().is_none(),
+            "unexpected fixed operation"
+        );
+        if reply == [2] && matches!(change, Change::Approve { .. }) {
+            return Ok(None);
+        }
+        let dissolve = matches!(change, Change::AdminDissolve);
+        ensure!(
+            reply.len() == if dissolve { 67 } else { 43 },
+            "invalid membership reply"
+        );
+        let p = privchat_internal::moderation::decode_predecessor(&reply[..43])?;
+        let versioned = matches!(
+            change,
+            Change::Approve { .. }
+                | Change::Policy { .. }
+                | Change::RotateQr { .. }
+                | Change::QrJoin { .. }
+        );
+        ensure!(
+            versioned == p.group_version.is_some(),
+            "incorrect membership version shape"
+        );
+        let retired = if dissolve {
+            Some(RetiredVersions {
+                group: i64::from_be_bytes(reply[43..51].try_into()?),
+                member: i64::from_be_bytes(reply[51..59].try_into()?),
+                entity: i64::from_be_bytes(reply[59..67].try_into()?),
+            })
+        } else {
+            None
+        };
+        let command = Self {
+            channel,
+            user,
+            ts: p.ts,
+            version: p.version,
+            pts: p.pts,
+            owner: p.owner,
+            prior_role: p.role,
+            group_version: p.group_version,
+            retired,
+            change,
+        };
+        command.validate()?;
+        Ok(Some(command))
+    }
+}
+
+#[cfg(test)]
+mod moderation_codec {
+    use super::*;
+
+    #[test]
+    fn membership_frames_reject_unversioned_or_ambiguous_commands() -> Result<()> {
+        let mut data = Change::QrJoin {
+            key: "abcdefghijklmnop".into(),
+        }
+        .encode_extended()?;
+        assert!(matches!(
+            Change::decode_extended(&data)?,
+            Change::QrJoin { .. }
+        ));
+        for n in 0..data.len() {
+            assert!(Change::decode_extended(&data[..n]).is_err());
+        }
+        data[0] = 2;
+        assert!(Change::decode_extended(&data).is_err());
+        data[0] = 1;
+        data.push(0);
+        assert!(Change::decode_extended(&data).is_err());
+        assert!(Change::Leave.encode_extended().is_err());
+        assert!(Change::QrJoin {
+            key: "x".repeat(65536)
+        }
+        .encode_extended()
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dissolution_requires_all_three_retired_version_ceilings() -> Result<()> {
+        let mut reply = privchat_internal::moderation::encode_predecessor(Some(Predecessor {
+            ts: 100,
+            version: 3,
+            pts: 5,
+            owner: 2,
+            role: Some(0),
+            group_version: None,
+        }));
+        for n in [11_i64, 22, 33] {
+            reply.extend_from_slice(&n.to_be_bytes());
+        }
+        for n in 0..reply.len() {
+            assert!(Membership::from_extended(1, 2, Change::AdminDissolve, &reply[..n]).is_err());
+        }
+        let m = Membership::from_extended(1, 2, Change::AdminDissolve, &reply)?.unwrap();
+        let v = m.retired.unwrap();
+        assert_eq!((v.group, v.member, v.entity), (11, 22, 33));
+        reply[43] = 255;
+        assert!(Membership::from_extended(1, 2, Change::AdminDissolve, &reply).is_err());
+        assert!(Membership::from_extended(1, 2, Change::AdminDissolve, &[2]).is_err());
+        Ok(())
+    }
+}

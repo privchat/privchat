@@ -1,5 +1,5 @@
 //! Ordered preflight reads. Never replicate a roster or consult it during replay.
-use anyhow::Result;
+use anyhow::{ensure, Result};
 
 pub enum Target {
     Member { user: i64, until: i64 },
@@ -102,4 +102,55 @@ pub struct Predecessor {
     pub owner: i64,
     pub role: Option<i16>,
     pub group_version: Option<i64>,
+}
+
+use bytes::{Buf, BufMut};
+pub fn encode_predecessor(plan: Option<Predecessor>) -> Vec<u8> {
+    let Some(p) = plan else { return vec![2] };
+    let mut data = Vec::with_capacity(43);
+    data.put_u8(1);
+    for value in [
+        p.ts,
+        p.version,
+        p.pts,
+        p.owner,
+        p.group_version.unwrap_or(0),
+    ] {
+        data.put_i64(value);
+    }
+    data.put_i16(p.role.unwrap_or(-1));
+    data
+}
+pub fn decode_predecessor(reply: &[u8]) -> Result<Predecessor> {
+    ensure!(
+        reply.len() == 43 && reply[0] == 1,
+        "moderation plan unavailable"
+    );
+    let mut r = &reply[1..];
+    let (ts, version, pts, owner, group) = (
+        r.get_i64(),
+        r.get_i64(),
+        r.get_i64(),
+        r.get_i64(),
+        r.get_i64(),
+    );
+    let role = r.get_i16();
+    let role = (role != -1).then_some(role);
+    ensure!(
+        ts > 0
+            && version >= 0
+            && pts >= 0
+            && owner > 0
+            && role.is_none_or(|v| (0..=2).contains(&v))
+            && group >= 0,
+        "invalid predecessor"
+    );
+    Ok(Predecessor {
+        ts,
+        version,
+        pts,
+        owner,
+        role,
+        group_version: (group > 0).then_some(group),
+    })
 }

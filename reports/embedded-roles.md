@@ -940,7 +940,8 @@ same authoritative application database on the writable primary. The
 optional planner pool has four connections. Its principal must be able
 to lock channel and group rows, read PTS and membership, perform the
 existing group, membership, participant, membership interval and
-user channel writes (including triggers), and allocate group versions.
+user channel and join request writes (including triggers), allocate
+group versions and perform the cascade deletes needed by dissolution.
 Keep the ordinary lookup credential read-only. Enable
 `PRIVCHAT_REMOTE_MODERATION=plan` on registered regional Msg voters
 after deploying Logic. Set it back to `1` before removing the planner.
@@ -949,14 +950,19 @@ Msg holds the existing order guard and drains earlier projections. The
 request authenticates the current Msg lease. Supported actions include
 member mute and unmute, expiry with an expected deadline, a dedicated
 group mute toggle, direct join, leave, role change and ownership
-transfer. The planner uses the original invitation and operator fields.
+transfer. The extended request also covers QR joins and rotation,
+application creation, rejection and expiry, approval, mixed policy
+updates and dissolution. The planner uses the original invitation and
+operator fields.
 A missing inviter or operator remains reserved for the existing trusted
 internal call paths. Logic plans and executes the mutation inside a
 rollback-only transaction. Sequence values may be consumed even on
 rollback. A successful 43-byte reply supplies the timestamp, membership
 version, PTS, owner, group version and previous role. The signed role
-value -1 means absent and is accepted only for a join. Conditional
-expiry, duplicate join and repeated leave may return a no-op.
+value -1 means absent. Conditional expiry, duplicate join, repeated
+leave and an approval without a current pending request may return a
+no-op. Dissolution appends three signed 64-bit version ceilings for
+group, member and entity recovery. All three must be nonnegative.
 Msg reconstructs the existing WAL command
 from its original intent, validates it and submits through Raft. A
 failed preflight never retries against the local pool. Projection
@@ -964,6 +970,16 @@ still checks the predecessor before applying the change.
 
 In plan mode, the pending group mute keeps a lookup marker and queries
 Logic for the sender during projection lag. It never copies a full
-roster over the network. QR joins, QR rotation, approval workflows,
-dissolution and mixed group settings still use embedded preflight.
-The projection writer is unchanged.
+roster over the network. Approval cache hydration, request lookups,
+history and the projection writer still use embedded storage.
+
+Extended requests use operation 4 under the same msgtrans selector.
+The 73-byte prefix includes the directory token, operation, channel and
+subject. The remaining bytes start with version 1 followed by the
+existing Change enum encoded with bincode 1.3, big-endian fixed integers.
+The version and change together are limited to 64 KiB. Trailing data,
+unknown versions and operations with a dedicated short encoding are
+rejected. Preserve enum ordering and field layout for that version.
+The original 160-byte request limit remains on listeners without
+a planner. Deploy all Logic seeds before enabling the new voters.
+The Raft WAL and client protocol remain unchanged.

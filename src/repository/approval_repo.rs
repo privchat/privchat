@@ -29,6 +29,7 @@ use std::sync::Arc;
 /// 群审批申请仓库。
 #[derive(Clone)]
 pub struct ApprovalRepository {
+    pub(crate) moderation: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pool: Arc<PgPool>,
 }
 
@@ -104,7 +105,7 @@ impl From<JoinRequestRow> for JoinRequest {
 
 impl ApprovalRepository {
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self { pool, moderation: Arc::default() }
     }
 
     pub(crate) async fn regional_create(&self, req: &JoinRequest) -> Result<JoinRequest> {
@@ -125,9 +126,9 @@ impl ApprovalRepository {
             .bind(req.group_id as i64).bind(req.user_id as i64).fetch_optional(self.pool.as_ref()).await.map_err(regional::failure)? {
             let existing=JoinRequest::from(row);
             if existing.expires_at.is_none_or(|end|end>=now) { return Ok(existing); }
-            regional::application::commit(Application::Expire{ request:existing.request_id, at:now }, &self.pool,req.group_id,req.user_id).await.map_err(regional::failure)?;
+            regional::application::commit(Application::Expire{ request:existing.request_id, at:now }, &self.pool, self.moderation.get(),req.group_id,req.user_id).await.map_err(regional::failure)?;
         }
-        regional::application::commit(Application::Create(Box::new(req.clone())), &self.pool, req.group_id, req.user_id)
+        regional::application::commit(Application::Create(Box::new(req.clone())), &self.pool, self.moderation.get(), req.group_id, req.user_id)
             .await
             .map_err(regional::failure)?;
         Ok(req.clone())
@@ -264,7 +265,7 @@ impl ApprovalRepository {
                     ))
                 }
             };
-            regional::application::commit(command, &self.pool, current.group_id, current.user_id)
+            regional::application::commit(command, &self.pool, self.moderation.get(), current.group_id, current.user_id)
                 .await
                 .map_err(regional::failure)?;
             return Ok(true);

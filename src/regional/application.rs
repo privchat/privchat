@@ -1,27 +1,22 @@
 //! Pending join requests share the group's partition and ordering guard.
-use super::{
-    membership::{Change, Membership},
-    *,
-};
+use super::{membership::Change, *};
 pub(crate) use privchat_logic::application::Application;
 // The caller holds ORDER from the pending-row lookup until projection.
 pub(crate) async fn commit(
     command: Application,
     pool: &sqlx::PgPool,
+    view: Option<&privchat_internal::directory_agent::View>,
     ch: u64,
     user: u64,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    let action = Membership::plan(
-        &mut tx,
+    let action = membership::preflight(
+        view,
+        pool,
         ch.try_into()?,
         user.try_into()?,
         Change::Application(command),
     )
     .await?
     .context("request not applicable")?;
-    let image = Image::Membership(action);
-    image.persist(&mut tx).await?;
-    tx.rollback().await?;
-    image.submit_projected().await
+    Image::Membership(action).submit_projected().await
 }

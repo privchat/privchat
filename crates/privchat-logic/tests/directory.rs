@@ -566,6 +566,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(remote.plan(g, member, transfer).await.is_err());
         assert!(remote.plan(g, owner, Action::Group(true)).await.is_err());
         assert!(remote.plan(g, member, Action::Group(true)).await?.is_some());
+        extended_membership(&pool, &remote, g, member, newcomer).await?;
         let device = Uuid::new_v4().to_string();
         let key = format!("client:11:{device}:7");
         sqlx::query(
@@ -740,5 +741,127 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
     msg.shutdown().await;
     wait(|| view.targets().is_empty()).await?;
     gate.shutdown().await;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn extended_membership(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    g: i64,
+    owner: i64,
+    user: i64,
+) -> Result<()> {
+    use chrono::{Duration, Utc};
+    use privchat_logic::{
+        application::{Application, JoinMethod, JoinRequest, JoinRequestStatus},
+        membership::{Change, Membership},
+    };
+    let plan = |uid, change: Change| async move {
+        let req = change.encode_extended()?;
+        let reply = remote.membership(g, uid, &req).await?;
+        Membership::from_extended(g, uid, change, &reply)
+    };
+    let apply = |uid, change| async move {
+        let command = plan(uid, change).await?.unwrap();
+        let mut tx = pool.begin().await?;
+        command.persist(&mut tx).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let old: String = sqlx::query_scalar("SELECT qr_key FROM privchat_groups WHERE group_id=$1")
+        .bind(g)
+        .fetch_one(pool)
+        .await?;
+    let key = Uuid::new_v4().simple().to_string()[..16].to_owned();
+    let rotate = Change::RotateQr {
+        previous: old.clone(),
+        next: key.clone(),
+    };
+    assert!(plan(user, rotate.clone()).await.is_err());
+    apply(owner, rotate.clone()).await?;
+    assert!(plan(owner, rotate).await.is_err());
+    let create = |id: &str, expired: bool| {
+        let created = Utc::now() - Duration::hours(2);
+        Change::Application(Application::Create(Box::new(JoinRequest {
+            request_id: id.to_owned(),
+            group_id: g as u64,
+            user_id: user as u64,
+            method: JoinMethod::QRCode {
+                qr_code_id: key.clone(),
+            },
+            status: JoinRequestStatus::Pending,
+            message: Some("申请".into()),
+            created_at: created,
+            updated_at: created,
+            expires_at: expired.then_some(created + Duration::hours(1)),
+            handler_id: None,
+            reject_reason: None,
+        })))
+    };
+    let request = Uuid::new_v4().to_string();
+    apply(user, create(&request, true)).await?;
+    apply(
+        user,
+        Change::Application(Application::Expire {
+            request,
+            at: Utc::now(),
+        }),
+    )
+    .await?;
+    let request = Uuid::new_v4().to_string();
+    apply(user, create(&request, false)).await?;
+    apply(
+        user,
+        Change::Application(Application::Reject {
+            request,
+            at: Utc::now(),
+            handler: owner,
+            reason: Some("test".into()),
+        }),
+    )
+    .await?;
+    let request = Uuid::new_v4().to_string();
+    apply(user, create(&request, false)).await?;
+    let approve = Change::Approve {
+        request,
+        handler: owner,
+        at: Utc::now(),
+    };
+    apply(user, approve.clone()).await?;
+    assert!(plan(user, approve).await?.is_none());
+    let policy = Change::Policy {
+        allow_search: Some(true),
+        join_policy: Some(2),
+        allow_member_invite: None,
+        allow_member_add_friend: None,
+        all_muted: None,
+        allow_member_post: None,
+        forbid_forward: None,
+        mute_only: false,
+        description: Some("test".into()),
+        announcement: Some("notice".into()),
+        max_members: Some(100),
+    };
+    assert!(plan(user, policy.clone()).await.is_err());
+    apply(owner, policy).await?;
+    let leave = remote
+        .plan(g, user, privchat_internal::moderation::Action::Leave)
+        .await?
+        .unwrap();
+    let mut tx = pool.begin().await?;
+    Membership::from_moderation(g, user, privchat_internal::moderation::Action::Leave, leave)?
+        .persist(&mut tx)
+        .await?;
+    tx.commit().await?;
+    assert!(plan(user, Change::QrJoin { key: old }).await.is_err());
+    apply(user, Change::QrJoin { key }).await?;
+    assert!(plan(user, Change::AdminDissolve).await.is_err());
+    let dissolve = plan(owner, Change::AdminDissolve).await?.unwrap();
+    let mut tx = pool.begin().await?;
+    let retired = dissolve.retired_versions(&mut tx).await?.unwrap();
+    assert!(retired.group > 0 && retired.member > 0);
+    dissolve.persist(&mut tx).await?;
+    tx.rollback().await?;
     Ok(())
 }

@@ -699,6 +699,7 @@ impl ChatServer {
 
         // 创建审批服务（#72A：pending 申请持久化到 DB，重启不丢）
         let approval_repo = Arc::new(crate::repository::ApprovalRepository::new(pool.clone()));
+        let moderation = approval_repo.moderation.clone();
         let approval_service = Arc::new(crate::service::ApprovalService::new(approval_repo));
         // 启动从 DB 恢复所有 pending 申请进缓存；失败不阻塞启动（降级为空缓存）。
         match approval_service.load_pending().await {
@@ -708,9 +709,9 @@ impl ChatServer {
 
         // 创建会话服务（需要在其他服务之前创建，因为其他服务可能依赖它）
         info!("🔧 初始化会话服务...");
-        let channel_service = Arc::new(crate::service::ChannelService::new_with_repository(
-            channel_repository.clone(),
-        ));
+        let mut channels = crate::service::ChannelService::new_with_repository(channel_repository.clone());
+        channels.moderation = moderation;
+        let channel_service = Arc::new(channels);
         // 新建 DM 的 channel 失效由 ChannelService 统一发（五个创建入口共用一条出口）。
         channel_service
             .set_entity_invalidation_transport(connection_manager.clone())

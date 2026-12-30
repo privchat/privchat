@@ -2,9 +2,11 @@
 use super::*;
 use crate::moderation::{Action, Audience, Moderation, Predecessor, Target};
 pub const HEADER: &[u8] = b"PC/logic/moderation/1";
+pub const MAX_CHANGE: usize = 64 * 1024;
 pub enum Query<'a> {
     Until(i64, i64),
     Plan(i64, i64, Action),
+    Membership(i64, i64, &'a [u8]),
     Claim(i64, &'a str, u64, bool),
 }
 impl<'a> Query<'a> {
@@ -12,6 +14,16 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Membership(channel, user, change) => {
+                ensure!(
+                    (1..=MAX_CHANGE).contains(&change.len()),
+                    "invalid change length"
+                );
+                b.put_u8(4);
+                b.put_i64(channel);
+                b.put_i64(user);
+                b.extend_from_slice(change);
+            }
             Self::Plan(channel, user, action) => {
                 b.put_u8(3);
                 b.put_i64(channel);
@@ -137,6 +149,7 @@ impl<'a> Query<'a> {
                     ensure!(r.0.is_empty(), "trailing action data");
                     Self::Plan(a, b, action)
                 }
+                4 if b > 0 && (1..=MAX_CHANGE).contains(&r.0.len()) => Self::Membership(a, b, r.0),
                 _ => bail!("invalid moderation query"),
             },
         ))
@@ -146,60 +159,25 @@ pub struct Remote<'a> {
     pub view: &'a crate::directory_agent::View,
     pub trace: Uuid,
 }
-pub fn encode_plan(plan: Option<Predecessor>) -> Vec<u8> {
-    let Some(p) = plan else { return vec![2] };
-    let mut data = Vec::with_capacity(43);
-    data.put_u8(1);
-    for value in [
-        p.ts,
-        p.version,
-        p.pts,
-        p.owner,
-        p.group_version.unwrap_or(0),
-    ] {
-        data.put_i64(value);
-    }
-    data.put_i16(p.role.unwrap_or(-1));
-    data
-}
+pub use crate::moderation::encode_predecessor as encode_plan;
 fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     if reply == [2] && action.allows_noop() {
         return Ok(None);
     }
+    let p = crate::moderation::decode_predecessor(reply)?;
     ensure!(
-        reply.len() == 43 && reply[0] == 1,
-        "moderation plan unavailable"
-    );
-    let mut r = Reader(&reply[1..]);
-    let (ts, version, pts, owner, group) = (
-        r.number()?,
-        r.number()?,
-        r.number()?,
-        r.number()?,
-        r.number()?,
-    );
-    let role = i16::from_be_bytes(r.take(2)?.try_into()?);
-    let role = (role != -1).then_some(role);
-    ensure!(
-        ts > 0
-            && version >= 0
-            && pts >= 0
-            && owner > 0
-            && action.accepts_prior_role(role)
-            && group >= 0
-            && (group > 0) == action.allocates_group_version(),
+        action.accepts_prior_role(p.role)
+            && action.allocates_group_version() == p.group_version.is_some(),
         "invalid predecessor"
     );
-    Ok(Some(Predecessor {
-        ts,
-        version,
-        pts,
-        owner,
-        role,
-        group_version: (group > 0).then_some(group),
-    }))
+    Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn membership(&self, channel: i64, user: i64, change: &[u8]) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::Membership(channel, user, change), self.trace)
+            .await
+    }
     pub async fn plan(
         &self,
         channel: i64,
