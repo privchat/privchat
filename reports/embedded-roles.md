@@ -1985,3 +1985,34 @@ starts private PostgreSQL, applies the release migrations and selects the
 exact ignored case. The combined audit requires the matching profile,
 one named success and zero skipped or failed cases in `directory.log`.
 An older profile without this stage cannot satisfy the new audit.
+
+### Privacy and ordered send authorization
+
+The Logic crate owns the privacy defaults, stored settings parser, field
+patches, PostgreSQL access and platform username search setting. The root
+service retains its existing public types through re-exports. Ordinary
+message proposals call Logic's send policy under the coordinator's existing
+transaction and ordering guards. The same parser now handles the privacy
+API and direct messages from non-friends. Assistant ownership, blocks,
+friendship status and group posting rules remain part of that decision.
+The coordinator still controls the account write, commit and rollback.
+These calls are embedded. Moving the lock lifetime across a remote call
+remains outstanding.
+
+Missing fields inherit their defaults. Unknown keys are ignored. An explicit
+JSON null in a known boolean field now fails validation, as do strings and
+numbers. Before upgrading, check for affected accounts with the following
+read-only query. Repair the affected fields through the normal privacy patch
+using the account's intended values. A malformed remaining field causes
+the patch transaction to roll back.
+
+```sql
+SELECT user_id, key
+FROM privchat_users
+CROSS JOIN unnest(ARRAY[
+  'allow_add_by_group', 'allow_add_by_card', 'allow_search_by_phone',
+  'allow_search_by_username', 'allow_search_by_email', 'allow_search_by_qrcode',
+  'allow_view_by_non_friend', 'allow_receive_message_from_non_friend'
+]) AS fields(key)
+WHERE jsonb_typeof(privacy_settings -> key) = 'null';
+```

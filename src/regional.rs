@@ -299,7 +299,9 @@ use privchat_protocol::{
 };
 use serde_json::json;
 
-use privchat_logic::proposal::{self, group_post_allowed};
+use privchat_logic::proposal;
+#[cfg(test)]
+use privchat_logic::proposal::group_post_allowed;
 
 /// Order permission refusals with grants and revocations. Only authenticated
 /// group members reach this path. A stale cache refusal is retriable.
@@ -373,7 +375,7 @@ pub(crate) async fn authorize_proposal<'db>(
         .map_err(failure)?;
     if !crate::config::is_system_user(sender_id) {
         let sender = sender_id as i64;
-        if !send_policy::allowed(&mut tx, ch, sender, ty, &recipients)
+        if !proposal::send_allowed(&mut tx, ch, sender, ty, &recipients)
             .await
             .map_err(failure)?
         {

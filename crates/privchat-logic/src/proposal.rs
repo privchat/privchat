@@ -138,13 +138,35 @@ pub async fn plan_position(
     .await?)
 }
 
-pub async fn direct_allowed(
+pub async fn send_allowed(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    sender: i64,
+    ty: i16,
+    recipients: &[i64],
+) -> Result<bool> {
+    if !recipients.contains(&sender) {
+        return Ok(false);
+    }
+    if ty == 0 {
+        let peer = recipients
+            .iter()
+            .copied()
+            .find(|id| *id != sender)
+            .unwrap_or(sender);
+        return direct_allowed(tx, channel, sender, peer).await;
+    }
+    Ok(active_sender(tx, sender).await?
+        && (ty != 1
+            || group_post_allowed(tx, channel, sender, chrono::Utc::now().timestamp_millis())
+                .await?))
+}
+
+async fn direct_allowed(
     tx: &mut Transaction<'_, Postgres>,
     channel: i64,
     sender: i64,
     peer: i64,
-    assistant_source: &str,
-    non_friend_allowed: impl FnOnce(Value) -> Result<bool>,
 ) -> Result<bool> {
     let (owner_pair,assistant,blocked,friends,removed,privacy):
         (bool,bool,bool,bool,bool,Value)=sqlx::query_as(
@@ -162,7 +184,7 @@ pub async fn direct_allowed(
          WHERE c.channel_id=$3 AND c.channel_type=0
            AND (c.direct_user1_id,c.direct_user2_id) IN (($1,$2),($2,$1))
          FOR SHARE OF s,p")
-        .bind(sender).bind(peer).bind(channel).bind(assistant_source)
+        .bind(sender).bind(peer).bind(channel).bind(crate::relationship::SOURCE)
         .fetch_optional(&mut **tx).await?.unwrap_or_default();
     if blocked || privacy.is_null() {
         return Ok(false);
@@ -173,7 +195,9 @@ pub async fn direct_allowed(
     if friends || peer == sender {
         return Ok(true);
     }
-    Ok(!removed && non_friend_allowed(privacy)?)
+    Ok(!removed
+        && crate::privacy::UserPrivacySettings::from_stored(peer as u64, Some(privacy))?
+            .allow_receive_message_from_non_friend)
 }
 
 pub async fn active_sender(tx: &mut Transaction<'_, Postgres>, sender: i64) -> Result<bool> {

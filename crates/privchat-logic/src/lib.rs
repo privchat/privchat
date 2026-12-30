@@ -20,6 +20,7 @@ pub mod placement;
 pub mod delivery;
 #[cfg(feature = "directory-link")]
 pub mod notices;
+pub mod privacy;
 pub mod proposal;
 pub mod read_cursor;
 pub mod relationship;

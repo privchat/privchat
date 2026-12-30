@@ -2,54 +2,9 @@
 //! re-evaluate policy when replaying a previously accepted event.
 use super::*;
 
-async fn direct_allowed(
-    tx: &mut Transaction<'_, Postgres>,
-    channel: i64,
-    sender: i64,
-    peer: i64,
-) -> Result<bool> {
-    proposal::direct_allowed(
-        tx,
-        channel,
-        sender,
-        peer,
-        crate::service::assistant_direct::SOURCE,
-        |privacy| {
-            Ok(
-                crate::service::PrivacyService::settings_from_stored(peer as u64, Some(privacy))?
-                    .allow_receive_message_from_non_friend,
-            )
-        },
-    )
-    .await
-}
-
-pub(super) async fn allowed(
-    tx: &mut Transaction<'_, Postgres>,
-    channel: i64,
-    sender: i64,
-    ty: i16,
-    recipients: &[i64],
-) -> Result<bool> {
-    if !recipients.contains(&sender) {
-        return Ok(false);
-    }
-    if ty == 0 {
-        let peer = recipients
-            .iter()
-            .copied()
-            .find(|id| *id != sender)
-            .unwrap_or(sender);
-        return direct_allowed(tx, channel, sender, peer).await;
-    }
-    Ok(proposal::active_sender(tx, sender).await?
-        && (ty != 1
-            || group_post_allowed(tx, channel, sender, chrono::Utc::now().timestamp_millis())
-                .await?))
-}
-
 #[cfg(test)]
 mod tests {
+    use privchat_logic::proposal::send_allowed as allowed;
     use super::*;
 
     #[tokio::test]
@@ -100,6 +55,12 @@ mod tests {
         sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id,created_at,updated_at) VALUES($1,0,$2,$3,1,1)")
             .bind(ch).bind(a).bind(b).execute(&mut *tx).await?;
         assert!(allowed(&mut tx, ch, a, 0, &ids).await?);
+        sqlx::query("UPDATE privchat_users SET privacy_settings=$2 WHERE user_id=$1")
+            .bind(b)
+            .bind(serde_json::json!({"allow_receive_message_from_non_friend": null}))
+            .execute(&mut *tx)
+            .await?;
+        assert!(allowed(&mut tx, ch, a, 0, &ids).await.is_err());
         sqlx::query("UPDATE privchat_users SET privacy_settings='{\"allow_receive_message_from_non_friend\":false}' WHERE user_id=$1")
             .bind(b).execute(&mut *tx).await?;
         assert!(!allowed(&mut tx, ch, a, 0, &ids).await?);

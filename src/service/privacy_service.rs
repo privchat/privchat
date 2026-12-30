@@ -17,6 +17,8 @@
 
 use crate::error::{Result, ServerError};
 use crate::infra::CacheManager;
+use privchat_logic::privacy;
+pub use privchat_logic::privacy::PrivacySettingsUpdate;
 use crate::model::privacy::{UserDetailSource, UserPrivacySettings};
 use crate::service::ChannelService;
 use crate::service::FriendService;
@@ -104,21 +106,15 @@ impl PrivacyService {
         }
     }
 
-    const PLATFORM_KEY_USERNAME_SEARCHABLE: &'static str = "privacy.username_searchable";
-
     /// 平台级:是否开放按用户名搜索(D4 顶层;默认 true)。懒加载 DB 一次,
     /// admin 更新时写库并同步内存,多实例部署下其它实例最迟重启后收敛
     /// (单实例 fail-closed 部署模型下即时生效)。
     pub async fn platform_username_searchable(&self) -> bool {
         if self.platform_loaded.load(Ordering::Acquire) == 0 {
-            let loaded: Option<bool> = sqlx::query_scalar(
-                "SELECT (value #>> '{}')::boolean FROM privchat_platform_settings WHERE key = $1",
-            )
-            .bind(Self::PLATFORM_KEY_USERNAME_SEARCHABLE)
-            .fetch_optional(self.channel_service.pool())
-            .await
-            .ok()
-            .flatten();
+            let loaded = privacy::username_searchable(self.channel_service.pool())
+                .await
+                .ok()
+                .flatten();
             if let Some(v) = loaded {
                 self.platform_username_searchable
                     .store(v, Ordering::Release);
@@ -130,17 +126,9 @@ impl PrivacyService {
 
     /// admin:更新平台级用户名搜索开关(写库 + 刷内存)。
     pub async fn set_platform_username_searchable(&self, enabled: bool) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO privchat_platform_settings (key, value, updated_at)
-             VALUES ($1, to_jsonb($2::boolean), $3)
-             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
-        )
-        .bind(Self::PLATFORM_KEY_USERNAME_SEARCHABLE)
-        .bind(enabled)
-        .bind(Utc::now().timestamp_millis())
-        .execute(self.channel_service.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}")))?;
+        privacy::set_username_searchable(self.channel_service.pool(), enabled)
+            .await
+            .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}")))?;
         self.platform_username_searchable
             .store(enabled, Ordering::Release);
         self.platform_loaded.store(1, Ordering::Release);
@@ -486,39 +474,9 @@ impl PrivacyService {
         &self,
         user_id: u64,
     ) -> Result<UserPrivacySettings> {
-        let row: Option<(serde_json::Value,)> =
-            sqlx::query_as("SELECT privacy_settings FROM privchat_users WHERE user_id = $1")
-                .bind(user_id as i64)
-                .fetch_optional(self.channel_service.pool())
-                .await
-                .map_err(|e| ServerError::Database(format!("查询隐私设置失败: {e}")))?;
-
-        Self::settings_from_stored(user_id, row.map(|(value,)| value))
-    }
-
-    /// 把 DB 里存的（部分字段）JSON 解析成完整设置。
-    ///
-    /// 缺字段是正常的增量存储；**已知字段类型不对是脏数据，必须报错**——
-    /// 回落默认等于把用户的限制悄悄关掉（默认允许非好友消息）。
-    /// 未知字段忽略：滚动升级期间新版本会写老版本不认识的键，
-    /// 拒绝未知字段会让老实例把整行判脏、进而拒发消息。
-    pub(crate) fn settings_from_stored(
-        user_id: u64,
-        stored: Option<serde_json::Value>,
-    ) -> Result<UserPrivacySettings> {
-        let mut settings = UserPrivacySettings::new(user_id);
-        if let Some(value) = stored {
-            if !value.is_null() {
-                let parsed: StoredPrivacySettings =
-                    serde_json::from_value(value).map_err(|e| {
-                        ServerError::Database(format!(
-                            "用户 {user_id} 的隐私设置无法解析（脏数据，不按默认放行）: {e}"
-                        ))
-                    })?;
-                parsed.apply_to(&mut settings);
-            }
-        }
-        Ok(settings)
+        privacy::load(self.channel_service.pool(), user_id)
+            .await
+            .map_err(|e| ServerError::Database(format!("查询隐私设置失败: {e}")))
     }
 
     /// 更新隐私设置
@@ -545,36 +503,19 @@ impl PrivacyService {
             ));
         }
 
-        let patch = updates.to_patch_json();
-
         let mut write = crate::regional::account::Write::begin(self.channel_service.pool(), Some(user_id as i64))
             .await
             .map_err(|e| ServerError::Database(format!("开启隐私设置事务失败: {e}")))?;
 
-        let updated: Option<(serde_json::Value,)> = sqlx::query_as(
-            "UPDATE privchat_users \
-             SET privacy_settings = COALESCE(privacy_settings, '{}'::jsonb) || $2::jsonb, \
-                 updated_at = now_millis() \
-             WHERE user_id = $1 \
-             RETURNING privacy_settings",
-        )
-        .bind(user_id as i64)
-        .bind(&patch)
-        .fetch_optional(&mut *write.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("写入隐私设置失败: {e}")))?;
-
-        let Some((stored,)) = updated else {
-            write.tx.rollback().await.ok();
-            return Err(ServerError::NotFound(format!("用户 {user_id} 不存在")));
-        };
-
-        // 解析失败就回滚：宁可这次更新失败，也不留一行读不出来的设置。
-        let mut settings = match Self::settings_from_stored(user_id, Some(stored)) {
-            Ok(settings) => settings,
+        let mut settings = match privacy::patch(&mut write.tx, user_id, updates).await {
+            Ok(Some(settings)) => settings,
+            Ok(None) => {
+                write.tx.rollback().await.ok();
+                return Err(ServerError::NotFound(format!("用户 {user_id} 不存在")));
+            }
             Err(e) => {
                 write.tx.rollback().await.ok();
-                return Err(e);
+                return Err(ServerError::Database(format!("写入隐私设置失败: {e}")));
             }
         };
         write.commit(user_id as i64)
@@ -583,93 +524,6 @@ impl PrivacyService {
 
         settings.updated_at = Utc::now();
         Ok(settings)
-    }
-}
-
-/// DB 里存着的隐私设置（**部分字段**）。
-///
-/// 单独一个 DTO 而不是直接反序列化 [`UserPrivacySettings`]：存的是增量，
-/// 缺字段属正常，字段类型不对属脏数据——两者必须区分开，
-/// 否则「缺字段」和「坏数据」都会走到同一个「回落默认」，把限制策略关掉。
-/// 🔴 **不加 `deny_unknown_fields`**：滚动升级期间新版本会写入老版本不认识的
-/// 字段，拒绝未知字段等于让老实例把整行判成脏数据、进而拒发消息。
-/// 边界是「未知字段忽略，已知字段类型错误拒绝」。
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct StoredPrivacySettings {
-    allow_add_by_group: Option<bool>,
-    allow_add_by_card: Option<bool>,
-    allow_search_by_phone: Option<bool>,
-    allow_search_by_username: Option<bool>,
-    allow_search_by_email: Option<bool>,
-    allow_search_by_qrcode: Option<bool>,
-    allow_view_by_non_friend: Option<bool>,
-    allow_receive_message_from_non_friend: Option<bool>,
-    #[serde(default)]
-    user_id: Option<u64>,
-    #[serde(default)]
-    created_at: Option<serde_json::Value>,
-    #[serde(default)]
-    updated_at: Option<serde_json::Value>,
-}
-
-impl StoredPrivacySettings {
-    fn apply_to(self, settings: &mut UserPrivacySettings) {
-        macro_rules! apply {
-            ($($field:ident),+ $(,)?) => {
-                $(if let Some(value) = self.$field { settings.$field = value; })+
-            };
-        }
-        apply!(
-            allow_add_by_group,
-            allow_add_by_card,
-            allow_search_by_phone,
-            allow_search_by_username,
-            allow_search_by_email,
-            allow_search_by_qrcode,
-            allow_view_by_non_friend,
-            allow_receive_message_from_non_friend,
-        );
-    }
-}
-
-/// 隐私设置更新（部分更新）
-#[derive(Debug, Clone, Default)]
-pub struct PrivacySettingsUpdate {
-    pub allow_add_by_group: Option<bool>,
-    pub allow_add_by_card: Option<bool>,
-    pub allow_search_by_phone: Option<bool>,
-    pub allow_search_by_username: Option<bool>,
-    pub allow_search_by_email: Option<bool>,
-    pub allow_search_by_qrcode: Option<bool>,
-    pub allow_view_by_non_friend: Option<bool>,
-    pub allow_receive_message_from_non_friend: Option<bool>,
-}
-
-impl PrivacySettingsUpdate {
-    /// 只把**本次真正要改的字段**变成 JSON patch。
-    ///
-    /// 没设的字段不出现在 patch 里，因此 `privacy_settings || patch` 不会碰它们——
-    /// 这正是「两台设备同时改不同字段不会互相覆盖」的来源。
-    fn to_patch_json(&self) -> serde_json::Value {
-        let mut patch = serde_json::Map::new();
-        macro_rules! put {
-            ($($field:ident),+ $(,)?) => {
-                $(if let Some(value) = self.$field {
-                    patch.insert(stringify!($field).to_string(), serde_json::Value::Bool(value));
-                })+
-            };
-        }
-        put!(
-            allow_add_by_group,
-            allow_add_by_card,
-            allow_search_by_phone,
-            allow_search_by_username,
-            allow_search_by_email,
-            allow_search_by_qrcode,
-            allow_view_by_non_friend,
-            allow_receive_message_from_non_friend,
-        );
-        serde_json::Value::Object(patch)
     }
 }
 
