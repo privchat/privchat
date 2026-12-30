@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from gate_capacity import Capacity, order_failures, pair_admission_error, report_line
-from gate_msg_acceptance import burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
+from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
 
 
 class CapacityOutcomes(unittest.TestCase):
@@ -63,6 +63,28 @@ class CapacityOutcomes(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"marker=False"):
                 burst_markers(clients,"acks")
 
+    def test_logic_failure_window_rejects_partial_lines_and_unknown_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"logic.log"
+            self.assertEqual(logic_failures(path), {})
+            path.write_bytes(b"logic_read_failure other lookup refused\n" + b"x"*1048576 +
+                b"\nlogic_read_failure snapshot admission refused\n"*2 +
+                b"logic_read_failure notice grant timeout\n"
+                b"logic_read_failure snapshot lookup timeout raw\n"
+                b"logic_read_failure secret lookup timeout\n"
+                b"logic_read_failure delivery lookup refused")
+            self.assertEqual(logic_failures(path), {"snapshot admission refused": 2, "notice grant timeout": 1})
+
+    def test_snapshot_failure_diagnostics_sum_voters_and_ignore_unknowns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"raft-1.log").write_text("msg_snapshot_failure refused\nmsg_snapshot_failure token\n")
+            (root/"raft-2.log").write_text("msg_snapshot_failure refused\nmsg_snapshot_failure timeout")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                report_lookup_failures(root)
+            self.assertEqual(out.getvalue(), "burst Msg snapshot failures {'refused': 2}\n")
+
     def test_burst_worker_failure_redacts_raw_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -72,6 +94,9 @@ class CapacityOutcomes(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cause=order-unavailable") as failure:
                 burst_markers([(worker, Mock(poll=lambda: 1), [])], "acks")
             self.assertNotIn("private", str(failure.exception))
+            (root/"burst-1.log").write_text('Error: Server { code: 3, message: "channel snapshot unavailable" }\n')
+            with self.assertRaisesRegex(RuntimeError, "cause=channel-snapshot-3"):
+                burst_markers([(worker, Mock(poll=lambda: 1), [])], "acks")
 
     def test_trace_requires_unique_match_and_preserves_unmeasured_time(self):
         with tempfile.TemporaryDirectory() as directory:

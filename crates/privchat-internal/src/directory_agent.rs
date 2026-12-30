@@ -642,9 +642,42 @@ impl PublicationClient {
     }
 }
 
+type LookupSlot = tokio::sync::Mutex<(usize, Option<Arc<Client>>)>;
+
+struct DeliveryBudget {
+    pending: tokio::sync::Semaphore,
+    calls: tokio::sync::Semaphore,
+    notices: tokio::sync::Semaphore,
+}
+
+impl DeliveryBudget {
+    fn new() -> Self {
+        Self {
+            pending: tokio::sync::Semaphore::new(64),
+            calls: tokio::sync::Semaphore::new(6),
+            notices: tokio::sync::Semaphore::new(1),
+        }
+    }
+
+    async fn enter(
+        &self,
+        notice: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        if notice {
+            // One notice worker per serving Msg, including completion.
+            return Ok(self.notices.try_acquire()?);
+        }
+        let _pending = self.pending.try_acquire()?;
+        Ok(tokio::time::timeout_at(deadline, self.calls.acquire()).await??)
+    }
+}
+
 struct ModerationLink {
     tls: PublicationClient,
-    slot: tokio::sync::Mutex<(usize, Option<Arc<Client>>)>,
+    slot: LookupSlot,
+    delivery_slot: LookupSlot,
+    delivery: DeliveryBudget,
     permits: tokio::sync::Semaphore,
 }
 impl View {
@@ -653,6 +686,8 @@ impl View {
         self.moderation = Some(Arc::new(ModerationLink {
             tls,
             slot: tokio::sync::Mutex::new((0, None)),
+            delivery_slot: tokio::sync::Mutex::new((0, None)),
+            delivery: DeliveryBudget::new(),
             permits: tokio::sync::Semaphore::new(32),
         }));
         Ok(())
@@ -674,18 +709,31 @@ impl View {
         trace: Uuid,
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
-        let _permit = link.permits.try_acquire()?;
-        ensure!(self.locally_ready(), "Msg inactive");
-        let grant = self
-            .state
-            .read()
-            .unwrap()
-            .grant
-            .context("missing Msg lease")?;
-        let data = query.encode(grant)?;
+        use crate::directory_link::moderation::Query;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        ensure!(self.locally_ready(), "Msg inactive");
+        let grant = self.projection_grant()?;
+        // Queue delivery work before taking a shared RPC permit. Keep one
+        // separate slot for completing a leased notification batch. Neither
+        // path may bridge re-registration or reset its deadline while waiting.
+        let delivery = match &query {
+            Query::Delivery(_) => Some(link.delivery.enter(false, deadline).await?),
+            Query::Notices(_) => Some(link.delivery.enter(true, deadline).await?),
+            _ => None,
+        };
+        let connection = if delivery.is_some() {
+            &link.delivery_slot
+        } else {
+            &link.slot
+        };
+        let _permit = link.permits.try_acquire()?;
+        ensure!(
+            self.locally_ready() && self.projection_grant()? == grant,
+            "Msg lease changed"
+        );
+        let data = query.encode(grant)?;
         let client = tokio::time::timeout_at(deadline, async {
-            let mut slot = link.slot.lock().await;
+            let mut slot = connection.lock().await;
             if let Some(c) = &slot.1 {
                 return Ok::<_, anyhow::Error>(c.clone());
             }
@@ -698,19 +746,52 @@ impl View {
             Ok(client)
         })
         .await??;
+        ensure!(
+            self.locally_ready() && self.projection_grant()? == grant,
+            "Msg lease changed"
+        );
         let result =
             tokio::time::timeout_at(deadline, client.moderation_request(data, trace)).await;
+        if matches!(query, Query::Channel(_, _))
+            && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
+        {
+            match &result {
+                Err(_) => eprintln!("msg_snapshot_failure timeout"),
+                Ok(Err(_)) => eprintln!("msg_snapshot_failure transport"),
+                Ok(Ok(data)) if data.first() != Some(&1) => {
+                    eprintln!("msg_snapshot_failure refused")
+                }
+                _ => (),
+            }
+        }
         if !matches!(&result, Ok(Ok(_))) {
-            if let Ok(mut slot) = link.slot.try_lock() {
+            if let Ok(mut slot) = connection.try_lock() {
                 if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
                     slot.1 = None;
                 }
             }
         }
         ensure!(
-            self.locally_ready() && self.owns(grant.epoch, grant.generation),
+            self.locally_ready() && self.projection_grant()? == grant,
             "Msg lease changed"
         );
         Ok(result??)
     }
+}
+
+#[tokio::test]
+async fn moderation_delivery_wait_does_not_consume_notice_capacity() -> Result<()> {
+    let budget = DeliveryBudget::new();
+    let held = budget.calls.acquire_many(6).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+    let pending = budget.pending.acquire_many(64).await?;
+    let notice = budget.enter(true, deadline).await?;
+    assert!(budget.enter(true, deadline).await.is_err());
+    drop(pending);
+    assert!(budget.enter(false, deadline).await.is_err());
+    assert_eq!(budget.pending.available_permits(), 64);
+    drop((held, notice));
+    assert_eq!(budget.calls.available_permits(), 6);
+    assert_eq!(budget.notices.available_permits(), 1);
+    Ok(())
 }

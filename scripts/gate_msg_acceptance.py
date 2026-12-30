@@ -1,4 +1,5 @@
 """Local-only acceptance scenarios, called inside gate_msg_e2e's ExitStack."""
+from collections import Counter
 import concurrent.futures
 import hashlib
 import json
@@ -89,6 +90,11 @@ def burst_failure(directory):
     for pattern, label in [
         (b"missing ack at ", "missing-ack"),
         (b"duplicate id or pts gap", "sequence"),
+        (b"regional read barrier unavailable", "regional-barrier"),
+        (b"difference view unavailable", "difference-view"),
+        (b"channel snapshot unavailable", "channel-snapshot"),
+        (b"proposal rejected before raft", "admission"),
+        ("服务暂时不可用，请稍后重试".encode(), "policy-unavailable"),
         (b"message order unavailable", "order-unavailable"),
         (b"message outcome unknown", "ambiguous-proposal"),
         (b"channel queue unavailable", "queue-unavailable"),
@@ -106,6 +112,40 @@ def burst_failure(directory):
     return "other"
 
 
+def failure_tail(path):
+    """Read at most the last MiB, excluding any cut line at the start."""
+    try:
+        with path.open("rb") as f:
+            if f.seek(0, 2) > 1048576:
+                f.seek(-1048576, 2)
+                f.readline(1048576)
+            else:
+                f.seek(0)
+            return f.read(1048576)
+    except OSError:
+        return b""
+
+
+def logic_failures(path):
+    rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|other) "
+                      rb"(?:decode|admission|grant|lookup) (?:refused|timeout))\n", failure_tail(path))
+    return dict(Counter(row.decode("ascii") for row in rows))
+
+
+def report_lookup_failures(directory):
+    # Count only fixed categories on complete lines. Never echo identifiers,
+    # database errors, trace metadata or untrusted message contents.
+    failures = logic_failures(directory/"logic.log")
+    if failures:
+        print("burst Logic failures", failures, flush=True)
+    tags = Counter()
+    for path in directory.glob("raft-*.log"):
+        rows = re.findall(rb"(?m)^msg_snapshot_failure (timeout|transport|refused)\n", failure_tail(path))
+        tags.update(row.decode("ascii") for row in rows)
+    if tags:
+        print("burst Msg snapshot failures", dict(tags), flush=True)
+
+
 def burst_markers(clients, name):
     """A ready marker is valid only while its SDK process is waiting for go."""
     complete = True
@@ -113,6 +153,7 @@ def burst_markers(clients, name):
         marker = (directory / name).is_file()
         status = child.poll()
         if status is not None and (name == "ready" or status != 0 or not marker):
+            report_lookup_failures(directory.parent)
             raise RuntimeError(f"{directory.name} exited {status} while waiting for {name}, marker={marker}, cause={burst_failure(directory)}")
         complete &= marker
     return complete
@@ -896,6 +937,7 @@ class Acceptance:
             if self.args.acceptance=="migrate":
                 assert self.sql(f"SELECT count(*),count(distinct pts),max(pts)-min(pts)+1 FROM privchat_commit_log WHERE channel_id={moved} AND content->>'content' LIKE 'gate-load-%'")=="100|100|100"
             elif fast != 3 or lat[395] >= 1000:
+                report_lookup_failures(self.tmp)
                 # Keep the original speed gate, but still verify drain and
                 # every voter's applied prefix before failing the run.
                 capacity_error = f"burst failed: finished within 12s {fast}/3, P99 {lat[395]} ms (required <1000)"

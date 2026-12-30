@@ -870,7 +870,9 @@ impl CommittedTimelineDeliveryService {
                 }
             }
             tokio::select! {
-                _ = self.notice_wake.notified() => (),
+                // Coalesce concurrent ACKs into one claim and one completion.
+                // Full batches continue immediately above, without this delay.
+                _ = self.notice_wake.notified() => tokio::time::sleep(Duration::from_millis(15)).await,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => (),
             }
         }

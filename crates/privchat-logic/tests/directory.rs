@@ -946,6 +946,52 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             at: chrono::Utc::now().timestamp_millis(),
             expected: None,
         };
+        // A stalled receipt table must leave a planner connection for the
+        // channel snapshot required by sync/submit. Observe actual lock waits
+        // before reading the snapshot, then release all eight remote callers.
+        {
+            let mut lock = pool.begin().await?;
+            sqlx::query("LOCK TABLE privchat_message_delivery_receipts IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *lock)
+                .await?;
+            let foreground = async {
+                tokio::time::timeout(Duration::from_millis(350), async {
+                    loop {
+                        let waiting: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM pg_locks
+                             WHERE relation='privchat_message_delivery_receipts'::regclass
+                               AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                               AND NOT granted AND mode='AccessShareLock'",
+                        ).fetch_one(&mut *lock).await?;
+                        anyhow::ensure!(waiting <= 3, "delivery exhausted the planner pool");
+                        if waiting == 3 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let channel = snapshot::remote(&remote, direct, Some(owner)).await?;
+                    anyhow::ensure!(channel.is_some(), "missing foreground snapshot");
+                    lock.rollback().await?;
+                    Ok::<_,anyhow::Error>(())
+                }).await??;
+                Ok::<_, anyhow::Error>(())
+            };
+            let read = || delivery::remote(&remote, ack);
+            let (_, a, b, c, d, e, f, g, h) = tokio::try_join!(
+                foreground,
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read(),
+                read()
+            )?;
+            for row in [a, b, c, d, e, f, g, h] {
+                assert_eq!(row, Some(ack.receipt(direct, owner)?));
+            }
+        }
         let second = DeliveryCheck {
             session: 3,
             at: 900,

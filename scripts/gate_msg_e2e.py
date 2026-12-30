@@ -570,6 +570,8 @@ with ExitStack() as stack:
                                       projection=f"{host}:{port()}" if args.remote_projection else None)
                 logic_env = dict(db)
                 if args.remote_projection:
+                    if args.acceptance == "burst":
+                        logic_env["PRIVCHAT_SUBMIT_TIMING"] = "1"
                     planner = db["DATABASE_URL"] + "?application_name=logic-planner"
                     if args.acceptance == "crash":
                         planner += "&options=-c%20log_statement%3Dall"

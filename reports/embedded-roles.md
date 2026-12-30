@@ -1083,12 +1083,41 @@ group point reads while an applied mute awaits projection. The initial
 roster and other proposal checks still use embedded Logic. Leave the
 switch unset for embedded reads. Roll back voters before Logic seeds.
 
-Msg reuses an mTLS connection separate from registration. The metadata
+Msg reuses separate mTLS connections for foreground lookups and delivery
+work, both independent of registration. The delivery connection handles
+up to six concurrent receipt checks and one notification operation.
+At most 64 additional receipt checks may wait for a slot before taking
+a shared RPC permit. Queueing counts against the original call deadline.
+The grant must still match after queueing, connection setup and reply.
+A transport failure rotates only the affected connection.
+The metadata
 selector is `PC/logic/moderation/1` with the original ingress trace ID.
 Each call has a 500 ms deadline and there are at most 32 in flight per
 Msg. On transport failure the next call rotates seeds. Logic bounds each
-lookup to 400 ms and eight concurrent reads. It checks the pinned Msg
-principal, active grant and readiness bit 0. Errors never mean absence
+lookup to 400 ms including queue time. The msgtrans session actor
+awaits its handler. Logic therefore acquires a task permit before
+dispatching a lookup and moves its single-use responder into that task.
+At most 32 tasks per listener can retain requests or pending replies.
+Replies can arrive out of order and keep the original request ID and
+metadata trace ID. Registration and projection retain their existing
+ordered handlers.
+
+Logic allows eight active reads across
+all clients. Delivery checks and notification leases share a limit of
+three active operations so they cannot take all four planner connections.
+Including waiters, Logic admits up to eight delivery operations and
+sixteen other requests. Admission above either class limit fails closed.
+Logic acquires the delivery permit before the shared permit. Cancellation
+releases both. The live grant check runs after admission so queued calls
+cannot rely on an earlier registration.
+
+With `PRIVCHAT_SUBMIT_TIMING` enabled, refusals and timeouts emit a
+`logic_read_failure` record with fixed operation, stage and outcome labels.
+Msg distinguishes timeout, transport failure and negative replies with
+`msg_snapshot_failure`. Burst diagnostics count complete records in the last MiB. They never
+print request bodies or SQL errors.
+
+Logic checks the pinned Msg principal, active grant and readiness bit 0. Errors never mean absence
 and never trigger a fallback read. Device identifiers are 1–86 UTF-8
 bytes without NUL. Legacy keys are reconstructed from authenticated
 sender, device and unsigned local ID. A lookup failure returns service
@@ -1270,7 +1299,9 @@ terminal. The Logic planner account needs SELECT and UPDATE on
 new remote worker. Stop old coordinators before switching writers.
 
 The winning INSERT also saves the message PTS and schedules the sender
-notification. Replay cannot requeue an existing row. A wakeup reduces
+notification. Replay cannot requeue an existing row. Wakeups coalesce
+for 15 ms before a claim. A full batch immediately starts another claim.
+A wakeup reduces
 latency, while a one-second poll recovers lost wakeups after a crash.
 The serving coordinator claims up to 32 rows for 30 seconds, with at
 most 16 concurrent routes per batch. Remote claims and completions use
@@ -1561,3 +1592,31 @@ code 3 (ServiceUnavailable). With four groups only two of three unaffected
 senders finished within 12 seconds. P99 was 499.405 ms. That run verified
 400 commits, 300 first ACKs and 299 notification handoffs. These results
 do not establish production capacity or a root cause for the refusal.
+
+### Isolating delivery traffic on 2026-12-30
+
+The diagnostic rerun localized a code 3 refusal to channel snapshots.
+With the original synchronous session handler, the lock test timed out
+before three delivery queries could reach the locked receipt table.
+With bounded asynchronous handlers and the client budgets, the test
+observed three blocked queries, read the sender's channel snapshot
+before unlocking and completed all eight receipt lookups afterwards.
+
+Deploy the Msg and Logic changes together. A diagnostic run with only
+the Logic change and the previous Msg failed all six bursts, with
+delivery admission refusals and a channel snapshot failure in each.
+The failure counts do not prove that every snapshot error came from
+the same cause.
+
+The joint diagnostic Release used SDK 22fd60d, 32 codegen units and
+LTO disabled. The crash run switched from voter 1 to voter 3. Remote
+notification recovery, SDK reconciliation and all three applied prefixes
+passed in a run with 21.323 s recovery. The six bursts committed 2,400
+messages. All six P99s were under one second and none reported a
+snapshot refusal. **Five of six runs passed.** The last four-group run
+had a P99 of 575.110 ms and the unaffected workers needed 13.088,
+12.807 and 12.321 seconds for 100 sequential sends including head
+lookups. All missed the 12-second gate. The SDK recorded queue waits
+during both timeline application and delivery processing. These local
+measurements include other host load. No production capacity or
+24-hour stability claim follows from them.

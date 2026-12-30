@@ -71,10 +71,12 @@ impl PublicationService {
     }
 }
 
+mod admission;
+
 pub struct ModerationService {
     planner: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
-    permits: Semaphore,
+    admission: admission::Admission,
 }
 impl ModerationService {
     pub async fn connect(url: &str) -> Result<Self> {
@@ -92,7 +94,7 @@ impl ModerationService {
         Ok(Self {
             planner: None,
             pool,
-            permits: Semaphore::new(8),
+            admission: admission::Admission::new(),
         })
     }
     pub async fn with_planner(mut self, url: &str) -> Result<Self> {
@@ -115,13 +117,30 @@ impl ModerationService {
         self.planner = Some(pool);
         Ok(self)
     }
-    async fn check(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+    async fn check(
+        &self,
+        d: &Directory,
+        who: &Principal,
+        wire: &[u8],
+        phase: &mut (&'static str, &'static str),
+    ) -> Result<Vec<u8>> {
         use privchat_internal::{
             directory::Role, directory_link::moderation::Query, moderation::Moderation,
         };
-        let _permit = self.permits.try_acquire()?;
         let (token, q) = Query::decode(wire)?;
+        *phase = (
+            match &q {
+                Query::Delivery(_) => "delivery",
+                Query::Notices(_) => "notice",
+                Query::Channel(_, _) => "snapshot",
+                _ => "other",
+            },
+            "admission",
+        );
+        let _admission = self.admission.enter(&q).await?;
+        phase.1 = "grant";
         d.require_live_reader(who, token, Role::Msg).await?;
+        phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
             Query::Notices(data) => {
@@ -265,7 +284,8 @@ impl ModerationService {
 
 struct Handler {
     projection: Option<crate::remote_projection::Service>,
-    moderation: Option<ModerationService>,
+    moderation: Option<Arc<ModerationService>>,
+    lookup_tasks: Arc<Semaphore>,
     publication: Option<PublicationService>,
     directory: Directory,
     allowed: HashMap<[u8; 32], Principal>,
@@ -395,27 +415,48 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let budget = std::time::Duration::from_millis(400);
-            let response = match (&self.moderation, who) {
-                (Some(service), Some(who)) => tokio::time::timeout(
-                    budget,
-                    service.check(&self.directory, &who, packet.payload()),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok),
-                _ => None,
+            // msgtrans awaits on_request on the session actor. Do not make
+            // unrelated channel reads wait behind a blocked delivery query.
+            // Acquire before spawning and retain through the correlated reply.
+            let Ok(header) = trace_header::encode(MODERATION, trace) else {
+                return;
             };
-            tracing::debug!(traceId=%trace.simple(),available=response.is_some(),"moderation lookup");
-            if let Ok(h) = trace_header::encode(MODERATION, trace) {
-                let _ = tokio::time::timeout(
-                    budget,
-                    reply.respond_with_options(
-                        response.unwrap_or_else(|| vec![0]),
-                        msgtrans::SendOptions::new().metadata(h),
-                    ),
+            let options = msgtrans::SendOptions::new().metadata(header);
+            let (Some(service), Some(who), Ok(task)) = (
+                self.moderation.clone(),
+                who,
+                self.lookup_tasks.clone().try_acquire_owned(),
+            ) else {
+                let _ = tokio::time::timeout(budget, reply.respond_with_options(vec![0], options))
+                    .await;
+                return;
+            };
+            let deadline = tokio::time::Instant::now() + budget;
+            let directory = self.directory.clone();
+            tokio::spawn(async move {
+                let _task = task;
+                let mut phase = ("other", "decode");
+                let result = tokio::time::timeout_at(
+                    deadline,
+                    service.check(&directory, &who, packet.payload(), &mut phase),
                 )
                 .await;
-            }
+                let outcome = match &result {
+                    Ok(Ok(_)) => "ok",
+                    Ok(Err(_)) => "refused",
+                    Err(_) => "timeout",
+                };
+                let response = result.ok().and_then(Result::ok);
+                tracing::debug!(traceId=%trace.simple(),operation=phase.0,stage=phase.1,outcome,"moderation lookup");
+                if response.is_none() && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some() {
+                    eprintln!("logic_read_failure {} {} {}", phase.0, phase.1, outcome);
+                }
+                let _ = tokio::time::timeout(
+                    budget,
+                    reply.respond_with_options(response.unwrap_or_else(|| vec![0]), options),
+                )
+                .await;
+            });
             return;
         }
         use privchat_internal::directory_link::publish::HEADER as PUBLISH;
@@ -609,7 +650,8 @@ pub async fn build_listener(
         .build(Arc::new(Handler {
             projection,
             publication,
-            moderation,
+            moderation: moderation.map(Arc::new),
+            lookup_tasks: Arc::new(Semaphore::new(32)),
             directory,
             allowed,
             peers: Mutex::default(),
