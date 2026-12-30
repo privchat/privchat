@@ -314,115 +314,34 @@ impl ReadStateService {
         scope_channel_id: Option<ChannelId>,
         limit: u32,
     ) -> Result<(Vec<ChannelReadCursorRow>, u64, bool)> {
-        let limit = limit.clamp(1, 200);
-        // Returns two row classes in one page:
-        //   1. self rows  — caller's own cursor for every channel
-        //   2. peer rows  — for direct channels (channel_type=0), the
-        //      OTHER party's cursor on the same channel. Lets clients
-        //      hydrate `peer_read_pts` baseline at bootstrap so "已读"
-        //      survives re-login (otherwise read state only flows via
-        //      live `peer_read_pts_updated` push). See client-side
-        //      `absorbPeerReadCursor`.
-        //
-        // Both classes share `sync_version` as the monotonic page
-        // cursor — peer rows are real channel_read_cursor rows with
-        // their own sync_version, so increasing-since scans work
-        // unchanged. Caller distinguishes self/peer via `user_id` in
-        // the payload.
-        //
-        // 群（channel_type=1）不走 peer 分支：那一支会把每个成员的游标连同身份一起下发。
-        // 群有自己的第三支 group_rows，只给**聚合水位**，见下面的注释。
-        let db_rows = sqlx::query(
-            r#"
-            WITH self_rows AS (
-                SELECT channel_id, user_id, last_read_pts, sync_version
-                FROM privchat_channel_read_cursor
-                WHERE user_id = $1
-                  AND sync_version > $2
-                  AND ($3::BIGINT IS NULL OR channel_id = $3)
-            ),
-            peer_rows AS (
-                SELECT cur.channel_id, cur.user_id, cur.last_read_pts, cur.sync_version
-                FROM privchat_channel_read_cursor cur
-                JOIN privchat_channels ch ON ch.channel_id = cur.channel_id
-                WHERE ch.channel_type = 0
-                  AND cur.sync_version > $2
-                  AND ($3::BIGINT IS NULL OR cur.channel_id = $3)
-                  AND cur.user_id <> $1
-                  AND (
-                    (ch.direct_user1_id = $1 AND cur.user_id = ch.direct_user2_id)
-                    OR
-                    (ch.direct_user2_id = $1 AND cur.user_id = ch.direct_user1_id)
-                  )
-            ),
-            -- 群聚合：每个我参与的群一行，值是**除我之外**其他人的已读水位最大值。
-            --
-            -- user_id 恒为 0 = 「这是聚合，不指向任何人」。这一支是「永久已读」的
-            -- 权威恢复来源：离线错过在线通知、换新设备、推送失败，都靠补拉这里收敛，
-            -- 而不是指望那一次在线通知送达。
-            --
-            -- sync_version 取该群其他人游标里的最大值，让它能参与同一条 since 分页。
-            group_rows AS (
-                SELECT
-                    cur.channel_id,
-                    0::BIGINT AS user_id,
-                    MAX(cur.last_read_pts) AS last_read_pts,
-                    MAX(cur.sync_version) AS sync_version
-                FROM privchat_channel_read_cursor cur
-                JOIN privchat_channels ch ON ch.channel_id = cur.channel_id
-                JOIN privchat_channel_participants me
-                     ON me.channel_id = cur.channel_id AND me.user_id = $1 AND me.left_at IS NULL
-                WHERE ch.channel_type = 1
-                  AND cur.user_id <> $1
-                  AND ($3::BIGINT IS NULL OR cur.channel_id = $3)
-                GROUP BY cur.channel_id
-                HAVING MAX(cur.sync_version) > $2
-            )
-            SELECT channel_id, user_id, last_read_pts, sync_version FROM self_rows
-            UNION ALL
-            SELECT channel_id, user_id, last_read_pts, sync_version FROM peer_rows
-            UNION ALL
-            SELECT channel_id, user_id, last_read_pts, sync_version FROM group_rows
-            ORDER BY sync_version ASC, channel_id ASC, user_id ASC
-            LIMIT $4
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(since_version as i64)
-        .bind(scope_channel_id.map(|v| v as i64))
-        .bind((limit + 1) as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            ServerError::Database(format!("同步 privchat_channel_read_cursor 失败: {}", e))
-        })?;
-
-        let channels = self
-            .channel_service
-            .try_user_channels(user_id)
-            .await?
-            .channels;
-        let has_more = db_rows.len() > limit as usize;
-        let mut rows: Vec<ChannelReadCursorRow> = Vec::new();
-        for row in db_rows.into_iter().take(limit as usize) {
-            let channel_id = row.get::<i64, _>("channel_id") as u64;
-            let channel_type = channels
-                .iter()
-                .find(|ch| ch.id == channel_id)
-                .map(|ch| match ChannelKind::from(ch.channel_type.clone()) {
-                    ChannelKind::PrivateChat => 1,
-                    ChannelKind::GroupChat => 2,
-                    _ => 1,
-                })
-                .unwrap_or(1);
-            rows.push(ChannelReadCursorRow {
-                channel_id,
-                channel_type,
-                reader_id: row.get::<i64, _>("user_id") as u64,
-                last_read_pts: row.get::<i64, _>("last_read_pts") as u64,
-                version: row.get::<i64, _>("sync_version") as u64,
-            });
+        use privchat_logic::channel::cursors;
+        let invalid = |_| ServerError::Validation("invalid read cursor".into());
+        let user = i64::try_from(user_id).map_err(invalid)?;
+        let since = i64::try_from(since_version).map_err(invalid)?;
+        let scope = scope_channel_id.map(i64::try_from).transpose().map_err(invalid)?;
+        let limit = limit.clamp(1, 200) as u8;
+        let db_rows = if let Some(view) = self.channel_service.moderation.get() {
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            cursors::remote(&link, user, since, scope, limit).await
+        } else {
+            cursors::load(self.pool.as_ref(), user, since, scope, limit).await
         }
+        .map_err(|e| {
+            tracing::warn!(user_id, error = %e, "read cursor page unavailable");
+            ServerError::ServiceUnavailable("read cursor page unavailable".into())
+        })?;
+        let has_more = db_rows.len() > usize::from(limit);
+        let rows: Vec<_> = db_rows.into_iter().take(usize::from(limit))
+            .map(|row| ChannelReadCursorRow {
+                channel_id: row.channel_id as u64,
+                channel_type: i32::from(row.kind),
+                reader_id: row.reader as u64,
+                last_read_pts: row.pts as u64,
+                version: row.version as u64,
+            }).collect();
         let next_version = rows.last().map(|r| r.version).unwrap_or(since_version);
         Ok((rows, next_version, has_more))
     }

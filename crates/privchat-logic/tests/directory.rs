@@ -648,6 +648,17 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             .iter()
             .any(|r| *r == (group_id, 5)));
         assert!(index::remote(&remote, member, group_id).await?.is_empty());
+        use privchat_logic::channel::cursors;
+        sqlx::query("INSERT INTO privchat_channel_read_cursor(channel_id,user_id,last_read_pts) VALUES ($1,$2,9),($1,$3,15)")
+            .bind(group_id).bind(owner).bind(member).execute(&pool).await?;
+        let page = cursors::remote(&remote, member, 0, Some(group_id), 1).await?;
+        assert_eq!(page.len(), 2);
+        assert_eq!((page[0].kind, page[0].reader, page[0].pts), (2, 0, 9));
+        assert_eq!((page[1].kind, page[1].reader, page[1].pts), (2, member, 15));
+        assert_eq!(
+            cursors::remote(&remote, member, page[0].version, None, 1).await?,
+            page[1..]
+        );
         let partial = snapshot::remote(&remote, group_id, Some(member))
             .await?
             .unwrap();
@@ -676,6 +687,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             .is_empty());
         assert!(snapshot::remote(&remote, i64::MAX, None).await?.is_none());
 
+        assert_eq!(
+            cursors::remote(&remote, member, 0, Some(group_id), 200).await?,
+            page[1..]
+        );
         let DirectPlan::New(cmd) =
             DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
         else {
@@ -704,6 +719,17 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!(projected.channel_id, direct);
         assert_eq!(index::remote(&remote, member, 0).await?, vec![(direct, 0)]);
         assert_eq!(index::remote(&remote, owner, 0).await?.len(), 2);
+        sqlx::query("INSERT INTO privchat_channel_read_cursor(channel_id,user_id,last_read_pts) VALUES ($1,$2,7)")
+            .bind(direct).bind(owner).execute(&pool).await?;
+        let dm_page = cursors::remote(&remote, member, 0, Some(direct), 200).await?;
+        assert_eq!(dm_page.len(), 1);
+        assert_eq!(
+            (dm_page[0].kind, dm_page[0].reader, dm_page[0].pts),
+            (1, owner, 7)
+        );
+        assert!(cursors::remote(&remote, i64::MAX, 0, None, 200)
+            .await?
+            .is_empty());
         let dm = snapshot::remote(&remote, direct, None).await?.unwrap();
         assert_eq!(dm.head.direct_user1_id, Some(owner));
         assert_eq!(dm.head.direct_user2_id, Some(member));
@@ -919,6 +945,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         assert!(initial_group.remote(&wrong).await.is_err());

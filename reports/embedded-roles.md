@@ -1228,6 +1228,23 @@ Pages and rosters use separate projected reads. A concurrent join behind
 the cursor can appear on the next refresh. Other participant queries
 retain their own retrieval paths.
 
+## Projected read cursor pages
+
+In plan mode grant the Logic planner SELECT on
+`privchat_channel_read_cursor` as well as the channel and membership tables.
+Upgrade Logic before Msg. Operation 13 uses the existing authenticated Msg
+lease and trace metadata. Embedded deployments call the same Logic query.
+A page reads channel type, reader, PTS and version together in one PostgreSQL
+statement. It returns up to 200 entries plus one lookahead row. Only the last
+delivered version advances the client cursor. No channel roster is loaded.
+
+Personal cursors remain available as history. A direct peer must match the
+channel pair. A group aggregate requires both an active participant and
+active group membership. Reader zero denotes the maximum PTS of all other
+readers, including older cursors when the newest update has a lower PTS.
+A failed remote read fails sync without advancing its version. The result
+can lag Raft until projection catches up.
+
 ## Direct conversation creation
 
 In a single Region with `PRIVCHAT_REMOTE_MODERATION=plan`, Msg holds the

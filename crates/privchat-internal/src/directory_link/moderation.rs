@@ -16,6 +16,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     Ok(Some(text))
 }
 pub enum Query<'a> {
+    Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
@@ -34,6 +35,14 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Cursors(user, since, scope, limit) => {
+                ensure!(scope.is_none_or(|v| v > 0), "invalid cursor scope");
+                b.put_u8(13);
+                b.put_i64(user);
+                b.put_i64(since);
+                b.put_i64(scope.unwrap_or_default());
+                b.put_u8(limit);
+            }
             Self::ChannelIndex(user, after) => {
                 b.put_u8(12);
                 b.put_i64(user);
@@ -183,6 +192,15 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                13 if b >= 0 && r.0.len() == 9 => {
+                    let scope = r.number()?;
+                    let limit = r.byte()?;
+                    ensure!(
+                        scope >= 0 && (1..=200).contains(&limit),
+                        "invalid cursor page"
+                    );
+                    Self::Cursors(a, b, (scope != 0).then_some(scope), limit)
+                }
                 12 if b >= 0 && r.0.is_empty() => Self::ChannelIndex(a, b),
                 11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
                 9 if a < b && r.0.len() == 8 => {
@@ -279,6 +297,17 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn cursors(
+        &self,
+        user: i64,
+        since: i64,
+        scope: Option<i64>,
+        limit: u8,
+    ) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::Cursors(user, since, scope, limit), self.trace)
+            .await
+    }
     pub async fn channel_index(&self, user: i64, after: i64) -> Result<Bytes> {
         self.view
             .moderation_call(Query::ChannelIndex(user, after), self.trace)
@@ -472,6 +501,14 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::decode(&data[..data.len() - 1]).is_err());
         data.push(0);
         assert!(Query::decode(&data).is_err());
+    }
+    for q in [
+        Query::Cursors(1, -1, None, 1),
+        Query::Cursors(1, 0, Some(0), 1),
+        Query::Cursors(1, 0, None, 201),
+        Query::Cursors(1, 0, None, 0),
+    ] {
+        assert!(q.encode(t).is_err());
     }
     assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
     assert!(Query::ChannelIndex(1, -1).encode(t).is_err());
