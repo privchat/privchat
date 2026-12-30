@@ -16,6 +16,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     Ok(Some(text))
 }
 pub enum Query<'a> {
+    CreateGroup(&'a [u8]),
     DirectRead(i64, i64, i64),
     Direct(i64, i64, Option<&'a str>, Option<&'a str>),
     Device(i64, i64, Uuid),
@@ -31,6 +32,14 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::CreateGroup(data) => {
+                ensure!(
+                    (2..=MAX_CHANGE).contains(&data.len()) && data[0] == 1,
+                    "invalid group plan request"
+                );
+                b.put_u8(10);
+                b.put_slice(data);
+            }
             Self::DirectRead(left, right, id) => {
                 b.put_u8(9);
                 b.put_i64(left);
@@ -141,6 +150,13 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 10 {
+            ensure!(
+                (2..=MAX_CHANGE).contains(&r.0.len()) && r.0[0] == 1,
+                "invalid group plan request"
+            );
+            return Ok((token, Self::CreateGroup(r.0)));
+        }
         if kind == 5 {
             ensure!(
                 (1..=MAX_CHANGE).contains(&r.0.len()),
@@ -248,6 +264,14 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn create_group(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self
+            .view
+            .moderation_call(Query::CreateGroup(data), self.trace)
+            .await?;
+        ensure!(reply.first() == Some(&1), "group planning unavailable");
+        Ok(reply)
+    }
     pub async fn direct(
         &self,
         left: i64,
@@ -406,6 +430,14 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::decode(&wire[..wire.len() - 1]).is_err());
     wire.push(0);
     assert!(Query::decode(&wire).is_err());
+    for bad in [vec![], vec![1], vec![2, 0], vec![1; MAX_CHANGE + 1]] {
+        assert!(Query::CreateGroup(&bad).encode(t).is_err());
+    }
+    let group = Query::CreateGroup(&[1, 2]).encode(t)?;
+    assert!(matches!(
+        Query::decode(&group)?.1,
+        Query::CreateGroup([1, 2])
+    ));
     let mut direct = Query::Direct(1, 2, Some("来源"), None).encode(t)?.to_vec();
     assert!(matches!(
         Query::decode(&direct)?.1,

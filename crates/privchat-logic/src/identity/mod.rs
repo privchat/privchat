@@ -6,3 +6,9 @@ pub mod login;
 pub mod push;
 pub mod refresh;
 pub mod session_state;
+
+/// 私人助理（ACCOUNT_IDENTITY_SPEC §6.5）。
+pub const USER_TYPE_PERSONAL_ASSISTANT: i16 = 3;
+
+/// System User（CHANNEL_SPEC §10.1）。
+pub const USER_TYPE_SYSTEM: i16 = 1;

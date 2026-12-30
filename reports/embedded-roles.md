@@ -1158,6 +1158,36 @@ The original 160-byte request limit remains on listeners without
 a planner. Deploy all Logic seeds before enabling the new voters.
 The Raft WAL and client protocol remain unchanged.
 
+## Initial group membership
+
+With `PRIVCHAT_REMOTE_MODERATION=plan` the regional coordinator holds
+its existing ordering guard while independent Logic prepares group
+creation. All other regional deployments use the embedded Logic planner.
+The caller canonicalizes member IDs, includes the owner exactly once
+and generates a 16-character QR key. Logic checks the roster, capacity
+and metadata independently. It locks the selected users for the preview,
+rejects missing users and disallows system and personal assistant accounts
+as invited members. Caller input cannot change these exclusions.
+
+Operation 10 uses the existing authenticated msgtrans moderation link.
+The payload after the operation byte is version 1 followed by fixed-size
+integer, big-endian bincode fields in this order: owner (u64), capacity
+(u32), sorted member IDs, name, optional description and QR key. The
+request including version is limited to 64 KiB. The response uses version
+1 and the existing CreateGroup command with a 256 KiB limit. The client
+checks every original field, strictly increasing versions and the exact
+roster before Raft submission. Trace IDs stay in metadata. A rejected,
+malformed or unavailable response aborts the request without local retry.
+
+Grant the planning principal access to lock users for shared reads,
+allocate channel, group, group member and channel entity versions, and
+preview the six inserts (groups, members, channels, participants, user
+channels and membership intervals), including trigger permissions.
+Deploy all Logic seeds first. A successful preview rolls back all six
+tables. Sequence reservations can leave gaps. Only the projected Raft
+command installs the group. The post-projection group cache hydration
+still uses the application database.
+
 ## Direct conversation creation
 
 In a single Region with `PRIVCHAT_REMOTE_MODERATION=plan`, Msg holds the

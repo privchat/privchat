@@ -115,11 +115,7 @@ pub async fn get_user_profile_fresh_versioned(
     }
 }
 
-/// 私人助理（ACCOUNT_IDENTITY_SPEC §6.5）。
-pub const USER_TYPE_PERSONAL_ASSISTANT: i16 = 3;
-
-/// System User（CHANNEL_SPEC §10.1）。
-pub const USER_TYPE_SYSTEM: i16 = 1;
+pub use privchat_logic::identity::{USER_TYPE_PERSONAL_ASSISTANT, USER_TYPE_SYSTEM};
 
 /// 首版私人助理对**所有其他用户（含 owner）**不可达：搜索、资料、二维码、加好友、
 /// 私聊、入群一律按"用户不存在"处理，不暴露"该 uid 是私人助理"（§6.5 可达性）。

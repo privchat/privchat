@@ -1,11 +1,13 @@
 //! One command installs a group and all of its initial membership projections.
 use super::*;
 use crate::model::channel::CreateChannelRequest;
-use crate::rpc::helpers::{USER_TYPE_PERSONAL_ASSISTANT, USER_TYPE_SYSTEM};
+use privchat_logic::channel::{GroupIntent, InitialGroup};
 use sqlx::PgPool;
 
-pub use privchat_logic::channel::CreateGroup;
+#[cfg(test)]
+use privchat_logic::channel::CreateGroup;
 
+#[cfg(test)]
 async fn plan(
     tx: &mut Transaction<'_, Postgres>,
     owner: u64,
@@ -20,7 +22,6 @@ async fn plan(
             member_ids: &req.member_ids,
             name: req.name.as_deref(),
             description: req.description.as_deref(),
-            excluded_types: [USER_TYPE_SYSTEM, USER_TYPE_PERSONAL_ASSISTANT],
         },
         crate::rpc::qr::generate_qr_key,
     )
@@ -30,16 +31,33 @@ async fn plan(
 // Caller holds ORDER through cache publication.
 pub(crate) async fn commit(
     pool: &PgPool,
+    view: Option<&privchat_internal::directory_agent::View>,
     owner: u64,
     request: &CreateChannelRequest,
     capacity: usize,
 ) -> Result<u64> {
-    let mut tx = pool.begin().await?;
-    let command = plan(&mut tx, owner, request, capacity).await?;
+    let intent = GroupIntent::new(
+        InitialGroup {
+            owner,
+            capacity,
+            member_ids: &request.member_ids,
+            name: request.name.as_deref(),
+            description: request.description.as_deref(),
+        },
+        crate::rpc::qr::generate_qr_key(),
+    )?;
+    let command = if let Some(view) = view {
+        intent
+            .remote(&privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            })
+            .await?
+    } else {
+        intent.preview(pool).await?
+    };
     let channel = command.channel as u64;
     let image = Image::CreateGroup(Box::new(command));
-    image.persist(&mut tx).await?;
-    tx.rollback().await?;
     image.submit_projected().await?;
     Ok(channel)
 }

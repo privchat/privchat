@@ -577,7 +577,46 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &lease,
             trace,
         };
-        use privchat_logic::channel::DirectPlan;
+        use privchat_logic::channel::{DirectPlan, GroupIntent, InitialGroup};
+        let group_plan = |ids: &[u64], capacity: usize| {
+            GroupIntent::new(
+                InitialGroup {
+                    owner: owner as u64,
+                    member_ids: ids,
+                    capacity,
+                    name: Some("remote group"),
+                    description: Some("frozen"),
+                },
+                Uuid::new_v4().simple().to_string()[..16].to_owned(),
+            )
+        };
+        assert!(group_plan(&[member as u64], 1).is_err());
+        assert!(group_plan(&[i64::MAX as u64], 2)?
+            .remote(&remote)
+            .await
+            .is_err());
+        let initial_group = group_plan(&[member as u64, owner as u64, member as u64], 2)?;
+        let command = initial_group.remote(&remote).await?;
+        let group_id = command.channel;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups WHERE group_id=$1)")
+                .bind(group_id)
+                .fetch_one(&pool)
+                .await?;
+        assert!(!exists, "group preflight leaked rows");
+        let mut tx = pool.begin().await?;
+        privchat_logic::image::Image::CreateGroup(Box::new(command))
+            .persist(&mut tx)
+            .await?;
+        let counts:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT membership_version,
+          (SELECT count(*) FROM privchat_group_members WHERE group_id=$1),
+          (SELECT count(*) FROM privchat_channel_participants WHERE channel_id=$1),
+          (SELECT count(*) FROM privchat_user_channels WHERE channel_id=$1),
+          (SELECT count(*) FROM privchat_channel_membership_interval WHERE channel_id=$1 AND joined_pts=0)
+          FROM privchat_channels WHERE channel_id=$1").bind(group_id).fetch_one(&mut *tx).await?;
+        assert_eq!(counts, (2, 2, 2, 2, 2));
+        tx.rollback().await?;
+
         let DirectPlan::New(cmd) =
             DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
         else {
@@ -815,6 +854,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(initial_group.remote(&wrong).await.is_err());
         assert!(wrong.direct(owner, member, None, None).await.is_err());
         assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
         let mut stale = lease.clone();

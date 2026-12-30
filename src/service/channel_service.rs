@@ -1679,6 +1679,7 @@ impl ChannelService {
             let capacity = request.max_members.unwrap_or(self.config.max_group_members);
             let id = crate::regional::create_group::commit(
                 self.pool(),
+                self.moderation.get(),
                 creator_id,
                 &request,
                 capacity,

@@ -1,7 +1,11 @@
 //! Initial channel rows and version allocation. Replays never allocate IDs.
+use crate::identity::{USER_TYPE_PERSONAL_ASSISTANT, USER_TYPE_SYSTEM};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
+
+mod group_plan;
+pub use group_plan::GroupIntent;
 
 pub struct InitialGroup<'a> {
     pub owner: u64,
@@ -9,7 +13,6 @@ pub struct InitialGroup<'a> {
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
     pub capacity: usize,
-    pub excluded_types: [i16; 2],
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -85,9 +88,8 @@ impl CreateGroup {
             .bind(&members).fetch_all(&mut **tx).await?;
         ensure!(
             users.len() == members.len()
-                && users
-                    .iter()
-                    .all(|&(uid, kind)| uid == owner || !req.excluded_types.contains(&kind)),
+                && users.iter().all(|&(uid, kind)| uid == owner
+                    || !matches!(kind, USER_TYPE_SYSTEM | USER_TYPE_PERSONAL_ASSISTANT)),
             "unavailable initial group member"
         );
         let (channel,group_version,channel_version)=sqlx::query_as("SELECT nextval('privchat_channels_channel_id_seq'),nextval('privchat_group_sync_version_seq'),nextval('privchat_channel_entity_sync_version_seq')")

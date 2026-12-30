@@ -124,6 +124,13 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::CreateGroup(data) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                crate::channel::GroupIntent::serve(pool, data).await?
+            }
             Query::DirectRead(left, right, id) => {
                 let pool = self
                     .planner
