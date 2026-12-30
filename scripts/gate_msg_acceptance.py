@@ -156,6 +156,14 @@ def logic_failures(path):
     return dict(Counter(row.decode("ascii") for row in rows))
 
 
+def projection_stages(data):
+    rows = re.findall(
+        rb"(?m)^projection_stage ((?:[0-9]|1[0-5]) "
+        rb"(?:connect|cursor_rpc|journal|write_rpc|grant|binding|cursor|apply) "
+        rb"(?:pending|lock|deadlock|pool|fenced|failed))\n", data)
+    return Counter(row.decode("ascii") for row in rows)
+
+
 def report_lookup_failures(directory, scenario="burst"):
     # Count only fixed categories on complete lines. Never echo identifiers,
     # database errors, trace metadata or untrusted message contents.
@@ -163,14 +171,21 @@ def report_lookup_failures(directory, scenario="burst"):
         failures = logic_failures(directory/name)
         if failures:
             print(scenario, label, "failures", failures, flush=True)
+        stages = projection_stages(failure_tail(directory/name))
+        if stages:
+            print(scenario, label, "projection stages", dict(stages), flush=True)
+    projection = Counter()
     counters = {name: Counter() for name in ("snapshot", "heads", "position", "difference")}
     for path in directory.glob("raft-*.log"):
         data = failure_tail(path)
+        projection.update(projection_stages(data))
         for kind, reason in re.findall(
                 rb"(?m)^msg_(snapshot|heads|position)_failure (deadline|timeout|transport|refused)\n", data):
             counters[kind.decode("ascii")][reason.decode("ascii")] += 1
         stages = re.findall(rb"(?m)^msg_difference_failure (subject|heads|embedded|tail|batch)\n", data)
         counters["difference"].update(stage.decode("ascii") for stage in stages)
+    if projection:
+        print(scenario, "Msg projection stages", dict(projection), flush=True)
     for name, tags in counters.items():
         if tags:
             print(scenario, "Msg", name, "failures", dict(tags), flush=True)

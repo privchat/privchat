@@ -17,6 +17,39 @@ use privchat_internal::{
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 
+// In acceptance runs emit a marker while work is still pending, so a
+// foreground failure can identify the stage before the worker times out.
+// Keep polling the same operation. In particular never cancel or repeat a COMMIT.
+async fn observe<T>(
+    group: usize,
+    stage: &'static str,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some()) {
+        return work.await;
+    }
+    tokio::pin!(work);
+    let result = match tokio::time::timeout(Duration::from_secs(1), &mut work).await {
+        Ok(result) => result,
+        Err(_) => {
+            eprintln!("projection_stage {group} {stage} pending");
+            work.await
+        }
+    };
+    if let Err(err) = &result {
+        let reason = match err.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03") => "lock",
+            Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("40P01") => "deadlock",
+            Some(sqlx::Error::PoolTimedOut) => "pool",
+            _ if err.is::<FenceLost>() => "fenced",
+            _ => "failed",
+        };
+        eprintln!("projection_stage {group} {stage} {reason}");
+    }
+    result
+}
+
 impl ProjectionStore {
     async fn bind_locked(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -61,7 +94,7 @@ impl ProjectionStore {
 pub struct Service(ProjectionStore);
 impl Service {
     pub(crate) fn database(&self) -> &sqlx::PgPool {
-        &self.0.0
+        &self.0 .0
     }
 
     pub async fn connect(url: &str) -> Result<Self> {
@@ -141,11 +174,11 @@ impl Service {
         data: &[u8],
     ) -> Result<(u64, i64)> {
         let (token, q) = Query::decode(data)?;
-        d.require_projector(who, token).await?;
+        observe(q.group, "grant", d.require_projector(who, token)).await?;
         // Binding is immutable for this slot term. apply_prefix rechecks that
         // very term and identity under the cursor lock before applying any row.
-        let groups:i16=sqlx::query_scalar("SELECT group_count FROM public.privchat_raft_projector WHERE slot=$1 AND term=$2 AND boot=$3 AND cluster=$4 AND node=$5")
-            .bind((q.group+1) as i16).bind(q.term).bind(token.boot).bind(d.cluster()).bind(&who.node).fetch_optional(&self.0.0).await?.ok_or(FenceLost("unbound projection boot"))?;
+        let groups:i16=observe(q.group, "binding", async { sqlx::query_scalar("SELECT group_count FROM public.privchat_raft_projector WHERE slot=$1 AND term=$2 AND boot=$3 AND cluster=$4 AND node=$5")
+            .bind((q.group+1) as i16).bind(q.term).bind(token.boot).bind(d.cluster()).bind(&who.node).fetch_optional(&self.0.0).await?.ok_or_else(|| FenceLost("unbound projection boot").into()) }).await?;
         let prefix = q
             .write
             .map(|w| -> Result<_> {
@@ -160,16 +193,20 @@ impl Service {
                 })
             })
             .transpose()?;
-        self.0
-            .apply_prefix(
+        let stage = if prefix.is_some() { "apply" } else { "cursor" };
+        observe(
+            q.group,
+            stage,
+            self.0.apply_prefix(
                 q.identity,
                 groups.try_into()?,
                 q.group,
                 q.term,
                 Duration::from_secs(60),
                 prefix,
-            )
-            .await
+            ),
+        )
+        .await
     }
 }
 
@@ -272,8 +309,13 @@ impl Remote {
     }
     async fn request(&self, q: &Query, trace: Uuid, deadline: Duration) -> Result<(u64, i64)> {
         let token = self.view.projection_grant()?;
-        let client = self.client().await?;
-        let result = client.projection(q, token, trace, deadline).await;
+        let client = observe(q.group, "connect", self.client()).await?;
+        let stage = if q.write.is_some() {
+            "write_rpc"
+        } else {
+            "cursor_rpc"
+        };
+        let result = observe(q.group, stage, client.projection(q, token, trace, deadline)).await;
         if result.is_err() {
             self.invalidate(&client).await;
         }
@@ -303,7 +345,7 @@ impl ProjectionTarget<Image> for Remote {
                 write: None,
             };
             let previous = self.request(&query, trace, deadline).await?;
-            let Some(batch) = source.read_prefix(previous).await? else {
+            let Some(batch) = observe(group, "journal", source.read_prefix(previous)).await? else {
                 return Ok(previous.0);
             };
             let mut entries = Vec::with_capacity(batch.entries.len());

@@ -2901,3 +2901,37 @@ PostgreSQL promotion and Logic replacement scenario. The lost-ACK retry
 reused the message ID with a single commit. Reads reconciled in 18.779
 seconds and voter prefixes matched through [52, 15]. The earlier burst
 failure still requires a passing release run.
+
+## Projection wait diagnosis and lock budget
+
+The direct soak on 5d9c813 stopped during batch 72. The failing PTS
+request reported an unavailable difference tail after approximately
+6.05 seconds. The last sample showed group 1 applied through 7351 and
+persisted through 7336, with 15 pending entries. Its maximum projection
+wait was 6.002 seconds and maximum quorum read was 615 ms. That evidence
+does not identify a PostgreSQL lock, network stall or another specific
+cause. The direct run failed the gate.
+
+Projection transactions now limit each PostgreSQL lock acquisition to
+one second or the tighter configured limit. The original batch deadline
+and foreground visibility rules remain in force. With lookup diagnostics
+enabled, Msg and Logic report bounded per-group stage labels after one
+second without cancelling the original future. A pending stage can still
+complete successfully. The failure reporter counts only recognized
+labels and groups, including lock errors and deadlocks.
+
+The isolated PostgreSQL test held an advisory lock on another connection.
+The writer timed out with SQLSTATE 55P03, rolled back the cursor change,
+preserved the session settings and advanced after release. It checked
+the 125 ms session limit and a 75 ms transaction budget separately.
+The lost-receipt regression also passed. The selected Rust suites passed
+54 tests and the Python suites passed 85. In the two-group promotion and
+Logic replacement fixture, the lost-ACK retry committed once, reads
+reconciled in 16.489 seconds and all voters agreed through [52, 15].
+
+A single four-group remote burst also passed. The three unaffected
+senders finished in 10.744, 11.092 and 10.810 seconds. All 400 writes
+were durable with identical voter prefixes through [152, 238, 224, 226].
+These functional checks used development builds with frozen Gate and SDK
+fixtures. They do not replace six release burst rounds or either 24-hour
+soak, and cannot establish that the lock limit fixed the previous stall.

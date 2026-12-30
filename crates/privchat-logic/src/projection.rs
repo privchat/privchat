@@ -121,9 +121,15 @@ impl ProjectionCursor {
     ) -> Result<Self> {
         // Bound backend lock and statement waits too, even if the client
         // disappears. Preserve any tighter timeout configured by the DBA.
+        // Never spend the entire six-second foreground read budget on one
+        // contended lock. A lock timeout aborts the transaction. The worker
+        // re-reads the durable cursor and retries the head of the prefix.
+        let millis = deadline.as_millis().clamp(1, i32::MAX as u128) as i32;
         sqlx::query("SELECT set_config('statement_timeout',
-            LEAST(NULLIF((EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval)*1000)::int,0), $1)::text, true)")
-            .bind(deadline.as_millis() as i32).execute(&mut **tx).await?;
+            LEAST(NULLIF((EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval)*1000)::bigint,0), $1::int)::text, true),
+            set_config('lock_timeout',
+            LEAST(NULLIF((EXTRACT(EPOCH FROM current_setting('lock_timeout')::interval)*1000)::bigint,0), $1::int, 1000)::text, true)")
+            .bind(millis).execute(&mut **tx).await?;
         let (from, log_term): (i64, i64) = sqlx::query_as(
             "SELECT persisted, persisted_term FROM privchat_raft_cursor
             WHERE slot=$3 AND identity=$1 AND term=$2 FOR UPDATE",
@@ -171,6 +177,98 @@ impl ProjectionCursor {
         .await?;
         ensure!(n.rows_affected() == 1, FenceLost("stale PG writer"));
 
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database via PRIVCHAT_TEST_DATABASE_URL"]
+    async fn projection_lock_budget() -> Result<()> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&std::env::var("PRIVCHAT_TEST_DATABASE_URL")?)
+            .await?;
+        let mut blocker = pool.begin().await?;
+        let mut connection = pool.acquire().await?;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE privchat_raft_cursor(
+                slot smallint PRIMARY KEY, identity text, term bigint,
+                persisted bigint, persisted_term bigint);
+             INSERT INTO privchat_raft_cursor VALUES(1,'fixture',3,9,2);
+             SET lock_timeout=0; SET statement_timeout='5s'",
+        )
+        .execute(&mut *connection)
+        .await?;
+        let key: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+            .fetch_one(&mut *connection)
+            .await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key)
+            .execute(&mut *blocker)
+            .await?;
+        let mut tx = sqlx::Acquire::begin(&mut connection).await?;
+        let cursor =
+            ProjectionCursor::lock(&mut tx, "fixture".into(), 1, 3, Duration::from_secs(60))
+                .await?;
+        assert_eq!(cursor.position(), (9, 2));
+        let settings: (String, String) = sqlx::query_as(
+            "SELECT current_setting('lock_timeout'),current_setting('statement_timeout')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(settings, ("1s".into(), "5s".into()));
+        cursor.advance(&mut tx, 10, 3).await?;
+        let err = tokio::time::timeout(
+            Duration::from_secs(4),
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(key)
+                .execute(&mut *tx),
+        )
+        .await?
+        .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+        tx.rollback().await?;
+        blocker.rollback().await?;
+        let prior: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&mut *connection)
+            .await?;
+        assert_eq!(prior, "0");
+        sqlx::query("SET lock_timeout='125ms'")
+            .execute(&mut *connection)
+            .await?;
+        for (budget, expected) in [(5000, "125ms"), (75, "75ms")] {
+            let mut tx = sqlx::Acquire::begin(&mut connection).await?;
+            let cursor = ProjectionCursor::lock(
+                &mut tx,
+                "fixture".into(),
+                1,
+                3,
+                Duration::from_millis(budget),
+            )
+            .await?;
+            assert_eq!(cursor.position(), (9, 2));
+            let actual: String = sqlx::query_scalar("SHOW lock_timeout")
+                .fetch_one(&mut *tx)
+                .await?;
+            assert_eq!(actual, expected);
+            cursor.advance(&mut tx, 10, 3).await?;
+            if budget == 75 {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+        }
+        let pos: i64 = sqlx::query_scalar("SELECT persisted FROM privchat_raft_cursor")
+            .fetch_one(&mut *connection)
+            .await?;
+        assert_eq!(pos, 10);
         Ok(())
     }
 }
