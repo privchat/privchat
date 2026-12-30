@@ -73,6 +73,39 @@ def report_actor(worker,actor):
                   "total_ms",timing["total_slow_wait_ms"],flush=True)
 
 
+def burst_failure(directory):
+    # Never echo server messages, credentials, token values or worker log lines.
+    log = directory.parent / (directory.name + ".log")
+    try:
+        with log.open("rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 65536))
+            data = f.read().lower()
+    except OSError:
+        return "no-log"
+    errors = re.findall(rb"(?m)^error: (.{1,2048})$", data)
+    if not errors:
+        return "unknown"
+    error = errors[-1]
+    for pattern, label in [
+        (b"missing ack at ", "missing-ack"),
+        (b"duplicate id or pts gap", "sequence"),
+        (b"message order unavailable", "order-unavailable"),
+        (b"message outcome unknown", "ambiguous-proposal"),
+        (b"channel queue unavailable", "queue-unavailable"),
+        (b"device session changed", "device-changed"),
+        (b"regional commit unavailable", "commit-unavailable"),
+        (b"moderation unavailable", "moderation-unavailable"),
+        (b"session unavailable", "session-unavailable"),
+        (b"timeout", "timeout"), (b"timed out", "timeout"),
+        (b"not connected", "disconnected"), (b"connection", "connection"),
+        (b"server {", "server"), (b"elapsed", "deadline"),
+    ]:
+        if pattern in error:
+            code = re.search(rb"server \{ code: ([0-9]{1,10}),", error)
+            return f"{label}-{int(code[1])}" if code else label
+    return "other"
+
+
 def burst_markers(clients, name):
     """A ready marker is valid only while its SDK process is waiting for go."""
     complete = True
@@ -80,7 +113,7 @@ def burst_markers(clients, name):
         marker = (directory / name).is_file()
         status = child.poll()
         if status is not None and (name == "ready" or status != 0 or not marker):
-            raise RuntimeError(f"{directory.name} exited {status} while waiting for {name}, marker={marker}")
+            raise RuntimeError(f"{directory.name} exited {status} while waiting for {name}, marker={marker}, cause={burst_failure(directory)}")
         complete &= marker
     return complete
 
@@ -358,6 +391,9 @@ class Acceptance:
                 END $$;
                 CREATE TRIGGER pause_projection BEFORE INSERT ON privchat_commit_log
                 FOR EACH ROW EXECUTE FUNCTION pause_projection()""")
+        if self.args.remote_projection:
+            from directory_fixture import NoticeHandoff
+            notice = NoticeHandoff(self.sql, d)
         proxy = self.port()
         # The Release profile adds a directory below target. Locate the
         # fixture by repository instead of assuming a binary path depth.
@@ -372,6 +408,11 @@ class Acceptance:
             if driver.poll() not in (0, None):
                 raise RuntimeError((d/"driver.log").read_text()[-800:])
             return (d/name).exists()
+        if self.args.remote_projection:
+            until(lambda: marker("notice-message"), 60)
+            until(notice.held, 15)
+            print("remote notice held", flush=True)
+            (d/"notice-held").touch()
         until(lambda: marker("local-row"), 60)
         tag = json.loads((d/"fixture").read_text())["tag"]
         assert re.fullmatch("restart-ack-[0-9]+-[0-9]+", tag)
@@ -434,6 +475,12 @@ class Acceptance:
         (d/"ready.tmp").write_text(mid)
         (d/"ready.tmp").rename(d/"server-restarted")
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
+        if self.args.remote_projection:
+            until(lambda: marker("cross-gate-retry"), 60)
+            notice.release()
+            until(lambda: marker("notice-received"), 20)
+            until(lambda: notice.completed(self.args.leader), 5)
+            print("remote notice delivered by", self.args.leader, flush=True)
         until(lambda: marker("sender-recovered"), 80)
         print("sender_s", round(time.monotonic()-start, 3), flush=True)
         until(lambda: marker("passed"), 45)

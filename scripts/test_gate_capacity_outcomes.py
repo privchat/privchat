@@ -63,6 +63,16 @@ class CapacityOutcomes(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"marker=False"):
                 burst_markers(clients,"acks")
 
+    def test_burst_worker_failure_redacts_raw_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = root/"burst-1"
+            worker.mkdir()
+            (root/"burst-1.log").write_text("Error: Server { message: message order unavailable, token=private }\n")
+            with self.assertRaisesRegex(RuntimeError, "cause=order-unavailable") as failure:
+                burst_markers([(worker, Mock(poll=lambda: 1), [])], "acks")
+            self.assertNotIn("private", str(failure.exception))
+
     def test_trace_requires_unique_match_and_preserves_unmeasured_time(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)

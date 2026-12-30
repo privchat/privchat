@@ -81,6 +81,7 @@ class Capacity(unittest.TestCase):
         for line in lines:
             if line == "PASS":
                 remote.append("remote first delivery receipts 351")
+                remote.append("remote notice handoffs 330")
                 remote.append(proof)
             remote.append(line)
         self.assertEqual(len(burst(remote, "test", remote=True)), 6)
@@ -92,6 +93,10 @@ class Capacity(unittest.TestCase):
                     [remote[i], remote[i]]]:
             with self.assertRaises(ValueError):
                 burst(remote[:i] + bad + remote[i+1:], "test", remote=True)
+        j = remote.index("remote notice handoffs 330")
+        for bad in [[], ["remote notice handoffs 0"], ["remote notice handoffs 352"], [remote[j]]*2]:
+            with self.assertRaises(ValueError):
+                burst(remote[:j] + bad + remote[j+1:], "test", remote=True)
         remote.remove(proof)
         with self.assertRaises(ValueError):
             burst(remote, "test", remote=True)

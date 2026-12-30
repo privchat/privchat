@@ -45,6 +45,65 @@ def configure(tmp, bind, voters, gates, projection=None):
     return clients
 
 
+class NoticeHandoff:
+    """Keep one real direct ACK pending through coordinator death."""
+
+    def __init__(self, sql, directory):
+        self.sql = sql
+        self.directory = directory
+        sql("""
+            CREATE FUNCTION fixture_hold_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.notify_due IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM privchat_commit_log l WHERE l.server_msg_id=NEW.server_message_id
+                      AND l.content->>'content' LIKE 'notice-ack-%'
+                ) THEN
+                    NEW.notify_due := 9223372036854775807;
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER hold_notice BEFORE INSERT ON privchat_message_delivery_receipts
+            FOR EACH ROW EXECUTE FUNCTION fixture_hold_notice();""")
+        (directory / "probe-notices").touch()
+
+    def held(self):
+        key = (self.directory / "notice-message").read_text()
+        if not re.fullmatch(r"[1-9]\d{0,19}\|[1-9]\d{0,18}", key):
+            raise ValueError("invalid notification key")
+        self.key = key
+        self.mid = key.split("|")[1]
+        self.at = self.sql(f"""
+            SELECT r.delivered_at FROM privchat_message_delivery_receipts r
+            JOIN privchat_commit_log l ON l.server_msg_id=r.server_message_id
+            WHERE r.server_message_id={self.mid} AND r.receipt_type='delivered'
+              AND l.content->>'content' LIKE 'notice-ack-%'
+              AND r.notify_due=9223372036854775807 AND r.notify_attempts=0
+              AND r.notify_sent IS NULL AND r.notify_pts=l.pts AND r.sender_id=l.sender_id""")
+        return bool(re.fullmatch("[1-9][0-9]{0,18}", self.at))
+
+    def release(self):
+        changed = self.sql(f"""
+            WITH released AS (
+                UPDATE privchat_message_delivery_receipts SET notify_due=0
+                WHERE server_message_id={self.mid} AND receipt_type='delivered'
+                  AND notify_due=9223372036854775807 AND notify_attempts=0
+                  AND delivered_at={self.at} AND notify_sent IS NULL
+                RETURNING server_message_id
+            ) SELECT count(*) FROM released""")
+        if changed != "1":
+            raise ValueError("notification missing or claimed before handoff")
+
+    def completed(self, leader):
+        if (self.directory / "notice-received").read_text() != f"{self.key}|{self.at}":
+            raise ValueError("wrong SDK delivery notification")
+        return self.sql(f"""
+            SELECT o.node FROM fixture_notice_owner o
+            JOIN privchat_message_delivery_receipts r ON r.server_message_id=o.mid
+            WHERE o.mid={self.mid} AND r.receipt_type='delivered' AND r.delivered_at={self.at}
+              AND r.notify_sent IS NOT NULL AND r.notify_attempts>0 AND r.notify_due IS NULL
+              AND r.notify_owner IS NULL AND r.notify_batch IS NULL""") == str(leader)
+
+
 class ProjectionAudit:
     """Reject local fallback and capture the writer of the lost-ACK message."""
 
@@ -71,6 +130,25 @@ class ProjectionAudit:
             # Session tag is set only on Logic's separate projection pool.
             # Capture the binding inside the transaction that inserts the row.
             self.sql("""
+                CREATE TABLE fixture_notice_owner(mid bigint PRIMARY KEY, node text, lease uuid);
+                CREATE FUNCTION fixture_check_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF current_setting('application_name') <> 'logic-planner' THEN
+                        RAISE EXCEPTION 'unexpected embedded notification worker';
+                    END IF;
+                    IF NEW.notify_sent IS NOT NULL AND OLD.notify_owner IS NOT NULL THEN
+                        INSERT INTO fixture_notice_owner
+                        SELECT NEW.server_message_id, s.node, s.lease_id
+                        FROM privchat_service_slots s JOIN privchat_raft_projector p
+                          ON p.cluster=s.cluster AND p.node::text=s.node AND p.slot=1
+                        WHERE s.cluster='fixture' AND s.role=2 AND s.lease_id=OLD.notify_owner
+                          AND NOT s.draining AND NOT s.retired AND (s.ready & 1)=1
+                          AND s.expires_at>statement_timestamp();
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER check_notice BEFORE UPDATE OF notify_batch ON privchat_message_delivery_receipts
+                FOR EACH ROW EXECUTE FUNCTION fixture_check_notice();
                 CREATE FUNCTION require_logic_repair() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
                     IF current_setting('application_name') <> 'logic-projector' THEN
@@ -117,15 +195,24 @@ class ProjectionAudit:
                          AND r.recipient_user_id<>m.sender_id AND c.channel_type=0
                          AND ((c.direct_user1_id=m.sender_id AND c.direct_user2_id=r.recipient_user_id)
                            OR (c.direct_user2_id=m.sender_id AND c.direct_user1_id=r.recipient_user_id))
-                         AND r.delivered_at>0 AND r.created_at=r.delivered_at)
+                         AND r.delivered_at>0 AND r.created_at=r.delivered_at AND r.notify_pts=m.pts
+                         AND (r.notify_due IS NULL)=(r.notify_sent IS NOT NULL)
+                         AND (r.notify_owner IS NULL)=(r.notify_batch IS NULL)
+                         AND ((r.notify_sent IS NULL AND o.mid IS NULL) OR
+                             (r.notify_sent IS NOT NULL AND r.notify_attempts>0
+                              AND r.notify_batch IS NULL AND o.node=p.node))),
+                       count(o.mid)
                 FROM privchat_message_delivery_receipts r
                 JOIN privchat_commit_log l ON l.server_msg_id=r.server_message_id
+                LEFT JOIN fixture_notice_owner o ON o.mid=r.server_message_id
+                LEFT JOIN privchat_raft_projector p ON p.slot=1
                 LEFT JOIN privchat_messages m ON m.message_id=l.server_msg_id AND m.channel_id=l.channel_id
                 LEFT JOIN privchat_channels c ON c.channel_id=m.channel_id
                 WHERE l.content->>'content' LIKE 'gate-load-%' AND r.receipt_type='delivered'""")
-            total, unique, valid = map(int, receipts.split("|"))
-            assert 0 < total == unique == valid <= 400, "invalid first delivery acknowledgments"
+            total, unique, valid, sent = map(int, receipts.split("|"))
+            assert 0 < sent <= total == unique == valid <= 400, "invalid first delivery acknowledgments"
             print("remote first delivery receipts", total, flush=True)
+            print("remote notice handoffs", sent, flush=True)
             print("remote projection verified durable burst", count, flush=True)
             return
         assert scenario == "crash"
@@ -164,13 +251,16 @@ def verify_projection_log(lines):
             or len(leaders) != 2 or len(set(leaders)) != 2 or not set(leaders) <= {1, 2, 3}):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
-    expected = [f"Raft leader {leaders[0]}", "quorum applied, PostgreSQL projection pending",
-                f"Raft leader {leaders[1]}", "replayed unread ", "remote receipt session verified", recovery,
+    expected = [f"Raft leader {leaders[0]}", "remote notice held", "quorum applied, PostgreSQL projection pending",
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote notice delivered by ",
+                "remote receipt session verified", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     order = [i for line in lines for i, value in enumerate(expected) if line.startswith(value)]
     if order != list(range(len(expected))):
         raise ValueError("out-of-order projection evidence")
+    if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
+        raise ValueError("missing replacement delivery")
     if lines.count("remote receipt session verified") != 1:
         raise ValueError("invalid receipt evidence")
     unread = next(line for line in lines if line.startswith("replayed unread "))
@@ -183,4 +273,4 @@ def verify_projection_log(lines):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True)
+    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True, remote_notice=True)

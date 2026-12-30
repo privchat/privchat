@@ -1504,7 +1504,18 @@ PostgreSQL application names for Logic's projection and planner pools. A test tr
 pools. This tag is test evidence only. Runtime authorization uses the
 certificate, live lease, boot binding and locked cursor.
 
-The crash stage drops the client receipt, stalls a quorum-applied
+The crash stage first queues an extra direct message from the SDK.
+A fixture trigger defers the winning receipt's notification before any
+worker claims it. The harness observes the committed receipt before
+arming the lost-ACK fault. After cross-Gate recovery it releases only
+that pending row. The SDK must raise MessageDelivered with the original
+local ID, server ID, channel and delivery timestamp and persist the
+delivered flag. The completion transaction must use Logic's planner
+pool and the replacement coordinator's live Msg lease. This tests the
+commit-to-claim crash window. It does not prove exactly-once delivery
+after a socket handoff.
+
+For the second message the crash stage drops the client receipt, stalls a quorum-applied
 message before its first database commit and kills the coordinator.
 The replacement must have a different node and boot, advance both
 writer terms and project the original message exactly once. The trigger
@@ -1525,8 +1536,28 @@ messages per run and alternates one and four Raft groups for three
 rounds. A trigger rejects delivery receipt inserts from any pool other
 than the Logic projector. Each remote run must record at least one first
 ACK and validate the distinct message IDs, direct pairs, sender, channel
-and timestamps of all observed receipts. The paused client may leave
+and timestamps of all observed receipts. Every completed notification
+must match an authenticated owner recorded in the completion transaction.
+Each run requires at least one such handoff. This count measures routes
+to sender sessions. Only the crash scenario checks the SDK transition.
+The paused client may leave
 some messages unacknowledged. Each run requires all three unaffected senders to finish within
 12 seconds and P99 below 1000 ms including PTS lookup. The embedded
 capacity stage remains separate. Neither stage certifies 24-hour
 stability of the remote path.
+
+### Notification handoff run on 2026-12-30
+
+Local macOS run with server 561be82 and SDK driver 22fd60d, two Gates,
+three voters and independent Logic. The diagnostic Release build used
+32 codegen units and disabled LTO. In the two-group crash case voter 1
+was killed and voter 2 completed the notification. SDK recovery and read
+reconciliation took 22.539 s. All three applied prefixes matched at
+[33, 15]. This was a local fault test with other jobs on the same host.
+
+The six-run remote burst gate **failed**. The first four runs passed.
+In round 3 the single-group worker exited before all ACKs with protocol
+code 3 (ServiceUnavailable). With four groups only two of three unaffected
+senders finished within 12 seconds. P99 was 499.405 ms. That run verified
+400 commits, 300 first ACKs and 299 notification handoffs. These results
+do not establish production capacity or a root cause for the refusal.

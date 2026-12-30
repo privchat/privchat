@@ -2,18 +2,44 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from directory_fixture import ProjectionAudit, verify_projection_log, verify_receipt_session
+from directory_fixture import NoticeHandoff, ProjectionAudit, verify_projection_log, verify_receipt_session
 from unittest.mock import Mock
 
 
 class ProjectionEvidence(unittest.TestCase):
     def test_burst_requires_distinct_valid_first_receipts(self):
-        for rows in ("0|0|0", "2|1|2", "2|2|1", "401|401|401"):
+        for rows in ("0|0|0|0", "2|1|2|1", "2|2|1|1", "401|401|401|1", "2|2|2|0", "2|2|2|3"):
             with self.subTest(rows=rows):
                 audit = ProjectionAudit(Mock(side_effect=["400", rows]), Mock(poll=lambda: None), 1)
                 audit.owners.append((1, [1], "boot"))
                 with self.assertRaises(AssertionError):
                     audit.verify("burst")
+
+    def test_notice_binds_local_message_server_message_time_and_leader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sql = Mock(return_value="123")
+            notice = NoticeHandoff(sql, d)
+            for invalid in ["", "1|0", "-1|42", "1|42; SELECT 1", "1|42|123"]:
+                (d/"notice-message").write_text(invalid)
+                with self.assertRaises(ValueError):
+                    notice.held()
+            (d/"notice-message").write_text("12|42")
+            self.assertTrue(notice.held())
+            for count in ["0", "2"]:
+                sql.return_value = count
+                with self.assertRaises(ValueError):
+                    notice.release()
+            sql.return_value = "1"
+            notice.release()
+            for wrong in ("13|42|123", "12|41|123", "12|42|122"):
+                (d/"notice-received").write_text(wrong)
+                with self.assertRaises(ValueError):
+                    notice.completed(3)
+            (d/"notice-received").write_text("12|42|123")
+            self.assertFalse(notice.completed(3))
+            sql.return_value = "3"
+            self.assertTrue(notice.completed(3))
 
     def test_receipt_requires_new_planner_lock(self):
         with tempfile.TemporaryDirectory() as root:
@@ -31,9 +57,11 @@ class ProjectionEvidence(unittest.TestCase):
     def test_requires_both_terms_and_exact_recovery(self):
         lines = [
             "Raft leader 1",
+            "remote notice held",
             "quorum applied, PostgreSQL projection pending",
             "Raft leader 3",
             "replayed unread 1",
+            "remote notice delivered by 3",
             "remote receipt session verified",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",
@@ -48,7 +76,7 @@ class ProjectionEvidence(unittest.TestCase):
                 verify_projection_log(lines + [lines[i]])
         with self.assertRaises(ValueError):
             verify_projection_log(lines[::-1])
-        for old, new in [("unread 1", "unread 0"), ("4.5", "60"), ("4.5", "nan"), ("leader 3", "leader 1"),
+        for old, new in [("delivered by 3", "delivered by 1"), ("unread 1", "unread 0"), ("4.5", "60"), ("4.5", "nan"), ("leader 3", "leader 1"),
                          ("3,[4", "2,[4"), ("4,10", "4,9"), ("4,10", "2,11"),
                          ("2,9", "true,9"), ("4,10", "11")]:
             with self.assertRaises(ValueError):
