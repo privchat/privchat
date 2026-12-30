@@ -27,7 +27,6 @@ use privchat_protocol::rpc::sync::{
 };
 use privchat_protocol::ErrorCode;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
 
 const SUPPORTED_ENTITY_TYPES: &[&str] = &[
     "friend",
@@ -115,75 +114,33 @@ pub async fn handle(body: Value, services: RpcServiceContext, ctx: RpcContext) -
             .await
             .map_err(|e| RpcError::internal(format!("好友同步失败: {}", e)))?,
         "user" => {
-            let mut related_user_ids = BTreeSet::new();
-            related_user_ids.insert(user_id);
-
-            if let Some(scoped_user_id) = parse_scope_user_id(scope) {
-                related_user_ids.insert(scoped_user_id);
-            } else {
-                let channels = services
-                    .channel_service
-                    .try_user_channels(user_id)
-                    .await
-                    .map_err(|e| RpcError::internal(format!("会话列表同步失败: {}", e)))?
-                    .channels;
-                if let Ok(friend_ids) = services.friend_service.get_friends(user_id).await {
-                    for fid in friend_ids {
-                        related_user_ids.insert(fid);
-                    }
-                }
-                for channel in channels.iter() {
-                    for uid in channel.get_member_ids().into_iter() {
-                        related_user_ids.insert(uid);
-                    }
-                }
-            }
-
-            let related_user_ids: Vec<u64> = related_user_ids.into_iter().collect();
-            let since_v = since_version.unwrap_or(0);
-            let users = services
-                .user_repository
-                .find_related_since(&related_user_ids, since_v, limit)
+            crate::regional::barrier()
                 .await
-                .map_err(|e| RpcError::internal(format!("用户资料同步失败: {}", e)))?;
-            let has_more = users.len() >= limit as usize;
-            let mut next_version = since_v;
-
-            let mut items: Vec<SyncEntityItem> = Vec::with_capacity(users.len());
-            for entry in users {
-                let user = entry.user;
-                let updated_at = user.updated_at.timestamp_millis();
-                next_version = next_version.max(entry.sync_version);
-                // 私人助理首版对他人不可见（ACCOUNT_IDENTITY_SPEC §6.5）；游标照常前进。
-                if user.id != user_id
-                    && crate::rpc::helpers::is_unreachable_user_type(user.user_type)
-                    && crate::service::assistant_direct::owner_channel(
-                        services.channel_service.pool(),
-                        user_id,
-                        user.id,
-                    )
-                    .await
-                    .map_err(|e| RpcError::internal(e.to_string()))?
-                    .is_none()
-                {
-                    continue;
-                }
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let mut next_version = since_version.unwrap_or(0);
+            let (rows, has_more) = services.channel_service.entity_reads()
+                .users(user_id, next_version, parse_scope_user_id(scope), limit as u8)
+                .await
+                .map_err(|_| RpcError::internal("用户资料同步暂不可用"))?;
+            let mut items = Vec::with_capacity(rows.len());
+            for row in rows {
+                next_version = row.sync_version as u64;
+                let Some(user) = row.profile else { continue };
+                let id = user.user_id as u64;
+                let kind = if crate::config::is_system_user(id) { 1 } else { user.user_type };
                 items.push(SyncEntityItem {
-                    entity_id: user.id.to_string(),
-                    version: entry.sync_version,
+                    entity_id: id.to_string(),
+                    version: next_version,
                     deleted: false,
                     payload: Some(json!({
-                        "user_id": user.id,
-                        "uid": user.id,
-                        // PROFILE_VISIBILITY D5:user 实体是共享公开投影,username
-                        // 仅 self 行下发;好友的 username 由 friend 实体携带。
-                        // nickname 未设置则透传 null/空——不再 fallback 为 user_<uid>
-                        "username": if user.id == user_id { user.username.clone() } else { None },
+                        "user_id": id,
+                        "uid": id,
+                        "username": user.username,
                         "nickname": user.display_name,
-                        "avatar": user.avatar_url.clone().unwrap_or_default(),
-                        "user_type": user.user_type,
-                        "status": user.status,
-                        "updated_at": updated_at
+                        "avatar": user.avatar_url.unwrap_or_default(),
+                        "user_type": kind,
+                        "status": crate::model::UserStatus::from_i16(user.status),
+                        "updated_at": user.updated_at
                     })),
                 });
             }

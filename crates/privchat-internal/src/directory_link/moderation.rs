@@ -1101,7 +1101,8 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::decode(&page).is_err());
     for bad in [
         EntityQuery { scope: 0, ..q }, EntityQuery { kind: 2, ..q },
-        EntityQuery { kind: 4, ..q }, EntityQuery { limit: 201, ..q },
+        EntityQuery { kind: 5, ..q }, EntityQuery { limit: 201, ..q },
+        EntityQuery { kind: 4, scope: -1, ..q },
         EntityQuery { since: -1, ..q }, EntityQuery { user: 0, ..q },
     ] {
         assert!(Query::Entities(bad).encode(t).is_err());

@@ -1,4 +1,4 @@
-//! Channel, group and roster entity pages. Include one extra row for has_more.
+//! Channel, group, roster and public profile entity pages. Include one extra row for has_more.
 //! Hidden channels still sync. A deleted cursor restarts the since window.
 use anyhow::{ensure, Result};
 use bincode::Options;
@@ -51,11 +51,100 @@ pub struct GroupMemberSyncRow {
     pub sync_version: i64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Profile {
+    pub user_id: i64,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub user_type: i16,
+    pub status: i16,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UserSyncRow {
+    pub sync_version: i64,
+    // A private assistant hidden from this reader advances the cursor
+    // without sending its identifier or profile to Msg.
+    pub profile: Option<Profile>,
+}
+
+async fn profiles(pool: &PgPool, q: EntityQuery, limit: i64) -> Result<Vec<UserSyncRow>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        sync_version: i64,
+        visible: bool,
+        user_id: i64,
+        username: Option<String>,
+        display_name: Option<String>,
+        avatar_url: Option<String>,
+        user_type: i16,
+        status: i16,
+        updated_at: i64,
+    }
+
+    // One PostgreSQL snapshot for membership, ownership and public fields.
+    // Scoped lookups retain the original self + requested user contract.
+    let rows = sqlx::query_as::<_,Row>(r#"SELECT /* related profile page */ page.*,
+        (page.user_id=$1 OR page.user_type<>3 OR EXISTS (
+            SELECT 1 FROM privchat_channels c
+            JOIN privchat_users o ON o.user_id=$1 AND o.user_type=0 AND o.status=0
+            JOIN privchat_users a ON a.user_id=page.user_id AND a.user_type=3 AND a.status=0
+            WHERE c.channel_type=0 AND c.create_source=$5
+              AND c.create_source_id=($1::bigint)::text
+              AND ((c.direct_user1_id=$1 AND c.direct_user2_id=page.user_id) OR
+                   (c.direct_user2_id=$1 AND c.direct_user1_id=page.user_id))
+        )) AS visible
+    FROM (
+        WITH mine AS (
+            SELECT c.channel_type,c.direct_user1_id,c.direct_user2_id,c.group_id
+            FROM privchat_channel_participants p
+            JOIN privchat_channels c ON c.channel_id=p.channel_id
+            WHERE $2::bigint=0 AND p.user_id=$1 AND p.left_at IS NULL
+        ), related(id) AS (
+            SELECT $1::bigint
+            UNION SELECT $2::bigint WHERE $2>0
+            UNION SELECT friend_id FROM privchat_friendships
+                WHERE $2=0 AND user_id=$1 AND status=1
+            UNION SELECT CASE WHEN direct_user1_id=$1 THEN direct_user2_id ELSE direct_user1_id END
+                FROM mine WHERE channel_type=0 AND $1 IN (direct_user1_id,direct_user2_id)
+            UNION SELECT m.user_id FROM mine c
+                JOIN privchat_group_members own ON own.group_id=c.group_id AND own.user_id=$1 AND own.left_at IS NULL
+                JOIN privchat_group_members m ON m.group_id=c.group_id AND m.left_at IS NULL
+                WHERE c.channel_type=1
+        )
+        SELECT u.user_id,CASE WHEN u.user_id=$1 THEN u.username END AS username,
+            u.display_name,u.avatar_url,COALESCE(u.user_type,0)::smallint AS user_type,
+            COALESCE(u.status,0)::smallint AS status,u.updated_at,u.sync_version
+        FROM related JOIN privchat_users u ON u.user_id=related.id
+        WHERE u.sync_version>$3 ORDER BY u.sync_version,u.user_id LIMIT $4
+    ) page ORDER BY page.sync_version,page.user_id"#)
+        .bind(q.user).bind(q.scope).bind(q.since).bind(limit).bind(crate::relationship::SOURCE)
+        .fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| UserSyncRow {
+            sync_version: r.sync_version,
+            profile: r.visible.then_some(Profile {
+                user_id: r.user_id,
+                username: r.username,
+                display_name: r.display_name,
+                avatar_url: r.avatar_url,
+                user_type: r.user_type,
+                status: r.status,
+                updated_at: r.updated_at,
+            }),
+        })
+        .collect())
+}
+
 #[derive(Serialize, Deserialize)]
 enum Page {
     Channel(Vec<ChannelSyncRow>),
     Group(Vec<GroupSyncRow>),
     GroupMember(Vec<GroupMemberSyncRow>),
+    User(Vec<UserSyncRow>),
 }
 
 async fn load(pool: &PgPool, q: EntityQuery) -> Result<(Page, bool)> {
@@ -188,9 +277,14 @@ LIMIT $4
             .fetch_all(pool)
             .await?,
         ),
+        4 => Page::User(profiles(pool, q, limit).await?),
         _ => anyhow::bail!("invalid page kind"),
     };
     let (page, more) = match page {
+        Page::User(rows) => {
+            let (v, m) = take_sync_page(rows, q.limit)?;
+            (Page::User(v), m)
+        }
         Page::Channel(rows) => {
             let (v, m) = take_sync_page(rows, q.limit)?;
             (Page::Channel(v), m)
@@ -221,6 +315,29 @@ impl Reads<'_> {
             return decode(q, &remote.entities(q).await?);
         }
         load(self.pool, q).await
+    }
+    pub async fn users(
+        &self,
+        user: u64,
+        since: u64,
+        scope: Option<u64>,
+        limit: u8,
+    ) -> Result<(Vec<UserSyncRow>, bool)> {
+        let q = EntityQuery {
+            user: i64::try_from(user)?,
+            since: i64::try_from(since)?,
+            scope: i64::try_from(match scope {
+                Some(0) => user,
+                Some(id) => id,
+                None => 0,
+            })?,
+            kind: 4,
+            limit,
+        };
+        let (Page::User(rows), more) = self.read(q).await? else {
+            anyhow::bail!("wrong page kind")
+        };
+        Ok((rows, more))
     }
     pub async fn channels(
         &self,
@@ -321,6 +438,22 @@ impl Page {
                 for r in rows {
                     ensure!(r.group_id == q.scope, "wrong roster");
                     advance(r.sync_version, r.user_id)?;
+                }
+                rows.len()
+            }
+            Self::User(rows) if q.kind == 4 => {
+                let mut version = q.since;
+                for row in rows {
+                    ensure!(row.sync_version > version, "invalid profile cursor");
+                    version = row.sync_version;
+                    if let Some(p) = &row.profile {
+                        ensure!(
+                            p.user_id > 0
+                                && (p.user_id == q.user || p.username.is_none())
+                                && (q.scope == 0 || p.user_id == q.user || p.user_id == q.scope),
+                            "invalid public profile"
+                        );
+                    }
                 }
                 rows.len()
             }
@@ -435,4 +568,39 @@ fn take_sync_page_reports_has_more_only_when_over_limit() {
     let (page, more) = take_sync_page(vec![vec![0u8; 600000]; 2], 2).unwrap();
     assert!(more && page.len() == 1);
     assert!(take_sync_page(vec![vec![0u8; 1024 * 1024]], 1).is_err());
+}
+
+#[cfg(all(test, feature = "directory-link"))]
+#[test]
+fn profile_reply_rejects_wrong_scope_peer_names_and_cursor_replay() -> Result<()> {
+    let q = EntityQuery {
+        user: 10,
+        scope: 20,
+        since: 1,
+        limit: 3,
+        kind: 4,
+    };
+    let row = |id, username: Option<&str>, version| UserSyncRow {
+        sync_version: version,
+        profile: Some(Profile {
+            user_id: id,
+            username: username.map(str::to_owned),
+            display_name: None,
+            avatar_url: None,
+            user_type: 0,
+            status: 0,
+            updated_at: 1,
+        }),
+    };
+    let wire = |rows| codec().serialize(&(q, (Page::User(rows), false)));
+    decode(q, &wire(vec![row(10, Some("me"), 2), row(20, None, 3)])?)?;
+    for rows in [
+        vec![row(20, Some("peer"), 2)],
+        vec![row(21, None, 2)],
+        vec![row(10, None, 1)],
+        vec![row(10, None, 2), row(20, None, 2)],
+    ] {
+        assert!(decode(q, &wire(rows)?).is_err());
+    }
+    Ok(())
 }

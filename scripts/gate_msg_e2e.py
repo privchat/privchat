@@ -622,7 +622,9 @@ with ExitStack() as stack:
                 print("PASS prepared login clock advanced across transactions", flush=True)
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
-                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type) ON privchat_users TO channel_writer;
+                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version) ON privchat_users TO channel_writer;
+                       GRANT SELECT(user_id,friend_id,status) ON privchat_friendships TO channel_writer;
+                       GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
                        GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
                        GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;
                        GRANT INSERT(channel_id,user_id,role,joined_at) ON privchat_channel_participants TO channel_writer;
@@ -2292,7 +2294,8 @@ with ExitStack() as stack:
         print("PASS standalone Logic admin column grants and revocation", flush=True)
         def channel_probe(denied, restore=False):
             command = [binary/"examples/raft_native_probe", str(targets[0]), pin, str(subject)]
-            command.append("expect-restore-denied" if restore else "expect-denied" if denied else "check-index")
+            if denied:
+                command.append("expect-restore-denied" if restore else "expect-denied")
             out = subprocess.check_output(command, env=env, cwd=tmp, timeout=35, text=True)
             match = re.fullmatch(("denied" if denied else "preferences") + r" ([1-9][0-9]*) ([1-9][0-9]*)", out.strip())
             if not match:
@@ -2333,15 +2336,15 @@ with ExitStack() as stack:
             stream.seek(offset)
             queries = stream.read()
             assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", queries)) >= 2
-            for prefix in (b"SELECT c.channel_id,COALESCE(u.is_hidden,false)",
-                           b"SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_id"):
-                assert re.search(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: " + re.escape(prefix), queries), prefix
+            assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)) >= 3
 
-        sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer")
+        sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer; "
+            "REVOKE SELECT(friend_id) ON privchat_friendships FROM channel_writer")
         try:
             channel_probe(True)
         finally:
-            sql("GRANT UPDATE(is_pinned) ON privchat_user_channels TO channel_writer")
+            sql("GRANT UPDATE(is_pinned) ON privchat_user_channels TO channel_writer; "
+                "GRANT SELECT(friend_id) ON privchat_friendships TO channel_writer")
         print("PASS standalone Logic Direct atomic creation and retry", flush=True)
         print("PASS standalone Logic channel sync and fenced preference writes", flush=True)
         uploads.issue()

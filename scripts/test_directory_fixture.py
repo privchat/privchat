@@ -201,13 +201,15 @@ class ProjectionEvidence(unittest.TestCase):
         read = b"logic-planner LOG:  execute s1: SELECT /* channel entity page */\n"
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp)/"pg.log"
-            log.write_bytes(read * 3)
+            profile = read.replace(b"channel entity", b"related profile")
+            log.write_bytes(read * 3 + profile * 3)
             verify_channel_sync_session(log, len(read))
-            with self.assertRaises(ValueError):
-                verify_channel_sync_session(log, 2 * len(read))
-            log.write_bytes(read * 2 + read.replace(b"logic-planner", b"msg"))
-            with self.assertRaises(ValueError):
-                verify_channel_sync_session(log, 0)
+            for bad in (read + profile * 3, read * 2 + profile * 2,
+                        read * 2 + profile * 3 + read.replace(b"logic-planner", b"msg"),
+                        read * 2 + profile * 3 + profile.replace(b"logic-planner", b"msg")):
+                log.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    verify_channel_sync_session(log, 0)
 
     def test_preference_roles_and_idempotent_retries(self):
         from directory_fixture import verify_preference_session

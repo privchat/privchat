@@ -203,7 +203,7 @@ impl ChannelService {
         panic!("new_default() 已废弃，请使用 new_with_repository()")
     }
 
-    fn entity_reads(&self) -> privchat_logic::channel::entities::Reads<'_> {
+    pub(crate) fn entity_reads(&self) -> privchat_logic::channel::entities::Reads<'_> {
         privchat_logic::channel::entities::Reads {
             pool: self.pool(),
             remote: self.moderation.get().or_else(|| self.channel_writer.get()).map(|view| privchat_internal::directory_link::moderation::Remote {

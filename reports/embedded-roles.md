@@ -2935,3 +2935,21 @@ were durable with identical voter prefixes through [152, 238, 224, 226].
 These functional checks used development builds with frozen Gate and SDK
 fixtures. They do not replace six release burst rounds or either 24-hour
 soak, and cannot establish that the lock limit fixed the previous stall.
+
+## Related user profiles in split deployments
+
+The user entity page now uses one Logic query for visibility and public
+fields. This replaces the channel index and snapshot walk previously
+observed during standalone user sync. The standalone and regional fixtures
+check the PostgreSQL role executing the page query. Tests cover scoped
+pagination, friendship removal, group departure, private assistants and
+rejection of peer usernames in responses.
+
+The development run with frozen Gate and SDK fixtures passed 55 selected
+Rust tests and 85 Python tests. Two Gates, one Msg, one Logic and two File
+workers completed ten SDK phases including one upload and three signed
+downloads. The separate two-group remote projection run replaced Logic
+and promoted PostgreSQL. After a lost ACK and coordinator kill the retry
+returned the same ID with one commit. Reads reconciled in 19.982 seconds
+and all voters agreed through [52, 15]. These local checks do not certify
+24-hour stability or complete migration of all business SQL.

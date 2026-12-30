@@ -308,9 +308,13 @@ def verify_preference_session(log, offset):
 def verify_channel_sync_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)
+        queries = stream.read()
         roles = re.findall(
-            rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/",
-            stream.read())
+            rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", queries)
+        profiles = re.findall(
+            rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)
+    if len(profiles) < 3 or set(profiles) != {b"logic-planner"}:
+        raise ValueError("missing profile sync planner reads")
     # The SDK may also request pages while the probe is running.
     if len(roles) < 2 or set(roles) != {b"logic-planner"}:
         raise ValueError("missing channel sync planner reads")

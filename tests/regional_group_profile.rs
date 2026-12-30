@@ -78,5 +78,33 @@ async fn profile_and_rename_replay_atomically() -> Result<()> {
     let final_state = snapshot(&restore).await?;
     assert_eq!(final_state, snapshot(&source).await?);
     assert_eq!((final_state.4, final_state.5), (1, 1));
+    sqlx::query(
+        "INSERT INTO privchat_channel_participants(channel_id,user_id) VALUES(77001,71001)",
+    )
+    .execute(&restore)
+    .await?;
+    let reads = privchat_logic::channel::entities::Reads {
+        pool: &restore,
+        remote: None,
+    };
+    let ids = || async {
+        let (page, _) = reads.users(71001, 0, None, 20).await.unwrap();
+        page.into_iter()
+            .filter_map(|r| r.profile.map(|p| p.user_id))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(ids().await, [71001, 71002].into());
+    sqlx::query("UPDATE privchat_group_members SET left_at=120 WHERE user_id=71002")
+        .execute(&restore)
+        .await?;
+    assert_eq!(ids().await, [71001].into());
+    sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status) VALUES(71001,71002,1)")
+        .execute(&restore)
+        .await?;
+    assert_eq!(ids().await, [71001, 71002].into());
+    sqlx::query("UPDATE privchat_friendships SET status=2 WHERE user_id=71001")
+        .execute(&restore)
+        .await?;
+    assert_eq!(ids().await, [71001].into());
     Ok(())
 }

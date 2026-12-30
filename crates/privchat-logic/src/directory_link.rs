@@ -229,8 +229,8 @@ impl ModerationService {
         let pool = primary::connect(url, primary::Access::Write, 8).await?;
         ensure!(!sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
             .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
+        Self::check_profile_reads(&pool).await?;
         for sql in [
-            "SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0",
             "SELECT last_message_id,message_count,created_at,updated_at FROM privchat_channels LIMIT 0",
             "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version FROM privchat_channels LIMIT 0",
             "SELECT group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,max_members,settings FROM privchat_groups LIMIT 0",
@@ -286,10 +286,24 @@ impl ModerationService {
         Ok(self)
     }
 
+    async fn check_profile_reads(pool: &sqlx::PgPool) -> Result<()> {
+        for sql in [
+            "SELECT user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version FROM privchat_users LIMIT 0",
+            "SELECT user_id,friend_id,status FROM privchat_friendships LIMIT 0",
+            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id FROM privchat_channels LIMIT 0",
+            "SELECT channel_id,user_id,left_at FROM privchat_channel_participants LIMIT 0",
+            "SELECT group_id,user_id,left_at FROM privchat_group_members LIMIT 0",
+        ] {
+            sqlx::query(sql).execute(pool).await?;
+        }
+        Ok(())
+    }
+
     pub async fn with_planner(mut self, url: &str) -> Result<Self> {
         ensure!(self.channels.is_none(), "Raft planning conflicts with standalone channels");
         ensure!(self.history.is_none() && self.admin_reads.is_none(), "planner includes login history and administrative reads");
         let pool = primary::connect(url, primary::Access::Write, 4).await?;
+        Self::check_profile_reads(&pool).await?;
         sqlx::query("SELECT * FROM privchat_group_join_requests LIMIT 0")
             .execute(&self.pool)
             .await?;

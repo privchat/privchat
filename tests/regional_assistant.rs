@@ -95,5 +95,33 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
             .is_err()
     );
     tx.rollback().await?;
+    let reads = privchat_logic::channel::entities::Reads {
+        pool: &restore,
+        remote: None,
+    };
+    let (owner, more) = reads.users(71001, 0, Some(71002), 2).await?;
+    assert!(!more && owner.len() == 2);
+    let visible = owner
+        .iter()
+        .filter_map(|r| r.profile.as_ref())
+        .collect::<Vec<_>>();
+    assert!(visible
+        .iter()
+        .any(|r| r.user_id == 71001 && r.username.is_some()));
+    assert!(visible
+        .iter()
+        .any(|r| r.user_id == 71002 && r.username.is_none()));
+    let (other, more) = reads.users(71003, 0, Some(71002), 1).await?;
+    assert!(more && other.len() == 1 && other[0].profile.is_none());
+    let (next, more) = reads
+        .users(71003, other[0].sync_version as u64, Some(71002), 1)
+        .await?;
+    assert!(!more && next.len() == 1 && next[0].profile.as_ref().unwrap().user_id == 71003);
+    sqlx::query("UPDATE privchat_users SET status=1 WHERE user_id=71002")
+        .execute(&restore)
+        .await?;
+    let (disabled, _) = reads.users(71001, 0, Some(71002), 2).await?;
+    assert_eq!(disabled.iter().filter(|r| r.profile.is_none()).count(), 1);
+
     Ok(())
 }

@@ -139,6 +139,16 @@ async fn main() -> Result<()> {
                 reply.code != 0,
                 "unexpected preference write after revocation"
             );
+            let rpc = RpcRequest {
+                route: routes::entity::SYNC_ENTITIES.into(),
+                body: serde_json::to_vec(&serde_json::json!({"entity_type":"user","limit":200}))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(
+                reply.code != 0,
+                "profile sync bypassed revoked friendship read"
+            );
             println!("denied {} {}", account.user_id, channel);
             return Ok(());
         }
@@ -172,7 +182,12 @@ async fn main() -> Result<()> {
             );
         }
         ensure!(
-            call(routes::channel::HIDE, serde_json::json!({"channel_id":channel})).await? == true,
+            call(
+                routes::channel::HIDE,
+                serde_json::json!({"channel_id":channel})
+            )
+            .await?
+                == true,
             "rehide refused"
         );
         let page = call(
@@ -206,7 +221,7 @@ async fn main() -> Result<()> {
                 .is_some_and(|rows| rows.iter().all(|r| r["entity_id"] != id)),
             "channel repeated at same sync version"
         );
-        if std::env::args().nth(4).as_deref() == Some("check-index") {
+        {
             let users = call(
                 routes::entity::SYNC_ENTITIES,
                 serde_json::json!({"entity_type":"user","limit":200}),
@@ -217,8 +232,47 @@ async fn main() -> Result<()> {
                 users["items"]
                     .as_array()
                     .is_some_and(|rows| rows.iter().any(|r| r["entity_id"] == peer)),
-                "channel index omitted Direct peer"
+                "profile sync omitted Direct peer"
             );
+            let mut since = 0;
+            let mut seen = std::collections::BTreeSet::new();
+            for has_more in [true, false] {
+                let page = call(
+                    routes::entity::SYNC_ENTITIES,
+                    serde_json::json!({
+                        "entity_type": "user", "scope": format!("user:{peer}"),
+                        "since_version": since, "limit": 1
+                    }),
+                )
+                .await?;
+                let row = &page["items"][0];
+                let profile = &row["payload"];
+                let id = profile["user_id"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("missing profile"))?;
+                ensure!(
+                    page["items"].as_array().is_some_and(|r| r.len() == 1)
+                        && page["has_more"] == has_more
+                        && seen.insert(id),
+                    "invalid scoped user page"
+                );
+                ensure!(
+                    if id == account.user_id {
+                        profile["username"].is_string()
+                    } else {
+                        id == target_user_id && profile["username"].is_null()
+                    },
+                    "incorrect username visibility"
+                );
+                let next = page["next_version"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("missing profile cursor"))?;
+                ensure!(
+                    next > since && row["version"] == next,
+                    "profile cursor did not advance"
+                );
+                since = next;
+            }
         }
         println!("preferences {} {}", account.user_id, channel);
         return Ok(());

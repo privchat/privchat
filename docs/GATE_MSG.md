@@ -21,10 +21,12 @@
 
 ### 单 Msg 会话业务
 
-已注册的单 Msg 可将普通私聊创建与修复、频道和群组及群成员同步分页、隐藏、置顶和免打扰写入交给独立 Logic。先为同一 PostgreSQL 主库上的专用角色授权。以下示例假定角色已有数据库连接权限及 public 模式使用权限。
+已注册的单 Msg 可将普通私聊创建与修复、用户资料、频道、群组及群成员同步分页、隐藏、置顶和免打扰写入交给独立 Logic。先为同一 PostgreSQL 主库上的专用角色授权。以下示例假定角色已有数据库连接权限及 public 模式使用权限。
 
 ```sql
-GRANT SELECT(user_id,username,display_name,avatar_url,user_type) ON privchat_users TO channel_writer;
+GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version) ON privchat_users TO channel_writer;
+GRANT SELECT(user_id,friend_id,status) ON privchat_friendships TO channel_writer;
+GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
 GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
 GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;
 GRANT INSERT(channel_id,user_id,role,joined_at) ON privchat_channel_participants TO channel_writer;
@@ -45,7 +47,11 @@ GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
 
 所有 Logic 以 `--reads` 启动，配置 `PRIVCHAT_MODERATION_DATABASE_URL` 和专用的 `PRIVCHAT_CHANNEL_DATABASE_URL`。Logic 就绪后，在已注册的单 Msg 上设置 `PRIVCHAT_REMOTE_CHANNELS=1` 并重启。该开关独立于管理查询和登录审计，无需开启 Raft。未设置时沿用进程内 Logic。Msg 仍负责其他业务数据库操作，保留原有权限。
 
-开启后，单 Msg 通过 msgtrans 操作 12 按频道 ID 分页读取成员索引，每页最多 256 条，操作 11 读取频道快照，每次列表请求最多并发读取 4 个快照。用户资料同步从该索引确定关联用户，不能把本机缓存的部分频道当作完整列表。远程读取失败时用户资料同步返回错误。升级前先按下方授权补齐群策略和参与者字段，再重启 Logic 进行权限预检。
+开启后，单 Msg 通过 msgtrans 操作 12 按频道 ID 分页读取成员索引，每页最多 256 条，操作 11 读取频道快照，每次列表请求最多并发读取 4 个快照。升级前先按上方授权补齐群策略、参与者、用户和好友字段，再重启 Logic 进行权限预检。
+
+用户资料同步使用操作 34 的第 4 类分页。Logic 在一个 PostgreSQL 查询中筛选本人、有效好友、私聊对象和仍在同一群的用户。指定用户范围时只查询本人和目标用户。用户名只下发给本人。无权查看的私人助理行只推进版本，不传输资料。每页最多 200 行，额外查询一行判断是否还有数据。好友表不可用时返回错误，客户端保留原游标重试。
+
+Raft 模式先经过读取屏障，再由 Logic 的规划连接查询资料。升级时先向该连接补齐上面所列的用户、好友和频道读取权限，升级所有 Logic 后再升级 Msg。单 Msg 启用远程频道读写后使用 `channel_writer`，未启用时使用内嵌 Logic。用户资料分页无需读取密码、手机号、邮箱或隐私设置。好友实体保留独立的同步接口。
 
 实体同步分页走 msgtrans 操作 34。设置写入走操作 35，与 Raft 规划操作 33 分离。操作 35 在 PostgreSQL 提交后回显频道、用户及操作码。相同值的重试不会更新已有记录的同步版本。写入事务检查当前 Msg 持有的单写者锁、进程标识和目录租约。远程失败向客户端返回错误，禁止改用本地写入。响应丢失时客户端可以按目标值重试。
 

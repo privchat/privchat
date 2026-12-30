@@ -17,7 +17,7 @@ impl EntityQuery {
         ensure!(
             self.user > 0 && self.since >= 0 && (1..=200).contains(&self.limit)
                 && match self.kind {
-                    1 => self.scope >= 0,
+                    1 | 4 => self.scope >= 0,
                     2 => self.scope == 0,
                     3 => self.scope > 0,
                     _ => false,
