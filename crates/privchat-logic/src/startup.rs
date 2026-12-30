@@ -4,6 +4,12 @@ use anyhow::{ensure, Context, Result};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::future::Future;
 
+pub const HAS_RAFT_METADATA: &str =
+    "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL
+        OR to_regclass('public.privchat_raft_routes') IS NOT NULL
+        OR to_regclass('public.privchat_raft_retired') IS NOT NULL
+        OR to_regclass('public.privchat_raft_projector') IS NOT NULL";
+
 pub struct ProjectionStartup {
     pool: PgPool,
     pub(crate) tx: Transaction<'static, Postgres>,

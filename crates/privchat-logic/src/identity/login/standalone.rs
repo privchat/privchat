@@ -12,15 +12,7 @@ pub async fn create(pool: &PgPool, req: CreateLoginLogRequest) -> Result<(LoginL
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    // A dependent SELECT enforces lock order in one database round trip.
-    sqlx::query(
-        "WITH token_lock AS (SELECT pg_advisory_xact_lock(1279346500, hashtext($1)))
-         SELECT pg_advisory_xact_lock(1279346501, hashtext($2)) FROM token_lock",
-    )
-    .bind(&req.token_jti)
-    .bind(req.device_id.to_string())
-    .execute(&mut *tx)
-    .await?;
+    lock_identity(&mut tx, &req).await?;
     let (row, created) = plan(&mut tx, req).await?;
     if created {
         let audit = LoginAudit::Created(Box::new(row.clone()));
@@ -29,6 +21,22 @@ pub async fn create(pool: &PgPool, req: CreateLoginLogRequest) -> Result<(LoginL
     }
     tx.commit().await?;
     Ok((row, created))
+}
+
+pub(crate) async fn lock_identity(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: &CreateLoginLogRequest,
+) -> Result<()> {
+    // A dependent SELECT enforces lock order in one database round trip.
+    sqlx::query(
+        "WITH token_lock AS (SELECT pg_advisory_xact_lock(1279346500, hashtext($1)))
+         SELECT pg_advisory_xact_lock(1279346501, hashtext($2)) FROM token_lock",
+    )
+    .bind(&req.token_jti)
+    .bind(req.device_id.to_string())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub async fn notify(pool: &PgPool, id: i64, method: &str, at: i64) -> Result<()> {

@@ -18,7 +18,7 @@
 use anyhow::Result;
 use moka::future::Cache;
 use privchat_logic::identity::login::history::{Answer, Request, Summary};
-use privchat_logic::identity::login::standalone;
+use privchat_logic::identity::login::{planning, standalone};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,6 +30,7 @@ pub use privchat_logic::identity::login::history::LoginLogQuery;
 /// 登录日志仓库
 pub struct LoginLogRepository {
     db_pool: Arc<PgPool>,
+    pub(crate) writer: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     pub(crate) history_view: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     pub(crate) planner: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     /// token_jti → (user_id, device_id) 的本地缓存（L1-only，TTL 30s）
@@ -44,6 +45,7 @@ impl LoginLogRepository {
             .build();
         Self {
             db_pool,
+            writer: Default::default(),
             history_view: Default::default(),
             planner: Default::default(),
             token_logged_cache,
@@ -60,9 +62,28 @@ impl LoginLogRepository {
         Ok(self.create_once(req).await?.0)
     }
 
+    async fn write_remote(
+        view: &privchat_internal::directory_agent::View,
+        request: planning::Request,
+    ) -> Result<planning::Reply> {
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        let reply = remote.login_write(&request.encode()?).await?;
+        request.decode_reply(&reply)
+    }
+
     pub(crate) async fn create_once(&self, req: CreateLoginLogRequest) -> Result<(LoginLog, bool)> {
         let result = if crate::regional::enabled() {
             crate::regional::login::create(self, req).await?
+        } else if let Some(view) = self.writer.get() {
+            let request = planning::Request::Create(Box::new(req));
+            let planning::Reply::Login { row, created } = Self::write_remote(view, request).await?
+            else {
+                anyhow::bail!("missing login write response")
+            };
+            (*row, created)
         } else {
             standalone::create(&self.db_pool, req).await?
         };
@@ -152,6 +173,15 @@ impl LoginLogRepository {
     ) -> Result<()> {
         if crate::regional::enabled() {
             return crate::regional::login::notify(self, log_id, method, sent_at).await;
+        }
+        if let Some(view) = self.writer.get() {
+            let request = planning::Request::Notify {
+                id: log_id,
+                method: method.into(),
+                at: sent_at,
+            };
+            Self::write_remote(view, request).await?;
+            return Ok(());
         }
         standalone::notify(&self.db_pool, log_id, method, sent_at).await
     }

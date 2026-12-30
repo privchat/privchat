@@ -12,7 +12,13 @@
 
 已注册的单 Msg 可选用独立 Logic 查询登录日志列表、总数和详情。先在所有 Logic 节点使用 `--reads`，配置 `PRIVCHAT_MODERATION_DATABASE_URL`，并将 `PRIVCHAT_LOGIN_HISTORY_DATABASE_URL` 指向同一 PostgreSQL 主库。为后一个连接单独分配只需读取 `privchat_login_logs` 的账号。多 File 部署需保留原有的发布服务环境变量。
 
-再在 Msg 设置 `PRIVCHAT_REMOTE_LOGIN_HISTORY=1` 并重启。管理 API 的地址和服务密钥不变。Logic 读取失败会返回错误，关闭该开关并重启可恢复本地查询。登录写入和通知回执仍由内嵌 Logic 处理。Raft 部署沿用 `PRIVCHAT_REMOTE_MODERATION=plan`，不设置上述两个登录记录专用变量。
+再在 Msg 设置 `PRIVCHAT_REMOTE_LOGIN_HISTORY=1` 并重启。管理 API 的地址和服务密钥不变。Logic 读取失败会返回错误，关闭该开关并重启可恢复本地查询。默认由内嵌 Logic 写入登录记录和通知回执。
+
+### 单 Msg 的登录记录写入
+
+先升级所有 Msg 和 Logic，再启用远程写入。所有启动路径都需要新版写入者锁。请勿混用旧版或在线切换到 Raft。Logic 需在上述查询配置之外设置 `PRIVCHAT_LOGIN_WRITE_DATABASE_URL`，指向与目录、Msg 相同的 PostgreSQL 主库。使用[单独的写入账号](../reports/embedded-roles.md#standalone-login-writes-through-logic)。Msg 同时设置 `PRIVCHAT_REMOTE_LOGIN_HISTORY=1` 和 `PRIVCHAT_REMOTE_LOGIN_WRITE=1` 后重启。调用只经已注册的 Msg 发出，Msg 仍持有数据库单写者锁。
+
+远程写失败时不回退到本地写入。单 Msg 的审计失败仍记录警告并跳过登录提醒，已完成的登录不受影响。回退时先关闭 Msg 写入开关并重启，等旧事务排空再移除 Logic 的写入连接。Raft 部署沿用 `PRIVCHAT_REMOTE_MODERATION=plan`，不启用此处的单 Msg 登录读写开关。
 
 ## 构建
 

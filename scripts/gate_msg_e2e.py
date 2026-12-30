@@ -615,7 +615,27 @@ with ExitStack() as stack:
                 logic_env["PRIVCHAT_MODERATION_DATABASE_URL"] = db["DATABASE_URL"]
                 logic_env["PRIVCHAT_LOGIN_HISTORY_DATABASE_URL"] = (
                     db["DATABASE_URL"].replace("fixture@", "history_reader@") + "?application_name=logic-planner")
+                sql("""CREATE ROLE login_writer LOGIN;
+                       GRANT SELECT, INSERT, UPDATE(notification_sent,notification_method,notification_sent_at)
+                          ON privchat_login_logs TO login_writer;
+                       GRANT USAGE ON SEQUENCE privchat_login_logs_log_id_seq TO login_writer;
+                       GRANT SELECT ON privchat_service_directory,privchat_service_slots,
+                           privchat_service_registrations TO login_writer;
+                       GRANT UPDATE(revision) ON privchat_service_directory TO login_writer;
+                       GRANT UPDATE(ready) ON privchat_service_slots TO login_writer;
+                       CREATE FUNCTION check_login_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+                       BEGIN
+                           IF current_user <> 'login_writer' THEN
+                               RAISE EXCEPTION 'login audit bypassed Logic';
+                           END IF;
+                           RETURN NEW;
+                       END $$;
+                       CREATE TRIGGER check_login_writer BEFORE INSERT ON privchat_login_logs
+                          FOR EACH ROW EXECUTE FUNCTION check_login_writer()""")
+                logic_env["PRIVCHAT_LOGIN_WRITE_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "login_writer@") + "?application_name=logic-login")
                 discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_HISTORY"] = "1"
+                discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_WRITE"] = "1"
                 for mode in ({}, {**discovery_env["1"], "PRIVCHAT_RAFT_CONFIG": "raft.toml"}):
                     check = subprocess.run(
                         [binary/"privchat-msg", "--config-file", "config.toml"],
@@ -1969,7 +1989,7 @@ with ExitStack() as stack:
                 assert empty_baseline()=="t|t|t|0|0"
                 # An orphaned metadata table must also block a mistaken
                 # downgrade to standalone Msg. Only touch the disposable DB.
-                for table in ("privchat_raft_retired","privchat_raft_routes"):
+                for table in ("privchat_raft_retired","privchat_raft_routes","privchat_raft_projector"):
                     sql(f"CREATE TABLE {table}(slot smallint)")
                     standalone=subprocess.run([binary/"privchat-msg","--config-file","config.toml"],
                         cwd=tmp,env={**env,**db,"PRIVCHAT_MSG_BIND":seeds[0],
@@ -2094,6 +2114,8 @@ with ExitStack() as stack:
         print("PASS standalone Msg issuer lease before test issuer startup", flush=True)
         from gate_msg_acceptance import verify_login_history
         subject = int(sql("SELECT user_id FROM privchat_login_logs ORDER BY log_id DESC LIMIT 1"))
+        assert sql("SELECT count(*)=count(DISTINCT token_jti) FROM privchat_login_logs") == "t"
+        print("PASS standalone Logic login writes with dedicated role", flush=True)
         verify_login_history(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
         print("PASS standalone Logic login history with SELECT-only role", flush=True)
         uploads.issue()

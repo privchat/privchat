@@ -29,6 +29,7 @@ class FileEvidence(unittest.TestCase):
         rows = [
             "isolated phase3-123 release",
             "PASS standalone Msg issuer lease before test issuer startup",
+            "PASS standalone Logic login writes with dedicated role",
             "PASS standalone Logic login history with SELECT-only role",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",

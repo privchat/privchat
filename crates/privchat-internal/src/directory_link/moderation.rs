@@ -41,6 +41,7 @@ pub enum Query<'a> {
     Plan(i64, i64, Action),
     Membership(i64, i64, &'a [u8]),
     LoginHistory(&'a [u8]),
+    LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
     Approval(&'a [u8]),
     Claim(i64, &'a str, u64, bool),
@@ -185,6 +186,11 @@ impl<'a> Query<'a> {
                 b.put_u8(27);
                 b.extend_from_slice(data);
             }
+            Self::LoginWrite(data) => {
+                ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid login write");
+                b.put_u8(28);
+                b.extend_from_slice(data);
+            }
             Self::LoginPlan(data) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid login plan");
                 b.put_u8(26);
@@ -287,6 +293,10 @@ impl<'a> Query<'a> {
                 "invalid group plan request"
             );
             return Ok((token, Self::CreateGroup(r.0)));
+        }
+        if kind == 28 {
+            ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid login write");
+            return Ok((token, Self::LoginWrite(r.0)));
         }
         if kind == 27 {
             ensure!((1..=1024).contains(&r.0.len()), "invalid audit lookup");
@@ -716,6 +726,11 @@ impl Remote<'_> {
         let reply = self.view.moderation_call(Query::LoginHistory(data), self.trace).await?;
         ensure!((4..=256*1024).contains(&reply.len()), "audit lookup refused");
         Ok(reply)
+    }
+    pub async fn login_write(&self, data: &[u8]) -> Result<Bytes> {
+        let response = self.view.moderation_call(Query::LoginWrite(data), self.trace).await?;
+        ensure!((4..=MAX_CHANGE).contains(&response.len()), "login write refused");
+        Ok(response)
     }
     pub async fn login_plan(&self, data: &[u8]) -> Result<Bytes> {
         let response = self.view.moderation_call(Query::LoginPlan(data), self.trace).await?;

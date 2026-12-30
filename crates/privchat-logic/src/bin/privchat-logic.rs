@@ -85,6 +85,8 @@ async fn main() -> Result<()> {
     dir.version().await?;
     let history = std::env::var_os("PRIVCHAT_LOGIN_HISTORY_DATABASE_URL");
     ensure!(history.is_none() || args[0] == "--reads", "login history requires --reads");
+    let login_writer = std::env::var_os("PRIVCHAT_LOGIN_WRITE_DATABASE_URL");
+    ensure!(login_writer.is_none() || history.is_some(), "login writer requires dedicated history");
     let moderation = if args[0] == "--reads" {
         let mut service =
             ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?;
@@ -95,6 +97,9 @@ async fn main() -> Result<()> {
         }
         if history.is_some() {
             service = service.with_history(&std::env::var("PRIVCHAT_LOGIN_HISTORY_DATABASE_URL")?).await?;
+        }
+        if login_writer.is_some() {
+            service = service.with_login_writer(&std::env::var("PRIVCHAT_LOGIN_WRITE_DATABASE_URL")?).await?;
         }
         Some(service)
     } else {

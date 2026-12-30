@@ -2301,7 +2301,7 @@ voter prefixes [34, 14]. These are local functional checks.
 
 ### Standalone login audit concurrency
 
-The monolith and single Msg use the embedded Logic login service. On a
+The monolith and default single Msg use the embedded Logic login service. On a
 positive cache hit the token, user and device must all match. On a miss,
 the connection handler waits for the PostgreSQL transaction before deciding
 whether to send a new-device notice. As before, an audit error on this path
@@ -2337,3 +2337,55 @@ There is no local SQL fallback. To roll back, disable the Msg switch first.
 The standalone release check verifies list, count and detail queries in the
 Logic database session, revokes its SELECT privilege, checks both endpoints
 fail, then restores access and rechecks the responses.
+
+### Standalone login writes through Logic
+
+Enable the standalone history settings above first. Set
+`PRIVCHAT_LOGIN_WRITE_DATABASE_URL` on every Logic seed, then set
+`PRIVCHAT_REMOTE_LOGIN_WRITE=1` on the registered single Msg. The writer
+uses up to eight connections to the same primary database as the directory
+and Msg. Provision a dedicated role. The following grants assume the default
+schema and existing CONNECT and schema USAGE privileges.
+
+```sql
+GRANT SELECT, INSERT, UPDATE(notification_sent,notification_method,notification_sent_at)
+    ON privchat_login_logs TO login_writer;
+GRANT USAGE ON SEQUENCE privchat_login_logs_log_id_seq TO login_writer;
+GRANT SELECT ON privchat_service_directory, privchat_service_slots,
+    privchat_service_registrations TO login_writer;
+GRANT UPDATE(revision) ON privchat_service_directory TO login_writer;
+GRANT UPDATE(ready) ON privchat_service_slots TO login_writer;
+```
+
+The last two grants permit row locking and also permit changing those two
+columns. Restrict this credential to Logic. The write handler only locks the
+directory rows. Operation 28 uses the authenticated Msg grant and the same
+bounded login codec as operation 26. Only 28 commits a standalone change.
+Operation 26 still rolls back its preview. A response is encoded before
+commit and sent after commit. A lost reply can leave a committed audit
+without a notice. Reusing the token returns the same row without requesting
+another notice. The RPC is not automatically retried.
+
+The writer verifies a boot-specific marker and the exclusive application
+lock on the same database session. It rejects all four regional metadata
+tables. It holds a shared transaction lock through commit, rechecks the
+directory epoch, generation, lease and boot under row locks and verifies
+writer ownership again. A replacement server takes the exclusive drain
+lock before startup. Upgrade every possible replacement before enabling
+this path. Stop the single Msg and drain writes before changing deployment
+mode. PostgreSQL HA still requires fencing the old primary.
+
+Run the following test against a **fresh disposable database** specified
+by `PRIVCHAT_TEST_DIRECTORY_URL`. It creates and drops test metadata tables.
+
+```sh
+cargo test --locked -p privchat-logic --features directory-link --lib standalone_writer_fences -- --ignored
+```
+
+The local two-Gate, one-Msg, one-Logic, two-File check used the updated
+development Msg and Logic with existing release Gate, File and SDK binaries.
+A PostgreSQL trigger rejected inserts from any role other than the Logic
+writer. The ten SDK phases, token uniqueness check, history permission
+revocation and restoration, and upload resume passed. The separate
+`standalone_writer_fences` and dual-Logic registration tests passed on fresh
+databases. This is mixed-build integration evidence only.

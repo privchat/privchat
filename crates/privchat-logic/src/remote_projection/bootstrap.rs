@@ -24,7 +24,12 @@ fn marker(cluster: &str, node: &str, boot: Uuid, term: i64) -> i64 {
     i64::from_be_bytes(h.finalize()[..8].try_into().unwrap())
 }
 
-async fn check_writer(conn: &mut sqlx::PgConnection, key: i64) -> Result<()> {
+// Standalone markers must never be usable as a Raft term.
+pub(crate) fn audit_marker(cluster: &str, node: &str, boot: Uuid) -> i64 {
+    marker(cluster, node, boot, -1)
+}
+
+pub(crate) async fn check_writer(conn: &mut sqlx::PgConnection, key: i64) -> Result<()> {
     let primary = SINGLE_INSTANCE_ADVISORY_LOCK_KEY;
     let held: bool = sqlx::query_scalar(
         "SELECT EXISTS (

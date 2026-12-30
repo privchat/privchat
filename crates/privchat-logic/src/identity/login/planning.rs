@@ -1,5 +1,5 @@
-//! Preview audit inserts and notification receipts in a rolled-back transaction.
-//! Only the Raft projector can publish the resulting change.
+//! Regional requests roll back their preview for Raft projection.
+//! Standalone writes share the codec and run inside a fenced Logic transaction.
 use super::{CreateLoginLogRequest, LoginAudit, LoginLog};
 use anyhow::{ensure, Result};
 use bincode::Options;
@@ -125,9 +125,15 @@ impl Request {
     pub async fn execute(self, pool: &PgPool) -> Result<Reply> {
         self.validate()?;
         let mut tx = pool.begin().await?;
+        let answer = self.apply(&mut tx).await?;
+        tx.rollback().await?;
+        Ok(answer)
+    }
+
+    async fn apply(self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Reply> {
         let (answer, change) = match self {
             Self::Create(req) => {
-                let (row, created) = super::plan(&mut tx, *req).await?;
+                let (row, created) = super::plan(tx, *req).await?;
                 let change = created.then(|| LoginAudit::Created(Box::new(row.clone())));
                 (
                     Reply::Login {
@@ -138,7 +144,7 @@ impl Request {
                 )
             }
             Self::Notify { id, method, at } => {
-                let row = super::lock(&mut tx, id).await?;
+                let row = super::lock(tx, id).await?;
                 let user = row.user_id;
                 let change = LoginAudit::Notified {
                     user,
@@ -161,11 +167,24 @@ impl Request {
         };
         if let Some(change) = change {
             change.validate()?;
-            change.persist(&mut tx).await?;
+            change.persist(tx).await?;
         }
-        tx.rollback().await?;
         Ok(answer)
     }
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn write(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(data.len() <= LIMIT as usize, "oversize login write");
+    let query: Request = codec().deserialize(data)?;
+    query.validate()?;
+    if let Request::Create(req) = &query {
+        super::standalone::lock_identity(tx, req).await?;
+    }
+    Ok(codec().serialize(&query.apply(tx).await?)?)
 }
 
 pub async fn serve(pool: &PgPool, data: &[u8]) -> Result<Vec<u8>> {

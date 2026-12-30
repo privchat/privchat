@@ -345,15 +345,25 @@ impl ChatServer {
         remote.mark_writer(guard,term).await
     }
 
-    /// Use a dedicated read connection without enabling message planning.
-    pub fn with_standalone_login_history(
+    /// Login RPCs are independent of regional proposal planning.
+    #[cfg(feature = "projection-link")]
+    pub async fn with_standalone_login(
         self,
         directory: Option<privchat_internal::directory_agent::View>,
-    ) -> Self {
-        if let Some(view) = directory {
-            assert!(self.login_log_repository.history_view.set(view).is_ok(), "duplicate login history configuration");
+        writer: Option<(String, String)>,
+    ) -> anyhow::Result<Self> {
+        if let Some((cluster, node)) = writer {
+            anyhow::ensure!(!crate::regional::enabled(), "regional login writes require Raft");
+            let guard = self._single_instance_guard.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
+            let view = directory.as_ref().ok_or_else(|| anyhow::anyhow!("missing login view"))?;
+            privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
+            anyhow::ensure!(self.login_log_repository.writer.set(view.clone()).is_ok(), "duplicate login writer");
         }
-        self
+        if let Some(view) = directory {
+            anyhow::ensure!(self.login_log_repository.history_view.set(view).is_ok(), "duplicate login history configuration");
+        }
+        Ok(self)
     }
 
     /// Install discovery admission for the dedicated Msg listener only.
@@ -445,9 +455,7 @@ impl ChatServer {
         info!("📦 初始化 Repository 层...");
         let pool = Arc::new(database.pool().clone());
         if !crate::regional::enabled() && sqlx::query_scalar::<_, bool>(
-            "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL
-                OR to_regclass('public.privchat_raft_routes') IS NOT NULL
-                OR to_regclass('public.privchat_raft_retired') IS NOT NULL"
+            privchat_logic::startup::HAS_RAFT_METADATA
         ).fetch_one(pool.as_ref()).await.map_err(crate::regional::failure)? {
             return Err(ServerError::Internal("Raft database requires regional Msg".into()));
         }

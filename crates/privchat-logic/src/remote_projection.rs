@@ -341,5 +341,5 @@ impl ProjectionTarget<Image> for Remote {
     }
 }
 
-mod bootstrap;
+pub(crate) mod bootstrap;
 pub use bootstrap::RemoteStartup;

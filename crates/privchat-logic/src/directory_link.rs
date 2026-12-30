@@ -131,8 +131,11 @@ impl PublicationService {
 }
 
 mod admission;
+mod login_writer;
+pub use login_writer::mark_login_writer;
 
 pub struct ModerationService {
+    login_writer: Option<sqlx::PgPool>,
     history: Option<sqlx::PgPool>,
     planner: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
@@ -152,12 +155,29 @@ impl ModerationService {
             sqlx::query(sql).execute(&pool).await?;
         }
         Ok(Self {
+            login_writer: None,
             history: None,
             planner: None,
             pool,
             admission: admission::Admission::new(),
         })
     }
+    pub async fn with_login_writer(mut self, url: &str) -> Result<Self> {
+        ensure!(self.history.is_some(), "standalone login writer requires dedicated history");
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(8)
+            .connect(url).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'
+                AND has_table_privilege('privchat_login_logs','SELECT')
+                AND has_table_privilege('privchat_login_logs','INSERT')
+                AND has_sequence_privilege('privchat_login_logs_log_id_seq','USAGE')")
+            .fetch_one(&pool).await?;
+        ensure!(ready && !sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
+            .fetch_one(&pool).await?, "standalone audit writer unavailable");
+        self.login_writer = Some(pool);
+        Ok(self)
+    }
+
     pub async fn with_history(mut self, url: &str) -> Result<Self> {
         ensure!(self.planner.is_none(), "login history already uses the planner");
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -364,6 +384,10 @@ impl ModerationService {
                 let mut reply = vec![1];
                 reply.extend_from_slice(&version.to_be_bytes());
                 reply
+            }
+            Query::LoginWrite(data) => {
+                let pool = self.login_writer.as_ref().ok_or_else(|| anyhow::anyhow!("login writer disabled"))?;
+                login_writer::commit(pool, d, who, token, data).await?
             }
             Query::LoginHistory(data) => {
                 let pool = self.history.as_ref().or(self.planner.as_ref())
@@ -789,7 +813,7 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
-                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
+                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
                     let base = if publication.as_ref().is_some_and(|p| p.writer.is_some()) {

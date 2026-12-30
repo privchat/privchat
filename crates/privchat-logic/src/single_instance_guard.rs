@@ -25,6 +25,9 @@ pub enum SingleInstanceGuardError {
     Database(#[from] sqlx::Error),
 }
 
+// New writers drain admitted remote transactions before inspecting the database.
+pub(crate) const WRITER_DRAIN: i64 = 0x5043_4155_4449_5401;
+
 pub struct SingleInstanceGuard {
     connection: Arc<Mutex<Option<PgConnection>>>,
     monitor: JoinHandle<()>,
@@ -88,6 +91,12 @@ impl SingleInstanceGuard {
             return Err(SingleInstanceGuardError::AlreadyHeld);
         }
 
+        if lock_key == SINGLE_INSTANCE_ADVISORY_LOCK_KEY {
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(WRITER_DRAIN)
+                .execute(&mut connection)
+                .await?;
+        }
         let connection = Arc::new(Mutex::new(Some(connection)));
         let monitor_connection = Arc::clone(&connection);
         let monitor = tokio::spawn(async move {
