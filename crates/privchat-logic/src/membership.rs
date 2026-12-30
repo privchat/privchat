@@ -748,3 +748,104 @@ pub async fn mark_one_member_left_in_tx(
     }
     Ok(result.rows_affected() > 0)
 }
+
+use privchat_internal::moderation::{Action, Predecessor};
+
+impl Change {
+    pub fn moderation_action(&self) -> Option<Action> {
+        match self {
+            Self::Moderate { operator, until } => Some(Action::Member {
+                operator: *operator,
+                until: *until,
+            }),
+            Self::ExpireMute { expected } => Some(Action::Expire(*expected)),
+            Self::Policy {
+                all_muted: Some(enabled),
+                mute_only: true,
+                allow_search: None,
+                join_policy: None,
+                allow_member_invite: None,
+                allow_member_add_friend: None,
+                allow_member_post: None,
+                forbid_forward: None,
+                description: None,
+                announcement: None,
+                max_members: None,
+            } => Some(Action::Group(*enabled)),
+            _ => None,
+        }
+    }
+    fn from_action(action: Action) -> Self {
+        match action {
+            Action::Member { operator, until } => Self::Moderate { operator, until },
+            Action::Expire(expected) => Self::ExpireMute { expected },
+            Action::Group(enabled) => Self::Policy {
+                all_muted: Some(enabled),
+                mute_only: true,
+                allow_search: None,
+                join_policy: None,
+                allow_member_invite: None,
+                allow_member_add_friend: None,
+                allow_member_post: None,
+                forbid_forward: None,
+                description: None,
+                announcement: None,
+                max_members: None,
+            },
+        }
+    }
+}
+
+impl Membership {
+    /// Reconstruct using the caller's intent. The reply cannot substitute another command.
+    pub fn from_moderation(
+        channel: i64,
+        user: i64,
+        action: Action,
+        p: Predecessor,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(action, Action::Group(_)) == p.group_version.is_some(),
+            "unexpected group version"
+        );
+        let command = Self {
+            channel,
+            user,
+            ts: p.ts,
+            version: p.version,
+            pts: p.pts,
+            owner: p.owner,
+            prior_role: Some(p.role),
+            group_version: p.group_version,
+            retired: None,
+            change: Change::from_action(action),
+        };
+        command.validate()?;
+        Ok(command)
+    }
+
+    pub async fn moderation_preflight(
+        pool: &sqlx::PgPool,
+        channel: i64,
+        user: i64,
+        action: Action,
+    ) -> Result<Option<Predecessor>> {
+        let mut tx = pool.begin().await?;
+        let plan = Self::plan(&mut tx, channel, user, Change::from_action(action)).await?;
+        if let Some(command) = &plan {
+            command.persist(&mut tx).await?;
+        }
+        tx.rollback().await?;
+        plan.map(|m| {
+            Ok(Predecessor {
+                ts: m.ts,
+                version: m.version,
+                pts: m.pts,
+                owner: m.owner,
+                role: m.prior_role.context("missing member")?,
+                group_version: m.group_version,
+            })
+        })
+        .transpose()
+    }
+}

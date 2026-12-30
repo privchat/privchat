@@ -32,11 +32,12 @@ async fn main() -> Result<()> {
     let file = raft
         .then(|| std::env::var("PRIVCHAT_RAFT_CONFIG"))
         .transpose()?;
-    let moderation = match std::env::var("PRIVCHAT_REMOTE_MODERATION") {
-        Ok(v) if v == "1" => true,
-        Ok(v) if v == "0" => false,
-        Err(std::env::VarError::NotPresent) => false,
-        _ => anyhow::bail!("PRIVCHAT_REMOTE_MODERATION must be 0 or 1"),
+    let (moderation, plans) = match std::env::var("PRIVCHAT_REMOTE_MODERATION") {
+        Ok(v) if v == "plan" => (true, true),
+        Ok(v) if v == "1" => (true, false),
+        Ok(v) if v == "0" => (false, false),
+        Err(std::env::VarError::NotPresent) => (false, false),
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_MODERATION must be 0, 1 or plan"),
     };
     let settings = Settings::from_env()?;
     ensure!(
@@ -57,7 +58,9 @@ async fn main() -> Result<()> {
             }
             let agent = Agent::start(settings.clone(), Role::Msg, Some(bind.parse()?))?;
             let mut view = agent.view();
-            if moderation {
+            if plans {
+                view.enable_moderation_plans(&settings)?;
+            } else if moderation {
                 view.enable_moderation(&settings)?;
             }
             directory = Some(view);

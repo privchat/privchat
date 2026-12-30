@@ -347,6 +347,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             Command::new(env!("CARGO_BIN_EXE_privchat-logic"))
                 .env("DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
+                .env("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)
                 .env_remove("PRIVCHAT_PUBLICATION_DATABASE_URL")
                 .args([
                     if moderation {
@@ -378,7 +379,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         use privchat_internal::{directory_link::moderation::Remote, moderation::Moderation};
         let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
         let mut lease = msg.view();
-        lease.enable_moderation(&settings("msg"))?;
+        lease.enable_moderation_plans(&settings("msg"))?;
         lease.set_ready(true);
         wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
         let trace = Uuid::new_v4();
@@ -386,6 +387,102 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &lease,
             trace,
         };
+        use privchat_internal::moderation::Action;
+        use privchat_logic::membership::Membership;
+        let g = (Uuid::new_v4().as_u128() % 1_000_000_000_000) as i64 + 100;
+        let (owner, member) = (g + 1, g + 2);
+        for user in [owner, member] {
+            sqlx::query("INSERT INTO privchat_users(user_id,username,display_name,qr_key) VALUES ($1,$2,$2,$3)").bind(user).bind(format!("test{user}")).bind(Uuid::new_v4().simple().to_string()[..16].to_owned()).execute(&pool).await?;
+        }
+        sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'moderation',$2,$3)").bind(g).bind(owner).bind(Uuid::new_v4().simple().to_string()[..16].to_owned()).execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)",
+        )
+        .bind(g)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO privchat_group_members(group_id,user_id,role) VALUES($1,$2,0),($1,$3,2)",
+        )
+        .bind(g)
+        .bind(owner)
+        .bind(member)
+        .execute(&pool)
+        .await?;
+        let until = chrono::Utc::now().timestamp_millis() + 60000;
+        let action = Action::Member {
+            operator: owner,
+            until: Some(until),
+        };
+        let plan = remote.plan(g, member, action).await?.unwrap();
+        let command = Membership::from_moderation(g, member, action, plan)?;
+        assert_eq!(remote.ordinary_until(g, member).await?, Some(0));
+        assert!(remote
+            .plan(
+                g,
+                member,
+                Action::Member {
+                    operator: g,
+                    until: Some(until)
+                }
+            )
+            .await
+            .is_err());
+        assert!(remote.plan(g, member, Action::Group(true)).await.is_err());
+        assert!(remote.plan(g, member, Action::Expire(1)).await?.is_none());
+        let mut stale = pool.begin().await?;
+        sqlx::query("UPDATE privchat_channels SET membership_version=membership_version+1 WHERE channel_id=$1").bind(g).execute(&mut *stale).await?;
+        assert!(command
+            .persist(&mut stale)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("membership predecessor mismatch"));
+        stale.rollback().await?;
+        let mut tx = pool.begin().await?;
+        command.persist(&mut tx).await?;
+        tx.commit().await?;
+        assert_eq!(remote.ordinary_until(g, member).await?, Some(until));
+        let unmute = Action::Member {
+            operator: owner,
+            until: None,
+        };
+        let plan = remote.plan(g, member, unmute).await?.unwrap();
+        let clear = Membership::from_moderation(g, member, unmute, plan)?;
+        assert_eq!(remote.ordinary_until(g, member).await?, Some(until));
+        let mut tx = pool.begin().await?;
+        clear.persist(&mut tx).await?;
+        tx.commit().await?;
+        assert_eq!(remote.ordinary_until(g, member).await?, Some(0));
+        sqlx::query(
+            "UPDATE privchat_group_members SET mute_until=1 WHERE group_id=$1 AND user_id=$2",
+        )
+        .bind(g)
+        .bind(member)
+        .execute(&pool)
+        .await?;
+        let expire = Action::Expire(1);
+        let plan = remote.plan(g, member, expire).await?.unwrap();
+        let expiry = Membership::from_moderation(g, member, expire, plan)?;
+        assert_eq!(remote.ordinary_until(g, member).await?, Some(1));
+        let mut tx = pool.begin().await?;
+        expiry.persist(&mut tx).await?;
+        tx.commit().await?;
+        assert_eq!(remote.ordinary_until(g, member).await?, Some(0));
+        let group = Action::Group(true);
+        let plan = remote.plan(g, owner, group).await?.unwrap();
+        let group_command = Membership::from_moderation(g, owner, group, plan)?;
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT all_muted FROM privchat_groups WHERE group_id=$1"
+            )
+            .bind(g)
+            .fetch_one(&pool)
+            .await?
+        );
+        let mut tx = pool.begin().await?;
+        group_command.persist(&mut tx).await?;
+        tx.rollback().await?;
         let device = Uuid::new_v4().to_string();
         let key = format!("client:11:{device}:7");
         sqlx::query(

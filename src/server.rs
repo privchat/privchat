@@ -340,6 +340,9 @@ pub struct ChatServer {
 impl ChatServer {
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
+        if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
+            assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
+        }
         self.msg_directory = directory;
         self
     }

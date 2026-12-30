@@ -116,6 +116,7 @@ pub struct ChannelServiceStats {
 
 /// 频道服务（原会话服务）
 pub struct ChannelService {
+    pub(crate) moderation: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     /// 配置
     config: ChannelServiceConfig,
     /// 会话仓库（PostgreSQL）
@@ -167,6 +168,7 @@ impl ChannelService {
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
         Self {
             config,
+            moderation: std::sync::OnceLock::new(),
             channel_repository,
             channels: Arc::new(RwLock::new(HashMap::new())),
             user_channels: Arc::new(RwLock::new(HashMap::new())),
@@ -1305,14 +1307,34 @@ impl ChannelService {
             }
         }
         let _order = regional::order().await.map_err(regional::failure)?.map(std::sync::Arc::new);
-        let mut tx = self.pool().begin().await.map_err(regional::failure)?;
-        let Some(command) = regional::membership::Membership::plan(
-            &mut tx, channel as i64, user as i64, change.clone(),
-        ).await.map_err(regional::failure)? else { return Ok(false) };
+        let remote = self.moderation.get().map(|view| privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        });
+        let command = if let (Some(client), Some(action)) = (&remote, change.moderation_action()) {
+            let Some(plan) = client.plan(channel as i64, user as i64, action)
+                .await.map_err(regional::failure)? else { return Ok(false) };
+            regional::membership::Membership::from_moderation(channel as i64, user as i64, action, plan)
+                .map_err(regional::failure)?
+        } else {
+            let mut tx = self.pool().begin().await.map_err(regional::failure)?;
+            let Some(command) = regional::membership::Membership::plan(
+                &mut tx, channel as i64, user as i64, change.clone(),
+            ).await.map_err(regional::failure)? else { return Ok(false) };
+            command.persist(&mut tx).await.map_err(regional::failure)?;
+            tx.rollback().await.map_err(regional::failure)?;
+            command
+        };
         let image = regional::Image::Membership(command);
-        image.persist(&mut tx).await.map_err(regional::failure)?;
-        tx.rollback().await.map_err(regional::failure)?;
-        regional::pending_mute::submit(&image, _order.as_ref(), &privchat_logic::moderation::Reads(self.pool())).await.map_err(regional::proposal_failure)?;
+        let embedded;
+        let reads: &dyn privchat_internal::moderation::Moderation = match &remote {
+            Some(client) => client,
+            None => {
+                embedded = privchat_logic::moderation::Reads(self.pool());
+                &embedded
+            }
+        };
+        regional::pending_mute::submit(&image, _order.as_ref(), reads).await.map_err(regional::proposal_failure)?;
         // Evict both role and permission projections together, including
         // the previous owner on transfer. Reads hydrate from committed rows.
         self.channels.write().await.remove(&channel);

@@ -60,3 +60,22 @@ impl Audience {
         }))
     }
 }
+
+/// Only operations whose entire intent fits in a fixed-size preflight frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Member { operator: i64, until: Option<i64> },
+    Expire(i64),
+    Group(bool),
+}
+
+/// Logic supplies predecessor fields. Msg retains the original operation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Predecessor {
+    pub ts: i64,
+    pub version: i64,
+    pub pts: i64,
+    pub owner: i64,
+    pub role: i16,
+    pub group_version: Option<i64>,
+}

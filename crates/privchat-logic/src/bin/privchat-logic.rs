@@ -73,7 +73,14 @@ async fn main() -> Result<()> {
     let dir = Directory::open(pool, cfg.cluster).await?;
     dir.version().await?;
     let moderation = if args[0] == "--reads" {
-        Some(ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?)
+        let mut service =
+            ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?;
+        if std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_some() {
+            service = service
+                .with_planner(&std::env::var("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")?)
+                .await?;
+        }
+        Some(service)
     } else {
         None
     };

@@ -73,6 +73,7 @@ struct State {
 #[derive(Clone)]
 pub struct View {
     moderation: Option<Arc<ModerationLink>>,
+    plan_moderation: bool,
     state: Arc<RwLock<State>>,
     readiness: watch::Sender<bool>,
 }
@@ -193,6 +194,7 @@ impl Agent {
         let (stop, shutdown) = watch::channel(false);
         let view = View {
             moderation: None,
+            plan_moderation: false,
             state: Arc::new(RwLock::new(State {
                 deadline: Instant::now(),
                 epoch: Uuid::nil(),
@@ -563,6 +565,14 @@ impl View {
             permits: tokio::sync::Semaphore::new(32),
         }));
         Ok(())
+    }
+    pub fn enable_moderation_plans(&mut self, settings: &Settings) -> Result<()> {
+        self.enable_moderation(settings)?;
+        self.plan_moderation = true;
+        Ok(())
+    }
+    pub fn remote_moderation_plans(&self) -> bool {
+        self.plan_moderation
     }
     pub fn remote_moderation(&self) -> bool {
         self.moderation.is_some()

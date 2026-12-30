@@ -46,6 +46,7 @@ impl PublicationService {
 }
 
 pub struct ModerationService {
+    planner: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
     permits: Semaphore,
 }
@@ -63,9 +64,24 @@ impl ModerationService {
             sqlx::query(sql).execute(&pool).await?;
         }
         Ok(Self {
+            planner: None,
             pool,
             permits: Semaphore::new(8),
         })
+    }
+    pub async fn with_planner(mut self, url: &str) -> Result<Self> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await?;
+        let writer: bool = sqlx::query_scalar(
+            "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        ensure!(writer, "moderation requires a writable primary");
+        self.planner = Some(pool);
+        Ok(self)
     }
     async fn check(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
         use privchat_internal::{
@@ -76,6 +92,17 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Plan(channel, user, action) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                let plan = crate::membership::Membership::moderation_preflight(
+                    pool, channel, user, action,
+                )
+                .await?;
+                privchat_internal::directory_link::moderation::encode_plan(plan)
+            }
             Query::Until(channel, sender) => match reads.ordinary_until(channel, sender).await? {
                 Some(until) => {
                     let mut v = vec![1];
