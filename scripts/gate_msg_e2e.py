@@ -635,17 +635,30 @@ with ExitStack() as stack:
                        CREATE SEQUENCE notice_attempt;
                        CREATE SEQUENCE failed_notice_log;
                        GRANT USAGE ON SEQUENCE notice_attempt TO login_writer;
-                       GRANT UPDATE ON SEQUENCE failed_notice_log TO login_writer;
-                       CREATE FUNCTION lose_first_notice_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                       GRANT SELECT, UPDATE ON SEQUENCE failed_notice_log TO login_writer;
+                       CREATE TABLE notice_claims(log_id bigint, claimed bigint, old_due bigint, new_due bigint);
+                       GRANT INSERT ON notice_claims TO login_writer;
+                       CREATE FUNCTION record_notice_claim() RETURNS trigger LANGUAGE plpgsql AS $$
                        BEGIN
-                           IF nextval('notice_attempt') = 1 THEN
+                           INSERT INTO notice_claims VALUES(NEW.log_id, now_millis(), OLD.due_at, NEW.due_at);
+                           RETURN NEW;
+                       END $$;
+                       CREATE TRIGGER track_claim AFTER UPDATE OF due_at ON privchat_login_notices
+                           FOR EACH ROW EXECUTE FUNCTION record_notice_claim();
+                       CREATE FUNCTION lose_notice_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                       BEGIN
+                           IF NOT (SELECT is_called FROM failed_notice_log) THEN
                                PERFORM setval('failed_notice_log', NEW.log_id);
-                               RAISE EXCEPTION 'test lost notice receipt';
+                           END IF;
+                           IF NEW.log_id=(SELECT last_value FROM failed_notice_log) THEN
+                               IF nextval('notice_attempt') <= 2 THEN
+                                   RAISE EXCEPTION 'test lost notice receipt';
+                               END IF;
                            END IF;
                            RETURN NEW;
                        END $$;
                        CREATE TRIGGER fail_notice BEFORE UPDATE OF notification_sent ON privchat_login_logs
-                          FOR EACH ROW EXECUTE FUNCTION lose_first_notice_ack();
+                          FOR EACH ROW EXECUTE FUNCTION lose_notice_ack();
                        GRANT SELECT ON privchat_service_directory,privchat_service_slots,
                            privchat_service_registrations TO login_writer;
                        GRANT UPDATE(revision) ON privchat_service_directory TO login_writer;
@@ -2161,9 +2174,20 @@ with ExitStack() as stack:
                           JOIN privchat_message_dedup d ON d.dedup_key='service-notice:login:'||n.log_id
                           WHERE n.log_id=(SELECT last_value FROM failed_notice_log)""")
         failed_log, first_message = map(int, pending.split("|"))
-        sql(f"UPDATE privchat_login_notices SET due_at=0 WHERE log_id={failed_log}")
+        def writer_generation():
+            return int(sql("""SELECT generation FROM privchat_service_slots
+                              WHERE cluster='fixture' AND role=2 AND node='1'"""))
+        previous = writer_generation()
+        assert server.poll() is None and server is children[0]
+        server.kill()
+        assert server.wait(timeout=10) == -signal.SIGKILL
+        server = children[0] = start_msg()
+        until(lambda: registered() and writer_generation() > previous and up(msg), 65)
+        until(lambda: sql("SELECT last_value FROM notice_attempt") == "2", 45)
+        assert server.poll() is None
+        print("PASS replacement Msg retried outstanding login notice", flush=True)
         try:
-            until(lambda: sql("SELECT count(*) FROM privchat_login_notices") == "0", 15)
+            until(lambda: sql("SELECT count(*) FROM privchat_login_notices") == "0", 45)
         except TimeoutError:
             print("remaining notices / committed / attempted", sql("""
                 SELECT count(*),count(d.message_id),(SELECT last_value FROM notice_attempt)
@@ -2178,6 +2202,18 @@ with ExitStack() as stack:
                        FROM privchat_login_logs l JOIN privchat_message_dedup d
                        ON d.dedup_key='service-notice:login:'||l.log_id
                        WHERE l.log_id={failed_log}""") == "t"
+        assert server.poll() is None and registered()
+        assert sql("SELECT last_value FROM notice_attempt") == "3"
+        claims = [tuple(map(int, row.split("|"))) for row in sql(f"""
+            SELECT claimed,old_due,new_due FROM notice_claims
+            WHERE log_id={failed_log} ORDER BY claimed""").splitlines()]
+        assert len(claims) == 3
+        assert all(now >= old and due == now + 30000 for now, old, due in claims)
+        assert all(a[2] == b[1] for a, b in zip(claims, claims[1:]))
+        assert sql(f"""SELECT count(*) FROM privchat_messages original
+                        JOIN privchat_messages m USING(channel_id,sender_id,content)
+                        WHERE original.message_id={first_message}""") == "1"
+        print("login notice retry intervals ms", claims[1][0]-claims[0][0], claims[2][0]-claims[1][0], flush=True)
         print("PASS login notice retried with original message ID", flush=True)
         verify_login_history(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
         print("PASS standalone Logic login history with SELECT-only role", flush=True)

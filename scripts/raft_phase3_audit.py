@@ -106,19 +106,26 @@ def verify_standalone(lines, profile):
     writes = "PASS standalone Logic login writes with dedicated role"
     retry = "PASS login notice retried with original message ID"
     clock = "PASS prepared login clock advanced across transactions"
-    checkpoints = [clock, lease, writes, retry, history] + [
+    replacement = "PASS replacement Msg retried outstanding login notice"
+    prefix = "login notice retry intervals ms"
+    timing = [line for line in lines if line.startswith(prefix)]
+    match = re.fullmatch(prefix + r" ([0-9]+) ([0-9]+)", timing[0]) if len(timing) == 1 else None
+    if not match or min(int(match[1]), int(match[2])) < 30_000:
+        raise ValueError("missing or premature login notice retry")
+    checkpoints = [clock, lease, writes, replacement, timing[0], retry, history] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
     if (lines[:1] != [f"isolated {profile} release"]
-            or [line for line in lines if line in (clock, lease, writes, retry, history) or line.startswith("remote File owners")] != checkpoints
+            or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history) or line.startswith("remote File owners")] != checkpoints
             or lines[-5:] != ["PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS Logic executed four SDK existence checks",
                               "PASS standalone discovery and two File publications",
                               "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):
         raise ValueError("incomplete standalone discovery or publication evidence")
-    return dict(gates=2, msg=1, logic=1, files=2, sdk_phases=10, sdk_uploads=1, published=4, claimed=3)
+    return dict(gates=2, msg=1, logic=1, files=2, sdk_phases=10, sdk_uploads=1, published=4, claimed=3,
+                login_retry_ms=[int(match[1]), int(match[2])])
 
 
 def check_preflight(root):

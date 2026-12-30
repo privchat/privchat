@@ -2427,3 +2427,16 @@ made that claim immediately due, checked that the original message ID
 survived, and required an empty queue. These runs used development builds
 of Logic and Msg with existing release Gate, File and SDK binaries. They
 do not measure the natural 30-second retry delay or establish soak capacity.
+
+The current standalone release check supersedes the accelerated retry.
+It never changes a claim deadline. A fixture trigger rejects the first two
+receipts for one log ID. After the first rejection it kills Msg and requires
+a replacement with a newer registration generation. After the second it
+keeps the replacement running. The audit requires three committed claims,
+exactly 30 seconds of lease time each, no early claims, a drained queue,
+the original deduplication mapping and only one matching physical message.
+
+A local run using development Msg and Logic plus existing release Gate,
+File and SDK binaries measured 37,215 ms between the first two claims
+(including restart) and 30,180 ms between the last two. Both intervals
+include scheduling and polling. They are not message delivery latencies.

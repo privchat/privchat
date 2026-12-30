@@ -31,6 +31,8 @@ class FileEvidence(unittest.TestCase):
             "PASS prepared login clock advanced across transactions",
             "PASS standalone Msg issuer lease before test issuer startup",
             "PASS standalone Logic login writes with dedicated role",
+            "PASS replacement Msg retried outstanding login notice",
+            "login notice retry intervals ms 30000 30751",
             "PASS login notice retried with original message ID",
             "PASS standalone Logic login history with SELECT-only role",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
@@ -42,7 +44,14 @@ class FileEvidence(unittest.TestCase):
             "PASS standalone discovery and two File publications",
             "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
         ]
-        self.assertEqual(audit.verify_standalone(rows, "phase3-123")["claimed"], 3)
+        checked = audit.verify_standalone(rows, "phase3-123")
+        self.assertEqual(checked["claimed"], 3)
+        self.assertEqual(checked["login_retry_ms"], [30000, 30751])
+        for bad in ("29999 31000", "31000 29999", "31000", "30000 nan"):
+            with self.subTest(timing=bad), self.assertRaises(ValueError):
+                audit.verify_standalone([r.replace("30000 30751", bad) for r in rows], "phase3-123")
+        with self.assertRaises(ValueError):
+            audit.verify_standalone(rows[:1] + ["login notice retry intervals ms 30000 30751"] + rows[1:], "phase3-123")
         for i in range(len(rows)):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:i] + rows[i+1:], "phase3-123")
