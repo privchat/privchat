@@ -300,3 +300,34 @@ async fn friend_pages_keep_direction_alias_and_tombstones() {
     assert!(deleted[0].profile_version.is_none() && deleted[0].nickname.is_none());
     cleanup(&pool, &[viewer, peer]).await;
 }
+
+#[tokio::test]
+async fn application_serializes_with_reverse_block_and_rechecks_after_wait() {
+    let Some(pool) = open_test_pool().await else {
+        eprintln!("skipping: no PRIVCHAT_TEST_DATABASE_URL/DATABASE_URL");
+        return;
+    };
+    let (lo, hi) = (990_185_i64, 990_186_i64);
+    cleanup(&pool,&[lo,hi]).await;
+    ensure_user(&pool,lo,"blocklo","Lo").await;
+    ensure_user(&pool,hi,"blockhi","Hi").await;
+    let service = FriendService::new(Arc::new(pool.clone()));
+    for (viewer, target) in [(hi,lo),(lo,hi)] {
+        let mut tx = pool.begin().await.unwrap();
+        privchat_logic::relationship::lock_pair(&mut tx,[lo,hi]).await.unwrap();
+        sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id,created_at)
+                     VALUES($1,$2,10)").bind(lo).bind(hi).execute(&mut *tx).await.unwrap();
+        let request=service.send_friend_request(viewer as u64,target as u64,None);
+        tokio::pin!(request);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100),&mut request).await.is_err());
+        tx.commit().await.unwrap();
+        assert!(matches!(request.await,Err(privchat::error::ServerError::Forbidden(_))));
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM privchat_friendships WHERE user_id=$1 AND friend_id=$2")
+            .bind(viewer).bind(target).fetch_one(&pool).await.unwrap();
+        assert_eq!(count,0);
+        sqlx::query("DELETE FROM privchat_blacklist WHERE user_id=$1 AND blocked_user_id=$2")
+            .bind(lo).bind(hi).execute(&pool).await.unwrap();
+    }
+    service.send_friend_request(hi as u64,lo as u64,None).await.unwrap();
+    cleanup(&pool,&[lo,hi]).await;
+}

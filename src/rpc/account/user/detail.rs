@@ -142,28 +142,9 @@ pub async fn handle(
                     let uid = user_id;
                     let is_self = searcher_id == uid;
 
-                    // 黑名单在来源之后、能力位之前裁决(§2.5):被拉黑 →
-                    // 公开投影最小集 + 不能添加。
-                    let (i_block_target, target_blocks_me) = services
-                        .blacklist_service
-                        .check_mutual_block(searcher_id, user_id)
-                        .await
-                        .map_err(RpcError::from)?;
-                    let blocked = i_block_target || target_blocks_me;
-
-                    // Use one block snapshot for both capabilities, including friends.
-                    let can_send_message = if blocked {
-                        false
-                    } else if is_friend || owner_assistant {
-                        true
-                    } else {
-                        services
-                            .privacy_service
-                            .get_or_create_privacy_settings(user_id)
-                            .await
-                            .map_err(RpcError::from)?
-                            .allow_receive_message_from_non_friend
-                    };
+                    // Logic rechecked both directions and privacy with this profile.
+                    let blocked = access_snapshot.blocked;
+                    let can_send_message = user_profile.can_send;
                     let can_add_friend = !is_self && !blocked && verdict.can_add_friend;
                     let deny_reason: Option<&str> = if is_self {
                         None

@@ -17,7 +17,7 @@
 
 use crate::rpc::contact::friend::push_helpers;
 use crate::rpc::error::{RpcError, RpcResult};
-use crate::rpc::{helpers, RpcServiceContext};
+use crate::rpc::RpcServiceContext;
 use crate::service::EntityInvalidationPublisher;
 use privchat_protocol::rpc::contact::friend::FriendApplyRequest;
 use privchat_protocol::EntityMutationHint;
@@ -49,10 +49,7 @@ pub async fn handle(
     let message = request.message.as_deref().unwrap_or("");
 
     // 私人助理首版不可加好友（ACCOUNT_IDENTITY_SPEC §6.5），按用户不存在处理。
-    helpers::ensure_reachable_user(target_user_id, &services, || {
-        RpcError::not_found(format!("User '{}' not found", target_user_id))
-    })
-    .await?;
+    let access = application_access(&services, from_user_id, target_user_id).await?;
 
     // ✨ 凭证路径(PROFILE_VISIBILITY §2.5.1):携带 grant_id 时按 detail 时刻
     // 的判定快照放行,不再重跑来源校验;黑名单在 apply 时刻重验(拉黑必须即时
@@ -96,16 +93,8 @@ pub async fn handle(
             });
         }
         // 黑名单 apply 时刻重验(§2.5.1 定案的唯一非快照项)。
-        let (a, b) = services
-            .blacklist_service
-            .check_mutual_block(from_user_id, target_user_id)
-            .await
-            .unwrap_or((false, false));
-        if a || b {
-            return Err(RpcError::from_code(
-                privchat_protocol::ErrorCode::UserInBlacklist,
-                "无法添加该用户".to_string(),
-            ));
+        if access.blocked {
+            return Err(blocked_request());
         }
         let grant_source = build_request_source(&grant.source_type, &grant.source_id);
         return finish_apply(
@@ -208,7 +197,12 @@ pub async fn handle(
     if let Some(detail_source) = detail_source {
         match services
             .privacy_service
-            .evaluate_detail_access(from_user_id, target_user_id, detail_source.clone())
+            .detail_access_with_friendship(
+                from_user_id,
+                target_user_id,
+                detail_source.clone(),
+                access.friend,
+            )
             .await
         {
             Ok(verdict) => {
@@ -281,6 +275,9 @@ pub async fn handle(
             None
         };
 
+    if access.blocked {
+        return Err(blocked_request());
+    }
     finish_apply(services, from_user_id, target_user_id, message, source).await
 }
 
@@ -308,6 +305,39 @@ fn build_request_source(
 }
 
 /// 申请落库 + 双路 push + 实体失效(凭证路径与 legacy 路径共用尾段)。
+fn blocked_request() -> RpcError {
+    RpcError::from_code(
+        privchat_protocol::ErrorCode::UserInBlacklist,
+        "无法添加该用户".to_string(),
+    )
+}
+
+async fn application_access(
+    services: &RpcServiceContext,
+    viewer: u64,
+    target: u64,
+) -> RpcResult<privchat_logic::channel::account_detail::Access> {
+    let missing = || RpcError::not_found(format!("User '{}' not found", target));
+    if target == 0 || viewer == target {
+        return Err(missing());
+    }
+    crate::regional::barrier()
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
+    services
+        .channel_service
+        .entity_reads()
+        .detail_access(privchat_internal::moderation::AccountDetailQuery {
+            viewer: viewer.try_into().map_err(|_| missing())?,
+            target: target.try_into().map_err(|_| missing())?,
+            origin: 0,
+            mode: 0,
+        })
+        .await
+        .map_err(|_| RpcError::internal("friend access unavailable".to_string()))?
+        .ok_or_else(missing)
+}
+
 async fn finish_apply(
     services: RpcServiceContext,
     from_user_id: u64,
@@ -327,121 +357,99 @@ async fn finish_apply(
         }
     }
 
-    // 检查目标用户是否存在（从数据库读取）
-    match helpers::get_user_profile_with_fallback(
-        target_user_id,
-        &services.user_repository,
-        &services.cache_manager,
-    )
-    .await
+    // 发送好友请求（带来源）
+    match services
+        .friend_service
+        .send_friend_request_with_source(
+            from_user_id,
+            target_user_id,
+            if message.is_empty() {
+                None
+            } else {
+                Some(message.to_string())
+            },
+            source,
+        )
+        .await
     {
-        Ok(Some(_target_user)) => {
-            // 发送好友请求（带来源）
-            match services
-                .friend_service
-                .send_friend_request_with_source(
+        Ok(_) => {
+            tracing::debug!(
+                "✅ 好友申请已发送: {} -> {} ({})",
+                from_user_id,
+                target_user_id,
+                message
+            );
+
+            // 双路 push（USER_INBOX_EVENT_ENVELOPE_SPEC + F-sync.1）：
+            // 1. friend.request.received → target 所有设备；
+            // 2. friend.request.sent → requester 自己所有设备（多端同步）。
+            //
+            // 仅在线唤醒——对端没有活跃 session 时它什么都不做。离线的那份
+            // 由下面的 FriendRequestReceived 事件走 PushPlanner 发远程推送，
+            // 外加 friendships 表 + entity sync 在用户下次打开时兜底。
+            push_helpers::push_friend_request_received(
+                &services,
+                from_user_id,
+                target_user_id,
+                message,
+            )
+            .await;
+
+            // 远程推送（APNs / FCM）。socket 那条只覆盖在线设备，App 被杀掉
+            // 的用户此前对好友申请毫无感知。
+            if let Some(event_bus) = crate::handler::send_message_handler::get_global_event_bus() {
+                let requester_name = services
+                    .cache_manager
+                    .get_user_profile(from_user_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    // 通知里显示昵称；没设昵称就退回用户名，两者都空时
+                    // 由 locale 的兜底文案给出「有人请求添加你为好友」。
+                    .map(|u| {
+                        if u.nickname.trim().is_empty() {
+                            u.username
+                        } else {
+                            u.nickname
+                        }
+                    })
+                    .unwrap_or_default();
+                let event = crate::domain::events::DomainEvent::FriendRequestReceived {
+                    requester_id: from_user_id,
+                    requester_name,
+                    target_user_id,
+                    timestamp: chrono::Utc::now().timestamp_millis(),
+                };
+                if let Err(e) = event_bus.publish(event) {
+                    tracing::warn!("⚠️ 发布 FriendRequestReceived 事件失败: {}", e);
+                }
+            }
+            push_helpers::push_friend_request_sent(&services, from_user_id, target_user_id).await;
+            let publisher = EntityInvalidationPublisher::new(services.connection_manager.clone());
+            if let Err(error) = publisher
+                .publish_friend_pair_change(
                     from_user_id,
                     target_user_id,
-                    if message.is_empty() {
-                        None
-                    } else {
-                        Some(message.to_string())
-                    },
-                    source,
+                    EntityMutationHint::Upsert,
                 )
                 .await
             {
-                Ok(_) => {
-                    tracing::debug!(
-                        "✅ 好友申请已发送: {} -> {} ({})",
-                        from_user_id,
-                        target_user_id,
-                        message
-                    );
-
-                    // 双路 push（USER_INBOX_EVENT_ENVELOPE_SPEC + F-sync.1）：
-                    // 1. friend.request.received → target 所有设备；
-                    // 2. friend.request.sent → requester 自己所有设备（多端同步）。
-                    //
-                    // 仅在线唤醒——对端没有活跃 session 时它什么都不做。离线的那份
-                    // 由下面的 FriendRequestReceived 事件走 PushPlanner 发远程推送，
-                    // 外加 friendships 表 + entity sync 在用户下次打开时兜底。
-                    push_helpers::push_friend_request_received(
-                        &services,
-                        from_user_id,
-                        target_user_id,
-                        message,
-                    )
-                    .await;
-
-                    // 远程推送（APNs / FCM）。socket 那条只覆盖在线设备，App 被杀掉
-                    // 的用户此前对好友申请毫无感知。
-                    if let Some(event_bus) =
-                        crate::handler::send_message_handler::get_global_event_bus()
-                    {
-                        let requester_name = services
-                            .cache_manager
-                            .get_user_profile(from_user_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            // 通知里显示昵称；没设昵称就退回用户名，两者都空时
-                            // 由 locale 的兜底文案给出「有人请求添加你为好友」。
-                            .map(|u| {
-                                if u.nickname.trim().is_empty() {
-                                    u.username
-                                } else {
-                                    u.nickname
-                                }
-                            })
-                            .unwrap_or_default();
-                        let event = crate::domain::events::DomainEvent::FriendRequestReceived {
-                            requester_id: from_user_id,
-                            requester_name,
-                            target_user_id,
-                            timestamp: chrono::Utc::now().timestamp_millis(),
-                        };
-                        if let Err(e) = event_bus.publish(event) {
-                            tracing::warn!("⚠️ 发布 FriendRequestReceived 事件失败: {}", e);
-                        }
-                    }
-                    push_helpers::push_friend_request_sent(&services, from_user_id, target_user_id)
-                        .await;
-                    let publisher =
-                        EntityInvalidationPublisher::new(services.connection_manager.clone());
-                    if let Err(error) = publisher
-                        .publish_friend_pair_change(
-                            from_user_id,
-                            target_user_id,
-                            EntityMutationHint::Upsert,
-                        )
-                        .await
-                    {
-                        tracing::warn!(from_user_id, target_user_id, %error, "friend invalidation failed");
-                    }
-
-                    Ok(json!({
-                        // 协议约定 user_id 必须是 u64 数字，不是字符串
-                        "user_id": target_user_id,
-                        "username": "",
-                        "status": "pending",
-                        "added_at": chrono::Utc::now().timestamp_millis(),
-                        "message": message
-                    }))
-                }
-                Err(e) => {
-                    tracing::error!("❌ 发送好友申请失败: {}", e);
-                    Err(RpcError::internal(format!("发送好友申请失败: {}", e)))
-                }
+                tracing::warn!(from_user_id, target_user_id, %error, "friend invalidation failed");
             }
+
+            Ok(json!({
+                // 协议约定 user_id 必须是 u64 数字，不是字符串
+                "user_id": target_user_id,
+                "username": "",
+                "status": "pending",
+                "added_at": chrono::Utc::now().timestamp_millis(),
+                "message": message
+            }))
         }
-        Ok(None) => Err(RpcError::not_found(format!(
-            "User '{}' not found",
-            target_user_id
-        ))),
+        Err(crate::error::ServerError::Forbidden(_)) => Err(blocked_request()),
         Err(e) => {
-            tracing::error!("Failed to get user profile: {}", e);
-            Err(RpcError::internal("Database error".to_string()))
+            tracing::error!("❌ 发送好友申请失败: {}", e);
+            Err(RpcError::internal(format!("发送好友申请失败: {}", e)))
         }
     }
 }

@@ -29,6 +29,7 @@ pub enum Query<'a> {
     Notices(&'a [u8]),
     Delivery(DeliveryCheck),
     Read(ReadWork),
+    AccountSearch(i64, &'a str),
     AccountDetail(AccountDetailQuery),
     Entities(EntityQuery),
     Detail(DetailQuery),
@@ -137,6 +138,11 @@ impl<'a> Query<'a> {
                     b.put_i64(v);
                 }
                 b.put_u8(q.limit);
+            }
+            Self::AccountSearch(viewer, query) => {
+                b.put_u8(38);
+                b.put_i64(viewer);
+                b.put_slice(query.as_bytes());
             }
             Self::AccountDetail(q) => {
                 q.check()?;
@@ -369,6 +375,12 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 38 {
+            ensure!(a > 0 && (1..=1024).contains(&r.0.len()) && !r.0.contains(&0), "invalid account search");
+            let query = std::str::from_utf8(r.0)?;
+            ensure!(query.trim() == query, "untrimmed account search");
+            return Ok((token, Self::AccountSearch(a, query)));
+        }
         if kind == 23 {
             ensure!(
                 r.0.len() <= MAX_HEADS * 8 && r.0.len() % 8 == 0,
@@ -739,6 +751,9 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::Detail(q), self.trace)
             .await
+    }
+    pub async fn account_search(&self, viewer: i64, query: &str) -> Result<Bytes> {
+        self.view.moderation_call(Query::AccountSearch(viewer, query), self.trace).await
     }
     pub async fn account_detail(&self, query: AccountDetailQuery) -> Result<Bytes> {
         self.view.moderation_call(Query::AccountDetail(query), self.trace).await
@@ -1111,6 +1126,11 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     recipients.push(0);
     assert!(Query::decode(&recipients).is_err());
     assert!(Query::AdminRecipients(0).encode(t).is_err());
+    let search = Query::AccountSearch(1, "Alice").encode(t)?;
+    assert!(matches!(Query::decode(&search)?.1, Query::AccountSearch(1, "Alice")));
+    for invalid in ["", " bad", "bad\0", &"a".repeat(1025)] {
+        assert!(Query::AccountSearch(1, invalid).encode(t).is_err());
+    }
     let detail = AccountDetailQuery { viewer: 1, target: 2, origin: -1, mode: 0 };
     let mut wire = Query::AccountDetail(detail).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&wire)?.1, Query::AccountDetail(x) if x == detail));

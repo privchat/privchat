@@ -117,6 +117,10 @@ impl FriendService {
         }
 
         let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, from_user_id, to_user_id).await?;
+        // The grant and the initial lookup can predate a concurrent block.
+        if pair.blocked().await? {
+            return Err(ServerError::Forbidden("friend request blocked".to_string()));
+        }
         if pair.friends().await? {
             return Err(ServerError::Duplicate("Already friends".to_string()));
         }

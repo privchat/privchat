@@ -160,6 +160,13 @@ async fn main() -> Result<()> {
             let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
             let reply: RpcResponse = decode_message(&raw)?;
             ensure!(reply.code != 0, "detail bypassed revoked friendship read");
+            let rpc = RpcRequest {
+                route: routes::account_search::QUERY.into(),
+                body: serde_json::to_vec(&serde_json::json!({"query":register.username}))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(reply.code != 0, "search bypassed revoked friendship read");
             println!("denied {} {}", account.user_id, channel);
             return Ok(());
         }
@@ -243,6 +250,12 @@ async fn main() -> Result<()> {
                     && detail["username"].as_str().is_some_and(|s| !s.is_empty()),
                 "invalid self detail"
             );
+            for (term, expected) in [(register.username.clone(), register.username.as_str()),
+                    (account.user_id.to_string(), "")] {
+                let search = call(routes::account_search::QUERY, serde_json::json!({"query":term})).await?;
+                ensure!(search["total"] == 1 && search["users"][0]["user_id"] == account.user_id
+                    && search["users"][0]["username"] == expected, "invalid Logic search visibility");
+            }
             let friends = call(
                 routes::entity::SYNC_ENTITIES,
                 serde_json::json!({"entity_type":"friend","limit":200}),

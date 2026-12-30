@@ -25,10 +25,16 @@
 
 好友分页与关联用户分页使用同一个 Logic 读服务。升级时先补齐下表中用户联系方式、好友关系和机器人关注字段的读取权限，再更新 Logic 和 Msg。好友关系和对端资料在同一条 PostgreSQL 语句中读取，分页沿用关系版本，嵌入的资料使用用户版本。查询失败时重试原游标，禁止退回 Msg 本地查询。
 
-`account/user/detail` 使用同一条 msgtrans 连接上的内部操作 37。Logic 先确认目标是否可见及好友关系，Msg 按请求来源执行访问策略，Logic 再核对关系并返回同一快照的资料、版本和关注状态。关系变化时重新发起完整请求。联系方式仅在本人查看时返回，访问探测不传资料，按查看者裁剪的结果不得写入全局资料缓存。请仅将上述查询权限授予 Logic 专用数据库角色。Msg 仍负责来源校验、黑名单、能力判定和查看凭证签发。
+`account/user/detail` 使用同一条 msgtrans 连接上的内部操作 37。Logic 先确认目标是否可见及好友关系，Msg 按请求来源执行访问策略，Logic 再核对关系并返回同一快照的资料、版本和关注状态。关系变化时重新发起完整请求。联系方式仅在本人查看时返回，访问探测不传资料，按查看者裁剪的结果不得写入全局资料缓存。请仅将上述查询权限授予 Logic 专用数据库角色。Msg 仍负责来源校验、组合添加好友权限和签发查看凭证。
+
+`account/search/query` 通过内部操作 38 交给 Logic。用户名、用户 ID、手机号、邮箱依次精确匹配。先选中最高优先级的命中项，再判断个人隐私和助理可见性，禁止隐藏命中后继续寻找另一位用户。平台关闭用户名搜索时跳过第一项。用户 ID 命中沿用账号搜索权限，但不解锁用户名。关键词去除首尾空白后限 1 到 1024 个 UTF-8 字节，不允许 NUL。Msg 保留搜索会话签发。搜索条件可能包含联系方式，生产环境应禁用 SQL 参数日志。
+
+详情和搜索在各自的 PostgreSQL 语句内读取双向黑名单和非好友消息权限，仅返回能力判断。好友申请携带查看凭证时仍须检查当前黑名单，查询失败时拒绝写入。单 Msg 的好友和拉黑操作对排序后的用户对持有事务级锁，等待锁最多三秒。Raft 模式沿用区域写入顺序。两种模式都在创建申请的事务内重新检查黑名单。升级需补齐下面的字段授权并同步更新 Msg 和 Logic。
 
 ```sql
-GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email) ON privchat_users TO channel_writer;
+GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
+GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
+GRANT SELECT(user_id,blocked_user_id) ON privchat_blacklist TO channel_writer;
 GRANT SELECT(user_id,bot_user_id,status) ON privchat_bot_follow TO channel_writer;
 GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
 GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;

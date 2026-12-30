@@ -239,7 +239,7 @@ impl PrivacySettingsUpdate {
     }
 }
 
-const PLATFORM_KEY_USERNAME_SEARCHABLE: &str = "privacy.username_searchable";
+pub(crate) const PLATFORM_KEY_USERNAME_SEARCHABLE: &str = "privacy.username_searchable";
 
 pub async fn username_searchable(pool: &sqlx::PgPool) -> Result<Option<bool>, sqlx::Error> {
     sqlx::query_scalar(

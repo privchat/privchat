@@ -191,3 +191,19 @@ pub async fn friends(tx: &mut Transaction<'_, Postgres>, [a, b]: [i64; 2]) -> Re
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_friendships WHERE (user_id,friend_id) IN (($1,$2),($2,$1)) AND status=1)")
        .bind(a).bind(b).fetch_one(&mut **tx).await?)
 }
+
+// In standalone mode both sides must serialize even when there is no block
+// row to lock yet. Use a separate key namespace from assistant channel locks.
+pub async fn lock_pair(tx: &mut Transaction<'_, Postgres>, [a,b]: [i64;2]) -> Result<()> {
+    ensure!(a <= b, "unordered relationship key");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('privchat:pair:' ||
+        $1::bigint::text || ':' || $2::bigint::text, 0))")
+        .bind(a).bind(b).execute(&mut **tx).await?;
+    Ok(())
+}
+
+pub async fn blocked(tx: &mut Transaction<'_, Postgres>, [a,b]: [i64;2]) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_blacklist
+        WHERE (user_id,blocked_user_id) IN (($1,$2),($2,$1)))")
+        .bind(a).bind(b).fetch_one(&mut **tx).await?)
+}

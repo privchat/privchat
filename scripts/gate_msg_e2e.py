@@ -622,7 +622,9 @@ with ExitStack() as stack:
                 print("PASS prepared login clock advanced across transactions", flush=True)
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
-                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email) ON privchat_users TO channel_writer;
+                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
+                       GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
+                       GRANT SELECT(user_id,blocked_user_id) ON privchat_blacklist TO channel_writer;
                        GRANT SELECT(user_id,bot_user_id,status) ON privchat_bot_follow TO channel_writer;
                        GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
                        GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
@@ -2341,6 +2343,8 @@ with ExitStack() as stack:
             assert set(re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* friendship page \*/", queries)) == {b"logic-channels"}
             details = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account detail \*/", queries)
             assert len(details) >= 2 and set(details) == {b"logic-channels"}
+            searches = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account search \*/", queries)
+            assert len(searches) >= 2 and set(searches) == {b"logic-channels"}
 
         sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer; "
             "REVOKE SELECT(friend_id) ON privchat_friendships FROM channel_writer")

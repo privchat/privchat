@@ -3026,3 +3026,31 @@ agreed through [52, 15].
 The earlier release 6e32ef5 passed all six remote burst rounds with
 P99 values between 72.117 and 290.175 ms. This result predates the
 detail changes and cannot certify their capacity or long-run stability.
+
+## Account search and current block policy
+
+Operation 38 on the Logic planner performs exact search, including the
+platform username switch, personal visibility, friendship, both block
+directions and bot follow state. The username is hidden on ID, phone and
+email hits unless the viewer is a friend. Detail probes and authorized
+reads now compare block state and compute send permission in Logic.
+A friend request cannot proceed after a failed block lookup. The write
+transaction checks again under the regional ordering guard or a
+standalone transaction lock on the sorted user pair. Both directions
+were tested against an uncommitted block. The waiting requests failed
+after commit, no application row appeared, and the unblock allowed retry.
+
+The selected suites passed 61 Rust and 87 Python tests. Two Gates, one
+Msg, one Logic and two File workers passed ten SDK phases. Planner log
+checks covered both username and numeric ID lookup. Removing friend_id
+read access denied search. In the two-group replacement and PostgreSQL
+promotion fixture, lost-ACK retry committed once, reads reconciled in
+26.132 seconds and all voters agreed through [52, 15].
+
+A separate local 60-second development smoke with frozen Gate and SDK
+fixtures checked 200 messages and 1,600 receiver rows, P99 295.456 ms.
+The direct verifier and service verifier accepted the signed HTTPS
+download checkpoint, three File publication counts, both Logic writers
+and synchronous standby evidence. The prior 6e32ef5 release smoke stopped
+at the outdated checkpoint parser. Its original log passed the corrected
+status and service checks, but no 24-hour qualification is inferred.

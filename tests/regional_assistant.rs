@@ -156,5 +156,41 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
         .execute(&restore).await?;
     assert!(reads.authorized_detail(bot, peer, true).await.is_err());
 
+    use privchat_logic::privacy::SearchType;
+    assert!(reads.search(71001, "regional_71002").await?.is_none());
+    assert!(reads.search(71001, "71002").await?.is_none());
+    let name = reads.search(71001, "REGIONAL_71003").await?.unwrap();
+    assert_eq!(name.hit_by, Some(SearchType::Username));
+    assert!(name.friend && name.followed && name.can_send);
+    let id = reads.search(71001, "71003").await?.unwrap();
+    assert!(id.hit_by.is_none() && !id.username.is_empty());
+    sqlx::query("DELETE FROM privchat_friendships WHERE user_id=71001 AND friend_id=71003")
+        .execute(&restore).await?;
+    for (term, by) in [("71003", None), ("5550123", Some(SearchType::Phone)), ("BOT@EXAMPLE.INVALID", Some(SearchType::Email))] {
+        let hit = reads.search(71001,term).await?.unwrap();
+        assert_eq!(hit.hit_by,by);
+        assert!(hit.username.is_empty() && hit.followed && !hit.friend);
+    }
+    privchat_logic::privacy::set_username_searchable(&restore,false).await?;
+    assert!(reads.search(71001, "regional_71003").await?.is_none());
+    assert!(reads.search(71001, "71003").await?.is_some());
+    sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id,created_at) VALUES(71003,71001,42)")
+        .execute(&restore).await?;
+    assert!(!reads.search(71001,"71003").await?.unwrap().can_send);
+    assert!(reads.authorized_detail(bot,peer,false).await.is_err());
+    let blocked = reads.detail_access(bot).await?.unwrap();
+    assert!(blocked.blocked && !reads.authorized_detail(bot,blocked,false).await?.unwrap().can_send);
+    sqlx::query("DELETE FROM privchat_blacklist WHERE user_id=71003 AND blocked_user_id=71001")
+        .execute(&restore).await?;
+    sqlx::query("UPDATE privchat_users SET privacy_settings=jsonb_build_object('allow_search_by_phone',false,'allow_receive_message_from_non_friend',false) WHERE user_id=71003")
+        .execute(&restore).await?;
+    assert!(reads.search(71001,"5550123").await?.is_none());
+    assert!(!reads.search(71001,"71003").await?.unwrap().can_send);
+    assert!(!reads.authorized_detail(bot,peer,false).await?.unwrap().can_send);
+    sqlx::query("UPDATE privchat_users SET privacy_settings=jsonb_build_object('allow_search_by_phone','broken') WHERE user_id=71003")
+        .execute(&restore).await?;
+    assert!(reads.search(71001,"5550123").await.is_err());
+    assert!(reads.authorized_detail(bot,peer,false).await.is_err());
+
     Ok(())
 }

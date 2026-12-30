@@ -33,6 +33,8 @@ impl PairWrite {
                     .map_err(failure)?,
             )
         } else {
+            tokio::time::timeout(std::time::Duration::from_secs(3), storage::lock_pair(&mut tx, pair))
+                .await.map_err(failure)?.map_err(failure)?;
             None
         };
         Ok(Self {
@@ -41,6 +43,9 @@ impl PairWrite {
             pending,
             _order: guard,
         })
+    }
+    pub(crate) async fn blocked(&mut self) -> ServiceResult<bool> {
+        storage::blocked(&mut self.tx, self.pair).await.map_err(failure)
     }
     pub(crate) async fn friends(&mut self) -> ServiceResult<bool> {
         storage::friends(&mut self.tx, self.pair)
