@@ -94,18 +94,23 @@ pub enum LoginAudit {
         method: String,
         at: i64,
     },
+    // Explicit intent keeps replay independent of current policy and token age.
+    Queued(Box<LoginLog>),
 }
 impl LoginAudit {
     pub fn user(&self) -> i64 {
         match self {
-            Self::Created(row) => row.user_id,
+            Self::Created(row) | Self::Queued(row) => row.user_id,
             Self::Notified { user, .. } => *user,
         }
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.user() > 0, "invalid audit user");
+        if let Self::Queued(row) = self {
+            ensure!(row.is_new_device, "queued login requires a new device");
+        }
         match self {
-            Self::Created(row) => ensure!(
+            Self::Created(row) | Self::Queued(row) => ensure!(
                 row.log_id > 0
                     && !row.token_jti.is_empty()
                     && row.created_at > 0
@@ -124,7 +129,7 @@ impl LoginAudit {
     }
     pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         match self {
-            Self::Created(row) => {
+            Self::Created(row) | Self::Queued(row) => {
                 let inserted=sqlx::query("INSERT INTO privchat_login_logs
                 (log_id,user_id,device_id,token_jti,token_created_at,token_first_used_at,
                  device_type,device_name,device_model,os_version,app_id,app_version,ip_address,
@@ -139,6 +144,10 @@ impl LoginAudit {
                     .bind(&row.auth_source).bind(row.status).bind(row.risk_score).bind(row.is_new_device)
                     .bind(row.is_new_location).bind(&row.risk_factors).bind(&row.metadata).bind(row.created_at)
                     .execute(&mut **tx).await?;
+                if inserted.rows_affected() == 1 && matches!(self, Self::Queued(_)) {
+                    sqlx::query("INSERT INTO public.privchat_login_notices(log_id) VALUES($1)")
+                        .bind(row.log_id).execute(&mut **tx).await?;
+                }
                 if inserted.rows_affected() == 0 {
                     let mut old = sqlx::query_as::<_, LoginLog>(
                         "SELECT * FROM privchat_login_logs WHERE log_id=$1 FOR UPDATE",

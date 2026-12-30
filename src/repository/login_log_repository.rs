@@ -74,14 +74,24 @@ impl LoginLogRepository {
         request.decode_reply(&reply)
     }
 
+    pub(crate) fn queues_notices(&self) -> bool {
+        self.writer.get().is_some() || (crate::regional::enabled()
+            && std::env::var("PRIVCHAT_RAFT_LOGIN_NOTICES").as_deref() == Ok("1"))
+    }
+
     pub(crate) async fn pending_notices(&self) -> Result<Vec<planning::PendingNotice>> {
-        let view = self
-            .writer
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("missing login writer"))?;
-        let planning::Reply::Notices(rows) =
-            Self::write_remote(view, planning::Request::ClaimNotices).await?
-        else {
+        let request = planning::Request::ClaimNotices;
+        let reply = if let Some(view) = self.writer.get() {
+            Self::write_remote(view, request).await?
+        } else if let Some(view) = self.planner.get() {
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view, trace: uuid::Uuid::new_v4(),
+            };
+            request.decode_reply(&link.login_claim().await?)?
+        } else {
+            request.decode_reply(&planning::claim_notices(&self.db_pool).await?)?
+        };
+        let planning::Reply::Notices(rows) = reply else {
             anyhow::bail!("missing login notices")
         };
         Ok(rows)
@@ -93,7 +103,7 @@ impl LoginLogRepository {
         queue_notice: bool,
     ) -> Result<(LoginLog, bool)> {
         let result = if crate::regional::enabled() {
-            crate::regional::login::create(self, req).await?
+            crate::regional::login::create(self, req, queue_notice && self.queues_notices()).await?
         } else if let Some(view) = self.writer.get() {
             let request = if queue_notice {
                 planning::Request::QueueLogin(Box::new(req))

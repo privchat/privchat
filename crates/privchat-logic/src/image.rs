@@ -174,7 +174,18 @@ impl Image {
             Self::Push(p) => p.persist(tx).await,
             Self::Account(a) => a.persist(tx).await,
             Self::Refresh(r) => r.persist(tx).await,
-            Self::LoginAudit(log) => log.persist(tx).await,
+            Self::LoginAudit(log) => {
+                log.persist(tx).await?;
+                // Only the committed projection may retire a reminder. Planner
+                // previews must not consume the pending work.
+                if let login::LoginAudit::Notified { id, method, .. } = log {
+                    if method == "system" {
+                        sqlx::query("DELETE FROM public.privchat_login_notices WHERE log_id=$1")
+                            .bind(id).execute(&mut **tx).await?;
+                    }
+                }
+                Ok(())
+            }
             Self::Device(d) => d.persist(tx).await,
             Self::Relationship(r) => r.persist(tx).await,
             Self::CreateDirect(direct) => direct.persist(tx).await,

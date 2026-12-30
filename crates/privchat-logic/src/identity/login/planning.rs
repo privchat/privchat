@@ -242,6 +242,14 @@ pub(crate) async fn write(
     Ok(codec().serialize(&reply)?)
 }
 
+// Only the transient retry deadline changes outside the Raft projection.
+pub async fn claim_notices(pool: &PgPool) -> Result<Vec<u8>> {
+    let mut tx = pool.begin().await?;
+    let reply = codec().serialize(&Request::ClaimNotices.apply(&mut tx).await?)?;
+    tx.commit().await?;
+    Ok(reply)
+}
+
 pub async fn serve(pool: &PgPool, data: &[u8]) -> Result<Vec<u8>> {
     ensure!(data.len() <= LIMIT as usize, "oversize login plan");
     let query: Request = codec().deserialize(data)?;

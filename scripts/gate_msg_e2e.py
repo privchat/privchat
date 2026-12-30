@@ -394,7 +394,7 @@ with ExitStack() as stack:
     cache = start("redis.log",["redis-server","--bind",host,"--port",str(redis),"--save",""],{})
     wait(cache,"redis.log",lambda: up(redis))
     run(binary/"privchat","generate-config","config.toml")
-    run(binary/("privchat-logic" if single_directory else "privchat"),"migrate")
+    run(binary/("privchat-logic" if single_directory or args.remote_projection else "privchat"),"migrate")
     if args.capacity:
         # Repeated psql audits should not compete with SDK/Gate TCP traffic
         # for ephemeral ports. Keep the application's DATABASE_URL unchanged.
@@ -693,6 +693,9 @@ with ExitStack() as stack:
                 planner = db["DATABASE_URL"] + "?application_name=logic-planner"
                 if args.acceptance == "crash":
                     planner += "&options=-c%20log_statement%3Dall"
+                if args.acceptance == "crash" or split_soak:
+                    for voter in range(1, args.raft_voters + 1):
+                        discovery_env[str(voter)]["PRIVCHAT_RAFT_LOGIN_NOTICES"] = "1"
                 logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
                                  PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
                                  PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
@@ -2009,7 +2012,7 @@ with ExitStack() as stack:
                 original_url=db["DATABASE_URL"]
                 sql("CREATE DATABASE wrong_empty_baseline", timeout=60)
                 db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg}/wrong_empty_baseline"
-                run(binary/("privchat-logic" if single_directory else "privchat"),"migrate")
+                run(binary/("privchat-logic" if single_directory or args.remote_projection else "privchat"),"migrate")
                 def empty_baseline():
                     return sql("""SELECT to_regclass('public.privchat_raft_cursor') IS NULL,
                         to_regclass('public.privchat_raft_routes') IS NULL,

@@ -128,6 +128,7 @@ SINGLE_LOGIC_CHECKPOINTS = [
 ] + ["PASS independent Logic and two File owners"]
 
 SPLIT_CHECKPOINTS = SINGLE_LOGIC_CHECKPOINTS[:-1] + [
+    "PASS drained login notices match synchronous standby",
     "PASS two active Logic writers and synchronous standby with six file rows",
     SINGLE_LOGIC_CHECKPOINTS[-1],
 ]

@@ -82,6 +82,36 @@ async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
     assert!(!logs.create(req).await?.is_new_device);
     let journal = recorder.log.lock().unwrap().clone();
     assert_eq!(journal.len(), 4);
+    // A crash after projection but before notification must preserve exactly
+    // one job. Replaying the creation after a receipt must not resurrect it.
+    {
+        use privchat_logic::identity::login::{planning, LoginAudit};
+        use regional::Image;
+        let (_c, recovered) = fixture("audit_queued").await?;
+        project(&recovered, &journal[0]).await?;
+        let Image::LoginAudit(LoginAudit::Created(row)) = serde_json::from_slice(&journal[1])? else {
+            anyhow::bail!("missing login creation")
+        };
+        let ack = serde_json::to_vec(&Image::LoginAudit(LoginAudit::Notified {
+            user: row.user_id, id: row.log_id, method: "system".into(), at: 987,
+        }))?;
+        let queued = serde_json::to_vec(&Image::LoginAudit(LoginAudit::Queued(row)))?;
+        project(&recovered, &queued).await?;
+        project(&recovered, &queued).await?;
+        for expected in [1, 0] {
+            let data = planning::claim_notices(&recovered).await?;
+            let planning::Reply::Notices(rows) = planning::Request::ClaimNotices.decode_reply(&data)? else {
+                anyhow::bail!("missing notices")
+            };
+            assert_eq!(rows.len(), expected);
+        }
+        project(&recovered, &ack).await?;
+        project(&recovered, &queued).await?;
+        project(&recovered, &ack).await?;
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_login_notices")
+            .fetch_one(&recovered).await?;
+        assert_eq!(pending, 0);
+    }
     assert!(project(&dst, &journal[1]).await.is_err());
     project(&dst, &journal[0]).await?;
     assert!(project(&dst, &journal[2]).await.is_err());

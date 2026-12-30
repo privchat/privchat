@@ -97,6 +97,11 @@ class ProjectionEvidence(unittest.TestCase):
         primary = Mock(side_effect=["", writers, "sync", "12"])
         secondary = Mock(side_effect=["10", "13"])
         self.assertEqual(SoakHA(primary, secondary).sample()["replay"], 13)
+        for notices, replica in [("", ""), ("11|22|33|44|55", "11|22|33|44|56")]:
+            primary = Mock(side_effect=["", writers, "sync", "12", rows, notices])
+            secondary = Mock(side_effect=["13", rows, replica])
+            with self.assertRaisesRegex(ValueError, "login notices"):
+                SoakHA(primary, secondary).finish()
 
     def test_promoted_state_must_precede_wal_replay(self):
         from directory_fixture import PromotionAudit
@@ -268,7 +273,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
             "remote login audit planned and projected",
-            "remote login history verified",
+            "remote login history verified", "remote login notice pending before crash",
             "remote privacy plan applied",
             "remote notice held",
             "remote timeline position verified",
@@ -282,7 +287,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote notice delivered by 3",
             "remote receipt session verified",
             "remote login audit preserved",
-            "remote login history recovered",
+            "remote login history recovered", "remote login notice committed after crash",
             "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",

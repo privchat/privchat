@@ -9,6 +9,11 @@ async fn main() -> Result<()> {
         "use privchat for administrative commands"
     );
     let raft = std::env::var_os("PRIVCHAT_RAFT_CONFIG").is_some();
+    match std::env::var("PRIVCHAT_RAFT_LOGIN_NOTICES") {
+        Ok(value) if value == "0" || (value == "1" && raft) => (),
+        Err(std::env::VarError::NotPresent) => (),
+        _ => anyhow::bail!("PRIVCHAT_RAFT_LOGIN_NOTICES requires 0 or 1 with regional Msg"),
+    }
     let level = cli.get_log_level().unwrap_or_else(|| "info".into());
     let _stdout = if raft {
         Some(logging::init_raft_logging(&level, cli.quiet))

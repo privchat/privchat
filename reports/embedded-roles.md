@@ -2410,7 +2410,7 @@ message exists, not that a client has seen it.
 Monitor queue size and the oldest due time. If a writer is unavailable or a
 send fails, restore service and allow claims to expire. Stop new logins and
 drain the queue before switching to embedded logic, disabling system messages
-or enabling regional Raft. No other mode consumes these rows.
+or enabling regional Raft. Do not carry pending claims across a change of writer mode.
 
 Migration 017 also corrects the volatility of `public.now_millis()`. The
 wrapper reads PostgreSQL transaction time. With the old IMMUTABLE declaration,
@@ -2440,3 +2440,22 @@ A local run using development Msg and Logic plus existing release Gate,
 File and SDK binaries measured 37,215 ms between the first two claims
 (including restart) and 30,180 ms between the last two. Both intervals
 include scheduling and polling. They are not message delivery latencies.
+
+### Regional login reminder replay
+
+After migration 017 and a uniform voter upgrade, enable
+`PRIVCHAT_RAFT_LOGIN_NOTICES=1` on all voters to record reminder intent
+in new eligible login events. Legacy events keep their original semantics.
+The projector inserts the pending row on first application. The remote
+planner claims work via operation 29 under a live Msg lease. Projection
+of the receipt marks the audit and deletes the pending row atomically.
+Replaying the original event after delivery must leave the queue empty.
+
+Two local two-group crash runs using development Msg and Logic and existing
+release Gate, File and SDK binaries held a pending reminder across coordinator
+and Logic failure. Recovery took 17.098 seconds with the same primary and
+17.462 seconds with PostgreSQL promotion. Both runs verified the recovered
+message ID, one commit, reconciled reads and matching voter prefixes through
+[34, 15]. The fixture released the reminder after recovery and verified its
+message, receipt and drained queue. These timings cover message recovery,
+not the reminder retry interval or sustained capacity.

@@ -43,13 +43,19 @@ async fn preview(repo: &LoginLogRepository, request: Request) -> Result<Reply> {
 pub(crate) async fn create(
     repo: &LoginLogRepository,
     req: CreateLoginLogRequest,
+    queue_notice: bool,
 ) -> Result<(LoginLog, bool)> {
     let _order = audit_order(&AUDIT, &ORDER).await?;
     let Reply::Login { row, created } = preview(repo, Request::Create(Box::new(req))).await? else {
         anyhow::bail!("unexpected login response")
     };
     if created {
-        Image::LoginAudit(LoginAudit::Created(row.clone()))
+        let audit = if queue_notice && row.is_new_device {
+            LoginAudit::Queued(row.clone())
+        } else {
+            LoginAudit::Created(row.clone())
+        };
+        Image::LoginAudit(audit)
             .submit_projected()
             .await?;
     }

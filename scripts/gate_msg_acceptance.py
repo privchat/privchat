@@ -515,6 +515,26 @@ class Acceptance:
         if self.args.remote_projection:
             from directory_fixture import NoticeHandoff
             notice = NoticeHandoff(self.sql, d)
+            self.sql("""CREATE FUNCTION hold_login_notice() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF current_setting('application_name') <> 'logic-projector' THEN
+                        RAISE EXCEPTION 'login notification bypassed projection';
+                    END IF;
+                    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+                    NEW.due_at = now_millis()+600000;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER hold_login_notice BEFORE INSERT OR DELETE ON privchat_login_notices
+                  FOR EACH ROW EXECUTE FUNCTION hold_login_notice();
+                CREATE FUNCTION require_login_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NEW.due_at>now_millis() AND current_setting('application_name') <> 'logic-planner' THEN
+                        RAISE EXCEPTION 'login claim bypassed Logic';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER require_login_claim BEFORE UPDATE ON privchat_login_notices
+                  FOR EACH ROW EXECUTE FUNCTION require_login_claim()""")
             until(self.uploads.ready, 20)
             self.uploads.advance(0)
             self.replace_logic()
@@ -558,6 +578,10 @@ class Acceptance:
             print(LOGIN_VERIFIED, flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, d/"postgres.log")
             print("remote login history verified", flush=True)
+            pending_login = int(self.sql(f"""SELECT n.log_id FROM privchat_login_notices n
+                JOIN privchat_login_logs l USING(log_id) WHERE l.user_id={subject}
+                AND l.is_new_device AND NOT l.notification_sent ORDER BY n.log_id LIMIT 1"""))
+            print("remote login notice pending before crash", flush=True)
             privacy_sql = f"""SELECT privacy_settings->>'allow_receive_message_from_non_friend'
                               FROM privchat_users WHERE user_id={subject}"""
             assert self.sql(privacy_sql) == "false"
@@ -686,6 +710,14 @@ class Acceptance:
             print("remote login audit preserved", flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
             print("remote login history recovered", flush=True)
+            assert self.sql(f"SELECT count(*) FROM privchat_login_notices WHERE log_id={pending_login}") == "1"
+            self.sql("UPDATE privchat_login_notices SET due_at=now_millis()")
+            until(lambda: self.sql(f"""SELECT count(*) FROM privchat_login_logs l
+                JOIN privchat_message_dedup d ON d.dedup_key='service-notice:login:'||l.log_id
+                JOIN privchat_messages m ON m.message_id=d.message_id
+                WHERE l.log_id={pending_login} AND l.notification_sent AND l.notification_method='system'
+                AND NOT EXISTS (SELECT 1 FROM privchat_login_notices)""") == "1", 45)
+            print("remote login notice committed after crash", flush=True)
             print("remote privacy recovered", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))
         assert elapsed < 60

@@ -2170,7 +2170,7 @@ impl ChatServer {
     async fn run_login_notices(&self) -> Result<(), ServerError> {
         use crate::handler::connect_message_handler::ConnectMessageHandler;
         use privchat_protocol::protocol::DeviceType;
-        if !self.config.system_message.enabled || self.login_log_repository.writer.get().is_none() {
+        if !self.config.system_message.enabled || !self.login_log_repository.queues_notices() {
             return std::future::pending().await;
         }
         let mut failed = false;

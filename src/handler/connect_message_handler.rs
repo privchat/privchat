@@ -395,7 +395,7 @@ impl MessageHandler for ConnectMessageHandler {
         // "您的账号在 xxx 设备登录了。"，避免每次 refresh 后重复打扰。
         let token_age_secs = Utc::now().timestamp().saturating_sub(claims.iat);
         if first_token_auth && first_device_login && token_age_secs <= 120
-            && self.login_log_repository.writer.get().is_none()
+            && !self.login_log_repository.queues_notices()
         {
             // spawn 到后台，不阻塞认证响应
             let channel_service = self.channel_service.clone();

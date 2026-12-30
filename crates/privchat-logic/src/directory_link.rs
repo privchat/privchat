@@ -389,6 +389,10 @@ impl ModerationService {
                 reply.extend_from_slice(&version.to_be_bytes());
                 reply
             }
+            Query::LoginClaim => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("login claims disabled"))?;
+                crate::identity::login::planning::claim_notices(pool).await?
+            }
             Query::LoginWrite(data) => {
                 let pool = self.login_writer.as_ref().ok_or_else(|| anyhow::anyhow!("login writer disabled"))?;
                 login_writer::commit(pool, d, who, token, data).await?

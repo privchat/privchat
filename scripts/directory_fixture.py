@@ -382,10 +382,10 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote login history verified", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote login history verified", "remote login notice pending before crash", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
-                "remote receipt session verified", "remote login audit preserved", "remote login history recovered", "remote privacy recovered", recovery,
+                "remote receipt session verified", "remote login audit preserved", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     if promotion:
@@ -511,4 +511,15 @@ class SoakHA:
         rows = self.sql(query)
         if len(rows.splitlines()) != 6 or rows != self.direct(query):
             raise ValueError("standby upload rows differ")
+        audit = """SELECT l.log_id,l.user_id,d.message_id,m.pts,l.notification_sent_at
+                   FROM privchat_login_logs l JOIN privchat_message_dedup d
+                     ON d.dedup_key='service-notice:login:'||l.log_id
+                   JOIN privchat_messages m ON m.message_id=d.message_id
+                   WHERE l.is_new_device AND l.notification_sent AND l.notification_method='system'
+                     AND l.notification_sent_at=m.created_at AND NOT EXISTS (SELECT 1 FROM privchat_login_notices)
+                   ORDER BY l.log_id"""
+        notices = self.sql(audit)
+        if not notices or notices != self.direct(audit):
+            raise ValueError("login notices missing, pending or inconsistent on standby")
+        print("PASS drained login notices match synchronous standby", flush=True)
         print("PASS two active Logic writers and synchronous standby with six file rows", flush=True)
