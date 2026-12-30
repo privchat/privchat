@@ -501,9 +501,15 @@ class Acceptance:
         if paused:
             assert not self.sql(query)
             print("quorum applied, PostgreSQL projection pending",flush=True)
+        if self.args.remote_projection and self.promote:
+            from directory_fixture import PromotionAudit
+            promotion = PromotionAudit(self.sql, notice, tag)
         victim.kill()
         assert victim.wait(timeout=8) == -signal.SIGKILL
-        if paused:
+        if self.args.remote_projection and self.promote:
+            self.promote(promotion.check)
+            self.uploads.attempt_offset = promotion.grants - 3
+        elif paused:
             self.sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND pid<>pg_backend_pid()")
         if self.args.remote_projection:
             self.uploads.advance(1)
@@ -520,7 +526,7 @@ class Acceptance:
                 until(lambda: self.up(self.targets[0]))
         if paused:
             mid, result = committed()
-            assert self.sql("SELECT last_value FROM fault_once") == "2"
+            assert int(self.sql("SELECT last_value FROM fault_once")) == (promotion.faults + 1 if self.promote else 2)
             unread = self.sql(f"""SELECT u.unread_count FROM privchat_messages m
                 JOIN privchat_user_channels u USING(channel_id)
                 WHERE m.message_id={mid} AND u.user_id<>m.sender_id""")
@@ -529,7 +535,8 @@ class Acceptance:
         previous_hits = len(self.hits)
         if self.args.remote_projection:
             self.uploads.advance(2)
-            planner_offset = (d/"postgres.log").stat().st_size
+            planner_log = d/("standby.log" if self.promote else "postgres.log")
+            planner_offset = planner_log.stat().st_size
         (d/"ready.tmp").write_text(mid)
         (d/"ready.tmp").rename(d/"server-restarted")
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
@@ -553,7 +560,7 @@ class Acceptance:
             from directory_fixture import verify_receipt_session
             assert (d/"recovery-gate").read_text() == str(self.targets[1])
             assert (d/"cross-gate-retry").read_text().strip() == result
-            verify_receipt_session(d/"postgres.log", planner_offset)
+            verify_receipt_session(planner_log, planner_offset)
             print("remote receipt session verified", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))
         assert elapsed < 60

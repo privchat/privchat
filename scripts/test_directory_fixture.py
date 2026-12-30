@@ -3,10 +3,24 @@ from pathlib import Path
 import unittest
 
 from directory_fixture import NoticeHandoff, ProjectionAudit, verify_projection_log, verify_receipt_session
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 class ProjectionEvidence(unittest.TestCase):
+    def test_promoted_state_must_precede_wal_replay(self):
+        from directory_fixture import PromotionAudit
+        state = ["\n".join(str(i) for i in range(8)), "first\nsecond", "12|8|99"]
+        before = Mock(side_effect=[*state, "sync", "0"])
+        audit = PromotionAudit(before, Mock(mid="11", at="12"), "restart-ack-1-1")
+        for index in range(4):
+            rows = [*state, "0", "33", "33"]
+            rows[index] = "1"
+            with self.assertRaises((ValueError, AssertionError)):
+                audit.check(Mock(side_effect=rows))
+        with patch("builtins.print"):
+            audit.check(Mock(side_effect=[*state, "0", "35", "33"]))
+        self.assertEqual((audit.grants, audit.faults), (35, 33))
+
     def test_rejects_unpublished_or_duplicate_file_grants(self):
         from phase3_upload import UploadProbe
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,6 +116,14 @@ class ProjectionEvidence(unittest.TestCase):
             "remote projection verified [[1,[2,9]],[3,[4,10]]]",
         ]
         self.assertEqual(verify_projection_log(lines)["recovery_s"], 4.5)
+        from directory_fixture import PG_PROMOTED
+        promoted = lines[:5] + [PG_PROMOTED] + lines[5:]
+        self.assertTrue(verify_projection_log(promoted, promotion=True)["pg_failover"])
+        with self.assertRaises(ValueError):
+            verify_projection_log(promoted)
+        for invalid in (lines, promoted + [PG_PROMOTED], [PG_PROMOTED] + lines):
+            with self.assertRaises(ValueError):
+                verify_projection_log(invalid, promotion=True)
         for i in range(len(lines)):
             with self.assertRaises(ValueError):
                 verify_projection_log(lines[:i] + lines[i+1:])

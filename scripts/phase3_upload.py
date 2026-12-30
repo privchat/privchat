@@ -5,6 +5,8 @@ import time
 
 
 class UploadProbe:
+    attempt_offset = 0
+
     def __init__(self, tmp, binary, ports, clients, start, sql, database, defer=False):
         self.tmp, self.sql = tmp, sql
         self.workers = []
@@ -92,7 +94,7 @@ class UploadProbe:
             SELECT count(*),count(DISTINCT g.node),count(g.sealed),count(u.file_id)
             FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
             WHERE g.cluster='fixture'""")
-        if self.sql("SELECT last_value FROM fixture_grant_attempt") != ("3","4","4")[part]:
+        if self.sql("SELECT last_value FROM fixture_grant_attempt") != str((3,4,4)[part] + self.attempt_offset):
             raise RuntimeError("missing rejected grant or unexpected issuance retry")
         if rows != ("2|2|0|0", "3|2|1|1", "3|2|3|3")[part] or not self.ready():
             raise RuntimeError("incorrect publication checkpoint")

@@ -809,7 +809,9 @@ python3 scripts/raft_capacity_release.py "$PRIVCHAT_CAPACITY_BUILD" ".artifacts/
 
 长测入口要求使用带 14 位时间戳的独立 release 和不存在的输出目录，父目录需已创建。入口调用原有 `raft-soak`，执行前将八个二进制和对应验收脚本的 SHA-256 写到 `inputs.json`，执行后复核指纹。运行期间用 `python3 scripts/gate_soak_status.py <输出目录>` 查看进度。旧版状态检查兼容历史数据，单独显示 PASSED 不足以证明本次构建通过 24 小时验收。
 
-在 `remote-projection` 故障用例中，两个 Logic 进程使用不同的 mTLS 证书、目录端口和投影端口，共享同一 PostgreSQL。两个 File 各接收第一段后，启动备用 Logic 并强杀原 Logic。25 秒内要求两个 Gate、三个 Msg、两个 File 和签发端分别用原 generation 和 lease_id 续租。随后注入 Msg 丢回执和协调者故障，检查投影重放、投递回执、两个卷上的续传和领取。切换顺序固定，该用例不覆盖同时失去 PostgreSQL 主库。
+在 `remote-projection` 故障用例中，两个 Logic 进程使用不同的 mTLS 证书、目录端口和投影端口，共享同一 PostgreSQL。两个 File 各接收第一段后，启动备用 Logic 并强杀原 Logic。25 秒内要求两个 Gate、三个 Msg、两个 File 和签发端分别用原 generation 和 lease_id 续租。随后注入 Msg 丢回执和协调者故障，检查投影重放、投递回执、两个卷上的续传和领取。该用例保留单库基线。
+
+独立的 `remote-pg` 用例在同一故障序列中增加 PostgreSQL 同步流复制。Raft 已应用、投影事务尚未提交时，强杀 Msg 协调者，立即停止原主库并确认进程退出，再提升备库。将客户端流量切到新主库前，直连核对八份租约的代次和 ID、两份文件授权和被暂扣的投递回执，确认待投影消息还不存在。随后要求从 WAL 恢复唯一消息、保持原 ID 和 PTS，再完成续传、通知投递和客户端已读核对。物理复制可能预留序列值，故障注入计数按新主库开放前的值计算增量。测试使用本机隔离实例和测试代理，不覆盖跨主机网络分区或生产编排器自动选主。
 
 文件发布、签发和领取优先使用最近确认租约的 Logic 地址。候选地址只取自本地配置，失败后按配置循环尝试，所有尝试共用三秒期限。收到明确的业务拒绝时直接返回。服务发现、文件发布和 Raft 投影仍使用各自的连接。
 

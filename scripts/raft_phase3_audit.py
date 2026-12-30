@@ -12,7 +12,7 @@ from raft_capacity_release import burst, short
 from raft_routed_soak import pins, route_series
 from raft_soak_release import fingerprints, verify, verify_services
 
-STAGES = "file frozen timeout native faults recovery archive migrate remote-projection remote-burst capacity pool smoke routed-smoke passed".split()
+STAGES = "file frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split()
 
 
 def read(path):
@@ -115,6 +115,7 @@ def check_preflight(root):
         "pool": ["routed ingress classified writes on followers", "pre-cut SDK differences verified before projection 16",
                  "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
     }
+    evidence["remote-pg"] = evidence["remote-projection"]
     from phase3_file import verify as verify_file
     timings = {"file_cases": verify_file((root/"file.log").read_text().splitlines(), root.name)}
     for step, markers in evidence.items():
@@ -124,9 +125,9 @@ def check_preflight(root):
                 or not recovery.positions(lines, 2)
                 or any(sum(line.startswith(m) for line in lines) != 1 for m in markers)):
             raise ValueError(f"incomplete {step}")
-        if step == "remote-projection":
+        if step in ("remote-projection", "remote-pg"):
             from directory_fixture import verify_projection_log
-            timings["remote_projection"] = verify_projection_log(lines)
+            timings[step.replace("-", "_")] = verify_projection_log(lines, promotion=step == "remote-pg")
         if step == "pool":
             timings["reconnect"] = reconnect(lines)
         if step in ("timeout", "native"):

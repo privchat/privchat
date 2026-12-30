@@ -254,7 +254,10 @@ def verify_receipt_session(log, offset):
         raise ValueError("missing remote receipt session check after handoff")
 
 
-def verify_projection_log(lines):
+PG_PROMOTED = "promoted PostgreSQL preserved leases grants and receipt before replay"
+
+
+def verify_projection_log(lines, *, promotion=False):
     """Cross-check elected nodes, both writer terms and the SDK recovery budget."""
     marker = "remote projection verified "
     recovery = "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled "
@@ -273,6 +276,10 @@ def verify_projection_log(lines):
                 "remote receipt session verified", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
+    if promotion:
+        expected.insert(expected.index("quorum applied, PostgreSQL projection pending") + 1, PG_PROMOTED)
+    if [line for line in lines if line.startswith("promoted PostgreSQL")] != ([PG_PROMOTED] if promotion else []):
+        raise ValueError("invalid PostgreSQL promotion evidence")
     if ([line for line in lines if line.startswith("remote File ")] !=
             [line for line in expected if line.startswith("remote File ")]):
         raise ValueError("invalid File recovery evidence")
@@ -295,4 +302,34 @@ def verify_projection_log(lines):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+
+
+class PromotionAudit:
+    """Compare committed state before any client can reach the promoted database."""
+
+    leases = """SELECT role,node,generation,lease_id FROM privchat_service_slots
+                WHERE cluster='fixture' ORDER BY role,node"""
+    files = """SELECT file_id,node,identity,expires_at,sealed IS NULL
+               FROM privchat_file_publication_grants WHERE cluster='fixture' ORDER BY file_id"""
+
+    def __init__(self, sql, notice, tag):
+        self.pending = f"SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='{tag}'"
+        self.receipt = f"""SELECT delivered_at,notify_pts,notify_due FROM privchat_message_delivery_receipts
+                           WHERE server_message_id={notice.mid} AND receipt_type='delivered'"""
+        self.snapshot = [sql(q) for q in (self.leases, self.files, self.receipt)]
+        assert [len(v.splitlines()) for v in self.snapshot] == [8, 2, 1]
+        assert self.snapshot[2].split("|")[0] == notice.at
+        assert sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'") == "sync"
+        assert sql(self.pending) == "0"
+
+    def check(self, direct):
+        if self.snapshot != [direct(q) for q in (self.leases, self.files, self.receipt)]:
+            raise ValueError("physical replication lost committed state")
+        assert direct(self.pending) == "0"
+        # Physical replication can advance sequence values by a WAL reservation.
+        # Count subsequent attempts relative to the isolated promoted server.
+        self.grants = int(direct("SELECT last_value FROM fixture_grant_attempt"))
+        self.faults = int(direct("SELECT last_value FROM fault_once"))
+        assert self.grants >= 3 and self.faults >= 1
+        print(PG_PROMOTED, flush=True)

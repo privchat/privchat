@@ -122,10 +122,11 @@ if args.replace_voter:
 if args.projection_timeout and (args.acceptance!="interrupt" or not args.raft or args.raft_groups!=1
                                 or args.pg_failover or args.archive_stall):
     parser.error("--projection-timeout requires single-group --raft --acceptance interrupt in isolation")
+joint_promotion = args.pg_failover and args.remote_projection and args.acceptance == "crash"
 pending_promotion = args.pg_failover and args.acceptance=="interrupt"
 if args.lost_commit_receipt and (not (pending_promotion or args.projection_timeout) or args.archive_stall):
     parser.error("--lost-commit-receipt requires --acceptance interrupt with --pg-failover or --projection-timeout without archive stall")
-if (args.pg_failover or args.restart_all) and (not args.raft or (args.acceptance and not pending_promotion) or args.restart or args.proxy or args.quorum_loss or (args.pg_failover and args.restart_all)):
+if (args.pg_failover or args.restart_all) and (not args.raft or (args.acceptance and not (pending_promotion or joint_promotion)) or args.restart or args.proxy or args.quorum_loss or (args.pg_failover and args.restart_all)):
     parser.error("choose one isolated Raft failover smoke test")
 if args.shard_failover and (args.raft_groups!=2 or args.acceptance or args.pg_failover or args.restart_all or args.restart or args.quorum_loss):
     parser.error("--shard-failover requires an isolated two-group smoke test")
@@ -358,11 +359,13 @@ with ExitStack() as stack:
         db["DATABASE_URL"] = db["DATABASE_URL"].replace("fixture@",f"fixture:{password}@")
         env["PGPASSWORD"] = password
     run("initdb","-U","fixture","-D","pg",*auth,"--locale=C","-E","UTF8")
-    pg_cmd = ["postgres","-D","pg","-k",str(tmp),"-h",host,"-p",str(pg)]
+    pg_logging = []
     if args.remote_projection and args.acceptance == "crash":
-        pg_cmd.extend(["-c", "log_line_prefix=%a ", "-c", "log_parameter_max_length=0",
+        pg_logging.extend(["-c", "log_line_prefix=%a ", "-c", "log_parameter_max_length=0",
                        "-c", "log_parameter_max_length_on_error=0", "-c", "lc_messages=C"])
-    postgres = start("postgres.log",pg_cmd,{})
+    def pg_command(data_dir, listen_port):
+        return ["postgres", "-D", data_dir, "-k", str(tmp), "-h", host, "-p", str(listen_port), *pg_logging]
+    postgres = start("postgres.log", pg_command("pg", pg), {})
 
     @contextmanager
     def blackout():
@@ -372,7 +375,7 @@ with ExitStack() as stack:
         assert not up(pg)
         yield
         assert not up(pg)
-        restarted = start("pg-restart.log",pg_cmd,{})
+        restarted = start("pg-restart.log", pg_command("pg", pg), {})
         wait(restarted,"pg-restart.log",lambda: up(pg) and subprocess.run(
             ["pg_isready","-h",host,"-p",str(pg),"-U","fixture","-d","postgres"],
             env=env,stdout=subprocess.DEVNULL).returncode==0)
@@ -451,7 +454,7 @@ with ExitStack() as stack:
     if needs_standby:
         standby, pg_front = port(), port()
         run("pg_basebackup","-D","standby","-R","-X","stream","-c","fast","-U","fixture","-h",host,"-p",str(pg))
-        replica=start("standby.log",["postgres","-D","standby","-k",str(tmp),"-h",host,"-p",str(standby)],{})
+        replica=start("standby.log",pg_command("standby", standby),{})
         wait(replica,"standby.log",lambda: up(standby))
         starting.close()
         sql("ALTER SYSTEM SET synchronous_standby_names='*'")
@@ -876,7 +879,7 @@ with ExitStack() as stack:
         from gate_msg_acceptance import Acceptance
         capacity_error = Acceptance(tmp, db, args, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)},
                    children, targets, hits, start, start_msg, port, up, balance,
-                   promote if pending_promotion else None,
+                   promote if pending_promotion or joint_promotion else None,
                    direct if args.lost_commit_receipt else None,
                    blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic).run()
         if args.single_seed:
