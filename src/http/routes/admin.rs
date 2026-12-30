@@ -2910,23 +2910,23 @@ async fn lookup_direct_channel(
         ));
     }
 
-    let row: Option<(i64,)> = sqlx::query_as(
-        r#"
-        SELECT channel_id
-        FROM privchat_channels
-        WHERE channel_type = 0
-          AND (
-                (direct_user1_id = $1 AND direct_user2_id = $2)
-             OR (direct_user1_id = $2 AND direct_user2_id = $1)
-          )
-        LIMIT 1
-        "#,
-    )
-    .bind(params.user_a as i64)
-    .bind(params.user_b as i64)
-    .fetch_optional(state.channel_service.pool())
-    .await
-    .map_err(|e| ServerError::Database(format!("查找私聊频道失败: {}", e)))?;
+    let left = params.user_a.min(params.user_b);
+    let right = params.user_a.max(params.user_b);
+    if left == 0 || right > i64::MAX as u64 {
+        return Err(ServerError::Validation("无效的用户 ID".into()));
+    }
+    let (left, right) = (left as i64, right as i64);
+    crate::regional::barrier().await.map_err(crate::regional::failure)?;
+    let row = if let Some(view) = state.channel_service.moderation.get() {
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        remote.direct_lookup(left, right).await
+    } else {
+        privchat_logic::channel::lookup_direct(state.channel_service.pool(), left, right).await
+    }
+    .map_err(|_| ServerError::Database("查找私聊频道失败".into()))?;
 
     let channel_id = row.ok_or_else(|| {
         ServerError::NotFound(format!(
@@ -2936,7 +2936,7 @@ async fn lookup_direct_channel(
     })?;
 
     Ok(ApiEnvelope::ok(serde_json::json!({
-        "channel_id": channel_id.0 as u64,
+        "channel_id": channel_id as u64,
         "user_a": params.user_a,
         "user_b": params.user_b,
     })))

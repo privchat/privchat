@@ -356,25 +356,55 @@ def report_submit_waits(root):
                   "totals",dict(zip(names,total)), flush=True)
 
 
-def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
+def admin_reader(db, admin, route):
     from http.client import HTTPConnection
-    from directory_fixture import verify_history_session
 
     def get(path, status=200, authenticated=True):
         headers = {"X-Service-Key": db["SERVICE_MASTER_KEY"]} if authenticated else {}
         conn = HTTPConnection("127.0.0.1", admin, timeout=10)
         try:
-            conn.request("GET", "/api/service/login-logs" + path, headers=headers)
+            conn.request("GET", "/api/service/" + route + path, headers=headers)
             response = conn.getresponse()
             if response.status != status:
-                raise ValueError(f"unexpected login history HTTP status {response.status}")
+                raise ValueError(f"unexpected {route} HTTP status {response.status}")
             result = json.loads(response.read())
             if (result["code"] == 0) != (status == 200):
-                raise ValueError("invalid login history envelope")
+                raise ValueError(f"invalid {route} envelope")
             return result.get("data")
         finally:
             conn.close()
 
+    return get
+
+
+def verify_direct_lookup(db, admin, sql, pg_log):
+    get = admin_reader(db, admin, "direct-channels/lookup")
+    pair = sql("""SELECT channel_id,direct_user1_id,direct_user2_id FROM privchat_channels
+                  WHERE channel_type=0 AND direct_user1_id<>direct_user2_id
+                  ORDER BY channel_id LIMIT 1""")
+    channel, left, right = map(int, pair.split("|"))
+
+    def lookup(a, b, status=200, auth=True):
+        return get(f"?user_a={a}&user_b={b}", status, auth)
+
+    lookup(left, right, 401, False)
+    lookup(left, left, 400)
+    lookup(left, 2**63, 400)
+    offset = pg_log.stat().st_size
+    for a, b in [(left, right), (right, left)]:
+        assert lookup(a, b) == dict(channel_id=channel, user_a=a, user_b=b)
+    lookup(left, 2**63 - 1, 404)
+    with pg_log.open("rb") as stream:
+        stream.seek(offset)
+        queries = re.findall(rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: SELECT channel_id FROM privchat_channels WHERE channel_type=0[ \t]*$", stream.read())
+    if len(queries) != 3:
+        raise ValueError("expected three direct lookups on Logic planner")
+
+
+def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
+    from directory_fixture import verify_history_session
+
+    get = admin_reader(db, admin, "login-logs")
     query = f"?user_id={subject}&page_size=1"
     get(query, 401, False)
     offset = pg_log.stat().st_size
@@ -577,6 +607,8 @@ class Acceptance:
             initial_logins = login_rows()
             print(LOGIN_VERIFIED, flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, d/"postgres.log")
+            verify_direct_lookup(self.db, self.admin, self.sql, d/"postgres.log")
+            print("remote direct lookup verified", flush=True)
             print("remote login history verified", flush=True)
             pending_login = int(self.sql(f"""SELECT n.log_id FROM privchat_login_notices n
                 JOIN privchat_login_logs l USING(log_id) WHERE l.user_id={subject}
@@ -709,6 +741,8 @@ class Acceptance:
                 raise ValueError("login audit changed during failover")
             print("remote login audit preserved", flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
+            verify_direct_lookup(self.db, self.admin, self.sql, planner_log)
+            print("remote direct lookup recovered", flush=True)
             print("remote login history recovered", flush=True)
             assert self.sql(f"SELECT count(*) FROM privchat_login_notices WHERE log_id={pending_login}") == "1"
             self.sql("UPDATE privchat_login_notices SET due_at=now_millis()")

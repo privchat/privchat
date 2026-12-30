@@ -33,6 +33,7 @@ pub enum Query<'a> {
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
+    DirectLookup(i64, i64),
     DirectRead(i64, i64, i64),
     Direct(i64, i64, Option<&'a str>, Option<&'a str>),
     Device(i64, i64, Uuid),
@@ -155,6 +156,11 @@ impl<'a> Query<'a> {
                 );
                 b.put_u8(10);
                 b.put_slice(data);
+            }
+            Self::DirectLookup(left, right) => {
+                b.put_u8(30);
+                b.put_i64(left);
+                b.put_i64(right);
             }
             Self::DirectRead(left, right, id) => {
                 b.put_u8(9);
@@ -418,6 +424,7 @@ impl<'a> Query<'a> {
                 }
                 12 if b >= 0 && r.0.is_empty() => Self::ChannelIndex(a, b),
                 11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
+                30 if a < b && r.0.is_empty() => Self::DirectLookup(a, b),
                 9 if a < b && r.0.len() == 8 => {
                     let id = r.number()?;
                     ensure!(id > 0, "invalid direct ID");
@@ -517,6 +524,24 @@ pub fn position_reply(channel: i64, version: i64, base: i64, event: i64) -> Vec<
         reply.extend_from_slice(&value.to_be_bytes());
     }
     reply
+}
+
+pub fn direct_lookup_reply(left: i64, right: i64, id: Option<i64>) -> Result<Vec<u8>> {
+    ensure!(left > 0 && left < right && id.is_none_or(|n| n > 0), "invalid direct lookup");
+    let mut out = Vec::with_capacity(25);
+    out.push(1);
+    for n in [left, right, id.unwrap_or(0)] {
+        out.extend_from_slice(&n.to_be_bytes());
+    }
+    Ok(out)
+}
+
+fn decode_direct_lookup(reply: &[u8], left: i64, right: i64) -> Result<Option<i64>> {
+    ensure!(reply.len() == 25 && reply[0] == 1, "direct lookup unavailable");
+    let id = i64::from_be_bytes(reply[17..].try_into()?);
+    ensure!(reply[1..9] == left.to_be_bytes() && reply[9..17] == right.to_be_bytes()
+        && id >= 0, "invalid direct lookup response");
+    Ok((id > 0).then_some(id))
 }
 
 fn decode_position(data: &[u8], channel: i64, version: i64) -> Result<(i64, i64)> {
@@ -696,6 +721,10 @@ impl Remote<'_> {
             "direct plan unavailable"
         );
         Ok(reply)
+    }
+    pub async fn direct_lookup(&self, left: i64, right: i64) -> Result<Option<i64>> {
+        let reply = self.view.moderation_call(Query::DirectLookup(left, right), self.trace).await?;
+        decode_direct_lookup(&reply, left, right)
     }
     pub async fn direct_read(&self, left: i64, right: i64, id: i64) -> Result<Bytes> {
         let reply = self
@@ -984,6 +1013,17 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
     assert!(Query::ChannelIndex(1, -1).encode(t).is_err());
     assert!(Query::Channel(1, Some(0)).encode(t).is_err());
+    let mut lookup = Query::DirectLookup(1, 2).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&lookup)?.1, Query::DirectLookup(1, 2)));
+    lookup.push(0);
+    assert!(Query::decode(&lookup).is_err());
+    assert!(Query::DirectLookup(2, 1).encode(t).is_err());
+    for id in [None, Some(3)] {
+        let response = direct_lookup_reply(1, 2, id)?;
+        assert_eq!(decode_direct_lookup(&response, 1, 2)?, id);
+        assert!(decode_direct_lookup(&response, 1, 3).is_err());
+        assert!(decode_direct_lookup(&response[..24], 1, 2).is_err());
+    }
     let mut direct = Query::Direct(1, 2, Some("来源"), None).encode(t)?.to_vec();
     assert!(matches!(
         Query::decode(&direct)?.1,

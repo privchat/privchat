@@ -4,6 +4,22 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
+/// Read only. A miss must never reserve a channel ID or sync version.
+pub async fn lookup_direct(pool: &sqlx::PgPool, left: i64, right: i64) -> Result<Option<i64>> {
+    ensure!(left > 0 && left < right, "invalid direct pair");
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT channel_id FROM privchat_channels WHERE channel_type=0
+         AND ((direct_user1_id=$1 AND direct_user2_id=$2)
+           OR (direct_user1_id=$2 AND direct_user2_id=$1)) LIMIT 1",
+    )
+    .bind(left)
+    .bind(right)
+    .fetch_optional(pool)
+    .await?;
+    ensure!(id.is_none_or(|n| n > 0), "invalid direct channel ID");
+    Ok(id)
+}
+
 mod group_plan;
 pub mod cursors;
 pub mod detail;
