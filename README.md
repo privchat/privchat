@@ -94,7 +94,13 @@ diagram below describe the current binaries.
 
 [Embedded Logic and File responsibilities and test commands](reports/embedded-roles.md)
 
-**Deployment paths.** Complete the sibling checkout and database preparation below first. Use `flatc` for the application protocol. Raft compiles [checked-in Rust bindings](vendor/raft-proto/README.md) directly. Run `cargo build --release --workspace` with the build schema in `DATABASE_URL`. Continue to run migrations through `privchat migrate`.
+**Deployment paths.** Complete the sibling checkout and database preparation below first. Use `flatc` for the application protocol. Raft compiles [checked-in Rust bindings](vendor/raft-proto/README.md) directly. Choose one server build with the build schema in `DATABASE_URL`. The default `cargo build --release` selects only the monolith. Run migrations separately with `privchat migrate`. Building the split executables does not certify independent business operation. See [Phase 3 status](reports/embedded-roles.md).
+
+| Build | Release binaries |
+| --- | --- |
+| `bash scripts/build-server.sh monolith` | `target/monolith/release/privchat` |
+| `bash scripts/build-server.sh split` | `target/split/release/` → `privchat-gate`, `privchat-msg`, `privchat-logic`, `privchat-file` |
+
 
 1. Follow the [split deployment guide](docs/GATE_MSG.md) and [Gate example](gate.example.toml). Set `PRIVCHAT_MSG_BIND` and `PRIVCHAT_GATE_KEYS` on Msg. Give each Gate only its own `PRIVCHAT_GATE_SECRET`. Provision multiple seeds and matching pins. Optional `discovery_dir` retains discovered addresses across restarts. Verify registration before routing traffic.
 2. The [regional Raft runbook](docs/REGIONAL_RAFT.md) and [sample configuration](raft.example.toml) cover `PRIVCHAT_RAFT_CONFIG`, `PRIVCHAT_RAFT_KEYS`, online voter replacement, snapshots, archives and restore. Set `PRIVCHAT_RAFT_BOOTSTRAP=1` only when initializing a new cluster. Use a separate database for trials. Ordinary mode refuses a Raft-bound database. Leave Redis multi mode disabled.

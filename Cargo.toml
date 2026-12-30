@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/privchat-*"]
-default-members = [".", "crates/privchat-*"]
+default-members = ["."]
 resolver = "2"
 
 [package]

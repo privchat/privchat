@@ -1,9 +1,24 @@
 # Embedded server roles
 
-The executable entry points remain `privchat`, `privchat-gate`, and
-`privchat-msg`. The first extraction uses libraries inside the existing
-processes. No new listener, deployment flag, migration, WAL record or upload
-manifest format is required.
+## Phase 3 delivery status
+
+Regional Raft, independent Logic business handling and File transfer ship
+together. The original monolith and Gate + Msg remain compatibility targets.
+The standalone Logic directory and publication lookup and the File proxy
+are partial implementations. The following checks remain open.
+
+- [ ] Run multi-Gate, single Msg, single Logic and multiple File processes.
+  Exercise login, permissions, business APIs, background jobs, upload,
+  resume, publication and download with database access denied to Gate,
+  Msg and File.
+- [ ] Remove Msg's root package and SQL dependencies. Verify that Logic
+  projects committed prefixes and fences the old writer during failover.
+- [ ] Run the four services together for 24 hours with regional Raft,
+  redundant Logic and PostgreSQL HA. Reconcile messages, cursors and file
+  records after failures and verify the backlog drains.
+- [ ] Recheck the monolith and Gate + Msg against the same release.
+
+The first extraction used libraries inside the existing processes.
 
 | Owner | Current responsibility |
 | --- | --- |

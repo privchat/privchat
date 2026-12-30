@@ -157,6 +157,12 @@ def main():
     check = ["bash", "scripts/raft-phase3.sh", "verify-inputs", args.profile]
     subprocess.run(check, check=True)
     report = dict(profile=args.profile, preflight=check_preflight(root), smoke=check_pair(root, args.profile, 60))
+    report["coverage"] = {
+        "scope": "regional_raft",
+        "independent_logic_business": False,
+        "independent_file_transfer": False,
+        "four_service_soak": False,
+    }
     if not args.preflight_only:
         report["soak"] = check_pair(root, args.profile, 86400)
     report["manifests"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
