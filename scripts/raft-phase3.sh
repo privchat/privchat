@@ -35,7 +35,7 @@ fixture_hashes() {
 
 binary_hashes() {
     shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe,examples/file_listener_test,examples/attachment_authz_db_test} \
-        "../privchat-sdk/$release/examples/accounts"
+        "../privchat-sdk/$release/examples/"{accounts,chunked}
 }
 
 check_inputs() {
@@ -83,7 +83,7 @@ build_and_keep() (
             done
             files+=(examples/capacity_ping examples/raft_native_probe) ;;
         sdk)
-            files=(examples/accounts)
+            files=(examples/accounts examples/chunked)
             cargo build --locked --release --target-dir "$work" "$@" ;;
         *) return 2 ;;
     esac
@@ -107,7 +107,7 @@ compile_release() {
     fi
     build_and_keep server
     (cd ../privchat-sdk && build_and_keep sdk \
-        -p privchat-sdk --example accounts)
+        -p privchat-sdk --example accounts --example chunked)
 }
 
 step() {

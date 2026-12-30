@@ -405,10 +405,10 @@ with ExitStack() as stack:
             raise RuntimeError("capacity audit did not reach the fixture over its Unix socket")
         print("capacity PostgreSQL audit via Unix socket", flush=True)
     if args.raft or single_directory:
-        def sql(statement):
+        def sql(statement, *, timeout=10):
             url=audit_url if args.capacity else db["DATABASE_URL"]
             return subprocess.check_output(["psql",url,"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
-                                           cwd=tmp,env=env,text=True,timeout=10).strip()
+                                           cwd=tmp,env=env,text=True,timeout=timeout).strip()
     def auth_call(op, payload, reject=False, *, bump=None, unavailable=False):
         # Use only this process's ephemeral loopback fixture. Never print
         # response bodies or pass any credential on a command line.
@@ -1075,7 +1075,7 @@ with ExitStack() as stack:
                 first_acks=sql(delivered)
                 assert 0<len(first_acks.splitlines())<=400
                 assert len(list((tmp/"archive").glob("*.raft")))>=2
-                sql("CREATE DATABASE restored TEMPLATE template0")
+                sql("CREATE DATABASE restored TEMPLATE template0", timeout=60)
                 db["DATABASE_URL"]=db["DATABASE_URL"].rsplit("/",1)[0]+"/restored"
                 run("pg_restore","--exit-on-error","-d",db["DATABASE_URL"],"base.dump")
                 assert not sql(delivered)
@@ -1809,7 +1809,7 @@ with ExitStack() as stack:
                 # Reuse the actual voter disks with a newly migrated database.
                 # The original baseline remains untouched for the recovery pass.
                 original_url=db["DATABASE_URL"]
-                sql("CREATE DATABASE wrong_empty_baseline")
+                sql("CREATE DATABASE wrong_empty_baseline", timeout=60)
                 db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg}/wrong_empty_baseline"
                 run(binary/"privchat","migrate")
                 def empty_baseline():
@@ -1955,6 +1955,9 @@ with ExitStack() as stack:
         uploads.issue()
         for part in range(3):
             uploads.advance(part)
+        # The test issuer has exited. Only Msg can open this new session.
+        from phase3_upload import sdk_upload
+        sdk_upload(tmp, sdk.with_name("chunked"), {**env, **sdk_env}, file_ports, sql)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
         print("PASS standalone discovery and two File publications", flush=True)

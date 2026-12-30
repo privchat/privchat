@@ -6,6 +6,25 @@ from directory_fixture import NoticeHandoff, ProjectionAudit, verify_projection_
 from unittest.mock import Mock, patch
 
 
+class SDKUploadEvidence(unittest.TestCase):
+    @patch("phase3_upload.subprocess.run")
+    def test_requires_fresh_sealed_grant_matching_sdk_and_redacts_output(self, run):
+        from phase3_upload import sdk_upload
+        ports = {"file-2": 4202, "file-1": 4201}
+        marker = "PASS chunked upload resume metadata and dedup file_id=123"
+        for output, rows in [(marker, "4|0"), (marker, "5|1"), (marker+"x", "4|1"),
+                             (marker+"\n"+marker, "4|1"), ("", "4|1")]:
+            run.return_value = Mock(returncode=0, stdout="secret\n"+output)
+            with self.assertRaises(RuntimeError) as error:
+                sdk_upload(".", "chunked", {}, ports, Mock(side_effect=[rows, "5"]))
+            self.assertNotIn("secret", str(error.exception))
+        run.return_value = Mock(returncode=0, stdout=marker)
+        sql = Mock(side_effect=["4|1", "5"])
+        sdk_upload(".", "chunked", {}, ports, sql)
+        self.assertIn("g.file_id=123", sql.call_args_list[0].args[0])
+        self.assertEqual(run.call_args.kwargs["env"]["PRIVCHAT_TEST_FILE_PORTS"], "[4201, 4202]")
+
+
 class ProjectionEvidence(unittest.TestCase):
     def test_soak_rejects_single_writer_async_standby_or_missing_file(self):
         from directory_fixture import SoakHA

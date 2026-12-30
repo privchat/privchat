@@ -108,10 +108,11 @@ def verify_standalone(lines, profile):
     ]
     if (lines[:1] != [f"isolated {profile} release"]
             or [line for line in lines if line == lease or line.startswith("remote File owners")] != checkpoints
-            or lines[-2:] != ["PASS standalone discovery and two File publications",
+            or lines[-3:] != ["PASS SDK chunked upload resume metadata and dedup through Msg",
+                              "PASS standalone discovery and two File publications",
                               "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):
         raise ValueError("incomplete standalone discovery or publication evidence")
-    return dict(gates=2, msg=1, logic=1, files=2, sdk_phases=10, published=3, claimed=3)
+    return dict(gates=2, msg=1, logic=1, files=2, sdk_phases=10, sdk_uploads=1, published=4, claimed=3)
 
 
 def check_preflight(root):

@@ -2,6 +2,31 @@
 import base64
 import json
 import time
+import re
+import subprocess
+
+
+def sdk_upload(tmp, binary, env, file_ports, sql):
+    ports = [file_ports[name] for name in ("file-1", "file-2")]
+    result = subprocess.run([binary], cwd=tmp, timeout=120, text=True, errors="replace",
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=dict(env, TMPDIR=str(tmp), PRIVCHAT_TEST_FILE_PORTS=json.dumps(ports)))
+    # Do not persist SDK logs or HTTP errors containing upload credentials.
+    ids = re.findall(r"^PASS chunked upload resume metadata and dedup file_id=([1-9][0-9]{0,18})$",
+                     result.stdout, re.MULTILINE)
+    if result.returncode or len(ids) != 1:
+        stages = re.findall(r"^([1-6])\)", result.stdout, re.MULTILINE)
+        raise RuntimeError(f"SDK File upload failed at stage {stages[-1:]}, exit={result.returncode}")
+    rows = sql(f"""
+        SELECT count(*), count(*) FILTER (WHERE g.file_id={int(ids[0])}
+            AND g.node IN ('file-1','file-2') AND g.sealed IS NOT NULL
+            AND u.callback_sha256=g.callback_sha256 AND u.original_filename='chunked-probe.bin'
+            AND u.claim_key_hash IS NULL AND u.uploader_id>0)
+        FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
+        WHERE g.cluster='fixture'""")
+    if rows != "4|1" or sql("SELECT last_value FROM fixture_grant_attempt") != "5":
+        raise RuntimeError("SDK upload did not seal exactly one new Logic grant")
+    print("PASS SDK chunked upload resume metadata and dedup through Msg", flush=True)
 
 
 class UploadProbe:
@@ -44,6 +69,7 @@ class UploadProbe:
             with (tmp/"config.toml").open("a") as config:
                 for source, base in bases.items():
                     config.write(f'\n[[file.storage_sources]]\nid = {source}\nstorage_type = "file_node"\nbase_url = "{base}"\n')
+            clients["1"]["PRIVCHAT_ATTACHMENT_KEYS"] = "1:" + key.read_text()
             clients["1"]["PRIVCHAT_FILE_OPENER"] = str(tmp/"msg-issuer.json")
         (tmp/"file-ports.json").write_text(json.dumps(list(ports.values())))
         sql("""

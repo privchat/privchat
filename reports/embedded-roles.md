@@ -13,10 +13,16 @@ serve ten SDK phases through one standalone Msg. One Logic handles
 discovery and publication for two File workers. Msg loads
 `PRIVCHAT_FILE_OPENER` with two private `file_node` sources and its own
 issuer certificate. The audit requires its live issuer lease before
-starting a separate test issuer with a distinct identity. This checks
-registration only for the application issuer. The test issuer drives
-resumable uploads and claims separately from the SDK. Msg still uses
-PostgreSQL directly. The following checks remain open.
+starting a separate test issuer with a distinct identity. Once that
+issuer finishes three publication and claim checks and exits, the frozen
+SDK `chunked` example authenticates through Gate, requests a new upload
+via Msg, checks partial progress, finishes the upload, verifies the
+digest via `file/get_url` and checks deduplication. The audit matches the
+returned file ID to a fourth sealed Logic grant and its callback hash.
+The example maps two reserved `.invalid` URLs to loopback File listeners
+only when `PRIVCHAT_TEST_FILE_PORTS` is set. This test does not exercise
+public TLS termination or byte downloads. Msg still uses PostgreSQL
+directly. The following checks remain open.
 
 - [ ] Run multi-Gate, single Msg, single Logic and multiple File processes.
   Exercise login, permissions, business APIs, background jobs, upload,

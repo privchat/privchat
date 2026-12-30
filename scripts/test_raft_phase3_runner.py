@@ -52,7 +52,8 @@ class Phase3Runner(unittest.TestCase):
             touch "$d/intermediate"
             if [[ $PWD == */privchat-sdk ]]; then
                 if [[ ${FAIL:-} == sdk-build ]]; then exit 17; fi
-                touch "$d/examples/accounts"
+                [[ "$command" == *" --example chunked "* ]]
+                touch "$d/examples/accounts" "$d/examples/chunked"
             elif [[ "$command" == *" --bin privchat "* ]]; then
                 [[ "$command" != *"privchat-logic"* ]]
                 touch "$d/privchat"
