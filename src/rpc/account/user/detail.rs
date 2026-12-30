@@ -153,40 +153,6 @@ pub async fn handle(
                         false
                     };
 
-                    // 检查是否可以发消息
-                    let can_send_message = {
-                        // 如果是好友，可以发消息
-                        if is_friend {
-                            true
-                        } else {
-                            // 不是好友，检查黑名单和隐私设置
-                            let (sender_blocks_receiver, receiver_blocks_sender) = services
-                                .blacklist_service
-                                .check_mutual_block(searcher_id, user_id)
-                                .await
-                                .unwrap_or((owner_assistant, owner_assistant));
-
-                            // 如果被拉黑，不能发消息
-                            if receiver_blocks_sender || sender_blocks_receiver {
-                                false
-                            } else if owner_assistant {
-                                true
-                            } else {
-                                // 检查隐私设置：是否允许接收非好友消息
-                                match services
-                                    .privacy_service
-                                    .get_or_create_privacy_settings(user_id)
-                                    .await
-                                {
-                                    Ok(privacy_settings) => {
-                                        privacy_settings.allow_receive_message_from_non_friend
-                                    }
-                                    Err(_) => true, // 默认允许
-                                }
-                            }
-                        }
-                    };
-
                     let uid: u64 = user_profile.user_id.parse().unwrap_or(user_id);
                     let is_self = searcher_id == uid;
 
@@ -196,9 +162,22 @@ pub async fn handle(
                         .blacklist_service
                         .check_mutual_block(searcher_id, user_id)
                         .await
-                        .unwrap_or((false, false));
+                        .map_err(RpcError::from)?;
                     let blocked = i_block_target || target_blocks_me;
 
+                    // Use one block snapshot for both capabilities, including friends.
+                    let can_send_message = if blocked {
+                        false
+                    } else if is_friend || owner_assistant {
+                        true
+                    } else {
+                        services
+                            .privacy_service
+                            .get_or_create_privacy_settings(user_id)
+                            .await
+                            .map_err(RpcError::from)?
+                            .allow_receive_message_from_non_friend
+                    };
                     let can_add_friend = !is_self && !blocked && verdict.can_add_friend;
                     let deny_reason: Option<&str> = if is_self {
                         None
@@ -265,6 +244,7 @@ pub async fn handle(
                 }
             }
         }
+        Err(e @ crate::error::ServerError::ServiceUnavailable(_)) => Err(RpcError::from(e)),
         Err(e) => {
             tracing::warn!("❌ 权限验证失败: {} -> {}: {}", searcher_id, user_id, e);
             Err(RpcError::forbidden(format!("Access denied: {}", e)))

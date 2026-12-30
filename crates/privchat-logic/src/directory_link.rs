@@ -203,6 +203,13 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Privacy(user) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("privacy planner disabled"))?;
+                let prefs = crate::privacy::load(pool, user as u64)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("missing privacy subject"))?;
+                privchat_internal::directory_link::moderation::privacy_reply(user, prefs.flags())
+            }
             Query::Position(channel, version) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("position planner disabled"))?;
                 let (base, event) = crate::proposal::plan_position(pool, channel, version).await?;

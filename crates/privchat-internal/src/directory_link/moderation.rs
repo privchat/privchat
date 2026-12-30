@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    Privacy(i64),
     Position(i64, i64),
     Notices(&'a [u8]),
     Delivery(DeliveryCheck),
@@ -43,6 +44,10 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Privacy(user) => {
+                b.put_u8(21);
+                b.put_i64(user);
+            }
             Self::Position(channel, version) => {
                 b.put_u8(20);
                 b.put_i64(channel);
@@ -255,6 +260,10 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 21 {
+            ensure!(a > 0 && r.0.is_empty(), "invalid privacy subject");
+            return Ok((token, Self::Privacy(a)));
+        }
         let b = r.number()?;
         ensure!(a > 0, "invalid moderation subject");
         Ok((
@@ -433,7 +442,28 @@ fn decode_position(data: &[u8], channel: i64, version: i64) -> Result<(i64, i64)
     Ok(position)
 }
 
+pub fn privacy_reply(user: i64, flags: u8) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(10);
+    reply.push(1);
+    reply.extend_from_slice(&user.to_be_bytes());
+    reply.push(flags);
+    reply
+}
+
+fn decode_privacy(reply: &[u8], user: i64) -> Result<u8> {
+    ensure!(
+        reply.len() == 10 && reply[0] == 1 && reply[1..9] == user.to_be_bytes(),
+        "invalid privacy reply"
+    );
+    Ok(reply[9])
+}
+
 impl Remote<'_> {
+    pub async fn privacy(&self, user: i64) -> Result<u8> {
+        let reply = self.view.moderation_call(Query::Privacy(user), self.trace).await?;
+        decode_privacy(&reply, user)
+    }
+
     pub async fn position(&self, channel: i64, version: i64) -> Result<(i64, i64)> {
         let reply = self.view.moderation_call(Query::Position(channel, version), self.trace).await?;
         decode_position(&reply, channel, version)
@@ -912,5 +942,36 @@ fn position_wire_binds_the_channel_and_membership_version() -> Result<()> {
     assert!(decode_position(&position_reply(9, 0, 11, -1), 9, 0).is_err());
     reply.push(0);
     assert!(decode_position(&reply, 9, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn privacy_wire_binds_the_user_and_rejects_invalid_frames() -> Result<()> {
+    let token = Token {
+        epoch: Uuid::new_v4(),
+        boot: Uuid::new_v4(),
+        lease: Uuid::new_v4(),
+        generation: 1,
+    };
+    let mut wire = Query::Privacy(9).encode(token)?.to_vec();
+    assert!(matches!(Query::decode(&wire)?.1, Query::Privacy(9)));
+    assert!(Query::Privacy(0).encode(token).is_err());
+    assert!(Query::Privacy(-1).encode(token).is_err());
+    for n in 0..wire.len() {
+        assert!(Query::decode(&wire[..n]).is_err());
+    }
+    wire.push(0);
+    assert!(Query::decode(&wire).is_err());
+    let mut reply = privacy_reply(9, 0x81);
+    assert_eq!(decode_privacy(&reply, 9)?, 0x81);
+    assert!(decode_privacy(&reply, 8).is_err());
+    for n in 0..reply.len() {
+        assert!(decode_privacy(&reply[..n], 9).is_err());
+    }
+    reply[0] = 0;
+    assert!(decode_privacy(&reply, 9).is_err());
+    reply[0] = 1;
+    reply.push(0);
+    assert!(decode_privacy(&reply, 9).is_err());
     Ok(())
 }

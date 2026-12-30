@@ -56,9 +56,7 @@ pub async fn handle(
                 .privacy_service
                 .get_or_create_privacy_settings(user_id)
                 .await
-                .map_err(|e| {
-                    RpcError::internal(format!("Failed to get privacy settings: {}", e))
-                })?;
+                .map_err(RpcError::from)?;
 
             if !privacy.allow_search_by_qrcode {
                 return Err(RpcError::forbidden(

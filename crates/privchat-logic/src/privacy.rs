@@ -265,13 +265,19 @@ pub async fn set_username_searchable(
         .await?;
     Ok(())
 }
-pub async fn load(pool: &sqlx::PgPool, user_id: u64) -> anyhow::Result<UserPrivacySettings> {
+pub async fn load(
+    pool: &sqlx::PgPool,
+    user_id: u64,
+) -> anyhow::Result<Option<UserPrivacySettings>> {
     let stored =
         sqlx::query_scalar("SELECT privacy_settings FROM privchat_users WHERE user_id = $1")
             .bind(i64::try_from(user_id)?)
             .fetch_optional(pool)
             .await?;
-    Ok(UserPrivacySettings::from_stored(user_id, stored)?)
+    stored
+        .map(|value| UserPrivacySettings::from_stored(user_id, Some(value)))
+        .transpose()
+        .map_err(Into::into)
 }
 
 pub async fn patch(
@@ -293,4 +299,53 @@ pub async fn patch(
         .map(|value| UserPrivacySettings::from_stored(user_id, Some(value)))
         .transpose()
         .map_err(Into::into)
+}
+
+#[cfg(feature = "directory-link")]
+impl UserPrivacySettings {
+    pub(crate) fn flags(&self) -> u8 {
+        u8::from(self.allow_add_by_group)
+            | (u8::from(self.allow_add_by_card) << 1)
+            | (u8::from(self.allow_search_by_phone) << 2)
+            | (u8::from(self.allow_search_by_username) << 3)
+            | (u8::from(self.allow_search_by_email) << 4)
+            | (u8::from(self.allow_search_by_qrcode) << 5)
+            | (u8::from(self.allow_view_by_non_friend) << 6)
+            | (u8::from(self.allow_receive_message_from_non_friend) << 7)
+    }
+
+    fn from_flags(user_id: u64, flags: u8) -> Self {
+        Self {
+            user_id,
+            allow_add_by_group: flags & 1 != 0,
+            allow_add_by_card: flags & 2 != 0,
+            allow_search_by_phone: flags & 4 != 0,
+            allow_search_by_username: flags & 8 != 0,
+            allow_search_by_email: flags & 16 != 0,
+            allow_search_by_qrcode: flags & 32 != 0,
+            allow_view_by_non_friend: flags & 64 != 0,
+            allow_receive_message_from_non_friend: flags & 128 != 0,
+            updated_at: Utc::now(),
+        }
+    }
+}
+
+#[cfg(feature = "directory-link")]
+pub async fn remote(
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    user_id: u64,
+) -> anyhow::Result<UserPrivacySettings> {
+    let flags = link.privacy(i64::try_from(user_id)?).await?;
+    Ok(UserPrivacySettings::from_flags(user_id, flags))
+}
+
+#[cfg(feature = "directory-link")]
+#[test]
+fn privacy_flags_round_trip_all_combinations() {
+    for flags in 0..=u8::MAX {
+        let value = UserPrivacySettings::from_flags(7, flags);
+        assert_eq!(value.user_id, 7);
+        assert_eq!(value.flags(), flags);
+    }
+    assert_eq!(UserPrivacySettings::new(7).flags(), 0xbf);
 }

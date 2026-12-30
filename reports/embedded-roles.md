@@ -2016,3 +2016,29 @@ CROSS JOIN unnest(ARRAY[
 ]) AS fields(key)
 WHERE jsonb_typeof(privacy_settings -> key) = 'null';
 ```
+
+### Remote privacy settings in plan mode
+
+Upgrade all Logic seeds before enabling this Msg build with
+`PRIVCHAT_REMOTE_MODERATION=plan`. The planner needs SELECT on
+`privchat_users.user_id` and `privchat_users.privacy_settings` on the primary.
+A live Msg lease is required. Gate credentials cannot read privacy settings.
+The existing msgtrans moderation request uses operation 21 and a positive
+signed 64-bit user ID in network byte order after the grant. The success
+reply contains byte 1, the same eight-byte user ID and one flag byte.
+Bits 0 through 7 represent group adds, card adds, phone search, username
+search, email search, QR search, non-friend profile visibility and
+non-friend messages. The trace stays in metadata. No setting JSON or
+account identifiers other than the subject travel in the reply.
+
+A missing remote user, invalid settings, failed lease check or malformed
+reply fails the read. Msg does not consult its local pool on this path.
+Search uses one read for visibility and non-friend messaging. Profile
+detail uses one block lookup for adding friends and messaging. A block
+in either direction disables messaging even for friends. Privacy read
+failures no longer yield permissive defaults in these RPCs.
+
+The directory preflight verifies a live setting change, a null boolean,
+a missing subject, recovery after repair, Gate rejection and an inactive
+Msg view. Monolith and embedded configurations retain local reads. Account
+updates and the ordered send recheck still use the coordinator transaction.

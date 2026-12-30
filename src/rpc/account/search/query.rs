@@ -15,7 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::model::privacy::{SearchType, UserPrivacySettings};
+use crate::model::privacy::SearchType;
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
 use privchat_protocol::rpc::account::search::{
@@ -115,7 +115,7 @@ pub async fn handle(
             .privacy_service
             .get_or_create_privacy_settings(user_id)
             .await
-            .unwrap_or_else(|_| UserPrivacySettings::new(user_id));
+            .map_err(RpcError::from)?;
 
         if privacy.allows_search(search_type) {
             // 2. 检查好友关系和发消息权限
@@ -139,37 +139,14 @@ pub async fn handle(
                 false
             };
 
-            // 检查是否可以发消息
-            let can_send_message = {
-                // 如果是好友，可以发消息
-                if is_friend {
-                    true
-                } else {
-                    // 不是好友，检查黑名单和隐私设置
-                    let (sender_blocks_receiver, receiver_blocks_sender) = services
-                        .blacklist_service
-                        .check_mutual_block(searcher_id, user_id)
-                        .await
-                        .unwrap_or((false, false));
-
-                    // 如果被拉黑，不能发消息
-                    if receiver_blocks_sender || sender_blocks_receiver {
-                        false
-                    } else {
-                        // 检查隐私设置：是否允许接收非好友消息
-                        match services
-                            .privacy_service
-                            .get_or_create_privacy_settings(user_id)
-                            .await
-                        {
-                            Ok(privacy_settings) => {
-                                privacy_settings.allow_receive_message_from_non_friend
-                            }
-                            Err(_) => true, // 默认允许
-                        }
-                    }
-                }
-            };
+            let (sender_blocks_receiver, receiver_blocks_sender) = services
+                .blacklist_service
+                .check_mutual_block(searcher_id, user_id)
+                .await
+                .map_err(RpcError::from)?;
+            let can_send_message = !sender_blocks_receiver
+                && !receiver_blocks_sender
+                && (is_friend || privacy.allow_receive_message_from_non_friend);
 
             // 3. 创建搜索记录
             match services

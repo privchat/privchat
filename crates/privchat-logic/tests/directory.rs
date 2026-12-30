@@ -581,6 +581,32 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &lease,
             trace,
         };
+        use privchat_logic::privacy;
+        let subject = member as u64;
+        let original = privacy::remote(&remote, subject).await?;
+        assert!(original.allow_receive_message_from_non_friend);
+        let change = |value: serde_json::Value| {
+            sqlx::query("UPDATE privchat_users SET privacy_settings=$2 WHERE user_id=$1")
+                .bind(member)
+                .bind(value)
+                .execute(&pool)
+        };
+        change(json!({
+            "allow_receive_message_from_non_friend": false,
+            "allow_view_by_non_friend": true,
+            "allow_search_by_phone": false,
+            "unknown": 42
+        })).await?;
+        let changed = privacy::remote(&remote, subject).await?;
+        assert_eq!(changed.user_id, subject);
+        assert!(!changed.allow_receive_message_from_non_friend);
+        assert!(changed.allow_view_by_non_friend);
+        assert!(!changed.allow_search_by_phone);
+        change(json!({"allow_receive_message_from_non_friend": null})).await?;
+        assert!(privacy::remote(&remote, subject).await.is_err());
+        assert!(privacy::remote(&remote, i64::MAX as u64).await.is_err());
+        change(json!({})).await?;
+        assert!(privacy::remote(&remote, subject).await?.allow_receive_message_from_non_friend);
         use privchat_logic::channel::{DirectPlan, GroupIntent, InitialGroup};
         let group_plan = |ids: &[u64], capacity: usize| {
             GroupIntent::new(
@@ -1353,6 +1379,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
+        assert!(privacy::remote(&wrong, subject).await.is_err());
         assert!(initial_group.remote(&wrong).await.is_err());
         assert!(wrong.direct(owner, member, None, None).await.is_err());
         assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
@@ -1366,6 +1393,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(privacy::remote(&remote, subject).await.is_err());
         assert!(delivery::remote(&remote, ack).await.is_err());
         assert!(delivery::remote(&remote, won).await.is_err());
         assert!(remote.direct(owner, member, None, None).await.is_err());

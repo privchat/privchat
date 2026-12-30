@@ -474,8 +474,18 @@ impl PrivacyService {
         &self,
         user_id: u64,
     ) -> Result<UserPrivacySettings> {
+        if let Some(view) = self.channel_service.moderation.get() {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            return privacy::remote(&remote, user_id).await.map_err(|_| {
+                ServerError::ServiceUnavailable("Logic privacy read unavailable".into())
+            });
+        }
         privacy::load(self.channel_service.pool(), user_id)
             .await
+            .map(|settings| settings.unwrap_or_else(|| UserPrivacySettings::new(user_id)))
             .map_err(|e| ServerError::Database(format!("查询隐私设置失败: {e}")))
     }
 
