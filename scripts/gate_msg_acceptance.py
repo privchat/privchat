@@ -156,6 +156,22 @@ def report_lookup_failures(directory, scenario="burst"):
         print(scenario, "Msg snapshot failures", dict(tags), flush=True)
 
 
+# Observe the SDK's atomic marker rename independently of plan polling.
+# Only count completions actually observed within the fixed window.
+def observe_burst_acks(clients, start):
+    observed = [None] * (len(clients) - 1)
+    pending = {d/"acks": i for i, (d, _, _) in enumerate(clients[1:])}
+    while True:
+        ready = {path for path in pending if path.exists()}
+        elapsed = time.monotonic() - start
+        remaining = 12 - elapsed
+        if remaining < 0:
+            return observed
+        for path in ready:
+            observed[pending.pop(path)] = round(elapsed * 1_000_000)
+        time.sleep(min(remaining, 0.005 if pending else 12))
+
+
 def burst_markers(clients, name):
     """A ready marker is valid only while its SDK process is waiting for go."""
     complete = True
@@ -927,20 +943,8 @@ class Acceptance:
             if sampler:
                 sampler.start(start)
                 stack.callback(sampler.stop)
-            # Observe the SDK's atomic marker rename independently of plan polling.
-            # Only count completions actually observed within the fixed window.
-            def observe():
-                pending = {d/"acks" for d, _, _ in clients[1:]}
-                while True:
-                    ready = {path for path in pending if path.exists()}
-                    remaining = start + 12 - time.monotonic()
-                    if remaining < 0:
-                        return len(clients) - 1 - len(pending)
-                    pending -= ready
-                    time.sleep(min(remaining, 0.005 if pending else 12))
-
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as timer:
-                window = timer.submit(observe)
+                window = timer.submit(observe_burst_acks, clients, start)
                 try:
                     for d, _, _ in clients:
                         (d/"go").touch()
@@ -950,9 +954,11 @@ class Acceptance:
                         raise AssertionError(f"receiver did not see traffic (worker, exit, ACKs, connections) {states}")
                     if self.args.acceptance=="migrate":
                         moved=self.migrate()
-                    fast = window.result()
+                    observed = window.result()
+                    fast = sum(t is not None for t in observed)
                 finally:
                     resume.set()
+                print("burst ACK observed us workers 1-3", json.dumps(observed))
                 print("unaffected senders finished within 12s", fast,
                       "actual_hold_s", round(time.monotonic()-start, 3),
                       "host_load_1m", os.getloadavg()[0], flush=True)

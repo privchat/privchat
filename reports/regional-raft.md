@@ -2643,3 +2643,13 @@ python3 scripts/raft_hop_burst.py --groups 4 --remote-projection
 `privchat_raft_journal_paired_dispatches_total` 按组记录上述决策缩短尚未到期的等待窗口的次数。突发报告中的 `paired_dispatches` 为采样差值。计数不代表节省的毫秒数，也不代表成功提交的消息数。上表早于该改动，不能证明优化后的吞吐。
 
 本地 Msg 回归通过 118 项，5 项需要专用环境而跳过。新增测试覆盖同组立即调度、已排队写入继续合批、其他组回执保留、竞争窗口和冷启动。容量、链路计时、故障恢复和长稳验收脚本回归通过 109 项。
+
+### Per-sender burst deadline evidence
+
+Each burst logs `burst ACK observed us workers 1-3` in worker order. Each value
+is elapsed monotonic microseconds from the start of the receiver hold to the
+first observation of that SDK's atomic ACK marker, including launch and polling
+overhead. Worker 0 is deliberately stalled. Missing observations remain null.
+The release audit requires all three observations within 12 seconds and one
+matching completion count. It rejects older count-only logs. The sum of SDK
+submit durations and the separate P99 limit cannot establish this deadline.

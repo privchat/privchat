@@ -62,11 +62,30 @@ class Capacity(unittest.TestCase):
             with self.assertRaises(ValueError):
                 short([s.replace(old, new) for s in capacity()], "test")
 
+    def test_ack_observer_keeps_worker_order_and_excludes_late_marker(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from gate_msg_acceptance import observe_burst_acks
+        with TemporaryDirectory() as tmp:
+            clients = [(Path(tmp)/str(i), None, None) for i in range(4)]
+            for directory, _, _ in clients:
+                directory.mkdir()
+            def complete(worker):
+                (clients[worker][0]/"acks").touch()
+            complete(0)
+            complete(3)
+            order = iter([1, 2])
+            with patch("gate_msg_acceptance.time.monotonic", side_effect=[11, 22, 22.000001]), \
+                 patch("gate_msg_acceptance.time.sleep", side_effect=lambda _: complete(next(order))):
+                self.assertEqual(observe_burst_acks(clients, 10), [12000000, None, 1000000])
+
     def test_burst_checks_every_run(self):
         lines = []
         for r in range(1, 4):
             for g in (1, 4):
                 lines.extend([f"Raft burst round {r}/3 groups={g}", "isolated test release",
+                              "burst ACK observed us workers 1-3 [9711000, 12000000, 8900800]",
                               "unaffected senders finished within 12s 3 actual_hold_s 12",
                               "400 submits incl. PTS fetch, p50/p95/p99/max ms 1 2 3 4",
                               "verified 400 durable IDs, PTS and dispatch rows",
@@ -76,6 +95,13 @@ class Capacity(unittest.TestCase):
                               PREFIX + json.dumps([2]*g), "PASS"])
         lines.append("Raft burst failures 0/6")
         self.assertEqual(len(burst(lines, "test")), 6)
+        self.assertEqual(burst(lines, "test")[0]["ack_observed_us"][1], 12_000_000)
+        for value in ("12000001", "null", "false", "-1", "0, 1"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                burst([s.replace("12000000", value) for s in lines], "test")
+        for duplicate in (lines[2], lines[3]):
+            with self.assertRaises(ValueError):
+                burst(lines[:3] + [duplicate] + lines[3:], "test")
         remote = []
         proof = "remote projection verified durable burst 400"
         for line in lines:
@@ -100,6 +126,6 @@ class Capacity(unittest.TestCase):
         remote.remove(proof)
         with self.assertRaises(ValueError):
             burst(remote, "test", remote=True)
-        for index in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+        for index in range(1, 11):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 burst(lines[:index] + lines[index+1:], "test")

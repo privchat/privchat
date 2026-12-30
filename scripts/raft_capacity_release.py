@@ -24,11 +24,17 @@ def burst(lines, profile, *, remote=False):
     runs = split(lines, "Raft burst round ", headers, "Raft burst failures 0/6")
     result = []
     for (r, groups), run in zip(cases, runs):
+        prefix = "burst ACK observed us workers 1-3 "
+        markers = [json.loads(s[len(prefix):]) for s in run if s.startswith(prefix)]
+        require(len(markers) == 1 and isinstance(markers[0], list) and len(markers[0]) == 3
+                and all(type(t) is int and 0 <= t <= 12_000_000 for t in markers[0]),
+                f"missing or late ACK markers in burst round {r}, groups={groups}")
+        windows = [s for s in run if s.startswith("unaffected senders finished ")]
         require(run[-1] == "PASS" and len(positions(run, groups)) == 1
                 and [s for s in run if s.startswith("isolated ")] == [f"isolated {profile} release"]
                 and "verified 400 durable IDs, PTS and dispatch rows" in run
                 and "two consecutive idle samples on 3 processes" in run
-                and any(s.startswith("unaffected senders finished within 12s 3 ") for s in run),
+                and len(windows) == 1 and windows[0].startswith("unaffected senders finished within 12s 3 "),
                 f"incomplete burst round {r}, groups={groups}")
         proof = [s for s in run if s.startswith("remote projection verified")]
         require(proof == (["remote projection verified durable burst 400"] if remote else []),
@@ -49,7 +55,7 @@ def burst(lines, profile, *, remote=False):
             require(f"verified WAL phases {stage} voter groups {3*groups}" in run, "missing WAL phases")
         samples = [float(s.split()[-2]) for s in run if s.startswith("400 submits incl. PTS fetch, p50/p95/p99/max ms ")]
         require(len(samples) == 1 and 0 <= samples[0] < 1000, "burst P99 missing or over budget")
-        result.append(dict(round=r, groups=groups, p99_ms=samples[0]))
+        result.append(dict(round=r, groups=groups, p99_ms=samples[0], ack_observed_us=markers[0]))
         if remote:
             result[-1]["notice_handoffs"] = int(notices[0].split()[-1])
             result[-1]["first_delivery_receipts"] = int(receipts[0].split()[-1])
