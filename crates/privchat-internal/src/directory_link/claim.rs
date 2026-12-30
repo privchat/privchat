@@ -130,11 +130,23 @@ fn read_reply(q: &Claim, data: &[u8]) -> Result<Option<FileMetadata>> {
     if data == [2] {
         return Ok(None);
     }
-    ensure!(data.len() <= LIMIT, "oversized claim response");
+    let m = metadata(data)?;
+    ensure!(m.uploader_id == q.user, "wrong claim owner");
+    if let Some(c) = &q.create {
+        ensure!(
+            hex::encode(c.digest) == m.object.plaintext_sha256,
+            "wrong claim object"
+        );
+    }
+    Ok(Some(m))
+}
+
+pub(super) fn metadata(data: &[u8]) -> Result<FileMetadata> {
+    ensure!(data.len() <= LIMIT, "oversized metadata response");
     let mut r = Reader(data);
     ensure!(r.byte()? == 1, "claim unavailable");
     let uploader_id = positive(&mut r)?;
-    ensure!(uploader_id == q.user, "wrong claim owner");
+
     let file_id = positive(&mut r)?;
     let object_id = positive(&mut r)?;
     let uploaded_at = r.number()?.try_into()?;
@@ -144,9 +156,7 @@ fn read_reply(q: &Claim, data: &[u8]) -> Result<Option<FileMetadata>> {
     let format_version = r.byte()?;
     let encryption_key_id = r.byte()?;
     let digest = r.take(32)?;
-    if let Some(c) = &q.create {
-        ensure!(c.digest == digest, "wrong claim object");
-    }
+
     let plaintext_sha256 = hex::encode(digest);
     let sealed_sha256 = hex::encode(r.take(32)?);
     let file_type = kind(&mut r)?;
@@ -160,7 +170,7 @@ fn read_reply(q: &Claim, data: &[u8]) -> Result<Option<FileMetadata>> {
     let width = optional_number(&mut r)?.map(u32::try_from).transpose()?;
     let height = optional_number(&mut r)?.map(u32::try_from).transpose()?;
     ensure!(r.0.is_empty(), "trailing claim response");
-    Ok(Some(FileMetadata {
+    Ok(FileMetadata {
         file_id,
         original_filename,
         original_size,
@@ -184,7 +194,7 @@ fn read_reply(q: &Claim, data: &[u8]) -> Result<Option<FileMetadata>> {
             format_version,
             encryption_key_id,
         },
-    }))
+    })
 }
 
 impl Client {
@@ -258,6 +268,20 @@ fn claim_wire_checks_boundaries_identity_and_roundtrip() -> Result<()> {
             encryption_key_id: 1,
         },
     };
+    use super::download::{reply as download_reply, Lookup};
+    use crate::file_access::{Access, CandidateSource};
+    let lookup = Lookup { user: 8, file: 19 };
+    let allowed = |source| download_reply(8, Access::Allowed(source, Box::new(row.clone())));
+    let access = allowed(CandidateSource::ReferenceTable)?;
+    assert!(matches!(lookup.read(&access)?, Access::Allowed(..)));
+    for end in 0..access.len() {
+        assert!(lookup.read(&access[..end]).is_err());
+    }
+    assert!(Lookup { user: 9, ..lookup }.read(&access).is_err());
+    assert!(Lookup { file: 20, ..lookup }.read(&access).is_err());
+    assert!(lookup
+        .read(&allowed(CandidateSource::PendingUpload)?)
+        .is_err());
     let bytes = reply(Some(&row))?;
     assert_eq!(reply(read_reply(&q, &bytes)?.as_ref())?, bytes);
     assert!(read_reply(&q, &[2])?.is_none());

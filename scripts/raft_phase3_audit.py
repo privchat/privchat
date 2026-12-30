@@ -12,7 +12,7 @@ from raft_capacity_release import burst, short
 from raft_routed_soak import pins, route_series
 from raft_soak_release import fingerprints, verify, verify_services
 
-STAGES = "file frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split()
+STAGES = "file download frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split()
 
 
 def read(path):
@@ -116,8 +116,9 @@ def check_preflight(root):
                  "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
     }
     evidence["remote-pg"] = evidence["remote-projection"]
-    from phase3_file import verify as verify_file
+    from phase3_file import verify as verify_file, verify_download
     timings = {"file_cases": verify_file((root/"file.log").read_text().splitlines(), root.name)}
+    timings["download_cases"] = verify_download((root/"download.log").read_text().splitlines(), root.name)
     for step, markers in evidence.items():
         lines = (root/(step+".log")).read_text().splitlines()
         expected = "PASS coordinator reconnect 16" if step == "pool" else "PASS"

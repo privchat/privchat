@@ -32,32 +32,10 @@
 
 use crate::model::file_upload::FileMetadata;
 use crate::repository::PgMessageRepository;
-use crate::service::file_service::{authorize_file_access, FileAccessFacts};
 use crate::service::ChannelService;
 
 
-/// 候选消息的来源。`Legacy` 归零才代表回填补齐（spec §10.1）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CandidateSource {
-    /// 引用表（权威）。
-    ReferenceTable,
-    /// 老的 `business_id` 单点绑定（过渡期兜底）。
-    ///
-    /// 🔴 只有**真的走了这条路**才算：文件确实带 `business_id`。
-    /// 把「引用表为空」一律记成 legacy，会让正常的 pending 上传也计进来，
-    /// 于是这个指标永远归不了零，而它的唯一用途就是「归零 = 回填补齐」。
-    LegacyBusinessId,
-    /// 文件还没被任何消息引用，也没有 `business_id`——正常的待发送上传。
-    PendingUpload,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AttachmentAccessDecision {
-    pub authorized: bool,
-    pub source: CandidateSource,
-    /// 找到了多少条候选引用（含已失效的）。
-    pub candidate_count: usize,
-}
+pub use privchat_internal::file_access::{AttachmentAccessDecision, CandidateSource};
 
 /// 解析一个文件对某个请求者的访问权。
 ///
@@ -70,75 +48,10 @@ pub async fn resolve_attachment_access(
     file_meta: &FileMetadata,
     requester_id: u64,
 ) -> Result<AttachmentAccessDecision, AttachmentAccessError> {
-    // 🔴 fail closed：查询失败**必须**变成拒绝，不能 `unwrap_or_default()`。
-    // 吞成空列表的后果不是「少放行一次」，而是文件被当成从未被引用（pending），
-    // 于是回落到「uploader 可读」——数据库一抖动，授权就松一档。
-    let mut candidates = message_repository
-        .file_reference_channels(file_meta.file_id)
-        .await
-        .map_err(|error| AttachmentAccessError::Unavailable(error.to_string()))?;
-
-    let mut source = CandidateSource::ReferenceTable;
-    // 「有过绑定但解析不出消息」与「从未绑定过」必须分开。前者是 broken binding：
-    // 文件曾经属于某条消息，那条消息已经不在了 —— 这时**连上传者也不放行**，
-    // 因为放行等于「消息被硬删后，附件反而回到上传者手里」。
-    // 后者才是 pending，回落 uploader。
-    let mut has_broken_legacy_binding = false;
-
-    if candidates.is_empty() {
-        let legacy_message_id = file_meta
-            .business_id
-            .as_deref()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|id| *id > 0);
-        source = match legacy_message_id {
-            Some(_) => CandidateSource::LegacyBusinessId,
-            None => CandidateSource::PendingUpload,
-        };
-        if let Some(message_id) = legacy_message_id {
-            match message_repository.live_channel_of_message(message_id).await {
-                Ok(Some(entry)) => candidates.push(entry),
-                // 消息不存在：broken binding，不猜、不放行。
-                Ok(None) => has_broken_legacy_binding = true,
-                // 查询失败是「不知道」，不是「不存在」——同样不能放行。
-                Err(error) => {
-                    return Err(AttachmentAccessError::Unavailable(error.to_string()));
-                }
-            }
-        }
-    }
-
-    // 只问一次「这些有效引用所在的会话里，我是不是任一成员」——存在性判定，
-    // 命中即止。逐个查在热门文件被转发到大量会话后是 N+1；批量入口做在
-    // ChannelService 里，两边共用同一份成员规则，不在授权路径复制一份成员 SQL。
-    let live_channels: Vec<u64> = candidates
-        .iter()
-        .filter(|(_, live)| *live)
-        .map(|(channel_id, _)| *channel_id)
-        .collect();
-    // 🔴 直查库，不走 ChannelService。它的成员读取命中内存缓存就返回，
-    // 缓存陈旧多久，已经退群的人就还能读多久附件。授权不能建立在缓存上。
-    //
-    // `channel_service` 仍在签名里：调用方拿它做别的事，而且这里换判据是一次
-    // 收敛，不想顺手改所有调用点的形状。
     let _ = channel_service;
-    let requester_is_member_of_a_live_reference = message_repository
-        .is_member_of_any_channel(&live_channels, requester_id)
+    privchat_logic::file_access::decide(message_repository.pool(), file_meta, requester_id)
         .await
-        .map_err(|error| AttachmentAccessError::Unavailable(error.to_string()))?;
-
-    let authorized = authorize_file_access(FileAccessFacts {
-        requester_id,
-        uploader_id: file_meta.uploader_id,
-        has_any_reference: !candidates.is_empty() || has_broken_legacy_binding,
-        requester_is_member_of_a_live_reference,
-    });
-
-    Ok(AttachmentAccessDecision {
-        authorized,
-        source,
-        candidate_count: candidates.len(),
-    })
+        .map_err(|e| AttachmentAccessError::Unavailable(e.to_string()))
 }
 
 /// 判定不出来（数据库故障等）。**不是拒绝**，也**不是放行**——

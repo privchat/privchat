@@ -575,3 +575,5 @@ pub mod timing;
 pub mod file_open;
 #[cfg(feature = "directory-link")]
 pub mod file_read;
+
+pub mod file_access;

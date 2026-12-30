@@ -47,6 +47,14 @@ impl PublicationService {
         self.writer = Some(pool);
         Ok(self)
     }
+    async fn download(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+        use privchat_internal::directory_link::download::{Lookup, reply};
+        let _permit = self.permits.try_acquire()?;
+        let pool = self.writer.as_ref().ok_or_else(|| anyhow::anyhow!("download disabled"))?;
+        let (token, q) = Lookup::decode(wire)?;
+        d.require_issuer(who, token).await?;
+        reply(q.user, crate::file_access::lookup(pool, q.user, q.file).await?)
+    }
     async fn claim(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
         use privchat_internal::directory_link::claim::{reply, Claim};
         let _permit = self.permits.try_acquire()?;
@@ -515,7 +523,8 @@ impl SessionHandler for Handler {
         use privchat_internal::directory_link::claim::HEADER as CLAIM;
         use privchat_internal::directory_link::issuance::HEADER as ISSUE;
         use privchat_internal::directory_link::publish::HEADER as PUBLISH;
-        let request = [ISSUE, PUBLISH, CLAIM].into_iter().find_map(|selector| {
+        use privchat_internal::directory_link::download::HEADER as DOWNLOAD;
+        let request = [ISSUE, PUBLISH, CLAIM, DOWNLOAD].into_iter().find_map(|selector| {
             trace_header::decode(selector, packet.metadata())
                 .ok()
                 .map(|t| (selector, t))
@@ -524,7 +533,9 @@ impl SessionHandler for Handler {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let response = match (&self.publication, who) {
                 (Some(service), Some(who)) => tokio::time::timeout(DEADLINE / 2, async {
-                    if selector == CLAIM {
+                    if selector == DOWNLOAD {
+                        service.download(&self.directory, &who, packet.payload()).await
+                    } else if selector == CLAIM {
                         service.claim(&self.directory, &who, packet.payload()).await
                     } else if selector == ISSUE {
                         service.issue(&self.directory, &who, packet.payload()).await

@@ -33,3 +33,5 @@ pub mod remote_projection;
 
 #[cfg(feature = "directory-link")]
 pub mod file_grant;
+
+pub mod file_access;

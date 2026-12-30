@@ -347,6 +347,16 @@ impl Opener {
     pub fn remote_grants(&self) -> bool {
         self.issuer.is_some()
     }
+    pub async fn download_access(
+        &self,
+        user: u64,
+        file: u64,
+        trace: Uuid,
+    ) -> Result<crate::file_access::Access> {
+        let q = crate::directory_link::download::Lookup { user, file };
+        self.issuer.as_ref().context("remote issuance disabled")?
+            .download_access(&self.agent.view(), q, trace).await
+    }
     pub async fn claim_file(
         &self,
         q: &crate::directory_link::claim::Claim,

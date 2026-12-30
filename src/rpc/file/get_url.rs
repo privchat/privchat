@@ -34,9 +34,20 @@ pub async fn get_file_url(
     let request: FileGetUrlRequest = serde_json::from_value(params)
         .map_err(|e| RpcError::validation(format!("参数错误: {}", e)))?;
 
+    let response = authorized_download(&services.file_service, &services.config, user_id, request.file_id).await?;
+    serde_json::to_value(response).map_err(|e| RpcError::internal(format!("序列化失败: {}", e)))
+}
+
+/// The requester must come from the authenticated RPC context.
+pub async fn authorized_download(
+    files: &crate::service::file_service::FileService,
+    config: &crate::config::ServerConfig,
+    user_id: u64,
+    file_id: u64,
+) -> RpcResult<FileGetUrlResponse> {
     tracing::info!(
         "🔗 获取文件 URL: file_id={}, user_id={}",
-        request.file_id,
+        file_id,
         user_id
     );
 
@@ -51,69 +62,36 @@ pub async fn get_file_url(
     //   2. 老的 business_id 单点绑定（过渡期，存量回填前的兜底）
     // 🔴 第 2 条只是「怎么找到候选消息」的另一种方式，**不是**回落到旧的
     // authorize_file_access 语义——否则 §4.2 那个「撤回后附件仍可下载」的洞会原样留着。
-    let file_meta = services
-        .file_service
-        .get_file_metadata(request.file_id)
-        .await
-        .map_err(|e| RpcError::internal(format!("查询文件失败: {}", e)))?
-        .ok_or_else(|| RpcError::validation("文件不存在".to_string()))?;
-
-    // 🔴 判定失败是 5xx，不是 403：把「服务异常」映射成「无权」会让用户
-    // 去申请权限，而真实原因是数据库抖了一下；更糟的是反过来——旧实现把
-    // 查询失败吞成空结果，文件被当成 pending，于是上传者反而拿得到 CEK。
-    let decision = crate::service::attachment_authorization::resolve_attachment_access(
-        &services.message_repository,
-        &services.channel_service,
-        &file_meta,
-        user_id,
-    )
-    .await
-    .map_err(|error| {
-        // 🔴 底层错误原文不回客户端：router 会把 message 原样透传，
-        // 数据库连接串、表名、SQL 片段就这样漏到了外面。
-        // 详情进服务端日志，客户端只拿一个稳定标识。
-        tracing::error!(
-            "附件授权判定不可用 file_id={} user_id={}: {}",
-            request.file_id,
-            user_id,
-            error
-        );
-        RpcError::internal("ATTACHMENT_AUTHORIZATION_UNAVAILABLE".to_string())
-    })?;
-
-    if decision.authorized {
-        // fallback 命中率是「回填够不够」的唯一读数。归零之前不能删掉第 2 条发现路径，
-        // 归零之后才谈得上移除 business_id 兼容（spec §10 第 9 步）。
-        crate::infra::metrics::record_file_access_authorized(decision.source);
-    } else {
-        tracing::warn!(
-            "🚫 拒绝访问附件: file_id={}, user_id={}, candidates={}, source={:?}",
-            request.file_id,
-            user_id,
-            decision.candidate_count,
-            decision.source
-        );
-        crate::infra::metrics::record_file_access_denied();
-        return Err(RpcError::forbidden("无权访问该附件".to_string()));
-    }
+    use privchat_internal::file_access::Access;
+    let file_meta = match files.download_access(user_id, file_id).await {
+        Ok(Access::Allowed(source, meta)) => {
+            crate::infra::metrics::record_file_access_authorized(source);
+            *meta
+        }
+        Ok(Access::Missing) => return Err(RpcError::validation("文件不存在")),
+        Ok(Access::Denied) => {
+            crate::infra::metrics::record_file_access_denied();
+            return Err(RpcError::forbidden("无权访问该附件"));
+        }
+        Err(_) => {
+            tracing::warn!("附件授权判定不可用 file_id={} user_id={}", file_id, user_id);
+            return Err(RpcError::internal("ATTACHMENT_AUTHORIZATION_UNAVAILABLE"));
+        }
+    };
 
     // 🔴 顺序有意义：**先**取密钥、取不到就直接返回，再去要 URL。
     // 反过来的话，一次注定不可用的响应还会先去签一个能下载密文的地址。
-    let attachment_key = attachment_key_or_fail(&services.config, &file_meta)?;
+    let attachment_key = attachment_key_or_fail(config, &file_meta)?;
 
-    let url = services
-        .file_service
+    let url = files
         .authorized_file_url(&file_meta)
         .await
         .map_err(|e| RpcError::internal(format!("获取文件 URL 失败: {}", e)))?;
 
     // 🔴 第二十六轮评审：日志最小化——访问 URL 不进日志，只记 file_id。
-    tracing::info!("🔗 返回文件 URL: file_id={}", request.file_id);
+    tracing::info!("🔗 返回文件 URL: file_id={}", file_id);
 
-    let response = get_url_response(file_meta, url, attachment_key);
-
-    Ok(serde_json::to_value(response)
-        .map_err(|e| RpcError::internal(format!("序列化失败: {}", e)))?)
+    Ok(get_url_response(file_meta, url, attachment_key))
 }
 
 /// 取这个对象要用的那把全站密钥；取不到就 fail-closed。

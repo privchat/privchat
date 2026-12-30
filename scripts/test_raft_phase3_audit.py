@@ -24,6 +24,21 @@ class FileEvidence(unittest.TestCase):
                 verify(lines, profile)
 
 
+class Download(unittest.TestCase):
+    def test_requires_all_real_database_cases(self):
+        from phase3_file import DOWNLOAD_CASES, verify_download
+        profile = "phase3-20261228172052"
+        header = f"isolated {profile} Download release"
+        rows = [f"test {name} ... ok" for name in sorted(DOWNLOAD_CASES)]
+        summary = "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s"
+        self.assertEqual(verify_download([header, *rows, summary], profile), sorted(DOWNLOAD_CASES))
+        for lines in ([header, *rows[1:], summary], [header, *rows[1:], rows[1], summary],
+                      [header, *rows, summary.replace("0 ignored", "1 ignored")],
+                      [header + "2", *rows, summary], [header, *rows, summary, summary]):
+            with self.assertRaises(ValueError):
+                verify_download(lines, profile)
+
+
 class Pair(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

@@ -656,3 +656,4 @@ pub mod projection;
 pub mod publish;
 pub mod issuance;
 pub mod claim;
+pub mod download;

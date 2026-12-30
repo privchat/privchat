@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use privchat::rpc::file::request_chunked_upload_token::{
     issue_chunked_upload_token, ChunkedTokenServices,
 };
+use privchat::rpc::file::get_url::authorized_download;
 use privchat::rpc::file::upload_callback::verify_published_callback;
 use privchat_protocol::rpc::FileRequestChunkedUploadTokenRequest;
 use std::{fs, time::Duration};
@@ -203,7 +204,48 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 )
                     .bind(*uid as i64).bind(*id as i64).bind(digest).fetch_one(pool.as_ref()).await?;
                 ensure!(rows == 1);
+                let response = authorized_download(service, &config, *uid, *id)
+                    .await.map_err(|_| anyhow::anyhow!("owner download failed"))?;
+                let origin = ["https://one.invalid/files/", "https://two.invalid/files/"][*owner];
+                ensure!(response.file_url.starts_with(origin));
+                ensure!(response.attachment_key.is_some());
+                ensure!(response.plaintext_sha256.as_deref() == Some(digest.as_str()));
+                // Temporarily reference the original from an existing SDK message.
+                // Do not mutate its contents, PTS, delivery state or membership.
+                if stage == 2 && index == 0 {
+                    let (mid, member): (i64, i64) = sqlx::query_as(
+                        "SELECT m.message_id,m.sender_id FROM privchat_messages m
+                         JOIN privchat_channels c USING(channel_id)
+                         JOIN privchat_commit_log l ON l.server_msg_id=m.message_id AND l.channel_id=m.channel_id
+                         WHERE NOT m.deleted AND NOT m.revoked AND m.sender_id<>$1
+                         AND ((c.channel_type=0 AND m.sender_id IN (c.direct_user1_id,c.direct_user2_id))
+                           OR (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members g
+                               WHERE g.user_id=m.sender_id AND g.group_id=m.channel_id AND g.left_at IS NULL)))
+                         ORDER BY m.created_at DESC LIMIT 1"
+                    ).bind(*uid as i64).fetch_one(pool.as_ref()).await?;
+                    let config_ref = &config;
+                    let denied = |user| async move {
+                        matches!(authorized_download(service, config_ref, user, *id).await,
+                            Err(e) if e.code_value() == privchat::rpc::RpcError::forbidden("denied").code_value())
+                    };
+                    ensure!(denied(member as u64).await);
+                    let inserted = sqlx::query(
+                        "INSERT INTO privchat_message_file_refs(message_id,message_created_at,file_id,role,ordinal)
+                         SELECT message_id,created_at,$2,0,999 FROM privchat_messages WHERE message_id=$1"
+                    ).bind(mid).bind(*id as i64).execute(pool.as_ref()).await?;
+                    ensure!(inserted.rows_affected() == 1);
+                    let shared = authorized_download(service, &config, member as u64, *id)
+                        .await.map_err(|_| anyhow::anyhow!("shared download failed"))?;
+                    ensure!(shared.file_url == response.file_url && shared.attachment_key.is_some());
+                    ensure!(denied(*uid).await);
+                    let removed = sqlx::query(
+                        "DELETE FROM privchat_message_file_refs WHERE message_id=$1 AND file_id=$2 AND role=0 AND ordinal=999"
+                    ).bind(mid).bind(*id as i64).execute(pool.as_ref()).await?;
+                    ensure!(removed.rows_affected() == 1 && denied(member as u64).await);
+                }
                 let claimant = *uid + 100;
+                let denied = authorized_download(service, &config, claimant, *id).await;
+                ensure!(matches!(denied, Err(e) if e.code_value() == privchat::rpc::RpcError::forbidden("denied").code_value()));
                 let hit = issue_chunked_upload_token(
                     &services,
                     claimant,
@@ -259,6 +301,11 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                     claimed.uploader_id == claimant && claimed.original_filename == "claimant.bin"
                 );
                 ensure!(claimed.object.object_id == meta.object.object_id);
+                let received = authorized_download(service, &config, claimant, claimed.file_id)
+                    .await.map_err(|_| anyhow::anyhow!("claimant download failed"))?;
+                ensure!(received.file_url == response.file_url && received.attachment_key.is_some());
+                ensure!(received.original_filename == claimed.original_filename);
+                ensure!(authorized_download(service, &config, *uid, claimed.file_id).await.is_err());
                 ensure!(verify_published_callback(service, claimant, token, claimed.file_id)
                     .await.unwrap_err().code_value() == privchat::rpc::RpcError::validation("claim").code_value());
                 use privchat::rpc::file::upload_callback::verify_non_chunked_callback;

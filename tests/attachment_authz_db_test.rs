@@ -220,10 +220,23 @@ async fn resolve_get_url(
         .expect("query file")
         .expect("file exists");
 
-    resolve_attachment_access(msg_repo, channel_service, &meta, user_id)
+    let authorized = resolve_attachment_access(msg_repo, channel_service, &meta, user_id)
         .await
         .expect("授权判定不该因数据库故障而不可用")
-        .authorized
+        .authorized;
+    let actual = privchat_logic::file_access::lookup(msg_repo.pool(), user_id, file_id)
+        .await.expect("download lookup");
+    use privchat_internal::file_access::Access;
+    match actual {
+        Access::Allowed(_, row) => {
+            assert_eq!(row.file_id, file_id);
+            assert!(row.uploader_ip.is_none());
+            assert!(authorized);
+        }
+        Access::Denied => assert!(!authorized),
+        Access::Missing => panic!("fixture should be visible"),
+    }
+    authorized
 }
 
 async fn cleanup(pool: &sqlx::PgPool, file_repo: &FileUploadRepository) {

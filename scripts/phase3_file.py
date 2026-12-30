@@ -33,11 +33,33 @@ def verify(lines, profile):
     return sorted(CASES)
 
 
-def main(profile):
+DOWNLOAD_CASES = {
+    "attachment_get_url_authz_rc_gate",
+    "attachment_file_and_thumbnail_bind_to_message",
+    "authorization_reads_membership_from_the_database_not_the_cache",
+    "a_revoked_reference_stops_authorizing_but_a_sibling_reference_still_does",
+}
+
+
+def verify_download(lines, profile):
+    cases = [line for line in lines if line.startswith("test ") and not line.startswith("test result:")]
+    summaries = [line for line in lines if line.startswith("test result:")]
+    if (lines[:1] != [f"isolated {profile} Download release"]
+            or sorted(cases) != sorted(f"test {name} ... ok" for name in DOWNLOAD_CASES)
+            or len(summaries) != 1 or not re.fullmatch(
+                r"test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s",
+                summaries[0])):
+        raise ValueError("incomplete attachment authorization checks")
+    return sorted(DOWNLOAD_CASES)
+
+
+def main(profile, download=False):
     if not re.fullmatch(r"phase3-\d{14}", profile):
         raise ValueError("invalid profile")
     release = (Path("target") / profile / "release").resolve(strict=True)
-    print(f"isolated {profile} File release", flush=True)
+    title = "Download" if download else "File"
+    header = f"isolated {profile} {title} release"
+    print(header, flush=True)
     with tempfile.TemporaryDirectory(prefix="pc-file-", dir="/tmp") as tmp:
         env = {k:v for k,v in os.environ.items()
                if not k.startswith(("PG", "PRIVCHAT_", "DATABASE_URL", "RUST_TEST"))}
@@ -52,7 +74,7 @@ def main(profile):
             with startup(False):
                 run("pg_ctl", "-D", "pg", "-o", f"-h '' -k {tmp}", "-l", "pg.log", "-w", "start")
             url = "postgres://fixture@" + quote(tmp, safe="") + "/"
-            for db in ("files_test", "directory_test"):
+            for db in (("files_test",) if download else ("files_test", "directory_test")):
                 run("createdb", db)
                 env["DATABASE_URL"] = url + db
                 run(release / "privchat-logic", "migrate")
@@ -60,6 +82,12 @@ def main(profile):
             env.update(PRIVCHAT_TEST_DATABASE_URL=url+"files_test",
                        PRIVCHAT_TEST_DIRECTORY_URL=url+"directory_test",
                        PRIVCHAT_TEST_BIN_DIR=str(release))
+            if download:
+                output = run(release / "examples/attachment_authz_db_test", "--test-threads=1", "--color=never",
+                             stdout=subprocess.PIPE, text=True).stdout
+                print(output, flush=True)
+                verify_download([header, *output.splitlines()], profile)
+                return
             cmd = [release / "examples/file_listener_test", "file_listener::", "--ignored",
                    "--test-threads=1", "--color=never"]
             # A killed Rust harness cannot run its child-process Drop guards.
@@ -82,4 +110,6 @@ def main(profile):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[2:] not in ([], ["--download"]):
+        raise SystemExit("expected profile [--download]")
+    main(sys.argv[1], len(sys.argv) == 3)

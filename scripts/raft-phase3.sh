@@ -34,7 +34,7 @@ fixture_hashes() {
 }
 
 binary_hashes() {
-    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe,examples/file_listener_test} \
+    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe,examples/file_listener_test,examples/attachment_authz_db_test} \
         "../privchat-sdk/$release/examples/accounts"
 }
 
@@ -67,14 +67,21 @@ build_and_keep() (
             done
             cargo build --locked --release --target-dir "$work" -p privchat \
                 --example capacity_ping --example raft_native_probe
-            cargo build --locked --release --target-dir "$work" -p privchat --test resumable_upload_e2e_test
-            local harnesses=()
-            for binary in "$work"/release/deps/resumable_upload_e2e_test-*; do
-                if [[ -f "$binary" && -x "$binary" ]]; then harnesses+=("$binary"); fi
+            cargo build --locked --release --target-dir "$work" -p privchat \
+                --test resumable_upload_e2e_test --test attachment_authz_db_test
+            local harnesses=() test_name artifact
+            for test_name in resumable_upload_e2e_test attachment_authz_db_test; do
+                harnesses=()
+                for binary in "$work"/release/deps/"$test_name"-*; do
+                    if [[ -f "$binary" && -x "$binary" ]]; then harnesses+=("$binary"); fi
+                done
+                [[ ${#harnesses[@]} == 1 ]] || { echo "expected one $test_name harness" >&2; exit 1; }
+                artifact=$test_name
+                if [[ $test_name == resumable_upload_e2e_test ]]; then artifact=file_listener_test; fi
+                cp "${harnesses[0]}" "$work/release/examples/$artifact"
+                files+=("examples/$artifact")
             done
-            [[ ${#harnesses[@]} == 1 ]] || { echo "expected one File test harness" >&2; exit 1; }
-            cp "${harnesses[0]}" "$work/release/examples/file_listener_test"
-            files+=(examples/capacity_ping examples/raft_native_probe examples/file_listener_test) ;;
+            files+=(examples/capacity_ping examples/raft_native_probe) ;;
         sdk)
             files=(examples/accounts)
             cargo build --locked --release --target-dir "$work" "$@" ;;
@@ -156,6 +163,7 @@ for repo in privchat privchat-sdk msgtrans privchat-protocol; do
     cmp "$dir/$repo.sources" "$dir/$repo.start"
 done
 step file python3 scripts/phase3_file.py "$profile"
+step download python3 scripts/phase3_file.py "$profile" --download
 step frozen python3 scripts/raft_frozen_ingress.py --raft-release
 step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
 step native python3 scripts/raft_native_ingress.py --raft-release

@@ -60,46 +60,7 @@ pub struct FileUrlResponse {
     pub storage_source_id: u32,
 }
 
-/// 一个文件的引用现状：由调用方把 IO 查好再传进来（纯决策，便于单测）。
-///
-/// 三个字段各自回答一个独立问题，**不能互相推导**：
-/// - `has_any_reference`：这个文件有没有被任何消息引用过（含已撤回/已删除的）。
-///   `false` = pending（上传了还没发出去）。
-/// - `requester_is_member_of_a_live_reference`：请求者是不是**某条仍然有效**的引用
-///   消息所在会话的成员。这是放行的正条件。
-/// - `uploader_id` / `requester_id`：pending 阶段唯一的判据。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileAccessFacts {
-    pub requester_id: u64,
-    pub uploader_id: u64,
-    pub has_any_reference: bool,
-    pub requester_is_member_of_a_live_reference: bool,
-}
-
-/// 附件访问授权纯决策（无 IO；MEDIA_REFERENCE_AND_FORWARD_SPEC §4.1）。
-///
-/// ```text
-/// 放行 ⟺ 存在一条引用该文件的消息 M，且
-///          M.deleted = false AND M.revoked = false
-///          AND requester 是 M.channel_id 的成员
-///      或  文件尚未被任何消息引用（pending）AND requester == uploader
-/// ```
-///
-/// 🔴 授权主体是 **requester**，不是 sender。写成 sender 会变成
-/// 「A 发的消息，B 下载时按 A 的权限放行」。
-///
-/// 🔴 uploader 身份**不能**绕过成员校验：文件一旦被消息引用，就只看会话成员关系。
-/// 否则上传者可以下载自己被转发到陌生群里的那份，反过来也给了「先上传再蹭权限」的口子。
-///
-/// 🔴 「有引用但全都失效」≠「没有引用」。前者拒绝（撤回后不该再能下载），
-/// 后者回落 uploader（还没发出去，只有自己能看）。
-pub fn authorize_file_access(facts: FileAccessFacts) -> bool {
-    if facts.has_any_reference {
-        facts.requester_is_member_of_a_live_reference
-    } else {
-        facts.requester_id == facts.uploader_id
-    }
-}
+pub use privchat_logic::file_access::{authorize_file_access, FileAccessFacts};
 
 /// 文件服务（多存储源，按 default_storage_source_id 选择；存储层统一用 OpenDAL Operator）
 pub struct FileService {
@@ -1141,6 +1102,17 @@ impl FileService {
             return Ok(std::path::PathBuf::from("./storage/tmp/uploads"));
         }
         Ok(std::path::Path::new(&src.storage_root).join("tmp/uploads"))
+    }
+
+    /// Resolve the attachment and its authorization before signing a URL.
+    pub async fn download_access(
+        &self, user: u64, file: u64,
+    ) -> anyhow::Result<privchat_internal::file_access::Access> {
+        if let Some(owner) = self.remote_file_issuer() {
+            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+            return owner.download_access(user, file, trace).await;
+        }
+        privchat_logic::file_access::lookup(self.file_upload_repo.pool(), user, file).await
     }
 
     pub async fn get_file_metadata(&self, file_id: u64) -> Result<Option<FileMetadata>> {

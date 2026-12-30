@@ -1025,6 +1025,31 @@ and bound attachment identity. A failed lookup never authorizes creation
 or a local SQL fallback. This path does not change the authorization
 rules for downloading a file.
 
+### Download authorization through Logic
+
+With `remote_grants`, `file/get_url` calls the writer on the authenticated
+issuer link. The `PC/logic/file-download/1` selector and trace ID travel in
+msgtrans metadata. The payload binds the current lease, authenticated user
+and requested file. Grant the publication writer read access to messages,
+message file references, channels, group members and channel participants.
+Update every Logic seed before updating issuers.
+
+Embedded and independent Logic read the upload, attachment object and
+authorization facts in a repeatable-read PostgreSQL transaction. A live
+message reference and current channel membership authorize access.
+Only when no references exist can the legacy message binding apply.
+A missing legacy message, a withdrawn reference or a former group
+membership cannot authorize downloads. Only the uploader may read an
+unbound pending attachment. Decisions use committed PostgreSQL state.
+
+Missing files and denials return no metadata. An unavailable authority
+produces a retryable error without local fallback. Authorized replies
+bind the requester and file ID and omit the uploader IP, business
+binding and site key. The application selects the encryption key and
+builds the URL only after authorization. The Phase 3 download stage
+runs the four database authorization cases against an isolated,
+migrated PostgreSQL instance.
+
 On each application instance keep the default source for embedded uploads
 and add a URL mapping for each private volume. For example,
 

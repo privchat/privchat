@@ -570,6 +570,16 @@ impl PublicationClient {
             key: private_key(&cfg.key)?,
         })
     }
+    pub(crate) async fn download_access(
+        &self,
+        view: &View,
+        q: crate::directory_link::download::Lookup,
+        trace: Uuid,
+    ) -> Result<crate::file_access::Access> {
+        self.call(view, |client, grant| async move {
+            client.download_access(q, grant, trace).await
+        }).await
+    }
     pub(crate) async fn claim_file(
         &self,
         view: &View,
