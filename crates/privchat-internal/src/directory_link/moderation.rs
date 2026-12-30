@@ -34,6 +34,7 @@ pub enum Query<'a> {
     Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
     DirectLookup(i64, i64),
+    AdminRecipients(i64),
     DirectRead(i64, i64, i64),
     Direct(i64, i64, Option<&'a str>, Option<&'a str>),
     Device(i64, i64, Uuid),
@@ -157,6 +158,10 @@ impl<'a> Query<'a> {
                 );
                 b.put_u8(10);
                 b.put_slice(data);
+            }
+            Self::AdminRecipients(id) => {
+                b.put_u8(32);
+                b.put_i64(id);
             }
             Self::DirectLookup(left, right) => {
                 b.put_u8(30);
@@ -356,6 +361,10 @@ impl<'a> Query<'a> {
                 "invalid privacy plan"
             );
             return Ok((token, Self::PrivacyPlan(a, mask, values)));
+        }
+        if kind == 32 {
+            ensure!(a > 0 && r.0.is_empty(), "invalid recipient channel");
+            return Ok((token, Self::AdminRecipients(a)));
         }
         if kind == 21 {
             ensure!(a > 0 && r.0.is_empty(), "invalid privacy subject");
@@ -735,6 +744,9 @@ impl Remote<'_> {
     pub async fn system_sender(&self, request: &[u8]) -> Result<Bytes> {
         self.view.moderation_call(Query::SystemSender(request), self.trace).await
     }
+    pub async fn admin_recipients(&self, id: i64) -> Result<Bytes> {
+        self.view.moderation_call(Query::AdminRecipients(id), self.trace).await
+    }
     pub async fn direct_lookup(&self, left: i64, right: i64) -> Result<Option<i64>> {
         let reply = self.view.moderation_call(Query::DirectLookup(left, right), self.trace).await?;
         decode_direct_lookup(&reply, left, right)
@@ -1026,6 +1038,11 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
     assert!(Query::ChannelIndex(1, -1).encode(t).is_err());
     assert!(Query::Channel(1, Some(0)).encode(t).is_err());
+    let mut recipients = Query::AdminRecipients(17).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&recipients)?.1, Query::AdminRecipients(17)));
+    recipients.push(0);
+    assert!(Query::decode(&recipients).is_err());
+    assert!(Query::AdminRecipients(0).encode(t).is_err());
     let mut lookup = Query::DirectLookup(1, 2).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&lookup)?.1, Query::DirectLookup(1, 2)));
     lookup.push(0);

@@ -201,3 +201,114 @@ pub async fn remote(
     }
     Ok(snapshot)
 }
+
+/// Resolve kind and active recipients from a single PostgreSQL statement snapshot.
+type Recipients = Option<(u8, Vec<u64>)>;
+
+fn checked_recipients(value: Recipients) -> Result<Recipients> {
+    if let Some((kind, ids)) = &value {
+        ensure!(
+            match kind {
+                1 => (1..=2).contains(&ids.len()),
+                2 => ids.len() <= MAX_MEMBERS,
+                _ => false,
+            } && ids.iter().all(|&id| id > 0 && id <= i64::MAX as u64)
+                && ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "invalid admin recipients"
+        );
+    }
+    Ok(value)
+}
+
+pub async fn recipients(pool: &PgPool, id: i64) -> Result<Recipients> {
+    ensure!(id > 0, "invalid channel");
+    let row = sqlx::query_as::<_, (i16, Vec<i64>)>(
+        "SELECT c.channel_type, CASE WHEN c.channel_type=0
+           THEN ARRAY[c.direct_user1_id,c.direct_user2_id]
+           ELSE ARRAY(SELECT m.user_id FROM privchat_group_members m
+                       WHERE m.group_id=c.group_id AND m.left_at IS NULL
+                       ORDER BY m.user_id LIMIT $2) END
+         FROM privchat_channels c WHERE c.channel_id=$1",
+    )
+    .bind(id)
+    .bind(MAX_MEMBERS as i64 + 1)
+    .fetch_optional(pool)
+    .await?;
+    let Some((kind, mut ids)) = row else {
+        return Ok(None);
+    };
+    ensure!(matches!(kind, 0 | 1), "unknown channel type");
+    if kind == 0 {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    checked_recipients(Some((kind as u8 + 1, ids.into_iter().map(|v| v as u64).collect())))
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn serve_recipients(pool: &PgPool, id: i64) -> Result<Vec<u8>> {
+    let mut data = vec![1];
+    codec().serialize_into(&mut data, &(id, recipients(pool, id).await?))?;
+    Ok(data)
+}
+
+#[cfg(feature = "directory-link")]
+pub async fn remote_recipients(
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    id: i64,
+) -> Result<Recipients> {
+    let data = link.admin_recipients(id).await?;
+    ensure!(data.first() == Some(&1), "invalid recipients reply");
+    let (channel, value): (i64, Recipients) = codec().deserialize(&data[1..])?;
+    ensure!(channel == id, "wrong recipient channel");
+    checked_recipients(value)
+}
+
+#[test]
+fn recipient_kind_is_independent_of_group_size() {
+    for kind in [1, 2] {
+        let value = Some((kind, vec![1, 2]));
+        assert_eq!(checked_recipients(value.clone()).unwrap(), value);
+    }
+    for (kind, ids) in [
+        (1, vec![]),
+        (1, vec![1, 2, 3]),
+        (2, vec![1, 1]),
+        (2, vec![0]),
+        (2, vec![u64::MAX]),
+        (2, (1..=MAX_MEMBERS as u64 + 1).collect()),
+        (3, vec![1]),
+    ] {
+        assert!(checked_recipients(Some((kind, ids))).is_err());
+    }
+}
+
+#[tokio::test]
+async fn recipient_kind_and_active_members_in_postgres() -> Result<()> {
+    let Ok(url) = std::env::var("PRIVCHAT_TEST_DATABASE_URL") else {
+        eprintln!("recipient SQL fixture skipped without PRIVCHAT_TEST_DATABASE_URL");
+        return Ok(());
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE privchat_channels(channel_id bigint,channel_type smallint,
+            direct_user1_id bigint,direct_user2_id bigint,group_id bigint);
+         CREATE TEMP TABLE privchat_group_members(group_id bigint,user_id bigint,left_at bigint);
+         INSERT INTO pg_temp.privchat_channels VALUES
+            (1,0,8,2,NULL),(2,0,3,3,NULL),(3,1,NULL,NULL,100),(4,1,NULL,NULL,200);
+         INSERT INTO pg_temp.privchat_group_members VALUES
+            (100,8,NULL),(100,3,123),(100,2,NULL),(200,5,456);",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(recipients(&pool, 1).await?, Some((1, vec![2, 8])));
+    assert_eq!(recipients(&pool, 2).await?, Some((1, vec![3])));
+    assert_eq!(recipients(&pool, 3).await?, Some((2, vec![2, 8])));
+    assert_eq!(recipients(&pool, 4).await?, Some((2, vec![])));
+    assert_eq!(recipients(&pool, 5).await?, None);
+    pool.close().await;
+    Ok(())
+}

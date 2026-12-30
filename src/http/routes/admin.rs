@@ -3163,48 +3163,27 @@ fn parse_content_message_type(s: Option<&str>) -> Result<privchat_protocol::Cont
 /// Direct 频道的权威成员源是 `privchat_channels.direct_user1_id / direct_user2_id`，
 /// 不走 `members` HashMap（历史数据 participants 表可能缺行，SendMessageHandler
 /// 对等路径也是直接读 direct_userX_id，此处对齐）。
-/// Group / Room 才读 participants。
+/// 群聊只投递给仍在群内的成员。
 async fn resolve_channel_type_and_members(
     state: &AdminServerState,
     channel_id: u64,
 ) -> Result<(u8, Vec<u64>)> {
-    use crate::model::channel::ChannelType;
-
-    if let Some(channel) = state.channel_service.get_channel_opt(channel_id).await {
-        let channel_type: u8 = match channel.channel_type {
-            ChannelType::Direct => 1,
-            ChannelType::Group => 2,
-            ChannelType::Room => 2,
+    use privchat_logic::channel::snapshot;
+    let id = i64::try_from(channel_id)
+        .ok().filter(|id| *id > 0)
+        .ok_or_else(|| ServerError::BadRequest("无效的频道 ID".into()))?;
+    crate::regional::barrier().await.map_err(crate::regional::failure)?;
+    let result = if let Some(view) = admin_read_view(state) {
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
         };
-
-        let members = if matches!(channel.channel_type, ChannelType::Direct) {
-            let mut v = Vec::with_capacity(2);
-            if let Some(u) = channel.direct_user1_id {
-                v.push(u);
-            }
-            if let Some(u) = channel.direct_user2_id {
-                if !v.contains(&u) {
-                    v.push(u);
-                }
-            }
-            v
-        } else {
-            channel.get_member_ids()
-        };
-        return Ok((channel_type, members));
-    }
-
-    // 内存里没有，从数据库查询参与者
-    let participants = state
-        .channel_service
-        .get_channel_participants(channel_id)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询频道参与者失败: {}", e)))?;
-
-    let members: Vec<u64> = participants.iter().map(|p| p.user_id).collect();
-    // 无法从参与者列表推断类型，保守按群组处理
-    let channel_type: u8 = if members.len() <= 2 { 1 } else { 2 };
-    Ok((channel_type, members))
+        snapshot::remote_recipients(&remote, id).await
+    } else {
+        snapshot::recipients(state.channel_service.pool(), id).await
+    };
+    result.map_err(|_| ServerError::Database("查询频道收件人失败".into()))?
+        .ok_or_else(|| ServerError::NotFound(format!("频道 {channel_id} 不存在")))
 }
 
 // =====================================================

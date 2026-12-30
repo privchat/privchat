@@ -625,8 +625,9 @@ with ExitStack() as stack:
                        ALTER ROLE admin_reader SET log_statement='all';
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type)
                          ON privchat_users TO admin_reader;
-                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id)
-                         ON privchat_channels TO admin_reader""")
+                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id)
+                         ON privchat_channels TO admin_reader;
+                       GRANT SELECT(group_id,user_id,left_at) ON privchat_group_members TO admin_reader""")
                 logic_env["PRIVCHAT_ADMIN_READ_DATABASE_URL"] = (
                     db["DATABASE_URL"].replace("fixture@", "admin_reader@") + "?application_name=logic-planner")
                 discovery_env["1"]["PRIVCHAT_REMOTE_ADMIN_READS"] = "1"

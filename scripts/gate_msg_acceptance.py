@@ -421,6 +421,14 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False):
     if len(re.findall(prefix + rb"SELECT user_type FROM privchat_users WHERE user_id=\$1[ \t]*$", data)) != 2:
         raise ValueError("missing remote sender checks")
     if revoke:
+        missing = dict(channel_id=2**63 - 1, content=marker)
+        send("", 404, payload=missing)
+        sql("REVOKE SELECT(left_at) ON privchat_group_members FROM admin_reader")
+        try:
+            send("", 500, payload=dict(channel_id=channel, content=marker))
+        finally:
+            sql("GRANT SELECT(left_at) ON privchat_group_members TO admin_reader")
+        send("", 404, payload=missing)
         sql("REVOKE SELECT(user_type) ON privchat_users FROM admin_reader")
         try:
             listing("", 500)

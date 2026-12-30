@@ -226,7 +226,8 @@ impl ModerationService {
         let pool = primary::connect(url, primary::Access::Read, 4).await?;
         for sql in [
             "SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0",
-            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id FROM privchat_channels LIMIT 0",
+            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id FROM privchat_channels LIMIT 0",
+            "SELECT group_id,user_id,left_at FROM privchat_group_members LIMIT 0",
         ] {
             sqlx::query(sql).execute(&pool).await?;
         }
@@ -388,6 +389,11 @@ impl ModerationService {
                 let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
                 crate::identity::system_sender::serve(pool, data).await?
+            }
+            Query::AdminRecipients(id) => {
+                let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
+                crate::channel::snapshot::serve_recipients(pool, id).await?
             }
             Query::DirectLookup(left, right) => {
                 let pool = self.admin_reads.as_ref().or(self.planner.as_ref())

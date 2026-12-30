@@ -15,13 +15,15 @@
 ```sql
 GRANT SELECT(user_id, username, display_name, avatar_url, user_type)
     ON public.privchat_users TO admin_reader;
-GRANT SELECT(channel_id, channel_type, direct_user1_id, direct_user2_id)
+GRANT SELECT(channel_id, channel_type, direct_user1_id, direct_user2_id, group_id)
     ON public.privchat_channels TO admin_reader;
+GRANT SELECT(group_id, user_id, left_at)
+    ON public.privchat_group_members TO admin_reader;
 ```
 
 Logic 启动时检查主库和列权限。这个连接池最多使用 4 个连接，默认事务只读。不要同时配置区域规划连接 `PRIVCHAT_MODERATION_PLAN_DATABASE_URL`。Raft 部署沿用[区域规划配置](REGIONAL_RAFT.md)。
 
-所有 Logic 就绪后，在单 Msg 设置 `PRIVCHAT_REMOTE_ADMIN_READS=1` 并重启。管理端 URL 和 `X-Service-Key` 不变。私聊频道查找、系统发送者列表及非默认发送者类型检查经 msgtrans 调用 Logic。远端失败时请求报错。发送时仍需 Msg 写入事务中的账号行锁和角色复核，保留 Msg 的数据库权限。回退时先关闭 Msg 开关并重启，再撤掉 Logic 的独立连接池。
+所有 Logic 就绪后，在单 Msg 设置 `PRIVCHAT_REMOTE_ADMIN_READS=1` 并重启。管理端 URL 和 `X-Service-Key` 不变。私聊频道查找、系统发送者列表、非默认发送者类型检查和按频道发送时的收件人查询经 msgtrans 调用 Logic。升级前先补齐上述列权限。Logic 在同一条 SQL 中读取频道类型和收件人。私聊使用频道两端的用户 ID，群聊只包含尚未退出的成员。两人群仍按群聊处理。超过 8192 名有效群成员时拒绝本次发送，避免只投递部分成员。远端失败时请求报错。发送时仍需 Msg 写入事务中的账号行锁和角色复核，保留 Msg 的数据库权限。回退时先关闭 Msg 开关并重启，再撤掉 Logic 的独立连接池。
 
 ### 单 Msg 的管理端登录记录查询
 
