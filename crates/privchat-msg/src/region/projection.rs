@@ -50,10 +50,24 @@ use privchat_msg::bootstrap::{prepare, Projector};
 pub(super) async fn start(
     projects: Vec<Projector>,
     url: &str,
+    target: Option<privchat::regional::RemoteProjection>,
 ) -> Result<(ProjectionStore, Workers)> {
+    let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
     let (pool, ready) = prepare::<privchat::regional::ProjectionStartup, storage::Reader>(projects, url).await?;
+    if let Some(remote) = &target {
+        remote.bind(&pool, term).await?;
+    }
     let mut workers = JoinSet::new();
     for worker in ready {
+        if let Some(remote) = &target {
+            let remote = remote.clone();
+            workers.spawn(async move {
+                let group = worker.config().group;
+                worker.run::<BusinessImage>(remote).await;
+                group
+            });
+            continue;
+        }
         let db = pool.clone();
         workers.spawn(async move {
             let group = worker.config().group;

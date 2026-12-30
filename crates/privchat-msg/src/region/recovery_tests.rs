@@ -61,7 +61,7 @@ async fn bind(
             )
         })
         .collect();
-    let (db, workers) = projection::start(projects, url).await?;
+    let (db, workers) = projection::start(projects, url, None).await?;
     Ok((db.into(), workers, receivers))
 }
 

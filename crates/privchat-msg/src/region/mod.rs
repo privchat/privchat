@@ -1642,6 +1642,7 @@ pub async fn run(
     bind: String,
     keys: HashMap<String, String>,
     registration: Option<privchat_internal::directory_agent::View>,
+    projection_peer: Option<privchat::regional::RemoteProjection>,
 ) -> Result<()> {
     let mut c: Config = toml::from_str(&std::fs::read_to_string(file)?)?;
     c.validate(&bind)?;
@@ -1863,6 +1864,7 @@ pub async fn run(
                 .collect();
             let directory = client.clone();
             let registration = registration.clone();
+            let projection_peer = projection_peer.clone();
             let plan = c.dir.join("partition.toml");
             service = Some(tokio::spawn(async move {
                 let url = cfg.database_url.clone();
@@ -1876,7 +1878,7 @@ pub async fn run(
                         Err(e) => return Err(e.into()),
                     }
                 };
-                let (pool, mut workers) = projection::start(projects, &url).await?;
+                let (pool, mut workers) = projection::start(projects, &url, projection_peer).await?;
                 let serve = async move {
                     while let Err(e) = regional::barrier().await {
                         eprintln!("waiting for durable prefix: {e}");

@@ -22,3 +22,6 @@ pub mod route_projection;
 pub mod single_instance_guard;
 pub mod startup;
 pub mod timeline;
+
+#[cfg(feature = "directory-link")]
+pub mod remote_projection;

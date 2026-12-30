@@ -472,6 +472,15 @@ impl Directory {
             Role::Msg => 1,
             _ => anyhow::bail!("invalid reader role"),
         };
+        self.require_grant(who, t, mask).await
+    }
+    #[cfg(feature = "directory-link")]
+    pub(crate) async fn require_projector(&self, who: &Principal, t: Token) -> Result<()> {
+        ensure!(who.role == Role::Msg, "wrong projection role");
+        // Catch-up precedes readiness. Writer ownership is checked separately.
+        self.require_grant(who, t, 0).await
+    }
+    async fn require_grant(&self, who: &Principal, t: Token, mask: i64) -> Result<()> {
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(
           SELECT 1 FROM public.privchat_service_directory d

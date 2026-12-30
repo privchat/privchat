@@ -134,6 +134,7 @@ metrics = "0.22"
 metrics-exporter-prometheus = { version = "0.13", default-features = false, features = ["http-listener"] }
 
 [features]
+projection-link = ["privchat-logic/directory-link"]
 default = []
 redis = []
 

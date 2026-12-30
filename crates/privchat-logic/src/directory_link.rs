@@ -143,6 +143,7 @@ impl ModerationService {
 }
 
 struct Handler {
+    projection: Option<crate::remote_projection::Service>,
     moderation: Option<ModerationService>,
     publication: Option<PublicationService>,
     directory: Directory,
@@ -202,6 +203,44 @@ impl SessionHandler for Handler {
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, packet: Packet, reply: Responder) {
+        if let Some(service) = &self.projection {
+            use privchat_internal::{
+                directory_link::projection::HEADER, ports::FenceLost, trace_header,
+            };
+            let Ok(trace) = trace_header::decode(HEADER, packet.metadata()) else {
+                return;
+            };
+            let Some(who) = self.peers.lock().unwrap().get(&id).cloned() else {
+                return;
+            };
+            let response = match self.permits.try_acquire() {
+                Ok(_permit) => match service.apply(&self.directory, &who, packet.payload()).await {
+                    Ok((index, term)) => {
+                        let mut b = vec![1];
+                        b.extend_from_slice(&index.to_be_bytes());
+                        b.extend_from_slice(&term.to_be_bytes());
+                        b
+                    }
+                    Err(e) => {
+                        tracing::warn!(traceId=%trace.simple(),error=%e,"projection refused");
+                        if e.is::<FenceLost>() {
+                            vec![2]
+                        } else {
+                            vec![0]
+                        }
+                    }
+                },
+                Err(_) => vec![0],
+            };
+            if let Ok(h) = trace_header::encode(HEADER, trace) {
+                let _ = tokio::time::timeout(
+                    DEADLINE,
+                    reply.respond_with_options(response, msgtrans::SendOptions::new().metadata(h)),
+                )
+                .await;
+            }
+            return;
+        }
         use privchat_internal::directory_link::moderation::HEADER as MODERATION;
         use privchat_internal::{directory_link::PUBLICATION, trace_header};
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
@@ -339,6 +378,34 @@ pub async fn listener_with_reads(
     publication: Option<PublicationService>,
     moderation: Option<ModerationService>,
 ) -> Result<TransportServer> {
+    build_listener(
+        directory,
+        addr,
+        cert,
+        key,
+        ca,
+        allowed,
+        max_inflight,
+        publication,
+        moderation,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_listener(
+    directory: Directory,
+    addr: SocketAddr,
+    cert: &str,
+    key: &str,
+    ca: &str,
+    allowed: HashMap<[u8; 32], Principal>,
+    max_inflight: usize,
+    publication: Option<PublicationService>,
+    moderation: Option<ModerationService>,
+    projection: Option<crate::remote_projection::Service>,
+) -> Result<TransportServer> {
     ensure!(
         !allowed.is_empty() && (1..=4096).contains(&max_inflight),
         "invalid directory listener limits"
@@ -351,17 +418,18 @@ pub async fn listener_with_reads(
         .protocol(tcp)
         .limits(
             msgtrans::ServerLimits::new()
-                .max_payload_size(
-                    if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
-                        privchat_internal::directory_link::moderation::MAX_CHANGE + 73
-                    } else {
-                        160
-                    },
-                )
+                .max_payload_size(if projection.is_some() {
+                    privchat_internal::directory_link::projection::MAX
+                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
+                    privchat_internal::directory_link::moderation::MAX_CHANGE + 73
+                } else {
+                    160
+                })
                 .max_metadata_size(64),
         )
         .max_connections(allowed.len().saturating_mul(4).max(16))
         .build(Arc::new(Handler {
+            projection,
             publication,
             moderation,
             directory,

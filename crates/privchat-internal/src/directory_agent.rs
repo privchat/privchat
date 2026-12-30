@@ -72,6 +72,7 @@ struct State {
 
 #[derive(Clone)]
 pub struct View {
+    boot: Uuid,
     moderation: Option<Arc<ModerationLink>>,
     plan_moderation: bool,
     state: Arc<RwLock<State>>,
@@ -97,6 +98,16 @@ impl View {
                 true
             }
         });
+    }
+    pub fn boot_id(&self) -> Uuid {
+        self.boot
+    }
+    pub fn projection_grant(&self) -> Result<Token> {
+        let state = self.state.read().unwrap();
+        ensure!(Instant::now() < state.deadline, "inactive projection lease");
+        let grant = state.grant.context("missing projection lease")?;
+        ensure!(grant.boot == self.boot, "projection boot changed");
+        Ok(grant)
     }
     pub fn locally_ready(&self) -> bool {
         *self.readiness.borrow() && self.live()
@@ -192,7 +203,9 @@ impl Agent {
         };
         let (readiness, ready) = watch::channel(false);
         let (stop, shutdown) = watch::channel(false);
+        let boot = Uuid::new_v4();
         let view = View {
+            boot,
             moderation: None,
             plan_moderation: false,
             state: Arc::new(RwLock::new(State {
@@ -208,7 +221,7 @@ impl Agent {
             view: view.clone(),
             credentials,
             ready,
-            boot: Uuid::new_v4(),
+            boot,
             epoch: None,
             token: None,
             registration: None,

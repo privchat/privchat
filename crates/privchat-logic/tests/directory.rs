@@ -336,16 +336,18 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
  {"role":"gate","node":"gate","address":"127.0.0.1:9211","fingerprint":leaf("gate")?,"capabilities":1},
  {"role":"msg","node":"msg","address":"127.0.0.1:9311","fingerprint":leaf("msg")?,"capabilities":1}]);
     let bind = || std::net::TcpListener::bind("127.0.0.1:0");
-    let sockets = [bind()?, bind()?];
+    let sockets = [bind()?, bind()?, bind()?];
+    let addr = sockets[2].local_addr()?;
     let seeds = vec![sockets[0].local_addr()?, sockets[1].local_addr()?];
     drop(sockets);
     let launch = |i: usize| -> Result<Server> {
-        let cfg = json!({"cluster":cluster,"bind":seeds[i],"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":peers,"max_inflight":32});
+        let cfg = json!({"projection_bind":(moderation && i==0).then_some(addr),"cluster":cluster,"bind":seeds[i],"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":peers,"max_inflight":32});
         let file = path(&format!("logic{i}.json"));
         fs::write(&file, serde_json::to_vec(&cfg)?)?;
         Ok(Server(
             Command::new(env!("CARGO_BIN_EXE_privchat-logic"))
                 .env("DATABASE_URL", &db)
+                .env("PRIVCHAT_PROJECTION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)
                 .env_remove("PRIVCHAT_PUBLICATION_DATABASE_URL")
@@ -380,15 +382,6 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
         let mut lease = msg.view();
         lease.enable_moderation_plans(&settings("msg"))?;
-        lease.set_ready(true);
-        wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
-        let trace = Uuid::new_v4();
-        let remote = Remote {
-            view: &lease,
-            trace,
-        };
-        use privchat_internal::moderation::Action;
-        use privchat_logic::membership::Membership;
         let g = (Uuid::new_v4().as_u128() % 1_000_000_000_000) as i64 + 100;
         let (owner, member) = (g + 1, g + 2);
         for user in [owner, member] {
@@ -409,6 +402,117 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .bind(member)
         .execute(&pool)
         .await?;
+        // A separate listener admits a leased Msg before it becomes routable.
+        wait(|| lease.live()).await?;
+        assert!(!lease.locally_ready());
+        {
+            use privchat_internal::ports::{
+                FenceLost, ProjectionBatch, ProjectionSource, ProjectionTarget, RouteWrite,
+            };
+            use privchat_logic::{
+                batch::ProjectionStore, image::Image, remote_projection::Remote as Projector,
+            };
+            struct Source(bool, i64, i64);
+            impl ProjectionSource for Source {
+                type Image = Image;
+                async fn read_prefix(
+                    &mut self,
+                    pos: (u64, i64),
+                ) -> Result<Option<ProjectionBatch<Image>>> {
+                    match pos {
+                        (0, 0) => Ok(Some(ProjectionBatch {
+                            entries: vec![(
+                                vec![],
+                                Image::Mute {
+                                    channel: self.1,
+                                    user: self.2,
+                                    until: Some(123),
+                                    ts: 100,
+                                },
+                            )],
+                            last_term: 3,
+                        })),
+                        (1, 3) => Ok(None),
+                        _ => anyhow::bail!("unexpected projection cursor"),
+                    }
+                }
+                fn route(&self, _: &[u8], _: &Image) -> Result<RouteWrite> {
+                    Ok(RouteWrite::None)
+                }
+                fn attempting(&mut self, next: (u64, i64)) -> Result<()> {
+                    assert_eq!(next, (1, 3));
+                    self.0 = true;
+                    Ok(())
+                }
+            }
+            sqlx::raw_sql("CREATE TABLE privchat_raft_cursor(slot smallint PRIMARY KEY,identity text NOT NULL,term bigint NOT NULL,persisted bigint NOT NULL,persisted_term bigint NOT NULL);
+                INSERT INTO privchat_raft_cursor VALUES (1,'a',7,0,0)").execute(&pool).await?;
+            let store = ProjectionStore::from(pool.clone());
+            let remote = Projector::new(lease.clone(), &settings("msg"), vec![addr])?;
+            remote.bind(&store, 7).await?;
+            assert!(store
+                .bind_projector(7, Uuid::new_v4(), &cluster, "msg")
+                .await
+                .is_err());
+            let mut source = Source(false, g, member);
+            let timeout = Duration::from_secs(5);
+            assert_eq!(
+                remote
+                    .project("a".into(), 0, 7, timeout, &mut source)
+                    .await?,
+                1
+            );
+            assert!(source.0);
+            let until: Option<i64> = sqlx::query_scalar(
+                "SELECT mute_until FROM privchat_group_members WHERE group_id=$1 AND user_id=$2",
+            )
+            .bind(g)
+            .bind(member)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(until, Some(123));
+            sqlx::query("UPDATE privchat_group_members SET mute_until=NULL WHERE group_id=$1 AND user_id=$2").bind(g).bind(member).execute(&pool).await?;
+            source.0 = false;
+            // A failed first seed must rotate without retrying the write.
+            let closed = bind()?.local_addr()?;
+            let rotating = Projector::new(lease.clone(), &settings("msg"), vec![closed, addr])?;
+            assert!(rotating
+                .project("a".into(), 0, 7, timeout, &mut source)
+                .await
+                .is_err());
+            assert!(!source.0);
+            assert_eq!(
+                rotating
+                    .project("a".into(), 0, 7, timeout, &mut source)
+                    .await?,
+                1
+            );
+            assert!(!source.0);
+            sqlx::query("UPDATE privchat_raft_cursor SET term=8")
+                .execute(&pool)
+                .await?;
+            assert!(
+                matches!(remote.project("a".into(),0,7,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
+            );
+            store
+                .bind_projector(8, Uuid::new_v4(), &cluster, "msg")
+                .await?;
+            assert!(
+                matches!(remote.project("a".into(),0,8,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
+            );
+            sqlx::raw_sql("DROP TABLE privchat_raft_projector,privchat_raft_cursor")
+                .execute(&pool)
+                .await?;
+        }
+        lease.set_ready(true);
+        wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
+        let trace = Uuid::new_v4();
+        let remote = Remote {
+            view: &lease,
+            trace,
+        };
+        use privchat_internal::moderation::Action;
+        use privchat_logic::membership::Membership;
         let until = chrono::Utc::now().timestamp_millis() + 60000;
         let action = Action::Member {
             operator: owner,

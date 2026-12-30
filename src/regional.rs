@@ -28,6 +28,8 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 pub use privchat_logic::batch::ProjectionStore;
+#[cfg(feature = "projection-link")]
+pub use privchat_logic::remote_projection::Remote as RemoteProjection;
 
 pub use privchat_logic::image::{Event, Image};
 

@@ -1020,6 +1020,43 @@ and epoch. A failed suffix rolls back prior changes and the cursor.
 After a lost reply the sender must probe and compare with its local WAL
 before resuming. Replaying a stale batch cannot count as a receipt.
 
-This adapter is in-process. Network projection writes and writer
-handoff to independent Logic instances remain Phase 3 work. The running
-projector still uses the embedded transaction path.
+## Opt-in remote projection for one Region
+
+The default Msg projector remains embedded. For an isolated rollout,
+use the existing four service binaries and the following settings.
+
+1. Start Logic with `--reads --config-file PATH`. Configure a separate
+   private `"projection_bind": "127.0.0.1:9411"` in the Logic JSON
+   (replace loopback for a private network). Set
+   `PRIVCHAT_PROJECTION_DATABASE_URL` to the same writable PostgreSQL
+   database used by Msg. Keep the usual directory and read credentials.
+   Only allowlisted Msg certificates can use the projection listener.
+2. Configure the existing `PRIVCHAT_DIRECTORY_CLIENT` on every Msg voter.
+   Set `PRIVCHAT_PROJECTION_SEEDS='["127.0.0.1:9411"]'` to the private
+   projection addresses. Use the same TLS name and CA as the directory.
+   Configure only endpoints for this cluster and its database.
+3. After fencing all cursor rows, the coordinator binds each slot term
+   to its directory cluster, voter name and process boot UUID in
+   `privchat_raft_projector`. Startup needs permission to create this
+   table and update the bindings. Logic needs SELECT on it plus the
+   existing projection DML privileges. A valid lease with readiness
+   zero permits catch-up before the coordinator serves Gate traffic.
+4. Check the new term and persisted prefix in PostgreSQL before
+   admission. Do not use a directory lease alone as proof of ownership.
+   To roll back, stop the remote writers, unset the seed list on all
+   voters and restart with a fresh coordinator term. A network failure
+   never switches the worker to the embedded writer automatically.
+
+The dedicated msgtrans listener uses mTLS and the metadata selector
+`PC/logic/projection/1`. A probe and its write share a trace ID in
+metadata. The binary request carries a lease, identity, slot index,
+writer term and up to 32 routed WAL images in the existing archived
+format. Requests are capped at 5 MiB. A successful reply returns the
+exact persisted index and log term. A lost receipt requires a new probe
+and Msg WAL verification. A stale fence stops the projection worker.
+A failed transport attempt rotates to the next seed on retry.
+
+This moves steady-state batch writes to Logic. Msg still uses embedded
+startup fencing, sequence repair, route reads and other SQL paths.
+The extra probe and write round trips need separate capacity and fault
+testing before enabling this option by default.

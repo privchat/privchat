@@ -647,3 +647,4 @@ fn publication_frame_has_no_optional_identity_fields() {
     assert!(q.encode(token).is_err());
 }
 pub mod moderation;
+pub mod projection;

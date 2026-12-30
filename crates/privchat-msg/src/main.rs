@@ -44,6 +44,12 @@ async fn main() -> Result<()> {
         !moderation || (raft && settings.is_some()),
         "remote moderation requires registered Raft Msg"
     );
+    let projection_seeds = std::env::var_os("PRIVCHAT_PROJECTION_SEEDS");
+    ensure!(
+        projection_seeds.is_none() || (raft && settings.is_some()),
+        "remote projection requires registered Raft Msg"
+    );
+    let mut projection = None;
     let mut directory = None;
     let agent = settings
         .map(|settings| -> Result<_> {
@@ -63,12 +69,23 @@ async fn main() -> Result<()> {
             } else if moderation {
                 view.enable_moderation(&settings)?;
             }
+            if let Some(raw) = projection_seeds {
+                let seeds = serde_json::from_str(
+                    &raw.into_string()
+                        .map_err(|_| anyhow::anyhow!("invalid projection seeds"))?,
+                )?;
+                projection = Some(privchat::regional::RemoteProjection::new(
+                    view.clone(),
+                    &settings,
+                    seeds,
+                )?);
+            }
             directory = Some(view);
             Ok(agent)
         })
         .transpose()?;
     let result = if let Some(file) = file {
-        region::run(file, cfg, bind, gates, directory).await
+        region::run(file, cfg, bind, gates, directory, projection).await
     } else {
         ChatServer::new(cfg)
             .await?
@@ -105,6 +122,7 @@ async fn partition_fixture_node() -> Result<()> {
         config,
         std::env::var("PRIVCHAT_MSG_BIND")?,
         serde_json::from_str(&std::env::var("PRIVCHAT_GATE_KEYS")?)?,
+        None,
         None,
     )
     .await

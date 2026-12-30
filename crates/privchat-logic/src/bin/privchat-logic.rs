@@ -3,7 +3,7 @@ use anyhow::{ensure, Result};
 use privchat_internal::{directory::Role, directory_agent::private_key};
 use privchat_logic::{
     directory::{Directory, Principal},
-    directory_link::{listener_with_reads, ModerationService, PublicationService},
+    directory_link::{build_listener, ModerationService, PublicationService},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, path::PathBuf};
@@ -13,6 +13,7 @@ use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, path::PathB
 struct Config {
     cluster: String,
     bind: SocketAddr,
+    projection_bind: Option<SocketAddr>,
     ca: PathBuf,
     certificate: PathBuf,
     key: PathBuf,
@@ -94,7 +95,36 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let server = listener_with_reads(
+    let projection = if let Some(addr) = cfg.projection_bind {
+        ensure!(
+            args[0] == "--reads" && addr != cfg.bind,
+            "projection requires --reads and a separate bind"
+        );
+        let mut voters = allowed.clone();
+        voters.retain(|_, p| p.role == Role::Msg);
+        let service = privchat_logic::remote_projection::Service::connect(&std::env::var(
+            "PRIVCHAT_PROJECTION_DATABASE_URL",
+        )?)
+        .await?;
+        Some(
+            build_listener(
+                dir.clone(),
+                addr,
+                &read_to_string(&cfg.certificate)?,
+                &private_key(&cfg.key)?,
+                &read_to_string(&cfg.ca)?,
+                voters,
+                cfg.max_inflight.min(16),
+                None,
+                None,
+                Some(service),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let server = build_listener(
         dir,
         cfg.bind,
         &read_to_string(cfg.certificate)?,
@@ -104,6 +134,7 @@ async fn main() -> Result<()> {
         cfg.max_inflight,
         publication,
         moderation,
+        None,
     )
     .await?;
     #[cfg(unix)]
@@ -114,6 +145,16 @@ async fn main() -> Result<()> {
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     };
-    tokio::select! { result=server.serve()=>{result?;},_=stop=>{ server.shutdown().await; } }
+    let project = async {
+        match &projection {
+            Some(p) => p.serve().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        result=server.serve()=>result?,
+        result=project=>result?,
+        _=stop=>{ if let Some(p)=&projection {p.shutdown().await;} server.shutdown().await; }
+    }
     Ok(())
 }

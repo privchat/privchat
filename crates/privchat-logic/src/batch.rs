@@ -16,7 +16,7 @@ pub trait PersistImage: Send {
 }
 
 #[derive(Clone)]
-pub struct ProjectionStore(PgPool);
+pub struct ProjectionStore(pub(crate) PgPool);
 
 impl From<PgPool> for ProjectionStore {
     fn from(pool: PgPool) -> Self {
