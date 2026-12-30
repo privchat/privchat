@@ -31,8 +31,14 @@ def actor_sample(path, offset=0):
                            block, re.MULTILINE)
         batches = [int(n) for n in re.findall(rb"^timeline_batch ([2-9]|1[0-6])$", block, re.MULTILINE)]
         receipts = [int(n) for n in re.findall(rb"^receipt_batch ([2-9]|1[0-6])$", block, re.MULTILINE)]
+        mixed = [(int(a), int(b)) for a, b in re.findall(
+            rb"^timeline_receipt_batch ([1-9]|1[0-5]) ([1-9]|1[0-5])$", block, re.MULTILINE)
+                 if int(a) + int(b) <= 16]
         end=f.tell()
     timings={}
+    if mixed:
+        timings["mixed_batches"] = {"transactions":len(mixed), "messages":sum(a for a,b in mixed),
+                                    "receipts":sum(b for a,b in mixed), "max_rows":max(a+b for a,b in mixed)}
     if receipts:
         timings["receipt_batches"]={"transactions":len(receipts),"rows":sum(receipts),"max_rows":max(receipts)}
     if batches:
@@ -59,6 +65,9 @@ def actor_sample(path, offset=0):
 
 def report_actor(worker,actor):
     for label,timing in sorted(actor.items()):
+        if label=="mixed_batches":
+            print("burst mixed batches",worker,timing,flush=True)
+            continue
         if label=="receipt_batches":
             print("burst receipt batches",worker,timing,flush=True)
             continue

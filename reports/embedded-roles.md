@@ -1620,3 +1620,22 @@ lookups. All missed the 12-second gate. The SDK recorded queue waits
 during both timeline application and delivery processing. These local
 measurements include other host load. No production capacity or
 24-hour stability claim follows from them.
+
+### SDK receipt coalescing under remote projection
+
+The same diagnostic server binaries as the previous run (fe7ea20)
+used SDK a237044. Text pushes can share one local transaction with a
+trailing run of same-channel delivery receipts. The existing 16-frame
+and 256 KiB bounds still apply. Counters exclude mixed transactions
+from the separate text and receipt totals. This changes no server
+storage, acknowledgement or durability requirement.
+
+Leader replacement 1 → 3 recovered in 21.432 s with matching applied
+prefixes [33, 15] on three voters. All six bursts verified durable
+projection of 400 messages each. SDK samples recorded 108 mixed
+transactions covering 656 texts and 367 receipts. **Five of six runs
+passed.** The final four-group burst reached P99 943.685 ms. Workers
+1–3 needed 17.267, 16.749 and 17.439 seconds, missing the 12 s gate.
+The one-minute host load was 16.23 and another Release build overlapped
+this run. Voter 1 averaged 19.840 ms per journal flush. The measurements
+cannot isolate the effect of the SDK change or establish capacity.

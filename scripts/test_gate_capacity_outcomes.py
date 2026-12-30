@@ -360,8 +360,11 @@ class CapacityOutcomes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory)/"sdk.log"
             log.write_text("receipt_batch 1\nreceipt_batch 4\nreceipt_batch 17\ntimeline_batch 16\ntimeline_batch 2\ntimeline_batch 1\n"
+                           "timeline_receipt_batch 1 1\ntimeline_receipt_batch 15 1\ntimeline_receipt_batch 2 15\n"
+                           "timeline_receipt_batch 0 1\ntimeline_receipt_batch 2 1 extra\n"
                            "timeline_batch 17\ntimeline_batch 3 extra\n")
             samples, offset = actor_sample(log)
+            self.assertEqual(samples["mixed_batches"], {"transactions":2,"messages":16,"receipts":2,"max_rows":16})
             self.assertEqual(samples["receipt_batches"], {"transactions":1,"rows":4,"max_rows":4})
             self.assertEqual(samples["timeline_batches"], {
                 "transactions": 2, "rows": 18, "max_rows": 16,
@@ -372,6 +375,7 @@ class CapacityOutcomes(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 report_actor("worker",actor_sample(log)[0])
             self.assertIn("burst actor worker head_actor",output.getvalue())
+            self.assertIn("burst mixed batches worker",output.getvalue())
             self.assertIn("burst batches worker",output.getvalue())
             offset=log.stat().st_size
             self.assertEqual(actor_sample(log,offset)[0],{})
