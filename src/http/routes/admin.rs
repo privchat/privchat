@@ -1400,7 +1400,7 @@ async fn get_login_log(
         .login_log_repository
         .get_by_id(log_id)
         .await
-        .map_err(|e| ServerError::Database(format!("查询登录日志详情失败: {}", e)))?
+        .map_err(|_| ServerError::Database("查询登录日志详情失败".into()))?
         .ok_or_else(|| ServerError::NotFound(format!("登录日志 {} 不存在", log_id)))?;
 
     Ok(ApiEnvelope::ok(json!({

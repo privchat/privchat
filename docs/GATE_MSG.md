@@ -8,6 +8,12 @@
 
 单 Msg 仍在本地处理投影和审核。只有已注册的 Raft Msg 可以配置 `PRIVCHAT_PROJECTION_SEEDS` 启用远程投影，或设置 `PRIVCHAT_REMOTE_MODERATION=1` 或 `plan` 启用远程审核。即使两项均启用，Msg 仍需要 PostgreSQL 连接和写入者锁。请保留 Msg 的数据库配置。
 
+### 单 Msg 的管理端登录记录查询
+
+已注册的单 Msg 可选用独立 Logic 查询登录日志列表、总数和详情。先在所有 Logic 节点使用 `--reads`，配置 `PRIVCHAT_MODERATION_DATABASE_URL`，并将 `PRIVCHAT_LOGIN_HISTORY_DATABASE_URL` 指向同一 PostgreSQL 主库。为后一个连接单独分配只需读取 `privchat_login_logs` 的账号。多 File 部署需保留原有的发布服务环境变量。
+
+再在 Msg 设置 `PRIVCHAT_REMOTE_LOGIN_HISTORY=1` 并重启。管理 API 的地址和服务密钥不变。Logic 读取失败会返回错误，关闭该开关并重启可恢复本地查询。登录写入和通知回执仍由内嵌 Logic 处理。Raft 部署沿用 `PRIVCHAT_REMOTE_MODERATION=plan`，不设置上述两个登录记录专用变量。
+
 ## 构建
 
 从同级目录检出 privchat、privchat-protocol 和 msgtrans。必须使用包含 ConnectionInfo 来源信息、before_tls 和 on_upgrade 的配套 msgtrans 代码。Cargo.toml 使用相邻源码路径。业务协议依赖 flatc 25.12.19。Raft 直接编译仓库内的 Rust 类型。以下命令在 privchat 目录执行。

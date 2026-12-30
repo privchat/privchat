@@ -133,6 +133,7 @@ impl PublicationService {
 mod admission;
 
 pub struct ModerationService {
+    history: Option<sqlx::PgPool>,
     planner: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
     admission: admission::Admission,
@@ -151,12 +152,31 @@ impl ModerationService {
             sqlx::query(sql).execute(&pool).await?;
         }
         Ok(Self {
+            history: None,
             planner: None,
             pool,
             admission: admission::Admission::new(),
         })
     }
+    pub async fn with_history(mut self, url: &str) -> Result<Self> {
+        ensure!(self.planner.is_none(), "login history already uses the planner");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(|conn, _| Box::pin(async move {
+                sqlx::query("SET default_transaction_read_only = on").execute(conn).await?;
+                Ok(())
+            }))
+            .connect(url).await?;
+        let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
+            .fetch_one(&pool).await?;
+        ensure!(primary, "login history requires the primary");
+        sqlx::query("SELECT * FROM privchat_login_logs LIMIT 0").execute(&pool).await?;
+        self.history = Some(pool);
+        Ok(self)
+    }
+
     pub async fn with_planner(mut self, url: &str) -> Result<Self> {
+        ensure!(self.history.is_none(), "planner includes login history");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(url)
@@ -346,7 +366,8 @@ impl ModerationService {
                 reply
             }
             Query::LoginHistory(data) => {
-                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("audit lookup disabled"))?;
+                let pool = self.history.as_ref().or(self.planner.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("audit lookup disabled"))?;
                 crate::identity::login::history::serve(pool, data).await?
             }
             Query::LoginPlan(data) => {
@@ -771,10 +792,15 @@ pub async fn build_listener(
                 } else if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
-                    if publication.as_ref().is_some_and(|p| p.writer.is_some()) {
+                    let base = if publication.as_ref().is_some_and(|p| p.writer.is_some()) {
                         privchat_internal::directory_link::publish::LIMIT
                     } else {
                         160
+                    };
+                    if moderation.as_ref().is_some_and(|m| m.history.is_some()) {
+                        base.max(1024 + 73)
+                    } else {
+                        base
                     }
                 })
                 .max_metadata_size(64),

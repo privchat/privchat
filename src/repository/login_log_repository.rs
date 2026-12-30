@@ -30,6 +30,7 @@ pub use privchat_logic::identity::login::history::LoginLogQuery;
 /// 登录日志仓库
 pub struct LoginLogRepository {
     db_pool: Arc<PgPool>,
+    pub(crate) history_view: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     pub(crate) planner: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     /// token_jti → (user_id, device_id) 的本地缓存（L1-only，TTL 30s）
     token_logged_cache: Cache<String, (i64, uuid::Uuid)>,
@@ -43,6 +44,7 @@ impl LoginLogRepository {
             .build();
         Self {
             db_pool,
+            history_view: Default::default(),
             planner: Default::default(),
             token_logged_cache,
         }
@@ -117,7 +119,7 @@ impl LoginLogRepository {
     }
 
     async fn history(&self, request: Request) -> Result<Answer> {
-        let Some(view) = self.planner.get() else {
+        let Some(view) = self.history_view.get().or(self.planner.get()) else {
             return request.execute(&self.db_pool).await;
         };
         let remote = privchat_internal::directory_link::moderation::Remote {

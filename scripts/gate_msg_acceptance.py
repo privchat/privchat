@@ -356,6 +356,57 @@ def report_submit_waits(root):
                   "totals",dict(zip(names,total)), flush=True)
 
 
+def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
+    from http.client import HTTPConnection
+    from directory_fixture import verify_history_session
+
+    def get(path, status=200, authenticated=True):
+        headers = {"X-Service-Key": db["SERVICE_MASTER_KEY"]} if authenticated else {}
+        conn = HTTPConnection("127.0.0.1", admin, timeout=10)
+        try:
+            conn.request("GET", "/api/service/login-logs" + path, headers=headers)
+            response = conn.getresponse()
+            if response.status != status:
+                raise ValueError(f"unexpected login history HTTP status {response.status}")
+            result = json.loads(response.read())
+            if (result["code"] == 0) != (status == 200):
+                raise ValueError("invalid login history envelope")
+            return result.get("data")
+        finally:
+            conn.close()
+
+    query = f"?user_id={subject}&page_size=1"
+    get(query, 401, False)
+    offset = pg_log.stat().st_size
+    data = get(query)
+    assert data["page"] == 1 and data["page_size"] == 1 and len(data["logs"]) == 1
+    item = data["logs"][0]
+    assert set(item) == {"log_id", "user_id", "device_id", "device_type", "device_name",
+                         "ip_address", "status", "risk_score", "is_new_device",
+                         "is_new_location", "created_at"}
+    assert item["user_id"] == subject
+    expected = sql(f"""SELECT count(*) OVER (),log_id FROM privchat_login_logs
+                             WHERE user_id={subject} ORDER BY created_at DESC,log_id DESC LIMIT 1""")
+    assert expected == f'{data["total"]}|{item["log_id"]}'
+    path = "/" + str(item["log_id"])
+    get(path, 401, False)
+    detail = get(path)
+    assert detail["token_jti"] and all(detail[k] == v for k, v in item.items())
+    verify_history_session(pg_log, offset)
+    if revoke:
+        sql("REVOKE SELECT ON privchat_login_logs FROM history_reader")
+        try:
+            get(query, 500)
+            get(path, 500)
+        finally:
+            sql("GRANT SELECT ON privchat_login_logs TO history_reader")
+        assert get(query) == data
+        assert get(path) == detail
+    get("/-1", 404)
+    get("?page=0", 400)
+    get("?page=9223372036854775807&page_size=100", 400)
+
+
 class Acceptance:
     def __init__(self, tmp, db, args, sdk, env, children, targets, hits,
                  start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None, replace_logic=None, admin=None):
@@ -446,47 +497,6 @@ class Acceptance:
             raise
         print("two consecutive idle samples on", len(logs), "processes", flush=True)
 
-    def login_history(self, subject, pg_log):
-        from http.client import HTTPConnection
-        from directory_fixture import verify_history_session
-
-        def get(path, status=200, authenticated=True):
-            headers = {"X-Service-Key": self.db["SERVICE_MASTER_KEY"]} if authenticated else {}
-            conn = HTTPConnection("127.0.0.1", self.admin, timeout=10)
-            try:
-                conn.request("GET", "/api/service/login-logs" + path, headers=headers)
-                response = conn.getresponse()
-                if response.status != status:
-                    raise ValueError(f"unexpected login history HTTP status {response.status}")
-                result = json.loads(response.read())
-                if (result["code"] == 0) != (status == 200):
-                    raise ValueError("invalid login history envelope")
-                return result.get("data")
-            finally:
-                conn.close()
-
-        query = f"?user_id={subject}&page_size=1"
-        get(query, 401, False)
-        offset = pg_log.stat().st_size
-        data = get(query)
-        assert data["page"] == 1 and data["page_size"] == 1 and len(data["logs"]) == 1
-        item = data["logs"][0]
-        assert set(item) == {"log_id", "user_id", "device_id", "device_type", "device_name",
-                             "ip_address", "status", "risk_score", "is_new_device",
-                             "is_new_location", "created_at"}
-        assert item["user_id"] == subject
-        expected = self.sql(f"""SELECT count(*) OVER (),log_id FROM privchat_login_logs
-                                 WHERE user_id={subject} ORDER BY created_at DESC,log_id DESC LIMIT 1""")
-        assert expected == f'{data["total"]}|{item["log_id"]}'
-        path = "/" + str(item["log_id"])
-        get(path, 401, False)
-        detail = get(path)
-        assert detail["token_jti"] and all(detail[k] == v for k, v in item.items())
-        verify_history_session(pg_log, offset)
-        get("/-1", 404)
-        get("?page=0", 400)
-        get("?page=9223372036854775807&page_size=100", 400)
-
     def crash(self):
         d = self.tmp
         paused = self.args.raft and self.args.acceptance == "crash"
@@ -546,7 +556,7 @@ class Acceptance:
                 return set(rows.splitlines())
             initial_logins = login_rows()
             print(LOGIN_VERIFIED, flush=True)
-            self.login_history(subject, d/"postgres.log")
+            verify_login_history(self.db, self.admin, self.sql, subject, d/"postgres.log")
             print("remote login history verified", flush=True)
             privacy_sql = f"""SELECT privacy_settings->>'allow_receive_message_from_non_friend'
                               FROM privchat_users WHERE user_id={subject}"""
@@ -674,7 +684,7 @@ class Acceptance:
             if not initial_logins <= login_rows():
                 raise ValueError("login audit changed during failover")
             print("remote login audit preserved", flush=True)
-            self.login_history(subject, planner_log)
+            verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
             print("remote login history recovered", flush=True)
             print("remote privacy recovered", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))

@@ -44,6 +44,17 @@ async fn main() -> Result<()> {
         !moderation || (raft && settings.is_some()),
         "remote moderation requires registered Raft Msg"
     );
+    let history = match std::env::var("PRIVCHAT_REMOTE_LOGIN_HISTORY") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_LOGIN_HISTORY must be 0 or 1"),
+    };
+    ensure!(
+        !history || (!raft && settings.is_some()),
+        "standalone login history requires registered single Msg"
+    );
+    let mut history_view = None;
     let projection_seeds = std::env::var_os("PRIVCHAT_PROJECTION_SEEDS");
     ensure!(
         projection_seeds.is_none() || (raft && settings.is_some()),
@@ -63,6 +74,11 @@ async fn main() -> Result<()> {
                 );
             }
             let agent = Agent::start(settings.clone(), Role::Msg, Some(bind.parse()?))?;
+            if history {
+                let mut reads = agent.view();
+                reads.enable_moderation(&settings)?;
+                history_view = Some(reads);
+            }
             let mut view = agent.view();
             if plans {
                 view.enable_moderation_plans(&settings)?;
@@ -89,6 +105,7 @@ async fn main() -> Result<()> {
     } else {
         ChatServer::new(cfg)
             .await?
+            .with_standalone_login_history(history_view)
             .with_msg_directory(directory)
             .run_msg(bind, gates)
             .await

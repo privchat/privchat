@@ -608,6 +608,23 @@ with ExitStack() as stack:
                                   files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak,
                                   msg_issuer=single_directory)
             logic_env = dict(db)
+            if single_directory:
+                sql("""CREATE ROLE history_reader LOGIN;
+                       ALTER ROLE history_reader SET log_statement='all';
+                       GRANT SELECT ON privchat_login_logs TO history_reader""")
+                logic_env["PRIVCHAT_MODERATION_DATABASE_URL"] = db["DATABASE_URL"]
+                logic_env["PRIVCHAT_LOGIN_HISTORY_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "history_reader@") + "?application_name=logic-planner")
+                discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_HISTORY"] = "1"
+                for mode in ({}, {**discovery_env["1"], "PRIVCHAT_RAFT_CONFIG": "raft.toml"}):
+                    check = subprocess.run(
+                        [binary/"privchat-msg", "--config-file", "config.toml"],
+                        cwd=tmp, env={**env, **db, **mode, "PRIVCHAT_REMOTE_LOGIN_HISTORY": "1",
+                                      "PRIVCHAT_MSG_BIND": f"{host}:{msg}",
+                                      "PRIVCHAT_GATE_KEYS": json.dumps(keys)},
+                        capture_output=True, timeout=10)
+                    if check.returncode != 1 or b"standalone login history requires registered single Msg" not in check.stderr:
+                        raise RuntimeError("invalid standalone history configuration was not rejected")
             if args.remote_projection:
                 if args.acceptance == "burst":
                     logic_env["PRIVCHAT_SUBMIT_TIMING"] = "1"
@@ -629,7 +646,7 @@ with ExitStack() as stack:
                 from directory_fixture import SoakHA
                 ha = SoakHA(sql, direct)
                 logic_env["DATABASE_URL"] = db["DATABASE_URL"] + "?application_name=directory-a"
-            logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else ("--publication" if single_directory else "--directory-only"),
+            logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection or single_directory else "--directory-only",
                                          "--config-file", "logic.json"], logic_env)
             if args.remote_projection:
                 from directory_fixture import ProjectionAudit
@@ -2075,6 +2092,10 @@ with ExitStack() as stack:
             return required <= set(rows.splitlines())
         until(registered, 30)
         print("PASS standalone Msg issuer lease before test issuer startup", flush=True)
+        from gate_msg_acceptance import verify_login_history
+        subject = int(sql("SELECT user_id FROM privchat_login_logs ORDER BY log_id DESC LIMIT 1"))
+        verify_login_history(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
+        print("PASS standalone Logic login history with SELECT-only role", flush=True)
         uploads.issue()
         for part in range(3):
             uploads.advance(part)

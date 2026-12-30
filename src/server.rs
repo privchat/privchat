@@ -345,6 +345,17 @@ impl ChatServer {
         remote.mark_writer(guard,term).await
     }
 
+    /// Use a dedicated read connection without enabling message planning.
+    pub fn with_standalone_login_history(
+        self,
+        directory: Option<privchat_internal::directory_agent::View>,
+    ) -> Self {
+        if let Some(view) = directory {
+            assert!(self.login_log_repository.history_view.set(view).is_ok(), "duplicate login history configuration");
+        }
+        self
+    }
+
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {

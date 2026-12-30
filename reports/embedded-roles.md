@@ -2319,3 +2319,21 @@ The PostgreSQL test in `remote_moderation_checks_claim_role_and_lease` also
 exercises these embedded operations against a separate device. This does
 not move single Msg audit traffic to a separate process. Regional creation
 continues to use the Raft barrier and the existing projection contract.
+
+### Standalone administrative history via registered Logic
+
+On single Msg, enable `PRIVCHAT_REMOTE_LOGIN_HISTORY=1` only after deploying
+all Logic seeds with `--reads`, `PRIVCHAT_MODERATION_DATABASE_URL` and
+`PRIVCHAT_LOGIN_HISTORY_DATABASE_URL`. Use the same primary and database for
+both pools. The latter takes up to four connections, sets read-only transactions
+by default and needs SELECT on `privchat_login_logs`. Keep the publication
+variables when serving File. Do not combine the history URL with the regional
+planner URL. The planner already provides these reads on regional deployments.
+
+The service-key check stays at the admin API. Msg sends operation 27 over
+msgtrans under its current registration. The history view does not enable
+message planning, login writes or projection. The 500 ms RPC budget applies.
+There is no local SQL fallback. To roll back, disable the Msg switch first.
+The standalone release check verifies list, count and detail queries in the
+Logic database session, revokes its SELECT privilege, checks both endpoints
+fail, then restores access and rechecks the responses.
