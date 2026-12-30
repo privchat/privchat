@@ -40,6 +40,7 @@ pub struct LoginLogQuery {
 /// 登录日志仓库
 pub struct LoginLogRepository {
     db_pool: Arc<PgPool>,
+    pub(crate) planner: std::sync::OnceLock<privchat_internal::directory_agent::View>,
     /// token_jti → true 的本地缓存（L1-only，TTL 30s）
     token_logged_cache: Cache<String, bool>,
 }
@@ -52,6 +53,7 @@ impl LoginLogRepository {
             .build();
         Self {
             db_pool,
+            planner: Default::default(),
             token_logged_cache,
         }
     }
@@ -68,7 +70,7 @@ impl LoginLogRepository {
 
     pub(crate) async fn create_once(&self, req: CreateLoginLogRequest) -> Result<(LoginLog, bool)> {
         if crate::regional::enabled() {
-            let result = crate::regional::login::create(&self.db_pool, req).await?;
+            let result = crate::regional::login::create(self, req).await?;
             self.token_logged_cache
                 .insert(result.0.token_jti.clone(), true)
                 .await;
@@ -365,7 +367,7 @@ impl LoginLogRepository {
         sent_at: i64,
     ) -> Result<()> {
         if crate::regional::enabled() {
-            return crate::regional::login::notify(&self.db_pool, log_id, method, sent_at).await;
+            return crate::regional::login::notify(self, log_id, method, sent_at).await;
         }
         sqlx::query!(
             r#"

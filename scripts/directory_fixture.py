@@ -247,6 +247,26 @@ class ProjectionAudit:
         print("remote projection verified", json.dumps([first[:2], second[:2]]), flush=True)
 
 
+LOGIN_VERIFIED = "remote login audit planned and projected"
+
+
+def verify_login_session(log, offset):
+    # Never export token identifiers, addresses or bind parameters.
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    prefix = rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: "
+    for statement in (
+        rb"SELECT \* FROM privchat_login_logs WHERE token_jti=\$1 ORDER BY log_id LIMIT 1[ \t]*$",
+        rb"SELECT nextval\('privchat_login_logs_log_id_seq'\),now_millis\(\),",
+        rb"INSERT INTO privchat_login_logs\s+\(log_id,user_id,device_id,token_jti,",
+    ):
+        match = re.search(prefix + statement, data)
+        if not match:
+            raise ValueError("missing Logic login preparation after handoff")
+        data = data[match.end():]
+
+
 def verify_privacy_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)
@@ -344,10 +364,10 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote Logic replaced and leases renewed", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
-                "remote receipt session verified", "remote privacy recovered", recovery,
+                "remote receipt session verified", "remote login audit preserved", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     if promotion:
@@ -364,6 +384,8 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
         raise ValueError("missing replacement delivery")
+    if lines.count(LOGIN_VERIFIED) != 1 or lines.count("remote login audit preserved") != 1:
+        raise ValueError("invalid login evidence")
     if lines.count(CLAIM_VERIFIED) != 1:
         raise ValueError("invalid claim evidence")
     if lines.count(HEADS_VERIFIED) != 1:
@@ -380,7 +402,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:

@@ -177,6 +177,15 @@ impl ModerationService {
             FROM privchat_message_dedup d LEFT JOIN privchat_messages m ON m.message_id=d.message_id LIMIT 0")
             .execute(&pool)
             .await?;
+        let audit: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege('privchat_login_logs','SELECT')
+                AND has_table_privilege('privchat_login_logs','INSERT')
+                AND has_column_privilege('privchat_login_logs','notification_sent','UPDATE')
+                AND has_column_privilege('privchat_login_logs','notification_method','UPDATE')
+                AND has_column_privilege('privchat_login_logs','notification_sent_at','UPDATE')
+                AND has_sequence_privilege('privchat_login_logs_log_id_seq','USAGE')"
+        ).fetch_one(&pool).await?;
+        ensure!(audit, "missing login audit planner privileges");
         self.planner = Some(pool);
         Ok(self)
     }
@@ -335,6 +344,10 @@ impl ModerationService {
                 let mut reply = vec![1];
                 reply.extend_from_slice(&version.to_be_bytes());
                 reply
+            }
+            Query::LoginPlan(data) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("login planning disabled"))?;
+                crate::identity::login::planning::serve(pool, data).await?
             }
             Query::Approval(data) => {
                 ensure!(self.planner.is_some(), "approval disabled");

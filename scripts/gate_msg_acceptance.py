@@ -467,10 +467,26 @@ class Acceptance:
             return (d/name).exists()
         if self.args.remote_projection:
             until(lambda: marker("notice-message"), 60)
-            from directory_fixture import verify_privacy_session
+            from directory_fixture import verify_privacy_session, verify_login_session, LOGIN_VERIFIED
             verify_privacy_session(d/"postgres.log", privacy_offset)
             subject = int((d/"privacy-applied").read_text())
             assert subject > 0
+            verify_login_session(d/"postgres.log", privacy_offset)
+            def login_rows():
+                # New tokens may be issued on reconnect. Retain every original
+                # record, excluding the three mutable notification columns.
+                unique = self.sql(f"""SELECT count(*) > 0 AND count(*)=count(DISTINCT token_jti)
+                                   FROM privchat_login_logs WHERE user_id={subject}""")
+                if unique != "t":
+                    raise ValueError("missing or duplicated login audit")
+                rows = self.sql(f"""SELECT log_id,md5((to_jsonb(l)-'notification_sent'
+                                    -'notification_method'-'notification_sent_at')::text)
+                                    FROM privchat_login_logs l WHERE user_id={subject}""")
+                if not rows:
+                    raise ValueError("empty login audit")
+                return set(rows.splitlines())
+            initial_logins = login_rows()
+            print(LOGIN_VERIFIED, flush=True)
             privacy_sql = f"""SELECT privacy_settings->>'allow_receive_message_from_non_friend'
                               FROM privchat_users WHERE user_id={subject}"""
             assert self.sql(privacy_sql) == "false"
@@ -594,6 +610,9 @@ class Acceptance:
             print("remote receipt session verified", flush=True)
             assert (d/"privacy-recovered").read_text() == str(subject)
             assert self.sql(privacy_sql) == "false"
+            if not initial_logins <= login_rows():
+                raise ValueError("login audit changed during failover")
+            print("remote login audit preserved", flush=True)
             print("remote privacy recovered", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))
         assert elapsed < 60

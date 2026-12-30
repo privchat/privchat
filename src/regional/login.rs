@@ -2,9 +2,9 @@
 //! identifier is retained. Replaying a notification receipt never sends it.
 use super::*;
 use crate::repository::login_log_repository::{CreateLoginLogRequest, LoginLog};
-use sqlx::PgPool;
+use crate::repository::LoginLogRepository;
 
-use privchat_logic::identity::login as storage;
+use privchat_logic::identity::login::planning::{Reply, Request};
 pub use privchat_logic::identity::login::LoginAudit;
 
 // Token uniqueness and first-device detection span different keys. Serialize
@@ -27,33 +27,66 @@ async fn audit_order<'a>(
     Ok(guards)
 }
 
-pub(crate) async fn create(pool: &PgPool, req: CreateLoginLogRequest) -> Result<(LoginLog, bool)> {
-    let _order = audit_order(&AUDIT, &ORDER).await?;
-    let mut tx = pool.begin().await?;
-    let (row, created) = storage::plan(&mut tx, req).await?;
-    if !created {
-        return Ok((row, false));
-    }
-    let image = Image::LoginAudit(LoginAudit::Created(Box::new(row.clone())));
-    image.persist(&mut tx).await?;
-    tx.rollback().await?;
-    image.submit_projected().await?;
-    Ok((row, true))
+async fn preview(repo: &LoginLogRepository, request: Request) -> Result<Reply> {
+    let Some(view) = repo.planner.get() else {
+        return request.execute(repo.pool()).await;
+    };
+    let remote = privchat_internal::directory_link::moderation::Remote {
+        view,
+        trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+    };
+    let data = request.encode()?;
+    let reply = remote.login_plan(&data).await?;
+    request.decode_reply(&reply)
 }
-pub(crate) async fn notify(pool: &PgPool, id: i64, method: &str, at: i64) -> Result<()> {
+
+pub(crate) async fn create(
+    repo: &LoginLogRepository,
+    req: CreateLoginLogRequest,
+) -> Result<(LoginLog, bool)> {
     let _order = audit_order(&AUDIT, &ORDER).await?;
-    let mut tx = pool.begin().await?;
-    let row = storage::lock(&mut tx, id).await?;
-    let image = Image::LoginAudit(LoginAudit::Notified {
-        user: row.user_id,
+    let Reply::Login { row, created } = preview(repo, Request::Create(Box::new(req))).await? else {
+        anyhow::bail!("unexpected login response")
+    };
+    if created {
+        Image::LoginAudit(LoginAudit::Created(row.clone()))
+            .submit_projected()
+            .await?;
+    }
+    Ok((*row, created))
+}
+
+pub(crate) async fn notify(
+    repo: &LoginLogRepository,
+    id: i64,
+    method: &str,
+    at: i64,
+) -> Result<()> {
+    let _order = audit_order(&AUDIT, &ORDER).await?;
+    let query = Request::Notify {
         id,
         method: method.into(),
         at,
-    });
-    image.persist(&mut tx).await?;
-    tx.rollback().await?;
-    if !row.notification_sent {
-        image.submit_projected().await?;
+    };
+    let Reply::Notification {
+        user,
+        id,
+        method,
+        at,
+        submit,
+    } = preview(repo, query).await?
+    else {
+        anyhow::bail!("unexpected notification response")
+    };
+    if submit {
+        Image::LoginAudit(LoginAudit::Notified {
+            user,
+            id,
+            method,
+            at,
+        })
+        .submit_projected()
+        .await?;
     }
     Ok(())
 }

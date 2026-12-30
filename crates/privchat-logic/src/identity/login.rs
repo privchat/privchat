@@ -2,8 +2,9 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+pub mod planning;
 /// 登录日志记录
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
 pub struct LoginLog {
     pub log_id: i64,
     pub user_id: i64,
@@ -33,6 +34,7 @@ pub struct LoginLog {
     // 安全信息
     pub status: i16, // 0: Success, 1: Suspicious, 2: Blocked
     pub risk_score: i16,
+    #[serde(with = "planning::optional_json", default)]
     pub risk_factors: Option<serde_json::Value>, // JSONB
     pub is_new_device: bool,
     pub is_new_location: bool,
@@ -43,6 +45,7 @@ pub struct LoginLog {
     pub notification_sent_at: Option<i64>,
 
     // 其他
+    #[serde(with = "planning::optional_json", default)]
     pub metadata: Option<serde_json::Value>, // JSONB
     pub created_at: i64,
 }
@@ -55,7 +58,7 @@ impl LoginLog {
 }
 
 /// 创建登录日志的请求（简化版）
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateLoginLogRequest {
     pub user_id: i64,
     pub device_id: Uuid,
@@ -76,6 +79,7 @@ pub struct CreateLoginLogRequest {
     pub is_new_device: bool,
     pub is_new_location: bool,
     pub risk_factors: Option<Vec<String>>,
+    #[serde(with = "planning::optional_json", default)]
     pub metadata: Option<serde_json::Value>,
 }
 
@@ -195,7 +199,11 @@ pub async fn plan(
     .bind(req.device_id)
     .fetch_one(&mut **tx)
     .await?;
-    let row = LoginLog {
+    Ok((materialize(req, log_id, now, is_new_device)?, true))
+}
+
+fn materialize(req: CreateLoginLogRequest, log_id: i64, now: i64, is_new_device: bool) -> Result<LoginLog> {
+    Ok(LoginLog {
         log_id,
         user_id: req.user_id,
         device_id: req.device_id,
@@ -222,9 +230,7 @@ pub async fn plan(
         notification_sent_at: None,
         metadata: req.metadata,
         created_at: now,
-    };
-
-    Ok((row, true))
+    })
 }
 pub async fn lock(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<LoginLog> {
     let row = sqlx::query_as::<_, LoginLog>(

@@ -581,6 +581,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &lease,
             trace,
         };
+        let login_request = audit_planning(&pool, &remote, member).await?;
         use privchat_logic::privacy;
         let subject = member as u64;
         let original = privacy::remote(&remote, subject).await?;
@@ -1481,6 +1482,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
+        assert!(wrong.login_plan(&login_request).await.is_err());
         assert!(wrong.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.projected_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.visible_heads(member, &channels).await.is_err());
@@ -1499,6 +1501,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.login_plan(&login_request).await.is_err());
         assert!(remote.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(remote.projected_receipt(member, receipt_device, 1).await.is_err());
         assert!(remote.visible_heads(member, &channels).await.is_err());
@@ -1931,4 +1934,135 @@ async fn check_remote_bootstrap(
     drop(guard);
     sqlx::raw_sql("DROP TABLE privchat_raft_routes,privchat_raft_retired,privchat_raft_projector,privchat_raft_cursor").execute(pool).await?;
     Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn audit_planning(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    user_id: i64,
+) -> Result<Vec<u8>> {
+    use privchat_logic::identity::login::{
+        planning::{Reply, Request},
+        CreateLoginLogRequest, LoginAudit,
+    };
+    let mut req = CreateLoginLogRequest {
+        user_id,
+        device_id: Uuid::new_v4(),
+        token_jti: Uuid::new_v4().to_string(),
+        token_created_at: 11,
+        device_type: "desktop".into(),
+        device_name: None,
+        device_model: None,
+        os_version: None,
+        app_id: "test".into(),
+        app_version: None,
+        ip_address: "::1".into(),
+        user_agent: None,
+        login_method: "test".into(),
+        auth_source: None,
+        status: 0,
+        risk_score: 0,
+        is_new_device: false,
+        is_new_location: true,
+        risk_factors: Some(vec!["new".into()]),
+        metadata: Some(serde_json::json!({"via":"gate"})),
+    };
+    let create = Request::Create(Box::new(req.clone()));
+    let data = create.encode()?;
+    // Missing devices must fail before a Raft proposal can be produced.
+    assert!(remote.login_plan(&data).await.is_err());
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'test')")
+        .bind(req.device_id).bind(user_id).execute(pool).await?;
+    let first = remote.login_plan(&data).await?;
+    let Reply::Login { row, created: true } = create.decode_reply(&first)? else {
+        anyhow::bail!("missing new audit")
+    };
+    assert!(row.is_new_device);
+    let id = row.log_id;
+    let exists = |id| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM privchat_login_logs WHERE log_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(pool)
+    };
+    assert!(!exists(id).await?);
+    let mut tx = pool.begin().await?;
+    LoginAudit::Created(row.clone()).persist(&mut tx).await?;
+    tx.commit().await?;
+    let Reply::Login {
+        row: old,
+        created: false,
+    } = create.decode_reply(&remote.login_plan(&data).await?)?
+    else {
+        anyhow::bail!("audit duplicated")
+    };
+    assert_eq!(old, row);
+    let mut conflict = req.clone();
+    conflict.device_id = Uuid::new_v4();
+    assert!(remote
+        .login_plan(&Request::Create(Box::new(conflict)).encode()?)
+        .await
+        .is_err());
+    req.token_jti = Uuid::new_v4().to_string();
+    let refresh = Request::Create(Box::new(req));
+    let Reply::Login {
+        row: next,
+        created: true,
+    } = refresh.decode_reply(&remote.login_plan(&refresh.encode()?).await?)?
+    else {
+        anyhow::bail!("no new token")
+    };
+    assert!(!next.is_new_device && !exists(next.log_id).await?);
+    let at = row.created_at + 1;
+    let notify = Request::Notify {
+        id,
+        method: "push".into(),
+        at,
+    };
+    let key = notify.encode()?;
+    let Reply::Notification {
+        user,
+        method,
+        submit: true,
+        ..
+    } = notify.decode_reply(&remote.login_plan(&key).await?)?
+    else {
+        anyhow::bail!("no notification")
+    };
+    assert_eq!(user, user_id);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT notification_sent FROM privchat_login_logs WHERE log_id=$1"
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?
+    );
+    let mut tx = pool.begin().await?;
+    LoginAudit::Notified {
+        user,
+        id,
+        method,
+        at,
+    }
+    .persist(&mut tx)
+    .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        notify.decode_reply(&remote.login_plan(&key).await?)?,
+        Reply::Notification { submit: false, .. }
+    ));
+    let conflict = Request::Notify {
+        id,
+        method: "mail".into(),
+        at,
+    };
+    assert!(remote.login_plan(&conflict.encode()?).await.is_err());
+    let mut trailing = data.clone();
+    trailing.push(0);
+    assert!(remote.login_plan(&trailing).await.is_err());
+    assert!(remote.login_plan(&vec![1; 65537]).await.is_err());
+    Ok(data)
 }

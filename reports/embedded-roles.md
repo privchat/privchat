@@ -2228,3 +2228,34 @@ wrong owners, mismatched local IDs, dangling and duplicate messages,
 registry precedence, a Gate caller and a revoked lease. Msg passed 117
 tests with 5 fixture-specific tests skipped. This run did not exercise a
 client upgrade against a live pre-Raft deployment.
+
+### Login audit planning
+
+With regional planning enabled, the coordinator holds the login audit
+mutex and shared business guard across the barrier, Logic preview and
+projected submission. Operation 26 uses the existing authenticated Msg
+link, lease and trace metadata. It carries a token identifier, never the
+bearer token. Requests and replies are bounded at 64 KiB. Variable JSON
+fields are length-delimited in the binary RPC. Their representation in
+the existing JSON projection and Raft log stays unchanged.
+
+Logic checks for a matching token and device, computes first use and
+tests the insert or notification update in a transaction that it rolls
+back. An existing matching receipt skips submission. Conflicting receipts
+are refused. Only the committed projection publishes changes. PostgreSQL
+sequences can advance during preview. See the [regional runbook](../docs/REGIONAL_RAFT.md#登录审计)
+for rollout order and required planner grants.
+
+Local verification used development Msg and Logic plus the existing
+Gate, File and SDK binaries from phase3-20261230212138. The two-group
+lost-ACK test checked the planner statements after Logic replacement and
+compared existing login records after SIGKILL, excluding the mutable
+notification columns. SDK recovery took 17.712 s with PostgreSQL promotion
+and 17.937 s with the same primary. Both retained the original message ID
+and one commit, with identical voter prefixes through [34, 14]. These
+success-path binaries preceded the explicit short-refusal check. The
+updated directory integration test covers that refusal, missing device
+FK, retry, device conflict, refresh and duplicate notification behavior.
+The binary/JSON compatibility test passed, Msg passed 118 tests with five
+fixture-specific skips, and 110 acceptance script tests passed. This
+diagnostic does not establish release capacity or 24-hour stability.

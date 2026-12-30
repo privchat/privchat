@@ -6,6 +6,27 @@ from directory_fixture import NoticeHandoff, ProjectionAudit, verify_projection_
 from unittest.mock import Mock, patch
 
 
+class LoginEvidence(unittest.TestCase):
+    def test_only_post_handoff_planner_statements_in_order(self):
+        from directory_fixture import verify_login_session
+        prefix = b"logic-planner LOG: execute sqlx_s_1: "
+        rows = [prefix + text + b"\n" for text in (
+            b"SELECT * FROM privchat_login_logs WHERE token_jti=$1 ORDER BY log_id LIMIT 1",
+            b"SELECT nextval('privchat_login_logs_log_id_seq'),now_millis(),",
+            b"INSERT INTO privchat_login_logs\n    (log_id,user_id,device_id,token_jti,token_created_at)",
+        )]
+        good = b"".join(rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"pg.log"
+            log.write_bytes(good)
+            verify_login_session(log, 0)
+            for bad in (good.replace(b"logic-planner", b"msg"), b"".join(reversed(rows)),
+                        *[good.replace(row, b"") for row in rows]):
+                log.write_bytes(good + bad)
+                with self.assertRaises(ValueError):
+                    verify_login_session(log, len(good))
+
+
 class SDKUploadEvidence(unittest.TestCase):
     def test_requires_four_independent_logic_queries(self):
         from phase3_upload import verify_issuer_queries
@@ -223,6 +244,7 @@ class ProjectionEvidence(unittest.TestCase):
             "Raft leader 1",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
+            "remote login audit planned and projected",
             "remote privacy plan applied",
             "remote notice held",
             "remote timeline position verified",
@@ -235,6 +257,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote channel heads verified",
             "remote notice delivered by 3",
             "remote receipt session verified",
+            "remote login audit preserved",
             "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",

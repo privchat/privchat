@@ -40,6 +40,7 @@ pub enum Query<'a> {
     Until(i64, i64),
     Plan(i64, i64, Action),
     Membership(i64, i64, &'a [u8]),
+    LoginPlan(&'a [u8]),
     Approval(&'a [u8]),
     Claim(i64, &'a str, u64, bool),
 }
@@ -178,6 +179,11 @@ impl<'a> Query<'a> {
                 b.put_i64(version);
                 b.extend_from_slice(device.as_bytes());
             }
+            Self::LoginPlan(data) => {
+                ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid login plan");
+                b.put_u8(26);
+                b.extend_from_slice(data);
+            }
             Self::Approval(data) => {
                 ensure!(
                     (1..=MAX_CHANGE).contains(&data.len()),
@@ -275,6 +281,10 @@ impl<'a> Query<'a> {
                 "invalid group plan request"
             );
             return Ok((token, Self::CreateGroup(r.0)));
+        }
+        if kind == 26 {
+            ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid login plan");
+            return Ok((token, Self::LoginPlan(r.0)));
         }
         if kind == 5 {
             ensure!(
@@ -691,6 +701,11 @@ impl Remote<'_> {
         let version = i64::from_be_bytes(bytes.try_into()?);
         ensure!(version >= 0, "invalid membership version");
         Ok(version)
+    }
+    pub async fn login_plan(&self, data: &[u8]) -> Result<Bytes> {
+        let response = self.view.moderation_call(Query::LoginPlan(data), self.trace).await?;
+        ensure!((4..=MAX_CHANGE).contains(&response.len()), "login plan refused");
+        Ok(response)
     }
     pub async fn approval(&self, data: &[u8]) -> Result<Bytes> {
         self.view
