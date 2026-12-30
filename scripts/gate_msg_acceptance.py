@@ -746,7 +746,7 @@ class Acceptance:
             if total("flushes"):
                 if total("draining_read_replies") + total("draining_read_probes") > total("overlapping_reads"):
                     raise AssertionError(f"inconsistent read reply counts {sample.name}")
-                samples[sample.name] = (total("flushes"), total("flush_microseconds"), total("parallel_rounds"), total("replayable"), total("overlapping_reads"), total("draining_read_replies"), total("draining_read_probes"), total("overlapping_responses"), total("queued_receipt_merges"), total("reused_views"), total("caught_up_views"), total("mixed_receipts"), total("standalone_receipt_batches"))
+                samples[sample.name] = (total("flushes"), total("flush_microseconds"), total("parallel_rounds"), total("replayable"), total("overlapping_reads"), total("draining_read_replies"), total("draining_read_probes"), total("overlapping_responses"), total("queued_receipt_merges"), total("reused_views"), total("caught_up_views"), total("mixed_receipts"), total("standalone_receipt_batches"), total("paired_dispatches"))
         return samples
 
     def verify_direct_acks(self):
@@ -966,16 +966,16 @@ class Acceptance:
                 phases_after = {}
                 journals = self.journal_samples(phases_after)
                 report_journal_phases(phases_before, phases_after)
-                for name, (flushes, micros, parallel, replayable, overlap, draining, probes, responses, queued_merges, reused, caught_up, mixed, standalone) in journals.items():
+                for name, (flushes, micros, parallel, replayable, overlap, draining, probes, responses, queued_merges, reused, caught_up, mixed, standalone, paired) in journals.items():
                     print("journal", name, "flushes", flushes, "avg_us", micros//flushes,
                           "parallel_group_rounds", parallel, "replayable", replayable, flush=True)
                     if name in before:
-                        count, duration, rounds, prior, prev_overlap, prev_draining, prev_probes, prev_responses, prev_queued_merges, prev_reused, prev_caught_up, prev_mixed, prev_standalone = before[name]
+                        count, duration, rounds, prior, prev_overlap, prev_draining, prev_probes, prev_responses, prev_queued_merges, prev_reused, prev_caught_up, prev_mixed, prev_standalone, prev_paired = before[name]
                         if flushes > count and all(current >= prior_value for current, prior_value in zip(journals[name], before[name])):
                             print("journal sample delta", name, "flushes", flushes-count, "avg_us",
                                   (micros-duration)//(flushes-count),
                                   "parallel_group_rounds", parallel-rounds, "replayable", replayable-prior, "overlapping_reads", overlap-prev_overlap, "draining_read_replies", draining-prev_draining, "draining_read_probes", probes-prev_probes,
-                                  "overlapping_responses", responses-prev_responses, "queued_receipt_merges", queued_merges-prev_queued_merges, "reused_views", reused-prev_reused, "caught_up_views", caught_up-prev_caught_up, "mixed_receipts", mixed-prev_mixed, "standalone_receipt_batches", standalone-prev_standalone, flush=True)
+                                  "overlapping_responses", responses-prev_responses, "queued_receipt_merges", queued_merges-prev_queued_merges, "reused_views", reused-prev_reused, "caught_up_views", caught_up-prev_caught_up, "mixed_receipts", mixed-prev_mixed, "standalone_receipt_batches", standalone-prev_standalone, "paired_dispatches", paired-prev_paired, flush=True)
                 ids = ",".join(str(int(batch[0][0])) for batch in worker_rows)
                 channels = dict(tuple(map(int, row.split("|"))) for row in self.sql(
                     f"SELECT server_msg_id,channel_id FROM privchat_commit_log WHERE server_msg_id IN ({ids})"

@@ -317,13 +317,14 @@ class CapacityOutcomes(unittest.TestCase):
                     f'privchat_raft_journal_queued_receipt_merges_total{{group="0"}} {voter}\n'
                     f'privchat_raft_journal_reused_views_total{{group="0"}} {voter+1}\n'
                     f'privchat_raft_journal_caught_up_views_total{{group="0"}} {voter}\n'
+                    f'privchat_raft_journal_paired_dispatches_total{{group="1"}} {voter+3}\n'
                     f'privchat_raft_journal_mixed_receipts_total{{group="0"}} {voter}\n'
                     'privchat_raft_journal_mixed_receipts_total{group="1"} 7\n'
                     'privchat_raft_journal_standalone_receipt_batches_total{group="1"} 3\n'
                 )
             samples = Acceptance.journal_samples(fixture)
-            self.assertEqual(samples["1.prom"][-5:], (1, 2, 1, 8, 3))
-            self.assertEqual(samples["2.prom"][-5:], (2, 3, 2, 9, 3))
+            self.assertEqual(samples["1.prom"][-6:], (1, 2, 1, 8, 3, 4))
+            self.assertEqual(samples["2.prom"][-6:], (2, 3, 2, 9, 3, 5))
 
     def test_submit_diagnostics_ignore_other_logs_and_preserve_slowest_request(self):
         with tempfile.TemporaryDirectory() as directory:

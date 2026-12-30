@@ -121,6 +121,7 @@ struct Batches {
     shared: [Option<tokio::time::Instant>; 16],
     receipts: [Option<tokio::time::Instant>; 16],
     foreground: u16,
+    paired_dispatch: Option<usize>,
     cadence: [Option<(tokio::time::Instant, Duration)>; 16],
 }
 impl Batches {
@@ -131,6 +132,7 @@ impl Batches {
             shared: [None; 16],
             receipts: [None; 16],
             foreground: 0,
+            paired_dispatch: None,
             cadence: [None; 16],
         }
     }
@@ -165,8 +167,21 @@ impl Batches {
                 let busy = self.shared[group].is_some_and(|at| {
                     now.saturating_duration_since(at) < Duration::from_millis(500)
                 });
+                // A sequential sender has already found a delivery to share
+                // this append. Drain commands already queued, but don't sleep
+                // for another foreground partner unless this group recently
+                // had competing writers. Cold groups keep their first window.
+                let paired = self.receipts[group].is_some()
+                    && self.cadence[group].is_some_and(|(last, _)| {
+                        now.saturating_duration_since(last) < Duration::from_millis(500)
+                    });
                 let window = if busy {
                     flush_us.clamp(5000, 16000)
+                } else if paired {
+                    if now < self.deadline && cutoff(Duration::from_millis(5)) > now {
+                        self.paired_dispatch = Some(group);
+                    }
+                    0
                 } else {
                     5000
                 };
@@ -270,6 +285,7 @@ impl Batches {
     }
     fn take(&mut self) -> BTreeMap<usize, Vec<Call>> {
         let mut batches = BTreeMap::new();
+        self.paired_dispatch = None;
         let mut ready = std::mem::take(&mut self.foreground);
         for (g, limit) in self.receipts.iter_mut().enumerate() {
             if self.writes.len() == 32
@@ -785,6 +801,7 @@ struct JournalStats {
     replayable: u64,
     flush_micros: u64,
     recent_flush_us: u64,
+    paired_dispatches: u64,
     mixed_receipts: u64,
     standalone_receipt_batches: u64,
     queued_receipt_merges: u64,
@@ -1950,6 +1967,10 @@ pub async fn run(
             // by the remaining slots. Read traffic cannot extend the deadline.
             if batches.writes.len() < 32 && !commands.is_empty() {
                 batches.admit_ready(None, &mut commands, now, &mut nodes, &client)?;
+            }
+            if let Some(group) = batches.paired_dispatch {
+                let count = &mut nodes[group].journal.paired_dispatches;
+                *count = count.saturating_add(1);
             }
             for (g, batch) in batches.take() {
                 let deliveries = batch
@@ -4440,11 +4461,69 @@ fn adaptive_receipt_wait_is_local_capped_and_expires() {
     b.push(0, receipt(0), at(220), 0);
     assert_eq!(b.deadline, at(390));
     b.push(0, write(), at(230), 0);
-    assert_eq!(b.deadline, at(235));
+    assert_eq!(b.deadline, at(230));
     assert_eq!(b.take()[&0].len(), 3);
     b.push(0, receipt(0), at(250), 0);
     assert_eq!(b.deadline, at(430));
     b.take();
     b.push(0, receipt(0), at(730), 0);
     assert_eq!(b.deadline, at(790));
+}
+
+#[test]
+fn paired_receipt_skips_only_the_uncontended_warm_group_wait() {
+    let start = tokio::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let budget = pressure::Admission::new(2);
+    let write = |g| {
+        Call::Write(
+            vec![],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(g, 1).unwrap(),
+        )
+    };
+    let receipt = |g| {
+        Call::Delivery(
+            vec![],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(g, 1).unwrap(),
+        )
+    };
+    let mut b = Batches::new();
+    b.push(0, write(0), start, 90000);
+    b.take();
+    // An unrelated receipt does not shorten the next foreground window.
+    b.push(1, receipt(1), at(10), 90000);
+    b.push(0, write(0), at(20), 90000);
+    assert_eq!(b.deadline, at(25));
+    assert_eq!(b.take().len(), 1);
+    b.push(0, receipt(0), at(30), 90000);
+    b.push(0, write(0), at(40), 90000);
+    assert!(b.due(at(40)));
+    assert_eq!(b.paired_dispatch, Some(0));
+    // Still merge an already queued write and remember the contention.
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send((0, write(0))).ok().unwrap();
+    assert!(b
+        .collect_ready(None, &mut rx, at(40), |_, _| 90000)
+        .is_empty());
+    let round = b.take();
+    assert_eq!(round.len(), 1);
+    assert!(matches!(
+        &round[&0][..],
+        [Call::Delivery(..), Call::Write(..), Call::Write(..)]
+    ));
+    assert_eq!(b.deadline, at(70));
+    b.push(0, receipt(0), at(45), 90000);
+    b.push(0, write(0), at(50), 90000);
+    assert_eq!(b.deadline, at(66));
+    assert_eq!(b.paired_dispatch, None);
+    b.take();
+    assert_eq!(b.take()[&1].len(), 1);
+    b.push(0, receipt(0), at(560), 90000);
+    b.push(0, write(0), at(570), 90000);
+    assert_eq!(b.deadline, at(575));
+    assert_eq!(b.paired_dispatch, None);
 }

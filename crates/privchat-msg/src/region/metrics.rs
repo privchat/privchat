@@ -371,6 +371,7 @@ impl Snapshot {
         node.journal.full.publish("full", &mut gauge);
         node.journal.append.publish(&mut gauge);
         node.journal.apply.publish("replay", &mut gauge);
+        gauge("journal_paired_dispatches_total", node.journal.paired_dispatches);
         gauge("journal_mixed_receipts_total", node.journal.mixed_receipts);
         gauge(
             "journal_queued_receipt_merges_total",

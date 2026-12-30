@@ -13,6 +13,8 @@ from gate_hop_trace import join, tail_breakdown, sender_budget, completion_sampl
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--groups", type=int, choices=(1, 4), default=4)
+    parser.add_argument("--remote-projection", action="store_true",
+                        help="Run with the same independent Logic projection as the Phase 3 remote burst.")
     args = parser.parse_args()
     if not __debug__:
         parser.error("requires Python assertions")
@@ -59,6 +61,8 @@ def main():
     script = Path(__file__).resolve().with_name("gate_msg_e2e.py")
     argv = [str(script), "multi", "--raft-release", "--raft-groups", str(args.groups),
             "--acceptance", "burst", "--verify-gate-traces"]
+    if args.remote_projection:
+        argv.append("--remote-projection")
     if args.groups == 4:
         argv.append("--spread-burst")
     with patch.object(sys, "argv", argv), patch.dict(os.environ, PRIVCHAT_BURST_TRACE="1"), \
