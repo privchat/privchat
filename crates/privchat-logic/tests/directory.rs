@@ -640,6 +640,14 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!(full.members[0].role, 0);
         assert_eq!(full.members[1].role, 2);
         assert_eq!(full.members[1].nickname.as_deref(), Some("test"));
+        use privchat_logic::channel::index;
+        sqlx::query("UPDATE privchat_user_channels SET is_hidden=true,is_muted=true WHERE channel_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        assert!(index::remote(&remote, member, 0)
+            .await?
+            .iter()
+            .any(|r| *r == (group_id, 5)));
+        assert!(index::remote(&remote, member, group_id).await?.is_empty());
         let partial = snapshot::remote(&remote, group_id, Some(member))
             .await?
             .unwrap();
@@ -694,6 +702,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         let projected =
             privchat_logic::channel::DirectRow::remote(&remote, owner, member, direct).await?;
         assert_eq!(projected.channel_id, direct);
+        assert_eq!(index::remote(&remote, member, 0).await?, vec![(direct, 0)]);
+        assert_eq!(index::remote(&remote, owner, 0).await?.len(), 2);
         let dm = snapshot::remote(&remote, direct, None).await?.unwrap();
         assert_eq!(dm.head.direct_user1_id, Some(owner));
         assert_eq!(dm.head.direct_user2_id, Some(member));
@@ -909,6 +919,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         assert!(initial_group.remote(&wrong).await.is_err());
         assert!(wrong.direct(owner, member, None, None).await.is_err());

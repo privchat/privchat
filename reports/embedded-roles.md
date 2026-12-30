@@ -1215,8 +1215,18 @@ and an active delivery row to include the sender. No other group member
 or group policy is returned. This result never enters the channel cache.
 The existing proposal checks and pending Raft changes still apply.
 The snapshot describes projected state, not a barrier for unprojected
-writes. User channel lists and unrelated participant queries retain
-their own retrieval paths.
+writes.
+
+Regional user lists read active participants in ascending pages of 256 IDs
+(operation 12 in plan mode). Grant the planner SELECT on
+`privchat_user_channels` for hidden, pinned and muted flags. Logic verifies
+the direct pair or active group membership even when delivery rows lag.
+Msg refreshes rosters with at most four reads in flight per list and
+checks membership again. Entity and read cursor sync propagate read errors.
+The legacy best-effort list helpers return an empty list on failure.
+Pages and rosters use separate projected reads. A concurrent join behind
+the cursor can appear on the next refresh. Other participant queries
+retain their own retrieval paths.
 
 ## Direct conversation creation
 

@@ -2477,6 +2477,18 @@ impl ChannelService {
 
     /// 获取用户的所有会话
     pub async fn get_user_channels(&self, user_id: u64) -> ChannelListResponse {
+        self.try_user_channels(user_id).await.unwrap_or_else(|_| ChannelListResponse {
+            total: 0, has_more: false, channels: Vec::new(),
+        })
+    }
+
+    pub async fn try_user_channels(&self, user_id: u64) -> Result<ChannelListResponse> {
+        if regional::enabled() {
+            let mut channels: Vec<_> = self.regional_list(user_id).await?
+                .into_iter().map(|(channel, _)| channel).collect();
+            channels.sort_by(|a, b| b.last_message_at.cmp(&a.last_message_at));
+            return Ok(ChannelListResponse { total: channels.len(), has_more: false, channels });
+        }
         self.ensure_user_channels_loaded(user_id).await;
 
         let user_channels = self.user_channels.read().await;
@@ -2509,11 +2521,11 @@ impl ChannelService {
         // 按最后消息时间排序
         channels.sort_by(|a, b| b.last_message_at.cmp(&a.last_message_at));
 
-        ChannelListResponse {
+        Ok(ChannelListResponse {
             total: channels.len(),
             has_more: false,
             channels,
-        }
+        })
     }
 
     /// 获取用户与系统用户的私聊会话 ID（用于发送欢迎等系统消息）。
@@ -3712,10 +3724,15 @@ impl ChannelService {
 
     /// 获取增强的用户会话列表（包含预览、未读、置顶等信息）
     pub async fn get_user_channels_enhanced(&self, user_id: u64) -> EnhancedChannelListResponse {
-        self.ensure_user_channels_loaded(user_id).await;
-        let channel_ids = {
-            let user_channels = self.user_channels.read().await;
-            user_channels.get(&user_id).cloned().unwrap_or_default()
+        let mut fresh = std::collections::HashMap::new();
+        let channel_ids: Vec<u64> = if regional::enabled() {
+            for (channel, flags) in self.regional_list(user_id).await.unwrap_or_default() {
+                fresh.insert(channel.id, (channel, flags));
+            }
+            fresh.keys().copied().collect()
+        } else {
+            self.ensure_user_channels_loaded(user_id).await;
+            self.user_channels.read().await.get(&user_id).into_iter().flatten().copied().collect()
         };
 
         let channels_lock = self.channels.read().await;
@@ -3728,20 +3745,21 @@ impl ChannelService {
 
         for conv_id in channel_ids {
             // 过滤隐藏的频道
-            if hidden_lock.contains(&(user_id, conv_id)) {
+            let row = fresh.get(&conv_id);
+            if row.map_or_else(|| hidden_lock.contains(&(user_id, conv_id)), |r| r.1 & 1 != 0) {
                 continue;
             }
 
-            if let Some(conv) = channels_lock.get(&conv_id) {
+            if let Some(conv) = row.map(|r| &r.0).or_else(|| channels_lock.get(&conv_id)) {
                 if !conv.is_active() {
                     continue;
                 }
 
                 // 检查置顶状态
-                let is_pinned = pinned_lock.contains(&(user_id, conv_id));
+                let is_pinned = row.map_or_else(|| pinned_lock.contains(&(user_id, conv_id)), |r| r.1 & 2 != 0);
 
                 // 检查免打扰状态
-                let is_muted = muted_lock.contains(&(user_id, conv_id));
+                let is_muted = row.map_or_else(|| muted_lock.contains(&(user_id, conv_id)), |r| r.1 & 4 != 0);
 
                 // 获取最后消息预览
                 let last_message = cache_lock.get(&conv_id).cloned();

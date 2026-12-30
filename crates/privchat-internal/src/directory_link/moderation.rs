@@ -16,6 +16,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     Ok(Some(text))
 }
 pub enum Query<'a> {
+    ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
     DirectRead(i64, i64, i64),
@@ -33,6 +34,11 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::ChannelIndex(user, after) => {
+                b.put_u8(12);
+                b.put_i64(user);
+                b.put_i64(after);
+            }
             Self::Channel(channel, sender) => {
                 ensure!(sender.is_none_or(|v| v > 0), "invalid channel sender");
                 b.put_u8(11);
@@ -177,6 +183,7 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                12 if b >= 0 && r.0.is_empty() => Self::ChannelIndex(a, b),
                 11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
                 9 if a < b && r.0.len() == 8 => {
                     let id = r.number()?;
@@ -272,6 +279,11 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn channel_index(&self, user: i64, after: i64) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::ChannelIndex(user, after), self.trace)
+            .await
+    }
     pub async fn channel(&self, channel: i64, sender: Option<i64>) -> Result<Bytes> {
         let reply = self
             .view
@@ -461,6 +473,8 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         data.push(0);
         assert!(Query::decode(&data).is_err());
     }
+    assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
+    assert!(Query::ChannelIndex(1, -1).encode(t).is_err());
     assert!(Query::Channel(1, Some(0)).encode(t).is_err());
     let mut direct = Query::Direct(1, 2, Some("来源"), None).encode(t)?.to_vec();
     assert!(matches!(

@@ -123,8 +123,9 @@ pub async fn handle(body: Value, services: RpcServiceContext, ctx: RpcContext) -
             } else {
                 let channels = services
                     .channel_service
-                    .get_user_channels(user_id)
+                    .try_user_channels(user_id)
                     .await
+                    .map_err(|e| RpcError::internal(format!("会话列表同步失败: {}", e)))?
                     .channels;
                 if let Ok(friend_ids) = services.friend_service.get_friends(user_id).await {
                     for fid in friend_ids {

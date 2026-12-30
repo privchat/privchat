@@ -85,3 +85,50 @@ impl ChannelService {
         Ok(Some(channel))
     }
 }
+
+impl ChannelService {
+    pub(super) async fn regional_list(&self, user_id: u64) -> Result<Vec<(Channel, u8)>> {
+        use futures::{stream, StreamExt, TryStreamExt};
+        use privchat_logic::channel::index;
+        let unavailable = || ServerError::ServiceUnavailable("channel index unavailable".into());
+        let user = i64::try_from(user_id).map_err(|_| unavailable())?;
+        let mut after = 0;
+        let mut items = Vec::new();
+        loop {
+            let page = if let Some(view) = self.moderation.get() {
+                let remote = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                };
+                index::remote(&remote, user, after).await
+            } else {
+                index::load(self.pool(), user, after).await
+            }
+            .map_err(|e| {
+                warn!(user_id,error=%e,"channel index unavailable");
+                unavailable()
+            })?;
+            let more = page.len() == index::PAGE;
+            if let Some(last) = page.last() {
+                after = last.0;
+            }
+            let mut reads = stream::iter(page)
+                .map(|(id, flags)| async move {
+                    self.regional_snapshot(id as u64, None)
+                        .await
+                        .map(|c| (c, flags))
+                })
+                .buffered(4);
+            while let Some((channel, flags)) = reads.try_next().await? {
+                if let Some(ch) =
+                    channel.filter(|c| c.is_active() && c.members.contains_key(&user_id))
+                {
+                    items.push((ch, flags));
+                }
+            }
+            if !more {
+                return Ok(items);
+            }
+        }
+    }
+}

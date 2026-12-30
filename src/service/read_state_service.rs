@@ -399,8 +399,8 @@ impl ReadStateService {
 
         let channels = self
             .channel_service
-            .get_user_channels(user_id)
-            .await
+            .try_user_channels(user_id)
+            .await?
             .channels;
         let has_more = db_rows.len() > limit as usize;
         let mut rows: Vec<ChannelReadCursorRow> = Vec::new();
