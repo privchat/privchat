@@ -1,4 +1,5 @@
 """Check Cargo selection and release validation without a compiler."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -29,6 +30,21 @@ done
                    CARGO_TARGET_DIR=str(self.root), CARGO_BUILD_TARGET="")
         return subprocess.run(["bash", Path(__file__).with_name("build-server.sh"), *args],
                               env=env, capture_output=True, text=True)
+
+    def test_workspace_binary_contract(self):
+        metadata = json.loads(subprocess.check_output(
+            ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"],
+            cwd=Path(__file__).resolve().parents[1],
+        ))
+        packages = metadata["packages"]
+        self.assertEqual(
+            {p["name"] for p in packages if p["id"] in metadata["workspace_default_members"]},
+            {"privchat"},
+        )
+        actual = {(p["name"], t["name"]) for p in packages for t in p["targets"]
+                  if "bin" in t["kind"]}
+        expected = {"privchat", "privchat-gate", "privchat-msg", "privchat-logic", "privchat-file"}
+        self.assertEqual(actual, {(name, name) for name in expected})
 
     def test_modes(self):
         for mode, names in [
