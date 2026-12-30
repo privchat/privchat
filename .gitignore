@@ -6,7 +6,6 @@
 logs/
 server.log
 /target
-Cargo.lock
 config.toml
 
 # macOS

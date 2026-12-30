@@ -32,6 +32,7 @@ done
                               env=env, capture_output=True, text=True)
 
     def test_workspace_binary_contract(self):
+        self.assertTrue((Path(__file__).resolve().parents[1] / "Cargo.lock").is_file())
         metadata = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1"],
             cwd=Path(__file__).resolve().parents[1],
