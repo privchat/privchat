@@ -423,7 +423,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_history=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_history=True, remote_login_notice=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:
@@ -454,6 +454,25 @@ class PromotionAudit:
         self.faults = int(direct("SELECT last_value FROM fault_once"))
         assert self.grants >= 3 and self.faults >= 1
         print(PG_PROMOTED, flush=True)
+
+
+# Retain unmatched keys and receipts. An inner join can silently discard
+# a damaged pair on both replicas while another healthy row passes.
+LOGIN_NOTICE_AUDIT = """WITH pairs AS (
+             SELECT l.log_id,l.user_id,d.message_id,m.pts,l.notification_sent_at,
+                    (l.is_new_device AND l.notification_sent AND
+                     l.notification_sent_at=m.created_at AND m.pts IS NOT NULL) IS TRUE AS valid
+             FROM (SELECT * FROM privchat_login_logs WHERE notification_method='system') l
+             FULL JOIN (SELECT * FROM privchat_message_dedup
+                        WHERE dedup_key LIKE 'service-notice:login:%') d
+               ON d.dedup_key='service-notice:login:'||l.log_id
+             LEFT JOIN privchat_messages m ON m.message_id=d.message_id
+           )
+           SELECT log_id,user_id,message_id,pts,notification_sent_at FROM pairs
+           WHERE NOT EXISTS (SELECT 1 FROM privchat_login_notices)
+             AND NOT EXISTS (SELECT 1 FROM pairs WHERE NOT valid)
+             AND NOT EXISTS (SELECT message_id FROM pairs GROUP BY message_id HAVING count(*)>1)
+           ORDER BY log_id"""
 
 
 class SoakHA:
@@ -511,15 +530,8 @@ class SoakHA:
         rows = self.sql(query)
         if len(rows.splitlines()) != 6 or rows != self.direct(query):
             raise ValueError("standby upload rows differ")
-        audit = """SELECT l.log_id,l.user_id,d.message_id,m.pts,l.notification_sent_at
-                   FROM privchat_login_logs l JOIN privchat_message_dedup d
-                     ON d.dedup_key='service-notice:login:'||l.log_id
-                   JOIN privchat_messages m ON m.message_id=d.message_id
-                   WHERE l.is_new_device AND l.notification_sent AND l.notification_method='system'
-                     AND l.notification_sent_at=m.created_at AND NOT EXISTS (SELECT 1 FROM privchat_login_notices)
-                   ORDER BY l.log_id"""
-        notices = self.sql(audit)
-        if not notices or notices != self.direct(audit):
+        notices = self.sql(LOGIN_NOTICE_AUDIT)
+        if not notices or notices != self.direct(LOGIN_NOTICE_AUDIT):
             raise ValueError("login notices missing, pending or inconsistent on standby")
         print("PASS drained login notices match synchronous standby", flush=True)
         print("PASS two active Logic writers and synchronous standby with six file rows", flush=True)

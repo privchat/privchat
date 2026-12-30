@@ -294,6 +294,7 @@ class ProjectionEvidence(unittest.TestCase):
             "identical applied prefixes across all voters through [7, 5]",
             "remote projection verified [[1,[2,9]],[3,[4,10]]]",
         ]
+        self.assertTrue(verify_projection_log(lines)["remote_login_notice"])
         self.assertEqual(verify_projection_log(lines)["recovery_s"], 4.5)
         from directory_fixture import PG_PROMOTED
         idx = lines.index("quorum applied, PostgreSQL projection pending") + 1
