@@ -283,14 +283,21 @@ impl Batches {
     fn due(&self, now: tokio::time::Instant) -> bool {
         self.writes.len() == 32 || (!self.writes.is_empty() && now >= self.deadline)
     }
+    #[cfg(test)]
     fn take(&mut self) -> BTreeMap<usize, Vec<Call>> {
+        self.take_due(self.deadline)
+    }
+
+    // A disk round can outlast several staggered receipt deadlines. Dispatch
+    // every group due at the same admission snapshot, preserving future slots.
+    fn take_due(&mut self, now: tokio::time::Instant) -> BTreeMap<usize, Vec<Call>> {
         let mut batches = BTreeMap::new();
         self.paired_dispatch = None;
         let mut ready = std::mem::take(&mut self.foreground);
         for (g, limit) in self.receipts.iter_mut().enumerate() {
             if self.writes.len() == 32
                 || ready & (1 << g) != 0
-                || limit.is_some_and(|t| t <= self.deadline)
+                || limit.is_some_and(|t| t <= now)
             {
                 ready |= 1 << g;
                 *limit = None;
@@ -310,6 +317,34 @@ impl Batches {
         }
         batches
     }
+}
+
+#[test]
+fn stalled_round_dispatches_all_due_receipts_without_flushing_future_groups() {
+    let start = tokio::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let budget = pressure::Admission::new(4);
+    let mut b = Batches::new();
+    for (group, ms) in [(0, 0), (1, 5), (2, 6), (1, 7), (3, 8)] {
+        let call = Call::Delivery(
+            vec![], vec![], oneshot::channel().0, budget.reserve(group, 1).unwrap(),
+        );
+        b.push(group, call, at(ms), 0);
+    }
+    assert_eq!(b.deadline, at(60));
+    assert_eq!(b.expired_background(at(65)), 0b0011);
+    let ready = b.take_due(at(65));
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[&0].len(), 1);
+    assert_eq!(ready[&1].len(), 2);
+    assert_eq!(b.deadline, at(66));
+    assert!(!b.due(at(65)));
+    let next = b.take_due(at(80));
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[&2].len(), 1);
+    assert_eq!(next[&3].len(), 1);
+    assert!(b.writes.is_empty());
+    assert!(b.receipts.iter().all(Option::is_none));
 }
 
 #[test]
@@ -1971,7 +2006,7 @@ pub async fn run(
                 let count = &mut nodes[group].journal.paired_dispatches;
                 *count = count.saturating_add(1);
             }
-            for (g, batch) in batches.take() {
+            for (g, batch) in batches.take_due(now) {
                 let deliveries = batch
                     .iter()
                     .filter(|call| matches!(call, Call::Delivery(..)))

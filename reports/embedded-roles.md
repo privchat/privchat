@@ -2978,3 +2978,27 @@ message outcome. On 43abe38 three of six remote burst rounds failed
 The final run verified 400 durable writes but none of the three unaffected
 senders finished in 12 seconds. Host load alone cannot establish cause.
 Neither result qualifies the current build.
+
+## Overdue delivery batches
+
+When a Ready round runs past multiple receipt deadlines, Msg now uses
+the admission timestamp of the current dispatch pass to collect all due
+groups. The prior comparison against the earliest timer could leave
+another expired receipt behind for a further disk round. Future groups
+still retain their own deadlines. The regression covers staggered
+deadlines, including equality, and two receipts in one group.
+
+The Msg suite passed 119 tests. Of five fixture-only tests, the lost
+commit receipt case also passed separately against isolated PostgreSQL.
+Two local remote-projection bursts used development binaries with frozen
+Gate and SDK fixtures. Both verified 400 durable writes and three
+unaffected senders within the 12-second hold.
+
+| Groups | Submit P99 including PTS (ms) | Slowest unaffected sender (s) | Applied prefix on all voters |
+| --- | ---: | ---: | --- |
+| 1 | 155.401 | 6.348 | [824] |
+| 4 | 208.699 | 8.461 | [152, 238, 224, 226] |
+
+Host load was lower than in the failed 43abe38 run. These are functional
+observations, with no controlled speedup estimate. Release qualification
+still requires all burst rounds and both 24-hour paths on one build.
