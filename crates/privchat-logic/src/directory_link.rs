@@ -189,6 +189,7 @@ impl ModerationService {
         let (token, q) = Query::decode(wire)?;
         *phase = (
             match &q {
+                Query::Position(..) => "position",
                 Query::Delivery(_) => "delivery",
                 Query::Notices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
@@ -202,6 +203,11 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Position(channel, version) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("position planner disabled"))?;
+                let (base, event) = crate::proposal::plan_position(pool, channel, version).await?;
+                privchat_internal::directory_link::moderation::position_reply(channel, version, base, event)
+            }
             Query::Notices(data) => {
                 let pool = self
                     .planner

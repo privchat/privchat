@@ -1288,6 +1288,23 @@ Keep the ordinary lookup credential read-only. Enable
 `PRIVCHAT_REMOTE_MODERATION=plan` on registered regional Msg voters
 after deploying Logic. Set it back to `1` before removing the planner.
 
+In plan mode the Logic planner also reads the projected channel PTS and
+allocates a commit event ID for each new message proposal. Grant the planner
+SELECT on `public.privchat_channels` and `public.privchat_channel_pts` and
+USAGE on `public.privchat_commit_log_id_seq`. Upgrade every Logic seed before
+enabling this Msg build. Requests use operation 20 on the existing authenticated
+msgtrans connection. The trace stays in metadata. The response echoes the
+channel and membership version and supplies two positive signed 64-bit values.
+The planner only serves matching channel versions. Missing or mismatched
+responses return a retryable error before Raft admission. Msg never retries
+the allocation on its own pool in plan mode.
+
+Msg retains the channel lock, validates any pending Raft prefix and calculates
+the final PTS. A discarded allocation can leave a gap in the event ID sequence.
+The planner never advances channel PTS. Device, recipient and attachment locks
+still use the coordinator transaction. The joint crash test requires evidence
+of the versioned planner query after Logic replacement and before Msg loss.
+
 In plan mode Logic also confirms group posting denials on the primary.
 Msg holds the channel and ordering guards across the projection barrier,
 the call and the Raft submission. Logic locks membership and policy rows,

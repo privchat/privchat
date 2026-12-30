@@ -2759,19 +2759,32 @@ mod atomic_dispatch_tests {
         use crate::regional::Image;
         let mut missing = request.clone();
         missing.attachment_refs[1].file_id = 0;
-        let refused = PgMessageRepository::prepare_message(
+        let refused = repo.prepare_message(
             repo.pool().begin().await.unwrap(), missing, None, 0, None,
         ).await;
         assert!(matches!(refused, Err(crate::ServerError::Validation(_))));
         drop(refused);
 
-        let (mut tx, image, _) = PgMessageRepository::prepare_message(
+        let (mut tx, image, _) = repo.prepare_message(
             repo.pool().begin().await.unwrap(), request.clone(), None, 0, None,
         ).await.unwrap();
         let staged: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM privchat_messages WHERE message_id=$1"
         ).bind(MESSAGE_ID as i64).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(staged, 0);
+        // The independent planner reads a committed channel while the Msg
+        // transaction holds the row lock. It must reject another generation.
+        let version: i64 = sqlx::query_scalar(
+            "SELECT membership_version FROM privchat_channels WHERE channel_id=$1"
+        ).bind(GROUP_ID).fetch_one(&mut *tx).await.unwrap();
+        let (base, event) = privchat_logic::proposal::plan_position(
+            repo.pool(), GROUP_ID, version,
+        ).await.unwrap();
+        assert_eq!(image.position(), Some((GROUP_ID, base)));
+        assert!(event > 0);
+        assert!(privchat_logic::proposal::plan_position(
+            repo.pool(), GROUP_ID, version + 1,
+        ).await.is_err());
         // Neither a different channel nor a second sender may claim either
         // handle while the first proposal is waiting for its quorum.
         for id in [100_i64, 200] {
@@ -2790,7 +2803,7 @@ mod atomic_dispatch_tests {
         assert!(privchat_logic::file_upload::bind_message(
             &mut other, 200, OWNER_ID, MESSAGE_ID as i64 + 1,
         ).await.unwrap());
-        let conflict = PgMessageRepository::prepare_message(
+        let conflict = repo.prepare_message(
             other, request.clone(), None, 0, None,
         ).await;
         assert!(matches!(conflict, Err(crate::ServerError::Validation(_))));

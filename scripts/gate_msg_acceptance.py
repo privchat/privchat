@@ -466,6 +466,7 @@ class Acceptance:
         if self.args.remote_projection:
             until(lambda: marker("notice-message"), 60)
             until(notice.held, 15)
+            position_offset = (d/"postgres.log").stat().st_size
             print("remote notice held", flush=True)
             (d/"notice-held").touch()
         until(lambda: marker("local-row"), 60)
@@ -500,6 +501,10 @@ class Acceptance:
         victim = self.children[1 if gate_loss else 0]
         if paused:
             assert not self.sql(query)
+            if self.args.remote_projection:
+                from directory_fixture import verify_position_session
+                verify_position_session(d/"postgres.log", position_offset)
+                print("remote timeline position verified", flush=True)
             print("quorum applied, PostgreSQL projection pending",flush=True)
         if self.args.remote_projection and self.promote:
             from directory_fixture import PromotionAudit

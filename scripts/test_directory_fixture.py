@@ -131,6 +131,22 @@ class ProjectionEvidence(unittest.TestCase):
             sql.return_value = "3"
             self.assertTrue(notice.completed(3))
 
+    def test_position_requires_fresh_versioned_planner_query(self):
+        from directory_fixture import verify_position_session
+        entry = (b"logic-planner LOG:  execute sqlx_s_3: SELECT COALESCE(p.current_pts,0)+1,"
+                 b"nextval('public.privchat_commit_log_id_seq')\n FROM public.privchat_channels c "
+                 b"LEFT JOIN public.privchat_channel_pts p USING(channel_id)\n "
+                 b"WHERE c.channel_id=$1 AND c.membership_version=$2\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"pg"
+            for row in (b"", entry.replace(b"logic-planner", b"msg"),
+                        entry.replace(b"membership_version", b"other")):
+                log.write_bytes(entry + row)
+                with self.assertRaises(ValueError):
+                    verify_position_session(log, len(entry))
+            log.write_bytes(entry + entry)
+            verify_position_session(log, len(entry))
+
     def test_receipt_requires_new_planner_lock(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root)/"postgres.log"
@@ -150,6 +166,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
             "remote notice held",
+            "remote timeline position verified",
             "quorum applied, PostgreSQL projection pending",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "Raft leader 3",
@@ -164,7 +181,8 @@ class ProjectionEvidence(unittest.TestCase):
         ]
         self.assertEqual(verify_projection_log(lines)["recovery_s"], 4.5)
         from directory_fixture import PG_PROMOTED
-        promoted = lines[:5] + [PG_PROMOTED] + lines[5:]
+        idx = lines.index("quorum applied, PostgreSQL projection pending") + 1
+        promoted = lines[:idx] + [PG_PROMOTED] + lines[idx:]
         self.assertTrue(verify_projection_log(promoted, promotion=True)["pg_failover"])
         with self.assertRaises(ValueError):
             verify_projection_log(promoted)

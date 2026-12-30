@@ -458,7 +458,7 @@ impl PgMessageRepository {
         }
         let keyed = r.dedup_key.is_some() || (r.client_registry_claim.is_some() && local!=0);
         let tx = self.pool().begin().await.map_err(failure)?;
-        let (tx,image,result) = Self::prepare_message(tx,r,fence,0,prefix).await?;
+        let (tx,image,result) = self.prepare_message(tx,r,fence,0,prefix).await?;
         // The channel worker outlives its callers. Only cancel before
         // handing off to Raft. An admitted write must resolve normally.
         if !still_waiting() {
@@ -471,6 +471,7 @@ impl PgMessageRepository {
     }
 
     pub(crate) async fn prepare_message<'db>(
+        &self,
         tx: Transaction<'db, Postgres>,
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
@@ -504,7 +505,17 @@ impl PgMessageRepository {
         }
         mark(Stage::Authorize);
         let now = chrono::Utc::now().timestamp_millis();
-        let (base, id) = proposal::next_position(&mut tx, ch).await.map_err(failure)?;
+        let (base, id) = if let Some(view) = self.receipt_view.get() {
+            let planner = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            planner.position(ch, version).await.map_err(|_| {
+                crate::ServerError::ServiceUnavailable("Logic position unavailable".into())
+            })?
+        } else {
+            proposal::next_position(&mut tx, ch).await.map_err(failure)?
+        };
         let pts = proposal_pts(base, offset, prefix).map_err(failure)?;
         m.pts = Some(pts);
         let (

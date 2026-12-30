@@ -247,6 +247,18 @@ class ProjectionAudit:
         print("remote projection verified", json.dumps([first[:2], second[:2]]), flush=True)
 
 
+def verify_position_session(log, offset):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    statement = (rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT COALESCE\(p.current_pts,0\)\+1,"
+                 rb"nextval\('public\.privchat_commit_log_id_seq'\)\s+FROM public\.privchat_channels c "
+                 rb"LEFT JOIN public\.privchat_channel_pts p USING\(channel_id\)\s+"
+                 rb"WHERE c\.channel_id=\$1 AND c\.membership_version=\$2\s*$")
+    if not re.search(statement, data):
+        raise ValueError("missing remote timeline position after Logic handoff")
+
+
 def verify_receipt_session(log, offset):
     # Only the dedicated planner session logs prepared statements. Never
     # copy the fixture's PostgreSQL log or any parameter values to reports.
@@ -275,7 +287,7 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote Logic replaced and leases renewed", "remote notice held", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", "remote notice delivered by ",
                 "remote receipt session verified", recovery,
@@ -307,7 +319,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_position=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:

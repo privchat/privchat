@@ -270,7 +270,7 @@ impl PgMessageRepository {
         let mut bytes = Vec::with_capacity(jobs.len());
         let mut size = 0;
         for (i, job) in jobs.iter().enumerate() {
-            let (next, image, result) = match Self::prepare_message(
+            let (next, image, result) = match self.prepare_message(
                 tx,
                 job.request.clone(),
                 Some(job.fence()),
@@ -426,7 +426,7 @@ mod tests {
         assert!(matches!(cancelled, Err(ServerError::ServiceUnavailable(_))));
         assert_eq!(polls.into_inner(), 2);
 
-        let (tx, first, _) = PgMessageRepository::prepare_message(
+        let (tx, first, _) = repo.prepare_message(
             pool.begin().await?,
             request(101, 71),
             fence(),
@@ -435,7 +435,7 @@ mod tests {
         )
         .await?;
         let (tx, lost, _) =
-            PgMessageRepository::prepare_message(tx, request(102, 72), fence(), 1, None).await?;
+            repo.prepare_message(tx, request(102, 72), fence(), 1, None).await?;
         tx.rollback().await?;
         // Model replay of the elected prefix before the coordinator admits retries.
         let mut tx = pool.begin().await?;
@@ -451,7 +451,7 @@ mod tests {
             .find_message_by_client_registry(41, &device, 72)
             .await?
             .is_none());
-        let (tx, retry, _) = PgMessageRepository::prepare_message(
+        let (tx, retry, _) = repo.prepare_message(
             pool.begin().await?,
             request(103, 72),
             fence(),

@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    Position(i64, i64),
     Notices(&'a [u8]),
     Delivery(DeliveryCheck),
     Read(ReadWork),
@@ -42,6 +43,11 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Position(channel, version) => {
+                b.put_u8(20);
+                b.put_i64(channel);
+                b.put_i64(version);
+            }
             Self::Notices(data) => {
                 b.put_u8(19);
                 b.extend_from_slice(data);
@@ -254,6 +260,7 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                20 if b >= 0 && r.0.is_empty() => Self::Position(a, b),
                 17 | 18 => {
                     let session = r.number()? as u64;
                     let at = r.number()?;
@@ -410,7 +417,28 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     );
     Ok(Some(p))
 }
+pub fn position_reply(channel: i64, version: i64, base: i64, event: i64) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(32);
+    for value in [channel, version, base, event] {
+        reply.extend_from_slice(&value.to_be_bytes());
+    }
+    reply
+}
+
+fn decode_position(data: &[u8], channel: i64, version: i64) -> Result<(i64, i64)> {
+    let mut r = Reader(data);
+    ensure!(r.number()? == channel && r.number()? == version, "stale position");
+    let position = (r.number()?, r.number()?);
+    ensure!(position.0 > 0 && position.1 > 0 && r.0.is_empty(), "invalid position");
+    Ok(position)
+}
+
 impl Remote<'_> {
+    pub async fn position(&self, channel: i64, version: i64) -> Result<(i64, i64)> {
+        let reply = self.view.moderation_call(Query::Position(channel, version), self.trace).await?;
+        decode_position(&reply, channel, version)
+    }
+
     pub async fn notices(&self, data: &[u8]) -> Result<Bytes> {
         self.view
             .moderation_call(Query::Notices(data), self.trace)
@@ -855,5 +883,34 @@ fn moderation_plan_rejects_truncation_wrong_shape_and_unexpected_noop() -> Resul
         )
         .is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn position_wire_binds_the_channel_and_membership_version() -> Result<()> {
+    let token = Token {
+        epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1,
+    };
+    let wire = Query::Position(9, 0).encode(token)?;
+    assert!(matches!(Query::decode(&wire)?.1, Query::Position(9, 0)));
+    assert!(Query::Position(0, 1).encode(token).is_err());
+    assert!(Query::Position(9, -1).encode(token).is_err());
+    for n in 0..wire.len() {
+        assert!(Query::decode(&wire[..n]).is_err());
+    }
+    let mut extra = wire.to_vec();
+    extra.push(0);
+    assert!(Query::decode(&extra).is_err());
+    let mut reply = position_reply(9, 0, 11, 20);
+    assert_eq!(decode_position(&reply, 9, 0)?, (11, 20));
+    for n in 0..reply.len() {
+        assert!(decode_position(&reply[..n], 9, 0).is_err());
+    }
+    assert!(decode_position(&reply, 10, 0).is_err());
+    assert!(decode_position(&reply, 9, 1).is_err());
+    assert!(decode_position(&position_reply(9, 0, 0, 20), 9, 0).is_err());
+    assert!(decode_position(&position_reply(9, 0, 11, -1), 9, 0).is_err());
+    reply.push(0);
+    assert!(decode_position(&reply, 9, 0).is_err());
     Ok(())
 }

@@ -119,6 +119,25 @@ pub async fn next_position(tx: &mut Transaction<'_, Postgres>, ch: i64) -> Resul
     Ok((base, id))
 }
 
+/// Read the projected base and allocate an event ID only for the channel
+/// generation locked by Msg. This read must not wait on Msg's row lock.
+/// Unused sequence values are harmless. Only Raft consumes a timeline PTS.
+pub async fn plan_position(
+    db: &PgPool,
+    channel: i64,
+    version: i64,
+) -> Result<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT COALESCE(p.current_pts,0)+1,nextval('public.privchat_commit_log_id_seq')
+         FROM public.privchat_channels c LEFT JOIN public.privchat_channel_pts p USING(channel_id)
+         WHERE c.channel_id=$1 AND c.membership_version=$2",
+    )
+    .bind(channel)
+    .bind(version)
+    .fetch_one(db)
+    .await?)
+}
+
 pub async fn direct_allowed(
     tx: &mut Transaction<'_, Postgres>,
     channel: i64,
