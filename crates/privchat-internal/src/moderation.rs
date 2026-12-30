@@ -27,6 +27,44 @@ impl DetailQuery {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReadWork {
+    pub reader: i64,
+    pub channel: i64,
+    pub task: ReadTask,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReadTask {
+    Preview { requested: i64, accepted: i64 },
+    Notify { previous: i64, pts: i64, after: i64 },
+}
+impl ReadWork {
+    pub fn check(self) -> Result<()> {
+        ensure!(
+            self.reader > 0 && self.channel > 0,
+            "invalid cursor subject"
+        );
+        match self.task {
+            ReadTask::Preview {
+                requested,
+                accepted,
+            } => ensure!(
+                accepted >= 0 && requested >= accepted,
+                "invalid read positions"
+            ),
+            ReadTask::Notify {
+                previous,
+                pts,
+                after,
+            } => ensure!(
+                previous >= 0 && pts > previous && after >= 0,
+                "invalid notification range"
+            ),
+        }
+        Ok(())
+    }
+}
+
 pub enum Target {
     Member { user: i64, until: i64 },
     Group,

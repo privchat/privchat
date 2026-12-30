@@ -17,11 +17,16 @@
 
 use crate::error::{Result, ServerError};
 use crate::infra::MessageRouter;
-use crate::model::channel::{ChannelId, ChannelKind, UserId};
+use crate::model::channel::{ChannelId, UserId};
 use crate::service::{ChannelService, UnreadCountService};
+use privchat_internal::moderation::{ReadTask, ReadWork};
+use privchat_logic::read_cursor::{
+    work::{self, Reply},
+    UpsertCursorResult,
+};
 use privchat_protocol::notification::ChannelReadCursorNotification;
 use privchat_protocol::protocol::PushMessageRequest;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -37,73 +42,6 @@ pub struct ChannelReadCursorRow {
     pub reader_id: UserId,
     pub last_read_pts: u64,
     pub version: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct UpsertCursorResult {
-    last_read_pts: u64,
-    advanced: bool,
-    /// 本次推进之前的水位。群聚合通知只处理 `(previous_pts, last_read_pts]` 这一段，
-    /// 不重扫整段历史。首次建行时为 0。
-    previous_pts: u64,
-}
-
-async fn upsert_channel_read_cursor_row(
-    pool: &PgPool,
-    reader_id: UserId,
-    channel_id: ChannelId,
-    last_read_pts: u64,
-    last_read_message_id: Option<u64>,
-) -> std::result::Result<UpsertCursorResult, sqlx::Error> {
-    let upserted = sqlx::query(
-        r#"
-        WITH existing AS (
-            SELECT last_read_pts
-            FROM privchat_channel_read_cursor
-            WHERE user_id = $1 AND channel_id = $2
-        ),
-        upserted AS (
-            INSERT INTO privchat_channel_read_cursor (
-                user_id, channel_id, last_read_pts, last_read_message_id, updated_at
-            )
-            VALUES ($1, $2, $3, $4, NOW())
-            ON CONFLICT (user_id, channel_id)
-            DO UPDATE SET
-                last_read_pts = GREATEST(privchat_channel_read_cursor.last_read_pts, EXCLUDED.last_read_pts),
-                last_read_message_id = CASE
-                    WHEN EXCLUDED.last_read_pts >= privchat_channel_read_cursor.last_read_pts
-                    THEN EXCLUDED.last_read_message_id
-                    ELSE privchat_channel_read_cursor.last_read_message_id
-                END,
-                updated_at = CASE
-                    WHEN EXCLUDED.last_read_pts > privchat_channel_read_cursor.last_read_pts
-                    THEN NOW()
-                    ELSE privchat_channel_read_cursor.updated_at
-                END
-            RETURNING last_read_pts
-        )
-        SELECT
-            upserted.last_read_pts,
-            COALESCE((SELECT last_read_pts FROM existing LIMIT 1), 0) AS previous_pts,
-            (
-                (SELECT last_read_pts FROM existing LIMIT 1) IS NULL
-                OR $3 > (SELECT last_read_pts FROM existing LIMIT 1)
-            ) AS advanced
-        FROM upserted
-        "#,
-    )
-    .bind(reader_id as i64)
-    .bind(channel_id as i64)
-    .bind(last_read_pts as i64)
-    .bind(last_read_message_id.map(|v| v as i64))
-    .fetch_one(pool)
-    .await?;
-
-    Ok(UpsertCursorResult {
-        last_read_pts: upserted.get::<i64, _>("last_read_pts") as u64,
-        advanced: upserted.get::<bool, _>("advanced"),
-        previous_pts: upserted.get::<i64, _>("previous_pts").max(0) as u64,
-    })
 }
 
 /// 已读状态服务（read_pts 单一路径）
@@ -153,9 +91,7 @@ impl ReadStateService {
             .await
     }
 
-    /// 双重水位裁剪版 mark_read_pts
-    ///
-    /// accepted_read_pts = min(requested_read_pts, client_visible_pts, server_delivered_contiguous_pts)
+    /// 先校验请求未超过频道水位，再按 client_visible_pts 裁剪。
     pub async fn mark_read_pts_with_visible(
         &self,
         reader_id: UserId,
@@ -163,27 +99,33 @@ impl ReadStateService {
         read_pts: u64,
         client_visible_pts: Option<u64>,
     ) -> Result<ReadPtsUpdateResult> {
+        // A newly created channel need not have a PTS row until its first event.
+        if read_pts == 0 {
+            return Ok(ReadPtsUpdateResult {
+                channel_id,
+                last_read_pts: 0,
+            });
+        }
         let guard = crate::regional::order()
             .await
             .map_err(crate::regional::failure)?;
-        // 以 privchat_channel_pts.current_pts 为 pts 的唯一权威来源（与 sync/get_channel_pts、
-        // sync/submit 的分配器一致），privchat_messages 只是下游投影，允许异步落地。
-        // 用投影表校验会出现 current_pts 先行、MAX(pts) 尚未落库的瞬时越界，从而误拒合法的 markRead。
-        let channel_pts_row = sqlx::query(
-            "SELECT COALESCE(current_pts, 0) AS current_pts FROM privchat_channel_pts WHERE channel_id = $1",
-        )
-        .bind(channel_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询频道 current_pts 失败: {}", e)))?;
-        let current_pts = channel_pts_row
-            .map(|row| row.get::<i64, _>("current_pts") as u64)
-            .unwrap_or(0);
-        if read_pts > current_pts {
-            return Err(ServerError::Validation(format!(
+        let invalid = |_| ServerError::Validation("invalid read position or subject".into());
+        let channel = i64::try_from(channel_id).map_err(invalid)?;
+        let reader = i64::try_from(reader_id).map_err(invalid)?;
+        let requested = i64::try_from(read_pts).map_err(invalid)?;
+        let beyond = |head: i64| {
+            ServerError::Validation(format!(
                 "read_pts 超出频道 current_pts: read_pts={}, current_pts={}",
-                read_pts, current_pts
-            )));
+                read_pts, head
+            ))
+        };
+        if guard.is_none() {
+            let head = privchat_logic::read_cursor::head(&self.pool, channel)
+                .await
+                .map_err(|e| ServerError::Database(e.to_string()))?;
+            if requested > head {
+                return Err(beyond(head));
+            }
         }
 
         // 单一水位裁剪：accepted = min(requested, client_visible)
@@ -208,6 +150,31 @@ impl ReadStateService {
             );
         }
 
+        let preview = if guard.is_some() {
+            let task = ReadTask::Preview {
+                requested,
+                accepted: effective_read_pts as i64,
+            };
+            match self
+                .read_work(ReadWork {
+                    reader,
+                    channel,
+                    task,
+                })
+                .await?
+            {
+                Reply::BeyondHead(head) => return Err(beyond(head)),
+                Reply::Unchanged(old) => Some((old as u64, None)),
+                Reply::Advance(change) => Some(
+                    crate::regional::read_cursor::advance(change)
+                        .await
+                        .map_err(crate::regional::failure)?,
+                ),
+                _ => return Err(ServerError::Internal("unexpected cursor plan".into())),
+            }
+        } else {
+            None
+        };
         if effective_read_pts == 0 {
             return Ok(ReadPtsUpdateResult {
                 channel_id,
@@ -215,15 +182,7 @@ impl ReadStateService {
             });
         }
 
-        let upserted = if guard.is_some() {
-            let (previous_pts, unread) = crate::regional::read_cursor::advance(
-                self.pool.as_ref(),
-                reader_id,
-                channel_id,
-                effective_read_pts,
-            )
-            .await
-            .map_err(crate::regional::failure)?;
+        let upserted = if let Some((previous_pts, unread)) = preview {
             let last_read_pts = previous_pts.max(effective_read_pts);
             self.channel_service
                 .mark_read_pts(&reader_id, &channel_id, last_read_pts)
@@ -247,7 +206,7 @@ impl ReadStateService {
                 .mark_read_pts(&reader_id, &channel_id, effective_read_pts)
                 .await?
                 .ok_or_else(|| ServerError::Validation("用户不在该频道".to_string()))?;
-            let upserted = upsert_channel_read_cursor_row(
+            let upserted = privchat_logic::read_cursor::standalone_upsert(
                 self.pool.as_ref(),
                 reader_id,
                 channel_id,
@@ -311,7 +270,10 @@ impl ReadStateService {
         let invalid = |_| ServerError::Validation("invalid read cursor".into());
         let user = i64::try_from(user_id).map_err(invalid)?;
         let since = i64::try_from(since_version).map_err(invalid)?;
-        let scope = scope_channel_id.map(i64::try_from).transpose().map_err(invalid)?;
+        let scope = scope_channel_id
+            .map(i64::try_from)
+            .transpose()
+            .map_err(invalid)?;
         let limit = limit.clamp(1, 200) as u8;
         let db_rows = if let Some(view) = self.channel_service.moderation.get() {
             let link = privchat_internal::directory_link::moderation::Remote {
@@ -327,54 +289,35 @@ impl ReadStateService {
             ServerError::ServiceUnavailable("read cursor page unavailable".into())
         })?;
         let has_more = db_rows.len() > usize::from(limit);
-        let rows: Vec<_> = db_rows.into_iter().take(usize::from(limit))
+        let rows: Vec<_> = db_rows
+            .into_iter()
+            .take(usize::from(limit))
             .map(|row| ChannelReadCursorRow {
                 channel_id: row.channel_id as u64,
                 channel_type: i32::from(row.kind),
                 reader_id: row.reader as u64,
                 last_read_pts: row.pts as u64,
                 version: row.version as u64,
-            }).collect();
+            })
+            .collect();
         let next_version = rows.last().map(|r| r.version).unwrap_or(since_version);
         Ok((rows, next_version, has_more))
     }
 
-    /// 本次推进**新覆盖**的那段消息里，由别人发出的消息作者去重集合。
-    ///
-    /// 只发给这些人——「你的消息有人读了」，不给全群广播：一次已读上报可能跨很多条
-    /// 消息，逐条逐人推会变成推送风暴（§6.5.8）。
-    ///
-    /// 范围是 `(previous_pts, last_read_pts]` 而不是 `<= last_read_pts`：后者每次推进
-    /// 都要重扫整段历史、把早已通知过的作者再通知一遍，聚合状态其实没有变化。
-    async fn list_message_authors_in_range(
-        &self,
-        channel_id: ChannelId,
-        previous_pts: u64,
-        last_read_pts: u64,
-        reader_id: UserId,
-    ) -> Result<Vec<UserId>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT sender_id
-            FROM privchat_messages
-            WHERE channel_id = $1
-              AND pts > $2
-              AND pts <= $3
-              AND sender_id <> $4
-              AND revoked = false
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(previous_pts as i64)
-        .bind(last_read_pts as i64)
-        .bind(reader_id as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询消息作者失败: {}", e)))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| row.get::<i64, _>("sender_id") as u64)
-            .collect())
+    async fn read_work(&self, q: ReadWork) -> Result<Reply> {
+        if let Some(view) = self.channel_service.moderation.get() {
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            work::remote(&link, q).await
+        } else {
+            work::load(&self.pool, q).await
+        }
+        .map_err(|e| {
+            tracing::warn!(error = %e, "cursor work unavailable");
+            ServerError::ServiceUnavailable("cursor work unavailable".into())
+        })
     }
 
     pub async fn read_detail(
@@ -404,97 +347,67 @@ impl ReadStateService {
         previous_pts: u64,
         last_read_pts: u64,
     ) -> Result<()> {
-        let channel = self.channel_service.get_channel(&channel_id).await?;
-        let channel_kind = ChannelKind::from(channel.channel_type.clone());
-        let channel_type = match channel_kind {
-            ChannelKind::PrivateChat => 1,
-            ChannelKind::GroupChat => 2,
-            _ => 1,
-        };
-
-        self.send_read_cursor_event(
-            reader_id,
-            "self_read_pts_updated",
-            channel_id,
-            channel_type,
-            reader_id,
-            last_read_pts,
-        )
-        .await?;
-
-        if matches!(channel_kind, ChannelKind::PrivateChat) {
-            // Direct 对端权威识别（direct_user1/2，不靠 members——脏数据/缺行都对）。
-            if let Some(peer_id) = channel.direct_peer(reader_id) {
+        let mut after = 0;
+        loop {
+            let targets = self
+                .read_work(ReadWork {
+                    reader: reader_id as i64,
+                    channel: channel_id as i64,
+                    task: ReadTask::Notify {
+                        previous: previous_pts as i64,
+                        pts: last_read_pts as i64,
+                        after,
+                    },
+                })
+                .await?;
+            if after == 0 {
+                let kind = if matches!(targets, Reply::Direct(_)) {
+                    1
+                } else {
+                    2
+                };
                 self.send_read_cursor_event(
-                    peer_id,
-                    "peer_read_pts_updated",
+                    reader_id,
+                    "self_read_pts_updated",
                     channel_id,
-                    channel_type,
+                    kind,
                     reader_id,
                     last_read_pts,
                 )
                 .await?;
             }
-        } else if matches!(channel_kind, ChannelKind::GroupChat) {
-            // 群：只推**聚合**变化，不广播全群每个人的阅读轨迹（READ_STATUS_SPEC §6.5.8）。
-            //
-            // 这里之前只有 Direct 分支，群读完谁都不知道——发送者的气泡永远停在"已发送"。
-            //
-            // 通知只发给**消息的发送者**们（也就是水位以内、非本人发的消息的作者），
-            // 语义是"你的消息有人读了"。收到的一方只需要知道"变成已读了"，
-            // 不需要知道是谁——那属于按需查询的明细层。
-            // 🔴 数据库错误不吞。原来这里 `unwrap_or_default()`，SQL 写错列名后
-            // 直接退化成"没人需要通知"，群通知静默不发，而且不会有任何报错。
-            let authors = self
-                .list_message_authors_in_range(channel_id, previous_pts, last_read_pts, reader_id)
-                .await?;
-            for author_id in authors {
-                // 🔴 聚合必须是**面向该接收者的权威结果**，不是把某个人的游标改个事件名。
-                //
-                // 这里下发的是「除你之外，其他人里读得最靠前的位置」——它是全群的 MAX，
-                // 不指向任何具体的人。之前直接复用 send_read_cursor_event，payload 和
-                // 外层 from_uid 都带 reader_id，等于把逐人阅读轨迹长期推给作者，
-                // 客户端可以绕开名单接口和 7 天窗口拿到谁读过。
-                let aggregate_pts = self
-                    .aggregate_read_pts_excluding(channel_id, author_id)
-                    .await?;
-                if aggregate_pts == 0 {
-                    continue;
+            match targets {
+                Reply::Direct(peer) => {
+                    return self
+                        .send_read_cursor_event(
+                            peer as u64,
+                            "peer_read_pts_updated",
+                            channel_id,
+                            1,
+                            reader_id,
+                            last_read_pts,
+                        )
+                        .await;
                 }
-                self.send_group_read_aggregate_event(
-                    author_id,
-                    channel_id,
-                    channel_type,
-                    aggregate_pts,
-                )
-                .await?;
+                Reply::Group(rows) => {
+                    let more = rows.len() == work::PAGE;
+                    for (author, mark) in rows {
+                        self.send_group_read_aggregate_event(
+                            author as u64,
+                            channel_id,
+                            2,
+                            mark as u64,
+                        )
+                        .await?;
+                        after = author;
+                    }
+                    if !more {
+                        return Ok(());
+                    }
+                }
+                _ => return Err(ServerError::Internal("unexpected notification plan".into())),
             }
         }
-        Ok(())
-    }
-
-    /// 除 `exclude_user` 之外，本频道其他成员的已读水位最大值。
-    ///
-    /// 这是群聚合的定义：**任意一人读到这里**，所以是 MAX 而不是某个人的游标。
-    /// 它不指向具体的人，因此可以长期下发而不泄露阅读者身份。
-    async fn aggregate_read_pts_excluding(
-        &self,
-        channel_id: ChannelId,
-        exclude_user: UserId,
-    ) -> Result<u64> {
-        let row: Option<(Option<i64>,)> = sqlx::query_as(
-            r#"
-            SELECT MAX(last_read_pts)
-            FROM privchat_channel_read_cursor
-            WHERE channel_id = $1 AND user_id <> $2
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(exclude_user as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询群聚合已读水位失败: {}", e)))?;
-        Ok(row.and_then(|r| r.0).unwrap_or(0).max(0) as u64)
     }
 
     /// 群聚合已读通知：**不带阅读者身份**。

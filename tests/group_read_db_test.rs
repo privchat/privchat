@@ -1,13 +1,17 @@
-// 群已读的真库测试（READ_STATUS_SPEC §6.5）。
-//
-// 为什么必须是真库：上一轮 `list_message_authors_in_range` 把列名写成了 `from_uid`
-// （实际是 `sender_id`），而调用点 `unwrap_or_default()` 把数据库错误变成"没人需要通知"。
-// 当时 11 条纯函数策略测试全绿，却一行都没碰到这条 SQL。纯函数测试证明不了 SQL 能跑。
-use sqlx::Row;
+//! Exercise the actual Logic queries against a migrated disposable PostgreSQL database.
+use privchat_internal::moderation::{DetailQuery, ReadTask, ReadWork};
+use privchat_logic::{
+    channel::{cursors, detail},
+    read_cursor::work,
+};
 
 async fn pool() -> Option<sqlx::PgPool> {
     let url = privchat::require_test_database_url()?;
-    sqlx::PgPool::connect(&url).await.ok()
+    Some(
+        sqlx::PgPool::connect(&url)
+            .await
+            .expect("connect to configured test PostgreSQL"),
+    )
 }
 
 /// 每个频道自己的三个成员 id，避免并行测试互相干扰。
@@ -58,17 +62,50 @@ async fn seed(p: &sqlx::PgPool, channel: i64) {
         .await
         .expect("seed member");
     }
+    for uid in users(channel).into_iter().chain([channel]) {
+        sqlx::query(
+            "INSERT INTO privchat_group_members(group_id,user_id,role) VALUES ($1,$2,2)
+                     ON CONFLICT(group_id,user_id) DO UPDATE SET left_at=NULL",
+        )
+        .bind(channel)
+        .bind(uid)
+        .execute(p)
+        .await
+        .unwrap();
+    }
     for t in [
         "privchat_channel_membership_interval",
         "privchat_channel_read_cursor",
         "privchat_messages",
         "privchat_channel_pts",
     ] {
-        let _ = sqlx::query(&format!("DELETE FROM {t} WHERE channel_id = $1"))
+        sqlx::query(&format!("DELETE FROM {t} WHERE channel_id = $1"))
             .bind(channel)
             .execute(p)
-            .await;
+            .await
+            .unwrap();
     }
+}
+
+async fn notify(pool: &sqlx::PgPool, channel: i64, reader: i64, pts: i64) -> Vec<(i64, i64)> {
+    let result = work::load(
+        pool,
+        ReadWork {
+            reader,
+            channel,
+            task: ReadTask::Notify {
+                previous: 0,
+                pts,
+                after: 0,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let work::Reply::Group(rows) = result else {
+        panic!("expected group targets")
+    };
+    rows
 }
 
 /// 那条曾经写错列名的 SQL：作者查询必须真的能在数据库上跑通。
@@ -91,20 +128,16 @@ async fn author_query_runs_against_the_real_schema() {
         .await
         .expect("insert message");
     }
-    // 与 list_message_authors_in_range 同一条语句：写错列名会在这里失败，而不是被吞掉。
-    let rows = sqlx::query(
-        "SELECT DISTINCT sender_id FROM privchat_messages
-         WHERE channel_id=$1 AND pts>$2 AND pts<=$3 AND sender_id<>$4 AND revoked=false",
-    )
-    .bind(channel)
-    .bind(0i64)
-    .bind(3i64)
-    .bind(b)
-    .fetch_all(&p)
-    .await
-    .expect("author query must run");
-    let authors: Vec<i64> = rows.iter().map(|r| r.get::<i64, _>("sender_id")).collect();
-    assert_eq!(authors, vec![a], "只应通知别人发的消息的作者");
+    sqlx::query("INSERT INTO privchat_channel_read_cursor(user_id,channel_id,last_read_pts) VALUES($1,$2,3)")
+        .bind(b).bind(channel).execute(&p).await.unwrap();
+    assert_eq!(notify(&p, channel, b, 3).await, vec![(a, 3)]);
+    sqlx::query("UPDATE privchat_messages SET revoked=true WHERE channel_id=$1 AND sender_id=$2")
+        .bind(channel)
+        .bind(a)
+        .execute(&p)
+        .await
+        .unwrap();
+    assert!(notify(&p, channel, b, 3).await.is_empty());
 }
 
 /// 发送时收件人：后加入者不算，退群者仍算（§6.5.3）。
@@ -128,19 +161,34 @@ async fn recipients_are_taken_at_send_time() {
         .await
         .expect("interval");
     }
-    let rows = sqlx::query(
-        "SELECT DISTINCT user_id FROM privchat_channel_membership_interval
-         WHERE channel_id=$1 AND user_id<>$2 AND joined_pts<$3 AND (left_pts IS NULL OR left_pts>=$3)",
+    sqlx::query(
+        "INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,content,message_type)
+                 VALUES($1,$1,$1,6,'test',1)",
     )
     .bind(channel)
-    .bind(99i64) // 发送者不在这三人里
-    .bind(6i64)
-    .fetch_all(&p)
+    .execute(&p)
     .await
-    .expect("recipients query");
-    let mut ids: Vec<i64> = rows.iter().map(|r| r.get::<i64, _>("user_id")).collect();
-    ids.sort();
-    assert_eq!(ids, vec![a], "pts=6 时只有 A 在群里：B 已退、C 未入");
+    .unwrap();
+    for reader in [a, b, c] {
+        sqlx::query("INSERT INTO privchat_channel_read_cursor(user_id,channel_id,last_read_pts) VALUES($1,$2,10)")
+            .bind(reader).bind(channel).execute(&p).await.unwrap();
+    }
+    let page = detail::load(
+        &p,
+        DetailQuery {
+            user: channel,
+            channel,
+            message: channel,
+            days: 7,
+            after: 0,
+            limit: 10,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!((page.recipients, page.reads), (1, 1));
+    assert_eq!(page.readers[0].id, a);
 }
 
 /// 聚合水位是「除你之外的 MAX」，不指向任何具体的人（§6.5.8）。
@@ -162,15 +210,14 @@ async fn aggregate_is_a_max_not_one_persons_cursor() {
         .await
         .expect("cursor");
     }
-    let row: (Option<i64>,) = sqlx::query_as(
-        "SELECT MAX(last_read_pts) FROM privchat_channel_read_cursor WHERE channel_id=$1 AND user_id<>$2",
-    )
-    .bind(channel)
-    .bind(b) // 作者是 b：聚合要排除他自己
-    .fetch_one(&p)
-    .await
-    .expect("aggregate");
-    assert_eq!(row.0, Some(5), "排除 b 之后其他人的最大水位是 c 的 5");
+    for (pts, author) in [(1_i64, a), (2, b)] {
+        sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,content,message_type)
+                     VALUES($1,$2,$3,$4,'test',1)").bind(channel*100+pts).bind(channel).bind(author).bind(pts).execute(&p).await.unwrap();
+    }
+    assert_eq!(notify(&p, channel, c, 5).await, vec![(a, 7), (b, 5)]);
+    sqlx::query("UPDATE privchat_channel_read_cursor SET last_read_pts=7 WHERE channel_id=$1 AND user_id=$2")
+        .bind(channel).bind(a).execute(&p).await.unwrap();
+    assert_eq!(notify(&p, channel, c, 5).await, vec![(a, 7), (b, 7)]);
 }
 
 /// 群聚合必须能靠**补拉**恢复，不能只依赖那一次在线通知（§6.5.8）。
@@ -207,30 +254,9 @@ async fn group_aggregate_is_recoverable_by_backfill() {
         .await
         .expect("cursor");
     }
-    // 与 sync_channel_read_cursor_page 的 group_rows 同一条语句。
-    let row = sqlx::query(
-        r#"
-        SELECT cur.channel_id, 0::BIGINT AS user_id,
-               MAX(cur.last_read_pts) AS last_read_pts,
-               MAX(cur.sync_version) AS sync_version
-        FROM privchat_channel_read_cursor cur
-        JOIN privchat_channels ch ON ch.channel_id = cur.channel_id
-        JOIN privchat_channel_participants me
-             ON me.channel_id = cur.channel_id AND me.user_id = $1 AND me.left_at IS NULL
-        WHERE ch.channel_type = 1 AND cur.user_id <> $1 AND cur.channel_id = $2
-        GROUP BY cur.channel_id
-        HAVING MAX(cur.sync_version) > 0
-        "#,
-    )
-    .bind(author)
-    .bind(channel)
-    .fetch_one(&p)
-    .await
-    .expect("backfill must return the group aggregate");
-    assert_eq!(row.get::<i64, _>("user_id"), 0, "聚合行不得指向具体阅读者");
-    assert_eq!(
-        row.get::<i64, _>("last_read_pts"),
-        9,
-        "聚合是除自己外的 MAX，任意一人读到 9 就是 9"
-    );
+    let rows = cursors::load(&p, author, 0, Some(channel), 100)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].reader, rows[0].pts), (0, 9));
 }

@@ -16,7 +16,9 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     Ok(Some(text))
 }
 use crate::moderation::DetailQuery;
+use crate::moderation::{ReadTask, ReadWork};
 pub enum Query<'a> {
+    Read(ReadWork),
     Detail(DetailQuery),
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
@@ -37,6 +39,32 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Read(q) => {
+                b.put_u8(match q.task {
+                    ReadTask::Preview { .. } => 15,
+                    ReadTask::Notify { .. } => 16,
+                });
+                b.put_i64(q.reader);
+                b.put_i64(q.channel);
+                match q.task {
+                    ReadTask::Preview {
+                        requested,
+                        accepted,
+                    } => {
+                        b.put_i64(requested);
+                        b.put_i64(accepted);
+                    }
+                    ReadTask::Notify {
+                        previous,
+                        pts,
+                        after,
+                    } => {
+                        b.put_i64(previous);
+                        b.put_i64(pts);
+                        b.put_i64(after);
+                    }
+                }
+            }
             Self::Detail(q) => {
                 b.put_u8(14);
                 for v in [q.user, q.channel, q.message, q.days, q.after] {
@@ -201,6 +229,27 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                15 | 16 => {
+                    let task = match kind {
+                        15 => ReadTask::Preview {
+                            requested: r.number()?,
+                            accepted: r.number()?,
+                        },
+                        _ => ReadTask::Notify {
+                            previous: r.number()?,
+                            pts: r.number()?,
+                            after: r.number()?,
+                        },
+                    };
+                    ensure!(r.0.is_empty(), "trailing read request");
+                    let q = ReadWork {
+                        reader: a,
+                        channel: b,
+                        task,
+                    };
+                    q.check()?;
+                    Self::Read(q)
+                }
                 14 if r.0.len() == 25 => {
                     let q = DetailQuery {
                         user: a,
@@ -318,6 +367,9 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn read_work(&self, q: ReadWork) -> Result<Bytes> {
+        self.view.moderation_call(Query::Read(q), self.trace).await
+    }
     pub async fn detail(&self, q: DetailQuery) -> Result<Bytes> {
         self.view
             .moderation_call(Query::Detail(q), self.trace)
@@ -559,6 +611,51 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         DetailQuery { message: 0, ..q },
     ] {
         assert!(Query::Detail(bad).encode(t).is_err());
+    }
+    for task in [
+        ReadTask::Preview {
+            requested: 2,
+            accepted: 1,
+        },
+        ReadTask::Notify {
+            previous: 1,
+            pts: 2,
+            after: 0,
+        },
+    ] {
+        let req = ReadWork {
+            reader: 1,
+            channel: 2,
+            task,
+        };
+        let mut b = Query::Read(req).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&b)?.1,Query::Read(got) if got==req));
+        b.push(0);
+        assert!(Query::decode(&b).is_err());
+    }
+    for task in [
+        ReadTask::Preview {
+            requested: 1,
+            accepted: 2,
+        },
+        ReadTask::Notify {
+            previous: 2,
+            pts: 2,
+            after: 0,
+        },
+        ReadTask::Notify {
+            previous: 0,
+            pts: 1,
+            after: -1,
+        },
+    ] {
+        assert!(Query::Read(ReadWork {
+            reader: 1,
+            channel: 2,
+            task
+        })
+        .encode(t)
+        .is_err());
     }
     assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
     assert!(Query::ChannelIndex(1, -1).encode(t).is_err());

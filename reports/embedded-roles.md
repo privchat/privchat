@@ -1245,6 +1245,36 @@ readers, including older cursors when the newest update has a lower PTS.
 A failed remote read fails sync without advancing its version. The result
 can lag Raft until projection catches up.
 
+## Cursor advancement and notification targets
+
+Upgrade all Logic planning seeds before Msg. In regional plan mode,
+operation 15 receives the requested and visibility-clipped positions
+under the Msg ordering guard. Logic locks the channel and PTS rows on
+the projection primary. It rejects an excessive request even if clipping
+would put it in range. A duplicate returns the existing position.
+For a new position Logic validates the exact cursor and unread image
+by applying it and rolling the transaction back. Sequence gaps from
+abandoned previews are possible. Only Msg can propose the image. Cache
+updates wait for projected submission. A failed remote attempt never
+switches to local SQL. Standalone uses the embedded Logic upsert.
+
+In addition to the read grants below, the planner needs SELECT on
+`privchat_channel_pts`, `privchat_commit_log` and
+`privchat_message_dispatch_recipient`, UPDATE rights for locking
+channels and PTS, INSERT/UPDATE on cursors and user channels, and USAGE
+on `privchat_channel_read_cursor_sync_version_seq`. Apply migration 006
+before using the planner.
+
+After releasing the ordering guard, Msg requests operation 16 for each
+page of up to 256 authors. Logic uses the direct pair for direct receipts.
+For groups it considers distinct active authors of visible messages in
+the newly covered interval. The two highest reader positions suffice
+to exclude each author's own position, including tied maxima. Only
+author IDs and aggregate positions return to Msg. Delivery keeps reader
+and sender identifiers zero on group notifications. Each page uses a
+fresh projected snapshot. Cursor sync remains the recovery path if a
+notification fails after the cursor has committed.
+
 ## Read receipt counts and reader lists
 
 Operation 14 serves both RPCs through the same Logic implementation.

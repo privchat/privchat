@@ -671,6 +671,76 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         };
         sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$1,$2,9,1,'receipt')")
             .bind(group_id).bind(member).execute(&pool).await?;
+        use privchat_internal::moderation::{ReadTask, ReadWork};
+        use privchat_logic::read_cursor::work::{self, Reply};
+        let preview = |requested, accepted| ReadWork {
+            reader: owner,
+            channel: group_id,
+            task: ReadTask::Preview {
+                requested,
+                accepted,
+            },
+        };
+        sqlx::query("INSERT INTO privchat_channel_pts(channel_id,current_pts) VALUES ($1,20) ON CONFLICT(channel_id) DO UPDATE SET current_pts=20")
+            .bind(group_id).execute(&pool).await?;
+        assert!(matches!(
+            work::remote(&remote, preview(21, 10)).await?,
+            Reply::BeyondHead(20)
+        ));
+        assert!(matches!(
+            work::remote(&remote, preview(9, 8)).await?,
+            Reply::Unchanged(9)
+        ));
+        let Reply::Advance(change) = work::remote(&remote, preview(20, 12)).await? else {
+            anyhow::bail!("missing cursor preview")
+        };
+        assert_eq!((change.previous, change.pts, change.head), (9, 12, 20));
+        let notify = ReadWork {
+            reader: owner,
+            channel: group_id,
+            task: ReadTask::Notify {
+                previous: 0,
+                pts: 9,
+                after: 0,
+            },
+        };
+        // The author owns the maximum (15). The runner-up is 9, not the rolled-back preview (12).
+        assert!(
+            matches!(work::remote(&remote,notify).await?,Reply::Group(rows) if rows==vec![(member,9)])
+        );
+        let mut tx = pool.begin().await?;
+        let image = privchat_logic::image::Image::ReadCursor(change);
+        image.persist(&mut tx).await?;
+        tx.commit().await?;
+        assert!(matches!(
+            work::remote(&remote, preview(12, 12)).await?,
+            Reply::Unchanged(12)
+        ));
+        assert!(
+            matches!(work::remote(&remote,notify).await?,Reply::Group(rows) if rows==vec![(member,12)])
+        );
+        let skip = ReadWork {
+            task: ReadTask::Notify {
+                previous: 9,
+                pts: 12,
+                after: 0,
+            },
+            ..notify
+        };
+        assert!(matches!(work::remote(&remote,skip).await?,Reply::Group(rows) if rows.is_empty()));
+        let next = ReadWork {
+            task: ReadTask::Notify {
+                previous: 0,
+                pts: 12,
+                after: member,
+            },
+            ..notify
+        };
+        assert!(matches!(work::remote(&remote,next).await?,Reply::Group(rows) if rows.is_empty()));
+        assert_eq!(
+            privchat_logic::read_cursor::head(&pool, group_id).await?,
+            20
+        );
         let first = detail::remote(&remote, receipt).await?.unwrap();
         assert_eq!((first.recipients, first.reads, first.more), (1, 1, false));
         assert_eq!(first.readers.len(), 1);
@@ -799,6 +869,18 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             detail::remote(&remote, receipt).await?,
             Err(Denied::Membership)
         );
+        assert!(
+            matches!(work::remote(&remote,notify).await?,Reply::Group(rows) if rows.is_empty())
+        );
+        assert!(work::remote(
+            &remote,
+            ReadWork {
+                reader: member,
+                ..preview(18, 18)
+            }
+        )
+        .await
+        .is_err());
         let DirectPlan::New(cmd) =
             DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
         else {
@@ -827,8 +909,20 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!(projected.channel_id, direct);
         assert_eq!(index::remote(&remote, member, 0).await?, vec![(direct, 0)]);
         assert_eq!(index::remote(&remote, owner, 0).await?.len(), 2);
-        sqlx::query("INSERT INTO privchat_channel_read_cursor(channel_id,user_id,last_read_pts) VALUES ($1,$2,7)")
-            .bind(direct).bind(owner).execute(&pool).await?;
+        for (pts, previous, advanced) in [(7, 0, true), (6, 7, false)] {
+            let stored = privchat_logic::read_cursor::standalone_upsert(
+                &pool,
+                owner as u64,
+                direct as u64,
+                pts,
+                None,
+            )
+            .await?;
+            assert_eq!(
+                (stored.previous_pts, stored.last_read_pts, stored.advanced),
+                (previous, 7, advanced)
+            );
+        }
         let dm_page = cursors::remote(&remote, member, 0, Some(direct), 200).await?;
         assert_eq!(dm_page.len(), 1);
         assert_eq!(
@@ -838,6 +932,9 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(cursors::remote(&remote, i64::MAX, 0, None, 200)
             .await?
             .is_empty());
+        assert!(
+            matches!(work::remote(&remote,ReadWork{channel:direct,..notify}).await?,Reply::Direct(peer) if peer==member)
+        );
         let dm = snapshot::remote(&remote, direct, None).await?.unwrap();
         assert_eq!(dm.head.direct_user1_id, Some(owner));
         assert_eq!(dm.head.direct_user2_id, Some(member));
@@ -1053,6 +1150,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(work::remote(&wrong, notify).await.is_err());
+        assert!(work::remote(&wrong, preview(14, 14)).await.is_err());
         assert!(detail::remote(&wrong, receipt).await.is_err());
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());

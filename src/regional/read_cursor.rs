@@ -1,10 +1,10 @@
 //! An accepted cursor and its unread projection move together. Never consult
 //! the current clock, delivery tracker or a cache during state-machine replay.
 use super::*;
-use sqlx::PgPool;
 
 pub use privchat_internal::timeline::ReadCursor;
 
+#[cfg(test)]
 async fn plan(
     tx: &mut Transaction<'_, Postgres>,
     reader: i64,
@@ -22,30 +22,12 @@ async fn plan(
 }
 
 // Caller holds the exclusive regional order guard through cache refresh.
-pub(crate) async fn advance(
-    pool: &PgPool,
-    reader: u64,
-    channel: u64,
-    pts: u64,
-) -> Result<(u64, Option<u64>)> {
-    let mut tx = pool.begin().await?;
-    let (previous, action) = plan(
-        &mut tx,
-        reader.try_into()?,
-        channel.try_into()?,
-        pts.try_into()?,
-    )
-    .await?;
-    let Some(action) = action else {
-        tx.rollback().await?;
-        return Ok((previous.try_into()?, None));
-    };
+pub(crate) async fn advance(action: ReadCursor) -> Result<(u64, Option<u64>)> {
+    action.validate()?;
+    let previous = action.previous as u64;
     let unread = action.unread as u64;
-    let image = Image::ReadCursor(action);
-    image.persist(&mut tx).await?;
-    tx.rollback().await?;
-    image.submit_projected().await?;
-    Ok((previous.try_into()?, Some(unread)))
+    Image::ReadCursor(action).submit_projected().await?;
+    Ok((previous, Some(unread)))
 }
 
 #[cfg(test)]
