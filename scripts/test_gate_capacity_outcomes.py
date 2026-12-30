@@ -9,11 +9,23 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from gate_capacity import Capacity, order_failures, pair_admission_error, report_line
+from gate_capacity import Capacity, order_failures, voter_events, pair_admission_error, report_line
 from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_voter_events_keep_only_known_categories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"raft-1.log"
+            self.assertIsNone(voter_events(path))
+            path.write_bytes(b"Error: secret\n" + b"x"*1048576 +
+                b"\nregional projection unavailable: sensitive\nretiring regional writer\n"
+                b"Error: Msg ingress stopped: private\n"
+                b"cannot confirm single-instance advisory lock; terminating\nError: partial")
+            self.assertEqual(voter_events(path), {
+                "projection_stopped": 1, "writer_retired": 1,
+                "writer_lock_unconfirmed": 1, "ingress_stopped": 1})
+
     def test_order_failure_tail_excludes_payloads_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/"raft-2.log"

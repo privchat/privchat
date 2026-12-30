@@ -27,23 +27,56 @@ def report_line(*parts, flush=True):
         print(*parts, flush=flush)
 
 
+def _tail_records(path):
+    # Keep the scan bounded. Never include partial edge records.
+    limit = 1024 * 1024
+    with path.open("rb") as log:
+        start = max(0, log.seek(0, os.SEEK_END) - limit)
+        log.seek(start)
+        if start:
+            log.readline(limit)
+        for line in log.read(limit).splitlines(keepends=True):
+            if line.endswith(b"\n"):
+                yield line
+
+
 def order_failures(path):
-    # Only retain fixed stage counts. Ignore partial records on both edges.
     counts = {}
     try:
-        with path.open("rb") as log:
-            start = max(0, log.seek(0, os.SEEK_END) - 1024 * 1024)
-            log.seek(start)
-            if start:
-                log.readline(1024 * 1024)
-            for line in log.read(1024 * 1024).splitlines(keepends=True):
-                match = re.fullmatch(rb"regional_order_failure (shared|channel|claims|barrier)\n", line)
-                if match:
-                    stage = match[1].decode("ascii")
-                    counts[stage] = counts.get(stage, 0) + 1
+        for line in _tail_records(path):
+            match = re.fullmatch(rb"regional_order_failure (shared|channel|claims|barrier)\n", line)
+            if match:
+                stage = match[1].decode("ascii")
+                counts[stage] = counts.get(stage, 0) + 1
     except OSError:
         return None
     return counts
+
+
+def voter_events(path):
+    # A voter may exec a fresh process after fencing. These markers are
+    # evidence of events, not necessarily the reason for the final exit.
+    patterns = (
+        (b"cannot confirm single-instance advisory lock", "writer_lock_unconfirmed"),
+        (b"unresolved shard proposal, fencing coordinator", "shard_fence"),
+        (b"regional projection unavailable:", "projection_stopped"),
+        (b"retiring regional writer", "writer_retired"),
+        (b"cannot restart voter:", "restart_failed"),
+        (b"waiting for previous PostgreSQL writer:", "writer_wait"),
+        (b"Msg ingress stopped:", "ingress_stopped"),
+        (b"panicked at ", "panic"),
+        (b"Error: ", "process_error"),
+    )
+    events = {}
+    try:
+        for line in _tail_records(path):
+            for marker, name in patterns:
+                if marker in line:
+                    events[name] = events.get(name, 0) + 1
+                    break
+    except OSError:
+        return None
+    return events
 
 
 def pair_admission_error(groups):
@@ -434,6 +467,8 @@ class Capacity:
                     registrations=sum(b"registered at" in line for line in log)
                 report_line("gate",i,"registrations",registrations,"drain",self.stats(name),flush=True)
             if self.raft:
+                report_line("voter log events", {node: voter_events(self.tmp/f"raft-{node}.log")
+                                                  for node in self.voter_ids})
                 report_line("order failures in coordinator log tail", order_failures(self.tmp/self.leader_log))
                 report_line("raft", self.raft_sample(), flush=True)
             raise
