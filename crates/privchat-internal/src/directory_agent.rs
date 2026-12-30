@@ -707,18 +707,65 @@ impl PublicationClient {
     }
 }
 
+// Keep only the Arc swap under a synchronous lock. Neither a handshake nor
+// a request may hold it across an await, including during cancellation.
+struct LookupSeed<T> {
+    handshake: tokio::sync::Mutex<()>,
+    cached: RwLock<Option<Arc<T>>>,
+}
+
+impl<T> LookupSeed<T> {
+    fn new() -> Self {
+        Self {
+            handshake: tokio::sync::Mutex::new(()),
+            cached: RwLock::new(None),
+        }
+    }
+
+    fn current(&self) -> Option<Arc<T>> {
+        self.cached.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    async fn acquire<F, Fut>(&self, check: impl Fn() -> Result<()>, connect: F) -> Result<Arc<T>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        check()?;
+        if let Some(client) = self.current() {
+            return Ok(client);
+        }
+        let _guard = self.handshake.lock().await;
+        check()?;
+        if let Some(client) = self.current() {
+            return Ok(client);
+        }
+        let client = Arc::new(connect().await?);
+        *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+        Ok(client)
+    }
+
+    fn invalidate(&self, failed: &Arc<T>, rotate: impl FnOnce()) {
+        let mut slot = self.cached.write().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|live| Arc::ptr_eq(live, failed)) {
+            *slot = None;
+            rotate();
+        }
+    }
+}
+
 // A blocked TLS handshake must not hold the retry path to a different seed.
 // The hint is not an authority decision. Every attempt rechecks its Msg grant.
 struct LookupSlots {
     preferred: AtomicUsize,
-    clients: Vec<tokio::sync::Mutex<Option<Arc<Client>>>>,
+    clients: Vec<LookupSeed<Client>>,
 }
 
 impl LookupSlots {
     fn new(count: usize) -> Self {
         Self {
             preferred: AtomicUsize::new(0),
-            clients: (0..count).map(|_| tokio::sync::Mutex::new(None)).collect(),
+            clients: (0..count).map(|_| LookupSeed::new()).collect(),
         }
     }
 
@@ -897,26 +944,20 @@ impl View {
             let index = next();
             let seed = &connection.clients[index];
             async move {
-                let connected = tokio::time::timeout_at(attempt, async {
-                    let mut slot = seed.lock().await;
+                let check = || {
                     ensure!(tokio::time::Instant::now() < attempt, "Logic attempt elapsed");
-                    // A queued caller may acquire the lock just after a peer
-                    // timed out this seed. Skip it on the first attempt only.
+                    ensure!(current(), "Msg lease changed");
                     if attempt < deadline {
                         ensure!(connection.preferred.load(Ordering::Relaxed) == index,
                             "Logic seed rotated");
                     }
-                    if let Some(c) = slot.as_ref() {
-                        return Ok::<_, anyhow::Error>(c.clone());
-                    }
-                    let tls = &link.tls;
-                    let addr = tls.seeds[index].address;
-                    let client =
-                        Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
-                    *slot = Some(client.clone());
-                    Ok(client)
-                }).await;
-                if !matches!(&connected, Ok(Ok(_))) {
+                    Ok(())
+                };
+                let tls = &link.tls;
+                let connected = tokio::time::timeout_at(attempt, seed.acquire(check, || {
+                    Client::connect(tls.seeds[index].address, &tls.name, &tls.ca, &tls.cert, &tls.key)
+                })).await;
+                if !matches!(&connected, Ok(Ok(_))) && seed.current().is_none() {
                     connection.failed(index);
                 }
                 let client = connected??;
@@ -928,14 +969,7 @@ impl View {
                     tokio::time::timeout_at(attempt, client.moderation_request(data.clone(), trace))
                         .await;
                 if !matches!(&result, Ok(Ok(_))) {
-                    connection.failed(index);
-                    // Never wait behind a replacement handshake. If another
-                    // caller has replaced the client, leave the new one intact.
-                    if let Ok(mut slot) = seed.try_lock() {
-                        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
-                            *slot = None;
-                        }
-                    }
+                    seed.invalidate(&client, || connection.failed(index));
                 }
                 result?
             }
@@ -1086,7 +1120,7 @@ async fn blocked_seed_does_not_serialize_heads_retry() -> Result<()> {
     use tokio::time::{timeout_at, Instant};
 
     let slots = LookupSlots::new(2);
-    let _handshake = slots.clients[0].lock().await;
+    let _handshake = slots.clients[0].handshake.lock().await;
     let mut next = slots.attempts();
     let mut concurrent = slots.attempts();
     assert_eq!(concurrent(), 0);
@@ -1100,7 +1134,7 @@ async fn blocked_seed_does_not_serialize_heads_retry() -> Result<()> {
             let index = next();
             let slots = &slots;
             async move {
-                match timeout_at(until, slots.clients[index].lock()).await {
+                match timeout_at(until, slots.clients[index].handshake.lock()).await {
                     Ok(_guard) => Ok(bytes::Bytes::from_static(&[1])),
                     Err(error) => {
                         slots.failed(index);
@@ -1115,5 +1149,64 @@ async fn blocked_seed_does_not_serialize_heads_retry() -> Result<()> {
     slots.failed(0);
     assert_eq!(slots.attempts()(), 1);
     assert_eq!(LookupSlots::new(1).attempts()(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_failure_cannot_evict_or_rotate_a_reconnected_seed() -> Result<()> {
+    let seed = LookupSeed::new();
+    let open = || seed.acquire(|| Ok(()), || async { Ok(7u32) });
+    let (one, two) = tokio::try_join!(open(), open())?;
+    assert!(Arc::ptr_eq(&one, &two));
+    let guard = seed.handshake.lock().await;
+    let warm = seed.acquire(|| Ok(()), || async { anyhow::bail!("must reuse") });
+    assert!(Arc::ptr_eq(&one, &timeout(Duration::from_secs(1), warm).await??));
+    let mut rotations = 0;
+    seed.invalidate(&one, || rotations += 1);
+    assert!(seed.current().is_none());
+    drop(guard);
+    let replacement = open().await?;
+    seed.invalidate(&two, || rotations += 1);
+    assert_eq!(rotations, 1);
+    assert!(Arc::ptr_eq(&replacement, &seed.current().unwrap()));
+    assert!(!Arc::ptr_eq(&one, &replacement));
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_handshake_rechecks_grant_and_cancellation_releases_slot() -> Result<()> {
+    use std::cell::Cell;
+    let seed = LookupSeed::<u8>::new();
+    let valid = Cell::new(true);
+    let guard = seed.handshake.lock().await;
+    let waiting = seed.acquire(
+        || {
+            ensure!(valid.get(), "expired");
+            Ok(())
+        },
+        || async { panic!("expired caller started a connection") },
+    );
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("handshake should be queued"),
+        _ = std::future::ready(()) => {}
+    }
+    valid.set(false);
+    drop(guard);
+    assert_eq!(waiting.await.unwrap_err().to_string(), "expired");
+    {
+        let silent = seed.acquire(|| Ok(()), std::future::pending);
+        tokio::pin!(silent);
+        tokio::select! {
+            biased;
+            _ = &mut silent => panic!("silent handshake completed"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(seed.handshake.try_lock().is_err());
+    }
+    assert!(seed.current().is_none());
+    assert!(seed.handshake.try_lock().is_ok());
+    assert_eq!(*seed.acquire(|| Ok(()), || async { Ok(3) }).await?, 3);
     Ok(())
 }

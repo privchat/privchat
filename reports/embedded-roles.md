@@ -2495,3 +2495,10 @@ same Msg grant and 500 ms absolute deadline. A valid negative reply is final.
 A connection can be retained per seed per class, up to three per configured
 seed for these lookups, in addition to registration and other traffic.
 The shared 32-call admission limit is unchanged.
+
+A warm lookup clones the cached client without joining the TLS handshake
+queue. Concurrent cold callers share one handshake per seed and check
+their lease and deadline again after acquiring its lock. Dropping a pending
+handshake leaves the slot available. A failed RPC can evict and rotate only
+the exact client it used. A late failure from an earlier connection leaves
+the replacement and its seed preference intact.
