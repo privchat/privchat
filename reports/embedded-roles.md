@@ -1038,8 +1038,10 @@ use the existing four service binaries and the following settings.
 3. After fencing all cursor rows, the coordinator binds each slot term
    to its directory cluster, voter name and process boot UUID in
    `privchat_raft_projector`. Startup needs permission to create this
-   table and update the bindings. Logic needs SELECT on it plus the
-   existing projection DML privileges. A valid lease with readiness
+   table, add the recovery marker and update the bindings. Logic needs
+   SELECT on the bindings, UPDATE on the recovered_term column, read
+   access to the live and retired ID floors, SELECT and UPDATE on the
+   repaired sequences and the existing projection DML privileges. A valid lease with readiness
    zero permits catch-up before the coordinator serves Gate traffic.
 4. Check the new term and persisted prefix in PostgreSQL before
    admission. Do not use a directory lease alone as proof of ownership.
@@ -1056,10 +1058,26 @@ exact persisted index and log term. A lost receipt requires a new probe
 and Msg WAL verification. A stale fence stops the projection worker.
 A failed transport attempt rotates to the next seed on retry.
 
-This moves steady-state batch writes to Logic. Msg still uses embedded
-startup fencing, sequence repair, route reads and other SQL paths.
-The extra probe and write round trips need separate capacity and fault
-testing before enabling this option by default.
+After the startup read barrier, Msg sends the coordinator term and
+one verified persisted index per slot to the same listener. The selector
+is `PC/logic/recover/1`. Logic locks all cursor rows in slot order and
+checks the registered writer against each slot term. It rejects a
+missing slot, a different boot or a database behind any supplied index.
+Logic validates the directory before repairing sequence floors. The
+reply includes the coordinator term, group count and 4096 ordered
+owner/epoch pairs for multiple groups. A single group has no directory.
+Msg independently validates the reply before admitting Gate traffic.
+
+The slot-one binding records the last successful recovery term in
+`recovered_term`. A lost response can be retried against another Logic
+seed within the original 60-second budget. A retry after commit reads
+the directory without repairing sequences again. PostgreSQL sequence
+updates survive transaction rollback, so repair only advances floors.
+An older coordinator or boot cannot repeat the operation.
+
+Upgrade every projection listener before enabling this path on voters.
+Msg still performs the initial PostgreSQL bootstrap and binding through
+embedded Logic. Other application SQL paths also remain in the process.
 
 ### Remote projection release checks
 

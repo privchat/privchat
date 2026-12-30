@@ -205,3 +205,168 @@ fn projection_frame_rejects_truncation_and_suffix() -> Result<()> {
     assert!(Query::decode(&extra).is_err());
     Ok(())
 }
+
+use crate::ports::{PartitionRoute, RouteDirectory};
+
+pub const RECOVER: &[u8] = b"PC/logic/recover/1";
+
+/// Called after Msg has verified all committed WAL prefixes. The receiver
+/// checks every slot in the same transaction before touching any sequence.
+pub struct Recovery {
+    pub term: i64,
+    pub positions: Vec<u64>,
+}
+
+impl Recovery {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.term > 0
+                && self.positions.len().is_power_of_two()
+                && self.positions.len() <= 16
+                && self.positions.iter().all(|n| *n <= i64::MAX as u64),
+            "invalid recovery prefix"
+        );
+        Ok(())
+    }
+    fn encode(&self, token: Token) -> Result<Bytes> {
+        self.validate()?;
+        let mut b = BytesMut::new();
+        put_token(&mut b, token);
+        b.put_i64(self.term);
+        b.put_u8(self.positions.len() as u8);
+        for &n in &self.positions {
+            b.put_u64(n);
+        }
+        Ok(b.freeze())
+    }
+    pub fn decode(data: &[u8]) -> Result<(Token, Self)> {
+        let mut r = Reader(data);
+        let t = r.token()?;
+        let term = r.number()?;
+        let count = r.byte()? as usize;
+        ensure!(
+            count <= 16 && r.0.len() == count * 8,
+            "invalid recovery length"
+        );
+        let mut positions = Vec::with_capacity(count);
+        for _ in 0..count {
+            positions.push(r.number()?.try_into()?);
+        }
+        let q = Self { term, positions };
+        q.validate()?;
+        Ok((t, q))
+    }
+    fn rows(&self) -> usize {
+        if self.positions.len() == 1 {
+            0
+        } else {
+            4096
+        }
+    }
+    pub fn reply(&self, rows: &[PartitionRoute]) -> Result<Vec<u8>> {
+        ensure!(rows.len() == self.rows(), "incomplete recovery directory");
+        let mut b = BytesMut::with_capacity(10 + rows.len() * 9);
+        b.put_u8(1);
+        b.put_i64(self.term);
+        b.put_u8(self.positions.len() as u8);
+        for (id, row) in rows.iter().enumerate() {
+            ensure!(
+                row.partition == id && row.owner < self.positions.len() && row.epoch >= 0,
+                "invalid recovery route"
+            );
+            b.put_u8(row.owner as u8);
+            b.put_i64(row.epoch);
+        }
+        Ok(b.to_vec())
+    }
+    fn answer(&self, data: &[u8]) -> Result<RecoveredRoutes> {
+        if data == [2] {
+            return Err(FenceLost("remote recovery fence lost").into());
+        }
+        let mut r = Reader(data);
+        ensure!(
+            r.byte()? == 1
+                && r.number()? == self.term
+                && r.byte()? as usize == self.positions.len()
+                && r.0.len() == self.rows() * 9,
+            "invalid recovery receipt"
+        );
+        let mut rows = Vec::with_capacity(self.rows());
+        for partition in 0..self.rows() {
+            let owner = r.byte()? as usize;
+            let epoch = r.number()?;
+            ensure!(
+                owner < self.positions.len() && epoch >= 0,
+                "invalid recovered route"
+            );
+            rows.push(PartitionRoute {
+                partition,
+                owner,
+                epoch,
+            });
+        }
+        Ok(RecoveredRoutes(rows))
+    }
+}
+
+pub struct RecoveredRoutes(Vec<PartitionRoute>);
+impl RouteDirectory for RecoveredRoutes {
+    async fn directory(&self) -> Result<Vec<PartitionRoute>> {
+        Ok(self.0.clone())
+    }
+}
+impl Client {
+    pub async fn recover_projection(
+        &self,
+        q: &Recovery,
+        token: Token,
+        trace: Uuid,
+        budget: Duration,
+    ) -> Result<RecoveredRoutes> {
+        let opts = RequestOptions::new()
+            .metadata(crate::trace_header::encode(RECOVER, trace)?)
+            .timeout(budget);
+        let data = self.0.request_with_options(q.encode(token)?, opts).await?;
+        q.answer(&data)
+    }
+}
+#[test]
+fn projection_recovery_requires_a_complete_directory() -> Result<()> {
+    let t = Token {
+        epoch: Uuid::new_v4(),
+        boot: Uuid::new_v4(),
+        lease: Uuid::new_v4(),
+        generation: 1,
+    };
+    let q = Recovery {
+        term: 7,
+        positions: vec![3, 6],
+    };
+    let wire = q.encode(t)?;
+    for n in 0..wire.len() {
+        assert!(Recovery::decode(&wire[..n]).is_err());
+    }
+    assert_eq!(Recovery::decode(&wire)?.1.positions, q.positions);
+    let rows: Vec<_> = (0..4096)
+        .map(|partition| PartitionRoute {
+            partition,
+            owner: partition % 2,
+            epoch: 4,
+        })
+        .collect();
+    let mut b = q.reply(&rows)?;
+    assert_eq!(q.answer(&b)?.0[4095].owner, 1);
+    assert!(q.answer(&b[..b.len() - 1]).is_err());
+    b[10] = 2;
+    assert!(q.answer(&b).is_err());
+    b[10] = 0;
+    b[8] = 6;
+    assert!(q.answer(&b).is_err());
+    assert!(q.reply(&rows[..4095]).is_err());
+    let one = Recovery {
+        term: 7,
+        positions: vec![3],
+    };
+    assert!(one.answer(&one.reply(&[])?)?.0.is_empty());
+    Ok(())
+}

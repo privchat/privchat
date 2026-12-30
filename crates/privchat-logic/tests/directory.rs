@@ -488,19 +488,80 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                 1
             );
             assert!(!source.0);
-            sqlx::query("UPDATE privchat_raft_cursor SET term=8")
+            use privchat_internal::ports::RouteDirectory;
+            sqlx::raw_sql(
+                "CREATE TABLE privchat_raft_retired(
+                  slot smallint PRIMARY KEY,channel_id bigint,group_version bigint,
+                  member_version bigint,entity_version bigint,device_id bigint);
+                INSERT INTO privchat_raft_retired SELECT 1,0,0,0,0,last_value+100
+                  FROM privchat_user_devices_id_seq",
+            )
+            .execute(&pool)
+            .await?;
+            assert!(matches!(remote.recover(7,vec![2]).await, Err(e) if e.is::<FenceLost>()));
+            assert!(remote
+                .recover(7, vec![1])
+                .await?
+                .directory()
+                .await?
+                .is_empty());
+            let high: i64 =
+                sqlx::query_scalar("SELECT last_value FROM privchat_user_devices_id_seq")
+                    .fetch_one(&pool)
+                    .await?;
+            let retired: i64 = sqlx::query_scalar("SELECT device_id FROM privchat_raft_retired")
+                .fetch_one(&pool)
+                .await?;
+            assert!(high >= retired);
+            // A delayed retry must not repair again after the original receipt.
+            sqlx::query("UPDATE privchat_raft_retired SET device_id=$1")
+                .bind(high + 100)
                 .execute(&pool)
                 .await?;
+            remote.recover(7, vec![1]).await?;
+            let same: i64 =
+                sqlx::query_scalar("SELECT last_value FROM privchat_user_devices_id_seq")
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(same, high);
+            sqlx::raw_sql(
+                "UPDATE privchat_raft_cursor SET term=8;
+                INSERT INTO privchat_raft_cursor VALUES (2,'b',12,4,3)",
+            )
+            .execute(&pool)
+            .await?;
+            assert!(matches!(remote.recover(7,vec![1]).await, Err(e) if e.is::<FenceLost>()));
             assert!(
                 matches!(remote.project("a".into(),0,7,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
             );
+            let mut tx = pool.begin().await?;
+            privchat_logic::route_projection::init(&mut tx, 2).await?;
+            tx.commit().await?;
+            remote.bind(&store, 8).await?;
+            assert!(matches!(remote.recover(8,vec![1,5]).await, Err(e) if e.is::<FenceLost>()));
+            let alternate = Projector::new(lease.clone(), &settings("msg"), vec![closed, addr])?;
+            let routes = alternate.recover(8, vec![1, 4]).await?.directory().await?;
+            assert_eq!(routes.len(), 4096);
+            assert!(routes
+                .iter()
+                .enumerate()
+                .all(|(n, r)| r.partition == n && r.owner == n % 2 && r.epoch == 0));
+            let repaired: i64 =
+                sqlx::query_scalar("SELECT last_value FROM privchat_user_devices_id_seq")
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(repaired, high + 100);
+            sqlx::query("UPDATE privchat_raft_cursor SET term=term+1")
+                .execute(&pool)
+                .await?;
             store
-                .bind_projector(8, Uuid::new_v4(), &cluster, "msg")
+                .bind_projector(9, Uuid::new_v4(), &cluster, "msg")
                 .await?;
             assert!(
-                matches!(remote.project("a".into(),0,8,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
+                matches!(remote.project("a".into(),0,9,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
             );
-            sqlx::raw_sql("DROP TABLE privchat_raft_projector,privchat_raft_cursor")
+            assert!(matches!(remote.recover(9,vec![1,4]).await,Err(e) if e.is::<FenceLost>()));
+            sqlx::raw_sql("DROP TABLE privchat_raft_routes,privchat_raft_retired,privchat_raft_projector,privchat_raft_cursor")
                 .execute(&pool)
                 .await?;
         }

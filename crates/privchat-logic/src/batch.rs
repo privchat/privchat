@@ -41,20 +41,25 @@ impl SequenceRepair for ProjectionStore {
 
 impl RouteDirectory for ProjectionStore {
     async fn directory(&self) -> Result<Vec<PartitionRoute>> {
-        // One extra row distinguishes a malformed oversized directory from a full one.
-        let rows: Vec<(i32,i32,i64)> = sqlx::query_as(
-            "SELECT partition_id,owner_group,epoch FROM public.privchat_raft_routes ORDER BY partition_id LIMIT 4097")
-            .fetch_all(&self.0).await?;
-        rows.into_iter()
-            .map(|(partition, owner, epoch)| {
-                Ok(PartitionRoute {
-                    partition: partition.try_into()?,
-                    owner: owner.try_into()?,
-                    epoch,
-                })
-            })
-            .collect()
+        let mut conn = self.0.acquire().await?;
+        read_directory(&mut conn).await
     }
+}
+
+pub(crate) async fn read_directory(conn: &mut sqlx::PgConnection) -> Result<Vec<PartitionRoute>> {
+    // One extra row distinguishes a malformed oversized directory from a full one.
+    let rows: Vec<(i32,i32,i64)> = sqlx::query_as(
+            "SELECT partition_id,owner_group,epoch FROM public.privchat_raft_routes ORDER BY partition_id LIMIT 4097")
+            .fetch_all(conn).await?;
+    rows.into_iter()
+        .map(|(partition, owner, epoch)| {
+            Ok(PartitionRoute {
+                partition: partition.try_into()?,
+                owner: owner.try_into()?,
+                epoch,
+            })
+        })
+        .collect()
 }
 
 impl<I: PersistImage> ProjectionTarget<I> for ProjectionStore {

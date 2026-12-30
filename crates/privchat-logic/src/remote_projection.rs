@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use privchat_internal::{
     directory_agent::{private_key, Settings, View},
     directory_link::{
-        projection::{Query, Write},
+        projection::{Query, RecoveredRoutes, Recovery, Write},
         Client,
     },
     ports::{FenceLost, ProjectionSource, ProjectionTarget},
@@ -44,9 +44,10 @@ impl ProjectionStore {
             FenceLost("invalid projection coordinator")
         );
         sqlx::query("CREATE TABLE IF NOT EXISTS public.privchat_raft_projector(slot smallint PRIMARY KEY REFERENCES public.privchat_raft_cursor(slot) ON DELETE CASCADE,term bigint NOT NULL, boot uuid NOT NULL, group_count smallint NOT NULL, cluster text NOT NULL, node text NOT NULL)").execute(&mut *tx).await?;
+        sqlx::query("ALTER TABLE public.privchat_raft_projector ADD COLUMN IF NOT EXISTS recovered_term bigint NOT NULL DEFAULT 0").execute(&mut *tx).await?;
         for (i, &(slot, term)) in rows.iter().enumerate() {
             ensure!(slot as usize == i + 1, "incomplete projection slots");
-            let n=sqlx::query("INSERT INTO public.privchat_raft_projector AS p VALUES ($1,$2,$3,$4,$5,$6)
+            let n=sqlx::query("INSERT INTO public.privchat_raft_projector AS p (slot,term,boot,group_count,cluster,node) VALUES ($1,$2,$3,$4,$5,$6)
                 ON CONFLICT(slot) DO UPDATE SET term=excluded.term,boot=excluded.boot,group_count=excluded.group_count,cluster=excluded.cluster,node=excluded.node
                 WHERE p.term<excluded.term OR (p.term=excluded.term AND p.boot=excluded.boot AND p.group_count=excluded.group_count AND p.cluster=excluded.cluster AND p.node=excluded.node)")
                 .bind(slot).bind(term).bind(boot).bind(rows.len() as i16).bind(cluster).bind(node).execute(&mut *tx).await?;
@@ -75,6 +76,71 @@ impl Service {
         ensure!(writable, "projection requires writable PostgreSQL");
         Ok(Self(pool.into()))
     }
+    pub(crate) async fn recover(
+        &self,
+        d: &Directory,
+        who: &Principal,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let (token, q) = Recovery::decode(data)?;
+        d.require_projector(who, token).await?;
+        let mut tx = self.0 .0.begin().await?;
+        // Lock in the same slot order as bootstrap, before touching bindings.
+        let cursors: Vec<(i16, i64, i64)> = sqlx::query_as(
+            "SELECT slot,term,persisted FROM public.privchat_raft_cursor ORDER BY slot FOR UPDATE",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        ensure!(
+            cursors.len() == q.positions.len() && cursors[0].1 == q.term,
+            FenceLost("recovery coordinator changed")
+        );
+        let bindings: Vec<(i16, i64, i64)> = sqlx::query_as(
+            "SELECT slot,term,recovered_term FROM public.privchat_raft_projector
+            WHERE cluster=$1 AND node=$2 AND boot=$3 AND group_count=$4 ORDER BY slot FOR UPDATE",
+        )
+        .bind(d.cluster())
+        .bind(&who.node)
+        .bind(token.boot)
+        .bind(cursors.len() as i16)
+        .fetch_all(&mut *tx)
+        .await?;
+        ensure!(
+            bindings.len() == cursors.len(),
+            FenceLost("incomplete recovery binding")
+        );
+        for (i, &(slot, term, index)) in cursors.iter().enumerate() {
+            ensure!(
+                slot as usize == i + 1
+                    && bindings[i].0 == slot
+                    && bindings[i].1 == term
+                    && index >= q.positions[i] as i64,
+                FenceLost("stale recovery prefix")
+            );
+        }
+        let rows = if cursors.len() > 1 {
+            crate::batch::read_directory(&mut tx).await?
+        } else {
+            Vec::new()
+        };
+        let reply = q.reply(&rows)?;
+        // PostgreSQL setval is not rolled back. It only raises floors.
+        // After a lost reply a duplicate must never repair an active writer.
+        ensure!(
+            bindings[0].2 <= q.term,
+            FenceLost("invalid recovery marker")
+        );
+        if bindings[0].2 < q.term {
+            crate::projection::repair_locked(&mut tx).await?;
+            sqlx::query("UPDATE public.privchat_raft_projector SET recovered_term=$1 WHERE slot=1")
+                .bind(q.term)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(reply)
+    }
+
     pub(crate) async fn apply(
         &self,
         d: &Directory,
@@ -162,9 +228,8 @@ impl Remote {
             )
             .await
     }
-    async fn request(&self, q: &Query, trace: Uuid, deadline: Duration) -> Result<(u64, i64)> {
+    async fn client(&self) -> Result<Arc<Client>> {
         let c = &self.channel;
-        let token = self.view.projection_grant()?;
         let client = {
             let mut slot = c.slot.lock().await;
             if slot.1.is_none() {
@@ -176,12 +241,58 @@ impl Remote {
             }
             slot.1.clone().context("missing projection connection")?
         };
+        Ok(client)
+    }
+    async fn invalidate(&self, client: &Arc<Client>) {
+        let mut slot = self.channel.slot.lock().await;
+        if slot.1.as_ref().is_some_and(|old| Arc::ptr_eq(old, client)) {
+            slot.1 = None;
+        }
+    }
+    pub async fn recover(&self, term: u64, positions: Vec<u64>) -> Result<RecoveredRoutes> {
+        let q = Recovery {
+            term: term.try_into()?,
+            positions,
+        };
+        let trace = Uuid::new_v4();
+        let budget = Duration::from_secs(60);
+        let attempt = || async {
+            let token = self.view.projection_grant()?;
+            let client = self.client().await?;
+            let result = client.recover_projection(&q, token, trace, budget).await;
+            if result.is_err() {
+                self.invalidate(&client).await;
+            }
+            ensure!(
+                self.view.projection_grant()? == token,
+                "recovery lease changed"
+            );
+            result
+        };
+        // Reuse one request identity and one total budget across seed changes.
+        // A fence rejection is definitive, even when another seed is reachable.
+        let attempts = self.channel.seeds.len().max(2);
+        let run = async {
+            for _ in 1..attempts {
+                match attempt().await {
+                    Err(e) if !e.is::<FenceLost>() => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    outcome => return outcome,
+                }
+            }
+            attempt().await
+        };
+        tokio::time::timeout(budget, run)
+            .await
+            .context("remote recovery timeout")?
+    }
+    async fn request(&self, q: &Query, trace: Uuid, deadline: Duration) -> Result<(u64, i64)> {
+        let token = self.view.projection_grant()?;
+        let client = self.client().await?;
         let result = client.projection(q, token, trace, deadline).await;
         if result.is_err() {
-            let mut slot = c.slot.lock().await;
-            if slot.1.as_ref().is_some_and(|old| Arc::ptr_eq(old, &client)) {
-                slot.1 = None;
-            }
+            self.invalidate(&client).await;
         }
         ensure!(
             self.view.projection_grant()? == token,

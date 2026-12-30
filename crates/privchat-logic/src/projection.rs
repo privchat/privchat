@@ -16,86 +16,92 @@ impl privchat_internal::ports::SequenceRepair for PostgresRepair {
         .bind(i64::try_from(term)?)
         .fetch_one(&mut *tx)
         .await?;
-        // SQL identifiers come exclusively from this static list. Never use
-        // names from a journal entry or a peer.
-        for (sequence, live, retired) in [
-            (
-                "privchat_commit_log_id_seq",
-                "SELECT max(id) FROM privchat_commit_log",
-                None,
-            ),
-            (
-                "privchat_channel_read_cursor_sync_version_seq",
-                "SELECT max(sync_version) FROM privchat_channel_read_cursor",
-                None,
-            ),
-            (
-                "privchat_channels_channel_id_seq",
-                "SELECT max(channel_id) FROM privchat_channels",
-                Some("channel_id"),
-            ),
-            (
-                "privchat_login_logs_log_id_seq",
-                "SELECT max(log_id) FROM privchat_login_logs",
-                None,
-            ),
-            (
-                "privchat_user_devices_id_seq",
-                "SELECT max(id) FROM privchat_user_devices",
-                Some("device_id"),
-            ),
-            (
-                "privchat_users_user_id_seq",
-                "SELECT max(user_id) FROM privchat_users",
-                None,
-            ),
-            (
-                "privchat_user_entity_sync_version_seq",
-                "SELECT max(sync_version) FROM privchat_users",
-                None,
-            ),
-            (
-                "privchat_friend_sync_version_seq",
-                "SELECT max(sync_version) FROM privchat_friendships",
-                None,
-            ),
-            (
-                "privchat_group_sync_version_seq",
-                "SELECT max(sync_version) FROM privchat_groups",
-                Some("group_version"),
-            ),
-            (
-                "privchat_group_member_sync_version_seq",
-                "SELECT max(sync_version) FROM privchat_group_members",
-                Some("member_version"),
-            ),
-            (
-                "privchat_channel_entity_sync_version_seq",
-                "SELECT greatest((SELECT max(sync_version) FROM privchat_channels),
-                          (SELECT max(sync_version) FROM privchat_user_channels))",
-                Some("entity_version"),
-            ),
-        ] {
-            let floor = match retired {
-                Some(column) => format!("SELECT max({column}) FROM public.privchat_raft_retired"),
-                None => "NULL::bigint".to_owned(),
-            };
-            let statement = format!(
-                "SELECT setval('{sequence}',high,true)
-             FROM (SELECT greatest(({live}),({floor})) AS high) AS limits, {sequence}
-             WHERE high >= last_value"
-            );
-            sqlx::query(&statement).execute(&mut *tx).await?;
-        }
+        repair_locked(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
 }
 
+/// The caller holds the coordinator cursor lock for the entire repair.
+pub(crate) async fn repair_locked(conn: &mut sqlx::PgConnection) -> Result<()> {
+    // SQL identifiers come exclusively from this static list. Never use
+    // names from a journal entry or a peer.
+    for (sequence, live, retired) in [
+        (
+            "privchat_commit_log_id_seq",
+            "SELECT max(id) FROM privchat_commit_log",
+            None,
+        ),
+        (
+            "privchat_channel_read_cursor_sync_version_seq",
+            "SELECT max(sync_version) FROM privchat_channel_read_cursor",
+            None,
+        ),
+        (
+            "privchat_channels_channel_id_seq",
+            "SELECT max(channel_id) FROM privchat_channels",
+            Some("channel_id"),
+        ),
+        (
+            "privchat_login_logs_log_id_seq",
+            "SELECT max(log_id) FROM privchat_login_logs",
+            None,
+        ),
+        (
+            "privchat_user_devices_id_seq",
+            "SELECT max(id) FROM privchat_user_devices",
+            Some("device_id"),
+        ),
+        (
+            "privchat_users_user_id_seq",
+            "SELECT max(user_id) FROM privchat_users",
+            None,
+        ),
+        (
+            "privchat_user_entity_sync_version_seq",
+            "SELECT max(sync_version) FROM privchat_users",
+            None,
+        ),
+        (
+            "privchat_friend_sync_version_seq",
+            "SELECT max(sync_version) FROM privchat_friendships",
+            None,
+        ),
+        (
+            "privchat_group_sync_version_seq",
+            "SELECT max(sync_version) FROM privchat_groups",
+            Some("group_version"),
+        ),
+        (
+            "privchat_group_member_sync_version_seq",
+            "SELECT max(sync_version) FROM privchat_group_members",
+            Some("member_version"),
+        ),
+        (
+            "privchat_channel_entity_sync_version_seq",
+            "SELECT greatest((SELECT max(sync_version) FROM privchat_channels),
+                          (SELECT max(sync_version) FROM privchat_user_channels))",
+            Some("entity_version"),
+        ),
+    ] {
+        let floor = match retired {
+            Some(column) => format!("SELECT max({column}) FROM public.privchat_raft_retired"),
+            None => "NULL::bigint".to_owned(),
+        };
+        let statement = format!(
+            "SELECT setval('{sequence}',high,true)
+             FROM (SELECT greatest(({live}),({floor})) AS high) AS limits, {sequence}
+             WHERE high >= last_value"
+        );
+        sqlx::query(&statement).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 use anyhow::ensure;
+pub use privchat_internal::ports::FenceLost;
 use sqlx::{Postgres, Transaction};
 use std::time::Duration;
-pub use privchat_internal::ports::FenceLost;
 
 /// Embedded adapter. Lock and advance share the transaction applying the images.
 pub struct ProjectionCursor {

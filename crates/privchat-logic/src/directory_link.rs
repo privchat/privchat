@@ -205,22 +205,40 @@ impl SessionHandler for Handler {
     async fn on_request(&self, id: SessionId, packet: Packet, reply: Responder) {
         if let Some(service) = &self.projection {
             use privchat_internal::{
-                directory_link::projection::HEADER, ports::FenceLost, trace_header,
+                directory_link::projection::{HEADER, RECOVER},
+                ports::FenceLost,
+                trace_header,
             };
-            let Ok(trace) = trace_header::decode(HEADER, packet.metadata()) else {
+            let (selector, trace) = if let Ok(t) = trace_header::decode(HEADER, packet.metadata()) {
+                (HEADER, t)
+            } else if let Ok(t) = trace_header::decode(RECOVER, packet.metadata()) {
+                (RECOVER, t)
+            } else {
                 return;
             };
             let Some(who) = self.peers.lock().unwrap().get(&id).cloned() else {
                 return;
             };
+            let call = async {
+                if selector == RECOVER {
+                    return service
+                        .recover(&self.directory, &who, packet.payload())
+                        .await;
+                }
+                let (index, term) = service
+                    .apply(&self.directory, &who, packet.payload())
+                    .await?;
+                let mut b = vec![1];
+                b.extend_from_slice(&index.to_be_bytes());
+                b.extend_from_slice(&term.to_be_bytes());
+                Ok(b)
+            };
             let response = match self.permits.try_acquire() {
-                Ok(_permit) => match service.apply(&self.directory, &who, packet.payload()).await {
-                    Ok((index, term)) => {
-                        let mut b = vec![1];
-                        b.extend_from_slice(&index.to_be_bytes());
-                        b.extend_from_slice(&term.to_be_bytes());
-                        b
-                    }
+                Ok(_permit) => match tokio::time::timeout(std::time::Duration::from_secs(65), call)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("projection handler timeout")))
+                {
+                    Ok(reply) => reply,
                     Err(e) => {
                         tracing::warn!(traceId=%trace.simple(),error=%e,"projection refused");
                         if e.is::<FenceLost>() {
@@ -232,7 +250,7 @@ impl SessionHandler for Handler {
                 },
                 Err(_) => vec![0],
             };
-            if let Ok(h) = trace_header::encode(HEADER, trace) {
+            if let Ok(h) = trace_header::encode(selector, trace) {
                 let _ = tokio::time::timeout(
                     DEADLINE,
                     reply.respond_with_options(response, msgtrans::SendOptions::new().metadata(h)),

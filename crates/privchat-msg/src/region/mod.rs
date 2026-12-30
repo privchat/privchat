@@ -1878,14 +1878,20 @@ pub async fn run(
                         Err(e) => return Err(e.into()),
                     }
                 };
-                let (pool, mut workers) = projection::start(projects, &url, projection_peer).await?;
+                let (pool, mut workers) = projection::start(projects, &url, projection_peer.clone()).await?;
                 let serve = async move {
                     while let Err(e) = regional::barrier().await {
                         eprintln!("waiting for durable prefix: {e}");
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
-                    projection::repair_sequences(&pool, terms[0]).await?;
-                    directory.load(&pool).await?;
+                    if let Some(remote) = projection_peer {
+                        let positions = directory.persisted.iter().map(|rx| *rx.borrow()).collect();
+                        let routes = remote.recover(terms[0], positions).await?;
+                        directory.load(&routes).await?;
+                    } else {
+                        projection::repair_sequences(&pool, terms[0]).await?;
+                        directory.load(&pool).await?;
+                    }
                     tokio::select! {
                         result=app.run_msg_with_routes(bind,keys,endpoints,terms[0],ingress_keys)=>result?,
                         result=directory.monitor(plan)=>result?,

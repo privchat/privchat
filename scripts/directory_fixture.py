@@ -57,7 +57,7 @@ class ProjectionAudit:
         rows = self.sql("""
             SELECT c.slot,c.term,p.node,p.boot
             FROM privchat_raft_cursor c JOIN privchat_raft_projector p USING(slot,term)
-            WHERE p.cluster='fixture'
+            WHERE p.cluster='fixture' AND (c.slot<>1 OR p.recovered_term=c.term)
             ORDER BY c.slot""").splitlines()
         slots = [row.split("|") for row in rows]
         assert len(slots) == self.groups
@@ -69,6 +69,15 @@ class ProjectionAudit:
             # Session tag is set only on Logic's separate projection pool.
             # Capture the binding inside the transaction that inserts the row.
             self.sql("""
+                CREATE FUNCTION require_logic_repair() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF current_setting('application_name') <> 'logic-projector' THEN
+                        RAISE EXCEPTION 'unexpected embedded repair';
+                    END IF;
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER require_logic_repair BEFORE UPDATE OF recovered_term ON privchat_raft_projector
+                FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
                 CREATE TABLE fixture_projection_evidence(
                     id bigint PRIMARY KEY, node int, term bigint, boot uuid);
                 CREATE FUNCTION require_logic_projection() RETURNS trigger LANGUAGE plpgsql AS $$
