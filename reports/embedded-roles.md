@@ -883,9 +883,13 @@ querying PostgreSQL. Only a matching record returns byte 1. An absent
 upload returns 2. Byte 0, malformed replies, mismatches and exhausted
 deadlines produce a retryable failure. The caller rechecks its lease.
 
-Confirmation only sets the status response's completed flag. It never
-clears the fence, removes staged bytes, grants access to a different
-node or writes a completion marker. The client can retry complete to
-recover the original file ID. File receives no database credentials.
+After positive confirmation File acquires the session lock, rechecks
+ownership, token identity, expiry, reserved ID, upload fields and fence,
+then durably restores the completion marker before removing staged parts.
+Contention or conflicting state returns a retryable error. A negative
+reply leaves the fence and payload intact. The client retries complete
+to recover the original file ID. File receives no database credentials.
+Sweepers skip directories without a usable lock or readable manifest.
+Inspect those directories separately before reclaiming storage.
 For rollback disable publication lookup on File before reverting Logic
 to `--directory-only`.

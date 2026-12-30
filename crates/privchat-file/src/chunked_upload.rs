@@ -781,6 +781,46 @@ impl ChunkedSession {
             .map_err(|e| ServerError::Internal(format!("读取发布标记失败: {e}")))
     }
 
+    /// Called only after Logic has confirmed this exact publication. Do not
+    /// hold a filesystem lock across the RPC. Recheck identity after waiting
+    /// and keep the lock in the blocking task even if the HTTP client leaves.
+    pub async fn restore_confirmed_publication(&self, owner: &str) -> Result<bool> {
+        let session = self.clone();
+        let owner = owner.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Some(_lock) = session.try_lock()? else { return Ok(false) };
+            let dir = session.dir();
+            let Some(current) = read_json::<Manifest>(&dir.join("manifest.json"))? else {
+                return Ok(false);
+            };
+            let expected = session.manifest();
+            if current.transport != TRANSPORT_PROXY_OFFSET_V1
+                || current.publication_guard != Some(1)
+                || current.file_node.as_deref() != Some(owner.as_str())
+                || current.file_node != expected.file_node
+                || current.secret_sha256 != expected.secret_sha256
+                || current.reserved_file_id != expected.reserved_file_id
+                || current.uploader_id != expected.uploader_id
+                || current.plaintext_size != expected.plaintext_size
+                || current.plaintext_sha256 != expected.plaintext_sha256
+                || current.expires_at < now_secs()
+            {
+                return Ok(false);
+            }
+            let id = expected.reserved_file_id;
+            if read_json::<Completed>(&dir.join("publishing.json"))?.map(|m| m.file_id) != Some(id) {
+                return Ok(false);
+            }
+            match session.completed_file_id()? {
+                Some(existing) if existing != id => return Ok(false),
+                Some(_) => {}
+                None => session.write_completed(id)?,
+            }
+            session.drop_payload();
+            Ok(true)
+        }).await.map_err(|e| Self::blocking_panic("恢复发布标记", e))?
+    }
+
     /// Called with the session lock after verification, before any publish side effect.
     pub async fn begin_publication(&self) -> Result<()> {
         let dir = self.dir.clone();
@@ -928,29 +968,16 @@ pub fn sweep_expired(session_root: &Path) -> usize {
         if !dir.is_dir() {
             continue;
         }
-        let manifest = read_json::<Manifest>(&dir.join("manifest.json"));
-        let expired = match &manifest {
-            Ok(Some(m)) => now > m.expires_at,
-            // manifest 缺失/损坏：这个目录已经没人能用了，也清。
-            _ => true,
-        };
-        if !expired {
+        // A missing manifest may be an in-flight create. A read failure
+        // cannot prove expiry or rule out an S3 session. Never guess.
+        let Ok(lock) = OpenOptions::new().read(true).write(true).open(dir.join("session.lock"))
+            else { continue };
+        if !matches!(flock_nb(&lock), Ok(true)) {
             continue;
         }
-        if matches!(&manifest, Ok(Some(m)) if m.transport == TRANSPORT_S3_MULTIPART_V1) {
-            continue;
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join("session.lock"))
-            .ok();
-        let held = match lock.as_ref() {
-            Some(f) => matches!(flock_nb(f), Ok(true)),
-            // 没有锁文件 = 半建成的目录，直接清。
-            None => true,
-        };
-        if !held {
+        let Ok(Some(manifest)) = read_json::<Manifest>(&dir.join("manifest.json"))
+            else { continue };
+        if now <= manifest.expires_at || manifest.transport != TRANSPORT_PROXY_OFFSET_V1 {
             continue;
         }
         if std::fs::remove_dir_all(&dir).is_ok() {
@@ -1218,16 +1245,9 @@ pub async fn sweep_expired_s3(
         // 非阻塞锁：拿不到说明有 in-flight 请求，本轮跳过。🔴 墓碑分支同样在锁后：
         // complete 写完墓碑可能仍持锁未返回，锁前删目录会删掉进行中的完成流程
         // （第十六轮评审 P0）。
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(dir.join("session.lock"))
-            .ok();
-        let held = match lock.as_ref() {
-            Some(f) => matches!(flock_nb(f), Ok(true)),
-            None => true,
-        };
-        if !held {
+        let Ok(lock) = OpenOptions::new().read(true).write(true).open(dir.join("session.lock"))
+            else { continue };
+        if !matches!(flock_nb(&lock), Ok(true)) {
             continue;
         }
         // 墓碑在：complete 已终态（MPU 已终结、对象已处置），与 proxy 同口径。
@@ -1431,6 +1451,41 @@ mod tests {
         assert!(matches!(s.assemble(), Err(AssembleError::Missing(_))));
     }
 
+    #[tokio::test]
+    async fn publication_repair_requires_owner_lock_identity_and_matching_fence() {
+        let root = tempfile::tempdir().unwrap();
+        let (s, _, _) = ChunkedSession::create_for_owner(
+            root.path(), new_session_ids(), new_input(1, "aa"), Some("b".into()),
+        ).unwrap();
+        let id = s.manifest().reserved_file_id;
+        assert!(!s.restore_confirmed_publication("b").await.unwrap());
+        let held = s.try_lock().unwrap().unwrap();
+        s.begin_publication().await.unwrap();
+        assert!(!s.restore_confirmed_publication("b").await.unwrap());
+        drop(held);
+        assert!(!s.restore_confirmed_publication("a").await.unwrap());
+        let mut changed = s.manifest().clone();
+        changed.uploader_id += 1;
+        write_json_atomic(s.dir(), "manifest.json", &changed).unwrap();
+        assert!(!s.restore_confirmed_publication("b").await.unwrap());
+        write_json_atomic(s.dir(), "manifest.json", s.manifest()).unwrap();
+        write_json_atomic(s.dir(), "publishing.json", &Completed { file_id: id + 1 }).unwrap();
+        assert!(!s.restore_confirmed_publication("b").await.unwrap());
+        assert!(s.completed_file_id().unwrap().is_none());
+        s.begin_publication().await.unwrap();
+        s.write_completed(id + 1).unwrap();
+        assert!(!s.restore_confirmed_publication("b").await.unwrap());
+        assert_eq!(s.completed_file_id().unwrap(), Some(id + 1));
+        assert!(s.dir().join("parts").exists());
+        std::fs::remove_file(s.dir().join("completed.json")).unwrap();
+        for _ in 0..2 {
+            assert!(s.restore_confirmed_publication("b").await.unwrap());
+            assert_eq!(s.completed_file_id().unwrap(), Some(id));
+            assert!(s.publication_started().unwrap());
+            assert!(!s.dir().join("parts").exists());
+        }
+    }
+
     #[test]
     fn tombstone_survives_dropping_the_payload() {
         let (root, s, token, _) = make(10);
@@ -1439,6 +1494,22 @@ mod tests {
         let again = ChunkedSession::open(root.path(), &token).unwrap();
         assert_eq!(again.completed_file_id().unwrap(), Some(99));
         assert!(!again.dir().join("parts").exists());
+    }
+
+    #[test]
+    fn sweep_requires_a_readable_manifest_and_a_real_lock() {
+        let (root, s, _, _) = make(10);
+        let path = s.dir().join("manifest.json");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(sweep_expired(root.path()), 0);
+        std::fs::write(&path, b"{").unwrap();
+        assert_eq!(sweep_expired(root.path()), 0);
+        let mut expired = s.manifest().clone();
+        expired.expires_at = 1;
+        write_json_atomic(s.dir(), "manifest.json", &expired).unwrap();
+        std::fs::remove_file(s.dir().join("session.lock")).unwrap();
+        assert_eq!(sweep_expired(root.path()), 0);
+        assert!(path.exists());
     }
 
     #[test]

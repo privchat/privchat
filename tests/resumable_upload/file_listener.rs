@@ -359,16 +359,23 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             fs::remove_file(b_session.dir().join("completed.json"))?;
             // Only Logic can see the publication database. The File process
             // must confirm the committed identity without clearing the fence.
+            let held = b_session.try_lock()?.unwrap();
+            let busy = client.get(format!("{base_b}/status"))
+                .header("X-Upload-Token", &b).send().await?;
+            assert_eq!(busy.status(), 503);
+            assert!(b_session.completed_file_id()?.is_none());
+            drop(held);
             let progress = client
                 .get(format!("{base_b}/status"))
                 .header("X-Upload-Token", &b)
                 .send().await?;
             assert_eq!(progress.status(), 200);
             assert_eq!(progress.json::<serde_json::Value>().await?["data"]["completed"], true);
-            assert!(!b_session.dir().join("completed.json").exists());
+            assert_eq!(b_session.completed_file_id()?, Some(file_id_of(&result)));
+            assert!(b_session.publication_started()?);
             let pending = abort(&base_b, &b).await?;
             assert_eq!(pending.status(), 409);
-            assert_eq!(pending.json::<serde_json::Value>().await?["code"], 20612);
+            assert_eq!(pending.json::<serde_json::Value>().await?["code"], 20614);
             assert_eq!(put(&base_b, 0, &sealed[..UNIT]).await?.status(), 409);
             let (code, recovered) = rig.complete(&b).await;
             assert_eq!(code, StatusCode::OK, "{recovered}");

@@ -175,10 +175,17 @@ async fn status(
                 size: m.plaintext_size,
                 sha256,
             };
-            data.completed = logic
+            let confirmed = logic
                 .published(&service.lease, &query, uuid::Uuid::new_v4())
                 .await
                 .map_err(|_| Error::unavailable())?;
+            if confirmed {
+                if !session.restore_confirmed_publication(&service.node).await
+                    .map_err(|_| Error::storage())? {
+                    return Err(Error::unavailable());
+                }
+                data.completed = true;
+            }
         }
     }
     Ok(Json(json!({"code":0,"message":"OK","data":data})))
