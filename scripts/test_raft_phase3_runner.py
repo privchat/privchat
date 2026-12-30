@@ -25,6 +25,7 @@ class Phase3Runner(unittest.TestCase):
             if source.suffix in (".py", ".sh"):
                 (scripts/source.name).touch()
         shutil.copyfile(Path(__file__).with_name("raft-phase3.sh"), scripts/"raft-phase3.sh")
+        shutil.copyfile(Path(__file__).with_name("server-targets.sh"), scripts/"server-targets.sh")
         self.profile = "phase3-20261228165802"
         self.out = self.repo/".artifacts"/self.profile
         tools = root/"bin"
@@ -34,6 +35,7 @@ class Phase3Runner(unittest.TestCase):
         self.env.pop("PYTHONOPTIMIZE", None)
         for cmd, code in {
             "cargo": """
+            command=" $* "
             action=$1
             while [[ $1 != --target-dir ]]; do shift; done
             d=$2/release
@@ -44,17 +46,25 @@ class Phase3Runner(unittest.TestCase):
                 exec "$REAL_PYTHON" -c 'import shutil,sys;shutil.rmtree(sys.argv[1])' "$2"
             fi
             [[ $action == build ]]
-            [[ ! -e $2 ]]
+            [[ ! -e $2 || -e $2/CACHEDIR.TAG ]]
             mkdir -p "$d/examples"
             touch "$2/CACHEDIR.TAG"
             touch "$d/intermediate"
             if [[ $PWD == */privchat-sdk ]]; then
                 if [[ ${FAIL:-} == sdk-build ]]; then exit 17; fi
                 touch "$d/examples/accounts"
+            elif [[ "$command" == *" --bin privchat "* ]]; then
+                [[ "$command" != *"privchat-logic"* ]]
+                touch "$d/privchat"
+            elif [[ "$command" == *" --bin privchat-logic "* ]]; then
+                [[ "$command" == *" --features privchat-logic/directory-link "* ]]
+                touch "$d"/{privchat-msg,privchat-gate,privchat-logic,privchat-file}
+            elif [[ "$command" == *" --example capacity_ping "* ]]; then
+                touch "$d"/examples/{capacity_ping,raft_native_probe}
             else
-                touch "$d"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe}
+                exit 19
             fi
-            chmod +x "$d"/* "$d"/examples/*""",
+            chmod -R +x "$d" """,
             "python3": """
             if [[ $1 == scripts/raft_fault_release.py ]]; then
                 if [[ ${FAIL:-} == exit ]]; then exit 5; fi

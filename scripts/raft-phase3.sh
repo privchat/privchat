@@ -2,6 +2,7 @@
 # Isolated single-region Release. No external cluster or user data.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/server-targets.sh
 umask 077
 unset PROTOC PRIVCHAT_RAFT_GROUP_COMMIT PRIVCHAT_RAFT_CHANNEL_BATCH PRIVCHAT_BURST_TRACE PRIVCHAT_BURST_IO
 profile=${2:-phase3-$(date +%Y%m%d%H%M%S)}
@@ -26,7 +27,7 @@ snapshot_sources() {
 }
 
 fixture_hashes() {
-    shasum -a 256 scripts/raft-phase3.sh scripts/raft_phase3_audit.py scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
+    shasum -a 256 scripts/server-targets.sh scripts/raft-phase3.sh scripts/raft_phase3_audit.py scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
         scripts/raft_{fault,recovery,capacity,soak}_release.py scripts/gate-msg-{capacity,e2e}.sh \
         scripts/{gate_msg_e2e,directory_fixture,pg_fixture_slots,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
         ../privchat-sdk/scripts/restart-fault-proxy.py
@@ -52,13 +53,26 @@ build_and_keep() (
     # Cargo must create the target itself to install its CACHEDIR.TAG.
     work="$base/target"
     trap 'if [[ -e "$work" ]]; then cargo clean --offline --target-dir "$work" || exit 1; fi; rmdir "$base" || exit 1' EXIT
-    local files=()
+    local files=() args=() expected=() mode
     case "$repo" in
-        server) files=(privchat privchat-msg privchat-gate privchat-logic privchat-file examples/capacity_ping examples/raft_native_probe) ;;
-        sdk) files=(examples/accounts) ;;
+        server)
+            # Reuse dependencies, but resolve features independently for each release.
+            for mode in monolith split; do
+                server_targets "$mode"
+                cargo build --locked --release --target-dir "$work" "${args[@]}"
+                for binary in "${expected[@]}"; do
+                    test -x "$work/release/$binary"
+                    files+=("$binary")
+                done
+            done
+            cargo build --locked --release --target-dir "$work" -p privchat \
+                --example capacity_ping --example raft_native_probe
+            files+=(examples/capacity_ping examples/raft_native_probe) ;;
+        sdk)
+            files=(examples/accounts)
+            cargo build --locked --release --target-dir "$work" "$@" ;;
         *) return 2 ;;
     esac
-    cargo build --locked --release --target-dir "$work" "$@"
     mkdir -p target
     mkdir "target/$profile"
     mkdir -p "$release/examples"
@@ -77,8 +91,7 @@ compile_release() {
             export DYLD_FALLBACK_LIBRARY_PATH="$llvm${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
         fi
     fi
-    build_and_keep server -p privchat -p privchat-msg \
-        -p privchat-gate -p privchat-file -p privchat-logic --features privchat-logic/directory-link --bins --example capacity_ping --example raft_native_probe
+    build_and_keep server
     (cd ../privchat-sdk && build_and_keep sdk \
         -p privchat-sdk --example accounts)
 }
