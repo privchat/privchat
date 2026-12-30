@@ -410,7 +410,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                 FenceLost, ProjectionBatch, ProjectionSource, ProjectionTarget, RouteWrite,
             };
             use privchat_logic::{
-                batch::ProjectionStore, image::Image, remote_projection::Remote as Projector,
+                image::Image,
+                remote_projection::{Remote as Projector, RemoteStartup},
             };
             struct Source(bool, i64, i64);
             impl ProjectionSource for Source {
@@ -445,15 +446,17 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     Ok(())
                 }
             }
-            sqlx::raw_sql("CREATE TABLE privchat_raft_cursor(slot smallint PRIMARY KEY,identity text NOT NULL,term bigint NOT NULL,persisted bigint NOT NULL,persisted_term bigint NOT NULL);
-                INSERT INTO privchat_raft_cursor VALUES (1,'a',7,0,0)").execute(&pool).await?;
-            let store = ProjectionStore::from(pool.clone());
             let remote = Projector::new(lease.clone(), &settings("msg"), vec![addr])?;
-            remote.bind(&store, 7).await?;
-            assert!(store
-                .bind_projector(7, Uuid::new_v4(), &cluster, "msg")
-                .await
-                .is_err());
+            check_remote_bootstrap(&remote, &db, &pool).await?;
+            use privchat_internal::ports::ProjectionBootstrap;
+            let guard =
+                privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
+            remote.mark_writer(&guard, 7).await?;
+            let startup = RemoteStartup::open(&(remote.clone(), 7), 1, async { Ok(()) }).await?;
+            let (startup, _, _) = startup
+                .fence(0, "a".into(), 7, 0, |_| async { Ok((0, ())) })
+                .await?;
+            startup.finish().await?;
             let mut source = Source(false, g, member);
             let timeout = Duration::from_secs(5);
             assert_eq!(
@@ -490,14 +493,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             assert!(!source.0);
             use privchat_internal::ports::RouteDirectory;
             sqlx::raw_sql(
-                "CREATE TABLE privchat_raft_retired(
-                  slot smallint PRIMARY KEY,channel_id bigint,group_version bigint,
-                  member_version bigint,entity_version bigint,device_id bigint);
-                INSERT INTO privchat_raft_retired SELECT 1,0,0,0,0,last_value+100
-                  FROM privchat_user_devices_id_seq",
-            )
-            .execute(&pool)
-            .await?;
+                "UPDATE privchat_raft_retired SET device_id=(SELECT last_value+100 FROM privchat_user_devices_id_seq)",
+            ).execute(&pool).await?;
             assert!(matches!(remote.recover(7,vec![2]).await, Err(e) if e.is::<FenceLost>()));
             assert!(remote
                 .recover(7, vec![1])
@@ -525,19 +522,26 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .await?;
             assert_eq!(same, high);
             sqlx::raw_sql(
-                "UPDATE privchat_raft_cursor SET term=8;
-                INSERT INTO privchat_raft_cursor VALUES (2,'b',12,4,3)",
-            )
-            .execute(&pool)
+                "INSERT INTO privchat_raft_cursor(slot,identity,term,persisted,persisted_term) VALUES (2,'b',11,4,3);
+                 INSERT INTO privchat_raft_retired VALUES(2,0,0,0,0,0)",
+            ).execute(&pool).await?;
+            remote.mark_writer(&guard, 8).await?;
+            let startup = RemoteStartup::open(&(remote.clone(), 8), 2, async {
+                anyhow::bail!("unexpected fresh")
+            })
             .await?;
+            let (startup, _, _) = startup
+                .fence(0, "a".into(), 8, 1, |_| async { Ok((3, ())) })
+                .await?;
+            let (startup, slot_term, _) = startup
+                .fence(1, "b".into(), 8, 4, |_| async { Ok((3, ())) })
+                .await?;
+            assert_eq!(slot_term, 12);
+            startup.finish().await?;
             assert!(matches!(remote.recover(7,vec![1]).await, Err(e) if e.is::<FenceLost>()));
             assert!(
                 matches!(remote.project("a".into(),0,7,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
             );
-            let mut tx = pool.begin().await?;
-            privchat_logic::route_projection::init(&mut tx, 2).await?;
-            tx.commit().await?;
-            remote.bind(&store, 8).await?;
             assert!(matches!(remote.recover(8,vec![1,5]).await, Err(e) if e.is::<FenceLost>()));
             let alternate = Projector::new(lease.clone(), &settings("msg"), vec![closed, addr])?;
             let routes = alternate.recover(8, vec![1, 4]).await?.directory().await?;
@@ -554,8 +558,9 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             sqlx::query("UPDATE privchat_raft_cursor SET term=term+1")
                 .execute(&pool)
                 .await?;
-            store
-                .bind_projector(9, Uuid::new_v4(), &cluster, "msg")
+            sqlx::query("UPDATE privchat_raft_projector SET term=term+1,boot=$1")
+                .bind(Uuid::new_v4())
+                .execute(&pool)
                 .await?;
             assert!(
                 matches!(remote.project("a".into(),0,9,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
@@ -1115,5 +1120,75 @@ async fn extended_membership(
     assert!(retired.group > 0 && retired.member > 0);
     dissolve.persist(&mut tx).await?;
     tx.rollback().await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_remote_bootstrap(
+    remote: &privchat_logic::remote_projection::Remote,
+    db: &str,
+    pool: &PgPool,
+) -> Result<()> {
+    use privchat_internal::ports::{FenceLost, ProjectionBootstrap};
+    use privchat_logic::{
+        remote_projection::RemoteStartup as Startup, single_instance_guard::SingleInstanceGuard,
+    };
+    let guard = SingleInstanceGuard::acquire(db).await?;
+    let source = (remote.clone(), 7);
+    // Even an authenticated voter cannot install a new writer by registration alone.
+    assert!(matches!(Startup::open(&source,2,async{Ok(())}).await,Err(e) if e.is::<FenceLost>()));
+    remote.mark_writer(&guard, 7).await?;
+    assert!(
+        Startup::open(&source, 2, async { anyhow::bail!("missing WAL") })
+            .await
+            .is_err()
+    );
+    let empty = |pos| async move {
+        assert_eq!(pos, 0);
+        Ok((0, ()))
+    };
+    let build = || async {
+        let start = Startup::open(&source, 2, async { Ok(()) }).await?;
+        let (start, _, _) = start.fence(0, "a".into(), 7, 0, empty).await?;
+        let (start, _, _) = start.fence(1, "b".into(), 7, 0, empty).await?;
+        Ok::<_, anyhow::Error>(start)
+    };
+    let a = build().await?;
+    let duplicate = build().await?;
+    let absent: bool = sqlx::query_scalar("SELECT to_regclass('privchat_raft_cursor') IS NULL")
+        .fetch_one(pool)
+        .await?;
+    assert!(absent);
+    a.finish().await?;
+    duplicate.finish().await?;
+    let snapshot = || async {
+        sqlx::query_as::<_,(i16,i64,i64)>("SELECT c.slot,c.term,p.term FROM privchat_raft_cursor c JOIN privchat_raft_projector p USING(slot) ORDER BY c.slot").fetch_all(pool).await
+    };
+    assert_eq!(snapshot().await?, vec![(1, 7, 7), (2, 7, 7)]);
+    remote.mark_writer(&guard, 8).await?;
+    let next = (remote.clone(), 8);
+    let new = || async {
+        let s = Startup::open(&next, 2, async {
+            anyhow::bail!("unexpected fresh database")
+        })
+        .await?;
+        let (s, _, _) = s.fence(0, "a".into(), 8, 0, empty).await?;
+        let (s, _, _) = s
+            .fence(1, "b".into(), 8, 2, |pos| async move {
+                Ok((if pos == 0 { 0 } else { 3 }, ()))
+            })
+            .await?;
+        Ok::<_, anyhow::Error>(s)
+    };
+    let pending = new().await?;
+    sqlx::query("UPDATE privchat_raft_cursor SET persisted=2,persisted_term=3 WHERE slot=2")
+        .execute(pool)
+        .await?;
+    assert!(matches!(pending.finish().await,Err(e) if e.is::<FenceLost>()));
+    assert_eq!(snapshot().await?, vec![(1, 7, 7), (2, 7, 7)]);
+    new().await?.finish().await?;
+    assert_eq!(snapshot().await?, vec![(1, 8, 8), (2, 8, 8)]);
+    drop(guard);
+    sqlx::raw_sql("DROP TABLE privchat_raft_routes,privchat_raft_retired,privchat_raft_projector,privchat_raft_cursor").execute(pool).await?;
     Ok(())
 }

@@ -18,20 +18,17 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 impl ProjectionStore {
-    /// Called by the local elected coordinator after all slots are fenced.
-    /// Each slot term can name just one process boot, including across retries.
-    pub async fn bind_projector(
-        &self,
+    async fn bind_locked(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         coordinator_term: i64,
         boot: Uuid,
         cluster: &str,
         node: &str,
     ) -> Result<()> {
-        let mut tx = self.0.begin().await?;
         let rows: Vec<(i16, i64)> = sqlx::query_as(
             "SELECT slot,term FROM public.privchat_raft_cursor ORDER BY slot FOR UPDATE",
         )
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         ensure!(
             coordinator_term > 0
@@ -43,20 +40,20 @@ impl ProjectionStore {
                 && !node.is_empty(),
             FenceLost("invalid projection coordinator")
         );
-        sqlx::query("CREATE TABLE IF NOT EXISTS public.privchat_raft_projector(slot smallint PRIMARY KEY REFERENCES public.privchat_raft_cursor(slot) ON DELETE CASCADE,term bigint NOT NULL, boot uuid NOT NULL, group_count smallint NOT NULL, cluster text NOT NULL, node text NOT NULL)").execute(&mut *tx).await?;
-        sqlx::query("ALTER TABLE public.privchat_raft_projector ADD COLUMN IF NOT EXISTS recovered_term bigint NOT NULL DEFAULT 0").execute(&mut *tx).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS public.privchat_raft_projector(slot smallint PRIMARY KEY REFERENCES public.privchat_raft_cursor(slot) ON DELETE CASCADE,term bigint NOT NULL, boot uuid NOT NULL, group_count smallint NOT NULL, cluster text NOT NULL, node text NOT NULL)").execute(&mut **tx).await?;
+        sqlx::query("ALTER TABLE public.privchat_raft_projector ADD COLUMN IF NOT EXISTS recovered_term bigint NOT NULL DEFAULT 0").execute(&mut **tx).await?;
         for (i, &(slot, term)) in rows.iter().enumerate() {
             ensure!(slot as usize == i + 1, "incomplete projection slots");
             let n=sqlx::query("INSERT INTO public.privchat_raft_projector AS p (slot,term,boot,group_count,cluster,node) VALUES ($1,$2,$3,$4,$5,$6)
                 ON CONFLICT(slot) DO UPDATE SET term=excluded.term,boot=excluded.boot,group_count=excluded.group_count,cluster=excluded.cluster,node=excluded.node
                 WHERE p.term<excluded.term OR (p.term=excluded.term AND p.boot=excluded.boot AND p.group_count=excluded.group_count AND p.cluster=excluded.cluster AND p.node=excluded.node)")
-                .bind(slot).bind(term).bind(boot).bind(rows.len() as i16).bind(cluster).bind(node).execute(&mut *tx).await?;
+                .bind(slot).bind(term).bind(boot).bind(rows.len() as i16).bind(cluster).bind(node).execute(&mut **tx).await?;
             ensure!(
                 n.rows_affected() == 1,
                 FenceLost("projection boot already bound")
             );
         }
-        tx.commit().await?;
+
         Ok(())
     }
 }
@@ -218,16 +215,6 @@ impl Remote {
             }),
         })
     }
-    pub async fn bind(&self, store: &ProjectionStore, term: i64) -> Result<()> {
-        store
-            .bind_projector(
-                term,
-                self.view.boot_id(),
-                &self.channel.cluster,
-                &self.channel.node,
-            )
-            .await
-    }
     async fn client(&self) -> Result<Arc<Client>> {
         let c = &self.channel;
         let client = {
@@ -353,3 +340,6 @@ impl ProjectionTarget<Image> for Remote {
         }
     }
 }
+
+mod bootstrap;
+pub use bootstrap::RemoteStartup;

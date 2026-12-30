@@ -76,6 +76,10 @@ class ProjectionAudit:
                     END IF;
                     RETURN NEW;
                 END $$;
+                CREATE TRIGGER require_logic_cursor_fence BEFORE UPDATE OF term ON privchat_raft_cursor
+                FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
+                CREATE TRIGGER require_logic_binding BEFORE UPDATE OF term ON privchat_raft_projector
+                FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
                 CREATE TRIGGER require_logic_repair BEFORE UPDATE OF recovered_term ON privchat_raft_projector
                 FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
                 CREATE TABLE fixture_projection_evidence(

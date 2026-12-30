@@ -46,6 +46,29 @@ async fn owns_lock(connection: &mut PgConnection, key: i64) -> Result<bool, sqlx
 }
 
 impl SingleInstanceGuard {
+    /// Associate the coordinator with this exact session, without sending the
+    /// database credentials or a connection handle to another process.
+    #[cfg(feature = "directory-link")]
+    pub(crate) async fn mark_writer(&self, key: i64) -> anyhow::Result<()> {
+        let mut session = self.connection.lock().await;
+        let conn = session
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("writer session closed"))?;
+        anyhow::ensure!(
+            key != SINGLE_INSTANCE_ADVISORY_LOCK_KEY
+                && owns_lock(conn, SINGLE_INSTANCE_ADVISORY_LOCK_KEY).await?,
+            "missing coordinator lock"
+        );
+        if !owns_lock(conn, key).await? {
+            let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(key)
+                .fetch_one(conn)
+                .await?;
+            anyhow::ensure!(acquired, "projection session already marked");
+        }
+        Ok(())
+    }
+
     pub async fn acquire(
         database_url: &str,
     ) -> std::result::Result<Self, SingleInstanceGuardError> {

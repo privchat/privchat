@@ -338,6 +338,12 @@ pub struct ChatServer {
 }
 
 impl ChatServer {
+    #[cfg(feature="projection-link")]
+    pub async fn mark_projection_writer(&self, remote:&crate::regional::RemoteProjection, term:u64)->anyhow::Result<()> {
+        let guard=self._single_instance_guard.as_ref().ok_or_else(||anyhow::anyhow!("missing Msg writer session"))?;
+        remote.mark_writer(guard,term).await
+    }
+
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {

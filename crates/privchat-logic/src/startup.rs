@@ -6,7 +6,7 @@ use std::future::Future;
 
 pub struct ProjectionStartup {
     pool: PgPool,
-    tx: Transaction<'static, Postgres>,
+    pub(crate) tx: Transaction<'static, Postgres>,
     groups: usize,
     next_group: usize,
     coordinator_term: Option<i64>,
@@ -25,6 +25,15 @@ impl ProjectionStartup {
             .max_connections(groups as u32 + 1)
             .connect(url)
             .await?;
+        Self::begin_pool(pool, groups, verify_empty).await
+    }
+
+    pub(crate) async fn begin_pool(
+        pool: PgPool,
+        groups: usize,
+        verify_empty: impl Future<Output = Result<()>>,
+    ) -> Result<Self> {
+        ensure!((1..=16).contains(&groups), "invalid projection group count");
         let mut tx = pool.begin().await?;
         let existing: bool =
             sqlx::query_scalar("SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL")
@@ -34,7 +43,7 @@ impl ProjectionStartup {
             verify_empty.await?;
             let orphaned: bool = sqlx::query_scalar(
                 "SELECT to_regclass('public.privchat_raft_routes') IS NOT NULL
-            OR to_regclass('public.privchat_raft_retired') IS NOT NULL",
+            OR to_regclass('public.privchat_raft_retired') IS NOT NULL OR to_regclass('public.privchat_raft_projector') IS NOT NULL",
             )
             .fetch_one(&mut *tx)
             .await?;

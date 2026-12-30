@@ -1035,14 +1035,14 @@ use the existing four service binaries and the following settings.
    Set `PRIVCHAT_PROJECTION_SEEDS='["127.0.0.1:9411"]'` to the private
    projection addresses. Use the same TLS name and CA as the directory.
    Configure only endpoints for this cluster and its database.
-3. After fencing all cursor rows, the coordinator binds each slot term
-   to its directory cluster, voter name and process boot UUID in
-   `privchat_raft_projector`. Startup needs permission to create this
-   table, add the recovery marker and update the bindings. Logic needs
-   SELECT on the bindings, UPDATE on the recovered_term column, read
-   access to the live and retired ID floors, SELECT and UPDATE on the
-   repaired sequences and the existing projection DML privileges. A valid lease with readiness
-   zero permits catch-up before the coordinator serves Gate traffic.
+3. The elected Msg marks its existing single-writer PostgreSQL session
+   with a second advisory lock derived from the cluster, node, boot UUID
+   and coordinator term. Logic checks both locks belong to the same
+   backend in the projection database. A directory lease alone cannot
+   grant write access. Logic needs the bootstrap DDL privileges for the
+   cursor, retired-ID, route and projector tables, projection DML
+   permissions and SELECT and UPDATE on the repaired sequences.
+   A live lease with readiness zero permits catch-up before admission.
 4. Check the new term and persisted prefix in PostgreSQL before
    admission. Do not use a directory lease alone as proof of ownership.
    To roll back, stop the remote writers, unset the seed list on all
@@ -1057,6 +1057,17 @@ format. Requests are capped at 5 MiB. A successful reply returns the
 exact persisted index and log term. A lost receipt requires a new probe
 and Msg WAL verification. A stale fence stops the projection worker.
 A failed transport attempt rotates to the next seed on retry.
+
+Bootstrap uses the metadata selector `PC/logic/bootstrap/1`. Logic
+returns durable positions and proposed slot terms. Msg verifies each
+position against its own WAL or archive before sending one complete
+proof vector. No transaction spans a network round trip. Logic locks
+all slots, compares the proof with the current database, checks session
+ownership again and commits the cursor changes and per-slot boot
+bindings together. If the finish receipt is lost, a retry must match
+every identity, position, log term, writer term and boot binding.
+Msg publishes no persisted index before this receipt. A fresh database
+requires Msg to verify the initial WAL prefix before any schema creation.
 
 After the startup read barrier, Msg sends the coordinator term and
 one verified persisted index per slot to the same listener. The selector
@@ -1076,8 +1087,9 @@ updates survive transaction rollback, so repair only advances floors.
 An older coordinator or boot cannot repeat the operation.
 
 Upgrade every projection listener before enabling this path on voters.
-Msg still performs the initial PostgreSQL bootstrap and binding through
-embedded Logic. Other application SQL paths also remain in the process.
+Msg still holds the application writer session for legacy business
+operations. Those SQL paths and the session lock require PostgreSQL
+access until the remaining application migration is complete.
 
 ### Remote projection release checks
 
@@ -1101,7 +1113,9 @@ The crash stage drops the client receipt, stalls a quorum-applied
 message before its first database commit and kills the coordinator.
 The replacement must have a different node and boot, advance both
 writer terms and project the original message exactly once. The trigger
-captures the replacement owner in the same transaction. SDK recovery,
+captures the replacement owner in the same transaction. Additional
+triggers require Logic to change the cursor term, projector binding
+and recovery marker on handoff. SDK recovery,
 unread state, drain and all three applied prefixes are checked before
 the stage can pass.
 

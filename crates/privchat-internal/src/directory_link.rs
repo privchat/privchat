@@ -648,3 +648,4 @@ fn publication_frame_has_no_optional_identity_fields() {
 }
 pub mod moderation;
 pub mod projection;
+pub mod bootstrap;

@@ -46,28 +46,34 @@ pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Resul
 
 use privchat_msg::bootstrap::{prepare, Projector};
 
+pub(super) async fn start_remote(
+    projects: Vec<Projector>,
+    remote: privchat::regional::RemoteProjection,
+) -> Result<Workers> {
+    let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
+    let (target, ready) = prepare::<privchat::regional::RemoteStartup, storage::Reader>(
+        projects, &(remote, term),
+    ).await?;
+    let mut workers = JoinSet::new();
+    for worker in ready {
+        let remote = target.clone();
+        workers.spawn(async move {
+            let group = worker.config().group;
+            worker.run::<BusinessImage>(remote).await;
+            group
+        });
+    }
+    Ok(Workers(workers))
+}
+
 // Fence every group in one transaction before allowing any replay.
 pub(super) async fn start(
     projects: Vec<Projector>,
     url: &str,
-    target: Option<privchat::regional::RemoteProjection>,
 ) -> Result<(ProjectionStore, Workers)> {
-    let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
     let (pool, ready) = prepare::<privchat::regional::ProjectionStartup, storage::Reader>(projects, url).await?;
-    if let Some(remote) = &target {
-        remote.bind(&pool, term).await?;
-    }
     let mut workers = JoinSet::new();
     for worker in ready {
-        if let Some(remote) = &target {
-            let remote = remote.clone();
-            workers.spawn(async move {
-                let group = worker.config().group;
-                worker.run::<BusinessImage>(remote).await;
-                group
-            });
-            continue;
-        }
         let db = pool.clone();
         workers.spawn(async move {
             let group = worker.config().group;

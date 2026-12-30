@@ -1878,7 +1878,13 @@ pub async fn run(
                         Err(e) => return Err(e.into()),
                     }
                 };
-                let (pool, mut workers) = projection::start(projects, &url, projection_peer.clone()).await?;
+                let (pool, mut workers) = if let Some(remote) = &projection_peer {
+                    app.mark_projection_writer(remote, terms[0]).await?;
+                    (None, projection::start_remote(projects, remote.clone()).await?)
+                } else {
+                    let (pool, workers) = projection::start(projects, &url).await?;
+                    (Some(pool), workers)
+                };
                 let serve = async move {
                     while let Err(e) = regional::barrier().await {
                         eprintln!("waiting for durable prefix: {e}");
@@ -1889,6 +1895,7 @@ pub async fn run(
                         let routes = remote.recover(terms[0], positions).await?;
                         directory.load(&routes).await?;
                     } else {
+                        let pool = pool.context("missing embedded projection store")?;
                         projection::repair_sequences(&pool, terms[0]).await?;
                         directory.load(&pool).await?;
                     }
