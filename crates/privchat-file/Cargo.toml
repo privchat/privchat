@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef" }
 opendal = { version = "0.55", default-features = false, features = ["services-s3", "services-fs"] }
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", default-features = false, features = ["tcp-tls"] }
 anyhow = "1"

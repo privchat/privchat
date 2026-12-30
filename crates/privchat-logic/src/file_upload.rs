@@ -46,6 +46,20 @@ pub async fn bind_message(
     Ok(changed.rows_affected() == 1)
 }
 
+/// Metadata authenticated by the upload session and verified by File.
+/// This input cannot select an object ID or supply a database timestamp.
+pub struct PublishedUpload {
+    pub file_id: u64,
+    pub uploader_id: u64,
+    pub uploader_ip: Option<String>,
+    pub original_filename: String,
+    pub file_type: FileType,
+    pub mime_type: String,
+    pub business_type: String,
+    pub business_id: Option<String>,
+    pub placement: crate::placement::UploadPlacement,
+}
+
 /// 文件上传记录仓库
 #[derive(Clone)]
 pub struct FileUploadRepository {
@@ -284,8 +298,71 @@ impl FileUploadRepository {
         Ok(row.0 as u64)
     }
 
+    /// File has already published and verified the bytes. Resolve and
+    /// commit the reference atomically without any call back to storage.
+    pub async fn record_published(&self, upload: PublishedUpload) -> Result<FileMetadata> {
+        let input = upload.placement;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| Self::map_lock_error("开启上传收敛事务失败", e))?;
+        let placement = crate::placement::converge_upload(&mut tx, &input).await?;
+        let meta = FileMetadata {
+            file_id: upload.file_id,
+            original_filename: upload.original_filename,
+            original_size: None,
+            file_type: upload.file_type,
+            mime_type: upload.mime_type,
+            uploader_id: upload.uploader_id,
+            uploader_ip: upload.uploader_ip,
+            uploaded_at: chrono::Utc::now().timestamp_millis() as u64,
+            width: None,
+            height: None,
+            business_type: Some(upload.business_type),
+            business_id: upload.business_id,
+            object: AttachmentObject {
+                object_id: placement.object_id,
+                plaintext_sha256: input.plaintext_sha256,
+                plaintext_size: input.plaintext_size,
+                sealed_sha256: input.sealed_sha256,
+                sealed_size: input.sealed_size,
+                file_path: placement.file_path,
+                storage_source_id: placement.storage_source_id as u32,
+                format_version: placement.format_version,
+                encryption_key_id: placement.encryption_key_id,
+            },
+        };
+        self.finish_publication(tx, &meta).await
+    }
+
+    /// Resolve replay and deduplication against the actual stored object.
+    /// The returned digest and size must describe the winning ciphertext.
+    pub async fn finish_publication(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        meta: &FileMetadata,
+    ) -> Result<FileMetadata> {
+        self.insert_within(&mut tx, meta).await?;
+        let stored = Self::get_by_file_id_within(&mut tx, meta.file_id)
+            .await?
+            .ok_or_else(|| PlacementError::Database("上传记录不可见".into()))?;
+        if stored.uploader_id != meta.uploader_id
+            || stored.file_type != meta.file_type
+            || stored.object.object_id != meta.object.object_id
+            || stored.object.plaintext_sha256 != meta.object.plaintext_sha256
+            || stored.object.plaintext_size != meta.object.plaintext_size
+        {
+            return Err(PlacementError::Database("预留文件身份冲突".into()));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| Self::map_lock_error("提交上传收敛事务失败", e))?;
+        Ok(stored)
+    }
+
     /// 在给定事务里插入上传记录。收敛判定与插入必须同事务，否则锁白加。
-    pub async fn insert_within(
+    async fn insert_within(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         meta: &FileMetadata,

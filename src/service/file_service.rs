@@ -32,6 +32,7 @@ use tokio::sync::RwLock;
 use opendal::Operator;
 
 use privchat_file::download::SIGNED_URL_TTL;
+use privchat_file::attachment_verify::verify_staged_object;
 use privchat_file::publication::{
     create_dir_all_synced, fsync_dir, publish_object, verify_object, PublishOutcome,
 };
@@ -205,56 +206,6 @@ impl RecordFields {
             chunk_plain_size: self.chunk_plain_size,
         }
     }
-}
-
-/// 回读**已落盘的密文对象**做首传校验（整包 / proxy complete 共用）。
-///
-/// 🔴 校验的对象是 staging，不是正式路径：发布必须发生在校验之后，否则一份没验过的
-/// 字节会先出现在别人可以引用的位置上。
-///
-/// 🔴 流式读，全程只驻留单个 chunk 的内存——校验的内存占用不能随文件大小走。
-///
-/// 🔴 权威长度取**落盘对象自己的 metadata**，不取"我们写进去了多少字节"的计数。
-/// 写入计数只证明调用方喂了多少，证明不了后端最终持久化了多少——writer 收尾出问题、
-/// 对象被截断时，两者会分家，而"长度已核过"正是把后续 IO 失败一律判成可重试的前提。
-async fn verify_staged_object(
-    op: &Operator,
-    staging_path: &str,
-    frozen: &crate::service::attachment_verify::FrozenIdentity,
-    site_key: &[u8],
-) -> Result<crate::service::attachment_verify::VerifiedAttachment> {
-    let observed_size = op
-        .stat(staging_path)
-        .await
-        .map_err(|e| {
-            tracing::warn!(staging_path, error = %e, "读取待校验对象 metadata 失败（可重试）");
-            ServerError::ServiceUnavailable("读取待校验附件失败".to_string())
-        })?
-        .content_length();
-    let reader = op.reader(staging_path).await.map_err(|e| {
-        tracing::warn!(staging_path, error = %e, "打开待校验对象失败（可重试）");
-        ServerError::ServiceUnavailable("读取待校验附件失败".to_string())
-    })?;
-    let stream = reader.into_bytes_stream(..).await.map_err(|e| {
-        tracing::warn!(staging_path, error = %e, "打开待校验对象流失败（可重试）");
-        ServerError::ServiceUnavailable("读取待校验附件失败".to_string())
-    })?;
-    crate::service::attachment_verify::verify_attachment(
-        tokio_util::io::StreamReader::new(Box::pin(stream)),
-        observed_size,
-        frozen,
-        site_key,
-    )
-    .await
-}
-
-/// [`FileService::record_s3_published`] 的结果。
-pub(crate) enum S3RecordOutcome {
-    /// 已建行，返回正式记录。
-    Recorded(FileMetadata),
-    /// 秒传命中：同摘要已存在，本次发布在 final_key 上的对象冗余。
-    /// 调用方删除它（归属已证明）后带 `allow_duplicate=true` 重调一次。
-    DuplicateObject,
 }
 
 impl FileService {
@@ -756,7 +707,7 @@ impl FileService {
                 if let Ok(op) = self.operator_for_source(upload.source_id).await {
                     let _ = op.delete(&upload.staging_path).await;
                 }
-                return Err(e);
+                return Err(e.into());
             }
         };
         // 🔴 落库用**回读算出来的**密文摘要：它和真正会被发布的那串字节同源。
@@ -845,17 +796,13 @@ impl FileService {
     /// （manifest 的 `final_key`）上，这里只做与整包**同一条**收敛 + 建行，
     /// 不再发布。收敛/主键幂等与 [`Self::publish_and_record`] 完全同源。
     ///
-    /// 🔴 秒传命中（同摘要已存在）时本次刚发布的 `final_key` 对象是冗余的：
-    /// 返回 [`S3RecordOutcome::DuplicateObject`] 让调用方删除它（归属由
-    /// CreateMultipartUpload 的 metadata 证明，§8.5 统一删除规则），然后带
-    /// `allow_duplicate=true` 重调一次用既有路径建行——最多两次，无环。
+    /// 先提交物理对象与引用，再由 File 按归属和 ETag 清理冗余对象。
     pub(crate) async fn record_s3_published(
         &self,
         session: &crate::service::chunked_upload::ChunkedSession,
         stored_sha256: String,
         fields: RecordFields,
-        allow_duplicate: bool,
-    ) -> Result<S3RecordOutcome> {
+    ) -> Result<FileMetadata> {
         let m = session.manifest();
         let final_key = m.final_key.clone().ok_or_else(|| {
             ServerError::Internal("S3 会话缺少 final_key".to_string())
@@ -879,94 +826,32 @@ impl FileService {
                 source.bucket
             )));
         }
-        let source_id = source.id;
-
-        let mut tx = self
-            .file_upload_repo
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| ServerError::Database(format!("开启上传收敛事务失败: {e}")))?;
-        let placement = converge_upload(
-            &mut tx,
-            &UploadPlacement {
-                plaintext_sha256: fields.plaintext_sha256.clone(),
-                plaintext_size: fields.plaintext_size,
-                sealed_sha256: stored_sha256.clone(),
-                sealed_size: m.total_size,
-                my_path: final_key.clone(),
-                my_source_id: source_id as i32,
-                format_version: fields.format_version,
-                encryption_key_id: fields.encryption_key_id,
+        let metadata = self.file_upload_repo.record_published(
+            privchat_logic::file_upload::PublishedUpload {
+                file_id: m.reserved_file_id,
+                original_filename: fields.filename,
+                file_type,
+                mime_type: fields.mime_type,
+                uploader_id: fields.uploader_id,
+                uploader_ip: fields.uploader_ip,
+                business_type: fields.business_type,
+                business_id: fields.business_id,
+                placement: UploadPlacement {
+                    plaintext_sha256: fields.plaintext_sha256,
+                    plaintext_size: fields.plaintext_size,
+                    sealed_sha256: stored_sha256,
+                    sealed_size: m.total_size,
+                    my_path: final_key,
+                    my_source_id: i32::try_from(source.id)
+                        .map_err(|_| ServerError::Internal("存储源编号越界".into()))?,
+                    format_version: fields.format_version,
+                    encryption_key_id: fields.encryption_key_id,
+                },
             },
-        )
-        .await?;
-        if placement.duplicate && !allow_duplicate {
-            // 对象还没建行引用，此刻删它是安全的；建行留到删除后的第二次调用。
-            return Ok(S3RecordOutcome::DuplicateObject);
-        }
-
-        let metadata = FileMetadata {
-            file_id: m.reserved_file_id,
-            original_filename: fields.filename.clone(),
-            original_size: None,
-            file_type: file_type.clone(),
-            mime_type: fields.mime_type.clone(),
-            uploader_id: fields.uploader_id,
-            uploader_ip: fields.uploader_ip.clone(),
-            uploaded_at: chrono::Utc::now().timestamp_millis() as u64,
-            width: None,
-            height: None,
-            business_type: Some(fields.business_type.clone()),
-            business_id: fields.business_id.clone(),
-            object: AttachmentObject {
-                object_id: placement.object_id,
-                plaintext_sha256: fields.plaintext_sha256.clone(),
-                plaintext_size: fields.plaintext_size,
-                sealed_sha256: stored_sha256,
-                sealed_size: m.total_size,
-                file_path: placement.file_path.clone(),
-                storage_source_id: placement.storage_source_id as u32,
-                // 命中去重时跟已有对象走，否则用本次声明的。
-                format_version: placement.format_version,
-                encryption_key_id: placement.encryption_key_id,
-            },
-        };
-        // 幂等同 publish_and_record：预留 id 主键冲突 → 回读既有行核身份。
-        let inserted = self.insert_within(&mut tx, &metadata).await?;
-        let metadata = if inserted {
-            metadata
-        } else {
-            // 🔴 在**同一个事务**里回读：冲突意味着那一行正被某个事务写着，
-            // 从池外另开连接读到的是另一个快照，可能读不到（于是报出
-            // "主键冲突却读不到"这种自相矛盾的错），也可能读到它提交前的样子。
-            let existing = crate::repository::FileUploadRepository::get_by_file_id_within(
-                &mut tx,
-                metadata.file_id,
-            )
-            .await?
-            .ok_or_else(|| {
-                ServerError::Internal(format!("主键冲突却读不到 {}", metadata.file_id))
-            })?;
-            // 身份核对看**对象**：摘要和大小已经不在引用行上了。
-            let same_identity = existing.uploader_id == metadata.uploader_id
-                && existing.object.object_id == metadata.object.object_id
-                && existing.file_type.as_str() == metadata.file_type.as_str();
-            if !same_identity {
-                return Err(ServerError::Internal(format!(
-                    "file_id={} 已被另一份内容占用（uploader/摘要/大小/类型不符）",
-                    metadata.file_id
-                )));
-            }
-            tracing::info!("♻️ file_id={} 上次已落库且身份一致，回读既有记录", metadata.file_id);
-            existing
-        };
-        tx.commit()
-            .await
-            .map_err(|e| ServerError::Database(format!("提交上传收敛事务失败: {e}")))?;
+        ).await?;
         // 窗口：PG 已提交、墓碑还没写（与整包/分片同一故障注入点）。
         crash_point("after_commit_before_tombstone");
-        Ok(S3RecordOutcome::Recorded(metadata))
+        Ok(metadata)
     }
 
     /// 已落盘并校验通过的一份字节 → 收敛、发布、落库。
@@ -1118,47 +1003,7 @@ impl FileService {
                 encryption_key_id: placement.encryption_key_id,
             },
         };
-        // 🔴 幂等完全靠**已有的主键**。`file_id` 在收 body 之前就分配好并记进会话
-        // （`state.json` 的 `reserved_file_id`），重试复用同一个 id；于是「上一次其实
-        // 已经落库了」在这里表现为主键冲突 → 0 行 → 回读那一行返回。
-        //
-        // 📌 **不为此在正式文件表上加任何列**：上传中间态是可丢弃的临时数据，
-        // 不进业务库。（本批曾加过 `upload_completion_key` 列 + 索引，属过度设计，已撤销。）
-        let inserted = self.insert_within(&mut tx, &metadata).await?;
-        let metadata = if inserted {
-            metadata
-        } else {
-            // 🔴 主键冲突**只有在既有记录与本次身份一致时**才算「上次已落库」的幂等成功。
-            // 不核对就直接返回，等于把另一条文件记录交给当前调用者。
-            // 🔴 在**同一个事务**里回读：冲突意味着那一行正被某个事务写着，
-            // 从池外另开连接读到的是另一个快照，可能读不到（于是报出
-            // "主键冲突却读不到"这种自相矛盾的错），也可能读到它提交前的样子。
-            let existing = crate::repository::FileUploadRepository::get_by_file_id_within(
-                &mut tx,
-                metadata.file_id,
-            )
-            .await?
-            .ok_or_else(|| {
-                ServerError::Internal(format!("主键冲突却读不到 {}", metadata.file_id))
-            })?;
-            // 身份核对看**对象**：摘要和大小已经不在引用行上了。
-            let same_identity = existing.uploader_id == metadata.uploader_id
-                && existing.object.object_id == metadata.object.object_id
-                && existing.file_type.as_str() == metadata.file_type.as_str();
-            if !same_identity {
-                return Err(ServerError::Internal(format!(
-                    "file_id={} 已被另一份内容占用（uploader/摘要/大小/类型不符）",
-                    metadata.file_id
-                )));
-            }
-            tracing::info!("♻️ file_id={} 上次已落库且身份一致，回读既有记录", metadata.file_id);
-            existing
-        };
-        tx.commit()
-            .await
-            .map_err(|e| ServerError::Database(format!("提交上传收敛事务失败: {e}")))?;
-
-        Ok(metadata)
+        self.file_upload_repo.finish_publication(tx, &metadata).await
     }
 
     /// 按存储源取 Operator。
@@ -1169,15 +1014,6 @@ impl FileService {
             .get(&source_id)
             .cloned()
             .ok_or_else(|| ServerError::Internal(format!("未找到存储源 id={source_id} 的 Operator")))
-    }
-
-    /// 在给定事务里插入上传记录。收敛判定与插入必须同事务，否则锁白加。
-    async fn insert_within(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        meta: &FileMetadata,
-    ) -> Result<bool> {
-        Ok(self.file_upload_repo.insert_within(tx, meta).await?)
     }
 
     /// 秒传预检：这份**明文**在不在。

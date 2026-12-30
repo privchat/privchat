@@ -1622,3 +1622,48 @@ async fn placement_checks_identity_before_reusing_a_physical_path() {
     }
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn logic_returns_winning_ciphertext_and_rolls_back_conflicting_reservation() {
+    use privchat_logic::file_upload::{FileUploadRepository as Uploads, PublishedUpload};
+    use privchat_logic::placement::UploadPlacement;
+    let _guard = fixture_lock().lock().await;
+    let Some(pool) = pool().await else { return };
+    cleanup(&pool).await;
+    let original = seed_original(&FileUploadRepository::new(pool.clone())).await;
+    let uploads = Uploads::new(pool.clone());
+    let id = uploads.next_file_id().await.unwrap();
+    let upload = |digest: String| PublishedUpload {
+        file_id: id,
+        uploader_id: OTHER as u64,
+        uploader_ip: None,
+        original_filename: "copy.png".into(),
+        file_type: FileType::Image,
+        mime_type: "image/png".into(),
+        business_type: "message".into(),
+        business_id: None,
+        placement: UploadPlacement {
+            plaintext_sha256: digest,
+            plaintext_size: 1024,
+            sealed_sha256: "9f".repeat(32),
+            sealed_size: 1200,
+            my_path: format!("images/{id}.png"),
+            my_source_id: 1,
+            format_version: 1,
+            encryption_key_id: 2,
+        },
+    };
+    for _ in 0..2 {
+        let stored = uploads.record_published(upload(SHA.to_owned())).await.unwrap();
+        assert_eq!(stored.file_id, id);
+        assert_eq!(stored.uploader_id, OTHER as u64);
+        assert_eq!(stored.object.object_id, original.object.object_id);
+        assert_eq!(stored.object.sealed_sha256, "5e".repeat(32));
+        assert_eq!(stored.object.sealed_size, 1092);
+        assert_eq!(stored.object.encryption_key_id, 1);
+    }
+    let other_digest = format!("{id:064x}");
+    assert!(uploads.record_published(upload(other_digest.clone())).await.is_err());
+    assert!(uploads.find_object_by_plaintext_sha256(&other_digest).await.unwrap().is_none());
+    cleanup(&pool).await;
+}

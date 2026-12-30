@@ -76,12 +76,19 @@ impl FileUploadRepository {
         Ok(self.0.next_file_id().await?)
     }
 
-    pub async fn insert_within(
+    pub(crate) async fn record_published(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        upload: privchat_logic::file_upload::PublishedUpload,
+    ) -> Result<FileMetadata> {
+        Ok(self.0.record_published(upload).await?)
+    }
+
+    pub(crate) async fn finish_publication(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
         meta: &FileMetadata,
-    ) -> Result<bool> {
-        Ok(self.0.insert_within(tx, meta).await?)
+    ) -> Result<FileMetadata> {
+        Ok(self.0.finish_publication(tx, meta).await?)
     }
 
     pub async fn insert(&self, meta: &FileMetadata) -> Result<()> {

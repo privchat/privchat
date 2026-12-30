@@ -875,10 +875,20 @@ digests, lengths, format and key ID. A fresh encryption of the same
 plaintext at a different path may reuse the first physical object and
 its original key ID. A lock timeout remains retryable.
 
-The root handler still coordinates verification, publication and the
-database transaction. Independent File can repair a guarded completion
-through the lookup below. It cannot yet commit a fresh upload without
-the embedded coordinator. No database credentials are needed on File.
+File verifies the sealed stream against the frozen upload identity for
+whole uploads, proxy sessions and S3 recovery. Invalid content gets one
+public rejection. Read failures remain retryable. Logic commits S3
+placement and the reserved reference in one PostgreSQL transaction and
+returns the selected object's canonical metadata, including on replay.
+The S3 handler removes a redundant upload only after that transaction
+commits. It checks the frozen source, upload owner and ETag. If cleanup
+fails, abort cannot discard the committed session. Retry complete to
+finish cleanup and restore the marker. A matching final key is retained.
+
+The root HTTP handler still coordinates these calls. Independent File
+can repair a guarded completion through the lookup below. It cannot yet
+commit a fresh upload without the embedded coordinator. No database
+credentials are needed on File.
 
 ## Independent Logic publication checks
 

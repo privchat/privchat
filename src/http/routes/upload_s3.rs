@@ -279,6 +279,10 @@ pub(super) async fn s3_complete(
                 "预留的 file_id={reserved} 已被另一份内容占用，拒绝继续"
             )));
         }
+        if session.manifest().final_key.as_deref() != Some(meta.file_path()) {
+            let (_, _, reference) = s3_reference_of(session.manifest())?;
+            cleanup_redundant(state, session, &meta, object_probe(state)?, &reference).await?;
+        }
         tracing::info!("♻️ 预留的 file_id={reserved} 已落库，补写墓碑并返回");
         session.write_completed_async(reserved).await?;
         session.drop_payload_async().await;
@@ -630,6 +634,37 @@ async fn delete_then_restart_or_retry(
     }
 }
 
+/// Run only after the winning reference has committed. A crash or a
+/// rejected conditional delete leaves the session available for retry.
+async fn cleanup_redundant(
+    state: &FileServerState,
+    session: &ChunkedSession,
+    metadata: &crate::service::FileMetadata,
+    probe: &Arc<dyn FinalObjectProbe>,
+    reference: &UploadReference,
+) -> Result<(), ServerError> {
+    if metadata.file_path() == reference.final_key {
+        return Ok(());
+    }
+    let source = session.manifest().storage_source_id
+        .and_then(|id| state.file_service.source_by_id(id));
+    if source.and_then(|s| s.bucket.as_deref()) != Some(reference.bucket.as_str()) {
+        return Err(ServerError::ServiceUnavailable("冗余对象存储源已变化".into()));
+    }
+    let Some(head) = probe.head(reference).await.map_err(|e| probe_err(e, "HEAD final key 失败"))?
+    else {
+        return Ok(());
+    };
+    if head.privchat_upload_id.as_deref() != Some(session.upload_id()) || head.etag.is_empty() {
+        return Err(ServerError::ServiceUnavailable("无法确认冗余对象归属".into()));
+    }
+    if !probe.delete_if_match(reference, &head.etag).await
+        .map_err(|e| probe_err(e, "删除冗余对象失败"))? {
+        return Err(ServerError::ServiceUnavailable("冗余对象已变化，拒绝删除".into()));
+    }
+    Ok(())
+}
+
 /// §8.5 第 7 步：建行（含秒传收敛）→ 原子写墓碑 → 删本地 parts。
 /// 墓碑守正常路径，预留 id 守崩溃窗口（顺序同 §3.3）。
 async fn record_and_finish(
@@ -657,58 +692,10 @@ async fn record_and_finish(
         // 冻结的密文长度 = 建会话时签下的 total_size。
         sealed_size: session.manifest().total_size,
     };
-    use crate::service::file_service::S3RecordOutcome;
-    let metadata = match state
-        .file_service
-        .record_s3_published(session, stored_sha256.clone(), fields(), false)
-        .await?
-    {
-        S3RecordOutcome::Recorded(meta) => meta,
-        S3RecordOutcome::DuplicateObject => {
-            // 秒传命中：本次刚发布的 final 对象冗余。它由本会话 MPU 组装（metadata 属于
-            // 本会话，final_key 由预留 file_id 生成不会撞别人）→ 满足统一删除规则；删除后
-            // 用既有路径建行。
-            match probe
-                .head(reference)
-                .await
-                .map_err(|e| probe_err(e, "HEAD final key 失败"))?
-            {
-                Some(head) if head.privchat_upload_id.as_deref() == Some(session.upload_id()) => {
-                    // 🔴 条件删除：以 HEAD 的 ETag 为准，对象已变化即拒绝。
-                    match probe
-                        .delete_if_match(reference, &head.etag)
-                        .await
-                        .map_err(|e| probe_err(e, "秒传命中但删除冗余 final 对象失败"))?
-                    {
-                        true => {}
-                        false => {
-                            return Err(ServerError::Internal(
-                                "秒传命中但 final 对象在删除前已变化，拒绝删除，请重试"
-                                    .to_string(),
-                            ))
-                        }
-                    }
-                }
-                _ => {
-                    return Err(ServerError::Internal(
-                        "秒传命中但 final 对象归属无法证明，拒绝删除".to_string(),
-                    ))
-                }
-            }
-            match state
-                .file_service
-                .record_s3_published(session, stored_sha256, fields(), true)
-                .await?
-            {
-                S3RecordOutcome::Recorded(meta) => meta,
-                S3RecordOutcome::DuplicateObject => {
-                    return Err(ServerError::Internal(
-                        "秒传收敛第二次仍判重，不应发生".to_string(),
-                    ))
-                }
-            }
-        }
-    };
+    let metadata = state.file_service
+        .record_s3_published(session, stored_sha256, fields())
+        .await?;
+    cleanup_redundant(state, session, &metadata, probe, reference).await?;
     // 墓碑（原子 + fsync）：落库成功后写不上只影响下次重试走第 2 步，不判失败。
     if let Err(e) = session.write_completed_async(metadata.file_id).await {
         tracing::warn!("写 S3 完成墓碑失败 file_id={}: {e}", metadata.file_id);

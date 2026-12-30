@@ -947,13 +947,14 @@ async fn abort_upload(
             "该上传已完成，不能中止",
         ));
     }
+    // A committed reference survives a missing tombstone, including
+    // interrupted S3 cleanup. Keep the session so complete can recover.
+    if state.file_service.get_file_metadata(session.manifest().reserved_file_id).await?.is_some() {
+        return Err(coded(privchat_protocol::ErrorCode::UploadSessionCompleted, 409, "该上传已完成"));
+    }
     // 按 manifest.transport 分流（§8.3）：先 S3 abort + 确认清空，才删目录。
     if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
         return super::upload_s3::s3_abort(&state, &session).await;
-    }
-    // Legacy publishers could commit without leaving a local fence.
-    if state.file_service.get_file_metadata(session.manifest().reserved_file_id).await?.is_some() {
-        return Err(coded(privchat_protocol::ErrorCode::UploadSessionCompleted, 409, "该上传已完成"));
     }
     if session.publication_started()? {
         return Err(coded(privchat_protocol::ErrorCode::UploadSessionBusy, 409, "请重试 complete"));

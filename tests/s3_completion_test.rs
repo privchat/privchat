@@ -1034,7 +1034,7 @@ async fn s3_complete_readback_mismatch_deletes_then_restarts_or_retries() {
     assert!(session.completed_file_id().unwrap().is_none());
 }
 
-/// 秒传命中：同摘要已存在 → 冗余 final 对象被删（归属已证明）→ 用既有路径建行。
+/// 秒传命中时先提交引用，冗余对象清理失败后通过预留 ID 重试。
 #[tokio::test]
 async fn s3_complete_dedup_hit_deletes_redundant_object_and_reuses_existing_path() {
     const UPLOADER: u64 = 9_974_104;
@@ -1068,15 +1068,35 @@ async fn dedup_hit_core(rig: &Rig) {
     )
     .await;
 
-    let (_, token) = create_s3_session(rig, UPLOADER, FILE_ID).await;
-    // 第 3 步 HEAD 为空；秒传判重后删冗余对象前的归属核对 HEAD 命中。
+    let (session, token) = create_s3_session(rig, UPLOADER, FILE_ID).await;
     rig.probe.queue_head_none();
-    rig.probe.queue_head(Some(upload_id_of(&token)), total_size());
+    rig.probe.queue_head(Some("foreign"), total_size());
     rig.probe.set_object(blob_of(FILE_ID).as_slice());
+    let (status, _) = call(rig, post_complete(&token)).await;
+    assert!(status.is_server_error());
+    assert_eq!(rig.probe.delete_calls(), 0);
+    assert!(session.completed_file_id().unwrap().is_none());
+    // The first reference can disappear before cleanup retries. The new
+    // reference must already protect the selected object at this point.
+    assert_eq!(file_row_count(rig, FILE_ID).await, 1);
+    delete_by_file_id(&rig.pool, EXISTING_FILE_ID).await.unwrap();
+    let (status, _) = call(rig, post_abort(&token)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(session.dir().is_dir());
+    rig.probe.set_head(Some(upload_id_of(&token)), total_size());
+    rig.probe.mutate_etag("changed");
+    let (status, _) = call(rig, post_complete(&token)).await;
+    assert!(status.is_server_error());
+    assert_eq!(rig.probe.delete_calls(), 0);
+    assert!(session.completed_file_id().unwrap().is_none());
+    rig.probe.set_head(Some(upload_id_of(&token)), total_size());
     let (status, json) = call(rig, post_complete(&token)).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(json["data"]["file_id"], FILE_ID);
     assert_eq!(rig.probe.delete_calls(), 1, "冗余 final 对象必须被删（归属已证明）");
+    let (status, json) = call(rig, get_status(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["data"]["completed"], true);
     // 新行指向既有物理路径（秒传复用），不是 final_key。
     let path: String = sqlx::query_scalar(
         "SELECT o.file_path FROM privchat_file_uploads u \
@@ -1087,6 +1107,28 @@ async fn dedup_hit_core(rig: &Rig) {
             .await
             .expect("新行");
     assert_eq!(path, "files/old.bin");
+}
+
+#[tokio::test]
+async fn s3_reused_final_key_is_never_deleted() {
+    const UPLOADER: u64 = 9_974_155;
+    const FILE_ID: u64 = 9_974_155_01;
+    let rig = make_rig().await;
+    cleanup(&rig.pool, UPLOADER).await.unwrap();
+    run_with_cleanup(&rig.pool, UPLOADER, async {
+        seed_published_object(
+            &rig.pool, FILE_ID as i64 + 1, UPLOADER as i64,
+            &final_key_of(FILE_ID), 1, &plaintext_sha256_of(FILE_ID), &sealed_of(FILE_ID),
+        ).await;
+        let (_, token) = create_s3_session(&rig, UPLOADER, FILE_ID).await;
+        rig.probe.queue_head_none();
+        rig.probe.set_head(Some(upload_id_of(&token)), total_size());
+        rig.probe.set_object(blob_of(FILE_ID).as_slice());
+        let (status, json) = call(&rig, post_complete(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["file_id"], FILE_ID);
+        assert_eq!(rig.probe.delete_calls(), 0);
+    }).await;
 }
 
 // ================= abort =================
