@@ -516,6 +516,26 @@ impl PgMessageRepository {
         Ok(DeviceCommit::Full(result))
     }
 
+    pub(crate) async fn wire_claim(
+        &self,
+        sender: u64,
+        device: &str,
+        local: u64,
+    ) -> crate::error::Result<Option<privchat_internal::timeline::WireReceipt>> {
+        let result = if let Some(view) = self.receipt_view.get() {
+            let reader = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            reader.wire_receipt(sender as i64, device, local).await
+        } else {
+            privchat_logic::projected_receipt::wire(self.pool(), sender as i64, device, local).await
+        };
+        result.map_err(|_| crate::ServerError::ServiceUnavailable(
+            "wire receipt unavailable".into(),
+        ))
+    }
+
     pub(crate) async fn projected_claim(
         &self,
         sender: u64,

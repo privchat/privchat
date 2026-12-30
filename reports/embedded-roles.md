@@ -2158,8 +2158,7 @@ hit. This keeps the original server ID and PTS without transferring the
 message body back from Logic or creating a new history or delivery entry.
 Msg checks the session and the target timeline before returning a replay.
 The optional channel batch path probes the same registry and falls back to
-serial processing on a hit. A pre-Raft wire deduplication key can still
-require the legacy Msg query. Internal callers without an authenticated
+serial processing on a hit. Wire clients with pre-Raft keys use the Logic lookup described below. Internal callers without an authenticated
 device that request a full message retain their existing API.
 
 For an ordinary keyed sync submit, a negative primary lookup can cover the
@@ -2197,3 +2196,35 @@ Logic replacement and coordinator SIGKILL. The SDK reconciled in 15.036 s
 with PostgreSQL promotion and 27.293 s with the original primary. Both
 checks confirmed a single commit, the original ID, planner reads across
 the session fence and identical voter prefixes through [34, 14].
+
+
+### Wire retries with pre-Raft keys
+
+Upgrade all Logic seeds before enabling the updated Msg voters. In
+`PRIVCHAT_REMOTE_MODERATION=plan` mode the Logic planner principal
+(`PRIVCHAT_MODERATION_PLAN_DATABASE_URL`) needs SELECT on
+`privchat_message_dedup(dedup_key, message_id)` and
+`privchat_messages(message_id, channel_id, sender_id, local_message_id, pts)`
+in addition to the registry read permissions. Logic checks those grants on
+planner startup. The basic moderation reader keeps its existing permissions.
+Roll back Msg before Logic. An unsupported request or unavailable planner
+fails the lookup. Msg cannot interpret the failure as an unused key.
+
+For an authenticated SendMessage with a nonzero local ID, operation 25
+checks the registry first and consults the old wire key only on a miss.
+The legacy reply carries the original channel, message ID and PTS, bound to
+the sender, device and local ID. Missing historical PTS retains the old
+zero ACK. A dangling key, ambiguous message ID, wrong sender or conflicting
+stored local ID fails the request. Msg validates the session under the
+ordering guard and checks the same receipt again before acknowledging a
+replay. The embedded regional path uses the same Logic function. Ordinary
+standalone writes keep their existing transactional lookup. Sync uses the
+registry-only operation 24 and does not inherit wire fallback semantics.
+
+The local directory-link suite passed 28 tests. The separate
+`remote_moderation_checks_claim_role_and_lease` run against disposable
+PostgreSQL and a Logic process covered old keys with missing local IDs,
+wrong owners, mismatched local IDs, dangling and duplicate messages,
+registry precedence, a Gate caller and a revoked lease. Msg passed 117
+tests with 5 fixture-specific tests skipped. This run did not exercise a
+client upgrade against a live pre-Raft deployment.

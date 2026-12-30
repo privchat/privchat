@@ -798,9 +798,35 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             .bind(group_id).bind(member).execute(&pool).await?;
         let receipt_device = "test-device";
         assert!(remote.projected_receipt(member, receipt_device, u64::MAX).await?.is_none());
+        use privchat_internal::timeline::{wire_claim_key, LegacyReceipt, WireReceipt};
+        let wire = || remote.wire_receipt(member, receipt_device, u64::MAX);
+        assert!(wire().await?.is_none());
+        let key = wire_claim_key(member as u64, receipt_device, u64::MAX);
+        sqlx::query("INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES($1,$2,1)")
+            .bind(&key).bind(group_id).execute(&pool).await?;
+        let wrong_key = wire_claim_key(owner as u64, receipt_device, u64::MAX);
+        sqlx::query("INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES($1,$2,1)")
+            .bind(&wrong_key).bind(group_id).execute(&pool).await?;
+        assert!(remote.wire_receipt(owner, receipt_device, u64::MAX).await.is_err());
+        sqlx::query("DELETE FROM privchat_message_dedup WHERE dedup_key=$1")
+            .bind(&wrong_key).execute(&pool).await?;
+        let expected = WireReceipt::Legacy(LegacyReceipt { channel: group_id, message: group_id, pts: 9 });
+        assert_eq!(wire().await?, Some(expected));
+        assert!(remote.wire_receipt(member, "other", u64::MAX).await?.is_none());
+        sqlx::query("UPDATE privchat_message_dedup SET message_id=-1 WHERE dedup_key=$1")
+            .bind(&key).execute(&pool).await?;
+        assert!(wire().await.is_err());
+        sqlx::query("UPDATE privchat_message_dedup SET message_id=$2 WHERE dedup_key=$1")
+            .bind(&key).bind(group_id).execute(&pool).await?;
+        sqlx::query("UPDATE privchat_messages SET local_message_id=2 WHERE message_id=$1")
+            .bind(group_id).execute(&pool).await?;
+        assert!(wire().await.is_err());
+        sqlx::query("UPDATE privchat_messages SET local_message_id=NULL WHERE message_id=$1")
+            .bind(group_id).execute(&pool).await?;
         sqlx::query("INSERT INTO privchat_client_msg_registry(sender_id,device_id,local_message_id,
             channel_id,channel_type,pts,server_msg_id) VALUES($1,$2,-1,$3,2,9,$3)")
             .bind(member).bind(receipt_device).bind(group_id).execute(&pool).await?;
+        assert!(wire().await.is_err());
         // Missing local ID cannot turn a conflicting claim into a fresh send.
         assert!(remote.projected_receipt(member, receipt_device, u64::MAX).await.is_err());
         let created:i64 = sqlx::query_scalar("UPDATE privchat_messages SET local_message_id=-1
@@ -809,6 +835,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!((projected.message, projected.channel, projected.pts, projected.timestamp),
             (group_id, group_id, 9, created));
         assert!(projected.live);
+        assert_eq!(wire().await?, Some(WireReceipt::Registry(projected)));
         sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,local_message_id,
             message_type,content,created_at) VALUES ($1,$1,$2,9,-1,1,'ambiguous receipt',$3)")
             .bind(group_id).bind(member).bind(created+1).execute(&pool).await?;
@@ -818,6 +845,15 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(remote.projected_receipt(member, "other", u64::MAX).await?.is_none());
         sqlx::query("DELETE FROM privchat_client_msg_registry WHERE sender_id=$1 AND device_id=$2")
             .bind(member).bind(receipt_device).execute(&pool).await?;
+        assert_eq!(wire().await?, Some(expected));
+        sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,local_message_id,
+            message_type,content,created_at) VALUES ($1,$1,$2,9,-1,1,'ambiguous legacy receipt',$3)")
+            .bind(group_id).bind(member).bind(created+1).execute(&pool).await?;
+        assert!(wire().await.is_err());
+        sqlx::query("DELETE FROM privchat_messages WHERE message_id=$1 AND created_at=$2")
+            .bind(group_id).bind(created+1).execute(&pool).await?;
+        sqlx::query("DELETE FROM privchat_message_dedup WHERE dedup_key=$1")
+            .bind(&key).execute(&pool).await?;
         use privchat_internal::moderation::{ReadTask, ReadWork};
         use privchat_logic::read_cursor::work::{self, Reply};
         let preview = |requested, accepted| ReadWork {
@@ -1445,6 +1481,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
+        assert!(wrong.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.projected_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.visible_heads(member, &channels).await.is_err());
         assert!(privacy::remote(&wrong, subject).await.is_err());
@@ -1462,6 +1499,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(remote.projected_receipt(member, receipt_device, 1).await.is_err());
         assert!(remote.visible_heads(member, &channels).await.is_err());
         assert!(privacy::plan::remote(&remote, subject, &patch).await.is_err());

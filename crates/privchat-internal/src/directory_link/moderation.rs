@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    WireReceipt(i64, &'a str, u64),
     Receipt(i64, &'a str, u64),
     Heads(i64, Vec<i64>),
     PrivacyPlan(i64, u8, u8),
@@ -47,8 +48,8 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
-            Self::Receipt(sender, device, local) => {
-                b.put_u8(24);
+            Self::Receipt(sender, device, local) | Self::WireReceipt(sender, device, local) => {
+                b.put_u8(if matches!(self, Self::Receipt(..)) { 24 } else { 25 });
                 b.put_i64(sender);
                 b.put_u64(local);
                 b.put_slice(device.as_bytes());
@@ -313,8 +314,9 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
-                24 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
-                    Self::Receipt(a, std::str::from_utf8(r.0)?, b as u64)
+                24 | 25 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
+                    let device = std::str::from_utf8(r.0)?;
+                    if kind == 24 { Self::Receipt(a, device, b as u64) } else { Self::WireReceipt(a, device, b as u64) }
                 }
                 20 if b >= 0 && r.0.is_empty() => Self::Position(a, b),
                 17 | 18 => {
@@ -1271,5 +1273,86 @@ fn receipt_identity_and_framing() -> Result<()> {
         b.push(0);
         assert!(decode_receipt(&b, 7, "phone", u64::MAX).is_err());
     }
+    Ok(())
+}
+
+use crate::timeline::{LegacyReceipt, WireReceipt};
+
+pub fn wire_reply(sender: i64, device: &str, local: u64, row: Option<WireReceipt>) -> Vec<u8> {
+    let mut b = vec![25];
+    match row {
+        Some(WireReceipt::Legacy(r)) => {
+            b.extend(receipt_reply(sender, device, local, None));
+            for value in [r.channel, r.message, r.pts] {
+                b.extend_from_slice(&value.to_be_bytes());
+            }
+            b[0] = 26;
+        }
+        Some(WireReceipt::Registry(r)) => b.extend(receipt_reply(sender, device, local, Some(r))),
+        None => b.extend(receipt_reply(sender, device, local, None)),
+    }
+    b
+}
+
+fn decode_wire(data: &[u8], sender: i64, device: &str, local: u64) -> Result<Option<WireReceipt>> {
+    let mut r = Reader(data);
+    match r.byte()? {
+        25 => return Ok(decode_receipt(r.0, sender, device, local)?.map(WireReceipt::Registry)),
+        26 => (),
+        _ => anyhow::bail!("invalid wire receipt"),
+    }
+    let key = r.take(19 + device.len())?;
+    ensure!(
+        decode_receipt(key, sender, device, local)?.is_none(),
+        "wrong legacy key"
+    );
+    let row = LegacyReceipt {
+        channel: r.number()?,
+        message: r.number()?,
+        pts: r.number()?,
+    };
+    ensure!(
+        row.channel > 0 && row.message > 0 && row.pts >= 0 && r.0.is_empty(),
+        "invalid legacy receipt"
+    );
+    Ok(Some(WireReceipt::Legacy(row)))
+}
+
+impl Remote<'_> {
+    pub async fn wire_receipt(
+        &self,
+        sender: i64,
+        device: &str,
+        local: u64,
+    ) -> Result<Option<WireReceipt>> {
+        let reply = self
+            .view
+            .moderation_call(Query::WireReceipt(sender, device, local), self.trace)
+            .await?;
+        decode_wire(&reply, sender, device, local)
+    }
+}
+
+#[test]
+fn legacy_receipt_is_bound_to_wire_identity() -> Result<()> {
+    let row = LegacyReceipt {
+        channel: 1,
+        message: 2,
+        pts: 0,
+    };
+    let mut b = wire_reply(7, "phone", u64::MAX, Some(WireReceipt::Legacy(row)));
+    assert_eq!(
+        decode_wire(&b, 7, "phone", u64::MAX)?,
+        Some(WireReceipt::Legacy(row))
+    );
+    for n in 0..b.len() {
+        assert!(decode_wire(&b[..n], 7, "phone", u64::MAX).is_err());
+    }
+    assert!(decode_receipt(&b, 7, "phone", u64::MAX).is_err());
+    assert!(decode_wire(&b, 8, "phone", u64::MAX).is_err());
+    assert!(decode_wire(&b, 7, "other", u64::MAX).is_err());
+    assert!(decode_wire(&b, 7, "phone", 1).is_err());
+    b.push(0);
+    assert!(decode_wire(&b, 7, "phone", u64::MAX).is_err());
     Ok(())
 }

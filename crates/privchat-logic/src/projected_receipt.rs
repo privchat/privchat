@@ -61,3 +61,60 @@ pub async fn lookup(
         live,
     }))
 }
+
+/// Read the old wire key only. Sync and device registry claims have different semantics.
+pub async fn legacy(
+    pool: &sqlx::PgPool,
+    sender: i64,
+    device: &str,
+    local: u64,
+) -> Result<Option<privchat_internal::timeline::LegacyReceipt>> {
+    use privchat_internal::timeline::{wire_claim_key, LegacyReceipt};
+    ensure!(
+        sender > 0 && local != 0 && !device.is_empty(),
+        "invalid legacy key"
+    );
+    // Duplicate IDs across partitions and dangling keys must not authorize a second send.
+    type Row = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+    let mut rows = sqlx::query_as::<_, Row>(
+        "SELECT d.message_id,m.channel_id,m.sender_id,m.local_message_id,m.pts
+         FROM privchat_message_dedup d LEFT JOIN privchat_messages m ON m.message_id=d.message_id
+         WHERE d.dedup_key=$1 LIMIT 2",
+    )
+    .bind(wire_claim_key(sender as u64, device, local))
+    .fetch_all(pool)
+    .await?;
+    ensure!(rows.len() <= 1, "ambiguous legacy message");
+    let Some((message, channel, owner, stored, pts)) = rows.pop() else {
+        return Ok(None);
+    };
+    let channel = channel.unwrap_or_default();
+    ensure!(
+        message > 0 && channel > 0 && owner == Some(sender),
+        "invalid legacy message"
+    );
+    ensure!(
+        stored.is_none_or(|id| id as u64 == local),
+        "legacy local ID mismatch"
+    );
+    Ok(Some(LegacyReceipt {
+        channel,
+        message,
+        pts: pts.unwrap_or_default().max(0),
+    }))
+}
+
+pub async fn wire(
+    pool: &sqlx::PgPool,
+    sender: i64,
+    device: &str,
+    local: u64,
+) -> Result<Option<privchat_internal::timeline::WireReceipt>> {
+    use privchat_internal::timeline::WireReceipt;
+    if let Some(row) = lookup(pool, sender, device, local).await? {
+        return Ok(Some(WireReceipt::Registry(row)));
+    }
+    Ok(legacy(pool, sender, device, local)
+        .await?
+        .map(WireReceipt::Legacy))
+}

@@ -198,3 +198,21 @@ pub enum ReceiptDecision {
     Transformed,
     Rejected,
 }
+
+/// Pre-registry wire sends can have no PTS. Zero preserves the original ACK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyReceipt {
+    pub channel: i64,
+    pub message: i64,
+    pub pts: i64,
+}
+
+pub fn wire_claim_key(sender: u64, device: &str, local: u64) -> String {
+    format!("client:{sender}:{device}:{local}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireReceipt {
+    Registry(ProjectedReceipt),
+    Legacy(LegacyReceipt),
+}

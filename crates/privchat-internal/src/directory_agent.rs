@@ -753,7 +753,7 @@ where
 {
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
-    let mut retry = seeds > 1 && (snapshot || matches!(query, Query::Heads(..) | Query::Receipt(..)));
+    let mut retry = seeds > 1 && (snapshot || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
         ensure!(current(), "Msg lease changed");
         ensure!(
@@ -898,8 +898,11 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
     use tokio::time::Instant;
     let snapshot = Query::Channel(1, Some(2));
     for (query, seeds, allowed, refused, expected) in [
+        (&Query::WireReceipt(7, "device", 9), 2, true, false, 2),
         (&Query::Receipt(7, "device", 9), 2, true, false, 2),
+        (&Query::WireReceipt(7, "device", 9), 2, false, false, 1),
         (&Query::Receipt(7, "device", 9), 2, false, false, 1),
+        (&Query::WireReceipt(7, "device", 9), 2, true, true, 1),
         (&Query::Receipt(7, "device", 9), 2, true, true, 1),
         (&Query::Heads(7, vec![1]), 2, true, false, 2),
         (&Query::Heads(7, vec![1]), 2, false, false, 1),

@@ -191,7 +191,7 @@ impl SendMessageHandler {
     /// （服务端权威，不信 payload）—— 同账号多设备 / 不同用户的雪花 local_message_id 碰撞
     /// 不再互相判重（此前 `client:{uid}:{lmid}` 缺 device 维度）。
     pub(crate) fn client_dedup_key(sender_id: u64, device_id: &str, local_message_id: u64) -> String {
-        format!("client:{}:{}:{}", sender_id, device_id, local_message_id)
+        privchat_internal::timeline::wire_claim_key(sender_id, device_id, local_message_id)
     }
 
     /// CODEX-8 复审 P0#3/P1#4：从认证会话解析权威 (sender_uid, device_id)。纯函数便于单测。
@@ -313,38 +313,36 @@ impl MessageHandler for SendMessageHandler {
 
         // 1.5. DB 级幂等预查（server 重启后仍生效）。local_message_id=0 无幂等键，跳过。
         if let Some(existing_message) = match client_dedup_key.as_deref() {
-            Some(key) if crate::regional::enabled() => {
+            Some(_) if crate::regional::enabled() => {
+                use privchat_internal::timeline::WireReceipt;
                 let repo = &self.message_repository;
-                if let Some(row) = repo.projected_claim(
-                    from_uid, &sender_device_id, send_message_request.local_message_id,
-                ).await? {
-                    let _guard = crate::regional::order().await.map_err(crate::regional::failure)?;
+                let read = || repo.wire_claim(from_uid, &sender_device_id, send_message_request.local_message_id);
+                if let Some(row) = read().await? {
+                    let guard = crate::regional::order().await.map_err(crate::regional::failure)?;
                     crate::regional::DeviceFence {
                         device: &sender_device_id,
                         version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
                     }.check_receipt(repo, from_uid).await?;
-                    if row.channel as u64 != channel_id {
+                    let channel = match row {
+                        WireReceipt::Registry(r) => r.channel,
+                        WireReceipt::Legacy(r) => r.channel,
+                    };
+                    if channel as u64 != channel_id {
                         return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
                             "幂等键已用于其他频道").await;
                     }
-                    if repo.projected_claim(from_uid, &sender_device_id, send_message_request.local_message_id)
-                        .await? != Some(row)
-                    {
+                    if read().await? != Some(row) {
                         return Err(ServerError::Validation("client claim conflict".into()));
                     }
-                    drop(_guard);
-                    return self.replay_success(&send_message_request, row).await;
+                    drop(guard);
+                    return match row {
+                        WireReceipt::Registry(r) => self.replay_success(&send_message_request, r).await,
+                        WireReceipt::Legacy(r) => self.create_success_response(
+                            &send_message_request, r.message as u64, r.pts as u64,
+                        ).await,
+                    };
                 }
-                // Pre-Raft installations may still have a legacy dedup key.
-                let prior = repo.find_message_by_dedup_key(key).await?;
-                if prior.is_some() {
-                    let _guard = crate::regional::order().await.map_err(crate::regional::failure)?;
-                    crate::regional::DeviceFence {
-                        device: &sender_device_id,
-                        version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
-                    }.check_receipt(repo, from_uid).await?;
-                }
-                prior
+                None
             }
             Some(key) => self
                 .message_repository

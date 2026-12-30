@@ -173,6 +173,10 @@ impl ModerationService {
         sqlx::query("SELECT group_id,status,join_policy,qr_key FROM privchat_groups LIMIT 0")
             .execute(&self.pool)
             .await?;
+        sqlx::query("SELECT d.dedup_key,d.message_id,m.channel_id,m.sender_id,m.local_message_id,m.pts
+            FROM privchat_message_dedup d LEFT JOIN privchat_messages m ON m.message_id=d.message_id LIMIT 0")
+            .execute(&pool)
+            .await?;
         self.planner = Some(pool);
         Ok(self)
     }
@@ -195,6 +199,7 @@ impl ModerationService {
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
                 Query::Receipt(..) => "receipt",
+                Query::WireReceipt(..) => "wire_receipt",
                 _ => "other",
             },
             "admission",
@@ -205,6 +210,11 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::WireReceipt(sender, device, local) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
+                let row = crate::projected_receipt::wire(pool, sender, device, local).await?;
+                privchat_internal::directory_link::moderation::wire_reply(sender, device, local, row)
+            }
             Query::Receipt(sender, device, local) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
                 let row = crate::projected_receipt::lookup(pool, sender, device, local).await?;
