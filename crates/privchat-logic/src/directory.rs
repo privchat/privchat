@@ -77,6 +77,11 @@ fn valid_name(s: &str) -> bool {
 }
 
 impl Directory {
+    #[cfg(feature = "directory-link")]
+    pub(crate) fn database(&self) -> &PgPool {
+        &self.pool
+    }
+
     pub fn cluster(&self) -> &str {
         &self.cluster
     }

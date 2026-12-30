@@ -35,6 +35,42 @@ pub(crate) async fn connect(url: &str, access: Access, limit: u32) -> sqlx::Resu
         .await
 }
 
+/// Verify database identity without comparing URLs, passwords, or host aliases.
+/// PostgreSQL advisory locks are scoped to a single database. The witness
+/// vanishes on rollback, disconnect or process exit, even on a failed check.
+pub(super) async fn verify(pools: &[(&str, &PgPool)]) -> anyhow::Result<()> {
+    if pools.len() < 2 {
+        return Ok(());
+    }
+    let (anchor, first) = pools[0];
+    let mut tx = first.begin().await?;
+    let key = uuid::Uuid::new_v4().as_u128() as i64;
+    let (pid, acquired): (i32, bool) = sqlx::query_as(
+        "SELECT pg_catalog.pg_backend_pid(), pg_catalog.pg_try_advisory_xact_lock($1)",
+    )
+    .bind(key)
+    .fetch_one(&mut *tx)
+    .await?;
+    anyhow::ensure!(acquired, "cannot establish Logic database identity");
+    for &(role, pool) in &pools[1..] {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
+             WHERE locktype='advisory' AND granted AND mode='ExclusiveLock'
+             AND pid=$1 AND objsubid=1 AND classid::bigint=$2 AND objid::bigint=$3
+             AND database=(SELECT oid FROM pg_catalog.pg_database
+                           WHERE datname=pg_catalog.current_database()))",
+        )
+        .bind(pid)
+        .bind((key as u64 >> 32) as i64)
+        .bind(key & 0xffff_ffff)
+        .fetch_one(pool)
+        .await?;
+        anyhow::ensure!(found, "Logic database mismatch between {anchor} and {role}");
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -98,8 +134,67 @@ mod tests {
         .await?;
         assert_eq!(flags, (false, true));
         probe.close().await;
-        assert!(crate::remote_projection::Service::connect(&restricted).await.is_err());
-        let _projection = crate::remote_projection::Service::connect(&url).await?;
+        assert!(crate::remote_projection::Service::connect(&restricted)
+            .await
+            .is_err());
+        let reads = connect(&url, Access::Read, 1).await?;
+        let writes = connect(&url, Access::Write, 1).await?;
+        let other = connect(&url.replace("/postgres?", "/other?"), Access::Write, 1).await?;
+        verify(&[("reader", &reads), ("writer", &writes)]).await?;
+        let mismatch = verify(&[("reader", &reads), ("writer", &other)])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch.to_string(),
+            "Logic database mismatch between reader and writer"
+        );
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()",
+        )
+        .fetch_one(&reads)
+        .await?;
+        assert_eq!(held, 0);
+        use crate::directory::Directory;
+        use crate::directory_link::{
+            verify_application_pools, ModerationService, PublicationService,
+        };
+        for pool in [&writes, &other] {
+            let mut conn = pool.acquire().await?;
+            crate::migrate::apply_pending(&mut conn, |_| {}).await?;
+        }
+        let other_url = url.replace("/postgres?", "/other?");
+        let dir = Directory::connect(&other_url, "test".into()).await?;
+        let files = PublicationService::connect(&url)
+            .await?
+            .with_writer(&url)
+            .await?;
+        let moderation = ModerationService::connect(&url)
+            .await?
+            .with_planner(&url)
+            .await?;
+        let projection = crate::remote_projection::Service::connect(&url).await?;
+        verify_application_pools(&dir, Some(&moderation), Some(&files), Some(&projection)).await?;
+        let wrong = crate::remote_projection::Service::connect(&other_url).await?;
+        assert!(
+            verify_application_pools(&dir, Some(&moderation), None, Some(&wrong))
+                .await
+                .is_err()
+        );
+        let standalone = ModerationService::connect(&url)
+            .await?
+            .with_admin_reads(&url)
+            .await?
+            .with_history(&url)
+            .await?
+            .with_login_writer(&url)
+            .await?;
+        assert!(
+            verify_application_pools(&dir, Some(&standalone), None, None)
+                .await
+                .is_err()
+        );
+        let local = Directory::connect(&url, "test".into()).await?;
+        verify_application_pools(&local, Some(&standalone), Some(&files), None).await?;
         Ok(())
     }
 }

@@ -35,14 +35,16 @@ def main():
         with startup(True):
             run("initdb", "-D", "primary-data", "-U", "fixture", "-A", "trust", "--locale=C", "-E", "UTF8")
             primary = start("primary")
+            run("createdb", "-h", primary, "-p", "5432", "-U", "fixture", "other")
             run("pg_basebackup", "-h", primary, "-p", "5432", "-U", "fixture",
                 "-D", "replica-data", "-R", "-X", "stream", "-c", "fast")
             replica = start("replica")
-        result = subprocess.run([*test, "--", "--exact", "--ignored"], cwd=root, check=True,
+        result = subprocess.run([*test, "--", "--exact", "--ignored"], cwd=root, check=False,
                                 env=dict(env, PRIVCHAT_TEST_PRIMARY_SOCKET=primary,
                                          PRIVCHAT_TEST_REPLICA_SOCKET=replica),
                                 stdout=subprocess.PIPE, text=True)
-        print(result.stdout)
+        print(result.stdout, flush=True)
+        result.check_returncode()
         if "1 passed; 0 failed; 0 ignored" not in result.stdout:
             raise RuntimeError("missing primary reconnect test")
 

@@ -2508,9 +2508,9 @@ the replacement and its seed preference intact.
 The standalone Logic binary checks every new physical connection in its
 service pools, including replacements after failover. All endpoints must
 target the same authoritative PostgreSQL primary. A physical standby is
-rejected even when it could serve the query. The checks verify recovery
-state and transaction mode. They cannot identify two unrelated writable
-primaries.
+rejected even when it could serve the query. The connection checks verify recovery state and transaction mode. Before
+opening its listeners, each Logic process also checks that the application
+pools share one physical PostgreSQL database.
 
 | Pool | Transaction mode | Connection limit |
 | --- | --- | ---: |
@@ -2538,3 +2538,28 @@ connection closes, checks that the replica is independently reachable but
 rejected by the pool, then switches back and verifies the transaction mode
 on the replacement session. It exercises both read and write pools and
 checks that a read-only primary session cannot start the remote projector.
+
+
+### Database identity at Logic startup
+
+The Logic listener takes a random transaction-scoped advisory lock in one
+application pool and verifies the lock key, backend PID and database OID
+from every other application pool. This catches different writable databases
+on the same PostgreSQL instance as well as unrelated servers. Role names
+and connection strings can differ. No table is modified by the check.
+The lock is released on rollback or disconnect. A mismatch or missing lock
+visibility prevents listener startup. Allow the application roles to query
+`pg_catalog.pg_locks` and `pg_catalog.pg_database` and the anchor role to
+call `pg_try_advisory_xact_lock(bigint)`.
+
+The service directory may use a separate database unless standalone login
+writes are enabled. Those writes check the directory lease in the same
+transaction. The check is local to one Logic process at startup. It does
+not detect an entire process configured against the wrong database, a
+subsequent redirect to another writable primary, or split brain. Keep the
+primary routing and fencing requirements during failover.
+
+The isolated reconnect test also migrates two disposable databases on the
+same primary. It accepts a separate directory for publication and Raft,
+rejects a misrouted projector or standalone login writer, and verifies that
+the advisory lock is released after rejection.

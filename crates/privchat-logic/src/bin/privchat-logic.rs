@@ -121,17 +121,28 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let projection = if let Some(addr) = cfg.projection_bind {
+    let projector = if let Some(addr) = cfg.projection_bind {
         ensure!(
             args[0] == "--reads" && addr != cfg.bind,
             "projection requires --reads and a separate bind"
         );
-        let mut voters = allowed.clone();
-        voters.retain(|_, p| p.role == Role::Msg);
         let service = privchat_logic::remote_projection::Service::connect(&std::env::var(
             "PRIVCHAT_PROJECTION_DATABASE_URL",
         )?)
         .await?;
+        Some((addr, service))
+    } else {
+        None
+    };
+    privchat_logic::directory_link::verify_application_pools(
+        &dir,
+        moderation.as_ref(),
+        publication.as_ref(),
+        projector.as_ref().map(|(_, service)| service),
+    ).await?;
+    let projection = if let Some((addr, service)) = projector {
+        let mut voters = allowed.clone();
+        voters.retain(|_, p| p.role == Role::Msg);
         Some(
             build_listener(
                 dir.clone(),

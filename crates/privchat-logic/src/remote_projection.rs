@@ -60,6 +60,10 @@ impl ProjectionStore {
 
 pub struct Service(ProjectionStore);
 impl Service {
+    pub(crate) fn database(&self) -> &sqlx::PgPool {
+        &self.0.0
+    }
+
     pub async fn connect(url: &str) -> Result<Self> {
         use crate::directory_link::primary::{connect, Access};
         let pool = connect(url, Access::Write, 17).await?;

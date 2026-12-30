@@ -138,6 +138,43 @@ impl Directory {
 mod login_writer;
 pub use login_writer::mark_login_writer;
 
+/// Called before either Logic listener accepts requests. A separate directory
+/// database is supported unless login writes need its lease in the same transaction.
+pub async fn verify_application_pools(
+    directory: &Directory,
+    moderation: Option<&ModerationService>,
+    publication: Option<&PublicationService>,
+    projection: Option<&crate::remote_projection::Service>,
+) -> Result<()> {
+    let mut pools = Vec::new();
+    if let Some(service) = moderation {
+        pools.push(("moderation", &service.pool));
+        for (role, pool) in [
+            ("planner", service.planner.as_ref()),
+            ("history", service.history.as_ref()),
+            ("admin reads", service.admin_reads.as_ref()),
+            ("login writer", service.login_writer.as_ref()),
+        ] {
+            if let Some(pool) = pool {
+                pools.push((role, pool));
+            }
+        }
+        if service.login_writer.is_some() {
+            pools.push(("directory", directory.database()));
+        }
+    }
+    if let Some(service) = publication {
+        pools.push(("publication", &service.pool));
+        if let Some(writer) = &service.writer {
+            pools.push(("publication writer", writer));
+        }
+    }
+    if let Some(service) = projection {
+        pools.push(("projection", service.database()));
+    }
+    primary::verify(&pools).await
+}
+
 pub struct ModerationService {
     login_writer: Option<sqlx::PgPool>,
     admin_reads: Option<sqlx::PgPool>,
