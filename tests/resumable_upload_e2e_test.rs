@@ -73,7 +73,21 @@ async fn rig_at(root: PathBuf, pool: Arc<sqlx::PgPool>, dir: Option<tempfile::Te
         region: None,
         addressing_style: None,
     };
-    let file_service = FileService::new(vec![source], 0, pool);
+    let private_source = FileStorageSourceConfig {
+        id: 17,
+        storage_type: "file_node".into(),
+        storage_root: String::new(),
+        base_url: Some("https://two.invalid/files".to_string()),
+        ..source.clone()
+    };
+    let first_source = FileStorageSourceConfig {
+        id: 16,
+        storage_type: "file_node".into(),
+        storage_root: String::new(),
+        base_url: Some("https://one.invalid/files".to_string()),
+        ..source.clone()
+    };
+    let file_service = FileService::new(vec![source, first_source, private_source], 0, pool);
     file_service.init().await.expect("init storage");
     Rig {
         state: FileServerState {

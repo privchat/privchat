@@ -207,6 +207,8 @@ pub struct Endpoint {
     pub node: String,
     pub server_name: String,
     pub upload_url: String,
+    #[serde(default)]
+    pub storage_source_id: Option<u32>,
 }
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -214,6 +216,7 @@ struct Owner {
     node: String,
     name: String,
     upload_url: Option<String>,
+    storage_source_id: Option<u32>,
     connection: Mutex<Option<(Target, Arc<TransportClient>)>>,
     inflight: AtomicUsize,
 }
@@ -227,6 +230,7 @@ impl Owner {
             node,
             name,
             upload_url,
+            storage_source_id: None,
             connection: Mutex::new(None),
             inflight: AtomicUsize::new(0),
         })
@@ -276,9 +280,18 @@ fn owners(
                 nodes.insert(entry.node.clone()) && urls.insert(url.clone()),
                 "duplicate File node or public endpoint"
             );
-            Owner::new(entry.node, entry.server_name, Some(url))
+            let mut owner = Owner::new(entry.node, entry.server_name, Some(url))?;
+            owner.storage_source_id = entry.storage_source_id;
+            Ok(owner)
         })
         .collect()
+}
+pub struct Opened {
+    pub token: String,
+    pub expiry: i64,
+    pub node: String,
+    pub upload_url: Option<String>,
+    pub source: Option<u32>,
 }
 pub struct Opener {
     pub completion_cluster: Option<String>,
@@ -295,6 +308,12 @@ impl Opener {
         ensure!(
             !cfg.independent_completion || !cfg.files.is_empty(),
             "independent completion requires File URLs"
+        );
+        ensure!(
+            cfg.files
+                .iter()
+                .all(|f| f.storage_source_id.is_some() == cfg.independent_completion),
+            "missing or unexpected owner source"
         );
         let c = cfg.directory;
         Ok(Self {
@@ -416,17 +435,7 @@ impl Opener {
         anyhow::bail!("no File signed the requested object")
     }
 
-    pub async fn create(
-        &self,
-        ids: SessionIds,
-        input: NewSession,
-        source: Option<u32>,
-        trace: Uuid,
-    ) -> Result<(String, i64, String, Option<String>)> {
-        ensure!(
-            source.is_some() == self.completion_cluster.is_some(),
-            "wrong File open mode"
-        );
+    pub async fn create(&self, ids: SessionIds, input: NewSession, trace: Uuid) -> Result<Opened> {
         // Only connection failures BEFORE sending can select another owner.
         let mut candidates = self.candidates();
         let n = candidates.len();
@@ -474,7 +483,7 @@ impl Opener {
             input,
         }
         .encode()?;
-        let (selector, wire) = if let Some(source) = source {
+        let (selector, wire) = if let Some(source) = owner.storage_source_id {
             ensure!(wire.len() + 4 <= LIMIT, "oversized private upload command");
             let mut buf = BytesMut::with_capacity(4 + wire.len());
             buf.put_u32(source);
@@ -500,7 +509,13 @@ impl Opener {
                 );
                 let expires = i64::from_be_bytes(reply[16..].try_into()?);
                 ensure!(expires > 0, "invalid upload expiry");
-                return Ok((token, expires, owner.node.clone(), owner.upload_url.clone()));
+                return Ok(Opened {
+                    token,
+                    expiry: expires,
+                    node: owner.node.clone(),
+                    upload_url: owner.upload_url.clone(),
+                    source: owner.storage_source_id,
+                });
             }
             let mut slot = owner.connection.lock().await;
             if slot.as_ref().is_some_and(|(_, old)| Arc::ptr_eq(old, &c)) {
@@ -521,6 +536,7 @@ mod placement_tests {
             node: node.into(),
             server_name: "control.internal".into(),
             upload_url: url.into(),
+            storage_source_id: None,
         }
     }
     #[test]

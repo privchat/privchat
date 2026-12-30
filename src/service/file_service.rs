@@ -225,8 +225,31 @@ impl FileService {
         }
     }
 
-    /// Bind embedded Logic to the configured owners of its staging volume.
-    pub fn configure_proxy_owner(&self, cfg: privchat_internal::file_open::Config) -> Result<()> {
+    /// Validate the public read base before accepting a private File owner.
+    fn validate_owner_source(&self, id: u32) -> Result<()> {
+        let invalid = || ServerError::Configuration(format!(
+            "File owner requires a local or file_node source with an HTTPS base URL (id={id})"
+        ));
+        let source = self.sources_by_id.get(&id).ok_or_else(invalid)?;
+        let base = source.base_url.as_deref()
+            .and_then(|s| url::Url::parse(s).ok()).ok_or_else(invalid)?;
+        if id > i32::MAX as u32 || !matches!(source.storage_type.as_str(), "local" | "file_node")
+            || self.path_prefix_of(id).is_some() || base.scheme() != "https"
+            || !base.username().is_empty() || base.password().is_some()
+            || base.query().is_some() || base.fragment().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub fn configure_proxy_owner(&self, mut cfg: privchat_internal::file_open::Config) -> Result<()> {
+        if cfg.independent_completion {
+            for endpoint in &mut cfg.files {
+                let id = *endpoint.storage_source_id.get_or_insert(self.default_storage_source_id);
+                self.validate_owner_source(id)?;
+            }
+        }
         for id in &cfg.remote_read_sources {
             if !self.sources_by_id.get(id).is_some_and(|src| src.storage_type == "s3") {
                 return Err(ServerError::Internal(format!("invalid remote File read source {id}")));
@@ -264,24 +287,14 @@ impl FileService {
         let reservation = input.reserved_file_id;
         let ids = new_session_ids();
         let upload_id = ids.upload_id.clone();
-        let frozen = if let Some(cluster) = &owner.completion_cluster {
-            let source = self.resolve_storage_source()?;
-            if source.storage_type != "local" || source.id > i32::MAX as u32 {
-                return Err(ServerError::Configuration("Independent completion needs a local source".into()));
-            }
-            Some((cluster, source.id, input.clone()))
-        } else {
-            None
-        };
-        let source = frozen.as_ref().map(|(_, source, _)| *source);
-        let (token, expiry, node, upload_url) = owner.create(ids, input, source, trace).await.map_err(|e| {
-            tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
-            ServerError::ServiceUnavailable("File session open unavailable".into())
-        })?;
-        if let Some((cluster, source, input)) = frozen {
-            if upload_url.is_none() {
-                return Err(ServerError::Configuration("Independent completion needs a local source and File URL".into()));
-            }
+        let frozen = owner.completion_cluster.as_ref().map(|cluster| (cluster, input.clone()));
+        let privchat_internal::file_open::Opened { token, expiry, node, upload_url, source } =
+            owner.create(ids, input, trace).await.map_err(|e| {
+                tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
+                ServerError::ServiceUnavailable("File session open unavailable".into())
+            })?;
+        if let Some((cluster, input)) = frozen {
+            let source = source.ok_or_else(|| ServerError::Configuration("Missing File source".into()))?;
             let mut upload = [0; 16];
             hex::decode_to_slice(&upload_id, &mut upload)
                 .map_err(|_| ServerError::Internal("Invalid upload ID".into()))?;
@@ -341,6 +354,18 @@ impl FileService {
             "thumbnails/",
         ];
         for src in self.sources_by_id.values() {
+            if src.storage_type == "file_node" {
+                self.validate_owner_source(src.id)?;
+                if src.id == self.default_storage_source_id || !src.storage_root.is_empty()
+                    || src.direct_upload.is_some()
+                {
+                    return Err(ServerError::Configuration(format!(
+                        "file_node {} must be a non-default URL-only source", src.id
+                    )));
+                }
+                // A private File volume has no mount on the application host.
+                continue;
+            }
             let op = Self::build_operator(src).await?;
             if src.storage_type == "local" {
                 for d in &subdirs {
@@ -1347,7 +1372,7 @@ impl FileService {
             "暂时无法生成下载地址，请稍后重试".to_string(),
         );
         let source = self.sources_by_id.get(&storage_source_id).ok_or_else(unavailable)?;
-        if source.storage_type == "local" {
+        if matches!(source.storage_type.as_str(), "local" | "file_node") {
             return Ok((
                 self.build_access_url(file_path, storage_source_id),
                 Utc::now().timestamp() + SIGNED_URL_TTL.as_secs() as i64,
@@ -1615,6 +1640,24 @@ pub fn size_check_target(declared_digest: Option<&str>, declared_size: Option<i6
 #[cfg(test)]
 mod signed_url_tests {
     use super::SIGNED_URL_TTL;
+
+    #[tokio::test]
+    async fn file_node_routes_without_a_local_operator() {
+        let pool = std::sync::Arc::new(sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap());
+        let source: super::FileStorageSourceConfig = serde_json::from_value(serde_json::json!({
+            "id":17, "storage_type":"file_node", "base_url":"https://two.invalid/files/"
+        })).unwrap();
+        let service = super::FileService::new(vec![source.clone()], 0, pool.clone());
+        service.init().await.unwrap();
+        assert!(service.operator_for_source(17).await.is_err());
+        let (url, _) = service.presigned_read_url("images/ab/cd/object.bin",17).await.unwrap();
+        assert_eq!(url, "https://two.invalid/files/images/ab/cd/object.bin");
+        assert!(service.presigned_read_url("images/ab/cd/object.bin",18).await.is_err());
+        assert!(super::FileService::new(vec![source.clone()],17,pool.clone()).init().await.is_err());
+        let mut bad = source;
+        bad.base_url = Some("http://two.invalid/files".into());
+        assert!(super::FileService::new(vec![bad],0,pool).init().await.is_err());
+    }
 
     /// 过期时间必须短。这条 URL 一旦签出去就无法撤回，长有效期等于把
     /// 「对象可枚举」换成了「直链可转发」，问题没解决只是换了形状。

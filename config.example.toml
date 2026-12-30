@@ -145,6 +145,13 @@ storage_type = "local"
 storage_root = "./storage/files"
 base_url = "http://127.0.0.1:8000"
 
+# 独立 File 私有卷。与 files[].storage_source_id 和 File completion.source 一致。
+# 仅配置 HTTPS 下载地址，不能作为默认上传源，无需在应用进程挂载 File 的存储目录。
+# [[file.storage_sources]]
+# id = 17
+# storage_type = "file_node"
+# base_url = "https://media-2.example.org/files"
+
 # 多数据中心示例：再增加 id=1、id=2 等，不同机房设置不同 default_storage_source_id 即可
 # [[file.storage_sources]]
 # id = 1

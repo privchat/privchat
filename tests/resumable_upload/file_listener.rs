@@ -21,28 +21,47 @@ impl Drop for Process {
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn file_resumes_embedded_session_without_database_credentials() -> Result<()> {
-    exercise(false, false, false).await
+    exercise(Mode::Resume).await
 }
 
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn logic_opens_a_proxy_upload_on_registered_file() -> Result<()> {
-    exercise(true, false, false).await
+    exercise(Mode::Proxy).await
 }
 
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn placement_avoids_dead_workers_and_preserves_existing_uploads() -> Result<()> {
-    exercise(true, true, false).await
+    exercise(Mode::Shared).await
 }
 
 #[tokio::test]
 #[ignore = "requires migrated disposable PostgreSQL and prebuilt Logic and File"]
 async fn independent_file_completes_with_private_staging() -> Result<()> {
-    exercise(true, true, true).await
+    exercise(Mode::Mixed).await
 }
 
-async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL and prebuilt Logic and File"]
+async fn two_private_volumes_keep_the_winning_object_source() -> Result<()> {
+    exercise(Mode::PrivatePool).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Resume,
+    Proxy,
+    Shared,
+    Mixed,
+    PrivatePool,
+}
+
+async fn exercise(mode: Mode) -> Result<()> {
+    let proxy = mode != Mode::Resume;
+    let multi = matches!(mode, Mode::Shared | Mode::Mixed | Mode::PrivatePool);
+    let independent = matches!(mode, Mode::Mixed | Mode::PrivatePool);
+    let private_pool = mode == Mode::PrivatePool;
     let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
     let directory = sqlx::PgPool::connect(&db).await?;
     let binaries = std::env::var_os("PRIVCHAT_TEST_BIN_DIR")
@@ -86,7 +105,13 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
     let pin_b = leaf("file2")?;
     let control = sockets[2].local_addr()?;
     let owner_pin = leaf("owner")?;
-    let capabilities = if proxy { 3 } else { 2 };
+    let capabilities = if private_pool {
+        6
+    } else if proxy {
+        3
+    } else {
+        2
+    };
     let logic = sockets[0].local_addr()?;
     let file = sockets[1].local_addr()?;
     drop(sockets);
@@ -111,6 +136,14 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
     if proxy {
         file_cfg["control"] = json!({"bind":control,"certificate":path("file"),"key":path("file.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin],"read_sources":[read_source.clone()]});
     }
+    if independent {
+        fs::write(path("site.key"), site_key_b64())?;
+        fs::set_permissions(path("site.key"), fs::Permissions::from_mode(0o600))?;
+    }
+    if private_pool {
+        file_cfg["publication_lookup"] = json!(true);
+        file_cfg["completion"] = json!({"source":16,"storage_root":rig.root,"base_urls":{"16":"https://one.invalid/files","17":"https://two.invalid/files"},"keys":{"1":path("site.key")}});
+    }
     save("file.json", file_cfg)?;
     let _file = Process(
         Command::new(binaries.join("privchat-file"))
@@ -129,9 +162,7 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
     if independent {
         second_sessions = second_root.join("tmp/uploads");
         fs::create_dir_all(&second_sessions)?;
-        fs::write(path("site.key"), site_key_b64())?;
-        fs::set_permissions(path("site.key"), fs::Permissions::from_mode(0o600))?;
-        completion = json!({"source":0,"storage_root":second_root,"base_urls":{"0":"https://two.invalid/files"},"keys":{"1":path("site.key")}});
+        completion = json!({"source":17,"storage_root":second_root,"base_urls":{"16":"https://one.invalid/files","17":"https://two.invalid/files"},"keys":{"1":path("site.key")}});
     }
     let start_second = || -> Result<Process> {
         save(
@@ -251,6 +282,19 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
         };
         config["directory"] = json!({"cluster":cluster,"node":"logic-1","seeds":[logic],"server_name":"localhost","certificate":path("owner"),"key":path("owner.key"),"ca":path("ca")});
         config["independent_completion"] = json!(independent);
+        if independent {
+            for id in [999, 0] {
+                config["files"][0]["storage_source_id"] = json!(id);
+                assert!(rig
+                    .state
+                    .file_service
+                    .configure_proxy_owner(serde_json::from_value(config.clone())?)
+                    .is_err());
+            }
+            for index in 0..2 {
+                config["files"][index]["storage_source_id"] = json!(16 + index);
+            }
+        }
         let opener = serde_json::from_value(config)?;
         // Hold the directory row until the first attempt has failed. An
         // unregistered Logic must never create a manifest locally.
@@ -312,12 +356,12 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
                     .await
                 }
             };
-            wait_count(if independent { 1 } else { 2 }).await?;
+            wait_count(if mode == Mode::Mixed { 1 } else { 2 }).await?;
             let first = issue().await.unwrap();
             let next = issue().await.unwrap();
             assert_eq!(
                 first.upload_url.as_deref(),
-                Some(if independent {
+                Some(if mode == Mode::Mixed {
                     "https://two.invalid/api/app/files"
                 } else {
                     "https://one.invalid/api/app/files"
@@ -369,11 +413,51 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
                 assert_eq!(result["code"], 0, "{result}");
                 assert_eq!(file_id_of(&result), id);
                 assert_eq!(result["data"]["file_size"], source.len());
+                assert_eq!(result["data"]["storage_source_id"], 17);
                 let meta = rig.state.file_service.get_file_metadata(id).await?.unwrap();
                 assert_eq!(
                     fs::read(second_root.join(meta.file_path().trim_start_matches('/')))?,
                     sealed
                 );
+                if private_pool {
+                    let put = client
+                        .put(format!("{base}/chunk?offset=0"))
+                        .header("X-Upload-Token", &a)
+                        .header("X-Chunk-SHA256", sha256_hex(&sealed))
+                        .body(sealed.clone())
+                        .send()
+                        .await?;
+                    assert_eq!(put.status(), 200);
+                    let duplicate = client
+                        .post(format!("{base}/complete"))
+                        .header("X-Upload-Token", &a)
+                        .send()
+                        .await?
+                        .json::<serde_json::Value>()
+                        .await?;
+                    assert_eq!(duplicate["code"], 0, "{duplicate}");
+                    let duplicate_id = file_id_of(&duplicate);
+                    assert_ne!(duplicate_id, id);
+                    assert_eq!(duplicate["data"]["file_url"], result["data"]["file_url"]);
+                    assert_eq!(duplicate["data"]["storage_source_id"], 17);
+                    let stored = rig
+                        .state
+                        .file_service
+                        .get_file_metadata(duplicate_id)
+                        .await?
+                        .unwrap();
+                    assert_eq!(stored.storage_source_id(), 17);
+                    assert_eq!(stored.file_path(), meta.file_path());
+                    let redundant = meta
+                        .file_path()
+                        .replace(&format!("-{id}.bin"), &format!("-{duplicate_id}.bin"));
+                    assert_ne!(redundant, meta.file_path());
+                    assert!(!rig.root.join(redundant).exists());
+                    assert_eq!(fs::read(second_root.join(meta.file_path()))?, sealed);
+                    assert_eq!(rig.rows_of(&pool, uid).await, 2);
+                    cleanup(&pool, &[uid]).await;
+                    return Ok(());
+                }
                 // Lose the cached publication socket while keeping File and
                 // its volume alive. A local marker cannot replace authority.
                 drop(logic_process);
@@ -391,6 +475,14 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
                 })
                 .await??;
                 assert_eq!(recovered, result);
+                let stored = rig.state.file_service.get_file_metadata(id).await?.unwrap();
+                assert_eq!(stored.storage_source_id(), 17);
+                let download = rig
+                    .state
+                    .file_service
+                    .build_access_url(stored.file_path(), stored.storage_source_id());
+                assert!(download.starts_with("https://two.invalid/files/"));
+                assert_eq!(result["data"]["file_url"], download);
                 drop(second);
                 wait_count(0).await?;
                 assert_eq!(

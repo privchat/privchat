@@ -901,7 +901,7 @@ below. File requires no PostgreSQL credentials.
    enable `publication_lookup` and add the following `completion` section.
    The session root must resolve to `storage_root/tmp/uploads`. Supply
    private base64url unpadded 32-byte attachment keys by ID. The example
-   assumes local source 0. Configure HTTPS bases for all possible deduplication
+   shows File 2 on source 17. Configure HTTPS bases for all possible deduplication
    winners. The download service must be able to resolve the final object
    for its source even after a worker restart. Private staging alone does
    not provide replicated object storage.
@@ -909,9 +909,12 @@ below. File requires no PostgreSQL credentials.
 ```json
 {
   "completion": {
-    "source": 0,
+    "source": 17,
     "storage_root": "/srv/attachments",
-    "base_urls": {"0": "https://media.example.org/files"},
+    "base_urls": {
+      "16": "https://media-1.example.org/files",
+      "17": "https://media-2.example.org/files"
+    },
     "keys": {"1": "/run/secrets/attachment-1"}
   }
 }
@@ -922,6 +925,48 @@ below. File requires no PostgreSQL credentials.
    to the assigned worker. Drain legacy sessions separately. To roll back,
    switch new issuance back first and keep old owners, keys and Logic
    writers available until all issued sessions finish or expire.
+
+Set `storage_source_id` on each issuer endpoint to match its worker's
+`completion.source`. Use a distinct, persistent ID per independent storage
+volume. For example, include the following fields alongside `directory`
+in `PRIVCHAT_FILE_OPENER`.
+
+```json
+{
+  "independent_completion": true,
+  "files": [
+    {"node":"file-1","server_name":"file-1.internal","upload_url":"https://uploads-1.example.org/api/app/files","storage_source_id":16},
+    {"node":"file-2","server_name":"file-2.internal","upload_url":"https://uploads-2.example.org/api/app/files","storage_source_id":17}
+  ]
+}
+```
+
+On each application instance keep the default source for embedded uploads
+and add a URL mapping for each private volume. For example,
+
+```toml
+[[file.storage_sources]]
+id = 16
+storage_type = "file_node"
+base_url = "https://media-1.example.org/files"
+
+[[file.storage_sources]]
+id = 17
+storage_type = "file_node"
+base_url = "https://media-2.example.org/files"
+```
+
+A `file_node` mapping has no local operator or filesystem mount. It cannot
+be the application default. Serve only finalized encrypted objects through
+the corresponding HTTPS origin. Keep staging, manifests and keys private.
+The existing authorization and attachment key checks still precede URL
+issuance. The File completion response and the application must use the
+same HTTPS bases. The source stored on the winning object determines the
+download URL, even if another worker later deduplicates against it.
+Retain mappings and origins after removing workers from active placement.
+The issuer falls back to its default local source ID when the endpoint
+omits the ID. Use that only for a common final volume with an HTTPS base.
+Remote mappings do not support application-side byte reads or local GC.
 
 File advertises `2` for resume only, `3` for shared staging (resume plus
 open bit 1), or `6` for independent completion (resume plus private open

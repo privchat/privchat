@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct FileStorageSourceConfig {
     /// 存储源 ID，与数据库 privchat_file_uploads.storage_source_id 对应（0=本地，1/2=其他数据中心等）
     pub id: u32,
-    /// 存储类型：local / s3（s3 兼容 Garage/MinIO/AWS/阿里云 OSS/腾讯云 COS 等）
+    /// 存储类型：local / file_node（独立 File 的只读 URL 映射）/ s3（s3 兼容 Garage/MinIO/AWS/阿里云 OSS/腾讯云 COS 等）
     #[serde(default = "default_storage_type")]
     pub storage_type: String,
     /// 本地存储根目录（storage_type=local 时必填）
