@@ -6,7 +6,7 @@ import ssl
 import subprocess
 
 
-def configure(tmp, bind, voters, gates, projection=None):
+def configure(tmp, bind, voters, gates, projection=None, files=None):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=tmp, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -19,6 +19,7 @@ def configure(tmp, bind, voters, gates, projection=None):
     identities = [("logic", "server", bind)]
     identities.extend(("msg", str(i), addr) for i, addr in enumerate(voters, 1))
     identities.extend(("gate", node, addr) for node, addr in gates.items())
+    identities.extend(("file", node, addr) for node, addr in (files or {}).items())
     for serial, (role, node, addr) in enumerate(identities, 1):
         key, cert = tmp / (node + ".key"), tmp / (node + ".pem")
         openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + node,
@@ -31,7 +32,7 @@ def configure(tmp, bind, voters, gates, projection=None):
             server = dict(settings, bind=bind, peers=peers, max_inflight=32)
             continue
         der = ssl.PEM_cert_to_DER_cert(cert.read_text())
-        peers.append(dict(role=role, node=node, address=addr, capabilities=1,
+        peers.append(dict(role=role, node=node, address=addr, capabilities=2 if role == "file" else 1,
                           fingerprint=hashlib.sha256(der).hexdigest()))
         file = tmp / (node + ".json")
         file.write_text(json.dumps(dict(settings, node=node, seeds=[bind], server_name="localhost")))
@@ -251,11 +252,16 @@ def verify_projection_log(lines):
             or len(leaders) != 2 or len(set(leaders)) != 2 or not set(leaders) <= {1, 2, 3}):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
-    expected = [f"Raft leader {leaders[0]}", "remote notice held", "quorum applied, PostgreSQL projection pending",
-                f"Raft leader {leaders[1]}", "replayed unread ", "remote notice delivered by ",
+    expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536",
+                "remote notice held", "quorum applied, PostgreSQL projection pending",
+                "remote File owners 2 bytes each 131072",
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608", "remote notice delivered by ",
                 "remote receipt session verified", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
+    if ([line for line in lines if line.startswith("remote File ")] !=
+            [line for line in expected if line.startswith("remote File ")]):
+        raise ValueError("invalid File recovery evidence")
     order = [i for line in lines for i, value in enumerate(expected) if line.startswith(value)]
     if order != list(range(len(expected))):
         raise ValueError("out-of-order projection evidence")
@@ -273,4 +279,4 @@ def verify_projection_log(lines):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True, remote_notice=True)
+    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True, remote_notice=True, file_owners=2)

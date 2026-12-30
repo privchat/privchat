@@ -1531,8 +1531,19 @@ legacy session resume without File database credentials, proxy creation,
 placement after worker loss, private staging and deduplication across
 two private volumes. An empty filter match, missing case or duplicate
 result fails the stage and the independent audit. The token issuer in
-these tests runs in the harness. They do not cover simultaneous Raft
-failover and upload recovery.
+these tests runs in the harness.
+
+The remote projection crash stage additionally registers two resume-only
+File processes with the same Logic process used by both Gates and three
+Msg voters. It enables the publication pools alongside the planner and
+projector. The fixture seeds two existing owner-bound sessions on shared
+staging. Each File receives a 64 KiB chunk before the fault, another
+after SIGKILL is confirmed and a third after the harness observes the
+replacement coordinator and unread replay. Each checkpoint requires two
+live File leases, refusal by the wrong owner, exact byte counts and an
+idempotent retry. The second checkpoint does not assume the election
+is still in progress. New token issuance and final publication
+during the outage are outside the coverage of this probe.
 
 The crash and burst scenarios exercise messaging. Two stages use real directory registration,
 two Gates, three voters and an independent Logic process. Use the same
@@ -1674,3 +1685,14 @@ In the last four-group run the unaffected workers finished in 5.845,
 5.840 and 5.761 seconds at one-minute host load 7.05. The earlier
 failure remains relevant under contention. These runs use a shared
 host and cannot attribute the difference to a single change.
+
+
+### Combined File and Msg recovery probe
+
+The local diagnostic Release (server fe7ea20, SDK a237044) changed
+coordinator from voter 1 to voter 2. Both uploads reached 65,536,
+131,072 and 196,608 bytes each across the three checkpoints. The SDK
+recovered the original message ID after losing its acknowledgement,
+with one commit and reconciled reads in 12.819 seconds. All three
+voters agreed through applied prefixes [33, 15]. This was a single
+fault run with a single Logic process.

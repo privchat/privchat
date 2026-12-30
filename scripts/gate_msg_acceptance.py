@@ -341,7 +341,8 @@ def report_submit_waits(root):
 
 class Acceptance:
     def __init__(self, tmp, db, args, sdk, env, children, targets, hits,
-                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None):
+                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None):
+        self.uploads = uploads
         self.blackout = blackout
         self.standby = standby
         self.promote = promote
@@ -444,6 +445,8 @@ class Acceptance:
         if self.args.remote_projection:
             from directory_fixture import NoticeHandoff
             notice = NoticeHandoff(self.sql, d)
+            until(self.uploads.ready, 20)
+            self.uploads.advance(0)
         proxy = self.port()
         # The Release profile adds a directory below target. Locate the
         # fixture by repository instead of assuming a binary path depth.
@@ -500,6 +503,8 @@ class Acceptance:
         assert victim.wait(timeout=8) == -signal.SIGKILL
         if paused:
             self.sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND pid<>pg_backend_pid()")
+        if self.args.remote_projection:
+            self.uploads.advance(1)
         if gate_loss:
             assert set(self.hits) == set(self.targets)
             self.targets.pop(0)
@@ -521,6 +526,7 @@ class Acceptance:
             assert int(unread) >= 1
         previous_hits = len(self.hits)
         if self.args.remote_projection:
+            self.uploads.advance(2)
             planner_offset = (d/"postgres.log").stat().st_size
         (d/"ready.tmp").write_text(mid)
         (d/"ready.tmp").rename(d/"server-restarted")

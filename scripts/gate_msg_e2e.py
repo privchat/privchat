@@ -287,6 +287,7 @@ def balance(listener,targets,hits, hold=None):
             threading.Thread(target=copy,args=pair,daemon=True).start()
 
 with ExitStack() as stack:
+    uploads = None
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pc-gate-",dir="/tmp")))
     def start(name,cmd,extra):
         log = stack.enter_context((tmp/name).open("w"))
@@ -565,9 +566,13 @@ with ExitStack() as stack:
             if args.directory:
                 from directory_fixture import configure
                 gate_ports = {node: port() for node in keys}
+                file_ports = {}
+                if args.remote_projection and args.acceptance == "crash":
+                    file_ports = {"file-1": port(), "file-2": port()}
                 discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                       {node: f"{host}:{t}" for node,t in gate_ports.items()},
-                                      projection=f"{host}:{port()}" if args.remote_projection else None)
+                                      projection=f"{host}:{port()}" if args.remote_projection else None,
+                                      files={node: f"{host}:{p}" for node,p in file_ports.items()})
                 logic_env = dict(db)
                 if args.remote_projection:
                     if args.acceptance == "burst":
@@ -578,11 +583,17 @@ with ExitStack() as stack:
                     logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
                                      PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
                                      PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
+                if file_ports:
+                    logic_env.update(PRIVCHAT_PUBLICATION_DATABASE_URL=db["DATABASE_URL"],
+                                     PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"])
                 logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else "--directory-only",
                                              "--config-file", "logic.json"], logic_env)
                 if args.remote_projection:
                     from directory_fixture import ProjectionAudit
                     projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
+                if file_ports:
+                    from phase3_upload import UploadProbe
+                    uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql)
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
@@ -820,7 +831,7 @@ with ExitStack() as stack:
                    children, targets, hits, start, start_msg, port, up, balance,
                    promote if pending_promotion else None,
                    direct if args.lost_commit_receipt else None,
-                   blackout if args.pg_outage else None).run()
+                   blackout if args.pg_outage else None, uploads=uploads).run()
         if args.single_seed:
             replacement = seeds[args.leader-1]
             assert replacement != original_seed

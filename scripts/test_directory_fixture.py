@@ -57,10 +57,13 @@ class ProjectionEvidence(unittest.TestCase):
     def test_requires_both_terms_and_exact_recovery(self):
         lines = [
             "Raft leader 1",
+            "remote File owners 2 bytes each 65536",
             "remote notice held",
             "quorum applied, PostgreSQL projection pending",
+            "remote File owners 2 bytes each 131072",
             "Raft leader 3",
             "replayed unread 1",
+            "remote File owners 2 bytes each 196608",
             "remote notice delivered by 3",
             "remote receipt session verified",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
@@ -76,7 +79,7 @@ class ProjectionEvidence(unittest.TestCase):
                 verify_projection_log(lines + [lines[i]])
         with self.assertRaises(ValueError):
             verify_projection_log(lines[::-1])
-        for old, new in [("delivered by 3", "delivered by 1"), ("unread 1", "unread 0"), ("4.5", "60"), ("4.5", "nan"), ("leader 3", "leader 1"),
+        for old, new in [("65536","655360"), ("131072","65536"), ("delivered by 3", "delivered by 1"), ("unread 1", "unread 0"), ("4.5", "60"), ("4.5", "nan"), ("leader 3", "leader 1"),
                          ("3,[4", "2,[4"), ("4,10", "4,9"), ("4,10", "2,11"),
                          ("2,9", "true,9"), ("4,10", "11")]:
             with self.assertRaises(ValueError):
