@@ -14,6 +14,16 @@ from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_ma
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_tail_uses_same_send_for_both_components(self):
+        from gate_capacity import paired_tail
+        rows = [(100, 10, 90)] * 988 + [(1_000_000, 5, 999_995),
+                (1_000_010, 800_000, 200_000)] + [(2_000_000, 1_000, 1_999_000)] * 10
+        self.assertEqual(paired_tail(rows[::-1]), dict(
+            p99_us=1_000_010, prepare_us=800_000, submit_us=200_000, other_us=10,
+            tail_samples=11, tail_prepare_us=810_000, tail_submit_us=20_190_000,
+            at_least_one_second=12))
+
+
     def test_voter_events_keep_only_known_categories(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/"raft-1.log"

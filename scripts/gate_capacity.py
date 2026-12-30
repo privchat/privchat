@@ -27,6 +27,18 @@ def report_line(*parts, flush=True):
         print(*parts, flush=flush)
 
 
+def paired_tail(samples):
+    """Keep preparation and submit times from the same sends at the P99 boundary."""
+    ordered = sorted(samples, key=lambda row: row[0])
+    tail = ordered[len(ordered)*99//100-1:]
+    total, prepare, submit = tail[0]
+    return dict(p99_us=total, prepare_us=prepare, submit_us=submit,
+                other_us=total-prepare-submit, tail_samples=len(tail),
+                tail_prepare_us=sum(row[1] for row in tail),
+                tail_submit_us=sum(row[2] for row in tail),
+                at_least_one_second=sum(row[0] >= 1_000_000 for row in ordered))
+
+
 def _tail_records(path):
     # Keep the scan bounded. Never include partial edge records.
     limit = 1024 * 1024
@@ -495,6 +507,8 @@ class Capacity:
             env["PRIVCHAT_GROUP_SOAK"] = "1"
         samples = []
         delay = []
+        # Only the fixed short gate retains per-send pairs (no IDs or payloads).
+        pairs = [] if not seconds and rounds == 10 else None
         last = None
         log_offset = 0
         started = time.monotonic()
@@ -552,6 +566,8 @@ class Capacity:
                             durations=sorted(row[idx]/1000 for row in rows)
                             extra[field+"_p99_ms"]=durations[98]
                             extra[field+"_max_ms"]=durations[-1]
+                        if pairs is not None:
+                            pairs.extend(tuple(row[2:5]) for row in rows)
                         slow=max(rows,key=lambda row:row[2])
                         extra["slowest_ms"]=[slow[idx]/1000 for idx in (2,3,4)]
                     if seconds:
@@ -582,6 +598,8 @@ class Capacity:
                     marker.unlink()
                 delay.sort()
                 p50,p95,p99 = [delay[len(delay)*p//100-1] for p in (50,95,99)]
+                if pairs is not None and len(pairs) == len(delay):
+                    report_line("paired latency worker", worker, json.dumps(paired_tail(pairs)))
                 report_line("group",len(delay),"verified receiver rows",len(delay)*8,
                       "p50/p95/p99_ms",p50,p95,p99,"worker",worker,flush=True)
                 status = driver.wait(timeout=60)
