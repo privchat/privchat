@@ -149,6 +149,18 @@ impl PrivacyService {
         target_id: u64,
         source: UserDetailSource,
     ) -> Result<DetailAccessVerdict> {
+        let friend = searcher_id != target_id
+            && self.friend_service.try_is_friend(searcher_id, target_id).await?;
+        self.detail_access_with_friendship(searcher_id, target_id, source, friend).await
+    }
+
+    pub(crate) async fn detail_access_with_friendship(
+        &self,
+        searcher_id: u64,
+        target_id: u64,
+        source: UserDetailSource,
+        friend: bool,
+    ) -> Result<DetailAccessVerdict> {
         // 本人查本人:无需任何来源。此前会走到下面的好友判定,得出「你不是你自己的好友」
         // 而整体拒绝(生产实测 876 次/天),自查必须最先放行。
         if searcher_id == target_id {
@@ -165,11 +177,7 @@ impl PrivacyService {
         // 必须用 try_is_friend:`is_friend` 内部 `unwrap_or(false)` 会把数据库错误吞成
         // 「不是好友」,导致 DB 抖动期间好友被降级按来源校验(可能直接被拒)。权限判定
         // 不能建立在「查不到就当没有」上。
-        if self
-            .friend_service
-            .try_is_friend(searcher_id, target_id)
-            .await?
-        {
+        if friend {
             tracing::debug!("✅ 好友关系验证通过: {} -> {}", searcher_id, target_id);
             return Ok(DetailAccessVerdict {
                 is_friend: true,

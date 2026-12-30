@@ -1,6 +1,25 @@
 //! Ordered preflight reads. Never replicate a roster or consult it during replay.
 use anyhow::{ensure, Result};
 
+/// Account detail over the authenticated planner. Origin is the conversation
+/// ID, -1 for a friend source naming the target, or zero for other sources.
+/// Mode 0 probes reachability, 1 reads masked fields, 2 permits a username.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AccountDetailQuery {
+    pub viewer: i64,
+    pub target: i64,
+    pub origin: i64,
+    pub mode: u8,
+}
+
+impl AccountDetailQuery {
+    pub fn check(self) -> Result<()> {
+        ensure!(self.viewer > 0 && self.target > 0 && self.origin >= -1 && self.mode <= 2,
+            "invalid account detail");
+        Ok(())
+    }
+}
+
 /// Entity sync over the read planner. Scope is the last channel ID, zero
 /// for group and friend lists, a required group ID for its member page,
 /// or an optional peer ID for related profiles.

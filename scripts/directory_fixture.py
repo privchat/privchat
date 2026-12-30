@@ -311,10 +311,14 @@ def verify_channel_sync_session(log, offset):
         queries = stream.read()
         roles = re.findall(
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", queries)
+        details = re.findall(
+            rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account detail \*/", queries)
         friends = re.findall(
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* friendship page \*/", queries)
         profiles = re.findall(
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)
+    if len(details) < 2 or set(details) != {b"logic-planner"}:
+        raise ValueError("missing account detail planner reads")
     if not friends or set(friends) != {b"logic-planner"}:
         raise ValueError("missing friend sync planner reads")
     if len(profiles) < 3 or set(profiles) != {b"logic-planner"}:

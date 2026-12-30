@@ -42,17 +42,27 @@ pub async fn handle(
 
     let searcher_id = request.user_id;
     let user_id = request.target_user_id;
-    let owner_assistant = crate::service::assistant_direct::owner_can_read_detail(
-        services.channel_service.pool(), searcher_id, user_id, &request.source, &request.source_id,
-    ).await.map_err(|e| RpcError::internal(e.to_string()))?;
-    // 私人助理首版对他人不可达（ACCOUNT_IDENTITY_SPEC §6.5）：先于隐私判定，
-    // 免得"无权查看"与"不存在"两种回包暴露它的存在。
-    if user_id != searcher_id && !owner_assistant {
-        helpers::ensure_reachable_user(user_id, &services, || {
-            RpcError::not_found(format!("User '{}' not found", user_id))
-        })
-        .await?;
+    let missing = || RpcError::not_found(format!("User '{}' not found", user_id));
+    let origin = match (request.source.as_str(), request.source_id.parse::<u64>().ok()) {
+        ("conversation", Some(id)) => i64::try_from(id).unwrap_or(0),
+        ("friend", Some(id)) if id == user_id => -1,
+        _ => 0,
+    };
+    let query = privchat_internal::moderation::AccountDetailQuery {
+        viewer: i64::try_from(searcher_id).map_err(|_| missing())?,
+        target: i64::try_from(user_id).map_err(|_| missing())?,
+        origin,
+        mode: 0,
+    };
+    if user_id == 0 {
+        return Err(missing());
     }
+    crate::regional::barrier().await.map_err(|e| RpcError::internal(e.to_string()))?;
+    let reads = services.channel_service.entity_reads();
+    let access_snapshot = reads.detail_access(query).await
+        .map_err(|_| RpcError::internal("profile visibility unavailable".to_string()))?
+        .ok_or_else(missing)?;
+    let owner_assistant = access_snapshot.owner_assistant;
     let source_str = &request.source;
     let source_id = &request.source_id;
 
@@ -110,8 +120,7 @@ pub async fn handle(
     // 验证访问权限 + 取加好友判定(PROFILE_VISIBILITY §2.5:查看与添加分离)
     let access = if owner_assistant {
         Ok(crate::service::privacy_service::DetailAccessVerdict {
-            is_friend: services.friend_service.try_is_friend(searcher_id, user_id).await
-                .map_err(|e| RpcError::internal(e.to_string()))?,
+            is_friend: access_snapshot.friend,
             can_add_friend: false,
             deny_reason: Some("personal_assistant"),
             username_unlocked: false,
@@ -119,41 +128,18 @@ pub async fn handle(
     } else {
         services
             .privacy_service
-            .evaluate_detail_access(searcher_id, user_id, source.clone())
+            .detail_access_with_friendship(searcher_id, user_id, source, access_snapshot.friend)
             .await
     };
     match access {
         Ok(verdict) => {
-            // 权限验证通过，从数据库读取用户资料
-            match helpers::get_user_profile_fresh_versioned(
-                user_id,
-                &services.user_repository,
-                &services.cache_manager,
-            )
-            .await
-            {
-                Ok(Some((user_profile, profile_sync_version))) => {
-                    // ✨ 检查好友关系和发消息权限
-                    let is_friend = services
-                        .friend_service
-                        .is_friend(searcher_id, user_id)
-                        .await;
-
-                    // ✨ Bot 关注关系（仅 user_type=2 有意义，spec SERVICE_ACCOUNT_FOLLOW_SPEC §4）
-                    let is_follow = if user_profile.user_type == 2 {
-                        services
-                            .bot_follow_repository
-                            .find(searcher_id, user_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|rec| rec.is_followed())
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-
-                    let uid: u64 = user_profile.user_id.parse().unwrap_or(user_id);
+            let reveal = searcher_id == user_id || verdict.is_friend || verdict.username_unlocked;
+            match reads.authorized_detail(query, access_snapshot, reveal).await {
+                Ok(Some(user_profile)) => {
+                    let profile_sync_version = user_profile.sync_version;
+                    let is_friend = access_snapshot.friend;
+                    let is_follow = user_profile.followed;
+                    let uid = user_id;
                     let is_self = searcher_id == uid;
 
                     // 黑名单在来源之后、能力位之前裁决(§2.5):被拉黑 →

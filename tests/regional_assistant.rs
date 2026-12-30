@@ -99,6 +99,19 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
         pool: &restore,
         remote: None,
     };
+    let detail = privchat_internal::moderation::AccountDetailQuery {
+        viewer: 71001, target: 71002, origin: -1, mode: 0,
+    };
+    let access = reads.detail_access(detail).await?.unwrap();
+    assert!(access.friend && access.owner_assistant);
+    let profile = reads.authorized_detail(detail, access, true).await?.unwrap();
+    assert!(profile.username.is_empty() && profile.phone.is_none() && profile.email.is_none());
+    for invalid in [
+        privchat_internal::moderation::AccountDetailQuery { viewer: 71003, ..detail },
+        privchat_internal::moderation::AccountDetailQuery { origin: 0, ..detail },
+    ] {
+        assert!(reads.detail_access(invalid).await?.is_none());
+    }
     let (owner, more) = reads.users(71001, 0, Some(71002), 2).await?;
     assert!(!more && owner.len() == 2);
     let visible = owner
@@ -120,8 +133,28 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
     sqlx::query("UPDATE privchat_users SET status=1 WHERE user_id=71002")
         .execute(&restore)
         .await?;
+    assert!(reads.authorized_detail(detail, access, true).await?.is_none());
     let (disabled, _) = reads.users(71001, 0, Some(71002), 2).await?;
     assert_eq!(disabled.iter().filter(|r| r.profile.is_none()).count(), 1);
+
+    // The same profile must not carry the owner's contact fields to a peer.
+    sqlx::query("UPDATE privchat_users SET user_type=2,phone='5550123',email='bot@example.invalid' WHERE user_id=71003")
+        .execute(&restore).await?;
+    sqlx::query("INSERT INTO privchat_bot_follow(user_id,bot_user_id,channel_id,status,followed_at) VALUES(71001,71003,980,1,1)")
+        .execute(&restore).await?;
+    let bot = privchat_internal::moderation::AccountDetailQuery { target: 71003, origin: 0, ..detail };
+    let own = privchat_internal::moderation::AccountDetailQuery { viewer: 71003, ..bot };
+    let mine = reads.authorized_detail(own, reads.detail_access(own).await?.unwrap(), true).await?.unwrap();
+    assert_eq!(mine.phone.as_deref(), Some("5550123"));
+    assert_eq!(mine.email.as_deref(), Some("bot@example.invalid"));
+    let peer = reads.detail_access(bot).await?.unwrap();
+    let masked = reads.authorized_detail(bot, peer, false).await?.unwrap();
+    assert!(masked.followed && masked.username.is_empty());
+    assert!(masked.phone.is_none() && masked.email.is_none());
+    assert_eq!(masked.sync_version, mine.sync_version);
+    sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status) VALUES(71001,71003,1)")
+        .execute(&restore).await?;
+    assert!(reads.authorized_detail(bot, peer, true).await.is_err());
 
     Ok(())
 }

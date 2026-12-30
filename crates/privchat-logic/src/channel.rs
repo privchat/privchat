@@ -22,6 +22,7 @@ pub async fn lookup_direct(pool: &sqlx::PgPool, left: i64, right: i64) -> Result
 
 mod standalone_direct;
 mod group_plan;
+pub mod account_detail;
 pub mod cursors;
 pub mod detail;
 pub mod heads;

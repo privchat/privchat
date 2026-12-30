@@ -21,7 +21,7 @@ pub async fn lock_authorized(
     Ok(allowed == Some(true))
 }
 
-const OWNER_SQL: &str = "SELECT c.channel_id FROM privchat_channels c
+pub(crate) const OWNER_SQL: &str = "SELECT c.channel_id FROM privchat_channels c
          JOIN privchat_users o ON o.user_id=$1 AND o.user_type=0 AND o.status=0
          JOIN privchat_users a ON a.user_id=$2 AND a.user_type=3 AND a.status=0
          WHERE c.channel_type=0 AND c.create_source=$3 AND c.create_source_id=($1::bigint)::text

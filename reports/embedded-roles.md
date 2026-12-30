@@ -3002,3 +3002,27 @@ unaffected senders within the 12-second hold.
 Host load was lower than in the failed 43abe38 run. These are functional
 observations, with no controlled speedup estimate. Release qualification
 still requires all burst rounds and both 24-hour paths on one build.
+
+## Viewer-specific account detail
+
+Operation 37 on the authenticated planner link probes visibility and
+then returns the authorized account projection. Operation 36 remains
+OpenDirect. A regression checks equal-length admin Direct and profile
+requests. The profile query omits peer contacts and masks assistant
+handles. The second read must still match the original relationship.
+The tests cover a friendship change, assistant disablement, bot follow
+state, self contacts and rejection of private fields in a peer response.
+Source policy, block checks and grant issuance still run in Msg.
+
+The development run passed 60 selected Rust tests and 87 Python tests.
+With frozen Gate and SDK fixtures, two Gates, one Msg, one Logic and
+two File workers completed ten SDK phases. PostgreSQL logs showed both
+detail reads under Logic. Revoking friend_id from the channel role
+prevented detail, profile and friend reads. The two-group run replaced
+Logic and promoted PostgreSQL. After a lost ACK and coordinator kill,
+retry committed once, reads reconciled in 26.748 seconds and all voters
+agreed through [52, 15].
+
+The earlier release 6e32ef5 passed all six remote burst rounds with
+P99 values between 72.117 and 290.175 ms. This result predates the
+detail changes and cannot certify their capacity or long-run stability.

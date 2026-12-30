@@ -288,7 +288,8 @@ impl ModerationService {
 
     async fn check_profile_reads(pool: &sqlx::PgPool) -> Result<()> {
         for sql in [
-            "SELECT user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version FROM privchat_users LIMIT 0",
+            "SELECT user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email FROM privchat_users LIMIT 0",
+            "SELECT user_id,bot_user_id,status FROM privchat_bot_follow LIMIT 0",
             "SELECT user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version FROM privchat_friendships LIMIT 0",
             "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id FROM privchat_channels LIMIT 0",
             "SELECT channel_id,user_id,left_at FROM privchat_channel_participants LIMIT 0",
@@ -426,6 +427,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("standalone channel writes disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::Preference(channel, user, op)).await?
+            }
+            Query::AccountDetail(query) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("account detail reads disabled"))?;
+                crate::channel::account_detail::serve(pool, query).await?
             }
             Query::Entities(query) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())

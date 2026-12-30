@@ -151,6 +151,15 @@ async fn main() -> Result<()> {
                     "{entity} sync bypassed revoked friendship read"
                 );
             }
+            let rpc = RpcRequest {
+                route: routes::account_user::DETAIL.into(),
+                body: serde_json::to_vec(&serde_json::json!({
+                    "target_user_id":account.user_id,"source":"self","source_id":""
+                }))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(reply.code != 0, "detail bypassed revoked friendship read");
             println!("denied {} {}", account.user_id, channel);
             return Ok(());
         }
@@ -224,6 +233,16 @@ async fn main() -> Result<()> {
             "channel repeated at same sync version"
         );
         {
+            let detail = call(
+                routes::account_user::DETAIL,
+                serde_json::json!({"target_user_id":account.user_id,"source":"self","source_id":""}),
+            ).await?;
+            ensure!(
+                detail["user_id"] == account.user_id
+                    && detail["sync_version"].as_i64().is_some_and(|v| v > 0)
+                    && detail["username"].as_str().is_some_and(|s| !s.is_empty()),
+                "invalid self detail"
+            );
             let friends = call(
                 routes::entity::SYNC_ENTITIES,
                 serde_json::json!({"entity_type":"friend","limit":200}),

@@ -15,7 +15,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     );
     Ok(Some(text))
 }
-use crate::moderation::EntityQuery;
+use crate::moderation::{AccountDetailQuery, EntityQuery};
 use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
@@ -29,6 +29,7 @@ pub enum Query<'a> {
     Notices(&'a [u8]),
     Delivery(DeliveryCheck),
     Read(ReadWork),
+    AccountDetail(AccountDetailQuery),
     Entities(EntityQuery),
     Detail(DetailQuery),
     Cursors(i64, i64, Option<i64>, u8),
@@ -136,6 +137,14 @@ impl<'a> Query<'a> {
                     b.put_i64(v);
                 }
                 b.put_u8(q.limit);
+            }
+            Self::AccountDetail(q) => {
+                q.check()?;
+                b.put_u8(37);
+                b.put_i64(q.viewer);
+                b.put_i64(q.target);
+                b.put_i64(q.origin);
+                b.put_u8(q.mode);
             }
             Self::Entities(q) => {
                 b.put_u8(34);
@@ -462,6 +471,11 @@ impl<'a> Query<'a> {
                 }
                 12 if b >= 0 && r.0.is_empty() => Self::ChannelIndex(a, b),
                 11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
+                37 if r.0.len() == 9 => {
+                    let q = AccountDetailQuery { viewer: a, target: b, origin: r.number()?, mode: r.byte()? };
+                    q.check()?;
+                    Self::AccountDetail(q)
+                }
                 34 if r.0.len() == 10 => {
                     let q = EntityQuery {
                         user: a, since: b, scope: r.number()?, kind: r.byte()?, limit: r.byte()?,
@@ -725,6 +739,9 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::Detail(q), self.trace)
             .await
+    }
+    pub async fn account_detail(&self, query: AccountDetailQuery) -> Result<Bytes> {
+        self.view.moderation_call(Query::AccountDetail(query), self.trace).await
     }
     pub async fn entities(&self, query: EntityQuery) -> Result<Bytes> {
         self.view.moderation_call(Query::Entities(query), self.trace).await
@@ -1094,6 +1111,16 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     recipients.push(0);
     assert!(Query::decode(&recipients).is_err());
     assert!(Query::AdminRecipients(0).encode(t).is_err());
+    let detail = AccountDetailQuery { viewer: 1, target: 2, origin: -1, mode: 0 };
+    let mut wire = Query::AccountDetail(detail).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&wire)?.1, Query::AccountDetail(x) if x == detail));
+    // Admin Direct and account detail have identical body lengths.
+    let direct = Query::OpenDirect(1, 2, Some("admin"), None).encode(t)?;
+    assert_eq!(direct.len(), wire.len());
+    assert!(matches!(Query::decode(&direct)?.1, Query::OpenDirect(1, 2, Some("admin"), None)));
+    *wire.last_mut().unwrap() = 3;
+    assert!(Query::decode(&wire).is_err());
+    assert!(Query::AccountDetail(AccountDetailQuery { origin: -2, ..detail }).encode(t).is_err());
     let q = EntityQuery { user: 1, since: 0, scope: 7, kind: 3, limit: 200 };
     let mut page = Query::Entities(q).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&page)?.1, Query::Entities(x) if x == q));
