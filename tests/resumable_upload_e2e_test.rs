@@ -578,3 +578,7 @@ async fn bad_credentials_and_bad_chunks_are_refused_up_front() {
 #[cfg(unix)]
 #[path = "resumable_upload/file_listener.rs"]
 mod file_listener;
+
+#[cfg(unix)]
+#[path = "resumable_upload/coordinator.rs"]
+mod coordinator;

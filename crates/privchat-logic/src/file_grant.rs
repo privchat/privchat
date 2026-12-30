@@ -9,7 +9,32 @@ use privchat_internal::{
 use sqlx::PgPool;
 use std::sync::Arc;
 
-pub async fn issue(
+/// Open on exactly one private File volume. Never return its bearer to the
+/// application before the matching publication grant commits in PostgreSQL.
+pub async fn open_private(
+    pool: &PgPool,
+    owner: &privchat_internal::file_open::Opener,
+    ids: privchat_internal::file_open::SessionIds,
+    input: privchat_internal::file_open::NewSession,
+    trace: uuid::Uuid,
+) -> Result<privchat_internal::file_open::Opened> {
+    let cluster = owner
+        .completion_cluster
+        .as_deref()
+        .context("private completion disabled")?;
+    let mut upload = [0; 16];
+    hex::decode_to_slice(&ids.upload_id, &mut upload)?;
+    let opened = owner.create(ids, input.clone(), trace).await?;
+    let grant = Reservation {
+        upload,
+        source: opened.source.context("missing private File source")?,
+        input,
+    };
+    issue(pool, cluster, &opened.node, &grant, opened.expiry).await?;
+    Ok(opened)
+}
+
+async fn issue(
     pool: &PgPool,
     cluster: &str,
     node: &str,

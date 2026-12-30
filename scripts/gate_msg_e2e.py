@@ -221,6 +221,9 @@ if args.membership_client:
         parser.error("membership client requires an isolated Raft run")
     sdk=args.membership_client
 assert args.capacity in ("connections","link") or sdk.is_file(), "build SDK accounts example first"
+if args.remote_projection and args.acceptance == "crash":
+    if not os.access(binary/"examples/file_listener_test", os.X_OK):
+        parser.error("remote crash requires the frozen Phase 3 File test harness")
 host = "127.0.0.1"
 env = {k: os.environ[k] for k in ["PATH","HOME","TMPDIR","LANG"] if k in os.environ}
 ports = set()
@@ -572,7 +575,7 @@ with ExitStack() as stack:
                 discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                       {node: f"{host}:{t}" for node,t in gate_ports.items()},
                                       projection=f"{host}:{port()}" if args.remote_projection else None,
-                                      files={node: f"{host}:{p}" for node,p in file_ports.items()})
+                                      files={node: f"{host}:{port()}" for node in file_ports})
                 logic_env = dict(db)
                 if args.remote_projection:
                     if args.acceptance == "burst":
@@ -585,7 +588,7 @@ with ExitStack() as stack:
                                      PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
                 if file_ports:
                     logic_env.update(PRIVCHAT_PUBLICATION_DATABASE_URL=db["DATABASE_URL"],
-                                     PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"])
+                                     PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-publication")
                 logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else "--directory-only",
                                              "--config-file", "logic.json"], logic_env)
                 if args.remote_projection:
@@ -593,7 +596,7 @@ with ExitStack() as stack:
                     projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
                 if file_ports:
                     from phase3_upload import UploadProbe
-                    uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql)
+                    uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql, db["DATABASE_URL"])
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"

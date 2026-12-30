@@ -287,24 +287,20 @@ impl FileService {
         let reservation = input.reserved_file_id;
         let ids = new_session_ids();
         let upload_id = ids.upload_id.clone();
-        let frozen = owner.completion_cluster.as_ref().map(|cluster| (cluster, input.clone()));
-        let privchat_internal::file_open::Opened { token, expiry, node, upload_url, source } =
+        if owner.completion_cluster.is_some() {
+            let opened = privchat_logic::file_grant::open_private(
+                self.file_upload_repo.pool(), owner, ids, input, trace,
+            ).await.map_err(|_| {
+                tracing::warn!(traceId=%trace.simple(), "private File session unavailable");
+                ServerError::ServiceUnavailable("File session open unavailable".into())
+            })?;
+            return Ok((upload_id, opened.token, opened.expiry, opened.upload_url));
+        }
+        let privchat_internal::file_open::Opened { token, expiry, node, upload_url, .. } =
             owner.create(ids, input, trace).await.map_err(|e| {
                 tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
                 ServerError::ServiceUnavailable("File session open unavailable".into())
             })?;
-        if let Some((cluster, input)) = frozen {
-            let source = source.ok_or_else(|| ServerError::Configuration("Missing File source".into()))?;
-            let mut upload = [0; 16];
-            hex::decode_to_slice(&upload_id, &mut upload)
-                .map_err(|_| ServerError::Internal("Invalid upload ID".into()))?;
-            let grant = privchat_internal::directory_link::publish::Reservation {
-                upload, source, input,
-            };
-            privchat_logic::file_grant::issue(self.file_upload_repo.pool(), cluster, &node, &grant, expiry)
-                .await.map_err(|_| ServerError::ServiceUnavailable("File grant unavailable".into()))?;
-            return Ok((upload_id, token, expiry, upload_url));
-        }
         // Completion still reads the same manifest. Never issue an unusable
         // credential if the two processes were mounted on different volumes.
         let session = ChunkedSession::open(root, &token)

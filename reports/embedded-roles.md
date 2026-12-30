@@ -1533,17 +1533,30 @@ two private volumes. An empty filter match, missing case or duplicate
 result fails the stage and the independent audit. The token issuer in
 these tests runs in the harness.
 
-The remote projection crash stage additionally registers two resume-only
-File processes with the same Logic process used by both Gates and three
-Msg voters. It enables the publication pools alongside the planner and
-projector. The fixture seeds two existing owner-bound sessions on shared
-staging. Each File receives a 64 KiB chunk before the fault, another
-after SIGKILL is confirmed and a third after the harness observes the
-replacement coordinator and unread replay. Each checkpoint requires two
-live File leases, refusal by the wrong owner, exact byte counts and an
-idempotent retry. The second checkpoint does not assume the election
-is still in progress. New token issuance and final publication
-during the outage are outside the coverage of this probe.
+The remote projection crash stage registers two private File workers
+with the same Logic process used by both Gates and three Msg voters.
+Each worker has its own volume, HTTPS read origin and source ID. The
+Rust harness calls the application token issuer with a separate Logic
+client identity. The issuer runs embedded Logic code with application
+database access. It exercises the real msgtrans session open and grant
+path but does not establish client RPC availability through a failed Msg.
+
+The fixture rejects the first grant insert after File opens the session.
+Issuance must fail without returning a bearer. Two subsequent requests with distinct
+attachments must reach different workers. Each receives a 64 KiB chunk
+before the fault, another after SIGKILL and a third after the replacement
+coordinator and unread replay are observed. Wrong-volume writes must fail.
+Repeated chunks must preserve byte counts. Immediately after SIGKILL,
+the harness also issues a third token and publishes a whole attachment
+before asking the runner to discover the new leader. The actual election
+may already have finished.
+
+The final two sessions publish after coordinator recovery. Every completion
+is repeated and must return the reserved ID and expected source. The
+harness compares ciphertext on disk with the uploaded bytes and checks
+plaintext digests and sealed grants in PostgreSQL. A database trigger
+requires grant sealing through the independent Logic publication pool.
+The audit requires publication counts of 0, 1 and 3 at the three checkpoints.
 
 The crash and burst scenarios exercise messaging. Two stages use real directory registration,
 two Gates, three voters and an independent Logic process. Use the same
@@ -1696,3 +1709,21 @@ recovered the original message ID after losing its acknowledgement,
 with one commit and reconciled reads in 12.819 seconds. All three
 voters agreed through applied prefixes [33, 15]. This was a single
 fault run with a single Logic process.
+
+### Private-volume issuance and publication during coordinator replacement
+
+The diagnostic run used a rebuilt application test harness, SDK a237044
+and the existing fe7ea20 service binaries. Logic's private opener now
+returns the File response only after its PostgreSQL grant commits.
+The deliberately rejected first insert produced a retryable error. The
+two original uploads reached 65,536, 131,072 and 196,608 bytes each.
+The third upload was issued and published between confirmed SIGKILL and
+observation of the new coordinator. Published reference counts were
+0, 1 and 3. Repeated completion returned the same ID for each attachment.
+Coordinator 1 was replaced by 3. Message reconciliation took 22.927 s
+and the three voter prefixes agreed through [33, 15]. The separate five
+File regression cases passed in 106.29 s.
+
+The issuer in this probe is the production application function inside
+the test executable. It still accesses PostgreSQL through embedded Logic.
+This result does not certify a database-free Msg or a full frozen release.

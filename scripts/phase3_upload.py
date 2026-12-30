@@ -1,38 +1,62 @@
-"""Exercise two live File owners across loss of the Msg coordinator."""
-import hashlib
-from http.client import HTTPConnection
+"""Exercise private File owners and the Logic publication pool across Msg loss."""
+import base64
 import json
-import secrets
 import time
 
 
 class UploadProbe:
-    unit = 65536
-
-    def __init__(self, tmp, binary, ports, clients, start, sql):
-        self.sql = sql
-        self.ports = ports
+    def __init__(self, tmp, binary, ports, clients, start, sql, database):
+        self.tmp, self.sql = tmp, sql
         self.workers = []
-        self.tokens = []
-        root = tmp / "shared-staging"
+        peers = {p["node"]: p for p in json.loads((tmp/"logic.json").read_text())["peers"]}
+        key = tmp/"site.key"
+        key.write_bytes(base64.urlsafe_b64encode(bytes([0x5a])*32).rstrip(b"="))
+        key.chmod(0o600)
+        bases = {16:"https://one.invalid/files", 17:"https://two.invalid/files"}
+        files = []
         for i, (node, port) in enumerate(ports.items(), 1):
-            # Seed only an existing session. File must recover and update all
-            # part state through its normal HTTP interface without PG access.
-            uid, secret = secrets.token_hex(16), secrets.token_hex(32)
-            self.tokens.append(uid + "." + secret)
-            session = root / "chunked" / uid
-            (session / "parts").mkdir(parents=True)
-            (session / "session.lock").touch()
-            (session / "manifest.json").write_text(json.dumps(dict(
-                file_node=node, secret_sha256=hashlib.sha256(secret.encode()).hexdigest(),
-                uploader_id=i, total_size=3*self.unit, file_type="file", business_type="chat",
-                filename="fixture.bin", mime_type="application/octet-stream",
-                expires_at=int(time.time())+600, reserved_file_id=i)))
-            config = tmp / (node + "-listener.json")
-            config.write_text(json.dumps(dict(bind=f"127.0.0.1:{port}",
-                                             session_root=str(root), max_inflight=4)))
-            self.workers.append(start(node+".log", [binary/"privchat-file", "--resume-only",
+            volume = tmp/f"volume-{i}"
+            staging = volume/"tmp/uploads"
+            staging.mkdir(parents=True)
+            control = dict(bind=peers[node]["address"], certificate=str(tmp/(node+".pem")),
+                           key=str(tmp/(node+".key")), ca=str(tmp/"directory-ca.pem"),
+                           logic_fingerprints=[peers["issuer"]["fingerprint"]])
+            completion = dict(source=15+i, storage_root=str(volume), base_urls=bases, keys={1:str(key)})
+            config = tmp/(node+"-listener.json")
+            config.write_text(json.dumps(dict(bind=f"127.0.0.1:{port}", session_root=str(staging),
+                                              max_inflight=4, control=control, completion=completion,
+                                              publication_lookup=True)))
+            self.workers.append(start(node+".log", [binary/"privchat-file", "--proxy",
                                                      "--config-file", config], clients[node]))
+            files.append(dict(node=node, server_name="localhost", storage_source_id=15+i,
+                              upload_url=bases[15+i].replace("/files", "/api/app/files")))
+        issuer = json.loads((tmp/"issuer.json").read_text())
+        (tmp/"issuer.json").write_text(json.dumps(dict(directory=issuer, files=files,
+                                                      independent_completion=True)))
+        (tmp/"file-ports.json").write_text(json.dumps(list(ports.values())))
+        sql("""
+            CREATE SEQUENCE fixture_grant_attempt;
+            CREATE FUNCTION fixture_reject_first_grant() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('fixture_grant_attempt')=1 THEN
+                    RAISE EXCEPTION 'reject first publication grant';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER reject_first_grant BEFORE INSERT ON privchat_file_publication_grants
+            FOR EACH ROW EXECUTE FUNCTION fixture_reject_first_grant();
+            CREATE FUNCTION fixture_publication_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF current_setting('application_name') <> 'logic-publication' THEN
+                    RAISE EXCEPTION 'unexpected publication writer';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER check_publication BEFORE UPDATE OF sealed ON privchat_file_publication_grants
+            FOR EACH ROW EXECUTE FUNCTION fixture_publication_writer()""")
+        self.issuer = start("file-issuer.log", [binary/"examples/file_listener_test",
+                            "--ignored", "--exact", "coordinator::publish_across_coordinator_loss"],
+                            {"PRIVCHAT_TEST_DATABASE_URL":database})
 
     def ready(self):
         if any(p.poll() is not None for p in self.workers):
@@ -40,46 +64,26 @@ class UploadProbe:
         return self.sql("""
             SELECT count(DISTINCT node) FROM privchat_service_slots
              WHERE cluster='fixture' AND role=3 AND node IN ('file-1','file-2')
-               AND ready=2 AND NOT draining AND NOT retired
+               AND ready=6 AND NOT draining AND NOT retired
                AND expires_at>statement_timestamp()""") == "2"
-
-    def request(self, port, owner, part=None, refused=False):
-        headers = {"X-Upload-Token": self.tokens[owner]}
-        method, path, body = "GET", "status", None
-        if part is not None:
-            method, path = "PUT", f"chunk?offset={part*self.unit}"
-            body = bytes([1+3*owner+part])*self.unit
-            headers["X-Chunk-SHA256"] = hashlib.sha256(body).hexdigest()
-        conn = HTTPConnection("127.0.0.1", port, timeout=3)
-        try:
-            conn.request(method, "/api/app/files/"+path, body, headers)
-            response = conn.getresponse()
-            data = json.loads(response.read())
-            if refused:
-                if response.status != 503 or data["code"] != 3:
-                    raise RuntimeError("wrong File owner accepted upload")
-                return
-            if response.status != 200 or data["code"] != 0:
-                raise RuntimeError(f"File {method} returned {response.status}")
-            return data["data"]
-        finally:
-            conn.close()
 
     def advance(self, part):
         if not self.ready():
             raise RuntimeError("File lease lost")
-        for owner, port in enumerate(self.ports.values()):
-            self.request(port, 1-owner, part, refused=True)
-            before = self.request(port, owner)
-            if before["received_bytes"] != part*self.unit or before["completed"]:
-                raise RuntimeError("unexpected upload prefix")
-            for outcome in ("written", "already_present"):
-                result = self.request(port, owner, part)
-                if (result["outcome"] != outcome or result["complete"] != (part == 2)
-                        or result["received_bytes"] != (part+1)*self.unit):
-                    raise RuntimeError("incorrect chunk or retry accounting")
-            after = self.request(port, owner)
-            if (after["received_bytes"] != (part+1)*self.unit or after["completed"]
-                    or bool(after["missing"]) != (part < 2)):
-                raise RuntimeError("incorrect upload recovery")
-        print("remote File owners 2 bytes each", (part+1)*self.unit, flush=True)
+        (self.tmp/f"upload-go-{part}").touch()
+        deadline = time.monotonic() + (30 if part == 0 else 15)
+        while not (self.tmp/f"upload-done-{part}").exists():
+            if self.issuer.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"upload checkpoint {part} failed (issuer exit {self.issuer.poll()})")
+            time.sleep(.025)
+        if part == 2 and self.issuer.wait(timeout=5) != 0:
+            raise RuntimeError("upload issuer failed")
+        rows = self.sql("""
+            SELECT count(*),count(DISTINCT g.node),count(g.sealed),count(u.file_id)
+            FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
+            WHERE g.cluster='fixture'""")
+        if self.sql("SELECT last_value FROM fixture_grant_attempt") != ("3","4","4")[part]:
+            raise RuntimeError("missing rejected grant or unexpected issuance retry")
+        if rows != ("2|2|0|0", "3|2|1|1", "3|2|3|3")[part] or not self.ready():
+            raise RuntimeError("incorrect publication checkpoint")
+        print("remote File owners 2 bytes each", (part+1)*65536, "published", (0,1,3)[part], flush=True)
