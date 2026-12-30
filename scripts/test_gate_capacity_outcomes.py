@@ -20,12 +20,15 @@ class CapacityOutcomes(unittest.TestCase):
             (fixture.tmp/"raft-1.log").write_bytes(
                 b"pool timed out" + b"x"*1048576 +
                 b"\ndifference view unavailable sensitive payload database is locked\n"
+                b"canceling statement due to statement timeout secret SQL text\n"
                 b"raft node=1 group=0 term=2 committed=8 applied=8 persisted=6 checkpoint=4\n")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 Acceptance.report_pending_read_failure(fixture)
             self.assertIn("database is locked", output.getvalue())
             self.assertIn("persisted=6", output.getvalue())
+            self.assertIn("statement timeout", output.getvalue())
+            self.assertNotIn("secret SQL", output.getvalue())
             self.assertNotIn("sensitive", output.getvalue())
             self.assertNotIn("pool timed out", output.getvalue())
 

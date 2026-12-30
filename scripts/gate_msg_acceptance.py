@@ -916,7 +916,9 @@ class Acceptance:
         markers = (b"difference view unavailable", b"journal read waiting for projection",
                    b"journal reader unavailable", b"quorum read timed out",
                    b"deadline has elapsed", b"timeline head mismatch",
-                   b"database is locked", b"pool timed out", b"raft projection failed")
+                   b"database is locked", b"pool timed out", b"raft projection failed",
+                   b"projection deadline exceeded", b"canceling statement due to statement timeout",
+                   b"canceling statement due to lock timeout", b"connection reset by peer")
         for path in sorted(self.tmp.glob("raft-*.log")):
             with path.open("rb") as log:
                 log.seek(max(0, log.seek(0, 2)-1048576))

@@ -69,12 +69,13 @@ impl<I: PersistImage> ProjectionTarget<I> for ProjectionStore {
         ensure!(group < 16, "invalid projection group");
         let slot = (group + 1) as i16;
         let expires = tokio::time::Instant::now() + deadline;
-        let mut connection = tokio::time::timeout_at(expires, self.0.acquire())
-            .await
-            .map_err(|elapsed| {
-                anyhow::Error::new(elapsed)
-                    .context("projection deadline exceeded acquiring PostgreSQL connection")
-            })??;
+        let mut connection =
+            before_deadline(expires, self.0.acquire())
+                .await
+                .map_err(|elapsed| {
+                    anyhow::Error::new(elapsed)
+                        .context("projection deadline exceeded acquiring PostgreSQL connection")
+                })??;
         // A canceled COMMIT has an unknown outcome. Never return this socket
         // to the pool or publish 'next' until a new transaction checks the cursor.
         let apply = async {
@@ -116,7 +117,7 @@ impl<I: PersistImage> ProjectionTarget<I> for ProjectionStore {
             tx.commit().await?;
             Ok(next)
         };
-        match tokio::time::timeout_at(expires, apply).await {
+        match before_deadline(expires, apply).await {
             Ok(value) => value,
             Err(elapsed) => {
                 drop(connection.detach());
@@ -126,5 +127,62 @@ impl<I: PersistImage> ProjectionTarget<I> for ProjectionStore {
                 )))
             }
         }
+    }
+}
+
+// timeout_at normally polls the operation first. After a scheduler stall
+// both the DB reply and timer can be ready. Do not consume a late receipt
+// or resume a transaction once the projection budget has expired.
+async fn before_deadline<F: std::future::Future>(
+    expires: tokio::time::Instant,
+    operation: F,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::pin!(operation);
+    tokio::time::timeout_at(
+        expires,
+        std::future::poll_fn(|cx| {
+            if tokio::time::Instant::now() >= expires {
+                // The enclosing timeout owns the wakeup and returns Elapsed.
+                std::task::Poll::Pending
+            } else {
+                operation.as_mut().poll(cx)
+            }
+        }),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn deadline_wins_when_both_receipt_and_timer_are_ready() {
+        let late = before_deadline(Instant::now(), async {
+            panic!("expired DB work was polled")
+        })
+        .await;
+        assert!(late.is_err());
+        let ready = before_deadline(Instant::now() + Duration::from_secs(5), async { 42 }).await;
+        assert_eq!(ready.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn stalled_worker_cannot_publish_a_late_receipt() {
+        let mut polls = 0;
+        let expires = Instant::now() + Duration::from_millis(10);
+        let operation = std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls == 1 {
+                std::thread::sleep(Duration::from_millis(20));
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(42)
+            }
+        });
+        assert!(before_deadline(expires, operation).await.is_err());
+        assert_eq!(polls, 1);
     }
 }
