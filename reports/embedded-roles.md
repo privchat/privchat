@@ -1952,3 +1952,21 @@ including failures followed by a successful retry.
 
 The retry policy test exercises synthetic exchange outcomes. Reproducing
 the soak failure and meeting the full duration gate require separate runs.
+
+The integration case `remote_moderation_checks_claim_role_and_lease`
+also exercises two local Logic processes and a PostgreSQL database.
+It cuts the established msgtrans mTLS tunnel to the first process while
+leaving Msg registration live, changes a nickname and issues one snapshot
+call. Only the second process is reachable through the configured read
+seeds. The returned nickname must reflect the change and the Msg grant
+must remain identical. Use a fresh disposable database for each run.
+
+```sh
+cargo test --locked -p privchat-logic --features directory-link --test directory -- remote_moderation_checks_claim_role_and_lease --ignored
+```
+
+Set `PRIVCHAT_TEST_DIRECTORY_URL` before running the command. The case
+applies its own migrations. With the same test and rebuilt dependencies,
+ce0da14 returned a connection error and 0690d24 passed. This establishes
+recovery from an interrupted read connection in a local fixture. It does
+not attribute the earlier soak failure to a particular cause.

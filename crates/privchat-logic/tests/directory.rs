@@ -640,6 +640,58 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!(full.members[0].role, 0);
         assert_eq!(full.members[1].role, 2);
         assert_eq!(full.members[1].nickname.as_deref(), Some("test"));
+        // Interrupt only the established mTLS read connection. Registration
+        // stays live and the single follow-up call must reach replica B.
+        {
+            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let mut config = settings("msg");
+            config.seeds = vec![relay.local_addr()?, seeds[1]];
+            let mut reader = msg.view();
+            reader.enable_moderation_plans(&config)?;
+            let read = Remote {
+                view: &reader,
+                trace,
+            };
+            let grant = reader.projection_grant()?;
+            let primary = seeds[0];
+            let tunnel = tokio::spawn(async move {
+                let (mut incoming, _) = relay.accept().await?;
+                drop(relay);
+                let mut upstream = tokio::net::TcpStream::connect(primary).await?;
+                tokio::io::copy_bidirectional(&mut incoming, &mut upstream).await
+            });
+            let initial = snapshot::remote(&read, group_id, None).await?.unwrap();
+            assert_eq!(initial.members[1].nickname.as_deref(), Some("test"));
+            let _backup = launch(1)?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tokio::net::TcpStream::connect(seeds[1]).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+            tunnel.abort();
+            assert!(tunnel.await.unwrap_err().is_cancelled());
+            let rename = |name: &'static str| {
+                sqlx::query(
+                    "UPDATE privchat_channel_participants SET nickname=$3
+                     WHERE channel_id=$1 AND user_id=$2",
+                )
+                .bind(group_id)
+                .bind(member)
+                .bind(name)
+                .execute(&pool)
+            };
+            rename("after-disconnect").await?;
+            let recovered = snapshot::remote(&read, group_id, None).await?.unwrap();
+            assert_eq!(
+                recovered.members[1].nickname.as_deref(),
+                Some("after-disconnect")
+            );
+            rename("test").await?;
+            assert_eq!(recovered.policy.unwrap().owner_id, owner);
+            assert_eq!(recovered.members.len(), 2);
+            assert!(reader.projection_grant()? == grant);
+        }
         use privchat_logic::channel::index;
         sqlx::query("UPDATE privchat_user_channels SET is_hidden=true,is_muted=true WHERE channel_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
