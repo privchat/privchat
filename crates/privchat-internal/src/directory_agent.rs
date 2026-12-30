@@ -558,6 +558,17 @@ impl PublicationClient {
             key: private_key(&cfg.key)?,
         })
     }
+    pub(crate) async fn claim_file(
+        &self,
+        view: &View,
+        q: &crate::directory_link::claim::Claim,
+        trace: Uuid,
+    ) -> Result<Option<crate::file_upload::FileMetadata>> {
+        self.call(view, |client, grant| async move {
+            client.claim_file(q, grant, trace).await
+        })
+        .await
+    }
     pub(crate) async fn issue_file(
         &self,
         view: &View,

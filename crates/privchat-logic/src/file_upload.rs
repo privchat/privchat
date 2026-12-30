@@ -586,3 +586,40 @@ impl FileUploadRepository {
         Ok(result.rows_affected() > 0)
     }
 }
+
+#[cfg(feature = "directory-link")]
+impl FileUploadRepository {
+    /// Only authenticated issuers may send a create request after validating
+    /// a claim token. A lookup is always restricted to its original uploader.
+    pub(crate) async fn claim(
+        &self,
+        q: &privchat_internal::directory_link::claim::Claim,
+    ) -> Result<Option<FileMetadata>> {
+        let key = hex::encode(q.key);
+        let id = if let Some(existing) = self.find_claimed(q.user, &key).await? {
+            existing
+        } else if let Some(c) = &q.create {
+            let Some(object) = self.find_object_by_plaintext_sha256(&hex::encode(c.digest)).await? else {
+                return Ok(None);
+            };
+            let meta = ReferenceMetadata {
+                original_filename: &c.filename,
+                file_type: &c.kind,
+                mime_type: &c.mime,
+                business_type: &c.business,
+            };
+            match self.create_reference(object.object_id, q.user, &meta, Some(&key)).await {
+                Ok(id) => id,
+                Err(PlacementError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            return Ok(None);
+        };
+        let row = self.get_by_file_id(id).await?;
+        if row.as_ref().is_some_and(|r| r.uploader_id != q.user) {
+            return Err(PlacementError::Database("claim owner mismatch".into()));
+        }
+        Ok(row)
+    }
+}

@@ -347,6 +347,17 @@ impl Opener {
     pub fn remote_grants(&self) -> bool {
         self.issuer.is_some()
     }
+    pub async fn claim_file(
+        &self,
+        q: &crate::directory_link::claim::Claim,
+        trace: Uuid,
+    ) -> Result<Option<crate::file_upload::FileMetadata>> {
+        self.issuer
+            .as_ref()
+            .context("remote issuance disabled")?
+            .claim_file(&self.agent.view(), q, trace)
+            .await
+    }
     pub async fn issue_file(
         &self,
         request: crate::directory_link::issuance::Request<'_>,

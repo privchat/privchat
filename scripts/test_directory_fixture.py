@@ -22,6 +22,20 @@ class ProjectionEvidence(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         probe.advance(stage)
 
+    def test_rejects_missing_or_wrong_owner_claims(self):
+        from phase3_upload import UploadProbe
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = UploadProbe.__new__(UploadProbe)
+            probe.tmp = Path(tmp)
+            probe.ready = Mock(return_value=True)
+            probe.issuer = Mock()
+            probe.issuer.wait.return_value = 0
+            (probe.tmp/"upload-done-2").touch()
+            for claims in ["2|2|2|2","3|2|3|3","3|3|2|3","3|3|3|2","4|3|3|3"]:
+                probe.sql = Mock(side_effect=["3|2|3|3", "4", claims])
+                with self.assertRaisesRegex(RuntimeError, "claim count"):
+                    probe.advance(2)
+
     def test_burst_requires_distinct_valid_first_receipts(self):
         for rows in ("0|0|0|0", "2|1|2|1", "2|2|1|1", "401|401|401|1", "2|2|2|0", "2|2|2|3"):
             with self.subTest(rows=rows):
@@ -72,13 +86,13 @@ class ProjectionEvidence(unittest.TestCase):
     def test_requires_both_terms_and_exact_recovery(self):
         lines = [
             "Raft leader 1",
-            "remote File owners 2 bytes each 65536 published 0",
+            "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote notice held",
             "quorum applied, PostgreSQL projection pending",
-            "remote File owners 2 bytes each 131072 published 1",
+            "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "Raft leader 3",
             "replayed unread 1",
-            "remote File owners 2 bytes each 196608 published 3",
+            "remote File owners 2 bytes each 196608 published 3 claimed 3",
             "remote notice delivered by 3",
             "remote receipt session verified",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
@@ -94,7 +108,7 @@ class ProjectionEvidence(unittest.TestCase):
                 verify_projection_log(lines + [lines[i]])
         with self.assertRaises(ValueError):
             verify_projection_log(lines[::-1])
-        for old, new in [("published 1", "published 0"), ("published 3", "published 2"), ("65536","655360"), ("131072","65536"), ("delivered by 3", "delivered by 1"), ("unread 1", "unread 0"), ("4.5", "60"), ("4.5", "nan"), ("leader 3", "leader 1"),
+        for old, new in [("claimed 3", "claimed 2"), ("published 1", "published 0"), ("published 3", "published 2"), ("65536","655360"), ("131072","65536"), ("delivered by 3", "delivered by 1"), ("unread 1", "unread 0"), ("4.5", "60"), ("4.5", "nan"), ("leader 3", "leader 1"),
                          ("3,[4", "2,[4"), ("4,10", "4,9"), ("4,10", "2,11"),
                          ("2,9", "true,9"), ("4,10", "11")]:
             with self.assertRaises(ValueError):

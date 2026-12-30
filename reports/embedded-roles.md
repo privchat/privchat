@@ -974,9 +974,35 @@ lost, a retry can leave an unused file ID. A matching unsealed grant
 may be replayed without changing the owner, identity or expiry.
 
 Explicit refusal terminates the request. Unavailability returns a retryable
-error without a local database fallback. S3 multipart, whole-file uploads
-and subsequent claim redemption retain their existing paths. This option
-alone does not remove the application's other database dependencies.
+error without a local database fallback. S3 multipart and whole-file byte
+transfers retain their existing paths. This option alone does not remove
+the application's other database dependencies.
+
+### Claiming an existing attachment through Logic
+
+With `remote_grants` enabled, use the same publication writer and issuer
+identity for `file/claim_existing` and claim-related upload callbacks.
+Upgrade all Logic seeds before enabling the option on callers. Grant
+the writer permission to read and insert upload references in addition
+to its object lookup and sequence privileges.
+
+The mTLS msgtrans selector `PC/logic/file-claim/1` and trace ID travel in
+metadata. The bounded request carries the current directory lease, the
+authenticated uploader ID, a 32-byte token digest and a lookup or create
+flag. Create requests add the plaintext digest and the claimant's file
+type, name, MIME type and business type. Each string is length-prefixed
+and limited to 2,048 bytes. The original token stays at the application.
+Only a registered Logic issuer with capability 8 can call this endpoint.
+
+A lookup by uploader and token digest precedes token validation so a lost
+reply can be recovered after token expiry. On a miss the application
+validates the credential, purpose, user and digest before requesting a
+new reference. Logic uses the existing object lock and unique claim key,
+then reads the winning reference. Its filename and logical attributes
+belong to the claimant. The callback verifies the exact returned file ID
+and bound attachment identity. A failed lookup never authorizes creation
+or a local SQL fallback. This path does not change the authorization
+rules for downloading a file.
 
 On each application instance keep the default source for embedded uploads
 and add a URL mapping for each private volume. For example,
@@ -1576,9 +1602,13 @@ Each worker has its own volume, HTTPS read origin and source ID. The
 Rust harness calls the application token issuer with a separate Logic
 identity and a closed application pool. It uses a separate audit pool
 for assertions. Both grant insertion and sealing must go through the
-independent Logic writer. Each published attachment is requested again
-to check the remote digest hit without allocating another grant. This
-probe does not establish client RPC availability through a failed Msg.
+independent Logic writer. A different user requests each published attachment
+again and concurrently redeems the claim token twice. A fresh token store
+must recover the same ID. The checks reject a wrong user, a mismatched
+digest and a callback naming the original upload. SQL independently checks
+the claimant, filename, physical object and reference count. No new grant
+is allocated for a claim. This probe does not establish client RPC
+availability through a failed Msg.
 
 The fixture rejects the first grant insert after File opens the session.
 Issuance must fail without returning a bearer. Two subsequent requests with distinct
@@ -1782,3 +1812,18 @@ This diagnostic build used the new Logic and application harness,
 existing Gate, Msg and File binaries from fe7ea20 and SDK a237044.
 It covers private proxy issuance only. The full release still requires
 a single frozen build and both long-running acceptance paths.
+
+### Remote claim recovery validation
+
+With the application pool closed, the two File owners reached publication
+and cross-user claim counts of 0, 1 and 3. Each pair of concurrent claims
+returned one new file ID, shared the original object's bytes and retained
+the claimant's filename. Recovery with a fresh token store returned that
+same ID. The callback rejected the original uploader's ID. The application
+test also rejected the wrong user and digest before creation.
+
+The diagnostic Release rebuilt Logic and the application harness with
+Gate, Msg and File from fe7ea20 and SDK a237044. Coordinator 1 was
+replaced by 3 with message reconciliation in 12.117 s. All three voters
+agreed through [33, 15]. The five independent File cases took 107.46 s.
+This local fault run does not cover a database-free Msg process.

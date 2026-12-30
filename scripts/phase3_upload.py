@@ -55,6 +55,8 @@ class UploadProbe:
                 END IF;
                 RETURN NEW;
             END $$;
+            CREATE TRIGGER check_claim BEFORE INSERT ON privchat_file_uploads
+            FOR EACH ROW WHEN (NEW.claim_key_hash IS NOT NULL) EXECUTE FUNCTION fixture_publication_writer();
             CREATE TRIGGER check_publication BEFORE UPDATE OF sealed ON privchat_file_publication_grants
             FOR EACH ROW EXECUTE FUNCTION fixture_publication_writer()""")
         self.issuer = start("file-issuer.log", [binary/"examples/file_listener_test",
@@ -89,4 +91,15 @@ class UploadProbe:
             raise RuntimeError("missing rejected grant or unexpected issuance retry")
         if rows != ("2|2|0|0", "3|2|1|1", "3|2|3|3")[part] or not self.ready():
             raise RuntimeError("incorrect publication checkpoint")
-        print("remote File owners 2 bytes each", (part+1)*65536, "published", (0,1,3)[part], flush=True)
+        claims = self.sql("""
+            SELECT count(*), count(DISTINCT c.object_id), count(DISTINCT c.uploader_id),
+                   count(*) FILTER (WHERE c.original_filename='claimant.bin'
+                     AND c.file_id<>u.file_id AND c.uploader_id=u.uploader_id+100)
+            FROM privchat_file_uploads c
+            LEFT JOIN privchat_file_uploads u ON u.object_id=c.object_id AND u.claim_key_hash IS NULL
+            WHERE c.claim_key_hash IS NOT NULL""")
+        expected = (0,1,3)[part]
+        if claims != "|".join([str(expected)]*4):
+            raise RuntimeError("incorrect claim count or identity")
+        print("remote File owners 2 bytes each", (part+1)*65536, "published", expected,
+              "claimed", expected, flush=True)

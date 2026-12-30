@@ -137,12 +137,31 @@ pub(crate) trait CallbackLookup: Sync {
     async fn find_claimed(&self, uploader_id: u64, key: &str) -> Result<Option<u64>, String>;
 }
 
-struct RepoLookup(std::sync::Arc<crate::service::file_service::FileService>);
+struct RepoLookup<'a> {
+    files: &'a crate::service::file_service::FileService,
+    // Request-local only. Reuse the exact row returned by authenticated Logic.
+    remote: std::sync::OnceLock<crate::service::file_service::FileMetadata>,
+}
 
 #[async_trait::async_trait]
-impl CallbackLookup for RepoLookup {
+impl CallbackLookup for RepoLookup<'_> {
     async fn find_claimed(&self, uploader_id: u64, key: &str) -> Result<Option<u64>, String> {
-        self.0
+        if let Some(owner) = self.files.remote_file_issuer() {
+            let mut hash = [0; 32];
+            hex::decode_to_slice(key, &mut hash).map_err(|e| e.to_string())?;
+            let query = privchat_internal::directory_link::claim::Claim {
+                user: uploader_id, key: hash, create: None,
+            };
+            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+            let Some(row) = owner.claim_file(&query, trace).await
+                .map_err(|_| "remote claim lookup unavailable".to_string())? else {
+                return Ok(None);
+            };
+            let id = row.file_id;
+            self.remote.set(row).map_err(|_| "duplicate callback lookup".to_string())?;
+            return Ok(Some(id));
+        }
+        self.files
             .find_claimed(uploader_id, key)
             .await
             .map_err(|e| e.to_string())
@@ -205,6 +224,27 @@ pub async fn upload_callback(
         return chunked_callback(&services, &ctx, upload_token, file_id_num).await;
     }
 
+    verify_non_chunked_callback(
+        &services.file_service, &services.upload_token_service, upload_token, &file_id,
+    ).await?;
+
+    // TODO: 记录文件元数据到数据库
+    // TODO: 更新用户配额
+    // TODO: 触发后续业务逻辑（如媒体处理、内容审核）
+
+    Ok(json!({
+        "success": true,
+        "message": "文件上传成功",
+    }))
+}
+
+/// Validate the exact persisted result of a whole upload or existing-file claim.
+pub async fn verify_non_chunked_callback(
+    file_service: &crate::service::file_service::FileService,
+    tokens: &crate::service::upload_token_service::UploadTokenService,
+    upload_token: &str,
+    file_id: &str,
+) -> RpcResult<()> {
     // 🔴 **token 仍然有效是正常的，不是异常** —— 但无效必须拒绝。
     //
     // 这里原本把「token 还能验过」当告警、随后 `remove_token`，而验证失败只记一条
@@ -215,8 +255,7 @@ pub async fn upload_callback(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let token_info = services
-        .upload_token_service
+    let token_info = tokens
         .validate_any(now_secs, upload_token)
         .await
         .map_err(|e| {
@@ -242,12 +281,14 @@ pub async fn upload_callback(
     let file_id_num: u64 = file_id
         .parse()
         .map_err(|_| RpcError::validation("file_id 不是合法数字".to_string()))?;
-    let session_root = services
-        .file_service
+    let session_root = file_service
         .upload_session_root()
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    let file_service = services.file_service.clone();
-    let lookup = RepoLookup(services.file_service.clone());
+    let lookup = RepoLookup {
+        files: file_service,
+        remote: std::sync::OnceLock::new(),
+    };
+    let cached = &lookup.remote;
     authorise_callback(
         &session_root,
         &token_info,
@@ -255,6 +296,9 @@ pub async fn upload_callback(
         file_id_num,
         &lookup,
         |id| async move {
+            if let Some(row) = cached.get() {
+                return Ok((row.file_id == id).then(|| row.clone()));
+            }
             file_service
                 .get_file_metadata(id)
                 .await
@@ -292,14 +336,7 @@ pub async fn upload_callback(
         }
     })?;
 
-    // TODO: 记录文件元数据到数据库
-    // TODO: 更新用户配额
-    // TODO: 触发后续业务逻辑（如媒体处理、内容审核）
-
-    Ok(json!({
-        "success": true,
-        "message": "文件上传成功",
-    }))
+    Ok(())
 }
 
 /// 分片上传的完成回调。

@@ -33,10 +33,12 @@ use crate::service::FileService;
 
 /// token 的摘要，作为幂等键。
 pub fn claim_key_hash(token: &str) -> String {
+    hex::encode(claim_key(token))
+}
+
+fn claim_key(token: &str) -> [u8; 32] {
     use sha2::Digest as _;
-    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-    hasher.update(token.as_bytes());
-    hex::encode(hasher.finalize())
+    sha2::Sha256::digest(token.as_bytes()).into()
 }
 
 /// 用一张 claim token 换到**自己的**那条文件记录。
@@ -54,8 +56,6 @@ pub async fn claim_existing_file(
     token_str: &str,
     request_sha256: &str,
 ) -> Result<FileMetadata> {
-    let key = claim_key_hash(token_str);
-
     // 🔴 幂等查询排在 token 校验**之前**：已经成功过的 claim，结果优先返回。
     //
     // 覆盖两种正常情况：**响应丢了**客户端拿同一张 token 重试；以及**token 已过期**
@@ -64,7 +64,21 @@ pub async fn claim_existing_file(
     //
     // 幂等键由收到的凭证派生，查询按 `uploader_id` 限定，所以这条捷径只能取回
     // **自己**那次 claim 的结果。
-    if let Some(existing) = file_service.find_claimed(user_id, &key).await? {
+    use privchat_internal::directory_link::claim::{Claim, Reference};
+    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+    let issuer = file_service.remote_file_issuer();
+    let unavailable = |_| ServerError::ServiceUnavailable("File claim unavailable".into());
+    let mut claim = Claim {
+        user: user_id,
+        key: claim_key(token_str),
+        create: None,
+    };
+    let key = hex::encode(claim.key);
+    if let Some(owner) = issuer {
+        if let Some(row) = owner.claim_file(&claim, trace).await.map_err(unavailable)? {
+            return Ok(row);
+        }
+    } else if let Some(existing) = file_service.find_claimed(user_id, &key).await? {
         if let Some(meta) = file_service.get_file_metadata(existing).await? {
             return Ok(meta);
         }
@@ -126,6 +140,20 @@ pub async fn claim_existing_file(
     // 口子——跨用户秒传本身就允许任何登录用户探测「某份内容在不在系统里」，
     // 而摘要要么来自他自己持有的文件（那他本来就有内容），要么靠猜（SHA-256 猜不出来）。
     // 换来的是秒传真的生效。见 ATTACHMENT_ENCRYPTION_SPEC §6。
+    if let Some(owner) = issuer {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(&normalized, &mut digest)
+            .map_err(|_| ServerError::Validation("Invalid attachment digest".into()))?;
+        claim.create = Some(Reference {
+            digest,
+            filename: token.filename.unwrap_or_default(),
+            kind: token.file_type,
+            mime: token.mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+            business: token.business_type,
+        });
+        return owner.claim_file(&claim, trace).await.map_err(unavailable)?
+            .ok_or_else(|| ServerError::NotFound("服务端没有这份内容，请正常上传".into()));
+    }
     let object = file_service
         .find_object_by_plaintext_sha256(&normalized)
         .await?

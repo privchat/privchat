@@ -43,6 +43,18 @@ impl PublicationService {
         self.writer = Some(pool);
         Ok(self)
     }
+    async fn claim(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+        use privchat_internal::directory_link::claim::{reply, Claim};
+        let _permit = self.permits.try_acquire()?;
+        let pool = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("claims disabled"))?;
+        let (token, request) = Claim::decode(wire)?;
+        d.require_issuer(who, token).await?;
+        let repo = crate::file_upload::FileUploadRepository::new(Arc::new(pool.clone()));
+        reply(repo.claim(&request).await?.as_ref())
+    }
     async fn issue(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
         use privchat_internal::directory_link::issuance::{decode, Command};
         let _permit = self.permits.try_acquire()?;
@@ -492,9 +504,10 @@ impl SessionHandler for Handler {
             });
             return;
         }
+        use privchat_internal::directory_link::claim::HEADER as CLAIM;
         use privchat_internal::directory_link::issuance::HEADER as ISSUE;
         use privchat_internal::directory_link::publish::HEADER as PUBLISH;
-        let request = [ISSUE, PUBLISH].into_iter().find_map(|selector| {
+        let request = [ISSUE, PUBLISH, CLAIM].into_iter().find_map(|selector| {
             trace_header::decode(selector, packet.metadata())
                 .ok()
                 .map(|t| (selector, t))
@@ -503,7 +516,9 @@ impl SessionHandler for Handler {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let response = match (&self.publication, who) {
                 (Some(service), Some(who)) => tokio::time::timeout(DEADLINE / 2, async {
-                    if selector == ISSUE {
+                    if selector == CLAIM {
+                        service.claim(&self.directory, &who, packet.payload()).await
+                    } else if selector == ISSUE {
                         service.issue(&self.directory, &who, packet.payload()).await
                     } else {
                         service

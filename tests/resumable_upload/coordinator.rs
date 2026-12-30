@@ -185,16 +185,17 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 )
                     .bind(*uid as i64).bind(*id as i64).bind(digest).fetch_one(pool.as_ref()).await?;
                 ensure!(rows == 1);
+                let claimant = *uid + 100;
                 let hit = issue_chunked_upload_token(
                     &services,
-                    *uid,
+                    claimant,
                     FileRequestChunkedUploadTokenRequest {
                         plaintext_size: meta.object.plaintext_size as i64,
                         plaintext_sha256: digest.clone(),
                         file_type: "file".into(),
                         business_type: "message".into(),
                         mime_type: "application/octet-stream".into(),
-                        filename: None,
+                        filename: Some("claimant.bin".into()),
                         force_upload: false,
                         supported_upload_transports: Some(vec!["proxy_offset_v1".into()]),
                     },
@@ -204,6 +205,70 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 ensure!(
                     hit.already_exists && hit.claim_token.is_some() && hit.upload_token.is_none()
                 );
+                use privchat::service::file_claim_service::claim_existing_file;
+                let raw = hit.claim_token.as_deref().context("missing claim token")?;
+                let claim = || {
+                    claim_existing_file(
+                        service,
+                        &rig.state.upload_token_service,
+                        claimant,
+                        raw,
+                        digest,
+                    )
+                };
+                ensure!(claim_existing_file(
+                    service,
+                    &rig.state.upload_token_service,
+                    *uid,
+                    raw,
+                    digest
+                )
+                .await
+                .is_err());
+                ensure!(claim_existing_file(
+                    service,
+                    &rig.state.upload_token_service,
+                    claimant,
+                    raw,
+                    "bad"
+                )
+                .await
+                .is_err());
+                let (a, b) = tokio::join!(claim(), claim());
+                let claimed = a?;
+                ensure!(claimed.file_id == b?.file_id && claimed.file_id != *id);
+                ensure!(
+                    claimed.uploader_id == claimant && claimed.original_filename == "claimant.bin"
+                );
+                ensure!(claimed.object.object_id == meta.object.object_id);
+                use privchat::rpc::file::upload_callback::verify_non_chunked_callback;
+                verify_non_chunked_callback(
+                    service,
+                    &rig.state.upload_token_service,
+                    raw,
+                    &claimed.file_id.to_string(),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("claim callback failed"))?;
+                ensure!(verify_non_chunked_callback(
+                    service,
+                    &rig.state.upload_token_service,
+                    raw,
+                    &id.to_string()
+                )
+                .await
+                .is_err());
+                // A lost response must still be recoverable with a fresh token store.
+                let empty = Arc::new(UploadTokenService::new());
+                let replay = claim_existing_file(service, &empty, claimant, raw, digest).await?;
+                ensure!(replay.file_id == claimed.file_id);
+                ensure!(claim_existing_file(service, &empty, *uid, raw, digest)
+                    .await
+                    .is_err());
+                let references: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM privchat_file_uploads WHERE uploader_id=$1 AND object_id=$2 AND claim_key_hash IS NOT NULL"
+                ).bind(claimant as i64).bind(meta.object.object_id as i64).fetch_one(pool.as_ref()).await?;
+                ensure!(references == 1);
             }
         }
         fs::write(format!("upload-done-{stage}"), [])?;

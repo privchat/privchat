@@ -254,10 +254,10 @@ def verify_projection_log(lines):
             or len(leaders) != 2 or len(set(leaders)) != 2 or not set(leaders) <= {1, 2, 3}):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
-    expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0",
+    expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
                 "remote notice held", "quorum applied, PostgreSQL projection pending",
-                "remote File owners 2 bytes each 131072 published 1",
-                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3", "remote notice delivered by ",
+                "remote File owners 2 bytes each 131072 published 1 claimed 1",
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", "remote notice delivered by ",
                 "remote receipt session verified", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
@@ -281,4 +281,4 @@ def verify_projection_log(lines):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True, remote_notice=True, file_owners=2)
+    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
