@@ -40,3 +40,23 @@ For a split deployment, run the **new** `privchat-logic migrate` with
 The migration count printed by an older build bootstrap binary only describes
 its own embedded SQL. Confirm the deployment ledger includes
 `017_login_notice` before enabling queued reminders.
+
+## Database identity for Logic pools
+
+Apply migration 018 with the new binary before upgrading Logic. Migrate the
+application database and any separate directory database. For physical
+replicas, apply it on the primary and wait for replay before promotion.
+A fresh database receives one random UUID. Preserve that row in backups
+and restores. Never change it to force a connection to pass validation.
+
+Migration 018 grants PUBLIC column-level SELECT on the non-secret
+`public.privchat_database_identity.database_id` field. It grants no write
+privileges. If your deployment revokes PUBLIC access, explicitly grant this
+column to every Logic database role. Keep the migration role separate from
+runtime roles and exclude this table from broad application write grants.
+
+Check the identity on each endpoint with
+`SELECT database_id FROM public.privchat_database_identity`. Missing
+migration, an empty table, missing column access, or an unexpected identity
+prevents a new Logic connection. Correct the endpoint or permissions and
+retry. No schema rollback is needed to run a previous binary.

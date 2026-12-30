@@ -1,7 +1,10 @@
 //! Check the physical endpoint on every connection, including replacements
 //! acquired after failover. A pool-level startup probe covers only one socket.
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Access {
@@ -10,27 +13,35 @@ pub(crate) enum Access {
 }
 
 pub(crate) async fn connect(url: &str, access: Access, limit: u32) -> sqlx::Result<PgPool> {
+    let identity = Arc::new(OnceLock::new());
     PgPoolOptions::new()
         .max_connections(limit)
         .acquire_timeout(Duration::from_secs(3))
-        .after_connect(move |conn, _| Box::pin(async move {
-            if matches!(access, Access::Read) {
-                sqlx::query("SET default_transaction_read_only = on")
-                    .execute(&mut *conn)
-                    .await?;
-            }
-            let (standby, read_only): (bool, bool) = sqlx::query_as(
-                "SELECT pg_catalog.pg_is_in_recovery(), current_setting('transaction_read_only')::boolean",
-            )
-            .fetch_one(conn)
-            .await?;
-            if standby || read_only != matches!(access, Access::Read) {
-                return Err(sqlx::Error::Protocol(
-                    "Logic requires a primary with the configured transaction mode".into(),
-                ));
-            }
-            Ok(())
-        }))
+        .after_connect(move |conn, _| {
+            let identity = identity.clone();
+            Box::pin(async move {
+                if matches!(access, Access::Read) {
+                    sqlx::query("SET default_transaction_read_only = on")
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                let (standby, read_only, database_id): (bool, bool, uuid::Uuid) = sqlx::query_as(
+                    "SELECT pg_catalog.pg_is_in_recovery(), current_setting('transaction_read_only')::boolean,
+                            database_id FROM public.privchat_database_identity",
+                )
+                .fetch_one(conn)
+                .await?;
+                if standby || read_only != matches!(access, Access::Read) {
+                    return Err(sqlx::Error::Protocol(
+                        "Logic requires a primary with the configured transaction mode".into(),
+                    ));
+                }
+                if identity.get_or_init(|| database_id) != &database_id {
+                    return Err(sqlx::Error::Protocol("Logic database identity changed".into()));
+                }
+                Ok(())
+            })
+        })
         .connect(url)
         .await
 }
@@ -87,6 +98,44 @@ mod tests {
             "postgres://fixture@localhost/postgres?host={}",
             route.display()
         );
+        let other_url = url.replace("/postgres?", "/other?");
+        symlink(&primary, &route)?;
+        for source in [&url, &other_url] {
+            let raw = PgPool::connect(source).await?;
+            let mut conn = raw.acquire().await?;
+            crate::migrate::apply_pending(&mut conn, |_| {}).await?;
+            drop(conn);
+            raw.close().await;
+        }
+        let control = PgPool::connect(&url).await?;
+        let original: uuid::Uuid =
+            sqlx::query_scalar("SELECT database_id FROM public.privchat_database_identity")
+                .fetch_one(&control)
+                .await?;
+        sqlx::query("CREATE ROLE identity_reader LOGIN")
+            .execute(&control)
+            .await?;
+        let restricted_reader = url.replace("fixture@", "identity_reader@");
+        let least = connect(&restricted_reader, Access::Read, 1).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, uuid::Uuid>(
+                "SELECT database_id FROM public.privchat_database_identity"
+            )
+            .fetch_one(&least)
+            .await?,
+            original
+        );
+        least.close().await;
+        let restricted_writer = PgPool::connect(&restricted_reader).await?;
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT has_table_privilege('public.privchat_database_identity', 'UPDATE')"
+            )
+            .fetch_one(&restricted_writer)
+            .await?
+        );
+        restricted_writer.close().await;
+        std::fs::remove_file(&route)?;
         for access in [Access::Read, Access::Write] {
             symlink(&primary, &route)?;
             let pool = connect(&url, access, 1).await?;
@@ -105,6 +154,20 @@ mod tests {
                     .fetch_one(&probe)
                     .await?
             );
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let id = sqlx::query_scalar::<_, uuid::Uuid>(
+                        "SELECT database_id FROM public.privchat_database_identity",
+                    )
+                    .fetch_one(&probe)
+                    .await;
+                    if matches!(id, Ok(id) if id == original) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await?;
             probe.close().await;
             assert!(matches!(
                 pool.acquire().await,
@@ -112,6 +175,19 @@ mod tests {
             ));
             std::fs::remove_file(&route)?;
             symlink(&primary, &route)?;
+            // Change only the isolated fixture's identity. A writable primary
+            // with a different identity must not satisfy a replacement request.
+            sqlx::query(
+                "UPDATE public.privchat_database_identity SET database_id=gen_random_uuid()",
+            )
+            .execute(&control)
+            .await?;
+            let rejected = pool.acquire().await;
+            sqlx::query("UPDATE public.privchat_database_identity SET database_id=$1")
+                .bind(original)
+                .execute(&control)
+                .await?;
+            assert!(matches!(rejected, Err(sqlx::Error::PoolTimedOut)));
             let (standby, read_only): (bool, bool) = sqlx::query_as(
                 "SELECT pg_is_in_recovery(),current_setting('transaction_read_only')::boolean",
             )
@@ -158,11 +234,6 @@ mod tests {
         use crate::directory_link::{
             verify_application_pools, ModerationService, PublicationService,
         };
-        for pool in [&writes, &other] {
-            let mut conn = pool.acquire().await?;
-            crate::migrate::apply_pending(&mut conn, |_| {}).await?;
-        }
-        let other_url = url.replace("/postgres?", "/other?");
         let dir = Directory::connect(&other_url, "test".into()).await?;
         let files = PublicationService::connect(&url)
             .await?

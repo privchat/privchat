@@ -2554,10 +2554,18 @@ call `pg_try_advisory_xact_lock(bigint)`.
 
 The service directory may use a separate database unless standalone login
 writes are enabled. Those writes check the directory lease in the same
-transaction. The check is local to one Logic process at startup. It does
-not detect an entire process configured against the wrong database, a
-subsequent redirect to another writable primary, or split brain. Keep the
-primary routing and fencing requirements during failover.
+transaction. This cross-pool check runs once at startup.
+
+Each dedicated Logic pool also pins the non-secret UUID from
+[migration 018](../migrations/README.md#database-identity-for-logic-pools)
+on its first valid physical connection. A replacement connection must
+present that UUID and pass the primary and transaction mode checks. The
+identity lookup shares the existing connection check query. It adds no
+per-request SQL. An independently initialized database will be rejected
+even when it has the same name and schema. Restored copies and physical
+replicas share the UUID. Neither check detects a fork of the same database
+or a process started entirely against the wrong database. Keep primary
+routing and old-primary fencing in place during failover.
 
 The isolated reconnect test also migrates two disposable databases on the
 same primary. It accepts a separate directory for publication and Raft,
