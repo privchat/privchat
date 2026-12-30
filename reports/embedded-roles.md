@@ -3108,3 +3108,26 @@ Logic replacement and PostgreSQL promotion test reconciled reads in
 26.590 seconds. The lost-ACK retry committed once and all three voters
 agreed through [52, 17]. This run used frozen Gate and SDK fixtures and
 does not certify 24-hour stability.
+
+### Coordinator ReadIndex silence
+
+A prior direct soak ended during a head request after 6.047 seconds
+with "difference view unavailable". That log does not establish which
+stage stalled. The coordinator now issues at most one additional
+ReadIndex after 750 ms of silence within the original deadline. Tests
+drop both initial follower responses in a three-voter group and check
+that a new nonce recovers the read without advancing the applied prefix.
+Separate tests cover late confirmation, explicit refusal, cancellation,
+queue saturation and loss of both rounds.
+
+The local phase3-20261231072327 development fixture passed 72 selected
+Rust and 87 Python tests. The 60-second direct smoke verified 200 messages
+at P99 916.592 ms with one above one second. The timed routed smoke
+verified 200 messages and 1,600 receiver rows at P99 566.173 ms via both
+followers. The first routed setup used an outdated monolith migrator.
+The rerun used the d3a87e7 migrator and frozen Gate and SDK binaries.
+These samples ran under different host loads and cannot establish a
+latency improvement. In the Logic and PostgreSQL failover test, a retry
+after lost ACK and SIGKILL committed once, reads reconciled in 26.801
+seconds and the three voters agreed through [52, 17]. The original
+24-hour failure still requires a full-duration rerun.

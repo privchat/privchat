@@ -180,7 +180,9 @@ class CapacityOutcomes(unittest.TestCase):
                 "logic_read_failure snapshot grant timeout secret\n")
             (root/"raft-1.log").write_text("msg_snapshot_failure timeout\n"
                 "msg_position_failure timeout\nmsg_position_failure refused private\nmsg_heads_failure deadline\nmsg_heads_failure timeout secret\n"
-                "msg_difference_failure heads\nmsg_difference_failure secret\n")
+                "msg_difference_failure heads\nmsg_difference_failure secret\n"
+                "msg_quorum_timeout 0\nmsg_quorum_timeout 15\nmsg_quorum_timeout 16\n"
+                "msg_quorum_timeout 3 secret\nmsg_quorum_timeout 0\nmsg_quorum_timeout 1")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 report_lookup_failures(root, "soak")
@@ -191,6 +193,7 @@ class CapacityOutcomes(unittest.TestCase):
                 "soak Msg heads failures {'deadline': 1}",
                 "soak Msg position failures {'timeout': 1}",
                 "soak Msg difference failures {'heads': 1}",
+                "soak Msg quorum timeout failures {'0': 2, '15': 1}",
             ])
 
     def test_burst_worker_failure_redacts_raw_error(self):

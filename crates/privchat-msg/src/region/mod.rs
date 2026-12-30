@@ -5,6 +5,7 @@ mod difference;
 mod disk;
 mod membership;
 mod metrics;
+mod coordinator_read;
 
 // Compile the same WAL with test-only fault hooks for binary recovery fixtures.
 #[cfg(test)]
@@ -736,7 +737,7 @@ impl Client {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if group == 0 {
-                return Ok(rx.await?);
+                return self.coordinator_read(rx).await;
             }
             // Both nonces belong to this invocation and were issued after
             // its barrier began. A retry does not invalidate an earlier
@@ -792,14 +793,26 @@ impl Client {
     async fn read_positions(&self) -> Result<Vec<ReadPosition>> {
         // One future per group (at most 16). No detached retries on timeout.
         // try_join_all preserves group order even when replies arrive reversed.
-        let reads = self
-            .waits
-            .iter()
-            .enumerate()
-            .map(|(group, waits)| waits.read.measure(self.read_group(group)));
-        timeout(Duration::from_secs(6), futures::future::try_join_all(reads))
-            .await
-            .context("quorum read timed out")?
+        use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+        let confirmed = AtomicU16::new(0);
+        let reads = self.waits.iter().enumerate().map(|(group, waits)| {
+            let confirmed = &confirmed;
+            async move {
+                let position = waits.read.measure(self.read_group(group)).await?;
+                confirmed.fetch_or(1 << group, Relaxed);
+                Ok(position)
+            }
+        });
+        let result = timeout(Duration::from_secs(6), futures::future::try_join_all(reads)).await;
+        if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
+            let mask = confirmed.load(Relaxed);
+            for group in 0..self.waits.len() {
+                if mask & (1 << group) == 0 {
+                    eprintln!("msg_quorum_timeout {group}");
+                }
+            }
+        }
+        result.context("quorum read timed out")?
     }
 
     async fn wait_projection(&self, indexes: Vec<u64>) -> Result<()> {
@@ -2306,7 +2319,7 @@ mod tests {
         Ok(())
     }
     pub(super) type TestQueue = mpsc::Receiver<(Bytes, net::Transfer)>;
-    fn voters(group: usize) -> Result<(tempfile::TempDir, Vec<Node>, TestQueue)> {
+    pub(super) fn voters(group: usize) -> Result<(tempfile::TempDir, Vec<Node>, TestQueue)> {
         voters_in(group, 2)
     }
 
