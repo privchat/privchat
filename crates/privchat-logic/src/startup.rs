@@ -258,15 +258,16 @@ impl ProjectionStartup {
 }
 
 impl privchat_internal::ports::ProjectionBootstrap for ProjectionStartup {
-    type Source = str;
+    type Source = crate::database::ProjectionSource;
     type Store = crate::batch::ProjectionStore;
 
     async fn open(
-        url: &str,
+        source: &Self::Source,
         groups: usize,
         verify_empty: impl Future<Output = Result<()>> + Send,
     ) -> Result<Self> {
-        Self::begin(url, groups, verify_empty).await
+        ensure!((1..=16).contains(&groups), "invalid projection group count");
+        Self::begin_pool(source.connect(groups).await?, groups, verify_empty).await
     }
 
     async fn fence<T: Send, F>(

@@ -69,9 +69,9 @@ pub(super) async fn start_remote(
 // Fence every group in one transaction before allowing any replay.
 pub(super) async fn start(
     projects: Vec<Projector>,
-    url: &str,
+    source: &privchat::infra::database::ProjectionSource,
 ) -> Result<(ProjectionStore, Workers)> {
-    let (pool, ready) = prepare::<privchat::regional::ProjectionStartup, storage::Reader>(projects, url).await?;
+    let (pool, ready) = prepare::<privchat::regional::ProjectionStartup, storage::Reader>(projects, source).await?;
     let mut workers = JoinSet::new();
     for worker in ready {
         let db = pool.clone();
@@ -264,6 +264,8 @@ mod tests {
     async fn retired_device_sequence_fences_old_term_and_rolls_back() -> Result<()> {
         let db = scratch::ScratchDatabase::create("retired").await.unwrap();
         privchat::migrate::apply_pending(&mut db.connect().await, |_| {}).await?;
+        let app = privchat::infra::Database::new(&db.url()).await?;
+        let source = app.projection_source();
         let projects = |term| {
             vec![(
                 super::super::tests::fixture(),
@@ -277,9 +279,9 @@ mod tests {
         let mut compacted = projects(7);
         compacted[0].4 = 1;
         assert!(
-            matches!(start(compacted,&db.url()).await,Err(e) if e.to_string().contains("compacted Raft history"))
+            matches!(start(compacted, source).await,Err(e) if e.to_string().contains("compacted Raft history"))
         );
-        let (store, mut workers) = start(projects(7), &db.url()).await?;
+        let (store, mut workers) = start(projects(7), source).await?;
         let pool = sqlx::PgPool::from(store.clone());
         // projects() deliberately dropped the applied-index sender.
         let stopped = timeout(Duration::from_secs(2), workers.stopped()).await?;
@@ -331,7 +333,7 @@ mod tests {
             .execute(&pool)
             .await?;
         assert!(
-            matches!(start(projects(8), &db.url()).await, Err(e) if e.to_string().contains("invalid retired sequence floors"))
+            matches!(start(projects(8), source).await, Err(e) if e.to_string().contains("invalid retired sequence floors"))
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -350,7 +352,7 @@ mod tests {
         .execute(&pool)
         .await?;
         assert!(
-            matches!(start(projects(8), &db.url()).await, Err(e) if e.to_string().contains("missing retired sequence floors"))
+            matches!(start(projects(8), source).await, Err(e) if e.to_string().contains("missing retired sequence floors"))
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -363,7 +365,7 @@ mod tests {
         sqlx::query("DELETE FROM public.privchat_raft_retired")
             .execute(&pool)
             .await?;
-        assert!(start(projects(8), &db.url()).await.is_err());
+        assert!(start(projects(8), source).await.is_err());
         // A table with no slots, or the right count but the wrong slot ID,
         // must not be repaired as a fresh cluster.
         for update in [
@@ -372,7 +374,7 @@ mod tests {
         ] {
             sqlx::query(update).execute(&pool).await?;
             assert!(
-                matches!(start(projects(8),&db.url()).await,Err(e) if e.to_string().contains("incomplete PostgreSQL cursor set"))
+                matches!(start(projects(8), source).await,Err(e) if e.to_string().contains("incomplete PostgreSQL cursor set"))
             );
             assert_eq!(
                 sqlx::query_scalar::<_, i64>(

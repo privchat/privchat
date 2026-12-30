@@ -14,6 +14,16 @@ from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_ma
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_crash_diagnostics_exclude_raw_driver_and_marker_contents(self):
+        from gate_msg_acceptance import crash_progress
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"driver.log").write_text("Error: Server { detail: private }")
+            (root/"server-restarted").write_text("secret")
+            (root/"unexpected").touch()
+            self.assertEqual(crash_progress(root),
+                             "crash progress ['server-restarted'] driver categories ['rpc', 'child']")
+
     def test_tail_uses_same_send_for_both_components(self):
         from gate_capacity import paired_tail
         rows = [(100, 10, 90)] * 988 + [(1_000_000, 5, 999_995),

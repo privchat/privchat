@@ -61,7 +61,8 @@ async fn bind(
             )
         })
         .collect();
-    let (db, workers) = projection::start(projects, url).await?;
+    let app = privchat::infra::Database::new(url).await?;
+    let (db, workers) = projection::start(projects, app.projection_source()).await?;
     Ok((db.into(), workers, receivers))
 }
 

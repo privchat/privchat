@@ -20,26 +20,12 @@ pub(crate) async fn connect(url: &str, access: Access, limit: u32) -> sqlx::Resu
         .after_connect(move |conn, _| {
             let identity = identity.clone();
             Box::pin(async move {
-                if matches!(access, Access::Read) {
-                    sqlx::query("SET default_transaction_read_only = on")
-                        .execute(&mut *conn)
-                        .await?;
-                }
-                let (standby, read_only, database_id): (bool, bool, uuid::Uuid) = sqlx::query_as(
-                    "SELECT pg_catalog.pg_is_in_recovery(), current_setting('transaction_read_only')::boolean,
-                            database_id FROM public.privchat_database_identity",
+                crate::database::verify_primary_connection(
+                    conn,
+                    &identity,
+                    matches!(access, Access::Read),
                 )
-                .fetch_one(conn)
-                .await?;
-                if standby || read_only != matches!(access, Access::Read) {
-                    return Err(sqlx::Error::Protocol(
-                        "Logic requires a primary with the configured transaction mode".into(),
-                    ));
-                }
-                if identity.get_or_init(|| database_id) != &database_id {
-                    return Err(sqlx::Error::Protocol("Logic database identity changed".into()));
-                }
-                Ok(())
+                .await
             })
         })
         .connect(url)
@@ -213,6 +199,80 @@ mod tests {
         assert!(crate::remote_projection::Service::connect(&restricted)
             .await
             .is_err());
+        use crate::database::{Database, DatabaseConfig};
+        use crate::single_instance_guard::SingleInstanceGuard;
+        let mut cfg = DatabaseConfig {
+            max_connections: 1,
+            min_connections: 0,
+            acquire_timeout_seconds: 2,
+            statement_timeout_ms: 0,
+            ..Default::default()
+        };
+        let guard = SingleInstanceGuard::acquire(&url).await?;
+        let other_guard = SingleInstanceGuard::acquire(&other_url).await?;
+        // Even a writable clone with the same UUID and its own single-writer
+        // lock must not be mistaken for the original writer session.
+        let clone = PgPool::connect(&other_url).await?;
+        let prior: uuid::Uuid =
+            sqlx::query_scalar("SELECT database_id FROM public.privchat_database_identity")
+                .fetch_one(&clone)
+                .await?;
+        let change = "UPDATE public.privchat_database_identity SET database_id=$1";
+        sqlx::query(change).bind(original).execute(&clone).await?;
+        assert!(
+            Database::open_application(&other_url, &cfg, Some(&guard), true)
+                .await
+                .is_err()
+        );
+        sqlx::query(change).bind(prior).execute(&clone).await?;
+        clone.close().await;
+        drop(other_guard);
+        let app = Database::open_application(&url, &cfg, Some(&guard), false).await?;
+        let local = app.projection_source().connect(2).await?;
+        assert_eq!(local.options().get_max_connections(), 3);
+        local.acquire().await?.close().await?;
+        let first = app.pool().acquire().await?;
+        sqlx::query(change)
+            .bind(uuid::Uuid::new_v4())
+            .execute(&control)
+            .await?;
+        first.close().await?;
+        assert!(matches!(
+            app.pool().acquire().await,
+            Err(sqlx::Error::PoolTimedOut)
+        ));
+        sqlx::query(change).bind(original).execute(&control).await?;
+        app.pool().acquire().await?.close().await?;
+        std::fs::remove_file(&route)?;
+        symlink(&replica, &route)?;
+        assert!(matches!(
+            app.pool().acquire().await,
+            Err(sqlx::Error::PoolTimedOut)
+        ));
+        std::fs::remove_file(&route)?;
+        symlink(&primary, &route)?;
+        app.pool().acquire().await?.close().await?;
+        drop(guard);
+        let successor = SingleInstanceGuard::acquire(&url).await?;
+        assert!(matches!(
+            app.pool().acquire().await,
+            Err(sqlx::Error::PoolTimedOut)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), local.acquire())
+                .await
+                .is_err()
+        );
+        local.close().await;
+        app.pool().close().await;
+        cfg.statement_timeout_ms = 1234;
+        let next = Database::open_application(&url, &cfg, Some(&successor), true).await?;
+        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(next.pool())
+            .await?;
+        assert_eq!(timeout, "1234ms");
+        next.pool().close().await;
+        drop(successor);
         let reads = connect(&url, Access::Read, 1).await?;
         let writes = connect(&url, Access::Write, 1).await?;
         let other = connect(&url.replace("/postgres?", "/other?"), Access::Write, 1).await?;

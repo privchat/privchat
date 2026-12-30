@@ -43,7 +43,7 @@ its own embedded SQL. Confirm the deployment ledger includes
 
 ## Database identity for Logic pools
 
-Apply migration 018 with the new binary before upgrading Logic. Migrate the
+Apply migration 018 with the new binary before upgrading the monolith, Msg or Logic. Migrate the
 application database and any separate directory database. For physical
 replicas, apply it on the primary and wait for replay before promotion.
 A fresh database receives one random UUID. Preserve that row in backups
@@ -52,11 +52,24 @@ and restores. Never change it to force a connection to pass validation.
 Migration 018 grants PUBLIC column-level SELECT on the non-secret
 `public.privchat_database_identity.database_id` field. It grants no write
 privileges. If your deployment revokes PUBLIC access, explicitly grant this
-column to every Logic database role. Keep the migration role separate from
+column to all application, projection and Logic database roles. Keep the migration role separate from
 runtime roles and exclude this table from broad application write grants.
 
 Check the identity on each endpoint with
 `SELECT database_id FROM public.privchat_database_identity`. Missing
 migration, an empty table, missing column access, or an unexpected identity
-prevents a new Logic connection. Correct the endpoint or permissions and
+prevents a new application or Logic connection. Correct the endpoint or permissions and
 retry. No schema rollback is needed to run a previous binary.
+
+The application pool and embedded Raft projection pool check the writable
+primary and pin the same identity on every physical connection, including
+when statement timeouts are disabled. In single-writer mode the lock session
+also holds a random advisory lock. Both locks must be visible on the same
+backend in the current database. This rejects an independently writable
+clone even if its identity was copied. Use direct PostgreSQL connections or
+session pooling. A transaction pool cannot preserve session advisory locks.
+
+These checks run when a physical connection opens. Existing connections
+still depend on the writer monitor and transaction fences. After failover
+restart the writer to acquire a new session. An old pool cannot reconnect
+using a successor's lock. Redis multi mode has no single-writer witness.

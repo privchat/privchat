@@ -135,6 +135,21 @@ def failure_tail(path):
         return b""
 
 
+def crash_progress(directory):
+    completed = [name for name in ("sender-ready", "sender-pending", "restart-server",
+                 "committed-pts", "server-restarted", "cross-gate-retry", "notice-received",
+                 "sender-recovered", "passed") if (directory/name).is_file()]
+    data = failure_tail(directory/"driver.log")
+    # The child shares stderr with its waiting parent. Only emit fixed categories.
+    errors = [label for label, token in (
+        ("timeout", b"deadline has elapsed"),
+        ("rpc", b"Error: Server {"),
+        ("difference", b"Gate 1 difference did not match"),
+        ("child", b"Error: "),
+    ) if token in data]
+    return f"crash progress {completed} driver categories {errors}"
+
+
 def logic_failures(path):
     rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|position|receipt|wire_receipt|heads|other) "
                       rb"(?:decode|admission|grant|lookup) (?:refused|timeout))\n", failure_tail(path))
@@ -712,8 +727,14 @@ class Acceptance:
             "PRIVCHAT_FAULT_PROXY_PORT": str(proxy)})
         def marker(name):
             if driver.poll() not in (0, None):
-                raise RuntimeError((d/"driver.log").read_text()[-800:])
+                raise RuntimeError(crash_progress(d))
             return (d/name).exists()
+        def wait_recovery(name, seconds):
+            try:
+                until(lambda: marker(name), seconds)
+            except TimeoutError as error:
+                report_lookup_failures(d, "crash")
+                raise TimeoutError(f"waiting for {name}, {crash_progress(d)}") from error
         if self.args.remote_projection:
             until(lambda: marker("notice-message"), 60)
             from directory_fixture import verify_privacy_session, verify_login_session, LOGIN_VERIFIED
@@ -841,19 +862,19 @@ class Acceptance:
         (d/"ready.tmp").rename(d/"server-restarted")
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
         if self.args.remote_projection:
-            until(lambda: marker("cross-gate-retry"), 60)
+            wait_recovery("cross-gate-retry", 60)
             from directory_fixture import CLAIM_VERIFIED, HEADS_VERIFIED, verify_claim_session, verify_heads_session
             verify_claim_session(planner_log, planner_offset)
             print(CLAIM_VERIFIED, flush=True)
             verify_heads_session(planner_log, planner_offset)
             print(HEADS_VERIFIED, flush=True)
             notice.release()
-            until(lambda: marker("notice-received"), 20)
+            wait_recovery("notice-received", 20)
             until(lambda: notice.completed(self.args.leader), 5)
             print("remote notice delivered by", self.args.leader, flush=True)
-        until(lambda: marker("sender-recovered"), 80)
+        wait_recovery("sender-recovered", 80)
         print("sender_s", round(time.monotonic()-start, 3), flush=True)
-        until(lambda: marker("passed"), 45)
+        wait_recovery("passed", 45)
         print("read_s", round(time.monotonic()-start, 3), flush=True)
         assert driver.wait(timeout=30) == 0
         if gate_loss:
@@ -861,10 +882,11 @@ class Acceptance:
         assert (d/"passed").read_text() == mid and self.sql(query) == result
         assert self.sql(f"SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='{tag}'") == "1"
         elapsed = time.monotonic()-start
-        if self.args.remote_projection:
-            from directory_fixture import verify_receipt_session
+        if paused:
             assert (d/"recovery-gate").read_text() == str(self.targets[1])
             assert (d/"cross-gate-retry").read_text().strip() == result
+        if self.args.remote_projection:
+            from directory_fixture import verify_receipt_session
             verify_receipt_session(planner_log, planner_offset)
             print("remote receipt session verified", flush=True)
             assert (d/"privacy-recovered").read_text() == str(subject)

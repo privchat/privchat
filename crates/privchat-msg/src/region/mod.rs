@@ -1911,7 +1911,6 @@ pub async fn run(
             let projection_peer = projection_peer.clone();
             let plan = c.dir.join("partition.toml");
             service = Some(tokio::spawn(async move {
-                let url = cfg.database_url.clone();
                 let app = loop {
                     match ChatServer::new(cfg.clone()).await {
                         Ok(app) => break app.with_msg_directory(registration),
@@ -1926,7 +1925,7 @@ pub async fn run(
                     app.mark_projection_writer(remote, terms[0]).await?;
                     (None, projection::start_remote(projects, remote.clone()).await?)
                 } else {
-                    let (pool, workers) = projection::start(projects, &url).await?;
+                    let (pool, workers) = projection::start(projects, app.projection_source()).await?;
                     (Some(pool), workers)
                 };
                 let serve = async move {

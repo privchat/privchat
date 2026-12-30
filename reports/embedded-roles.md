@@ -2579,3 +2579,41 @@ The isolated reconnect test also migrates two disposable databases on the
 same primary. It accepts a separate directory for publication and Raft,
 rejects a misrouted projector or standalone login writer, and verifies that
 the advisory lock is released after rejection.
+
+### Application and local projector reconnect checks (2026-12-31)
+
+Logic opens the application pool and checks the ordinary-mode Raft metadata
+guard before repository startup. The local projector receives an opaque
+source derived from that pool, retaining a separate connection budget of
+one per group plus one. It checks the same database identity and writer
+witness on new connections. The remote projector retains its own writer
+registration. Msg still opens an application pool and needs database access.
+
+`python3 scripts/test_logic_primary.py` exercised the new path with physical
+replication, a second writable database with a copied UUID and a different
+writer, and a replacement writer on the original database. Replacement
+connections rejected all three mismatches. Restoring routing and identity
+allowed the original pool to reconnect while its writer still held the locks.
+The test also checked disabled and configured statement timeouts.
+`bash scripts/raft-marker-recovery.sh` passed all four recovery checks.
+
+Local development binaries, SDK fixture 3bf5488 from phase3-20261230212138,
+two groups and three voters. The first embedded crash run replayed unread
+state but timed out after 80 seconds waiting for the SDK sender. Its cause
+is unresolved. A repeat verified cross-Gate message ID and PTS, one commit,
+read convergence in 19.505 seconds and equal applied prefixes [31, 15].
+The remote Logic and PostgreSQL promotion run reconciled in 20.538 seconds
+with prefixes [37, 15]. The crash harness now reports fixed progress labels
+on timeout and checks the cross-Gate receipt for both projection modes.
+
+Each local group run checked 200 messages and 1,600 receiver rows.
+Initial monolith and two-Gate P99 were 200.070 and 2,932.215 ms respectively.
+The latter exceeded the limit during a concurrent build. Repeating both
+after compilation with unchanged thresholds produced 577.777 and 232.565 ms.
+These small samples do not establish the cause of the outlier, production
+capacity or a 24-hour pass.
+
+With the same development builds, two Gates, one Msg, one Logic and two
+File workers passed ten SDK phases, including the remote administrative
+permission checks and the SDK resumable upload. The fixture verified four
+publications and three claims.

@@ -339,6 +339,11 @@ pub struct ChatServer {
 }
 
 impl ChatServer {
+    #[cfg(feature = "projection-link")]
+    pub fn projection_source(&self) -> &privchat_logic::database::ProjectionSource {
+        self.database.projection_source()
+    }
+
     #[cfg(feature="projection-link")]
     pub async fn mark_projection_writer(&self, remote:&crate::regional::RemoteProjection, term:u64)->anyhow::Result<()> {
         let guard=self._single_instance_guard.as_ref().ok_or_else(||anyhow::anyhow!("missing Msg writer session"))?;
@@ -459,7 +464,12 @@ impl ChatServer {
 
         // 🔌 初始化数据库连接（必须在其他组件之前）
         info!("🔌 初始化数据库连接...");
-        let database = Database::new_with_config(&config.database_url, &config.database)
+        let database = Database::open_application(
+            &config.database_url,
+            &config.database,
+            single_instance_guard.as_ref(),
+            crate::regional::enabled(),
+        )
             .await
             .map_err(|e| ServerError::Internal(format!("数据库连接失败: {}", e)))?;
         let database = Arc::new(database);
@@ -468,11 +478,6 @@ impl ChatServer {
         // 📦 初始化 Repository 层
         info!("📦 初始化 Repository 层...");
         let pool = Arc::new(database.pool().clone());
-        if !crate::regional::enabled() && sqlx::query_scalar::<_, bool>(
-            privchat_logic::startup::HAS_RAFT_METADATA
-        ).fetch_one(pool.as_ref()).await.map_err(crate::regional::failure)? {
-            return Err(ServerError::Internal("Raft database requires regional Msg".into()));
-        }
         let user_repository = Arc::new(UserRepository::new(pool.clone()));
         let channel_repository = Arc::new(PgChannelRepository::new(pool.clone()));
         let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));

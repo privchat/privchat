@@ -51,7 +51,6 @@ async fn owns_lock(connection: &mut PgConnection, key: i64) -> Result<bool, sqlx
 impl SingleInstanceGuard {
     /// Associate the coordinator with this exact session, without sending the
     /// database credentials or a connection handle to another process.
-    #[cfg(feature = "directory-link")]
     pub(crate) async fn mark_writer(&self, key: i64) -> anyhow::Result<()> {
         let mut session = self.connection.lock().await;
         let conn = session

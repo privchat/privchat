@@ -113,7 +113,7 @@ Both commands use the same embedded migrations and ledger. The Logic command
 reads the environment directly and exits without starting a listener.
 Apply [migration 018](migrations/README.md#database-identity-for-logic-pools)
 on the application database and any separate directory database before
-starting the upgraded Logic binary. Use the individual service credentials
+starting the upgraded monolith, Msg or Logic. Use the individual service credentials
 for normal operation.
 
 1. Follow the [split deployment guide](docs/GATE_MSG.md) and [Gate example](gate.example.toml). Set `PRIVCHAT_MSG_BIND` and `PRIVCHAT_GATE_KEYS` on Msg. Give each Gate only its own `PRIVCHAT_GATE_SECRET`. Provision multiple seeds and matching pins. Optional `discovery_dir` retains discovered addresses across restarts. Verify registration before routing traffic.
