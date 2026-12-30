@@ -296,6 +296,7 @@ use privchat_logic::proposal::{self, group_post_allowed};
 /// Order permission refusals with grants and revocations. Only authenticated
 /// group members reach this path. A stale cache refusal is retriable.
 pub(crate) async fn confirm_group_refusal(
+    view: Option<&privchat_internal::directory_agent::View>,
     pool: &sqlx::PgPool,
     channel: u64,
     sender: u64,
@@ -308,19 +309,13 @@ pub(crate) async fn confirm_group_refusal(
     .await?;
     barrier().await?;
     let (channel, sender) = (i64::try_from(channel)?, i64::try_from(sender)?);
-    let mut tx = pool.begin().await?;
-    let membership_version = proposal::refusal_version(&mut tx, channel, sender).await?;
-    ensure!(
-        !group_post_allowed(
-            &mut tx,
-            channel,
-            sender,
-            chrono::Utc::now().timestamp_millis()
-        )
-        .await?,
-        "stale group refusal"
-    );
-    tx.rollback().await?;
+    let membership_version = match view {
+        Some(view) => privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        }.confirmed_refusal(channel, sender).await?,
+        None => proposal::confirmed_refusal(pool, channel, sender).await?,
+    };
     Image::SendDenied {
         channel,
         sender,
@@ -429,7 +424,7 @@ impl PgMessageRepository {
         mark(Stage::Duplicate);
         if let Some(message) = duplicate {
             if let Some(fence) = fence {
-                fence.check_receipt(self.pool(), m.sender_id).await?;
+                fence.check_receipt(self, m.sender_id).await?;
             }
             if message.channel_id != m.channel_id || message.sender_id != m.sender_id {
                 return Err(crate::error::ServerError::Validation(

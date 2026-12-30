@@ -214,7 +214,7 @@ impl Preflight {
             user,
             &device,
             info.jwt_claims.session_version,
-            self.backend.message_repository.pool(),
+            &self.backend.message_repository,
         )
         .await?;
         Ok(Some(wire_receipt(seq, channel, receipt)))

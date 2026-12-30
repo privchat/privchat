@@ -27,6 +27,44 @@ pub async fn group_post_allowed(
     .unwrap_or(false))
 }
 
+pub async fn session_active(
+    tx: &mut Transaction<'_, Postgres>,
+    sender: i64,
+    device: uuid::Uuid,
+    version: i64,
+) -> Result<bool> {
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT session_state=0 AND session_version=$3
+            FROM privchat_devices WHERE user_id=$1 AND device_id=$2 FOR SHARE",
+    )
+    .bind(sender)
+    .bind(device)
+    .bind(version)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(active == Some(true))
+}
+
+/// Only attest a denial while the membership and policy rows are locked together.
+pub async fn confirmed_refusal(pool: &PgPool, channel: i64, sender: i64) -> Result<i64> {
+    anyhow::ensure!(channel > 0 && sender > 0, "invalid refusal subject");
+    let mut tx = pool.begin().await?;
+    let membership_version = refusal_version(&mut tx, channel, sender).await?;
+    anyhow::ensure!(
+        !group_post_allowed(
+            &mut tx,
+            channel,
+            sender,
+            chrono::Utc::now().timestamp_millis()
+        )
+        .await?,
+        "stale group refusal"
+    );
+    tx.rollback().await?;
+    anyhow::ensure!(membership_version >= 0, "invalid membership version");
+    Ok(membership_version)
+}
+
 pub async fn refusal_version(
     tx: &mut Transaction<'_, Postgres>,
     channel: i64,

@@ -202,7 +202,7 @@ pub(crate) async fn pending_retry(
     sender: u64,
     device: &str,
     version: i64,
-    pool: &sqlx::PgPool,
+    repo: &super::PgMessageRepository,
 ) -> crate::error::Result<Option<privchat_protocol::rpc::sync::ClientSubmitResponse>> {
     use crate::error::ServerError;
     use privchat_protocol::rpc::sync::{ClientSubmitResponse, ServerDecision};
@@ -227,7 +227,7 @@ pub(crate) async fn pending_retry(
         }
         return Ok(None);
     };
-    fence_receipt(sender, device, version, pool).await?;
+    fence_receipt(sender, device, version, repo).await?;
     if r.channel != req.channel_id || r.kind != req.channel_type {
         return Err(ServerError::Validation(
             "client claim belongs to another timeline".into(),
@@ -252,7 +252,7 @@ pub(crate) async fn fence_receipt(
     sender: u64,
     device: &str,
     version: i64,
-    pool: &sqlx::PgPool,
+    repo: &super::PgMessageRepository,
 ) -> crate::error::Result<()> {
     let unavailable = receipt_unavailable;
     let _guard = tokio::time::timeout(Duration::from_secs(6), super::ORDER.read())
@@ -265,7 +265,7 @@ pub(crate) async fn fence_receipt(
         .await
         .map_err(|_| unavailable())?;
     super::DeviceFence { device, version }
-        .check_receipt(pool, sender)
+        .check_receipt(repo, sender)
         .await?;
     Ok(())
 }

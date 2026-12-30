@@ -584,6 +584,28 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             operator: owner,
             until: Some(until),
         };
+        assert!(remote.confirmed_refusal(g, member).await.is_err());
+        let device = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'test')",
+        )
+        .bind(device)
+        .bind(member)
+        .execute(&pool)
+        .await?;
+        assert!(remote.receipt_session(member, 1, device).await?);
+        assert!(!remote.receipt_session(owner, 1, device).await?);
+        sqlx::query("UPDATE privchat_devices SET session_version=2 WHERE device_id=$1")
+            .bind(device)
+            .execute(&pool)
+            .await?;
+        assert!(!remote.receipt_session(member, 1, device).await?);
+        assert!(remote.receipt_session(member, 2, device).await?);
+        sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
+            .bind(device)
+            .execute(&pool)
+            .await?;
+        assert!(!remote.receipt_session(member, 2, device).await?);
         let plan = remote.plan(g, member, action).await?.unwrap();
         let command = Membership::from_moderation(g, member, action, plan)?;
         assert_eq!(remote.ordinary_until(g, member).await?, Some(0));
@@ -613,6 +635,13 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         command.persist(&mut tx).await?;
         tx.commit().await?;
         assert_eq!(remote.ordinary_until(g, member).await?, Some(until));
+        let version: i64 = sqlx::query_scalar(
+            "SELECT membership_version FROM privchat_channels WHERE channel_id=$1",
+        )
+        .bind(g)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(remote.confirmed_refusal(g, member).await?, version);
         let unmute = Action::Member {
             operator: owner,
             until: None,
@@ -635,6 +664,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         let plan = remote.plan(g, member, expire).await?.unwrap();
         let expiry = Membership::from_moderation(g, member, expire, plan)?;
         assert_eq!(remote.ordinary_until(g, member).await?, Some(1));
+        assert!(remote.confirmed_refusal(g, member).await.is_err());
         let mut tx = pool.begin().await?;
         expiry.persist(&mut tx).await?;
         tx.commit().await?;

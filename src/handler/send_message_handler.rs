@@ -330,7 +330,7 @@ impl MessageHandler for SendMessageHandler {
                     crate::regional::DeviceFence {
                         device: &sender_device_id,
                         version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
-                    }.check_receipt(repo.pool(), from_uid).await?;
+                    }.check_receipt(repo, from_uid).await?;
                 }
                 prior
             }

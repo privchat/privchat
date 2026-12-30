@@ -468,7 +468,7 @@ impl SyncService {
                     let version = version.ok_or_else(|| crate::error::ServerError::Unauthorized(
                         "Authenticated session required".into()))?;
                     crate::regional::DeviceFence { device: device_id, version }
-                        .check_receipt(self.message_repository.pool(), sender_id).await?;
+                        .check_receipt(&self.message_repository, sender_id).await?;
                     if channel != req.channel_id as i64 || kind != i16::from(req.channel_type) {
                         return Err(crate::error::ServerError::Validation(
                             "client claim belongs to another timeline".into(),

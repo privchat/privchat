@@ -946,6 +946,19 @@ Keep the ordinary lookup credential read-only. Enable
 `PRIVCHAT_REMOTE_MODERATION=plan` on registered regional Msg voters
 after deploying Logic. Set it back to `1` before removing the planner.
 
+In plan mode Logic also confirms group posting denials on the primary.
+Msg holds the channel and ordering guards across the projection barrier,
+the call and the Raft submission. Logic locks membership and policy rows,
+rechecks posting permission and returns the membership version only for
+a current denial. A stale denial, lost lease or unavailable planner results
+in a retryable policy failure. Msg does not submit a denial in that case.
+For duplicate receipts, the same planner checks the authenticated user,
+device UUID and session version under a shared row lock. A missing,
+revoked or superseded session is unauthorized. A failed RPC cannot
+authorize a retry or fall back to a local read. New sends retain the
+transactional device lock through the proposal decision in Msg.
+Upgrade Logic before Msg to support both new moderation selectors.
+
 Msg holds the existing order guard and drains earlier projections. The
 request authenticates the current Msg lease. Supported actions include
 member mute and unmute, expiry with an expected deadline, a dedicated

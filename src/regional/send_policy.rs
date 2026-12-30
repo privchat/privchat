@@ -15,8 +15,10 @@ async fn direct_allowed(
         peer,
         crate::service::assistant_direct::SOURCE,
         |privacy| {
-            Ok(crate::service::PrivacyService::settings_from_stored(peer as u64, Some(privacy))?
-                .allow_receive_message_from_non_friend)
+            Ok(
+                crate::service::PrivacyService::settings_from_stored(peer as u64, Some(privacy))?
+                    .allow_receive_message_from_non_friend,
+            )
         },
     )
     .await
@@ -149,10 +151,25 @@ impl DeviceFence<'_> {
     // barrier. A retry is a read of an existing receipt, never a new proposal.
     pub(crate) async fn check_receipt(
         &self,
-        pool: &sqlx::PgPool,
+        repo: &super::PgMessageRepository,
         sender: u64,
     ) -> crate::error::Result<()> {
-        let mut tx = pool.begin().await.map_err(failure)?;
+        if let Some(view) = repo.receipt_view.get() {
+            let denied =
+                || crate::error::ServerError::Unauthorized("Device session changed".into());
+            let device = crate::auth::parse_device_id(self.device).map_err(|_| denied())?;
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            return remote
+                .receipt_session(sender as i64, self.version, device)
+                .await
+                .map_err(failure)?
+                .then_some(())
+                .ok_or_else(denied);
+        }
+        let mut tx = repo.pool().begin().await.map_err(failure)?;
         self.check(&mut tx, sender).await?;
         tx.rollback().await.map_err(failure)
     }
@@ -166,17 +183,10 @@ impl DeviceFence<'_> {
         let device = crate::auth::parse_device_id(self.device).map_err(|_| denied())?;
         // Hold the row until the proposal receipt. A concurrent kick/version bump
         // either precedes this read or waits until the submission is decided.
-        let active: Option<bool> = sqlx::query_scalar(
-            "SELECT session_state=0 AND session_version=$3
-            FROM privchat_devices WHERE user_id=$1 AND device_id=$2 FOR SHARE",
-        )
-        .bind(sender as i64)
-        .bind(device)
-        .bind(self.version)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(failure)?;
-        if active != Some(true) {
+        if !privchat_logic::proposal::session_active(tx, sender as i64, device, self.version)
+            .await
+            .map_err(failure)?
+        {
             return Err(denied());
         }
         Ok(())

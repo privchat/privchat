@@ -314,7 +314,7 @@ async fn handle_submit_rpc(
     };
     if let Some(version) = version {
         if let Some(receipt) = crate::regional::submit_view::pending_retry(
-            &request, sender_id, &device_id, version, services.message_repository.pool(),
+            &request, sender_id, &device_id, version, &services.message_repository,
         ).await.map_err(RpcError::from)? {
             return serde_json::to_value(receipt)
                 .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)));

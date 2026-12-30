@@ -4,6 +4,8 @@ use crate::moderation::{Action, Audience, Moderation, Predecessor, Target};
 pub const HEADER: &[u8] = b"PC/logic/moderation/1";
 pub const MAX_CHANGE: usize = 64 * 1024;
 pub enum Query<'a> {
+    Device(i64, i64, Uuid),
+    Refusal(i64, i64),
     Until(i64, i64),
     Plan(i64, i64, Action),
     Membership(i64, i64, &'a [u8]),
@@ -15,6 +17,12 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Device(sender, version, device) => {
+                b.put_u8(7);
+                b.put_i64(sender);
+                b.put_i64(version);
+                b.extend_from_slice(device.as_bytes());
+            }
             Self::Approval(data) => {
                 ensure!(
                     (1..=MAX_CHANGE).contains(&data.len()),
@@ -73,8 +81,12 @@ impl<'a> Query<'a> {
                     }
                 }
             }
-            Self::Until(channel, sender) => {
-                b.put_u8(1);
+            Self::Until(channel, sender) | Self::Refusal(channel, sender) => {
+                b.put_u8(if matches!(self, Self::Until(..)) {
+                    1
+                } else {
+                    6
+                });
                 b.put_i64(channel);
                 b.put_i64(sender);
             }
@@ -108,6 +120,8 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                7 if b > 0 && r.0.len() == 16 => Self::Device(a, b, r.id()?),
+                6 if b > 0 && r.0.is_empty() => Self::Refusal(a, b),
                 1 if b > 0 && r.0.is_empty() => Self::Until(a, b),
                 2 if b != 0 => {
                     let legacy = r.flag()?;
@@ -189,6 +203,29 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn receipt_session(&self, sender: i64, version: i64, device: Uuid) -> Result<bool> {
+        let reply = self
+            .view
+            .moderation_call(Query::Device(sender, version, device), self.trace)
+            .await?;
+        match reply.as_ref() {
+            [1, 0] => Ok(false),
+            [1, 1] => Ok(true),
+            _ => bail!("device check unavailable"),
+        }
+    }
+    pub async fn confirmed_refusal(&self, channel: i64, sender: i64) -> Result<i64> {
+        let reply = self
+            .view
+            .moderation_call(Query::Refusal(channel, sender), self.trace)
+            .await?;
+        let [1, bytes @ ..] = reply.as_ref() else {
+            bail!("refusal unavailable")
+        };
+        let version = i64::from_be_bytes(bytes.try_into()?);
+        ensure!(version >= 0, "invalid membership version");
+        Ok(version)
+    }
     pub async fn approval(&self, data: &[u8]) -> Result<Bytes> {
         self.view
             .moderation_call(Query::Approval(data), self.trace)
@@ -291,6 +328,19 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::Claim(1, "d", 0, true).encode(t).is_err());
     assert!(Query::Claim(1, &"x".repeat(87), 1, true).encode(t).is_err());
     assert!(Query::Until(0, 2).encode(t).is_err());
+    assert!(Query::Refusal(1, 0).encode(t).is_err());
+    let device = Uuid::new_v4();
+    let mut wire = Query::Device(1, 2, device).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&wire)?.1, Query::Device(1,2,id) if id == device));
+    assert!(Query::Device(1, 2, Uuid::nil()).encode(t).is_err());
+    assert!(Query::decode(&wire[..wire.len() - 1]).is_err());
+    wire.push(0);
+    assert!(Query::decode(&wire).is_err());
+    let mut refusal = Query::Refusal(1, 2).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&refusal)?.1, Query::Refusal(1, 2)));
+    assert!(Query::decode(&refusal[..refusal.len() - 1]).is_err());
+    refusal.push(0);
+    assert!(Query::decode(&refusal).is_err());
     let mut b = Query::Until(1, 2).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&b)?.1, Query::Until(1, 2)));
     b.push(0);

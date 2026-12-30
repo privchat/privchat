@@ -98,6 +98,27 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Device(sender, version, device) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                let mut tx = pool.begin().await?;
+                let active =
+                    crate::proposal::session_active(&mut tx, sender, device, version).await?;
+                tx.rollback().await?;
+                vec![1, u8::from(active)]
+            }
+            Query::Refusal(channel, sender) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                let version = crate::proposal::confirmed_refusal(pool, channel, sender).await?;
+                let mut reply = vec![1];
+                reply.extend_from_slice(&version.to_be_bytes());
+                reply
+            }
             Query::Approval(data) => {
                 ensure!(self.planner.is_some(), "approval disabled");
                 crate::approval::serve(&self.pool, data).await?

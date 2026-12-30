@@ -96,6 +96,7 @@ pub trait MessageRepository: Send + Sync {
 /// 消息仓库 (PostgreSQL 实现)
 #[derive(Clone)]
 pub struct PgMessageRepository {
+    pub(crate) receipt_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pool: Arc<PgPool>,
     pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
 }
@@ -163,7 +164,7 @@ const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
 impl PgMessageRepository {
     /// 创建新的消息仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool, waiting: Default::default() }
+        Self { pool, receipt_view: Default::default(), waiting: Default::default() }
     }
 
     /// 获取数据库连接池（用于管理 API）
