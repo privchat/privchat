@@ -205,12 +205,13 @@ class ProjectionEvidence(unittest.TestCase):
             friend = read.replace(b"channel entity", b"friendship")
             detail = read.replace(b"channel entity page", b"account detail")
             search = read.replace(b"channel entity page", b"account search")
+            policy = read.replace(b"channel entity page", b"relationship policy")
             block = read.replace(b"SELECT /* channel entity page", b"INSERT /* relationship block")
             unblock = read.replace(b"SELECT /* channel entity page", b"DELETE /* relationship unblock")
-            valid = read * 2 + profile * 3 + friend + detail * 2 + search * 2 + block + unblock
+            valid = read * 2 + profile * 3 + friend + detail * 2 + search * 2 + block + unblock + policy * 2
             log.write_bytes(read + valid)
             verify_channel_sync_session(log, len(read))
-            for record in (read, profile, friend, detail, search, block, unblock):
+            for record in (read, profile, friend, detail, search, block, unblock, policy):
                 for bad in (valid.replace(record, b"", 1),
                             valid + record.replace(b"logic-planner", b"msg")):
                     log.write_bytes(bad)

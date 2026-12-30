@@ -168,6 +168,13 @@ async fn main() -> Result<()> {
             let reply: RpcResponse = decode_message(&raw)?;
             ensure!(reply.code != 0, "search bypassed revoked friendship read");
             let rpc = RpcRequest {
+                route: routes::blacklist::CHECK.into(),
+                body: serde_json::to_vec(&serde_json::json!({"user_id":account.user_id,"target_user_id":target_user_id}))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(reply.code != 0 && reply.code != 10100, "policy bypassed revoked Logic read");
+            let rpc = RpcRequest {
                 route: routes::blacklist::ADD.into(),
                 body: serde_json::to_vec(&serde_json::json!({"user_id":account.user_id,"blocked_user_id":target_user_id}))?,
             };
@@ -326,6 +333,11 @@ async fn main() -> Result<()> {
                 call(route, serde_json::json!({"user_id":account.user_id,"blocked_user_id":target_user_id})).await? == true,
                 "{route} refused"
             );
+            let checked = call(
+                routes::blacklist::CHECK,
+                serde_json::json!({"user_id":account.user_id,"target_user_id":target_user_id}),
+            ).await?;
+            ensure!(checked["blocked"] == (route == routes::blacklist::ADD), "stale block policy");
         }
         println!("preferences {} {}", account.user_id, channel);
         return Ok(());

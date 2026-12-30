@@ -3072,3 +3072,21 @@ These checks cover selected paths with a frozen Gate and SDK. The
 remaining six commands have database replay coverage here, without
 individual end-to-end failover evidence. This run does not establish
 24-hour stability or complete migration of Msg database access.
+
+### Direct-message relationship policy
+
+Build phase3-20261231065422 combined directional blocks, active and
+removed friendships, and incoming requests in one statement. The
+authorization suite ran 15 PostgreSQL tests, including both block
+directions and a blocked friend. Across the selected suites 77 Rust
+and 87 Python tests passed. The probes read the policy immediately
+after both block and unblock, checked the SQL session for each mode
+and required denial after the standalone read grant was removed.
+
+Two Gates, one Msg, one Logic and two File processes passed ten SDK
+phases. In the two-group failure fixture the lost receipt retry produced
+one commit, reads reconciled after 26.749 seconds and all voters agreed
+through [52, 17]. A local 60-second development smoke with frozen Gate
+and SDK fixtures verified 200 messages, P99 398.201 ms and maximum
+472.688 ms. This smoke gives no comparative throughput or 24-hour
+stability result. Profile, list and privacy reads have separate paths.

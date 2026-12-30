@@ -439,6 +439,11 @@ impl ModerationService {
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::Preference(channel, user, op)).await?
             }
+            Query::PairPolicy(a, b, regional) => {
+                let pool = if regional { &self.planner } else { &self.channels };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
+                crate::relationship::policy::load(pool, a, b).await?.encode(a, b)
+            }
             Query::Relationship(data, true) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("relationship planner disabled"))?;
                 crate::relationship::command::plan(pool, data).await?

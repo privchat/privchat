@@ -12,6 +12,31 @@ use storage::command::{self, Action, Command, Outcome};
 pub(crate) struct Writer(pub(crate) std::sync::Arc<std::sync::OnceLock<(View, bool)>>);
 
 impl Writer {
+    // The caller retains the existing regional read/submit barrier. Reentering
+    // the ordering lock here would deadlock a submit against a queued writer.
+    pub(crate) async fn policy(
+        &self,
+        pool: &PgPool,
+        a: u64,
+        b: u64,
+    ) -> ServiceResult<storage::policy::Policy> {
+        let a = i64::try_from(a).map_err(failure)?;
+        let b = i64::try_from(b).map_err(failure)?;
+        let Some((view, regional)) = self.0.get() else {
+            return storage::policy::load(pool, a, b).await.map_err(failure);
+        };
+        let link = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        let grant = view.projection_grant().map_err(failure)?;
+        let data = link.pair_policy(a, b, *regional).await.map_err(failure)?;
+        if !view.locally_ready() || view.projection_grant().ok() != Some(grant) {
+            return Err(failure("relationship read lease changed"));
+        }
+        storage::policy::Policy::decode(&data, a, b).map_err(failure)
+    }
+
     pub(crate) async fn change(
         &self,
         pool: &PgPool,

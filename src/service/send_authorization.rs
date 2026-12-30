@@ -257,58 +257,21 @@ async fn evaluate_send_policy(
                 false
             };
 
-            // 🔴 黑名单**先于**好友判定（BLACKLIST_SPEC §5）。
-            //
-            // 原实现是「好友直接放行，跳过拉黑与隐私」。但拉黑并不解除好友关系，
-            // 于是「仍是好友、已被拉黑」的人照样能发消息——正是拉黑要挡住的那件事。
-            // 我抽取策略时原样保留了这个顺序，等于把 bug 一起搬了过来。
-            //
-            // 查询失败不能当成「没拉黑」：`.unwrap_or((false, false))` 会让数据库
-            // 抖动变成一次放行。限制性策略判定不出来时按拒绝处理。
-            let (sender_blocks_peer, peer_blocks_sender) = deps
-                .blacklist_service
-                .check_mutual_block(sender_id, peer_id)
-                .await
-                .map_err(|e| {
-                    tracing::error!("查询 {sender_id}↔{peer_id} 拉黑关系失败: {e}");
-                    SendRefusal::PolicyUnavailable
-                })?;
-            if peer_blocks_sender {
+            // 双向黑名单、好友和删除状态共享一个快照。拉黑优先于好友和助理豁免。
+            let pair = deps.blacklist_service.policy(sender_id, peer_id).await.map_err(|e| {
+                tracing::error!("查询 {sender_id}↔{peer_id} 关系失败: {e}");
+                SendRefusal::PolicyUnavailable
+            })?;
+            if pair.incoming {
                 return Err(SendRefusal::BlockedByPeer);
             }
-            if sender_blocks_peer {
+            if pair.outgoing {
                 return Err(SendRefusal::PeerInMyBlacklist);
             }
-
-            if assistant_pair {
+            if assistant_pair || pair.friends {
                 return Ok(());
             }
-
-            // 好友之间不再看「仅接收好友消息」——那条设置本来就是给非好友用的。
-            //
-            // 用 `try_is_friend` 而不是 `is_friend`：后者把查询失败吞成 false，
-            // 于是好友会被当成陌生人去过隐私闸门，得到一个莫名其妙的拒绝。
-            let are_friends = deps
-                .friend_service
-                .try_is_friend(sender_id, peer_id)
-                .await
-                .map_err(|e| {
-                    tracing::error!("查询 {sender_id}↔{peer_id} 好友关系失败: {e}");
-                    SendRefusal::PolicyUnavailable
-                })?;
-            if are_friends {
-                return Ok(());
-            }
-
-            let friendship_removed = deps
-                .friend_service
-                .try_friendship_removed(sender_id, peer_id)
-                .await
-                .map_err(|e| {
-                    tracing::error!("查询 {sender_id}↔{peer_id} 好友删除记录失败: {e}");
-                    SendRefusal::PolicyUnavailable
-                })?;
-            if friendship_removed {
+            if pair.removed {
                 return Err(SendRefusal::FriendshipRemoved);
             }
 

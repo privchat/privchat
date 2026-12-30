@@ -33,6 +33,8 @@
 
 好友申请、通过、拒绝、撤回、备注、删除和黑名单增删共用 Logic 的双人关系命令。远程单 Msg 通过内部操作 40 使用当前写入租约直接提交事务。区域 Raft 通过操作 39 请求 Logic 生成变更，预演事务回滚后由 Msg 校验命令、模式、关系方向和状态，再提交 Raft 并等待投影。相同状态的重复投影不再递增版本。远程写入失败禁止回退到 Msg 直写。内嵌单 Msg 的双人锁等待上限为三秒，远程写入和区域预演使用 200 毫秒锁等待预算。
 
+内部操作 41 查询双人关系。请求按调用者、对端顺序携带两个正整数用户 ID 和部署模式。Logic 校验 Msg 租约，单 Msg 使用渠道写入连接，区域 Raft 使用规划连接。单条 PostgreSQL 查询同时读取主动拉黑、被拉黑、好友、删除记录和对端待处理申请。响应依次回显两个大端 64 位 ID，最后一个字节的低五位按上述顺序表示结果，高三位必须为零。Msg 拒绝方向不符、长度异常和租约已变化的响应。私聊发送先检查对端拉黑，再检查本人拉黑，然后判断助理、好友、删除记录和陌生人隐私限制。查询失败返回策略不可用，禁止降级到本地查询。此操作合并关系判定，不覆盖用户类型或隐私配置查询。
+
 ```sql
 GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
 GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;

@@ -2,6 +2,7 @@
 //! Execute existing business SQL speculatively, freezing trigger-generated versions.
 mod assistant;
 pub mod command;
+pub mod policy;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};

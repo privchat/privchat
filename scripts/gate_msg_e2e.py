@@ -2347,6 +2347,9 @@ with ExitStack() as stack:
             details = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account detail \*/", queries)
             assert len(details) >= 2 and set(details) == {b"logic-channels"}
             searches = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account search \*/", queries)
+            policies = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship policy \*/", queries)
+            if len(policies) < 2 or set(policies) != {b"logic-channels"}:
+                raise ValueError("unexpected relationship policy reader or missing checks")
             for operation in (rb"INSERT /\* relationship block \*/", rb"DELETE /\* relationship unblock \*/"):
                 writers = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: " + operation, queries)
                 if set(writers) != {b"logic-channels"}:

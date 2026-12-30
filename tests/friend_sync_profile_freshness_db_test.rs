@@ -364,7 +364,7 @@ async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
         (b, a, Block(Some("test".into()))),
         (b, a, Unblock),
     ] {
-        let q = Command::new(actor as u64, peer as u64, action)?;
+        let q = Command::new(actor as u64, peer as u64, action.clone())?;
         let mut tx = pool.begin().await?;
         let before = State::load(&mut tx, pair).await?;
         tx.rollback().await?;
@@ -380,6 +380,21 @@ async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
         image.persist(&mut tx).await?;
         assert_eq!(State::load(&mut tx, pair).await?, after);
         tx.commit().await?;
+        use privchat_logic::relationship::policy::load;
+        let forward = load(&pool, actor, peer).await?;
+        let reverse = load(&pool, peer, actor).await?;
+        assert_eq!(forward.friends, reverse.friends);
+        assert_eq!(forward.removed, reverse.removed);
+        assert_eq!(forward.incoming, reverse.outgoing);
+        assert_eq!(forward.outgoing, reverse.incoming);
+        match action {
+            Apply { .. } => assert!(!forward.pending_in && reverse.pending_in),
+            Reject | Recall => assert!(!forward.pending_in && !reverse.pending_in),
+            Accept | Alias(_) => assert!(forward.friends && !forward.removed),
+            Remove => assert!(!forward.friends && forward.removed),
+            Block(_) => assert!(forward.outgoing && !forward.incoming && forward.removed),
+            Unblock => assert!(!forward.outgoing && !forward.incoming && forward.removed),
+        }
     }
     let q = Command::new(a as u64, b as u64, apply)?;
     assert!(matches!(execute(&pool, &q, false).await?, (Outcome::Applied(_), None)));

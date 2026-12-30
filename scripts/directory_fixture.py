@@ -319,6 +319,9 @@ def verify_channel_sync_session(log, offset):
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* friendship page \*/", queries)
         profiles = re.findall(
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)
+    policies = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship policy \*/", queries)
+    if len(policies) < 2 or set(policies) != {b"logic-planner"}:
+        raise ValueError("unexpected relationship policy reader or missing checks")
     for operation in (rb"INSERT /\* relationship block \*/", rb"DELETE /\* relationship unblock \*/"):
         writers = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: " + operation, queries)
         if set(writers) != {b"logic-planner"}:

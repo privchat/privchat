@@ -172,31 +172,10 @@ impl FriendService {
 
     /// 检查接受好友申请的状态
     pub async fn check_accept_state(&self, user_id: u64, from_user_id: u64) -> FriendAcceptState {
-        if self.is_friend(user_id, from_user_id).await {
-            return FriendAcceptState::AlreadyFriends;
-        }
-
-        let has_pending = sqlx::query_scalar::<_, i64>(
-            r#"
-            SELECT 1
-            FROM privchat_friendships
-            WHERE user_id = $1
-              AND friend_id = $2
-              AND status = 0
-            LIMIT 1
-            "#,
-        )
-        .bind(from_user_id as i64)
-        .bind(user_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map(|v| v.is_some())
-        .unwrap_or(false);
-
-        if has_pending {
-            FriendAcceptState::Pending
-        } else {
-            FriendAcceptState::Expired
+        match self.writer.policy(&self.pool, user_id, from_user_id).await {
+            Ok(pair) if pair.friends => FriendAcceptState::AlreadyFriends,
+            Ok(pair) if pair.pending_in => FriendAcceptState::Pending,
+            _ => FriendAcceptState::Expired,
         }
     }
 
@@ -254,47 +233,13 @@ impl FriendService {
 
     /// 检查是否是好友（保留数据库错误）
     pub async fn try_is_friend(&self, user_id: u64, friend_id: u64) -> Result<bool> {
-        sqlx::query_scalar::<_, i32>(
-            r#"
-            SELECT 1
-            FROM privchat_friendships
-            WHERE status = 1
-              AND (
-                  (user_id = $1 AND friend_id = $2)
-               OR (user_id = $2 AND friend_id = $1)
-              )
-            LIMIT 1
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(friend_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map(|v| v.is_some())
-        .map_err(|e| ServerError::Database(format!("Failed to check friendship: {}", e)))
+        Ok(self.writer.policy(&self.pool, user_id, friend_id).await?.friends)
     }
 
     /// 两人是否曾是好友、而关系已被删除（`remove_friend` 把双向记录都置为 2）。
     /// 保留数据库错误：吞成 false 会让被删的人重新能发消息。
     pub async fn try_friendship_removed(&self, user_id: u64, friend_id: u64) -> Result<bool> {
-        sqlx::query_scalar::<_, i32>(
-            r#"
-            SELECT 1
-            FROM privchat_friendships
-            WHERE status = 2
-              AND (
-                  (user_id = $1 AND friend_id = $2)
-               OR (user_id = $2 AND friend_id = $1)
-              )
-            LIMIT 1
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(friend_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map(|v| v.is_some())
-        .map_err(|e| ServerError::Database(format!("Failed to check removed friendship: {}", e)))
+        Ok(self.writer.policy(&self.pool, user_id, friend_id).await?.removed)
     }
 
     /// 获取与某用户的好友关系（用于列表返回 source_type/source_id）

@@ -52,6 +52,7 @@ pub enum Query<'a> {
     LoginHistory(&'a [u8]),
     LoginClaim,
     SystemSender(&'a [u8]),
+    PairPolicy(i64, i64, bool),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -139,6 +140,12 @@ impl<'a> Query<'a> {
                     b.put_i64(v);
                 }
                 b.put_u8(q.limit);
+            }
+            Self::PairPolicy(a, peer, regional) => {
+                b.put_u8(41);
+                b.put_i64(a);
+                b.put_i64(peer);
+                b.put_u8(regional as u8);
             }
             Self::Relationship(data, plan) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid relationship command");
@@ -385,6 +392,12 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 41 {
+            let b = r.number()?;
+            let mode = r.byte()?;
+            ensure!(a > 0 && b > 0 && mode <= 1 && r.0.is_empty(), "invalid pair policy request");
+            return Ok((token, Self::PairPolicy(a, b, mode == 1)));
+        }
         if kind == 38 {
             ensure!(a > 0 && (1..=1024).contains(&r.0.len()) && !r.0.contains(&0), "invalid account search");
             let query = std::str::from_utf8(r.0)?;
@@ -761,6 +774,9 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::Detail(q), self.trace)
             .await
+    }
+    pub async fn pair_policy(&self, a: i64, b: i64, regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::PairPolicy(a, b, regional), self.trace).await
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
@@ -1143,6 +1159,14 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         let wire = Query::Relationship(b"pair", plan).encode(t)?;
         assert!(matches!(Query::decode(&wire)?.1, Query::Relationship(b"pair", mode) if mode == plan));
         assert!(Query::Relationship(&[], plan).encode(t).is_err());
+    }
+    for regional in [true, false] {
+        let wire = Query::PairPolicy(1, 2, regional).encode(t)?;
+        assert!(matches!(Query::decode(&wire)?.1, Query::PairPolicy(1, 2, mode) if mode == regional));
+        let mut bad = wire.to_vec();
+        *bad.last_mut().unwrap() = 2;
+        assert!(Query::decode(&bad).is_err());
+        assert!(Query::PairPolicy(0, 2, regional).encode(t).is_err());
     }
     let search = Query::AccountSearch(1, "Alice").encode(t)?;
     assert!(matches!(Query::decode(&search)?.1, Query::AccountSearch(1, "Alice")));
