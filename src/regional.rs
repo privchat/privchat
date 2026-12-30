@@ -8,6 +8,7 @@ pub(crate) mod device;
 pub(crate) mod delivery;
 pub mod direct;
 pub mod ingress;
+pub mod order_wait;
 pub use privchat_internal::ingress_peer;
 pub(crate) mod login;
 pub(crate) mod membership;
@@ -233,20 +234,27 @@ async fn message_order<'a>(
     // Different channels may acquire overlapping client namespaces.
     keys.sort_unstable();
     keys.dedup();
+    let mut waiting = "shared";
     let guards = tokio::time::timeout(std::time::Duration::from_secs(6), async {
-        let shared = ORDER.read().await;
+        let shared = order_wait::SHARED.measure(ORDER.read()).await;
         mark(Stage::SharedLock);
-        let channel = id_lock(&CHANNELS, channel_id).lock().await;
+        waiting = "channel";
+        let channel = order_wait::CHANNEL.measure(id_lock(&CHANNELS, channel_id).lock()).await;
         mark(Stage::ChannelLock);
-        let mut namespaces = Vec::with_capacity(keys.len());
-        for slot in keys {
-            namespaces.push(CLAIMS[slot].lock().await);
-        }
+        waiting = "claims";
+        let namespaces = order_wait::CLAIM.measure(async {
+            let mut guards = Vec::with_capacity(keys.len());
+            for slot in keys {
+                guards.push(CLAIMS[slot].lock().await);
+            }
+            guards
+        }).await;
         (shared, channel, namespaces)
     })
-    .await?;
+    .await.inspect_err(|_| order_wait::report(waiting))?;
     mark(Stage::ClaimLocks);
-    let prefix = submit_view::check(scope).await?;
+    let prefix = order_wait::BARRIER.check(submit_view::check(scope)).await
+        .inspect_err(|_| order_wait::report("barrier"))?;
     mark(Stage::Barrier);
     Ok((guards, prefix))
 }

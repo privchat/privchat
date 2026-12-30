@@ -666,9 +666,19 @@ impl Client {
         let mut retry = false;
         loop {
             let (tx, rx) = oneshot::channel();
-            self.calls
-                .try_send((group, Call::Read(tx)))
-                .map_err(|_| anyhow::anyhow!("read queue unavailable"))?;
+            if let Err(error) = self.calls.try_send((group, Call::Read(tx))) {
+                // Full admission is not a reason to invalidate a quorum round
+                // already admitted for this read. Never queue another attempt
+                // under pressure, and fail closed if the authority stopped.
+                if let (mpsc::error::TrySendError::Full(_), Some(old)) = (error, previous.take()) {
+                    if let Ok(Ok(position)) = timeout(Duration::from_millis(300), old).await {
+                        self.waits[group].late_reads.fetch_add(
+                            1, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(position);
+                    }
+                }
+                anyhow::bail!("read queue unavailable");
+            }
             if retry {
                 self.waits[group]
                     .retries
@@ -682,25 +692,37 @@ impl Client {
             // quorum confirmation. Bound overlap to one prior window and
             // prefer the newer response when both are already available.
             let mut current = rx;
+            let mut refused = false;
             let read = async {
-                if let Some(old) = previous.take() {
-                    tokio::select! {
+                if let Some(mut old) = previous.take() {
+                    // A refused retry does not cancel the prior quorum round.
+                    // Keep its receiver alive only until this window expires.
+                    let late = tokio::select! {
                         biased;
-                        result = &mut current => return result,
-                        result = old => {
-                            if result.is_ok() {
-                                self.waits[group].late_reads.fetch_add(
-                                    1, std::sync::atomic::Ordering::Relaxed);
-                                return result;
+                        result = &mut current => match result {
+                            Ok(position) => return Ok(position),
+                            Err(_) => {
+                                refused = true;
+                                old.await
                             }
+                        },
+                        result = &mut old => match result {
+                            Ok(position) => Ok(position),
+                            Err(_) => return (&mut current).await,
                         }
+                    };
+                    if late.is_ok() {
+                        self.waits[group].late_reads.fetch_add(
+                            1, std::sync::atomic::Ordering::Relaxed);
                     }
+                    return late;
                 }
                 (&mut current).await
             };
             match timeout(Duration::from_millis(300), read).await {
                 Ok(Ok(index)) => return Ok(index),
                 Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(_) if refused => (),
                 Err(_) => previous = Some(current),
             }
             retry = true;
@@ -4243,6 +4265,47 @@ async fn shard_read_accepts_only_one_previous_quorum_window() -> Result<()> {
         tokio::task::yield_now().await;
         second.send(position).unwrap();
     });
+    assert_eq!(confirmed?, position);
+    assert!(queue.try_recv().is_err());
+
+    // A dropped newer attempt must not discard a valid confirmation,
+    // even when both channels become ready on the same scheduler turn.
+    let (confirmed, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(client.read_group(1), async {
+            let first = next(queue.recv().await);
+            let second = next(queue.recv().await);
+            drop(second);
+            first.send(position).unwrap();
+        })
+    }).await?;
+    assert_eq!(confirmed?, position);
+    assert_eq!(waits.late_reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(queue.try_recv().is_err());
+
+    // A retry refused while the previous attempt hangs must not be
+    // polled again after its receiver has already returned an error.
+    let (confirmed, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(client.read_group(1), async {
+            let first = next(queue.recv().await);
+            drop(next(queue.recv().await));
+            let third = next(queue.recv().await);
+            assert!(first.is_closed());
+            third.send(position).unwrap();
+        })
+    }).await?;
+    assert_eq!(confirmed?, position);
+
+    // Hold all queue permits just as the next window opens. Only a
+    // previously admitted read may finish, never a fresh one.
+    let (confirmed, ()) = timeout(Duration::from_secs(2), async {
+        tokio::join!(client.read_group(1), async {
+            let first = next(queue.recv().await);
+            let _full = client.calls.reserve_many(8).await.unwrap();
+            assert!(client.read_group(1).await.is_err());
+            tokio::time::sleep(Duration::from_millis(360)).await;
+            first.send(position).unwrap();
+        })
+    }).await?;
     assert_eq!(confirmed?, position);
     assert!(queue.try_recv().is_err());
 

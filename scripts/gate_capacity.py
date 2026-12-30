@@ -27,6 +27,25 @@ def report_line(*parts, flush=True):
         print(*parts, flush=flush)
 
 
+def order_failures(path):
+    # Only retain fixed stage counts. Ignore partial records on both edges.
+    counts = {}
+    try:
+        with path.open("rb") as log:
+            start = max(0, log.seek(0, os.SEEK_END) - 1024 * 1024)
+            log.seek(start)
+            if start:
+                log.readline(1024 * 1024)
+            for line in log.read(1024 * 1024).splitlines(keepends=True):
+                match = re.fullmatch(rb"regional_order_failure (shared|channel|claims|barrier)\n", line)
+                if match:
+                    stage = match[1].decode("ascii")
+                    counts[stage] = counts.get(stage, 0) + 1
+    except OSError:
+        return None
+    return counts
+
+
 def pair_admission_error(groups):
     total = 0
     for group, row in groups.items():
@@ -154,6 +173,10 @@ class Capacity:
             key,labels,value=match.groups()
             if key=="sample_timestamp_seconds":
                 sample["sample_age_s"]=round(time.time()-int(value),2)
+            elif key.startswith("order_wait_"):
+                stage = re.fullmatch(r"order_wait_(shared|channel|claims|barrier)_(active|cancelled_total|errors_total|max_microseconds)", key)
+                if stage:
+                    sample.setdefault("order_wait", {}).setdefault(stage[1], {})[stage[2]] = int(value)
             elif key=="transport_refusals_total":
                 direction=re.search(r'direction="(send|receive)"',labels)
                 group=re.search(r'group="(\d+)"',labels)
@@ -410,7 +433,9 @@ class Capacity:
                 with (self.tmp/name).open("rb") as log:
                     registrations=sum(b"registered at" in line for line in log)
                 report_line("gate",i,"registrations",registrations,"drain",self.stats(name),flush=True)
-            if self.raft: report_line("raft",self.raft_sample(),flush=True)
+            if self.raft:
+                report_line("order failures in coordinator log tail", order_failures(self.tmp/self.leader_log))
+                report_line("raft", self.raft_sample(), flush=True)
             raise
         finally:
             self.close()

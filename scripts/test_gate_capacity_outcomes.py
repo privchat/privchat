@@ -9,11 +9,21 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from gate_capacity import Capacity, pair_admission_error, report_line
+from gate_capacity import Capacity, order_failures, pair_admission_error, report_line
 from gate_msg_acceptance import burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_order_failure_tail_excludes_payloads_and_partial_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"raft-2.log"
+            self.assertIsNone(order_failures(path))
+            path.write_bytes(b"regional_order_failure shared\n" + b"x"*1048576 +
+                b"\nregional_order_failure claims\nregional_order_failure claims\n"
+                b"regional_order_failure barrier\nregional_order_failure channel secret\n"
+                b"regional_order_failure shared")
+            self.assertEqual(order_failures(path), {"claims": 2, "barrier": 1})
+
     def test_interrupt_failure_keeps_only_bounded_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Mock(tmp=Path(directory))
@@ -402,6 +412,9 @@ class CapacityOutcomes(unittest.TestCase):
             metrics.mkdir()
             self.assertEqual(Acceptance.wait_samples(fixture), {})
             (metrics / "privchat_raft.fixture.local.2.prom").write_text(
+                'privchat_raft_order_wait_channel_cancelled_total{node="2"} 3\n'
+                'privchat_raft_order_wait_barrier_errors_total{node="2"} 1\n'
+                'privchat_raft_order_wait_claims_max_microseconds{node="2"} 42\n'
                 'privchat_raft_read_index_late_confirmations_total{node="2",group="1"} 2\n'
                 'privchat_raft_read_index_retries_total{node="2",group="1"} 4\n'
                 'privchat_raft_proposal_regular_slow_total{node="2",group="1"} 2\n'
@@ -428,6 +441,10 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(snapshot["journal_voters"], {
                 "5": {"1": {"full_slow_total": 17}},
                 "3": {"0": {"full_slow_total": 9}, "1": {"apply_max_microseconds": 123456}}
+            })
+            self.assertEqual(snapshot["order_wait"], {
+                "channel": {"cancelled_total": 3}, "barrier": {"errors_total": 1},
+                "claims": {"max_microseconds": 42},
             })
             groups = snapshot["groups"]
             self.assertEqual(groups["1"]["read_index_retries_total"], 4)

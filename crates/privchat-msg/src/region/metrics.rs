@@ -314,6 +314,9 @@ impl Snapshot {
             .as_secs();
         let mut body = format!("privchat_raft_sample_timestamp_seconds{{{labels}}} {timestamp}\n");
         scheduling.publish(&labels, &mut body);
+        regional::order_wait::publish(|stage, key, value| {
+            writeln!(body, "privchat_raft_order_wait_{stage}_{key}{{{labels}}} {value}").unwrap();
+        });
         for (key, value) in regional::ingress::route_wait_metrics() {
             writeln!(body, "privchat_raft_route_wait_{key}{{{labels}}} {value}").unwrap();
         }

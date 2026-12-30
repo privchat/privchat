@@ -601,6 +601,7 @@ with ExitStack() as stack:
                      "PRIVCHAT_RAFT_CONFIG":str(path), "PRIVCHAT_RAFT_KEYS":json.dumps(credentials),
                      **({"PRIVCHAT_RAFT_CHANNEL_BATCH":"1"} if os.getenv("PRIVCHAT_RAFT_CHANNEL_BATCH")=="1" else {}),
                      **({"PRIVCHAT_BURST_TRACE_NONCE":args.burst_trace_nonce} if args.burst_trace_nonce else {}),
+                     **({"PRIVCHAT_ORDER_FAILURE_TRACE":"1"} if args.capacity else {}),
                      **({"PRIVCHAT_SUBMIT_TIMING":"1"} if args.acceptance in ("burst","migrate") or args.capacity=="group" else {}),
                      **({"PRIVCHAT_RAFT_METRICS_DIR":str(tmp/"metrics")} if sample_raft else {}),
                      "PRIVCHAT_RAFT_BOOTSTRAP":str(int(initial))})
