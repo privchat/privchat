@@ -65,6 +65,7 @@ pub fn private_key(path: &std::path::Path) -> Result<String> {
 }
 
 struct State {
+    renewed_at: Option<SocketAddr>,
     grant: Option<Token>,
     deadline: Instant,
     epoch: Uuid,
@@ -160,6 +161,7 @@ impl View {
     fn revoke(&self) {
         let mut state = self.state.write().unwrap();
         state.grant = None;
+        state.renewed_at = None;
         state.deadline = Instant::now();
         state.endpoints = None;
     }
@@ -235,6 +237,7 @@ impl Agent {
             moderation: None,
             plan_moderation: false,
             state: Arc::new(RwLock::new(State {
+                renewed_at: None,
                 deadline: Instant::now(),
                 epoch: Uuid::nil(),
                 generation: 0,
@@ -315,7 +318,7 @@ impl Worker {
                 let stopped = tokio::select! {
                     biased;
                     _=shutdown.changed()=>true,
-                    result=self.connected(&client,&mut backoff)=>{
+                    result=self.connected(&client,addr,&mut backoff)=>{
                         if let Err(error) = result {
                             eprintln!("directory session at {addr} ended: {error}");
                         }
@@ -356,7 +359,12 @@ impl Worker {
         self.view.revoke();
     }
 
-    async fn connected(&mut self, client: &Client, backoff: &mut u64) -> Result<()> {
+    async fn connected(
+        &mut self,
+        client: &Client,
+        addr: SocketAddr,
+        backoff: &mut u64,
+    ) -> Result<()> {
         let Answer::Identity {
             version,
             cluster,
@@ -416,7 +424,11 @@ impl Worker {
                         self.renewal = None;
                         let deadline = grant.deadline(sent)?;
                         ensure!(deadline > Instant::now(), "late directory heartbeat");
-                        self.view.state.write().unwrap().deadline = deadline;
+                        {
+                            let mut state = self.view.state.write().unwrap();
+                            state.deadline = deadline;
+                            state.renewed_at = Some(addr);
+                        }
                         // An idempotent retry can return a nearly expired grant.
                         let delay = (u64::from(RENEW_AFTER_MS) - jitter(1500))
                             .min(u64::from(grant.remaining_ms) / 2);
@@ -614,14 +626,23 @@ impl PublicationClient {
         F: std::future::Future<Output = Result<T>>,
     {
         ensure!(view.locally_ready(), "inactive File");
-        let grant = view
-            .state
-            .read()
-            .unwrap()
-            .grant
-            .context("missing registration")?;
+        // Prefer the server that actually renewed this lease. A failed first
+        // seed must not consume half of every chunk's publication deadline.
+        let (grant, preferred) = {
+            let state = view.state.read().unwrap();
+            (
+                state.grant.context("missing registration")?,
+                state.renewed_at,
+            )
+        };
+        let first = self
+            .seeds
+            .iter()
+            .position(|s| Some(s.address) == preferred)
+            .unwrap_or(0);
         let end = tokio::time::Instant::now() + Duration::from_secs(3);
-        for (index, seed) in self.seeds.iter().enumerate() {
+        for index in 0..self.seeds.len() {
+            let seed = &self.seeds[(first + index) % self.seeds.len()];
             let now = tokio::time::Instant::now();
             if now >= end {
                 break;

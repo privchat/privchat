@@ -6,7 +6,7 @@ import ssl
 import subprocess
 
 
-def configure(tmp, bind, voters, gates, projection=None, files=None):
+def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=tmp, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -17,6 +17,8 @@ def configure(tmp, bind, voters, gates, projection=None, files=None):
     (tmp / "leaf.ext").write_text("subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n")
     peers, clients = [], {}
     identities = [("logic", "server", bind)]
+    if backup:
+        identities.append(("logic", "backup", backup[0]))
     identities.extend(("msg", str(i), addr) for i, addr in enumerate(voters, 1))
     identities.extend(("gate", node, addr) for node, addr in gates.items())
     identities.extend(("file", node, addr) for node, addr in (files or {}).items())
@@ -33,17 +35,22 @@ def configure(tmp, bind, voters, gates, projection=None, files=None):
         if role == "logic" and node == "server":
             server = dict(settings, bind=bind, peers=peers, max_inflight=32)
             continue
+        if role == "logic" and node == "backup":
+            standby = dict(settings, bind=backup[0], projection_bind=backup[1], peers=peers, max_inflight=32)
+            continue
         der = ssl.PEM_cert_to_DER_cert(cert.read_text())
         peers.append(dict(role=role, node=node, address=addr, capabilities=6 if role == "file" else 8 if node == "issuer" else 1,
                           fingerprint=hashlib.sha256(der).hexdigest()))
         file = tmp / (node + ".json")
-        file.write_text(json.dumps(dict(settings, node=node, seeds=[bind], server_name="localhost")))
+        file.write_text(json.dumps(dict(settings, node=node, seeds=[bind, backup[0]] if backup else [bind], server_name="localhost")))
         clients[node] = {"PRIVCHAT_DIRECTORY_CLIENT": str(file)}
     if projection:
         server["projection_bind"] = projection
         for i in range(1, len(voters) + 1):
             clients[str(i)]["PRIVCHAT_REMOTE_MODERATION"] = "plan"
-            clients[str(i)]["PRIVCHAT_PROJECTION_SEEDS"] = json.dumps([projection])
+            clients[str(i)]["PRIVCHAT_PROJECTION_SEEDS"] = json.dumps([projection, backup[1]] if backup else [projection])
+    if backup:
+        (tmp/"backup.json").write_text(json.dumps(standby))
     (tmp / "logic.json").write_text(json.dumps(server))
     return clients
 
@@ -260,7 +267,7 @@ def verify_projection_log(lines):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote notice held", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", "remote notice held", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", "remote notice delivered by ",
                 "remote receipt session verified", recovery,
@@ -272,6 +279,8 @@ def verify_projection_log(lines):
     order = [i for line in lines for i, value in enumerate(expected) if line.startswith(value)]
     if order != list(range(len(expected))):
         raise ValueError("out-of-order projection evidence")
+    if lines.count("remote Logic replaced and leases renewed") != 1:
+        raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
         raise ValueError("missing replacement delivery")
     if lines.count("remote receipt session verified") != 1:
@@ -286,4 +295,4 @@ def verify_projection_log(lines):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)

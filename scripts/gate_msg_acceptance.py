@@ -341,8 +341,9 @@ def report_submit_waits(root):
 
 class Acceptance:
     def __init__(self, tmp, db, args, sdk, env, children, targets, hits,
-                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None):
+                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None, replace_logic=None):
         self.uploads = uploads
+        self.replace_logic = replace_logic
         self.blackout = blackout
         self.standby = standby
         self.promote = promote
@@ -447,6 +448,7 @@ class Acceptance:
             notice = NoticeHandoff(self.sql, d)
             until(self.uploads.ready, 20)
             self.uploads.advance(0)
+            self.replace_logic()
         proxy = self.port()
         # The Release profile adds a directory below target. Locate the
         # fixture by repository instead of assuming a binary path depth.

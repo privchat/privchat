@@ -292,6 +292,7 @@ def balance(listener,targets,hits, hold=None):
 
 with ExitStack() as stack:
     uploads = None
+    replace_logic = None
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pc-gate-",dir="/tmp")))
     def start(name,cmd,extra):
         log = stack.enter_context((tmp/name).open("w"))
@@ -573,10 +574,13 @@ with ExitStack() as stack:
                 file_ports = {}
                 if split_soak or (args.remote_projection and args.acceptance == "crash"):
                     file_ports = {"file-1": port(), "file-2": port()}
+                backup = None
+                if args.remote_projection and args.acceptance == "crash":
+                    backup = (f"{host}:{port()}", f"{host}:{port()}")
                 discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                       {node: f"{host}:{t}" for node,t in gate_ports.items()},
                                       projection=f"{host}:{port()}" if args.remote_projection else None,
-                                      files={node: f"{host}:{port()}" for node in file_ports})
+                                      files={node: f"{host}:{port()}" for node in file_ports}, backup=backup)
                 logic_env = dict(db)
                 if args.remote_projection:
                     if args.acceptance == "burst":
@@ -595,6 +599,32 @@ with ExitStack() as stack:
                 if args.remote_projection:
                     from directory_fixture import ProjectionAudit
                     projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
+                if backup:
+                    def replace_logic():
+                        from gate_msg_acceptance import until
+                        standby = start("backup.log", [binary/"privchat-logic", "--reads",
+                                        "--config-file", "backup.json"], logic_env)
+                        wait(standby, "backup.log", lambda: all(up(int(a.rsplit(":", 1)[1])) for a in backup))
+                        assert logic.poll() is None
+                        logic.kill()
+                        assert logic.wait(timeout=5) == -signal.SIGKILL
+                        projection_audit.logic = standby
+                        sql("""CREATE TABLE before_logic_switch AS
+                               SELECT role,node,expires_at,generation,lease_id FROM privchat_service_slots
+                               WHERE cluster='fixture' AND role IN (1,2,3,4)""")
+                        def renewed():
+                            assert standby.poll() is None
+                            rows = sql("""SELECT s.role,s.node FROM privchat_service_slots s
+                                JOIN before_logic_switch b USING (role,node)
+                                WHERE s.cluster='fixture' AND s.expires_at>b.expires_at
+                                AND s.generation=b.generation AND s.lease_id=b.lease_id
+                                AND s.expires_at>clock_timestamp() AND NOT s.retired
+                                AND NOT s.draining""")
+                            return set(rows.splitlines()) == (
+                                {f"1|{name}" for name in keys} | {"2|1", "2|2", "2|3",
+                                "3|file-1", "3|file-2", "4|issuer"})
+                        until(renewed, 25)
+                        print("remote Logic replaced and leases renewed", flush=True)
                 if file_ports:
                     from phase3_upload import UploadProbe
                     uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql, db["DATABASE_URL"], defer=split_soak)
@@ -848,7 +878,7 @@ with ExitStack() as stack:
                    children, targets, hits, start, start_msg, port, up, balance,
                    promote if pending_promotion else None,
                    direct if args.lost_commit_receipt else None,
-                   blackout if args.pg_outage else None, uploads=uploads).run()
+                   blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic).run()
         if args.single_seed:
             replacement = seeds[args.leader-1]
             assert replacement != original_seed

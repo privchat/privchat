@@ -87,6 +87,7 @@ class ProjectionEvidence(unittest.TestCase):
         lines = [
             "Raft leader 1",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
+            "remote Logic replaced and leases renewed",
             "remote notice held",
             "quorum applied, PostgreSQL projection pending",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",

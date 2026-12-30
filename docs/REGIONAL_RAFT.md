@@ -809,6 +809,10 @@ python3 scripts/raft_capacity_release.py "$PRIVCHAT_CAPACITY_BUILD" ".artifacts/
 
 长测入口要求使用带 14 位时间戳的独立 release 和不存在的输出目录，父目录需已创建。入口调用原有 `raft-soak`，执行前将八个二进制和对应验收脚本的 SHA-256 写到 `inputs.json`，执行后复核指纹。运行期间用 `python3 scripts/gate_soak_status.py <输出目录>` 查看进度。旧版状态检查兼容历史数据，单独显示 PASSED 不足以证明本次构建通过 24 小时验收。
 
+在 `remote-projection` 故障用例中，两个 Logic 进程使用不同的 mTLS 证书、目录端口和投影端口，共享同一 PostgreSQL。两个 File 各接收第一段后，启动备用 Logic 并强杀原 Logic。25 秒内要求两个 Gate、三个 Msg、两个 File 和签发端分别用原 generation 和 lease_id 续租。随后注入 Msg 丢回执和协调者故障，检查投影重放、投递回执、两个卷上的续传和领取。切换顺序固定，该用例不覆盖同时失去 PostgreSQL 主库。
+
+文件发布、签发和领取优先使用最近确认租约的 Logic 地址。候选地址只取自本地配置，失败后按配置循环尝试，所有尝试共用三秒期限。收到明确的业务拒绝时直接返回。服务发现、文件发布和 Raft 投影仍使用各自的连接。
+
 直连长测启动两个 Gate、三个 Msg 投票节点、一个独立 Logic 和两个使用独立卷的 File。每批检查 Logic 存活和两份 File 注册租约，记录 Logic、File 1、File 2 的 RSS。PostgreSQL 触发器拒绝其他连接池写入消息提交日志。消息排空后再用两个卷完成三阶段上传、发布和跨用户领取，核对累计发布与领取数依次为 0、1、3。该探针验证长时间运行后的可用性，持续文件吞吐、Logic 冗余与 PostgreSQL 主备切换需另行验收。经从节点转发的对照长测保留原有五进程拓扑。
 
 入口还会检查实际耗时、构建和组数、v4 逐批审计、缓存保留字节上限、接收总数及整场 P99，从直连路径八个服务进程的逐批 RSS 重新计算第 61–120 批与最后 60 批的中位数差，并核对运行器输出。全部通过后原子发布 `result.json`，正式结果为 `passed-24h`。在独立目录使用 `--smoke` 可先跑 60 秒两批，只产生 `smoke-only`，不做全天 RSS 判定。
