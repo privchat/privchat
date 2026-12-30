@@ -237,7 +237,7 @@ impl Preflight {
         let key = (local != 0).then(|| SendMessageHandler::client_dedup_key(user, &device, local));
         match pending
             .deny_unclaimed(
-                self.backend.message_repository.pool(),
+                &privchat_logic::moderation::Reads(self.backend.message_repository.pool()),
                 &device,
                 local,
                 key.as_deref(),
@@ -326,7 +326,7 @@ impl Preflight {
                     let binding = self.origin.binding.as_ref().expect("matched bound session");
                     match mute
                         .deny_unclaimed(
-                            self.backend.message_repository.pool(),
+                            &privchat_logic::moderation::Reads(self.backend.message_repository.pool()),
                             &binding.device,
                             local,
                             None,

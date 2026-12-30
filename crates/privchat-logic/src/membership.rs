@@ -610,10 +610,7 @@ impl Membership {
     }
 }
 
-pub enum Target {
-    Member { user: i64, until: i64 },
-    Group,
-}
+pub use privchat_internal::moderation::Target;
 
 /// 会话成员角色（简化版，参考微信）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

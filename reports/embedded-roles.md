@@ -893,3 +893,14 @@ Sweepers skip directories without a usable lock or readable manifest.
 Inspect those directories separately before reclaiming storage.
 For rollback disable publication lookup on File before reverting Logic
 to `--directory-only`.
+
+## Moderation during projection lag
+
+The embedded Logic adapter implements the internal moderation interface
+for ordered preflight, ordinary-member lookup and projected message claims.
+Msg keeps the original Raft group cursor and the order guard. A pending
+mute stores a single target, a sorted list of at most 65,536 ordinary
+members or a large-group marker. It holds no PostgreSQL connection pool.
+Large groups consult Logic for one sender. A prior claim must go through
+receipt recovery. A failed lookup cannot authorize a new denial. Both
+ingress paths still use the embedded adapter pending remote migration.

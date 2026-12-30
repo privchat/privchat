@@ -1,4 +1,5 @@
 //! Embedded PostgreSQL owner for the compatibility server.
+pub mod moderation;
 pub mod application;
 pub mod batch;
 pub mod channel;

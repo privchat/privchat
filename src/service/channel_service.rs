@@ -1312,7 +1312,7 @@ impl ChannelService {
         let image = regional::Image::Membership(command);
         image.persist(&mut tx).await.map_err(regional::failure)?;
         tx.rollback().await.map_err(regional::failure)?;
-        regional::pending_mute::submit(&image, _order.as_ref(), self.pool()).await.map_err(regional::proposal_failure)?;
+        regional::pending_mute::submit(&image, _order.as_ref(), &privchat_logic::moderation::Reads(self.pool())).await.map_err(regional::proposal_failure)?;
         // Evict both role and permission projections together, including
         // the previous owner on transfer. Reads hydrate from committed rows.
         self.channels.write().await.remove(&channel);

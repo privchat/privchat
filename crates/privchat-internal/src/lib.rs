@@ -173,6 +173,7 @@ impl Lease {
 #[cfg(feature = "link")]
 pub mod link;
 pub mod ports;
+pub mod moderation;
 pub use privchat_core::Binding;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
