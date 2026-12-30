@@ -458,7 +458,20 @@ impl Directory {
 impl Directory {
     #[cfg(feature = "directory-link")]
     pub(crate) async fn require_live_file(&self, who: &Principal, t: Token) -> Result<()> {
-        ensure!(who.role == Role::File, "File credentials required");
+        self.require_live_reader(who, t, Role::File).await
+    }
+    pub(crate) async fn require_live_reader(
+        &self,
+        who: &Principal,
+        t: Token,
+        role: Role,
+    ) -> Result<()> {
+        ensure!(who.role == role, "wrong reader role");
+        let mask = match role {
+            Role::File => 2_i64,
+            Role::Msg => 1,
+            _ => anyhow::bail!("invalid reader role"),
+        };
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(
           SELECT 1 FROM public.privchat_service_directory d
@@ -466,7 +479,7 @@ impl Directory {
           JOIN public.privchat_service_registrations r USING(cluster,role,node,generation)
           WHERE d.cluster=$1 AND d.epoch=$2 AND s.role=$3 AND s.node=$4
             AND s.generation=$5 AND s.lease_id=$6 AND r.boot_id=$7
-            AND s.endpoint=$8 AND s.capabilities=$9 AND (s.ready & 2)=2
+            AND s.endpoint=$8 AND s.capabilities=$9 AND (s.ready & $10)=$10
             AND NOT s.draining AND NOT s.retired AND s.expires_at>statement_timestamp())",
         )
         .bind(&self.cluster)
@@ -478,9 +491,10 @@ impl Directory {
         .bind(t.boot)
         .bind(who.address.to_string())
         .bind(who.capabilities)
+        .bind(mask)
         .fetch_one(&self.pool)
         .await?;
-        ensure!(live, "inactive File grant");
+        ensure!(live, "inactive reader grant");
         Ok(())
     }
 }

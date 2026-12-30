@@ -3,7 +3,7 @@ use anyhow::{ensure, Result};
 use privchat_internal::{directory::Role, directory_agent::private_key};
 use privchat_logic::{
     directory::{Directory, Principal},
-    directory_link::{listener_with_publication, PublicationService},
+    directory_link::{listener_with_reads, ModerationService, PublicationService},
 };
 use serde::Deserialize;
 use std::{collections::HashMap, fs::read_to_string, net::SocketAddr, path::PathBuf};
@@ -33,9 +33,11 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     ensure!(
         args.len() == 3
-            && (args[0] == "--directory-only" || args[0] == "--publication")
+            && (args[0] == "--directory-only"
+                || args[0] == "--publication"
+                || args[0] == "--reads")
             && args[1] == "--config-file",
-        "usage: privchat-logic (--directory-only | --publication) --config-file PATH"
+        "usage: privchat-logic (--directory-only | --publication | --reads) --config-file PATH"
     );
     let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     let mut allowed = HashMap::new();
@@ -70,7 +72,14 @@ async fn main() -> Result<()> {
         .await?;
     let dir = Directory::open(pool, cfg.cluster).await?;
     dir.version().await?;
-    let publication = if args[0] == "--publication" {
+    let moderation = if args[0] == "--reads" {
+        Some(ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?)
+    } else {
+        None
+    };
+    let publication = if args[0] == "--publication"
+        || (args[0] == "--reads" && std::env::var_os("PRIVCHAT_PUBLICATION_DATABASE_URL").is_some())
+    {
         Some(
             PublicationService::connect(&std::env::var("PRIVCHAT_PUBLICATION_DATABASE_URL")?)
                 .await?,
@@ -78,7 +87,7 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let server = listener_with_publication(
+    let server = listener_with_reads(
         dir,
         cfg.bind,
         &read_to_string(cfg.certificate)?,
@@ -87,6 +96,7 @@ async fn main() -> Result<()> {
         allowed,
         cfg.max_inflight,
         publication,
+        moderation,
     )
     .await?;
     #[cfg(unix)]

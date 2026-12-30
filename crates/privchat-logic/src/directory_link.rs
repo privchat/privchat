@@ -45,7 +45,61 @@ impl PublicationService {
     }
 }
 
+pub struct ModerationService {
+    pool: sqlx::PgPool,
+    permits: Semaphore,
+}
+impl ModerationService {
+    pub async fn connect(url: &str) -> Result<Self> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .connect(url)
+            .await?;
+        for sql in [
+            "SELECT group_id,user_id,role,left_at,mute_until FROM privchat_group_members LIMIT 0",
+            "SELECT sender_id,device_id,local_message_id FROM privchat_client_msg_registry LIMIT 0",
+            "SELECT dedup_key FROM privchat_message_dedup LIMIT 0",
+        ] {
+            sqlx::query(sql).execute(&pool).await?;
+        }
+        Ok(Self {
+            pool,
+            permits: Semaphore::new(8),
+        })
+    }
+    async fn check(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+        use privchat_internal::{
+            directory::Role, directory_link::moderation::Query, moderation::Moderation,
+        };
+        let _permit = self.permits.try_acquire()?;
+        let (token, q) = Query::decode(wire)?;
+        d.require_live_reader(who, token, Role::Msg).await?;
+        let reads = crate::moderation::Reads(&self.pool);
+        Ok(match q {
+            Query::Until(channel, sender) => match reads.ordinary_until(channel, sender).await? {
+                Some(until) => {
+                    let mut v = vec![1];
+                    v.extend_from_slice(&until.to_be_bytes());
+                    v
+                }
+                None => vec![2],
+            },
+            Query::Claim(sender, device, id, legacy) => {
+                let key = legacy.then(|| format!("client:{sender}:{device}:{id}"));
+                vec![
+                    if reads.claimed(sender, device, id, key.as_deref()).await? {
+                        1
+                    } else {
+                        2
+                    },
+                ]
+            }
+        })
+    }
+}
+
 struct Handler {
+    moderation: Option<ModerationService>,
     publication: Option<PublicationService>,
     directory: Directory,
     allowed: HashMap<[u8; 32], Principal>,
@@ -104,7 +158,34 @@ impl SessionHandler for Handler {
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, packet: Packet, reply: Responder) {
+        use privchat_internal::directory_link::moderation::HEADER as MODERATION;
         use privchat_internal::{directory_link::PUBLICATION, trace_header};
+        if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
+            let who = self.peers.lock().unwrap().get(&id).cloned();
+            let budget = std::time::Duration::from_millis(400);
+            let response = match (&self.moderation, who) {
+                (Some(service), Some(who)) => tokio::time::timeout(
+                    budget,
+                    service.check(&self.directory, &who, packet.payload()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok),
+                _ => None,
+            };
+            tracing::debug!(traceId=%trace.simple(),available=response.is_some(),"moderation lookup");
+            if let Ok(h) = trace_header::encode(MODERATION, trace) {
+                let _ = tokio::time::timeout(
+                    budget,
+                    reply.respond_with_options(
+                        response.unwrap_or_else(|| vec![0]),
+                        msgtrans::SendOptions::new().metadata(h),
+                    ),
+                )
+                .await;
+            }
+            return;
+        }
         if let Ok(trace) = trace_header::decode(PUBLICATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let result = match (&self.publication, who) {
@@ -188,11 +269,22 @@ pub async fn listener(
     allowed: HashMap<[u8; 32], Principal>,
     max_inflight: usize,
 ) -> Result<TransportServer> {
-    listener_with_publication(directory, addr, cert, key, ca, allowed, max_inflight, None).await
+    listener_with_reads(
+        directory,
+        addr,
+        cert,
+        key,
+        ca,
+        allowed,
+        max_inflight,
+        None,
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn listener_with_publication(
+pub async fn listener_with_reads(
     directory: Directory,
     addr: SocketAddr,
     cert: &str,
@@ -201,6 +293,7 @@ pub async fn listener_with_publication(
     allowed: HashMap<[u8; 32], Principal>,
     max_inflight: usize,
     publication: Option<PublicationService>,
+    moderation: Option<ModerationService>,
 ) -> Result<TransportServer> {
     ensure!(
         !allowed.is_empty() && (1..=4096).contains(&max_inflight),
@@ -220,6 +313,7 @@ pub async fn listener_with_publication(
         .max_connections(allowed.len().saturating_mul(4).max(16))
         .build(Arc::new(Handler {
             publication,
+            moderation,
             directory,
             allowed,
             peers: Mutex::default(),

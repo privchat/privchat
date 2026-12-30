@@ -272,6 +272,18 @@ async fn mtls_principals_register_and_discover_over_msgtrans() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and real lease expiry"]
 async fn failover_and_expiry() -> Result<()> {
+    exercise_agents(false).await
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[tokio::test]
+#[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL with application migrations"]
+async fn remote_moderation_checks_claim_role_and_lease() -> Result<()> {
+    exercise_agents(true).await
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn exercise_agents(moderation: bool) -> Result<()> {
     use privchat_internal::directory_agent::{Agent, Settings};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use serde_json::json;
@@ -334,7 +346,16 @@ async fn failover_and_expiry() -> Result<()> {
         Ok(Server(
             Command::new(env!("CARGO_BIN_EXE_privchat-logic"))
                 .env("DATABASE_URL", &db)
-                .args(["--directory-only", "--config-file"])
+                .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_PUBLICATION_DATABASE_URL")
+                .args([
+                    if moderation {
+                        "--reads"
+                    } else {
+                        "--directory-only"
+                    },
+                    "--config-file",
+                ])
                 .arg(file)
                 .spawn()?,
         ))
@@ -353,6 +374,58 @@ async fn failover_and_expiry() -> Result<()> {
     assert!(view.targets().is_empty());
     let first = launch(0)?;
     wait(|| view.live()).await?;
+    if moderation {
+        use privchat_internal::{directory_link::moderation::Remote, moderation::Moderation};
+        let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
+        let mut lease = msg.view();
+        lease.enable_moderation(&settings("msg"))?;
+        lease.set_ready(true);
+        wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
+        let trace = Uuid::new_v4();
+        let remote = Remote {
+            view: &lease,
+            trace,
+        };
+        let device = Uuid::new_v4().to_string();
+        let key = format!("client:11:{device}:7");
+        sqlx::query(
+            "INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES ($1,7,1)",
+        )
+        .bind(&key)
+        .execute(&pool)
+        .await?;
+        assert!(!remote.claimed(11, &device, 7, None).await?);
+        assert!(remote.claimed(11, &device, 7, Some(&key)).await?);
+        assert!(remote.claimed(11, &device, 7, Some("other")).await.is_err());
+        assert_eq!(remote.ordinary_until(42, 11).await?, None);
+        let mut gate_lease = gate.view();
+        gate_lease.enable_moderation(&settings("gate"))?;
+        gate_lease.set_ready(true);
+        let wrong = Remote {
+            view: &gate_lease,
+            trace,
+        };
+        assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
+        let mut stale = lease.clone();
+        stale.enable_moderation(&settings("gate"))?;
+        assert!(Remote {
+            view: &stale,
+            trace
+        }
+        .claimed(11, &device, 7, Some(&key))
+        .await
+        .is_err());
+        lease.set_ready(false);
+        assert!(remote.claimed(11, &device, 7, Some(&key)).await.is_err());
+        sqlx::query("DELETE FROM privchat_message_dedup WHERE dedup_key=$1")
+            .bind(&key)
+            .execute(&pool)
+            .await?;
+        msg.shutdown().await;
+        gate.shutdown().await;
+        drop(first);
+        return Ok(());
+    }
     // Hold only the history INSERT. Forward opaque TLS bytes until the
     // registration reaches PostgreSQL, then stop forwarding the reply.
     let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

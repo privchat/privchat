@@ -903,4 +903,31 @@ mute stores a single target, a sorted list of at most 65,536 ordinary
 members or a large-group marker. It holds no PostgreSQL connection pool.
 Large groups consult Logic for one sender. A prior claim must go through
 receipt recovery. A failed lookup cannot authorize a new denial. Both
-ingress paths still use the embedded adapter pending remote migration.
+ingress paths default to the embedded adapter.
+
+## Remote moderation reads during Raft projection lag
+
+Run every Logic seed with `--reads --config-file logic.json`. Use the same
+directory settings as `--directory-only`. Set `PRIVCHAT_MODERATION_DATABASE_URL`
+on Logic to the authoritative application database with SELECT on the
+required columns of privchat_group_members, privchat_client_msg_registry
+and privchat_message_dedup. A lagging replica could turn a prior receipt
+into a false denial. Set `PRIVCHAT_PUBLICATION_DATABASE_URL` too when File
+needs publication checks. The two pools have separate limits.
+
+Set `PRIVCHAT_REMOTE_MODERATION=1` on registered Raft Msg voters. Both
+SendMessage and sync/submit use Logic for projected claims and large
+group point reads while an applied mute awaits projection. The initial
+roster and other proposal checks still use embedded Logic. Leave the
+switch unset for embedded reads. Roll back voters before Logic seeds.
+
+Msg reuses an mTLS connection separate from registration. The metadata
+selector is `PC/logic/moderation/1` with the original ingress trace ID.
+Each call has a 500 ms deadline and there are at most 32 in flight per
+Msg. On transport failure the next call rotates seeds. Logic bounds each
+lookup to 400 ms and eight concurrent reads. It checks the pinned Msg
+principal, active grant and readiness bit 0. Errors never mean absence
+and never trigger a fallback read. Device identifiers are 1–86 UTF-8
+bytes without NUL. Legacy keys are reconstructed from authenticated
+sender, device and unsigned local ID. A lookup failure returns service
+unavailable. The Msg cursor check still precedes any replicated refusal.

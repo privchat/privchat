@@ -32,7 +32,19 @@ async fn main() -> Result<()> {
     let file = raft
         .then(|| std::env::var("PRIVCHAT_RAFT_CONFIG"))
         .transpose()?;
-    let agent = Settings::from_env()?
+    let moderation = match std::env::var("PRIVCHAT_REMOTE_MODERATION") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_MODERATION must be 0 or 1"),
+    };
+    let settings = Settings::from_env()?;
+    ensure!(
+        !moderation || (raft && settings.is_some()),
+        "remote moderation requires registered Raft Msg"
+    );
+    let mut directory = None;
+    let agent = settings
         .map(|settings| -> Result<_> {
             if let Some(file) = &file {
                 let regional: privchat_msg::config::Config =
@@ -43,10 +55,15 @@ async fn main() -> Result<()> {
                     "directory identity does not match Raft voter"
                 );
             }
-            Agent::start(settings, Role::Msg, Some(bind.parse()?))
+            let agent = Agent::start(settings.clone(), Role::Msg, Some(bind.parse()?))?;
+            let mut view = agent.view();
+            if moderation {
+                view.enable_moderation(&settings)?;
+            }
+            directory = Some(view);
+            Ok(agent)
         })
         .transpose()?;
-    let directory = agent.as_ref().map(Agent::view);
     let result = if let Some(file) = file {
         region::run(file, cfg, bind, gates, directory).await
     } else {

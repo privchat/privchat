@@ -139,6 +139,8 @@ fn pending_wire_receipt_is_bound_to_claim_and_channel() {
 }
 
 pub(super) struct Preflight {
+    moderation: Option<directory_agent::View>,
+    trace_id: uuid::Uuid,
     deadline: Option<Instant>,
     wire_send: bool,
     pub(super) timed_arrival: Option<Instant>,
@@ -150,6 +152,21 @@ pub(super) struct Preflight {
 }
 
 impl Preflight {
+    async fn moderation_check(
+        &self,
+        candidate: crate::regional::pending_mute::Candidate,
+        device: &str,
+        local: u64,
+        legacy: Option<&str>,
+    ) -> Result<Option<privchat_protocol::ErrorCode>> {
+        if let Some(view) = &self.moderation {
+            let remote = directory_link::moderation::Remote { view, trace: self.trace_id };
+            return candidate.deny_unclaimed(&remote, device, local, legacy).await;
+        }
+        let embedded = privchat_logic::moderation::Reads(self.backend.message_repository.pool());
+        candidate.deny_unclaimed(&embedded, device, local, legacy).await
+    }
+
     async fn wire_barrier(
         &self,
         id: SessionId,
@@ -235,14 +252,7 @@ impl Preflight {
         let seq = request.client_seq;
         let local = request.local_message_id;
         let key = (local != 0).then(|| SendMessageHandler::client_dedup_key(user, &device, local));
-        match pending
-            .deny_unclaimed(
-                &privchat_logic::moderation::Reads(self.backend.message_repository.pool()),
-                &device,
-                local,
-                key.as_deref(),
-            )
-            .await
+        match self.moderation_check(pending, &device, local, key.as_deref()).await
         {
             Ok(code) => code.map(|code| (seq, code)),
             Err(_) => Some((seq, ErrorCode::ServiceUnavailable)),
@@ -324,14 +334,7 @@ impl Preflight {
                     Err(anyhow::anyhow!("mute refusal session changed"))
                 } else {
                     let binding = self.origin.binding.as_ref().expect("matched bound session");
-                    match mute
-                        .deny_unclaimed(
-                            &privchat_logic::moderation::Reads(self.backend.message_repository.pool()),
-                            &binding.device,
-                            local,
-                            None,
-                        )
-                        .await
+                    match self.moderation_check(mute, &binding.device, local, None).await
                     {
                         Ok(Some(code)) => {
                             muted = Some(code);
@@ -958,6 +961,8 @@ impl Ingress {
         let preflight = (crate::regional::enabled()
             && p.biz_type() != super::MessageType::PingRequest as u8)
             .then(|| Preflight {
+                trace_id,
+                moderation: self.directory.as_ref().filter(|v| v.remote_moderation()).cloned(),
                 deadline: budget.map(|b| received + b.remaining),
                 wire_send: p.biz_type() == super::MessageType::SendMessageRequest as u8
                     && reply.is_some(),

@@ -15,7 +15,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub cluster: String,
@@ -72,6 +72,7 @@ struct State {
 
 #[derive(Clone)]
 pub struct View {
+    moderation: Option<Arc<ModerationLink>>,
     state: Arc<RwLock<State>>,
     readiness: watch::Sender<bool>,
 }
@@ -191,6 +192,7 @@ impl Agent {
         let (readiness, ready) = watch::channel(false);
         let (stop, shutdown) = watch::channel(false);
         let view = View {
+            moderation: None,
             state: Arc::new(RwLock::new(State {
                 deadline: Instant::now(),
                 epoch: Uuid::nil(),
@@ -544,5 +546,70 @@ impl PublicationClient {
             }
         }
         anyhow::bail!("publication authority unavailable")
+    }
+}
+
+struct ModerationLink {
+    tls: PublicationClient,
+    slot: tokio::sync::Mutex<(usize, Option<Arc<Client>>)>,
+    permits: tokio::sync::Semaphore,
+}
+impl View {
+    pub fn enable_moderation(&mut self, settings: &Settings) -> Result<()> {
+        let tls = PublicationClient::new(settings)?;
+        self.moderation = Some(Arc::new(ModerationLink {
+            tls,
+            slot: tokio::sync::Mutex::new((0, None)),
+            permits: tokio::sync::Semaphore::new(32),
+        }));
+        Ok(())
+    }
+    pub fn remote_moderation(&self) -> bool {
+        self.moderation.is_some()
+    }
+    pub(crate) async fn moderation_call(
+        &self,
+        query: crate::directory_link::moderation::Query<'_>,
+        trace: Uuid,
+    ) -> Result<bytes::Bytes> {
+        let link = self.moderation.as_ref().context("moderation disabled")?;
+        let _permit = link.permits.try_acquire()?;
+        ensure!(self.locally_ready(), "Msg inactive");
+        let grant = self
+            .state
+            .read()
+            .unwrap()
+            .grant
+            .context("missing Msg lease")?;
+        let data = query.encode(grant)?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let client = tokio::time::timeout_at(deadline, async {
+            let mut slot = link.slot.lock().await;
+            if let Some(c) = &slot.1 {
+                return Ok::<_, anyhow::Error>(c.clone());
+            }
+            let tls = &link.tls;
+            let addr = tls.seeds[slot.0];
+            slot.0 = (slot.0 + 1) % tls.seeds.len();
+            let client =
+                Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
+            slot.1 = Some(client.clone());
+            Ok(client)
+        })
+        .await??;
+        let result =
+            tokio::time::timeout_at(deadline, client.moderation_request(data, trace)).await;
+        if !matches!(&result, Ok(Ok(_))) {
+            if let Ok(mut slot) = link.slot.try_lock() {
+                if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                    slot.1 = None;
+                }
+            }
+        }
+        ensure!(
+            self.locally_ready() && self.owns(grant.epoch, grant.generation),
+            "Msg lease changed"
+        );
+        Ok(result??)
     }
 }
