@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -707,7 +707,41 @@ impl PublicationClient {
     }
 }
 
-type LookupSlot = tokio::sync::Mutex<(usize, Option<Arc<Client>>)>;
+// A blocked TLS handshake must not hold the retry path to a different seed.
+// The hint is not an authority decision. Every attempt rechecks its Msg grant.
+struct LookupSlots {
+    preferred: AtomicUsize,
+    clients: Vec<tokio::sync::Mutex<Option<Arc<Client>>>>,
+}
+
+impl LookupSlots {
+    fn new(count: usize) -> Self {
+        Self {
+            preferred: AtomicUsize::new(0),
+            clients: (0..count).map(|_| tokio::sync::Mutex::new(None)).collect(),
+        }
+    }
+
+    fn attempts(&self) -> impl FnMut() -> usize {
+        let mut index = self.preferred.load(Ordering::Relaxed);
+        let count = self.clients.len();
+        move || {
+            let selected = index;
+            index = (index + 1) % count;
+            selected
+        }
+    }
+
+    fn failed(&self, index: usize) {
+        let _ = self.preferred.compare_exchange(
+            index,
+            (index + 1) % self.clients.len(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 
 struct DeliveryBudget {
     pending: tokio::sync::Semaphore,
@@ -793,9 +827,9 @@ where
 
 struct ModerationLink {
     tls: PublicationClient,
-    slot: LookupSlot,
-    delivery_slot: LookupSlot,
-    heads_slot: LookupSlot,
+    slot: LookupSlots,
+    delivery_slot: LookupSlots,
+    heads_slot: LookupSlots,
     delivery: DeliveryBudget,
     permits: tokio::sync::Semaphore,
 }
@@ -803,10 +837,10 @@ impl View {
     pub fn enable_moderation(&mut self, settings: &Settings) -> Result<()> {
         let tls = PublicationClient::new(settings)?;
         self.moderation = Some(Arc::new(ModerationLink {
+            slot: LookupSlots::new(tls.seeds.len()),
+            heads_slot: LookupSlots::new(tls.seeds.len()),
+            delivery_slot: LookupSlots::new(tls.seeds.len()),
             tls,
-            slot: tokio::sync::Mutex::new((0, None)),
-            heads_slot: tokio::sync::Mutex::new((0, None)),
-            delivery_slot: tokio::sync::Mutex::new((0, None)),
             delivery: DeliveryBudget::new(),
             permits: tokio::sync::Semaphore::new(32),
         }));
@@ -857,23 +891,35 @@ impl View {
         );
         let data = query.encode(grant)?;
         let current = || self.locally_ready() && self.projection_grant().ok() == Some(grant);
+        let mut next = connection.attempts();
         moderation_exchange(&query, link.tls.seeds.len(), deadline, current, |attempt| {
             let data = &data;
+            let index = next();
+            let seed = &connection.clients[index];
             async move {
-                let client = tokio::time::timeout_at(attempt, async {
-                    let mut slot = connection.lock().await;
-                    if let Some(c) = &slot.1 {
+                let connected = tokio::time::timeout_at(attempt, async {
+                    let mut slot = seed.lock().await;
+                    ensure!(tokio::time::Instant::now() < attempt, "Logic attempt elapsed");
+                    // A queued caller may acquire the lock just after a peer
+                    // timed out this seed. Skip it on the first attempt only.
+                    if attempt < deadline {
+                        ensure!(connection.preferred.load(Ordering::Relaxed) == index,
+                            "Logic seed rotated");
+                    }
+                    if let Some(c) = slot.as_ref() {
                         return Ok::<_, anyhow::Error>(c.clone());
                     }
                     let tls = &link.tls;
-                    let addr = tls.seeds[slot.0].address;
-                    slot.0 = (slot.0 + 1) % tls.seeds.len();
+                    let addr = tls.seeds[index].address;
                     let client =
                         Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
-                    slot.1 = Some(client.clone());
+                    *slot = Some(client.clone());
                     Ok(client)
-                })
-                .await??;
+                }).await;
+                if !matches!(&connected, Ok(Ok(_))) {
+                    connection.failed(index);
+                }
+                let client = connected??;
                 ensure!(
                     self.locally_ready() && self.projection_grant()? == grant,
                     "Msg lease changed"
@@ -882,9 +928,12 @@ impl View {
                     tokio::time::timeout_at(attempt, client.moderation_request(data.clone(), trace))
                         .await;
                 if !matches!(&result, Ok(Ok(_))) {
-                    if let Ok(mut slot) = tokio::time::timeout_at(deadline, connection.lock()).await {
-                        if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
-                            slot.1 = None;
+                    connection.failed(index);
+                    // Never wait behind a replacement handshake. If another
+                    // caller has replaced the client, leave the new one intact.
+                    if let Ok(mut slot) = seed.try_lock() {
+                        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                            *slot = None;
                         }
                     }
                 }
@@ -1028,5 +1077,43 @@ async fn stalled_snapshot_leaves_time_for_another_seed_only_under_the_same_grant
             std::future::ready(Ok(bytes::Bytes::new()))
         }).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_seed_does_not_serialize_heads_retry() -> Result<()> {
+    use crate::directory_link::moderation::Query;
+    use tokio::time::{timeout_at, Instant};
+
+    let slots = LookupSlots::new(2);
+    let _handshake = slots.clients[0].lock().await;
+    let mut next = slots.attempts();
+    let mut concurrent = slots.attempts();
+    assert_eq!(concurrent(), 0);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let reply = moderation_exchange(
+        &Query::Heads(7, vec![1]),
+        2,
+        deadline,
+        || true,
+        |until| {
+            let index = next();
+            let slots = &slots;
+            async move {
+                match timeout_at(until, slots.clients[index].lock()).await {
+                    Ok(_guard) => Ok(bytes::Bytes::from_static(&[1])),
+                    Err(error) => {
+                        slots.failed(index);
+                        Err(error.into())
+                    }
+                }
+            }
+        },
+    ).await?;
+    assert_eq!(reply.as_ref(), &[1]);
+    assert_eq!(concurrent(), 1);
+    slots.failed(0);
+    assert_eq!(slots.attempts()(), 1);
+    assert_eq!(LookupSlots::new(1).attempts()(), 0);
     Ok(())
 }

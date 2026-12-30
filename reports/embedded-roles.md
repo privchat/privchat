@@ -2479,3 +2479,19 @@ The latter distinguish subject conversion, single-channel tail, batch view,
 remote heads and embedded SQL. A failed attempt can precede a successful
 retry. Counts cover only complete matching lines in the final MiB per log.
 They contain no request parameters or raw transport errors.
+
+### Logic seed connection isolation
+
+Within each Msg lookup class (delivery, visible heads, other calls), each
+configured Logic seed now has its own lazy connection and handshake lock.
+A stalled first handshake cannot hold the second seed's lock. The preferred
+seed changes on transport failure. Calls already in flight retain their own
+sequence of seed indices so a concurrent rotation cannot send a retry to
+the original address. An exhausted or refused request never authorizes a
+local SQL fallback.
+
+Only snapshots, visible heads and receipt lookups may retry once under the
+same Msg grant and 500 ms absolute deadline. A valid negative reply is final.
+A connection can be retained per seed per class, up to three per configured
+seed for these lookups, in addition to registration and other traffic.
+The shared 32-call admission limit is unchanged.

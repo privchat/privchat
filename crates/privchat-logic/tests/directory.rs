@@ -803,6 +803,34 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                 assert_eq!(updated.members[1].nickname.as_deref(), Some(name));
                 assert!(stalled.projection_grant()? == grant);
             }
+            // Hold the first TLS handshake open while other heads calls
+            // queue behind it. Their retries must reach the live second seed
+            // without waiting for the first seed to accept another socket.
+            {
+                let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                config.seeds = vec![silent.local_addr()?, seeds[1]];
+                let mut stalled = msg.view();
+                stalled.enable_moderation_plans(&config)?;
+                let caller = Remote { view: &stalled, trace };
+                let first = caller.visible_heads(member, &channels);
+                tokio::pin!(first);
+                let (_blocked, _) = tokio::select! {
+                    socket = silent.accept() => socket?,
+                    _ = &mut first => anyhow::bail!("heads bypassed the first seed"),
+                };
+                let (first, second, hidden) = tokio::join!(
+                    first,
+                    caller.visible_heads(member, &channels),
+                    caller.visible_heads(i64::MAX, &channels),
+                );
+                assert_eq!(first?, heads);
+                assert_eq!(second?, heads);
+                assert!(hidden?.is_empty());
+                assert_eq!(caller.visible_heads(member, &channels).await?, heads);
+                assert!(stalled.projection_grant()? == grant);
+                assert!(tokio::time::timeout(Duration::from_millis(30), silent.accept())
+                    .await.is_err(), "heads reconnected to the stalled seed");
+            }
             rename("test").await?;
             assert_eq!(recovered.policy.unwrap().owner_id, owner);
             assert_eq!(recovered.members.len(), 2);
