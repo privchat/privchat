@@ -83,7 +83,9 @@ async fn write(
  is_pinned=CASE WHEN $3 BETWEEN 3 AND 4 THEN excluded.is_pinned ELSE u.is_pinned END,
  is_muted=CASE WHEN $3>=5 THEN excluded.is_muted ELSE u.is_muted END,
  updated_at=excluded.updated_at,sync_version=excluded.sync_version
- WHERE $5 IS NULL OR u.sync_version < excluded.sync_version",
+ WHERE ($5 IS NOT NULL AND u.sync_version < excluded.sync_version)
+    OR ($5 IS NULL AND COALESCE(CASE WHEN $3<=2 THEN u.is_hidden
+        WHEN $3<=4 THEN u.is_pinned ELSE u.is_muted END,false) <> ($3 IN (2,4,6)))",
     )
     .bind(channel)
     .bind(user)
@@ -92,7 +94,7 @@ async fn write(
     .bind(version)
     .execute(&mut **tx)
     .await?;
-    if result.rows_affected() == 0 {
+    if version.is_some() && result.rows_affected() == 0 {
         // ON CONFLICT holds the row lock until the projection transaction ends.
         let same: bool = sqlx::query_scalar(
             "SELECT sync_version=$3 AND updated_at=$4 AND COALESCE(CASE
@@ -114,17 +116,44 @@ async fn write(
 
 pub async fn standalone(pool: &PgPool, channel: i64, user: i64, op: u8) -> Result<()> {
     let mut tx = pool.begin().await?;
+    write_standalone(&mut tx, channel, user, op).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn write_standalone(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    user: i64,
+    op: u8,
+) -> Result<()> {
+    ensure!(
+        channel > 0 && user > 0 && (1..=6).contains(&op),
+        "invalid preference"
+    );
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+        SELECT 1 FROM privchat_channel_participants p
+        JOIN privchat_channels c ON c.channel_id=p.channel_id
+        WHERE p.channel_id=$1 AND p.user_id=$2 AND p.left_at IS NULL AND (
+        (c.channel_type=0 AND $2 IN (c.direct_user1_id,c.direct_user2_id)) OR
+        (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members m
+            WHERE m.group_id=c.group_id AND m.user_id=$2 AND m.left_at IS NULL))))",
+    )
+    .bind(channel)
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    ensure!(active, "inactive channel participant");
     write(
-        &mut tx,
+        tx,
         channel,
         user,
         op,
         chrono::Utc::now().timestamp_millis(),
         None,
     )
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    .await
 }
 
 #[cfg(feature = "directory-link")]

@@ -350,6 +350,24 @@ impl ChatServer {
         remote.mark_writer(guard,term).await
     }
 
+    #[cfg(feature = "projection-link")]
+    pub async fn with_standalone_channels(
+        self,
+        channels: Option<(privchat_internal::directory_agent::View, String, String)>,
+    ) -> anyhow::Result<Self> {
+        if let Some((view, cluster, node)) = channels {
+            anyhow::ensure!(!crate::regional::enabled() && view.remote_moderation(),
+                "invalid standalone channel writer");
+            let guard = self._single_instance_guard.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
+            // Shared by all standalone operations for this Msg boot.
+            privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
+            anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
+                "duplicate standalone channel writer");
+        }
+        Ok(self)
+    }
+
     /// Login RPCs are independent of regional proposal planning.
     #[cfg(feature = "projection-link")]
     pub async fn with_standalone_login(

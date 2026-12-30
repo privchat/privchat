@@ -37,6 +37,7 @@ class FileEvidence(unittest.TestCase):
             "PASS standalone Logic login history with SELECT-only role",
             "remote system sender demotion fenced",
             "PASS standalone Logic admin column grants and revocation",
+            "PASS standalone Logic channel sync and fenced preference writes",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",

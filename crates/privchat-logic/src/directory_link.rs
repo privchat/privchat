@@ -153,13 +153,14 @@ pub async fn verify_application_pools(
             ("planner", service.planner.as_ref()),
             ("history", service.history.as_ref()),
             ("admin reads", service.admin_reads.as_ref()),
+            ("standalone channels", service.channels.as_ref()),
             ("login writer", service.login_writer.as_ref()),
         ] {
             if let Some(pool) = pool {
                 pools.push((role, pool));
             }
         }
-        if service.login_writer.is_some() {
+        if service.login_writer.is_some() || service.channels.is_some() {
             pools.push(("directory", directory.database()));
         }
     }
@@ -176,6 +177,7 @@ pub async fn verify_application_pools(
 }
 
 pub struct ModerationService {
+    channels: Option<sqlx::PgPool>,
     login_writer: Option<sqlx::PgPool>,
     admin_reads: Option<sqlx::PgPool>,
     history: Option<sqlx::PgPool>,
@@ -194,6 +196,7 @@ impl ModerationService {
             sqlx::query(sql).execute(&pool).await?;
         }
         Ok(Self {
+            channels: None,
             login_writer: None,
             admin_reads: None,
             history: None,
@@ -221,6 +224,38 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub async fn with_channels(mut self, url: &str) -> Result<Self> {
+        ensure!(self.planner.is_none(), "standalone channels conflict with Raft planning");
+        let pool = primary::connect(url, primary::Access::Write, 8).await?;
+        ensure!(!sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
+            .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
+        for sql in [
+            "SELECT user_id,username,display_name,avatar_url FROM privchat_users LIMIT 0",
+            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version FROM privchat_channels LIMIT 0",
+            "SELECT group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version FROM privchat_groups LIMIT 0",
+            "SELECT group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version FROM privchat_group_members LIMIT 0",
+            "SELECT channel_id,user_id,left_at FROM privchat_channel_participants LIMIT 0",
+            "SELECT channel_id,user_id,is_pinned,is_muted,is_hidden,unread_count,updated_at,sync_version FROM privchat_user_channels LIMIT 0",
+        ] {
+            sqlx::query(sql).execute(&pool).await?;
+        }
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_sequence_privilege('privchat_channel_entity_sync_version_seq','USAGE')
+                AND has_column_privilege('privchat_user_channels','channel_id','INSERT')
+                AND has_column_privilege('privchat_user_channels','user_id','INSERT')
+                AND has_column_privilege('privchat_service_directory','revision','UPDATE')
+                AND has_column_privilege('privchat_service_slots','ready','UPDATE')
+                AND (SELECT bool_and(has_table_privilege(t,'SELECT')) FROM unnest(ARRAY[
+                    'privchat_service_directory','privchat_service_slots','privchat_service_registrations']) t)
+                AND (SELECT bool_and(has_column_privilege('privchat_user_channels',col,'UPDATE')
+                    AND has_column_privilege('privchat_user_channels',col,'INSERT'))
+                    FROM unnest(ARRAY['is_hidden','is_pinned','is_muted','updated_at','sync_version']) col)")
+            .fetch_one(&pool).await?;
+        ensure!(ready, "missing standalone channel privileges");
+        self.channels = Some(pool);
+        Ok(self)
+    }
+
     pub async fn with_admin_reads(mut self, url: &str) -> Result<Self> {
         ensure!(self.planner.is_none(), "planner already handles administrative reads");
         let pool = primary::connect(url, primary::Access::Read, 4).await?;
@@ -244,6 +279,7 @@ impl ModerationService {
     }
 
     pub async fn with_planner(mut self, url: &str) -> Result<Self> {
+        ensure!(self.channels.is_none(), "Raft planning conflicts with standalone channels");
         ensure!(self.history.is_none() && self.admin_reads.is_none(), "planner includes login history and administrative reads");
         let pool = primary::connect(url, primary::Access::Write, 4).await?;
         sqlx::query("SELECT * FROM privchat_group_join_requests LIMIT 0")
@@ -357,8 +393,14 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
                 crate::channel::detail::serve(pool, request).await?
             }
+            Query::WritePreference(channel, user, op) => {
+                let pool = self.channels.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("standalone channel writes disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::Preference(channel, user, op)).await?
+            }
             Query::Entities(query) => {
-                let pool = self.planner.as_ref()
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("entity reads disabled"))?;
                 crate::channel::entities::serve(pool, query).await?
             }
@@ -881,7 +923,7 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
-                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some()) {
+                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
                     let base = if publication.as_ref().is_some_and(|p| p.writer.is_some()) {

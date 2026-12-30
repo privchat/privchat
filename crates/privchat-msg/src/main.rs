@@ -74,6 +74,15 @@ async fn main() -> Result<()> {
     };
     ensure!(!admin_reads || (!raft && settings.is_some()),
         "standalone admin reads require registered single Msg");
+    let channels = match std::env::var("PRIVCHAT_REMOTE_CHANNELS") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_CHANNELS must be 0 or 1"),
+    };
+    ensure!(!channels || (!raft && settings.is_some()),
+        "standalone channels require registered single Msg");
+    let mut channel_view = None;
     let mut admin_view = None;
     let mut history_view = None;
     let mut writer = None;
@@ -96,11 +105,14 @@ async fn main() -> Result<()> {
                 );
             }
             let agent = Agent::start(settings.clone(), Role::Msg, Some(bind.parse()?))?;
-            if history || admin_reads {
+            if history || admin_reads || channels {
                 let mut reads = agent.view();
                 reads.enable_moderation(&settings)?;
                 if write_login {
                     writer = Some((settings.cluster.clone(), settings.node.clone()));
+                }
+                if channels {
+                    channel_view = Some((reads.clone(), settings.cluster.clone(), settings.node.clone()));
                 }
                 if admin_reads {
                     admin_view = Some(reads.clone());
@@ -136,6 +148,7 @@ async fn main() -> Result<()> {
         ChatServer::new(cfg)
             .await?
             .with_standalone_login(history_view, writer).await?
+            .with_standalone_channels(channel_view).await?
             .with_standalone_admin_reads(admin_view)?
             .with_msg_directory(directory)
             .run_msg(bind, gates)

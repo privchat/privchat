@@ -36,6 +36,7 @@ pub enum Query<'a> {
     Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
     Preference(i64, i64, u8),
+    WritePreference(i64, i64, u8),
     DirectLookup(i64, i64),
     AdminRecipients(i64),
     DirectRead(i64, i64, i64),
@@ -174,8 +175,8 @@ impl<'a> Query<'a> {
                 b.put_u8(32);
                 b.put_i64(id);
             }
-            Self::Preference(channel, user, op) => {
-                b.put_u8(33);
+            Self::Preference(channel, user, op) | Self::WritePreference(channel, user, op) => {
+                b.put_u8(if matches!(self, Self::WritePreference(..)) { 35 } else { 33 });
                 b.put_i64(channel);
                 b.put_i64(user);
                 b.put_u8(op);
@@ -467,6 +468,7 @@ impl<'a> Query<'a> {
                     q.check()?;
                     Self::Entities(q)
                 }
+                35 if b > 0 && r.0.len() == 1 && (1..=6).contains(&r.0[0]) => Self::WritePreference(a, b, r.byte()?),
                 33 if b > 0 && r.0.len() == 1 && (1..=6).contains(&r.0[0]) => Self::Preference(a, b, r.byte()?),
                 30 if a < b && r.0.is_empty() => Self::DirectLookup(a, b),
                 9 if a < b && r.0.len() == 8 => {
@@ -781,6 +783,12 @@ impl Remote<'_> {
     pub async fn admin_recipients(&self, id: i64) -> Result<Bytes> {
         self.view.moderation_call(Query::AdminRecipients(id), self.trace).await
     }
+    pub async fn write_preference(&self, channel: i64, user: i64, op: u8) -> Result<()> {
+        let reply = self.view.moderation_call(Query::WritePreference(channel, user, op), self.trace).await?;
+        ensure!(reply.len() == 17 && reply[..8] == channel.to_be_bytes()
+            && reply[8..16] == user.to_be_bytes() && reply[16] == op, "preference write mismatch");
+        Ok(())
+    }
     pub async fn preference(&self, channel: i64, user: i64, op: u8) -> Result<Bytes> {
         self.view.moderation_call(Query::Preference(channel, user, op), self.trace).await
     }
@@ -1093,11 +1101,14 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::Entities(bad).encode(t).is_err());
     }
     for op in 1..=6 {
+        let write = Query::WritePreference(1, 2, op).encode(t)?;
+        assert!(matches!(Query::decode(&write)?.1, Query::WritePreference(1, 2, n) if n == op));
         let mut wire = Query::Preference(1, 2, op).encode(t)?.to_vec();
         assert!(matches!(Query::decode(&wire)?.1, Query::Preference(1, 2, n) if n == op));
         wire.push(0);
         assert!(Query::decode(&wire).is_err());
     }
+    assert!(Query::WritePreference(1, 2, 0).encode(t).is_err());
     assert!(Query::Preference(1, 2, 7).encode(t).is_err());
     assert!(Query::Preference(1, 0, 1).encode(t).is_err());
     let mut lookup = Query::DirectLookup(1, 2).encode(t)?.to_vec();

@@ -27,7 +27,22 @@ pub(super) async fn commit(
     token: Token,
     data: &[u8],
 ) -> Result<Vec<u8>> {
-    ensure!(who.role == Role::Msg, "wrong login writer role");
+    commit_command(pool, d, who, token, Command::Login(data)).await
+}
+
+pub(super) enum Command<'a> {
+    Login(&'a [u8]),
+    Preference(i64, i64, u8),
+}
+
+pub(super) async fn commit_command(
+    pool: &PgPool,
+    d: &Directory,
+    who: &Principal,
+    token: Token,
+    command: Command<'_>,
+) -> Result<Vec<u8>> {
+    ensure!(who.role == Role::Msg, "wrong standalone writer role");
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
@@ -46,10 +61,20 @@ pub(super) async fn commit(
         !sqlx::query_scalar::<_, bool>(HAS_RAFT_METADATA)
             .fetch_one(&mut *tx)
             .await?,
-        "standalone login writes disabled on Raft database"
+        "standalone writes disabled on Raft database"
     );
-    let reply = planning::write(&mut tx, data).await?;
-    // Lock the current lease only after the possibly contended token insert.
+    let reply = match command {
+        Command::Login(data) => planning::write(&mut tx, data).await?,
+        Command::Preference(channel, user, op) => {
+            crate::channel::preference::write_standalone(&mut tx, channel, user, op).await?;
+            let mut reply = Vec::with_capacity(17);
+            reply.extend(channel.to_be_bytes());
+            reply.extend(user.to_be_bytes());
+            reply.push(op);
+            reply
+        }
+    };
+    // Lock the current lease only after the possibly contended business write.
     // Recheck expiration after waiting for an in-flight directory update.
     let live: bool = sqlx::query_scalar(
         "SELECT expires_at > clock_timestamp() FROM (
@@ -75,7 +100,7 @@ pub(super) async fn commit(
     .fetch_optional(&mut *tx)
     .await?
     .unwrap_or(false);
-    ensure!(live, "expired login writer");
+    ensure!(live, "expired standalone writer");
     check_writer(&mut tx, marker).await?;
     tx.commit().await?;
     Ok(reply)
@@ -153,18 +178,45 @@ mod tests {
         };
         let req = Request::QueueLogin(login);
         let data = req.encode()?;
+        for sql in [
+            "INSERT INTO privchat_users(user_id,username,qr_key) VALUES(45678911,'peer','auditpeer')",
+            "INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id) VALUES(234,0,45678910,45678911)",
+            "INSERT INTO privchat_channel_participants(channel_id,user_id) VALUES(234,45678910)",
+        ] {sqlx::query(sql).execute(&pool).await?;}
+        let set_pin =
+            |op| commit_command(&pool, &d, &who, grant, Command::Preference(234, user, op));
+        let state = || {
+            sqlx::query_as::<_,(bool,i64)>("SELECT is_pinned,sync_version FROM privchat_user_channels WHERE channel_id=234 AND user_id=45678910").fetch_one(&pool)
+        };
         let guard = SingleInstanceGuard::acquire(&url).await?;
         assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
+        assert!(set_pin(4).await.is_err());
         mark_login_writer(&guard, d.cluster(), &who.node, boot).await?;
         for table in ["cursor", "routes", "retired", "projector"] {
             sqlx::query(&format!("CREATE TABLE privchat_raft_{table}(slot int)"))
                 .execute(&pool)
                 .await?;
             assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
+            assert!(set_pin(4).await.is_err());
             sqlx::query(&format!("DROP TABLE privchat_raft_{table}"))
                 .execute(&pool)
                 .await?;
         }
+        assert!(state().await.is_err());
+        assert_eq!(set_pin(4).await?.len(), 17);
+        let pinned = state().await?;
+        assert!(pinned.0);
+        set_pin(4).await?;
+        assert_eq!(state().await?, pinned);
+        assert!(commit_command(
+            &pool,
+            &d,
+            &who,
+            grant,
+            Command::Preference(234, user + 1, 4)
+        )
+        .await
+        .is_err());
         let first = commit(&pool, &d, &who, grant, &data).await?;
         let planning::Reply::Login { row, created: true } = req.decode_reply(&first)? else {
             anyhow::bail!("missing first login")
@@ -200,6 +252,8 @@ mod tests {
             .await?;
         assert_eq!(left, 0);
         d.drain(&who, grant).await?;
+        assert!(set_pin(3).await.is_err());
+        assert_eq!(state().await?, pinned);
         assert!(commit(&pool, &d, &who, grant, &request().encode()?)
             .await
             .is_err());

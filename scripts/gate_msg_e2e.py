@@ -2,7 +2,7 @@
 from raft_prefix_audit import compare as compare_prefix
 import pg_fixture_slots
 from raft_wal import Journal, fields as wal_fields
-import argparse, base64, hashlib, json, os, secrets, signal, socket, subprocess, tempfile, threading, time
+import argparse, base64, hashlib, json, os, re, secrets, signal, socket, subprocess, tempfile, threading, time
 from pathlib import Path
 from contextlib import ExitStack, closing, contextmanager
 
@@ -208,7 +208,6 @@ profile = "raft/release" if args.raft_release else ("release" if args.capacity e
 # Compare monolith and two-Gate deployments with the exact same isolated
 # Release binaries as Raft. The environment never implicitly enables Raft.
 if (single_directory or args.capacity or args.raft_release or (args.acceptance=="burst" and not args.raft)) and os.environ.get("PRIVCHAT_CAPACITY_BUILD"):
-    import re
     build=os.environ["PRIVCHAT_CAPACITY_BUILD"]
     if not re.fullmatch(r"phase3(-[a-z0-9]+)*",build):
         parser.error("invalid phase3 build name")
@@ -621,6 +620,32 @@ with ExitStack() as stack:
                 pairs = [tuple(map(int, row.split("|"))) for row in ticks.splitlines() if row]
                 assert len(pairs) == 2 and all(a == b for a, b in pairs) and pairs[0][0] < pairs[1][0]
                 print("PASS prepared login clock advanced across transactions", flush=True)
+                sql("""CREATE ROLE channel_writer LOGIN;
+                       ALTER ROLE channel_writer SET log_statement='all';
+                       GRANT SELECT(user_id,username,display_name,avatar_url) ON privchat_users TO channel_writer;
+                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
+                       GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version) ON privchat_groups TO channel_writer;
+                       GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
+                       GRANT SELECT(channel_id,user_id,left_at) ON privchat_channel_participants TO channel_writer;
+                       GRANT SELECT(channel_id,user_id,is_pinned,is_muted,is_hidden,unread_count,updated_at,sync_version),
+                             INSERT(channel_id,user_id,is_pinned,is_muted,is_hidden,updated_at,sync_version),
+                             UPDATE(is_pinned,is_muted,is_hidden,updated_at,sync_version) ON privchat_user_channels TO channel_writer;
+                       GRANT USAGE ON SEQUENCE privchat_channel_entity_sync_version_seq TO channel_writer;
+                       GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO channel_writer;
+                       GRANT UPDATE(revision) ON privchat_service_directory TO channel_writer;
+                       GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
+                       CREATE TABLE preference_changes(actor text,uid bigint,channel bigint);
+                       GRANT INSERT ON preference_changes TO channel_writer;
+                       CREATE FUNCTION record_preference() RETURNS trigger LANGUAGE plpgsql AS $$
+                       BEGIN
+                           INSERT INTO preference_changes VALUES(current_user,NEW.user_id,NEW.channel_id);
+                           RETURN NEW;
+                       END $$;
+                       CREATE TRIGGER record_preference AFTER UPDATE OF is_muted,is_hidden,is_pinned
+                       ON privchat_user_channels FOR EACH ROW EXECUTE FUNCTION record_preference()""")
+                logic_env["PRIVCHAT_CHANNEL_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "channel_writer@") + "?application_name=logic-channels")
+                discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"
                 sql("""CREATE ROLE admin_reader LOGIN;
                        ALTER ROLE admin_reader SET log_statement='all';
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status)
@@ -686,6 +711,16 @@ with ExitStack() as stack:
                     db["DATABASE_URL"].replace("fixture@", "login_writer@") + "?application_name=logic-login")
                 discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_HISTORY"] = "1"
                 discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_WRITE"] = "1"
+                for mode in ({}, {**discovery_env["1"], "PRIVCHAT_RAFT_CONFIG": "raft.toml"}):
+                    check = subprocess.run(
+                        [binary/"privchat-msg", "--config-file", "config.toml"],
+                        cwd=tmp, env={**env, **db, **mode, "PRIVCHAT_REMOTE_LOGIN_HISTORY":"0",
+                                      "PRIVCHAT_REMOTE_LOGIN_WRITE":"0", "PRIVCHAT_REMOTE_ADMIN_READS":"0",
+                                      "PRIVCHAT_REMOTE_CHANNELS":"1", "PRIVCHAT_MSG_BIND": f"{host}:{msg}",
+                                      "PRIVCHAT_GATE_KEYS": json.dumps(keys)},
+                        capture_output=True, timeout=10)
+                    if check.returncode != 1 or b"standalone channels require registered single Msg" not in check.stderr:
+                        raise RuntimeError("invalid standalone channel configuration was not rejected")
                 for mode in ({}, {**discovery_env["1"], "PRIVCHAT_RAFT_CONFIG": "raft.toml"}):
                     check = subprocess.run(
                         [binary/"privchat-msg", "--config-file", "config.toml"],
@@ -2237,6 +2272,33 @@ with ExitStack() as stack:
         verify_direct_lookup(db, admin, sql, tmp/"postgres.log", revoke=True)
         verify_system_senders(db, admin, sql, tmp/"postgres.log", stall=True, revoke=True)
         print("PASS standalone Logic admin column grants and revocation", flush=True)
+        def channel_probe(denied):
+            command = [binary/"examples/raft_native_probe", str(targets[0]), pin, str(subject)]
+            if denied:
+                command.append("expect-denied")
+            out = subprocess.check_output(command, env=env, cwd=tmp, timeout=35, text=True)
+            match = re.fullmatch(("denied" if denied else "preferences") + r" ([1-9][0-9]*) ([1-9][0-9]*)", out.strip())
+            if not match:
+                raise ValueError("missing standalone channel probe result")
+            uid, channel = map(int, match.groups())
+            row = sql(f"""SELECT is_pinned,is_muted,is_hidden FROM privchat_user_channels
+                WHERE user_id={uid} AND channel_id={channel}""")
+            assert row == ("f|f|f" if denied else "t|t|t")
+            changes = sql(f"""SELECT actor FROM preference_changes
+                WHERE uid={uid} AND channel={channel}""").splitlines()
+            assert changes == ([] if denied else ["channel_writer"] * 3)
+
+        offset = (tmp/"postgres.log").stat().st_size
+        channel_probe(False)
+        with (tmp/"postgres.log").open("rb") as stream:
+            stream.seek(offset)
+            assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", stream.read())) >= 2
+        sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer")
+        try:
+            channel_probe(True)
+        finally:
+            sql("GRANT UPDATE(is_pinned) ON privchat_user_channels TO channel_writer")
+        print("PASS standalone Logic channel sync and fenced preference writes", flush=True)
         uploads.issue()
         for part in range(3):
             uploads.advance(part)

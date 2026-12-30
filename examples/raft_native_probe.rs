@@ -108,6 +108,20 @@ async fn main() -> Result<()> {
             channel > 0 && direct["created"] == true,
             "expected new direct"
         );
+        if std::env::args().nth(4).as_deref() == Some("expect-denied") {
+            let rpc = RpcRequest {
+                route: routes::channel::PIN.into(),
+                body: serde_json::to_vec(&serde_json::json!({"channel_id":channel,"pinned":true}))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(
+                reply.code != 0,
+                "unexpected preference write after revocation"
+            );
+            println!("denied {} {}", account.user_id, channel);
+            return Ok(());
+        }
         for (route, body) in [
             (
                 routes::channel::PIN,

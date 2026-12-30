@@ -118,6 +118,7 @@ pub struct ChannelServiceStats {
 
 /// 频道服务（原会话服务）
 pub struct ChannelService {
+    pub(crate) channel_writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) admin_reads: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) moderation: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     /// 配置
@@ -172,6 +173,7 @@ impl ChannelService {
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
         Self {
             config,
+            channel_writer: Arc::default(),
             admin_reads: Arc::default(),
             moderation: Arc::default(),
             channel_repository,
@@ -204,7 +206,7 @@ impl ChannelService {
     fn entity_reads(&self) -> privchat_logic::channel::entities::Reads<'_> {
         privchat_logic::channel::entities::Reads {
             pool: self.pool(),
-            remote: self.moderation.get().map(|view| privchat_internal::directory_link::moderation::Remote {
+            remote: self.moderation.get().or_else(|| self.channel_writer.get()).map(|view| privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
             }),
@@ -295,6 +297,12 @@ impl ChannelService {
             if let Some(change) = plan {
                 regional::Image::Preference(change).submit_projected().await.map_err(regional::failure)?;
             }
+        } else if let Some(view) = self.channel_writer.get() {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            remote.write_preference(channel, user, op).await.map_err(regional::failure)?;
         } else {
             preference::standalone(self.pool(), channel, user, op).await.map_err(regional::failure)?;
         }

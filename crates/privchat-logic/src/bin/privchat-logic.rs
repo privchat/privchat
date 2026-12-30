@@ -79,6 +79,8 @@ async fn main() -> Result<()> {
     }
     let dir = Directory::connect(&std::env::var("DATABASE_URL")?, cfg.cluster).await?;
     dir.version().await?;
+    let channels = std::env::var_os("PRIVCHAT_CHANNEL_DATABASE_URL");
+    ensure!(channels.is_none() || args[0] == "--reads", "standalone channels require --reads");
     let admin_reads = std::env::var_os("PRIVCHAT_ADMIN_READ_DATABASE_URL");
     ensure!(admin_reads.is_none() || args[0] == "--reads", "administrative reads require --reads");
     let history = std::env::var_os("PRIVCHAT_LOGIN_HISTORY_DATABASE_URL");
@@ -92,6 +94,9 @@ async fn main() -> Result<()> {
             service = service
                 .with_planner(&std::env::var("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")?)
                 .await?;
+        }
+        if channels.is_some() {
+            service = service.with_channels(&std::env::var("PRIVCHAT_CHANNEL_DATABASE_URL")?).await?;
         }
         if admin_reads.is_some() {
             service = service.with_admin_reads(&std::env::var("PRIVCHAT_ADMIN_READ_DATABASE_URL")?).await?;

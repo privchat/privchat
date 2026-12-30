@@ -2724,3 +2724,32 @@ With development Msg, Logic and probe binaries and frozen Gate, File and
 SDK fixtures, message reconciliation took 27.746 seconds with PostgreSQL
 promotion and 18.580 seconds without promotion. All three voters matched
 through [50, 15] and [45, 20] respectively. Neither run measures capacity.
+
+### Independent Logic for single-Msg channel operations (2026-12-31)
+
+The standalone directory test now enables the channel pool documented
+in [Gate and Msg](../docs/GATE_MSG.md). Operation 34 serves channel,
+group and group-member sync. Operation 35 commits a user preference using
+the same transaction fencing as the standalone login writer. The two
+pools and switches are independent. Neither grants regional planning.
+The single-Msg process still owns its writer lock and uses PostgreSQL for
+other paths, including Direct creation.
+
+With development Msg, Logic and native probe builds, two frozen Gate and
+two File workers and the SDK fixture passed all ten phases. The probe
+verified full and incremental channel sync via the dedicated pool. Six
+preference RPCs produced exactly three updates attributed to channel_writer.
+Revoking UPDATE on is_pinned produced an RPC error and left a new user's
+preference row unchanged. The fixture restored the grant. The standalone
+audit requires this checkpoint. Login retries occurred after 37538 and
+30187 ms. Upload verification counted four publications and three claims.
+
+The 48 selected Rust tests included the disposable PostgreSQL writer
+fence test. Missing writer markers, each of four Raft metadata tables,
+a nonparticipant and a drained lease blocked writes. A repeated pin
+preserved the original row version. All 83 selected Python checks passed.
+
+The two-group regional regression with Logic replacement and PostgreSQL
+promotion converged in 19.051 seconds with matching applied prefixes
+[50, 15] on three voters. It used the regional planner and projector
+without the standalone channel pool. These were functional checks only.
