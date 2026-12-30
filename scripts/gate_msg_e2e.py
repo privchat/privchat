@@ -587,7 +587,8 @@ with ExitStack() as stack:
             discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                   {node: f"{host}:{t}" for node,t in gate_ports.items()},
                                   projection=f"{host}:{port()}" if args.remote_projection else None,
-                                  files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak)
+                                  files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak,
+                                  msg_issuer=single_directory)
             logic_env = dict(db)
             if args.remote_projection:
                 if args.acceptance == "burst":
@@ -1946,9 +1947,11 @@ with ExitStack() as stack:
         from gate_msg_acceptance import until
         def registered():
             rows = sql("""SELECT role,node FROM privchat_service_slots WHERE cluster='fixture'
-                AND NOT draining AND NOT retired AND expires_at>clock_timestamp() AND ready>0""")
-            return {f"1|{node}" for node in keys} | {"2|1","3|file-1","3|file-2"} <= set(rows.splitlines())
+                AND NOT draining AND NOT retired AND expires_at>clock_timestamp() AND ready=CASE role WHEN 4 THEN 8 WHEN 3 THEN 6 ELSE 1 END""")
+            required = {f"1|{node}" for node in keys} | {"2|1", "3|file-1", "3|file-2", "4|msg-issuer"}
+            return required <= set(rows.splitlines())
         until(registered, 30)
+        print("PASS standalone Msg issuer lease before test issuer startup", flush=True)
         uploads.issue()
         for part in range(3):
             uploads.advance(part)

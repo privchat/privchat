@@ -12,6 +12,7 @@ class FileEvidence(unittest.TestCase):
     def test_standalone_requires_discovery_all_checkpoints_and_sdk(self):
         rows = [
             "isolated phase3-123 release",
+            "PASS standalone Msg issuer lease before test issuer startup",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",

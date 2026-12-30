@@ -10,7 +10,11 @@ are partial implementations.
 Phase 3 preflight runs `bash scripts/gate-msg-e2e.sh multi --directory`
 with the frozen release. Two Gates start without static Msg seeds and
 serve ten SDK phases through one standalone Msg. One Logic handles
-discovery and publication for two File workers. A test issuer drives
+discovery and publication for two File workers. Msg loads
+`PRIVCHAT_FILE_OPENER` with two private `file_node` sources and its own
+issuer certificate. The audit requires its live issuer lease before
+starting a separate test issuer with a distinct identity. This checks
+registration only for the application issuer. The test issuer drives
 resumable uploads and claims separately from the SDK. Msg still uses
 PostgreSQL directly. The following checks remain open.
 

@@ -11,6 +11,9 @@ class UploadProbe:
         self.tmp, self.sql = tmp, sql
         self.workers = []
         peers = {p["node"]: p for p in json.loads((tmp/"logic.json").read_text())["peers"]}
+        issuers = ["issuer"]
+        if "msg-issuer" in peers:
+            issuers.append("msg-issuer")
         key = tmp/"site.key"
         key.write_bytes(base64.urlsafe_b64encode(bytes([0x5a])*32).rstrip(b"="))
         key.chmod(0o600)
@@ -22,7 +25,7 @@ class UploadProbe:
             staging.mkdir(parents=True)
             control = dict(bind=peers[node]["address"], certificate=str(tmp/(node+".pem")),
                            key=str(tmp/(node+".key")), ca=str(tmp/"directory-ca.pem"),
-                           logic_fingerprints=[peers["issuer"]["fingerprint"]])
+                           logic_fingerprints=[peers[name]["fingerprint"] for name in issuers])
             completion = dict(source=15+i, storage_root=str(volume), base_urls=bases, keys={1:str(key)})
             config = tmp/(node+"-listener.json")
             config.write_text(json.dumps(dict(bind=f"127.0.0.1:{port}", session_root=str(staging),
@@ -32,9 +35,16 @@ class UploadProbe:
                                                      "--config-file", config], clients[node]))
             files.append(dict(node=node, server_name="localhost", storage_source_id=15+i,
                               upload_url=bases[15+i].replace("/files", "/api/app/files")))
-        issuer = json.loads((tmp/"issuer.json").read_text())
-        (tmp/"issuer.json").write_text(json.dumps(dict(directory=issuer, files=files,
-                                                      independent_completion=True, remote_grants=True)))
+        for name in issuers:
+            path = tmp/(name+".json")
+            settings = dict(directory=json.loads(path.read_text()), files=files,
+                            independent_completion=True, remote_grants=True)
+            path.write_text(json.dumps(settings))
+        if "msg-issuer" in peers:
+            with (tmp/"config.toml").open("a") as config:
+                for source, base in bases.items():
+                    config.write(f'\n[[file.storage_sources]]\nid = {source}\nstorage_type = "file_node"\nbase_url = "{base}"\n')
+            clients["1"]["PRIVCHAT_FILE_OPENER"] = str(tmp/"msg-issuer.json")
         (tmp/"file-ports.json").write_text(json.dumps(list(ports.values())))
         sql("""
             CREATE SEQUENCE fixture_grant_attempt;
