@@ -66,6 +66,15 @@ async fn main() -> Result<()> {
         _ => anyhow::bail!("PRIVCHAT_REMOTE_LOGIN_WRITE must be 0 or 1"),
     };
     ensure!(!write_login || history, "remote login writes require standalone login history");
+    let admin_reads = match std::env::var("PRIVCHAT_REMOTE_ADMIN_READS") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_ADMIN_READS must be 0 or 1"),
+    };
+    ensure!(!admin_reads || (!raft && settings.is_some()),
+        "standalone admin reads require registered single Msg");
+    let mut admin_view = None;
     let mut history_view = None;
     let mut writer = None;
     let projection_seeds = std::env::var_os("PRIVCHAT_PROJECTION_SEEDS");
@@ -87,13 +96,18 @@ async fn main() -> Result<()> {
                 );
             }
             let agent = Agent::start(settings.clone(), Role::Msg, Some(bind.parse()?))?;
-            if history {
+            if history || admin_reads {
                 let mut reads = agent.view();
                 reads.enable_moderation(&settings)?;
                 if write_login {
                     writer = Some((settings.cluster.clone(), settings.node.clone()));
                 }
-                history_view = Some(reads);
+                if admin_reads {
+                    admin_view = Some(reads.clone());
+                }
+                if history {
+                    history_view = Some(reads);
+                }
             }
             let mut view = agent.view();
             if plans {
@@ -122,6 +136,7 @@ async fn main() -> Result<()> {
         ChatServer::new(cfg)
             .await?
             .with_standalone_login(history_view, writer).await?
+            .with_standalone_admin_reads(admin_view)?
             .with_msg_directory(directory)
             .run_msg(bind, gates)
             .await

@@ -35,6 +35,8 @@ class FileEvidence(unittest.TestCase):
             "login notice retry intervals ms 30000 30751",
             "PASS login notice retried with original message ID",
             "PASS standalone Logic login history with SELECT-only role",
+            "remote system sender demotion fenced",
+            "PASS standalone Logic admin column grants and revocation",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",

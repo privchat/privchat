@@ -2917,7 +2917,7 @@ async fn lookup_direct_channel(
     }
     let (left, right) = (left as i64, right as i64);
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
-    let row = if let Some(view) = state.channel_service.moderation.get() {
+    let row = if let Some(view) = admin_read_view(&state) {
         let remote = privchat_internal::directory_link::moderation::Remote {
             view,
             trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
@@ -3076,11 +3076,15 @@ async fn search_messages(
     }))
 }
 
+fn admin_read_view(state: &AdminServerState) -> Option<&privchat_internal::directory_agent::View> {
+    state.channel_service.admin_reads.get().or_else(|| state.channel_service.moderation.get())
+}
+
 async fn sender_reads(state: &AdminServerState) -> Result<privchat_logic::identity::system_sender::Reads<'_>> {
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
     Ok(privchat_logic::identity::system_sender::Reads {
         pool: state.channel_service.pool(),
-        remote: state.channel_service.moderation.get().map(|view| {
+        remote: admin_read_view(state).map(|view| {
             privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),

@@ -103,6 +103,8 @@ def reconnect(lines):
 def verify_standalone(lines, profile):
     lease = "PASS standalone Msg issuer lease before test issuer startup"
     history = "PASS standalone Logic login history with SELECT-only role"
+    demotion = "remote system sender demotion fenced"
+    admin = "PASS standalone Logic admin column grants and revocation"
     writes = "PASS standalone Logic login writes with dedicated role"
     retry = "PASS login notice retried with original message ID"
     clock = "PASS prepared login clock advanced across transactions"
@@ -112,12 +114,12 @@ def verify_standalone(lines, profile):
     match = re.fullmatch(prefix + r" ([0-9]+) ([0-9]+)", timing[0]) if len(timing) == 1 else None
     if not match or min(int(match[1]), int(match[2])) < 30_000:
         raise ValueError("missing or premature login notice retry")
-    checkpoints = [clock, lease, writes, replacement, timing[0], retry, history] + [
+    checkpoints = [clock, lease, writes, replacement, timing[0], retry, history, demotion, admin] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
     if (lines[:1] != [f"isolated {profile} release"]
-            or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history) or line.startswith("remote File owners")] != checkpoints
+            or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, demotion, admin) or line.startswith("remote File owners")] != checkpoints
             or lines[-5:] != ["PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS Logic executed four SDK existence checks",

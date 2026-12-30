@@ -8,6 +8,21 @@
 
 单 Msg 仍在本地处理投影和审核。只有已注册的 Raft Msg 可以配置 `PRIVCHAT_PROJECTION_SEEDS` 启用远程投影，或设置 `PRIVCHAT_REMOTE_MODERATION=1` 或 `plan` 启用远程审核。即使两项均启用，Msg 仍需要 PostgreSQL 连接和写入者锁。请保留 Msg 的数据库配置。
 
+### 单 Msg 的私聊频道和系统发送者查询
+
+已注册的单 Msg 可单独启用远程管理查询，无需启用 Raft 或远程登录审计。先升级所有 Logic，使用 `--reads` 启动并配置 `PRIVCHAT_MODERATION_DATABASE_URL`。另将 `PRIVCHAT_ADMIN_READ_DATABASE_URL` 指向同一 PostgreSQL 主库，使用专用只读角色。下例假设已创建 `admin_reader`，且该角色具有连接数据库和使用 public 模式的权限。
+
+```sql
+GRANT SELECT(user_id, username, display_name, avatar_url, user_type)
+    ON public.privchat_users TO admin_reader;
+GRANT SELECT(channel_id, channel_type, direct_user1_id, direct_user2_id)
+    ON public.privchat_channels TO admin_reader;
+```
+
+Logic 启动时检查主库和列权限。这个连接池最多使用 4 个连接，默认事务只读。不要同时配置区域规划连接 `PRIVCHAT_MODERATION_PLAN_DATABASE_URL`。Raft 部署沿用[区域规划配置](REGIONAL_RAFT.md)。
+
+所有 Logic 就绪后，在单 Msg 设置 `PRIVCHAT_REMOTE_ADMIN_READS=1` 并重启。管理端 URL 和 `X-Service-Key` 不变。私聊频道查找、系统发送者列表及非默认发送者类型检查经 msgtrans 调用 Logic。远端失败时请求报错。发送时仍需 Msg 写入事务中的账号行锁和角色复核，保留 Msg 的数据库权限。回退时先关闭 Msg 开关并重启，再撤掉 Logic 的独立连接池。
+
 ### 单 Msg 的管理端登录记录查询
 
 已注册的单 Msg 可选用独立 Logic 查询登录日志列表、总数和详情。先在所有 Logic 节点使用 `--reads`，配置 `PRIVCHAT_MODERATION_DATABASE_URL`，并将 `PRIVCHAT_LOGIN_HISTORY_DATABASE_URL` 指向同一 PostgreSQL 主库。为后一个连接单独分配只需读取 `privchat_login_logs` 的账号。多 File 部署需保留原有的发布服务环境变量。

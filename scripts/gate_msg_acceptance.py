@@ -387,7 +387,7 @@ def admin_reader(db, admin, route):
     return get
 
 
-def verify_system_senders(db, admin, sql, pg_log, *, stall=False):
+def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False):
     listing = admin_reader(db, admin, "system-messages/senders")
     send = admin_reader(db, admin, "messages/send-system")
     ordinary = int(sql("SELECT user_id FROM privchat_users WHERE user_type=0 AND user_id>1 ORDER BY user_id LIMIT 1"))
@@ -420,6 +420,14 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False):
         raise ValueError("missing remote sender listing")
     if len(re.findall(prefix + rb"SELECT user_type FROM privchat_users WHERE user_id=\$1[ \t]*$", data)) != 2:
         raise ValueError("missing remote sender checks")
+    if revoke:
+        sql("REVOKE SELECT(user_type) ON privchat_users FROM admin_reader")
+        try:
+            listing("", 500)
+            reject(ordinary, 500)
+        finally:
+            sql("GRANT SELECT(user_type) ON privchat_users TO admin_reader")
+        reject(ordinary, 400)
     if stall:
         # The lock is transaction-scoped and expires even if the test fails.
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
@@ -463,7 +471,7 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False):
     assert sql(f"SELECT count(*) FROM privchat_messages WHERE content::text LIKE '%{marker}%'") == "0"
 
 
-def verify_direct_lookup(db, admin, sql, pg_log):
+def verify_direct_lookup(db, admin, sql, pg_log, *, revoke=False):
     get = admin_reader(db, admin, "direct-channels/lookup")
     pair = sql("""SELECT channel_id,direct_user1_id,direct_user2_id FROM privchat_channels
                   WHERE channel_type=0 AND direct_user1_id<>direct_user2_id
@@ -485,6 +493,13 @@ def verify_direct_lookup(db, admin, sql, pg_log):
         queries = re.findall(rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: SELECT channel_id FROM privchat_channels WHERE channel_type=0[ \t]*$", stream.read())
     if len(queries) != 3:
         raise ValueError("expected three direct lookups on Logic planner")
+    if revoke:
+        sql("REVOKE SELECT(channel_id) ON privchat_channels FROM admin_reader")
+        try:
+            lookup(left, right, 500)
+        finally:
+            sql("GRANT SELECT(channel_id) ON privchat_channels TO admin_reader")
+        assert lookup(left, right)["channel_id"] == channel
 
 
 def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):

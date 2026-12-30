@@ -118,6 +118,7 @@ pub struct ChannelServiceStats {
 
 /// 频道服务（原会话服务）
 pub struct ChannelService {
+    pub(crate) admin_reads: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) moderation: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     /// 配置
     config: ChannelServiceConfig,
@@ -170,6 +171,7 @@ impl ChannelService {
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
         Self {
             config,
+            admin_reads: Arc::default(),
             moderation: Arc::default(),
             channel_repository,
             channels: Arc::new(RwLock::new(HashMap::new())),

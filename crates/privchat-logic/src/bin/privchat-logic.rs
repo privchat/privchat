@@ -83,6 +83,8 @@ async fn main() -> Result<()> {
         .await?;
     let dir = Directory::open(pool, cfg.cluster).await?;
     dir.version().await?;
+    let admin_reads = std::env::var_os("PRIVCHAT_ADMIN_READ_DATABASE_URL");
+    ensure!(admin_reads.is_none() || args[0] == "--reads", "administrative reads require --reads");
     let history = std::env::var_os("PRIVCHAT_LOGIN_HISTORY_DATABASE_URL");
     ensure!(history.is_none() || args[0] == "--reads", "login history requires --reads");
     let login_writer = std::env::var_os("PRIVCHAT_LOGIN_WRITE_DATABASE_URL");
@@ -94,6 +96,9 @@ async fn main() -> Result<()> {
             service = service
                 .with_planner(&std::env::var("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")?)
                 .await?;
+        }
+        if admin_reads.is_some() {
+            service = service.with_admin_reads(&std::env::var("PRIVCHAT_ADMIN_READ_DATABASE_URL")?).await?;
         }
         if history.is_some() {
             service = service.with_history(&std::env::var("PRIVCHAT_LOGIN_HISTORY_DATABASE_URL")?).await?;

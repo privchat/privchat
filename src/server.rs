@@ -366,6 +366,20 @@ impl ChatServer {
         Ok(self)
     }
 
+    #[cfg(feature = "projection-link")]
+    pub fn with_standalone_admin_reads(
+        self,
+        view: Option<privchat_internal::directory_agent::View>,
+    ) -> anyhow::Result<Self> {
+        if let Some(view) = view {
+            anyhow::ensure!(!crate::regional::enabled() && view.remote_moderation(),
+                "invalid standalone administrative reader");
+            anyhow::ensure!(self.channel_service.admin_reads.set(view).is_ok(),
+                "duplicate standalone administrative reader");
+        }
+        Ok(self)
+    }
+
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {

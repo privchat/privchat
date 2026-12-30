@@ -621,6 +621,15 @@ with ExitStack() as stack:
                 pairs = [tuple(map(int, row.split("|"))) for row in ticks.splitlines() if row]
                 assert len(pairs) == 2 and all(a == b for a, b in pairs) and pairs[0][0] < pairs[1][0]
                 print("PASS prepared login clock advanced across transactions", flush=True)
+                sql("""CREATE ROLE admin_reader LOGIN;
+                       ALTER ROLE admin_reader SET log_statement='all';
+                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type)
+                         ON privchat_users TO admin_reader;
+                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id)
+                         ON privchat_channels TO admin_reader""")
+                logic_env["PRIVCHAT_ADMIN_READ_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "admin_reader@") + "?application_name=logic-planner")
+                discovery_env["1"]["PRIVCHAT_REMOTE_ADMIN_READS"] = "1"
                 sql("""CREATE ROLE history_reader LOGIN;
                        ALTER ROLE history_reader SET log_statement='all';
                        GRANT SELECT ON privchat_login_logs TO history_reader""")
@@ -2220,6 +2229,10 @@ with ExitStack() as stack:
         print("PASS login notice retried with original message ID", flush=True)
         verify_login_history(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
         print("PASS standalone Logic login history with SELECT-only role", flush=True)
+        from gate_msg_acceptance import verify_direct_lookup, verify_system_senders
+        verify_direct_lookup(db, admin, sql, tmp/"postgres.log", revoke=True)
+        verify_system_senders(db, admin, sql, tmp/"postgres.log", stall=True, revoke=True)
+        print("PASS standalone Logic admin column grants and revocation", flush=True)
         uploads.issue()
         for part in range(3):
             uploads.advance(part)

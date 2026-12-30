@@ -136,6 +136,7 @@ pub use login_writer::mark_login_writer;
 
 pub struct ModerationService {
     login_writer: Option<sqlx::PgPool>,
+    admin_reads: Option<sqlx::PgPool>,
     history: Option<sqlx::PgPool>,
     planner: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
@@ -156,6 +157,7 @@ impl ModerationService {
         }
         Ok(Self {
             login_writer: None,
+            admin_reads: None,
             history: None,
             planner: None,
             pool,
@@ -182,6 +184,28 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub async fn with_admin_reads(mut self, url: &str) -> Result<Self> {
+        ensure!(self.planner.is_none(), "planner already handles administrative reads");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .after_connect(|conn, _| Box::pin(async move {
+                sqlx::query("SET default_transaction_read_only = on").execute(conn).await?;
+                Ok(())
+            }))
+            .connect(url).await?;
+        let primary: bool = sqlx::query_scalar("SELECT NOT pg_is_in_recovery()")
+            .fetch_one(&pool).await?;
+        ensure!(primary, "administrative reads require the primary");
+        for sql in [
+            "SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0",
+            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id FROM privchat_channels LIMIT 0",
+        ] {
+            sqlx::query(sql).execute(&pool).await?;
+        }
+        self.admin_reads = Some(pool);
+        Ok(self)
+    }
+
     pub async fn with_history(mut self, url: &str) -> Result<Self> {
         ensure!(self.planner.is_none(), "login history already uses the planner");
         let pool = sqlx::postgres::PgPoolOptions::new()
@@ -200,7 +224,7 @@ impl ModerationService {
     }
 
     pub async fn with_planner(mut self, url: &str) -> Result<Self> {
-        ensure!(self.history.is_none(), "planner includes login history");
+        ensure!(self.history.is_none() && self.admin_reads.is_none(), "planner includes login history and administrative reads");
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(4)
             .connect(url)
@@ -351,11 +375,13 @@ impl ModerationService {
                 crate::channel::GroupIntent::serve(pool, data).await?
             }
             Query::SystemSender(data) => {
-                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
                 crate::identity::system_sender::serve(pool, data).await?
             }
             Query::DirectLookup(left, right) => {
-                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
                 let id = crate::channel::lookup_direct(pool, left, right).await?;
                 privchat_internal::directory_link::moderation::direct_lookup_reply(left, right, id)?
             }
