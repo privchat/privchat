@@ -59,6 +59,9 @@ class Phase3Runner(unittest.TestCase):
             elif [[ "$command" == *" --bin privchat-logic "* ]]; then
                 [[ "$command" == *" --features privchat-logic/directory-link "* ]]
                 touch "$d"/{privchat-msg,privchat-gate,privchat-logic,privchat-file}
+            elif [[ "$command" == *" --test resumable_upload_e2e_test "* ]]; then
+                mkdir -p "$d/deps"
+                touch "$d/deps/resumable_upload_e2e_test-fake"
             elif [[ "$command" == *" --example capacity_ping "* ]]; then
                 touch "$d"/examples/{capacity_ping,raft_native_probe}
             else
@@ -109,7 +112,7 @@ class Phase3Runner(unittest.TestCase):
         for repo in (self.repo, self.repo.parent/"privchat-sdk"):
             self.assertFalse((repo/"target"/self.profile/"release/intermediate").exists())
         self.assertEqual((self.out/"acceptance.status").read_text().splitlines(),
-                         "frozen timeout native faults recovery archive migrate remote-projection remote-burst capacity pool smoke routed-smoke passed".split())
+                         "file frozen timeout native faults recovery archive migrate remote-projection remote-burst capacity pool smoke routed-smoke passed".split())
         self.assertEqual(self.invoke("verify-inputs").returncode, 0)
         (self.repo.parent/"privchat-sdk/target"/self.profile/"release/examples/accounts").write_text("edit")
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)

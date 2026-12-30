@@ -27,14 +27,14 @@ snapshot_sources() {
 }
 
 fixture_hashes() {
-    shasum -a 256 scripts/server-targets.sh scripts/raft-phase3.sh scripts/raft_phase3_audit.py scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
+    shasum -a 256 scripts/server-targets.sh scripts/raft-phase3.sh scripts/phase3_file.py scripts/raft_phase3_audit.py scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
         scripts/raft_{fault,recovery,capacity,soak}_release.py scripts/gate-msg-{capacity,e2e}.sh \
         scripts/{gate_msg_e2e,directory_fixture,pg_fixture_slots,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
         ../privchat-sdk/scripts/restart-fault-proxy.py
 }
 
 binary_hashes() {
-    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe} \
+    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe,examples/file_listener_test} \
         "../privchat-sdk/$release/examples/accounts"
 }
 
@@ -67,7 +67,14 @@ build_and_keep() (
             done
             cargo build --locked --release --target-dir "$work" -p privchat \
                 --example capacity_ping --example raft_native_probe
-            files+=(examples/capacity_ping examples/raft_native_probe) ;;
+            cargo build --locked --release --target-dir "$work" -p privchat --test resumable_upload_e2e_test
+            local harnesses=()
+            for binary in "$work"/release/deps/resumable_upload_e2e_test-*; do
+                if [[ -f "$binary" && -x "$binary" ]]; then harnesses+=("$binary"); fi
+            done
+            [[ ${#harnesses[@]} == 1 ]] || { echo "expected one File test harness" >&2; exit 1; }
+            cp "${harnesses[0]}" "$work/release/examples/file_listener_test"
+            files+=(examples/capacity_ping examples/raft_native_probe examples/file_listener_test) ;;
         sdk)
             files=(examples/accounts)
             cargo build --locked --release --target-dir "$work" "$@" ;;
@@ -148,6 +155,7 @@ snapshot_sources start
 for repo in privchat privchat-sdk msgtrans privchat-protocol; do
     cmp "$dir/$repo.sources" "$dir/$repo.start"
 done
+step file python3 scripts/phase3_file.py "$profile"
 step frozen python3 scripts/raft_frozen_ingress.py --raft-release
 step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
 step native python3 scripts/raft_native_ingress.py --raft-release

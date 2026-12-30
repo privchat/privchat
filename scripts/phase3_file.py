@@ -1,0 +1,85 @@
+"""Run the frozen File/Logic integration harness on private PostgreSQL sockets."""
+from pathlib import Path
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+from pg_fixture_slots import startup
+
+
+CASES = {
+    "file_resumes_embedded_session_without_database_credentials",
+    "logic_opens_a_proxy_upload_on_registered_file",
+    "placement_avoids_dead_workers_and_preserves_existing_uploads",
+    "independent_file_completes_with_private_staging",
+    "two_private_volumes_keep_the_winning_object_source",
+}
+
+
+def verify(lines, profile):
+    if lines[:1] != [f"isolated {profile} File release"]:
+        raise ValueError("wrong File build")
+    cases = [line for line in lines if line.startswith("test file_listener::")]
+    summaries = [line for line in lines if line.startswith("test result:")]
+    if (sorted(cases) != sorted(f"test file_listener::{name} ... ok" for name in CASES)
+            or len(summaries) != 1 or not re.fullmatch(
+                r"test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s",
+                summaries[0])):
+        raise ValueError("missing or failed File cases")
+    return sorted(CASES)
+
+
+def main(profile):
+    if not re.fullmatch(r"phase3-\d{14}", profile):
+        raise ValueError("invalid profile")
+    release = (Path("target") / profile / "release").resolve(strict=True)
+    print(f"isolated {profile} File release", flush=True)
+    with tempfile.TemporaryDirectory(prefix="pc-file-", dir="/tmp") as tmp:
+        env = {k:v for k,v in os.environ.items()
+               if not k.startswith(("PG", "PRIVCHAT_", "DATABASE_URL", "RUST_TEST"))}
+        env.update(PGHOST=tmp, PGPORT="5432", PGUSER="fixture")
+
+        def run(*args, timeout=60, **kwargs):
+            return subprocess.run(args, env=env, cwd=tmp, check=True, timeout=timeout, **kwargs)
+
+        run("initdb", "-D", "pg", "-U", "fixture", "-A", "trust",
+            "--locale=C", "-E", "UTF8", stdout=subprocess.DEVNULL)
+        try:
+            with startup(False):
+                run("pg_ctl", "-D", "pg", "-o", f"-h '' -k {tmp}", "-l", "pg.log", "-w", "start")
+            url = "postgres://fixture@" + quote(tmp, safe="") + "/"
+            for db in ("files_test", "directory_test"):
+                run("createdb", db)
+                env["DATABASE_URL"] = url + db
+                run(release / "privchat-logic", "migrate")
+            del env["DATABASE_URL"]
+            env.update(PRIVCHAT_TEST_DATABASE_URL=url+"files_test",
+                       PRIVCHAT_TEST_DIRECTORY_URL=url+"directory_test",
+                       PRIVCHAT_TEST_BIN_DIR=str(release))
+            cmd = [release / "examples/file_listener_test", "file_listener::", "--ignored",
+                   "--test-threads=1", "--color=never"]
+            # A killed Rust harness cannot run its child-process Drop guards.
+            with subprocess.Popen(cmd, env=env, cwd=tmp, start_new_session=True,
+                                  stdout=subprocess.PIPE, text=True) as proc:
+                try:
+                    output, _ = proc.communicate(timeout=240)
+                    print(output, flush=True)
+                    if proc.returncode:
+                        raise subprocess.CalledProcessError(proc.returncode, cmd)
+                finally:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            verify([f"isolated {profile} File release", *output.splitlines()], profile)
+        finally:
+            if (Path(tmp) / "pg/postmaster.pid").exists():
+                run("pg_ctl", "-D", "pg", "-m", "fast", "-w", "stop")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

@@ -8,6 +8,22 @@ from unittest.mock import patch
 import raft_phase3_audit as audit
 
 
+class FileEvidence(unittest.TestCase):
+    def test_requires_all_five_distinct_cases_for_the_exact_release(self):
+        from phase3_file import CASES, verify
+        profile = "phase3-20261228172052"
+        header = f"isolated {profile} File release"
+        rows = [f"test file_listener::{name} ... ok" for name in sorted(CASES)]
+        summary = "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 5.38s"
+        self.assertEqual(len(verify([header, *rows, summary], profile)), 5)
+        for lines in ([header, *rows[1:], summary], [header, *rows[1:], rows[1], summary],
+                      [header, *rows, summary, summary], [header, summary.replace("5 passed", "0 passed")],
+                      [header, *rows, summary.replace("0 ignored", "1 ignored")],
+                      [header + "2", *rows, summary], [header, *rows]):
+            with self.assertRaises(ValueError):
+                verify(lines, profile)
+
+
 class Pair(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()

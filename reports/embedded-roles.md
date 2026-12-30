@@ -1519,8 +1519,22 @@ access until the remaining application migration is complete.
 ### Remote projection release checks
 
 The Phase 3 preflight builds and hashes the monolith, Gate, Msg, Logic,
-File and the test executables. Hashing File checks artifact integrity
-only. The crash and burst scenarios exercise messaging. Two stages use real directory registration,
+File and the test executables. The file stage runs the frozen
+`examples/file_listener_test` harness against the built Logic and File
+processes. This harness is only in the acceptance profile. The two
+shipping modes retain their original binary lists.
+
+The stage starts a private Unix-socket PostgreSQL instance and runs
+`privchat-logic migrate` on separate application and directory databases.
+It requires all five named File cases to pass serially. They cover
+legacy session resume without File database credentials, proxy creation,
+placement after worker loss, private staging and deduplication across
+two private volumes. An empty filter match, missing case or duplicate
+result fails the stage and the independent audit. The token issuer in
+these tests runs in the harness. They do not cover simultaneous Raft
+failover and upload recovery.
+
+The crash and burst scenarios exercise messaging. Two stages use real directory registration,
 two Gates, three voters and an independent Logic process. Use the same
 isolated build profile for the server and SDK accounts executable.
 
@@ -1639,3 +1653,11 @@ passed.** The final four-group burst reached P99 943.685 ms. Workers
 The one-minute host load was 16.23 and another Release build overlapped
 this run. Voter 1 averaged 19.840 ms per journal flush. The measurements
 cannot isolate the effect of the SDK change or establish capacity.
+
+### File preflight validation
+
+A local optimized harness with 32 codegen units and LTO disabled ran
+all five File cases against the diagnostic Logic and File binaries from
+fe7ea20 in 109.07 s. The verifier accepted the five distinct case records.
+This validates the File stage separately. A full preflight still requires
+every artifact to come from the same frozen build.
