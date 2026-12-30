@@ -577,6 +577,35 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &lease,
             trace,
         };
+        use privchat_logic::channel::DirectPlan;
+        let DirectPlan::New(cmd) =
+            DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
+        else {
+            anyhow::bail!("expected new direct channel");
+        };
+        let direct = cmd.channel;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM privchat_channels WHERE channel_id=$1)",
+        )
+        .bind(direct)
+        .fetch_one(&pool)
+        .await?;
+        assert!(!exists, "preview must roll back");
+        let mut tx = pool.begin().await?;
+        cmd.persist(&mut tx).await?;
+        tx.commit().await?;
+        let row:(String,String,i64)=sqlx::query_as("SELECT create_source,create_source_id,(SELECT count(*) FROM privchat_channel_participants WHERE channel_id=$1) FROM privchat_channels WHERE channel_id=$1")
+            .bind(direct).fetch_one(&pool).await?;
+        assert_eq!(row, ("invite".into(), "42".into(), 2));
+        assert!(
+            matches!(DirectPlan::remote(&remote,owner,member,None,None).await?,DirectPlan::Existing(id) if id==direct as u64)
+        );
+        assert!(remote.direct(member, owner, None, None).await.is_err());
+        let projected =
+            privchat_logic::channel::DirectRow::remote(&remote, owner, member, direct).await?;
+        assert_eq!(projected.channel_id, direct);
+        assert!(remote.direct_read(owner, member + 1, direct).await.is_err());
+        assert!(remote.direct_read(owner, member, g).await.is_err());
         use privchat_internal::moderation::Action;
         use privchat_logic::membership::Membership;
         let until = chrono::Utc::now().timestamp_millis() + 60000;
@@ -786,6 +815,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(wrong.direct(owner, member, None, None).await.is_err());
         assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
         let mut stale = lease.clone();
         stale.enable_moderation(&settings("gate"))?;
@@ -797,6 +827,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.direct(owner, member, None, None).await.is_err());
         assert!(remote.claimed(11, &device, 7, Some(&key)).await.is_err());
         sqlx::query("DELETE FROM privchat_message_dedup WHERE dedup_key=$1")
             .bind(&key)

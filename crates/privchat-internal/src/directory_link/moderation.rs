@@ -3,7 +3,21 @@ use super::*;
 use crate::moderation::{Action, Audience, Moderation, Predecessor, Target};
 pub const HEADER: &[u8] = b"PC/logic/moderation/1";
 pub const MAX_CHANGE: usize = 64 * 1024;
+fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>> {
+    let len = u16::from_be_bytes(r.take(2)?.try_into()?);
+    if len == u16::MAX {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(r.take(len as usize)?)?;
+    ensure!(
+        !text.contains('\0') && text.chars().count() <= limit,
+        "invalid direct source"
+    );
+    Ok(Some(text))
+}
 pub enum Query<'a> {
+    DirectRead(i64, i64, i64),
+    Direct(i64, i64, Option<&'a str>, Option<&'a str>),
     Device(i64, i64, Uuid),
     Refusal(i64, i64),
     Until(i64, i64),
@@ -17,6 +31,26 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::DirectRead(left, right, id) => {
+                b.put_u8(9);
+                b.put_i64(left);
+                b.put_i64(right);
+                b.put_i64(id);
+            }
+            Self::Direct(left, right, source, id) => {
+                b.put_u8(8);
+                b.put_i64(left);
+                b.put_i64(right);
+                for field in [source, id] {
+                    if let Some(s) = field {
+                        ensure!(s.len() <= 1024, "oversized direct source");
+                        b.put_u16(s.len() as u16);
+                        b.put_slice(s.as_bytes());
+                    } else {
+                        b.put_u16(u16::MAX);
+                    }
+                }
+            }
             Self::Device(sender, version, device) => {
                 b.put_u8(7);
                 b.put_i64(sender);
@@ -120,6 +154,17 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                9 if a < b && r.0.len() == 8 => {
+                    let id = r.number()?;
+                    ensure!(id > 0, "invalid direct ID");
+                    Self::DirectRead(a, b, id)
+                }
+                8 if a < b => {
+                    let source = direct_field(&mut r, 64)?;
+                    let id = direct_field(&mut r, 256)?;
+                    ensure!(r.0.is_empty(), "trailing direct request");
+                    Self::Direct(a, b, source, id)
+                }
                 7 if b > 0 && r.0.len() == 16 => Self::Device(a, b, r.id()?),
                 6 if b > 0 && r.0.is_empty() => Self::Refusal(a, b),
                 1 if b > 0 && r.0.is_empty() => Self::Until(a, b),
@@ -203,6 +248,31 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn direct(
+        &self,
+        left: i64,
+        right: i64,
+        source: Option<&str>,
+        source_id: Option<&str>,
+    ) -> Result<Bytes> {
+        let reply = self
+            .view
+            .moderation_call(Query::Direct(left, right, source, source_id), self.trace)
+            .await?;
+        ensure!(
+            matches!((reply.first(), reply.len()), (Some(1), 25) | (Some(2), 57)),
+            "direct plan unavailable"
+        );
+        Ok(reply)
+    }
+    pub async fn direct_read(&self, left: i64, right: i64, id: i64) -> Result<Bytes> {
+        let reply = self
+            .view
+            .moderation_call(Query::DirectRead(left, right, id), self.trace)
+            .await?;
+        ensure!(reply.first() == Some(&1), "direct read unavailable");
+        Ok(reply)
+    }
     pub async fn receipt_session(&self, sender: i64, version: i64, device: Uuid) -> Result<bool> {
         let reply = self
             .view
@@ -336,6 +406,21 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::decode(&wire[..wire.len() - 1]).is_err());
     wire.push(0);
     assert!(Query::decode(&wire).is_err());
+    let mut direct = Query::Direct(1, 2, Some("来源"), None).encode(t)?.to_vec();
+    assert!(matches!(
+        Query::decode(&direct)?.1,
+        Query::Direct(1, 2, Some("来源"), None)
+    ));
+    for n in 0..direct.len() {
+        assert!(Query::decode(&direct[..n]).is_err());
+    }
+    direct.push(0);
+    assert!(Query::decode(&direct).is_err());
+    assert!(Query::Direct(2, 1, None, None).encode(t).is_err());
+    assert!(Query::Direct(1, 2, Some(&"a".repeat(65)), None)
+        .encode(t)
+        .is_err());
+    assert!(Query::Direct(1, 2, None, Some("a\0")).encode(t).is_err());
     let mut refusal = Query::Refusal(1, 2).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&refusal)?.1, Query::Refusal(1, 2)));
     assert!(Query::decode(&refusal[..refusal.len() - 1]).is_err());

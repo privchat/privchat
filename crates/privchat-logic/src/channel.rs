@@ -229,3 +229,179 @@ pub enum DirectPlan {
     Existing(u64),
     New(CreateDirect),
 }
+
+impl DirectPlan {
+    /// Preview all constraints before proposing. Only Raft projection may commit the rows.
+    pub async fn preview(
+        pool: &sqlx::PgPool,
+        left: i64,
+        right: i64,
+        source: Option<&str>,
+        source_id: Option<&str>,
+    ) -> Result<Self> {
+        let mut tx = pool.begin().await?;
+        let plan = CreateDirect::plan(&mut tx, left, right, source, source_id).await?;
+        if let Self::New(cmd) = &plan {
+            cmd.validate()?;
+            cmd.persist(&mut tx).await?;
+        }
+        tx.rollback().await?;
+        Ok(plan)
+    }
+
+    #[cfg(feature = "directory-link")]
+    pub(crate) fn reply(&self, left: i64, right: i64) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(57);
+        let channel = match self {
+            Self::Existing(id) => i64::try_from(*id)?,
+            Self::New(cmd) => cmd.channel,
+        };
+        ensure!(channel > 0, "invalid direct ID");
+        buf.push(if matches!(self, Self::New(_)) { 2 } else { 1 });
+        for n in [left, right, channel] {
+            buf.extend_from_slice(&n.to_be_bytes());
+        }
+        if let Self::New(cmd) = self {
+            for n in std::iter::once(cmd.created).chain(cmd.versions) {
+                buf.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        Ok(buf)
+    }
+
+    #[cfg(feature = "directory-link")]
+    pub async fn remote(
+        remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+        left: i64,
+        right: i64,
+        source: Option<&str>,
+        source_id: Option<&str>,
+    ) -> Result<Self> {
+        let reply = remote.direct(left, right, source, source_id).await?;
+        Self::decode(&reply, left, right, source, source_id)
+    }
+
+    #[cfg(feature = "directory-link")]
+    fn decode(
+        data: &[u8],
+        left: i64,
+        right: i64,
+        source: Option<&str>,
+        source_id: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(
+            matches!((data.first(), data.len()), (Some(1), 25) | (Some(2), 57)),
+            "invalid direct reply"
+        );
+        let number =
+            |offset: usize| i64::from_be_bytes(data[offset..offset + 8].try_into().unwrap());
+        ensure!(
+            left > 0 && left < right && number(1) == left && number(9) == right && number(17) > 0,
+            "wrong direct pair or channel"
+        );
+        if data[0] == 1 {
+            return Ok(Self::Existing(number(17) as u64));
+        }
+        let cmd = CreateDirect {
+            channel: number(17),
+            left,
+            right,
+            source: source.map(str::to_owned),
+            source_id: source_id.map(str::to_owned),
+            created: number(25),
+            versions: [number(33), number(41), number(49)],
+        };
+        cmd.validate()?;
+        Ok(Self::New(cmd))
+    }
+}
+
+#[cfg(all(test, feature = "directory-link"))]
+#[test]
+fn moderation_direct_reply_is_bound_to_pair_and_version_order() {
+    let cmd = DirectPlan::New(CreateDirect {
+        channel: 9,
+        left: 2,
+        right: 3,
+        source: None,
+        source_id: None,
+        created: 8,
+        versions: [1, 2, 3],
+    });
+    let mut wire = cmd.reply(2, 3).unwrap();
+    let decode = |data: &[u8]| DirectPlan::decode(data, 2, 3, None, None);
+    assert!(matches!(decode(&wire), Ok(DirectPlan::New(_))));
+    for n in 0..wire.len() {
+        assert!(decode(&wire[..n]).is_err());
+    }
+    assert!(DirectPlan::decode(&wire, 2, 4, None, None).is_err());
+    wire[56] = 2;
+    assert!(decode(&wire).is_err());
+    let mut old = DirectPlan::Existing(4).reply(2, 3).unwrap();
+    assert!(matches!(decode(&old), Ok(DirectPlan::Existing(4))));
+    old.push(0);
+    assert!(decode(&old).is_err());
+}
+
+/// Only the projected private conversation for the requested pair may satisfy a read.
+#[derive(sqlx::FromRow, Serialize, Deserialize)]
+pub struct DirectRow {
+    pub channel_id: i64,
+    pub direct_user1_id: i64,
+    pub direct_user2_id: i64,
+    pub last_message_id: Option<i64>,
+    pub last_message_at: Option<i64>,
+    pub message_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub sync_version: i64,
+}
+impl DirectRow {
+    fn check(&self, left: i64, right: i64, id: i64) -> Result<()> {
+        ensure!(
+            left > 0
+                && left < right
+                && id > 0
+                && self.channel_id == id
+                && self.direct_user1_id.min(self.direct_user2_id) == left
+                && self.direct_user1_id.max(self.direct_user2_id) == right,
+            "wrong projected direct channel"
+        );
+        Ok(())
+    }
+    pub async fn read(pool: &sqlx::PgPool, left: i64, right: i64, id: i64) -> Result<Self> {
+        let row=sqlx::query_as::<_,Self>("SELECT channel_id,direct_user1_id,direct_user2_id,last_message_id,last_message_at,message_count,created_at,updated_at,sync_version FROM privchat_channels WHERE channel_id=$1 AND channel_type=0")
+            .bind(id).fetch_one(pool).await?;
+        row.check(left, right, id)?;
+        Ok(row)
+    }
+    #[cfg(feature = "directory-link")]
+    fn codec() -> impl bincode::Options {
+        use bincode::Options;
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_big_endian()
+            .with_limit(80)
+            .reject_trailing_bytes()
+    }
+    #[cfg(feature = "directory-link")]
+    pub(crate) fn reply(&self) -> Result<Vec<u8>> {
+        use bincode::Options;
+        let mut data = vec![1];
+        Self::codec().serialize_into(&mut data, self)?;
+        Ok(data)
+    }
+    #[cfg(feature = "directory-link")]
+    pub async fn remote(
+        remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+        left: i64,
+        right: i64,
+        id: i64,
+    ) -> Result<Self> {
+        use bincode::Options;
+        let data = remote.direct_read(left, right, id).await?;
+        let row: Self = Self::codec().deserialize(&data[1..])?;
+        row.check(left, right, id)?;
+        Ok(row)
+    }
+}

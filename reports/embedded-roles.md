@@ -1158,6 +1158,41 @@ The original 160-byte request limit remains on listeners without
 a planner. Deploy all Logic seeds before enabling the new voters.
 The Raft WAL and client protocol remain unchanged.
 
+## Direct conversation creation
+
+In a single Region with `PRIVCHAT_REMOTE_MODERATION=plan`, Msg holds the
+regional ordering guard from the sorted user pair lookup through projected
+readback. Logic checks for an existing direct channel in either direction.
+For a new pair the planner reserves a channel ID and three ordered versions,
+previews the channel, both participants and both user rows, then rolls the
+transaction back. PostgreSQL sequence gaps after a failed preview are
+expected. No conversation is published by the planner. Msg reconstructs
+the existing CreateDirect command using the original source fields and
+submits it through Raft. The WAL format is unchanged.
+
+Use a planner principal on the projection primary with SELECT on channels,
+INSERT on channels, participants and user channels, and USAGE on the
+channel ID and channel entity version sequences. Upgrade all planning
+seeds before enabling this path. An unavailable planner or readback fails
+the request without a local retry. A lost response after projection can
+be retried with the same pair. A new Msg process still needs database
+access for other operations, including legacy user row repair on an
+existing conversation. Embedded regional mode calls the same Logic
+preview and read routines directly.
+
+Operations 8 and 9 use the leased Msg moderation connection with the same
+trace ID in msgtrans metadata. Both carry two positive ascending signed
+64-bit user IDs in big-endian order. Operation 8 adds two optional UTF-8
+strings, each prefixed with a 16-bit byte count (65535 means absent).
+Source and source ID allow 64 and 256 Unicode characters respectively.
+An existing response carries tag 1, the pair and the channel ID (25 bytes).
+Tag 2 adds creation time in milliseconds and three increasing versions
+(57 bytes). Operation 9 supplies the channel ID and returns version 1
+plus a bounded fixed-integer big-endian bincode DirectRow. Both ends
+verify the pair and the projected channel ID. A group cannot satisfy
+this read. The service caches the validated direct members without
+loading the participant projection again.
+
 ## Approval reads
 
 With `PRIVCHAT_REMOTE_MODERATION=plan`, the approval repository sends

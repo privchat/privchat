@@ -3,32 +3,43 @@
 use super::*;
 use sqlx::PgPool;
 
-pub use privchat_logic::channel::CreateDirect;
-use privchat_logic::channel::DirectPlan;
+use privchat_logic::channel::{DirectPlan, DirectRow};
 
 pub(crate) async fn get_or_create(
     pool: &PgPool,
+    view: Option<&privchat_internal::directory_agent::View>,
     left: u64,
     right: u64,
     source: Option<&str>,
     source_id: Option<&str>,
-) -> Result<(u64, bool)> {
+) -> Result<(DirectRow, bool)> {
     let left = i64::try_from(left)?;
     let right = i64::try_from(right)?;
     ensure!(left > 0 && left < right, "invalid direct pair");
     let _guard = order().await?;
-    let mut tx = pool.begin().await?;
-    let command = match CreateDirect::plan(&mut tx, left, right, source, source_id).await? {
-        DirectPlan::Existing(id) => {
-            tx.rollback().await?;
-            return Ok((id, false));
-        }
-        DirectPlan::New(command) => command,
+    let remote = view.map(
+        |view| privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        },
+    );
+    let plan = if let Some(remote) = &remote {
+        DirectPlan::remote(remote, left, right, source, source_id).await?
+    } else {
+        DirectPlan::preview(pool, left, right, source, source_id).await?
     };
-    let channel = command.channel;
-    let image = Image::CreateDirect(command);
-    image.persist(&mut tx).await?;
-    tx.rollback().await?;
-    image.submit_projected().await?;
-    Ok((channel.try_into()?, true))
+    let (id, created) = match plan {
+        DirectPlan::Existing(id) => (i64::try_from(id)?, false),
+        DirectPlan::New(command) => {
+            let channel = command.channel;
+            Image::CreateDirect(command).submit_projected().await?;
+            (channel, true)
+        }
+    };
+    let row = if let Some(remote) = &remote {
+        DirectRow::remote(remote, left, right, id).await?
+    } else {
+        DirectRow::read(pool, left, right, id).await?
+    };
+    Ok((row, created))
 }

@@ -70,13 +70,14 @@ pub trait ChannelRepository: Send + Sync {
 /// 会话仓库 (PostgreSQL 实现)
 #[derive(Clone)]
 pub struct PgChannelRepository {
+    pub(crate) direct_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pool: Arc<PgPool>,
 }
 
 impl PgChannelRepository {
     /// 创建新的会话仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self { pool, direct_view: Default::default() }
     }
 
     /// 获取数据库连接池（用于直接执行 SQL）
@@ -283,14 +284,16 @@ impl ChannelRepository for PgChannelRepository {
         };
 
         if crate::regional::enabled() {
-            let (id, created) = crate::regional::direct::get_or_create(
-                self.pool.as_ref(), left, right, source, source_id,
+            let (row, created) = crate::regional::direct::get_or_create(
+                self.pool.as_ref(), self.direct_view.get(), left, right, source, source_id,
             )
             .await
             .map_err(|e| DatabaseError::Database(format!("regional direct channel: {e}")))?;
-            let channel = self.find_by_id(id).await?.ok_or_else(|| {
-                DatabaseError::NotFound("missing projected direct channel".to_string())
-            })?;
+            let channel = Channel::from_db_row(
+                row.channel_id, 0, Some(row.direct_user1_id), Some(row.direct_user2_id),
+                None, row.last_message_id, row.last_message_at, row.message_count,
+                row.created_at, row.updated_at, row.sync_version,
+            );
             return Ok((channel, created));
         }
 

@@ -124,6 +124,24 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::DirectRead(left, right, id) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                crate::channel::DirectRow::read(pool, left, right, id)
+                    .await?
+                    .reply()?
+            }
+            Query::Direct(left, right, source, source_id) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                crate::channel::DirectPlan::preview(pool, left, right, source, source_id)
+                    .await?
+                    .reply(left, right)?
+            }
             Query::Device(sender, version, device) => {
                 let pool = self
                     .planner

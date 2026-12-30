@@ -3884,38 +3884,27 @@ impl ChannelService {
             .await
             .map_err(|e| ServerError::Database(format!("get_or_create_direct_channel: {}", e)))?;
         let channel_id = channel.id;
-        if created {
+        // Regional readback already validated the canonical pair after projection.
+        // New commands install both user rows atomically. Retain legacy row repair
+        // only for existing conversations and the non-regional path.
+        let regional = regional::enabled();
+        if !regional || !created {
             self.ensure_user_channel_rows(channel_id, &[user_id, target_user_id])
                 .await?;
+        }
+        if regional {
+            self.channels.write().await.insert(channel_id, channel);
+        } else if created || self.get_channel_opt(channel_id).await.is_none() {
             if let Err(e) = self
                 .create_private_chat_with_id(user_id, target_user_id, channel_id)
                 .await
             {
-                tracing::warn!(
-                    "⚠️ 同步私聊频道到缓存失败: {}，channel_id={}",
-                    e,
-                    channel_id
-                );
+                tracing::warn!("同步私聊频道到缓存失败: {}，channel_id={}", e, channel_id);
             }
+        }
+        if created {
             self.announce_direct_channel_created(user_id, target_user_id, channel_id)
                 .await;
-        } else if self.get_channel_opt(channel_id).await.is_none() {
-            self.ensure_user_channel_rows(channel_id, &[user_id, target_user_id])
-                .await?;
-            // 已存在但缓存没有，从 DB 加载到缓存
-            if let Err(e) = self
-                .create_private_chat_with_id(user_id, target_user_id, channel_id)
-                .await
-            {
-                tracing::warn!(
-                    "⚠️ 加载已存在私聊到缓存失败: {}，channel_id={}",
-                    e,
-                    channel_id
-                );
-            }
-        } else {
-            self.ensure_user_channel_rows(channel_id, &[user_id, target_user_id])
-                .await?;
         }
 
         // DB hydration and already-cached paths must converge on the same direct lookup index.
