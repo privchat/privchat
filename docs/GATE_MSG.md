@@ -18,7 +18,11 @@
 
 先升级所有 Msg 和 Logic，再启用远程写入。所有启动路径都需要新版写入者锁。请勿混用旧版或在线切换到 Raft。Logic 需在上述查询配置之外设置 `PRIVCHAT_LOGIN_WRITE_DATABASE_URL`，指向与目录、Msg 相同的 PostgreSQL 主库。使用[单独的写入账号](../reports/embedded-roles.md#standalone-login-writes-through-logic)。Msg 同时设置 `PRIVCHAT_REMOTE_LOGIN_HISTORY=1` 和 `PRIVCHAT_REMOTE_LOGIN_WRITE=1` 后重启。调用只经已注册的 Msg 发出，Msg 仍持有数据库单写者锁。
 
-远程写失败时不回退到本地写入。单 Msg 的审计失败仍记录警告并跳过登录提醒，已完成的登录不受影响。回退时先关闭 Msg 写入开关并重启，等旧事务排空再移除 Logic 的写入连接。Raft 部署沿用 `PRIVCHAT_REMOTE_MODERATION=plan`，不启用此处的单 Msg 登录读写开关。
+上线前先运行新版 `privchat-logic migrate` 应用 `017_login_notice`，并向 Logic 写入账号授予 `privchat_login_notices` 表的 SELECT、INSERT、UPDATE 和 DELETE 权限。先升级全部 Logic，再升级 Msg。
+
+远程写失败时不回退到本地写入，已完成的登录不受影响。启用系统消息后，符合首次设备和令牌时限条件的提醒随登录记录一起提交。即使 Msg 丢失登录写入回执，队列仍会保留提醒。Msg 每批领取最多 16 条，未确认的任务在 30 秒后可再次领取。系统消息按登录记录 ID 去重。确认代表消息已提交，客户端是否已读需另行查询。
+
+停用远程写入或系统消息之前，先停新登录流量，确认 `SELECT count(*) FROM privchat_login_notices` 返回 0。回退时先关闭 Msg 写入开关并重启，等旧事务排空再移除 Logic 的写入连接。Raft 部署沿用 `PRIVCHAT_REMOTE_MODERATION=plan`，不启用此处的单 Msg 登录读写开关。
 
 ## 构建
 

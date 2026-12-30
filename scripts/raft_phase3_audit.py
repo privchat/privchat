@@ -104,12 +104,14 @@ def verify_standalone(lines, profile):
     lease = "PASS standalone Msg issuer lease before test issuer startup"
     history = "PASS standalone Logic login history with SELECT-only role"
     writes = "PASS standalone Logic login writes with dedicated role"
-    checkpoints = [lease, writes, history] + [
+    retry = "PASS login notice retried with original message ID"
+    clock = "PASS prepared login clock advanced across transactions"
+    checkpoints = [clock, lease, writes, retry, history] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
     if (lines[:1] != [f"isolated {profile} release"]
-            or [line for line in lines if line in (lease, writes, history) or line.startswith("remote File owners")] != checkpoints
+            or [line for line in lines if line in (clock, lease, writes, retry, history) or line.startswith("remote File owners")] != checkpoints
             or lines[-5:] != ["PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS Logic executed four SDK existence checks",

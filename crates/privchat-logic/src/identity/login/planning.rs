@@ -34,6 +34,15 @@ pub(super) mod optional_json {
 pub enum Request {
     Create(Box<CreateLoginLogRequest>),
     Notify { id: i64, method: String, at: i64 },
+    QueueLogin(Box<CreateLoginLogRequest>),
+    ClaimNotices,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct PendingNotice {
+    pub log_id: i64,
+    pub user_id: i64,
+    pub device_type: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +58,7 @@ pub enum Reply {
         at: i64,
         submit: bool,
     },
+    Notices(Vec<PendingNotice>),
 }
 
 fn codec() -> impl Options {
@@ -62,7 +72,8 @@ fn codec() -> impl Options {
 impl Request {
     fn validate(&self) -> Result<()> {
         match self {
-            Self::Create(req) => ensure!(
+            Self::ClaimNotices => (),
+            Self::Create(req) | Self::QueueLogin(req) => ensure!(
                 req.user_id > 0 && !req.token_jti.is_empty() && req.token_jti.chars().count() <= 64,
                 "invalid login identity"
             ),
@@ -83,7 +94,16 @@ impl Request {
         ensure!(bytes.len() <= LIMIT as usize, "oversize login reply");
         let reply: Reply = codec().deserialize(bytes)?;
         match (self, &reply) {
-            (Self::Create(req), Reply::Login { row, created }) => {
+            (Self::ClaimNotices, Reply::Notices(rows)) => {
+                ensure!(
+                    rows.len() <= 16
+                        && rows
+                            .iter()
+                            .all(|r| r.log_id > 0 && r.user_id > 0 && r.device_type.len() <= 128),
+                    "invalid login notice batch"
+                );
+            }
+            (Self::Create(req) | Self::QueueLogin(req), Reply::Login { row, created }) => {
                 ensure!(
                     row.log_id > 0
                         && req.user_id == row.user_id
@@ -123,6 +143,10 @@ impl Request {
     }
 
     pub async fn execute(self, pool: &PgPool) -> Result<Reply> {
+        ensure!(
+            !matches!(self, Self::QueueLogin(_) | Self::ClaimNotices),
+            "standalone only"
+        );
         self.validate()?;
         let mut tx = pool.begin().await?;
         let answer = self.apply(&mut tx).await?;
@@ -132,7 +156,21 @@ impl Request {
 
     async fn apply(self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Reply> {
         let (answer, change) = match self {
-            Self::Create(req) => {
+            Self::ClaimNotices => {
+                let rows = sqlx::query_as::<_, PendingNotice>(
+                    "WITH pending AS (
+                       SELECT log_id FROM public.privchat_login_notices
+                       WHERE due_at <= now_millis() ORDER BY due_at, log_id LIMIT 16 FOR UPDATE SKIP LOCKED
+                     ), claimed AS (
+                       UPDATE public.privchat_login_notices n SET due_at=now_millis()+30000
+                       FROM pending p WHERE n.log_id=p.log_id RETURNING n.log_id
+                     )
+                     SELECT l.log_id,l.user_id,l.device_type FROM claimed
+                     JOIN public.privchat_login_logs l USING(log_id)"
+                ).fetch_all(&mut **tx).await?;
+                return Ok(Reply::Notices(rows));
+            }
+            Self::Create(req) | Self::QueueLogin(req) => {
                 let (row, created) = super::plan(tx, *req).await?;
                 let change = created.then(|| LoginAudit::Created(Box::new(row.clone())));
                 (
@@ -181,10 +219,27 @@ pub(crate) async fn write(
     ensure!(data.len() <= LIMIT as usize, "oversize login write");
     let query: Request = codec().deserialize(data)?;
     query.validate()?;
-    if let Request::Create(req) = &query {
+    let enqueue = matches!(query, Request::QueueLogin(_));
+    if let Request::Create(req) | Request::QueueLogin(req) = &query {
         super::standalone::lock_identity(tx, req).await?;
     }
-    Ok(codec().serialize(&query.apply(tx).await?)?)
+    let reply = query.apply(tx).await?;
+    match &reply {
+        Reply::Login { row, created: true } if enqueue && row.is_new_device => {
+            sqlx::query("INSERT INTO public.privchat_login_notices(log_id) VALUES($1)")
+                .bind(row.log_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Reply::Notification { id, .. } => {
+            sqlx::query("DELETE FROM public.privchat_login_notices WHERE log_id=$1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+        }
+        _ => (),
+    }
+    Ok(codec().serialize(&reply)?)
 }
 
 pub async fn serve(pool: &PgPool, data: &[u8]) -> Result<Vec<u8>> {

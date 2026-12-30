@@ -394,19 +394,22 @@ impl MessageHandler for ConnectMessageHandler {
         // 不变（first_device_login=false），所以走 refresh 的 ConnectAuth 不会再次提示
         // "您的账号在 xxx 设备登录了。"，避免每次 refresh 后重复打扰。
         let token_age_secs = Utc::now().timestamp().saturating_sub(claims.iat);
-        if first_token_auth && first_device_login && token_age_secs <= 120 {
+        if first_token_auth && first_device_login && token_age_secs <= 120
+            && self.login_log_repository.writer.get().is_none()
+        {
             // spawn 到后台，不阻塞认证响应
             let channel_service = self.channel_service.clone();
             let message_service = self.message_service.clone();
             let system_message_enabled = self.system_message_enabled;
-            let connect_req = connect_request.clone();
+            let device_type = connect_request.device_info.device_type;
             tokio::spawn(async move {
                 if !system_message_enabled {
                     return;
                 }
                 if let Err(e) = Self::send_login_notice_message_bg(
                     user_id,
-                    &connect_req,
+                    device_type,
+                    None,
                     channel_service,
                     message_service,
                 )
@@ -570,7 +573,9 @@ impl ConnectMessageHandler {
             metadata: None,
         };
 
-        let (log, created) = self.login_log_repository.create_once(log_request).await?;
+        let queue_notice = self.system_message_enabled
+            && Utc::now().timestamp().saturating_sub(claims.iat) <= 120;
+        let (log, created) = self.login_log_repository.create_once(log_request, queue_notice).await?;
         if created && log.is_suspicious() {
             warn!(user_id, risk_score, "suspicious login recorded");
         }
@@ -596,41 +601,13 @@ impl ConnectMessageHandler {
         Ok(0)
     }
 
-    async fn send_login_notice_message(
-        &self,
+    pub(crate) async fn send_login_notice_message_bg(
         user_id: u64,
-        connect_request: &privchat_protocol::protocol::AuthorizationRequest,
-    ) -> anyhow::Result<()> {
-        if !self.system_message_enabled {
-            return Ok(());
-        }
-
-        if !self.auto_create_system_channel
-            && self
-                .channel_service
-                .get_system_channel_id_for_user(user_id)
-                .await
-                .is_none()
-        {
-            return Ok(());
-        }
-
-        Self::send_login_notice_message_bg(
-            user_id,
-            connect_request,
-            self.channel_service.clone(),
-            self.message_service.clone(),
-        )
-        .await
-    }
-
-    /// 后台发送登录通知（static 版本，用于 tokio::spawn）
-    async fn send_login_notice_message_bg(
-        user_id: u64,
-        connect_request: &privchat_protocol::protocol::AuthorizationRequest,
+        device_type: privchat_protocol::protocol::DeviceType,
+        log_id: Option<i64>,
         channel_service: Arc<ChannelService>,
         message_service: Arc<MessageService>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i64> {
         let (channel_id, _) = channel_service
             .get_or_create_direct_channel(
                 user_id,
@@ -641,10 +618,10 @@ impl ConnectMessageHandler {
             .await
             .map_err(|e| anyhow::anyhow!("get_or_create system channel failed: {}", e))?;
 
-        let device_label = login_device_label(connect_request.device_info.device_type);
+        let device_label = login_device_label(device_type);
         let content = format!("您的账号在 {} 登录了。", device_label);
 
-        message_service
+        let sent = message_service
             .send_message(ServerSendMessageRequest {
                 channel_id,
                 sender_id: crate::config::SYSTEM_USER_ID,
@@ -653,13 +630,13 @@ impl ConnectMessageHandler {
                 metadata: serde_json::Value::Object(serde_json::Map::new()),
                 channel_type: privchat_protocol::protocol::ChannelType::Direct.as_wire(), // DM (system ↔ user)
                 recipient_user_ids: vec![user_id],
-                dedup_key: None,
+                dedup_key: log_id.map(|id| format!("service-notice:login:{id}")),
                 attachment_refs_override: None,
             })
             .await
             .map_err(|e| anyhow::anyhow!("send login notice failed: {}", e))?;
 
-        Ok(())
+        Ok(sent.created_at)
     }
 }
 

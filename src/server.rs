@@ -2001,6 +2001,7 @@ impl ChatServer {
         });
         let serve_result = tokio::select! {
             result = serve => result,
+            result = self.run_login_notices() => result,
             result = self.notice_worker.run_notices(self.msg_directory.as_ref()) => result,
             signal = Self::wait_for_shutdown_signal() => {
                 info!("Received shutdown signal: {signal}");
@@ -2163,6 +2164,48 @@ impl ChatServer {
             subscribe_manager: self.subscribe_manager.clone(),
             presence_service: self.presence_service.clone(),
             qr_login_publisher: self.qr_login_publisher.clone(),
+        }
+    }
+
+    async fn run_login_notices(&self) -> Result<(), ServerError> {
+        use crate::handler::connect_message_handler::ConnectMessageHandler;
+        use privchat_protocol::protocol::DeviceType;
+        if !self.config.system_message.enabled || self.login_log_repository.writer.get().is_none() {
+            return std::future::pending().await;
+        }
+        let mut failed = false;
+        loop {
+            let mut delay = Duration::from_secs(1);
+            match self.login_log_repository.pending_notices().await {
+                Ok(rows) => {
+                    failed = false;
+                    if rows.len() == 16 {
+                        delay = Duration::from_millis(10);
+                    }
+                    for row in rows {
+                        let result = async {
+                            let at = ConnectMessageHandler::send_login_notice_message_bg(
+                                row.user_id as u64,
+                                DeviceType::from_str(&row.device_type),
+                                Some(row.log_id),
+                                self.channel_service.clone(),
+                                self.message_service.clone(),
+                            ).await?;
+                            self.login_log_repository.mark_notification_sent(row.log_id, "system", at).await
+                        }.await;
+                        if result.is_err() {
+                            warn!(log_id = row.log_id, "login notice pending retry");
+                        }
+                    }
+                }
+                Err(_) => {
+                    if !failed {
+                        warn!("login notice queue unavailable");
+                    }
+                    failed = true;
+                }
+            }
+            tokio::time::sleep(delay).await;
         }
     }
 

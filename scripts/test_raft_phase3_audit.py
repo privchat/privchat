@@ -28,8 +28,10 @@ class FileEvidence(unittest.TestCase):
     def test_standalone_requires_discovery_all_checkpoints_and_sdk(self):
         rows = [
             "isolated phase3-123 release",
+            "PASS prepared login clock advanced across transactions",
             "PASS standalone Msg issuer lease before test issuer startup",
             "PASS standalone Logic login writes with dedicated role",
+            "PASS login notice retried with original message ID",
             "PASS standalone Logic login history with SELECT-only role",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",

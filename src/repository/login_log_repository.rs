@@ -59,7 +59,7 @@ impl LoginLogRepository {
 
     /// 创建登录日志
     pub async fn create(&self, req: CreateLoginLogRequest) -> Result<LoginLog> {
-        Ok(self.create_once(req).await?.0)
+        Ok(self.create_once(req, false).await?.0)
     }
 
     async fn write_remote(
@@ -74,11 +74,32 @@ impl LoginLogRepository {
         request.decode_reply(&reply)
     }
 
-    pub(crate) async fn create_once(&self, req: CreateLoginLogRequest) -> Result<(LoginLog, bool)> {
+    pub(crate) async fn pending_notices(&self) -> Result<Vec<planning::PendingNotice>> {
+        let view = self
+            .writer
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("missing login writer"))?;
+        let planning::Reply::Notices(rows) =
+            Self::write_remote(view, planning::Request::ClaimNotices).await?
+        else {
+            anyhow::bail!("missing login notices")
+        };
+        Ok(rows)
+    }
+
+    pub(crate) async fn create_once(
+        &self,
+        req: CreateLoginLogRequest,
+        queue_notice: bool,
+    ) -> Result<(LoginLog, bool)> {
         let result = if crate::regional::enabled() {
             crate::regional::login::create(self, req).await?
         } else if let Some(view) = self.writer.get() {
-            let request = planning::Request::Create(Box::new(req));
+            let request = if queue_notice {
+                planning::Request::QueueLogin(Box::new(req))
+            } else {
+                planning::Request::Create(Box::new(req))
+            };
             let planning::Reply::Login { row, created } = Self::write_remote(view, request).await?
             else {
                 anyhow::bail!("missing login write response")

@@ -170,6 +170,10 @@ impl ModerationService {
             "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'
                 AND has_table_privilege('privchat_login_logs','SELECT')
                 AND has_table_privilege('privchat_login_logs','INSERT')
+                AND has_table_privilege('privchat_login_notices','SELECT')
+                AND has_table_privilege('privchat_login_notices','INSERT')
+                AND has_table_privilege('privchat_login_notices','UPDATE')
+                AND has_table_privilege('privchat_login_notices','DELETE')
                 AND has_sequence_privilege('privchat_login_logs_log_id_seq','USAGE')")
             .fetch_one(&pool).await?;
         ensure!(ready && !sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)

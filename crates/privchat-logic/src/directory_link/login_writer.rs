@@ -143,7 +143,15 @@ mod tests {
                 metadata: None,
             }))
         };
-        let req = request();
+        let Request::Create(login) = request() else {
+            unreachable!()
+        };
+        let req = Request::QueueLogin(login);
+        assert!(req.execute(&pool).await.is_err());
+        let Request::Create(login) = request() else {
+            unreachable!()
+        };
+        let req = Request::QueueLogin(login);
         let data = req.encode()?;
         let guard = SingleInstanceGuard::acquire(&url).await?;
         assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
@@ -166,6 +174,19 @@ mod tests {
             req.decode_reply(&retry)?,
             planning::Reply::Login { created: false, .. }
         ));
+        let claim = Request::ClaimNotices;
+        let bytes = claim.encode()?;
+        for expected in [1, 0] {
+            let reply = commit(&pool, &d, &who, grant, &bytes).await?;
+            let planning::Reply::Notices(rows) = claim.decode_reply(&reply)? else {
+                anyhow::bail!("missing login notice batch")
+            };
+            assert_eq!(rows.len(), expected);
+            if expected == 1 {
+                assert_eq!(rows[0].log_id, row.log_id);
+                assert_eq!(rows[0].user_id, user);
+            }
+        }
         let note = Request::Notify {
             id: row.log_id,
             method: "push".into(),
@@ -174,6 +195,10 @@ mod tests {
         .encode()?;
         commit(&pool, &d, &who, grant, &note).await?;
         commit(&pool, &d, &who, grant, &note).await?;
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_login_notices")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(left, 0);
         d.drain(&who, grant).await?;
         assert!(commit(&pool, &d, &who, grant, &request().encode()?)
             .await

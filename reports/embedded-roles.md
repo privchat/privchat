@@ -2351,6 +2351,7 @@ schema and existing CONNECT and schema USAGE privileges.
 GRANT SELECT, INSERT, UPDATE(notification_sent,notification_method,notification_sent_at)
     ON privchat_login_logs TO login_writer;
 GRANT USAGE ON SEQUENCE privchat_login_logs_log_id_seq TO login_writer;
+GRANT SELECT, INSERT, UPDATE, DELETE ON privchat_login_notices TO login_writer;
 GRANT SELECT ON privchat_service_directory, privchat_service_slots,
     privchat_service_registrations TO login_writer;
 GRANT UPDATE(revision) ON privchat_service_directory TO login_writer;
@@ -2362,9 +2363,8 @@ columns. Restrict this credential to Logic. The write handler only locks the
 directory rows. Operation 28 uses the authenticated Msg grant and the same
 bounded login codec as operation 26. Only 28 commits a standalone change.
 Operation 26 still rolls back its preview. A response is encoded before
-commit and sent after commit. A lost reply can leave a committed audit
-without a notice. Reusing the token returns the same row without requesting
-another notice. The RPC is not automatically retried.
+commit and sent after commit. Reusing the token returns the same row without creating a second
+notice. The RPC is not automatically retried.
 
 The writer verifies a boot-specific marker and the exclusive application
 lock on the same database session. It rejects all four regional metadata
@@ -2389,3 +2389,41 @@ writer. The ten SDK phases, token uniqueness check, history permission
 revocation and restoration, and upload resume passed. The separate
 `standalone_writer_fences` and dual-Logic registration tests passed on fresh
 databases. This is mixed-build integration evidence only.
+
+### Recovery of remote standalone login notices
+
+Apply migration 017 with the new Logic binary and grant the outbox privileges
+above before upgrading all Logic seeds and then Msg. This applies to registered
+standalone remote writers with system messages enabled. Regional audit previews
+reject queue operations. Embedded writers retain the existing dispatch path.
+
+For a new device and a token at most 120 seconds old, Msg requests a queued
+login. Logic inserts the audit and queue key together. There is no historical
+backfill. An eligible committed login survives a missing RPC response. Msg
+claims at most 16 rows at a time and uses the persisted protocol device type
+for the label. Only the log ID and retry time are stored in the queue. A claim
+expires after 30 seconds. Msg uses the durable message key
+`service-notice:login:<log_id>` on every attempt. Logic commits the system
+message timestamp and queue deletion together. A receipt means the server
+message exists, not that a client has seen it.
+
+Monitor queue size and the oldest due time. If a writer is unavailable or a
+send fails, restore service and allow claims to expire. Stop new logins and
+drain the queue before switching to embedded logic, disabling system messages
+or enabling regional Raft. No other mode consumes these rows.
+
+Migration 017 also corrects the volatility of `public.now_millis()`. The
+wrapper reads PostgreSQL transaction time. With the old IMMUTABLE declaration,
+a prepared query could keep the first execution's timestamp indefinitely,
+including in the queue eligibility predicate. STABLE preserves a single
+transaction time while allowing later transactions to advance. The migration
+role must own this function. This correction affects all consumers of the
+wrapper and does not rewrite previously stored timestamps.
+
+Two local standalone runs on separate fresh databases passed the prepared
+clock check and ten SDK phases with two Gate and two File processes. Both
+rejected the first notice receipt using a PostgreSQL trigger. The fixture
+made that claim immediately due, checked that the original message ID
+survived, and required an empty queue. These runs used development builds
+of Logic and Msg with existing release Gate, File and SDK binaries. They
+do not measure the natural 30-second retry delay or establish soak capacity.

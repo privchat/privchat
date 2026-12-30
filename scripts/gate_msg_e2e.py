@@ -394,7 +394,7 @@ with ExitStack() as stack:
     cache = start("redis.log",["redis-server","--bind",host,"--port",str(redis),"--save",""],{})
     wait(cache,"redis.log",lambda: up(redis))
     run(binary/"privchat","generate-config","config.toml")
-    run(binary/"privchat","migrate")
+    run(binary/("privchat-logic" if single_directory else "privchat"),"migrate")
     if args.capacity:
         # Repeated psql audits should not compete with SDK/Gate TCP traffic
         # for ephemeral ports. Keep the application's DATABASE_URL unchanged.
@@ -609,6 +609,18 @@ with ExitStack() as stack:
                                   msg_issuer=single_directory)
             logic_env = dict(db)
             if single_directory:
+                # Reuse one PostgreSQL backend across transactions. An IMMUTABLE
+                # wrapper around now() would freeze time at the first EXECUTE.
+                ticks = subprocess.check_output(
+                    ["psql", db["DATABASE_URL"], "-XqAt", "-v", "ON_ERROR_STOP=1"],
+                    input="""PREPARE ticks AS SELECT now_millis(),(extract(epoch from now())*1000)::bigint;
+                             EXECUTE ticks;
+                             SELECT pg_sleep(0.05);
+                             EXECUTE ticks;
+                          """, cwd=tmp, env=env, text=True, timeout=10)
+                pairs = [tuple(map(int, row.split("|"))) for row in ticks.splitlines() if row]
+                assert len(pairs) == 2 and all(a == b for a, b in pairs) and pairs[0][0] < pairs[1][0]
+                print("PASS prepared login clock advanced across transactions", flush=True)
                 sql("""CREATE ROLE history_reader LOGIN;
                        ALTER ROLE history_reader SET log_statement='all';
                        GRANT SELECT ON privchat_login_logs TO history_reader""")
@@ -619,6 +631,21 @@ with ExitStack() as stack:
                        GRANT SELECT, INSERT, UPDATE(notification_sent,notification_method,notification_sent_at)
                           ON privchat_login_logs TO login_writer;
                        GRANT USAGE ON SEQUENCE privchat_login_logs_log_id_seq TO login_writer;
+                       GRANT SELECT, INSERT, UPDATE, DELETE ON privchat_login_notices TO login_writer;
+                       CREATE SEQUENCE notice_attempt;
+                       CREATE SEQUENCE failed_notice_log;
+                       GRANT USAGE ON SEQUENCE notice_attempt TO login_writer;
+                       GRANT UPDATE ON SEQUENCE failed_notice_log TO login_writer;
+                       CREATE FUNCTION lose_first_notice_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                       BEGIN
+                           IF nextval('notice_attempt') = 1 THEN
+                               PERFORM setval('failed_notice_log', NEW.log_id);
+                               RAISE EXCEPTION 'test lost notice receipt';
+                           END IF;
+                           RETURN NEW;
+                       END $$;
+                       CREATE TRIGGER fail_notice BEFORE UPDATE OF notification_sent ON privchat_login_logs
+                          FOR EACH ROW EXECUTE FUNCTION lose_first_notice_ack();
                        GRANT SELECT ON privchat_service_directory,privchat_service_slots,
                            privchat_service_registrations TO login_writer;
                        GRANT UPDATE(revision) ON privchat_service_directory TO login_writer;
@@ -1969,7 +1996,7 @@ with ExitStack() as stack:
                 original_url=db["DATABASE_URL"]
                 sql("CREATE DATABASE wrong_empty_baseline", timeout=60)
                 db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg}/wrong_empty_baseline"
-                run(binary/"privchat","migrate")
+                run(binary/("privchat-logic" if single_directory else "privchat"),"migrate")
                 def empty_baseline():
                     return sql("""SELECT to_regclass('public.privchat_raft_cursor') IS NULL,
                         to_regclass('public.privchat_raft_routes') IS NULL,
@@ -2116,6 +2143,42 @@ with ExitStack() as stack:
         subject = int(sql("SELECT user_id FROM privchat_login_logs ORDER BY log_id DESC LIMIT 1"))
         assert sql("SELECT count(*)=count(DISTINCT token_jti) FROM privchat_login_logs") == "t"
         print("PASS standalone Logic login writes with dedicated role", flush=True)
+        try:
+            until(lambda: sql("SELECT is_called FROM failed_notice_log") == "t", 12)
+        except TimeoutError:
+            print("notice diagnostics total/new/fresh/queued/leased/messages/attempted", sql("""
+                SELECT count(*),count(*) FILTER(WHERE is_new_device),
+                count(*) FILTER(WHERE created_at-token_created_at <= 120000),
+                (SELECT count(*) FROM privchat_login_notices),
+                (SELECT count(*) FROM privchat_login_notices WHERE due_at>now_millis()),
+                (SELECT count(*) FROM privchat_message_dedup WHERE dedup_key LIKE 'service-notice:login:%'),
+                (SELECT is_called FROM notice_attempt) FROM privchat_login_logs"""))
+            for msg in ("login notice pending retry", "login notice queue unavailable"):
+                print(msg, (tmp/"msg.log").read_text(errors="replace").count(msg))
+            raise
+        # The message already committed but its first acknowledgement rolled back.
+        pending = sql("""SELECT n.log_id,d.message_id FROM privchat_login_notices n
+                          JOIN privchat_message_dedup d ON d.dedup_key='service-notice:login:'||n.log_id
+                          WHERE n.log_id=(SELECT last_value FROM failed_notice_log)""")
+        failed_log, first_message = map(int, pending.split("|"))
+        sql(f"UPDATE privchat_login_notices SET due_at=0 WHERE log_id={failed_log}")
+        try:
+            until(lambda: sql("SELECT count(*) FROM privchat_login_notices") == "0", 15)
+        except TimeoutError:
+            print("remaining notices / committed / attempted", sql("""
+                SELECT count(*),count(d.message_id),(SELECT last_value FROM notice_attempt)
+                FROM privchat_login_notices n LEFT JOIN privchat_message_dedup d
+                ON d.dedup_key='service-notice:login:'||n.log_id"""))
+            errors = (tmp/"postgres.log").read_text(errors="replace")
+            print("notice database errors", {k:errors.count(k) for k in (
+                "permission denied","violates","test lost notice receipt","deadlock","timeout","does not exist")})
+            raise
+        assert sql(f"""SELECT l.notification_sent AND l.notification_method='system'
+                           AND d.message_id={first_message}
+                       FROM privchat_login_logs l JOIN privchat_message_dedup d
+                       ON d.dedup_key='service-notice:login:'||l.log_id
+                       WHERE l.log_id={failed_log}""") == "t"
+        print("PASS login notice retried with original message ID", flush=True)
         verify_login_history(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
         print("PASS standalone Logic login history with SELECT-only role", flush=True)
         uploads.issue()
