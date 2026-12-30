@@ -623,7 +623,7 @@ with ExitStack() as stack:
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version) ON privchat_users TO channel_writer;
-                       GRANT SELECT(user_id,friend_id,status) ON privchat_friendships TO channel_writer;
+                       GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
                        GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
                        GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
                        GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;
@@ -2337,6 +2337,7 @@ with ExitStack() as stack:
             queries = stream.read()
             assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", queries)) >= 2
             assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)) >= 3
+            assert set(re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* friendship page \*/", queries)) == {b"logic-channels"}
 
         sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer; "
             "REVOKE SELECT(friend_id) ON privchat_friendships FROM channel_writer")

@@ -289,7 +289,7 @@ impl ModerationService {
     async fn check_profile_reads(pool: &sqlx::PgPool) -> Result<()> {
         for sql in [
             "SELECT user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version FROM privchat_users LIMIT 0",
-            "SELECT user_id,friend_id,status FROM privchat_friendships LIMIT 0",
+            "SELECT user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version FROM privchat_friendships LIMIT 0",
             "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id FROM privchat_channels LIMIT 0",
             "SELECT channel_id,user_id,left_at FROM privchat_channel_participants LIMIT 0",
             "SELECT group_id,user_id,left_at FROM privchat_group_members LIMIT 0",

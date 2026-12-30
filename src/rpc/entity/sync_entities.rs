@@ -101,18 +101,14 @@ pub async fn handle(body: Value, services: RpcServiceContext, ctx: RpcContext) -
     let limit = request.limit.unwrap_or(100).min(200).max(1);
 
     let response = match request.entity_type.as_str() {
-        "friend" => services
-            .friend_service
-            .sync_entities_page(
-                user_id,
-                since_version,
-                scope,
-                limit,
-                &services.user_repository,
-                &services.cache_manager,
-            )
-            .await
-            .map_err(|e| RpcError::internal(format!("好友同步失败: {}", e)))?,
+        "friend" => {
+            crate::regional::barrier()
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            services.friend_service.sync_friend_page(
+                user_id, since_version, limit, services.channel_service.entity_reads(),
+            ).await.map_err(|e| RpcError::internal(format!("好友同步失败: {}", e)))?
+        }
         "user" => {
             crate::regional::barrier()
                 .await

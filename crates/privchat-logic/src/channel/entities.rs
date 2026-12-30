@@ -139,12 +139,32 @@ async fn profiles(pool: &PgPool, q: EntityQuery, limit: i64) -> Result<Vec<UserS
         .collect())
 }
 
+#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
+pub struct FriendRow {
+    pub peer_id: i64,
+    pub outgoing: bool,
+    pub status: i16,
+    pub alias: Option<String>,
+    pub request_message: Option<String>,
+    pub source: Option<String>,
+    pub source_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub sync_version: i64,
+    pub username: Option<String>,
+    pub nickname: Option<String>,
+    pub avatar_url: Option<String>,
+    pub user_type: Option<i16>,
+    pub profile_version: Option<i64>,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Page {
     Channel(Vec<ChannelSyncRow>),
     Group(Vec<GroupSyncRow>),
     GroupMember(Vec<GroupMemberSyncRow>),
     User(Vec<UserSyncRow>),
+    Friend(Vec<FriendRow>),
 }
 
 async fn load(pool: &PgPool, q: EntityQuery) -> Result<(Page, bool)> {
@@ -277,10 +297,38 @@ LIMIT $4
             .fetch_all(pool)
             .await?,
         ),
+        5 => Page::Friend(
+            sqlx::query_as::<_, FriendRow>(
+                r#"SELECT /* friendship page */
+                    f.peer_id, f.outgoing, f.status, CASE WHEN f.outgoing THEN f.alias END AS alias,
+                    f.request_message, f.source, f.source_id, f.created_at, f.updated_at, f.sync_version,
+                    CASE WHEN u.user_type IS DISTINCT FROM 3 THEN u.username END AS username,
+                    u.display_name AS nickname, u.avatar_url, u.user_type, u.sync_version AS profile_version
+                FROM (
+                    SELECT CASE WHEN user_id=$1 THEN friend_id ELSE user_id END AS peer_id,
+                        user_id=$1 AS outgoing, status, alias, request_message, source, source_id,
+                        created_at, updated_at, sync_version
+                    FROM privchat_friendships
+                    WHERE (user_id=$1 OR friend_id=$1) AND sync_version>$2
+                    ORDER BY sync_version, user_id, friend_id LIMIT $3
+                ) f
+                LEFT JOIN privchat_users u ON f.status<>2 AND u.user_id=f.peer_id
+                ORDER BY f.sync_version"#,
+            )
+            .bind(q.user)
+            .bind(q.since)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+        ),
         4 => Page::User(profiles(pool, q, limit).await?),
         _ => anyhow::bail!("invalid page kind"),
     };
     let (page, more) = match page {
+        Page::Friend(rows) => {
+            let (v, m) = take_sync_page(rows, q.limit)?;
+            (Page::Friend(v), m)
+        }
         Page::User(rows) => {
             let (v, m) = take_sync_page(rows, q.limit)?;
             (Page::User(v), m)
@@ -315,6 +363,24 @@ impl Reads<'_> {
             return decode(q, &remote.entities(q).await?);
         }
         load(self.pool, q).await
+    }
+    pub async fn friends(
+        &self,
+        user: u64,
+        since: u64,
+        limit: u8,
+    ) -> Result<(Vec<FriendRow>, bool)> {
+        let q = EntityQuery {
+            user: user.try_into()?,
+            since: since.try_into()?,
+            scope: 0,
+            kind: 5,
+            limit,
+        };
+        let (Page::Friend(rows), more) = self.read(q).await? else {
+            anyhow::bail!("wrong page kind")
+        };
+        Ok((rows, more))
     }
     pub async fn users(
         &self,
@@ -438,6 +504,20 @@ impl Page {
                 for r in rows {
                     ensure!(r.group_id == q.scope, "wrong roster");
                     advance(r.sync_version, r.user_id)?;
+                }
+                rows.len()
+            }
+            Self::Friend(rows) if q.kind == 5 => {
+                let mut version = q.since;
+                for r in rows {
+                    ensure!(
+                        r.peer_id > 0
+                            && r.sync_version > version
+                            && (r.outgoing || r.alias.is_none())
+                            && (r.user_type != Some(3) || r.username.is_none()),
+                        "invalid friendship page"
+                    );
+                    version = r.sync_version;
                 }
                 rows.len()
             }

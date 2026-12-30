@@ -202,11 +202,15 @@ class ProjectionEvidence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp)/"pg.log"
             profile = read.replace(b"channel entity", b"related profile")
-            log.write_bytes(read * 3 + profile * 3)
+            friend = read.replace(b"channel entity", b"friendship")
+            valid = read * 2 + profile * 3 + friend
+            log.write_bytes(read + valid)
             verify_channel_sync_session(log, len(read))
-            for bad in (read + profile * 3, read * 2 + profile * 2,
-                        read * 2 + profile * 3 + read.replace(b"logic-planner", b"msg"),
-                        read * 2 + profile * 3 + profile.replace(b"logic-planner", b"msg")):
+            for bad in (read + profile * 3 + friend, read * 2 + profile * 2 + friend,
+                        read * 2 + profile * 3,
+                        valid + read.replace(b"logic-planner", b"msg"),
+                        valid + profile.replace(b"logic-planner", b"msg"),
+                        valid + friend.replace(b"logic-planner", b"msg")):
                 log.write_bytes(bad)
                 with self.assertRaises(ValueError):
                     verify_channel_sync_session(log, 0)

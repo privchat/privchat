@@ -264,3 +264,39 @@ async fn friend_sync_does_not_reveal_a_personal_assistant_username() {
 
     cleanup(&pool, &[owner, assistant]).await;
 }
+
+#[tokio::test]
+async fn friend_pages_keep_direction_alias_and_tombstones() {
+    let Some(pool) = open_test_pool().await else {
+        eprintln!("skipping: no PRIVCHAT_TEST_DATABASE_URL/DATABASE_URL");
+        return;
+    };
+    let (viewer, peer) = (990_181, 990_182);
+    cleanup(&pool, &[viewer, peer]).await;
+    ensure_user(&pool, viewer, "pageviewer", "Viewer").await;
+    ensure_user(&pool, peer, "pagepeer", "Peer").await;
+    ensure_friendship(&pool, viewer, peer).await;
+    sqlx::query("UPDATE privchat_friendships SET alias='private' WHERE user_id=$1 AND friend_id=$2")
+        .bind(peer)
+        .bind(viewer)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let reads = privchat_logic::channel::entities::Reads { pool: &pool, remote: None };
+    let (first, more) = reads.friends(viewer as u64, 0, 1).await.unwrap();
+    assert!(more && first[0].outgoing);
+    let (last, more) = reads.friends(viewer as u64, first[0].sync_version as u64, 1).await.unwrap();
+    assert!(!more && !last[0].outgoing);
+    assert!(last[0].alias.is_none());
+    assert_eq!(last[0].nickname.as_deref(), Some("Peer"));
+    sqlx::query("UPDATE privchat_friendships SET status=2 WHERE user_id=$1 AND friend_id=$2")
+        .bind(viewer)
+        .bind(peer)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (deleted, more) = reads.friends(viewer as u64, last[0].sync_version as u64, 1).await.unwrap();
+    assert!(!more && deleted[0].status == 2);
+    assert!(deleted[0].profile_version.is_none() && deleted[0].nickname.is_none());
+    cleanup(&pool, &[viewer, peer]).await;
+}

@@ -23,13 +23,13 @@ use sqlx::PgPool;
 /// - 好友列表管理
 /// - 好友关系状态
 /// - entity/sync_entities 业务逻辑（好友分页与 payload 构建）
-use std::collections::HashMap;
+
 use std::sync::Arc;
 
 use tracing::{info, warn};
 
 use crate::error::{Result, ServerError};
-use crate::infra::{CacheManager, CachedUserProfile};
+use crate::infra::CacheManager;
 use crate::model::friend::*;
 use crate::model::privacy::FriendRequestSource;
 use crate::repository::UserRepository;
@@ -667,10 +667,19 @@ impl FriendService {
         since_version: Option<u64>,
         _scope: Option<&str>,
         limit: u32,
-        user_repository: &Arc<UserRepository>,
-        cache_manager: &Arc<CacheManager>,
+        _user_repository: &Arc<UserRepository>,
+        _cache_manager: &Arc<CacheManager>,
     ) -> Result<privchat_protocol::rpc::sync::SyncEntitiesResponse> {
-            use privchat_protocol::rpc::sync::{
+        self.sync_friend_page(user_id, since_version, limit, privchat_logic::channel::entities::Reads {
+            pool: self.pool.as_ref(), remote: None,
+        }).await
+    }
+
+    pub(crate) async fn sync_friend_page(
+        &self, user_id: u64, since_version: Option<u64>, limit: u32,
+        reads: privchat_logic::channel::entities::Reads<'_>,
+    ) -> Result<privchat_protocol::rpc::sync::SyncEntitiesResponse> {
+        use privchat_protocol::rpc::sync::{
             FriendSyncFriendPayload, FriendSyncPayload, FriendSyncUserPayload,
             SyncEntitiesResponse, SyncEntityItem,
         };
@@ -678,102 +687,17 @@ impl FriendService {
         let limit = limit.min(200).max(1);
         let since_v = since_version.unwrap_or(0);
 
-        #[derive(sqlx::FromRow)]
-        struct FriendSyncRow {
-            row_user_id: i64,
-            row_friend_id: i64,
-            status: i16,
-            alias: Option<String>,
-            request_message: Option<String>,
-            source: Option<String>,
-            source_id: Option<String>,
-            created_at: i64,
-            updated_at: i64,
-            sync_version: i64,
-        }
-
-        let rows = sqlx::query_as::<_, FriendSyncRow>(
-            r#"
-            SELECT
-                user_id          AS row_user_id,
-                friend_id        AS row_friend_id,
-                status,
-                alias,
-                request_message,
-                source,
-                source_id,
-                created_at,
-                updated_at,
-                sync_version
-            FROM privchat_friendships
-            WHERE (user_id = $1 OR friend_id = $1)
-              AND sync_version > $2
-            ORDER BY sync_version ASC, user_id ASC, friend_id ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(since_v as i64)
-        .bind(limit as i64 + 1)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to query friend sync page: {}", e)))?;
-
-        let has_more_rows = rows.len() > limit as usize;
-        let page: Vec<_> = rows.into_iter().take(limit as usize).collect();
-
-        let me = user_id as i64;
-        // Profile reads for a sync page go to the database, never to the profile
-        // cache. ENTITY_INVALIDATION_SYNC_SPEC §2.1 makes pull the authority: if the
-        // authoritative read can serve a stale cache entry, no client-side retry,
-        // reconnect or reinstall can ever converge. That is exactly what happened on
-        // 2026-09-09 — a nickname set moments after the friendship was created stayed
-        // invisible to the friend, because the cache had been filled while the nickname
-        // was still empty and no mutation path invalidates it.
-        //
-        // The batch also carries each user's own `sync_version`, so an embedded profile
-        // can be ordered against the `user` entity stream instead of being compared
-        // against an unrelated friendship version.
-        let peer_ids: Vec<u64> = page
-            .iter()
-            .map(|row| {
-                if row.row_user_id == me {
-                    row.row_friend_id as u64
-                } else {
-                    row.row_user_id as u64
-                }
-            })
-            .collect();
-        // A failed profile query is an error, not an empty page. Swallowing it here
-        // would return `items: []` with an advanced cursor — the client would record
-        // the new cursor and those friends would never appear in a later delta. A
-        // retryable error costs one round trip; silent loss is permanent.
-        let peer_profiles: HashMap<u64, (CachedUserProfile, u64)> = user_repository
-            .find_related_since(&peer_ids, 0, peer_ids.len().max(1) as u32)
-            .await
-            .map_err(|e| {
-                ServerError::Database(format!("Failed to load friend sync profiles: {}", e))
-            })?
-            .into_iter()
-            .map(|entry| {
-                let version = entry.sync_version;
-                let profile = crate::rpc::helpers::user_to_cached_profile(&entry.user);
-                (entry.user.id, (profile, version))
-            })
-            .collect();
+        // Read both versions in one PostgreSQL snapshot. The profile cache can lag.
+        let (page, has_more_rows) = reads.friends(user_id, since_v, limit as u8).await
+            .map_err(|e| ServerError::Database(format!("friend sync page: {e}")))?;
 
         let mut items = Vec::with_capacity(page.len());
         // 只推进到**确实发出去**的那一行；中途停下时游标停在断点之前。
         let mut next_version = since_v;
         let mut stopped_early = false;
         for row in &page {
-            // 谁是 viewer 视角下的"对端"？— 当前 viewer 是 me，对端就是另一侧。
-            let (peer_id_i64, is_outgoing) = if row.row_user_id == me {
-                (row.row_friend_id, true) // viewer 是 requester / friend-owner（取决于 status）
-            } else {
-                (row.row_user_id, false)
-            };
-            let peer_id = peer_id_i64 as u64;
+            let peer_id = row.peer_id as u64;
+            let is_outgoing = row.outgoing;
 
             // Blocked 仍是 friends 列表的 tombstone（按既有 SDK 行为）。
             // 注：blocked 当前没有"反向投影"，所以只在 user_id=me 这一侧生效。
@@ -795,7 +719,7 @@ impl FriendService {
             // 停下来意味着游标不会越过这一行，客户端下次还会拿到它。原来的 `continue`
             // 会把这一行连同它的版本一起留在 next_version 里推给客户端——一次异常就
             // 让这个好友从此不再出现在任何增量里。
-            let Some((profile, profile_version)) = peer_profiles.get(&peer_id).cloned() else {
+            let Some(profile_version) = row.profile_version.filter(|v| *v > 0) else {
                 // 这一页第一行就解析不了 ⇒ 本次调用**无法推进任何进度**。返回
                 // `has_more=true` + 原地不动的游标，是拿一个成功响应表达一个走不通的
                 // 状态：客户端会立刻翻下一页，再次停在同一行，转成热循环，而它后面
@@ -819,28 +743,21 @@ impl FriendService {
             };
 
             let user_block = FriendSyncUserPayload {
-                // A personal assistant has no account to show or search for (§6.5): its generated
-                // username is an internal handle. Sent as empty, not omitted, so a client that
-                // cached it clears it instead of keeping it.
-                username: Some(if profile.user_type == crate::rpc::helpers::USER_TYPE_PERSONAL_ASSISTANT {
-                    String::new()
-                } else {
-                    profile.username.clone()
-                }),
-                nickname: Some(profile.nickname.clone()),
-                name: Some(profile.nickname.clone()),
+                username: Some(row.username.clone().unwrap_or_default()),
+                nickname: Some(row.nickname.clone().unwrap_or_default()),
+                name: Some(row.nickname.clone().unwrap_or_default()),
                 // alias 只在 viewer 是 friend-owner 那一侧有意义（双向 accepted 时
                 // 双方各有自己一行带各自 alias）。对 request 态，alias 通常为 None。
                 alias: if is_outgoing { row.alias.clone() } else { None },
-                avatar: Some(profile.avatar_url.as_deref().unwrap_or("").to_string()),
-                user_type: Some(i32::from(profile.user_type)),
-                type_field: Some(i32::from(profile.user_type)),
+                avatar: Some(row.avatar_url.as_deref().unwrap_or("").to_string()),
+                user_type: Some(i32::from(row.user_type.unwrap_or_default())),
+                type_field: Some(i32::from(row.user_type.unwrap_or_default())),
                 updated_at: None,
                 // The user's own entity version, not the friendship's. A client that
                 // orders an embedded profile against its stored user row has to be
                 // comparing points on the same sequence; friendship versions come from
                 // a different one and would mask newer profiles at random.
-                version: Some(profile_version as i64),
+                version: Some(profile_version),
             };
 
             let payload_typed = if row.status == 1 {

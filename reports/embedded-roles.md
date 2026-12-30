@@ -2953,3 +2953,28 @@ and promoted PostgreSQL. After a lost ACK and coordinator kill the retry
 returned the same ID with one commit. Reads reconciled in 19.982 seconds
 and all voters agreed through [52, 15]. These local checks do not certify
 24-hour stability or complete migration of all business SQL.
+
+## Friend entity pages
+
+Standalone channel reads and regional planning now serve friend pages
+through Logic. One statement reads both directions and joins the public
+profile at the same snapshot. The database regressions check cursor
+progress, tombstones, directional aliases, stale cache and assistant
+handles. Standalone revocation of friend_id denied both profile and
+friend sync. The regional fixture required the planner role in the SQL log.
+
+The selected development suites passed 59 Rust and 85 Python tests.
+With frozen Gate and SDK fixtures, the two-Gate, one-Msg, one-Logic,
+two-File run passed ten SDK phases. The separate two-group run replaced
+Logic and promoted PostgreSQL. A lost ACK and coordinator kill produced
+one commit on retry, reads reconciled in 14.953 seconds and all voters
+agreed through [52, 15].
+
+Two earlier release results remain separate from these checks. On
+03e9fdd the 86,400-second direct run verified 144,100 messages and
+1,152,800 receiver rows, but routed verification failed with an unknown
+message outcome. On 43abe38 three of six remote burst rounds failed
+(deadline, admission-3 and a four-group run with P99 1,942.767 ms).
+The final run verified 400 durable writes but none of the three unaffected
+senders finished in 12 seconds. Host load alone cannot establish cause.
+Neither result qualifies the current build.

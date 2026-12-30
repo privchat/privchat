@@ -21,11 +21,13 @@
 
 ### 单 Msg 会话业务
 
-已注册的单 Msg 可将普通私聊创建与修复、用户资料、频道、群组及群成员同步分页、隐藏、置顶和免打扰写入交给独立 Logic。先为同一 PostgreSQL 主库上的专用角色授权。以下示例假定角色已有数据库连接权限及 public 模式使用权限。
+已注册的单 Msg 可将普通私聊创建与修复、用户资料、好友关系、频道、群组及群成员同步分页、隐藏、置顶和免打扰写入交给独立 Logic。先为同一 PostgreSQL 主库上的专用角色授权。以下示例假定角色已有数据库连接权限及 public 模式使用权限。
+
+好友分页与关联用户分页使用同一个 Logic 读服务。升级时先补齐下表中好友关系字段的读取权限，再更新 Logic 和 Msg。好友关系和对端资料在同一条 PostgreSQL 语句中读取，分页沿用关系版本，嵌入的资料使用用户版本。查询失败时重试原游标，禁止退回 Msg 本地查询。
 
 ```sql
 GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version) ON privchat_users TO channel_writer;
-GRANT SELECT(user_id,friend_id,status) ON privchat_friendships TO channel_writer;
+GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
 GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
 GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
 GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;

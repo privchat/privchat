@@ -139,16 +139,18 @@ async fn main() -> Result<()> {
                 reply.code != 0,
                 "unexpected preference write after revocation"
             );
-            let rpc = RpcRequest {
-                route: routes::entity::SYNC_ENTITIES.into(),
-                body: serde_json::to_vec(&serde_json::json!({"entity_type":"user","limit":200}))?,
-            };
-            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
-            let reply: RpcResponse = decode_message(&raw)?;
-            ensure!(
-                reply.code != 0,
-                "profile sync bypassed revoked friendship read"
-            );
+            for entity in ["user", "friend"] {
+                let rpc = RpcRequest {
+                    route: routes::entity::SYNC_ENTITIES.into(),
+                    body: serde_json::to_vec(&serde_json::json!({"entity_type":entity,"limit":200}))?,
+                };
+                let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+                let reply: RpcResponse = decode_message(&raw)?;
+                ensure!(
+                    reply.code != 0,
+                    "{entity} sync bypassed revoked friendship read"
+                );
+            }
             println!("denied {} {}", account.user_id, channel);
             return Ok(());
         }
@@ -222,6 +224,12 @@ async fn main() -> Result<()> {
             "channel repeated at same sync version"
         );
         {
+            let friends = call(
+                routes::entity::SYNC_ENTITIES,
+                serde_json::json!({"entity_type":"friend","limit":200}),
+            )
+            .await?;
+            ensure!(friends["items"].is_array(), "invalid friendship page");
             let users = call(
                 routes::entity::SYNC_ENTITIES,
                 serde_json::json!({"entity_type":"user","limit":200}),

@@ -2,7 +2,8 @@
 use anyhow::{ensure, Result};
 
 /// Entity sync over the read planner. Scope is the last channel ID, zero
-/// for the group list, or the required group ID for its member page.
+/// for group and friend lists, a required group ID for its member page,
+/// or an optional peer ID for related profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntityQuery {
     pub user: i64,
@@ -18,7 +19,7 @@ impl EntityQuery {
             self.user > 0 && self.since >= 0 && (1..=200).contains(&self.limit)
                 && match self.kind {
                     1 | 4 => self.scope >= 0,
-                    2 => self.scope == 0,
+                    2 | 5 => self.scope == 0,
                     3 => self.scope > 0,
                     _ => false,
                 },
