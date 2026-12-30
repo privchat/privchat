@@ -31,8 +31,7 @@ use tokio::sync::RwLock;
 
 use opendal::Operator;
 
-/// 签名读地址的有效期。够客户端下载完，短到枚举拿不到长期直链。
-const SIGNED_URL_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+use privchat_file::download::SIGNED_URL_TTL;
 
 use crate::config::FileStorageSourceConfig;
 use crate::error::{Result, ServerError};
@@ -932,91 +931,8 @@ impl FileService {
             return Ok(op);
         }
         if src.storage_type == "s3" {
-            let endpoint = src
-                .endpoint
-                .as_deref()
-                .ok_or_else(|| ServerError::Internal("S3 存储源缺少 endpoint".to_string()))?
-                .trim();
-            let bucket = src
-                .bucket
-                .as_deref()
-                .ok_or_else(|| ServerError::Internal("S3 存储源缺少 bucket".to_string()))?
-                .trim();
-            let access_key_id = src
-                .access_key_id
-                .as_deref()
-                .ok_or_else(|| ServerError::Internal("S3 存储源缺少 access_key_id".to_string()))?
-                .trim();
-            let secret_access_key = src
-                .secret_access_key
-                .as_deref()
-                .ok_or_else(|| {
-                    ServerError::Internal("S3 存储源缺少 secret_access_key".to_string())
-                })?
-                .trim();
-            if endpoint.is_empty()
-                || bucket.is_empty()
-                || access_key_id.is_empty()
-                || secret_access_key.is_empty()
-            {
-                return Err(ServerError::Internal(
-                    "S3 存储源 endpoint / bucket / access_key_id / secret_access_key 均不能为空"
-                        .to_string(),
-                ));
-            }
-            let endpoint_url =
-                if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-                    endpoint.to_string()
-                } else {
-                    format!("https://{}", endpoint)
-                };
-            // 🔴 寻址方式与 region 必须与 `s3_backend` 同口径。
-            //
-            // 这里原来写死 `region("auto")` 且从不开虚拟主机寻址，于是签出来的读地址
-            // 是 path-style `{endpoint}/{bucket}/{key}`。腾讯 COS 明确禁止 path-style：
-            // 实测同一个对象，虚拟主机寻址 200、path-style 403。上传面（s3_backend）
-            // 一直是对的，读取面不是——表现为**东西传上去了、收件人永远只看到
-            // 「[图片]」占位**，而链路上没有任何一处报错。
-            let region = src
-                .region
-                .as_deref()
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .unwrap_or("us-east-1");
-            let virtual_hosted = match src
-                .addressing_style
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                None | Some("path") => false,
-                Some("virtual") => true,
-                Some(other) => {
-                    return Err(ServerError::Internal(format!(
-                        "存储源 id={} addressing_style={other} 非法，只支持 path / virtual",
-                        src.id
-                    )))
-                }
-            };
-            let mut builder = opendal::services::S3::default()
-                .bucket(bucket)
-                .endpoint(&endpoint_url)
-                .region(region)
-                .access_key_id(access_key_id)
-                .secret_access_key(secret_access_key);
-            if virtual_hosted {
-                builder = builder.enable_virtual_host_style();
-            }
-            if let Some(ref prefix) = src.path_prefix {
-                let p = prefix.trim().trim_end_matches('/');
-                if !p.is_empty() {
-                    builder = builder.root(p);
-                }
-            }
-            let op: Operator = Operator::new(builder)
-                .map_err(|e| ServerError::Internal(format!("构建 S3 Operator 失败: {}", e)))?
-                .finish();
-            return Ok(op);
+            return privchat_file::download::s3_operator(src)
+                .map_err(|e| ServerError::Internal(e.to_string()));
         }
         Err(ServerError::Unsupported(format!(
             "不支持的存储类型: {}",
@@ -1891,20 +1807,10 @@ impl FileService {
         format!("{}/{}/{}/{}.{}", subdir, &hash[0..2], &hash[2..4], hash, extension)
     }
 
-    pub async fn get_file_url(&self, file_id: u64, _user_id: u64) -> Result<FileUrlResponse> {
-        let metadata = self
-            .get_file_metadata(file_id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound("文件不存在".to_string()))?;
-        // 对象存储的地址要短期签名，不能给一个长期可用的直链。
-        //
-        // 🔴 调用方（`rpc/file/get_url`）已经做了授权，无权的拿不到这里的 CEK；
-        // 但那只挡住了 RPC 这条路。对象路径是 `images/<file_id>.<ext>` 这种连续值，
-        // 桶又是公共读，任何人都能绕开 RPC 顺序枚举、把全部附件密文拉走。
-        // 泄的是密文不是明文，可元数据（大小、类型、上传时序）是明的，
-        // 密文语料也能留着等将来密钥或算法出问题时再解。
+    /// Sign only the object snapshot already authorized by file/get_url.
+    pub(crate) async fn authorized_file_url(&self, metadata: &FileMetadata) -> Result<FileUrlResponse> {
         let (file_url, expires_at) = self
-            .presigned_read_url(&metadata.file_path(), metadata.storage_source_id())
+            .presigned_read_url(metadata.file_path(), metadata.storage_source_id())
             .await?;
 
         Ok(FileUrlResponse {
@@ -1916,7 +1822,7 @@ impl FileService {
             // 拿它判断"下载完了没"更糟。
             file_size: metadata.display_size(),
             storage_source_id: metadata.storage_source_id(),
-            mime_type: metadata.mime_type,
+            mime_type: metadata.mime_type.clone(),
         })
     }
 
@@ -1964,51 +1870,21 @@ impl FileService {
         file_path: &str,
         storage_source_id: u32,
     ) -> Result<(String, i64)> {
-        let is_object_store = self
-            .sources_by_id
-            .get(&storage_source_id)
-            .map(|s| s.storage_type != "local")
-            .unwrap_or(false);
-        if !is_object_store {
+        let unavailable = || ServerError::ServiceUnavailable(
+            "暂时无法生成下载地址，请稍后重试".to_string(),
+        );
+        let source = self.sources_by_id.get(&storage_source_id).ok_or_else(unavailable)?;
+        if source.storage_type == "local" {
             return Ok((
                 self.build_access_url(file_path, storage_source_id),
                 Utc::now().timestamp() + SIGNED_URL_TTL.as_secs() as i64,
             ));
         }
-
-        let op = self.operator_for_source(storage_source_id).await.map_err(|e| {
-            tracing::error!("对象存储签名不可用 source_id={storage_source_id}: {e}");
-            ServerError::ServiceUnavailable(
-                "暂时无法生成下载地址，请稍后重试".to_string(),
-            )
-        })?;
-        // 🔴 库里存的是**完整对象 key**（S3 直传那条路径由 `object_key()` 把
-        // path_prefix 拼了进去），而 operator 的 `root` 已经是同一个前缀——原样交给
-        // presign 会得到 `prefix/prefix/...`，签出来的地址指向一个不存在的 key。
-        // 交给 operator 的必须是**相对 root 的路径**。
-        let relative = self.storage_relative_path(file_path, storage_source_id);
-        match op.presign_read(&relative, SIGNED_URL_TTL).await {
-            Ok(signed) => Ok((
-                signed.uri().to_string(),
-                Utc::now().timestamp() + SIGNED_URL_TTL.as_secs() as i64,
-            )),
-            Err(e) => {
-                // 地址本身不进日志（含签名串），只记来源。
-                tracing::error!("签名读地址失败 source_id={storage_source_id}: {e}");
-                Err(ServerError::ServiceUnavailable(
-                    "暂时无法生成下载地址，请稍后重试".to_string(),
-                ))
-            }
-        }
-    }
-
-    /// 把库里存的对象 key 换算成**相对 operator root** 的路径。
-    ///
-    /// 两条上传路径存进库的形状不一致：S3 直传经 `object_key()` 把 `path_prefix`
-    /// 拼进了 key，代理路径存的是不带前缀的 `generate_file_path()`。读取侧只能兼容
-    /// 两种，否则总有一半对象取不到。
-    fn storage_relative_path(&self, file_path: &str, storage_source_id: u32) -> String {
-        strip_storage_prefix(self.path_prefix_of(storage_source_id), file_path)
+        let op = self.operator_for_source(storage_source_id).await.map_err(|_| unavailable())?;
+        privchat_file::download::sign_read(source, &op, file_path).await.map_err(|_| {
+            tracing::error!("签名读地址失败 source_id={storage_source_id}");
+            unavailable()
+        })
     }
 
     fn path_prefix_of(&self, storage_source_id: u32) -> Option<&str> {
@@ -2022,7 +1898,7 @@ impl FileService {
 
     /// 把库里存的 key 补成**桶内完整路径**（含 path_prefix）。
     ///
-    /// 与 [`Self::storage_relative_path`] 互为反向：那个是给 operator 用的（root 已经
+    /// 与 [`privchat_file::download::relative_path`] 互为反向：那个是给 operator 用的（root 已经
     /// 是前缀，要去掉），这个是给拼绝对 URL 用的（base_url 指向桶根，要带上）。
     ///
     /// 两条上传路径存进库的形状不一致——S3 直传把前缀拼进了 key，代理路径没有——所以
@@ -2416,8 +2292,7 @@ mod publish_tests {
     use super::{publish_object, verify_object, PublishOutcome};
     use opendal::Operator;
 
-/// 签名读地址的有效期。够客户端下载完，短到枚举拿不到长期直链。
-const SIGNED_URL_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 
     fn op_at(root: &std::path::Path) -> Operator {
         let builder = opendal::services::Fs::default().root(&root.to_string_lossy());
@@ -3068,19 +2943,6 @@ mod storage_layout_tests {
     }
 }
 
-/// 去掉桶内前缀，得到**相对 operator root** 的路径。
-///
-/// OpenDAL 的 `root` 已经是前缀，交给它的必须是相对路径，否则签出 `prefix/prefix/...`。
-pub(crate) fn strip_storage_prefix(prefix: Option<&str>, file_path: &str) -> String {
-    match prefix {
-        Some(p) => file_path
-            .strip_prefix(p)
-            .map(|rest| rest.trim_start_matches('/').to_string())
-            .unwrap_or_else(|| file_path.to_string()),
-        None => file_path.to_string(),
-    }
-}
-
 /// 补上桶内前缀，得到**桶内完整路径**。用于拼绝对 URL（base_url 指向桶根）。
 pub(crate) fn apply_storage_prefix(prefix: Option<&str>, file_path: &str) -> String {
     match prefix {
@@ -3093,7 +2955,8 @@ pub(crate) fn apply_storage_prefix(prefix: Option<&str>, file_path: &str) -> Str
 
 #[cfg(test)]
 mod storage_prefix_tests {
-    use super::{apply_storage_prefix, strip_storage_prefix};
+    use super::apply_storage_prefix;
+    use privchat_file::download::relative_path as strip_storage_prefix;
 
     /// 库里存着两种形状：S3 直传把前缀拼进了 key，代理上传没有。两条读路径都必须
     /// 同时吃下这两种，否则总有一半对象取不到。

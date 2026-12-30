@@ -15,5 +15,6 @@ pub enum UploadError {
 
 type Result<T> = std::result::Result<T, UploadError>;
 pub mod config;
+pub mod download;
 pub mod s3_backend;
 pub mod proxy;

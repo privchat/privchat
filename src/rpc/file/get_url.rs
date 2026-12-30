@@ -103,7 +103,7 @@ pub async fn get_file_url(
 
     let url = services
         .file_service
-        .get_file_url(request.file_id, user_id)
+        .authorized_file_url(&file_meta)
         .await
         .map_err(|e| RpcError::internal(format!("获取文件 URL 失败: {}", e)))?;
 

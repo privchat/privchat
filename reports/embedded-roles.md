@@ -789,3 +789,22 @@ PostgreSQL commit blocked abort and writes. Retrying complete returned
 the original ID, one row and the original bytes. This simulates a missing
 marker without killing the publisher. An unguarded manifest remained
 resumable through File while its direct abort was refused.
+
+## Authorized object downloads
+
+The embedded `file/get_url` handler resolves attachment access and the key
+against one file record. It passes that same record to URL issuance, so
+the path, source, key and display size cannot come from two different
+database lookups. Missing sources fail closed. Only an explicitly local
+source uses the existing local URL builder.
+
+`privchat-file::download` builds the S3 operator and signs a 15-minute
+GET URL. Both bucket paths and virtual-hosted buckets are covered by
+offline signing tests. A configured prefix such as `chat/` is removed
+once at a directory boundary. It does not alter `chatty/`. The tests
+check the signed path, expiry and signature presence without contacting
+a bucket. Run `cargo test -p privchat-file download::tests`.
+
+The signer currently runs in the embedded process. The independent File
+listener does not expose a URL signing endpoint. Remote authorization,
+replica selection and download failover still need integration tests.
