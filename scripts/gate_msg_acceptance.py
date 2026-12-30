@@ -7,7 +7,7 @@ import os
 import re
 import signal
 import socket
-from raft_wal import Journal
+from raft_wal import Journal, fields
 import ssl
 import subprocess
 import time
@@ -609,7 +609,8 @@ def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
 
 class Acceptance:
     def __init__(self, tmp, db, args, sdk, env, children, targets, hits,
-                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None, replace_logic=None, admin=None):
+                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None, replace_logic=None, admin=None, preference_probe=None):
+        self.preference_probe = preference_probe
         self.admin = admin
         self.uploads = uploads
         self.replace_logic = replace_logic
@@ -696,6 +697,55 @@ class Acceptance:
                 print(path.name, re.findall(rb"drain [^\n]+", path.read_bytes())[-3:])
             raise
         print("two consecutive idle samples on", len(logs), "processes", flush=True)
+
+    def preference_snapshot(self, user, channel):
+        # Only the three effective RPCs should survive. Compare the log indexes,
+        # timestamps and versions as well as the flags on the promoted writer.
+        def commands():
+            copies = []
+            for voter in (1, 2, 3):
+                root = self.tmp/f"node-{voter}"
+                records = []
+                for path in root.rglob("raft.wal"):
+                    for index, raw in Journal(path).applied_rows():
+                        data = fields(raw).get(4, b"")
+                        if not data.startswith(b'{"Preference":'):
+                            continue
+                        change = json.loads(data)["Preference"]
+                        if (change["user"], change["channel"]) != (user, channel):
+                            continue
+                        slot = channel_partition(channel) % self.args.raft_groups
+                        expected = root/f"group-{slot}" if slot else root
+                        assert path.parent == expected, "preference routed to wrong group"
+                        records.append((index, change["op"], change["at"], change["version"]))
+                if len(records) < 3:
+                    return None
+                assert [row[1] for row in records] == [4, 6, 2], "duplicate or missing preference"
+                assert all(a[0] < b[0] and 0 < a[3] < b[3] for a, b in zip(records, records[1:]))
+                copies.append(records)
+            assert copies[0] == copies[1] == copies[2], "preference log divergence"
+            return copies[0]
+
+        entries = until(commands, 12)
+        row = self.sql(f"""SELECT is_pinned,is_muted,is_hidden,updated_at,sync_version
+            FROM privchat_user_channels WHERE user_id={user} AND channel_id={channel}""")
+        assert row == f"t|t|t|{entries[-1][2]}|{entries[-1][3]}", "preference projection mismatch"
+        return entries
+
+    def write_preferences(self, peer):
+        from directory_fixture import verify_preference_session
+        log = self.tmp/"postgres.log"
+        offset = log.stat().st_size
+        result = subprocess.run([self.preference_probe, str(self.targets[0]),
+                                 self.env["PRIVCHAT_SPKI_PINS"], str(peer)],
+                                cwd=self.tmp, env=self.env, text=True, timeout=35,
+                                stdout=subprocess.PIPE, check=True)
+        match = re.fullmatch(r"preferences ([1-9][0-9]*) ([1-9][0-9]*)", result.stdout.strip())
+        if not match:
+            raise ValueError("missing preference probe result")
+        verify_preference_session(log, offset)
+        user, channel = map(int, match.groups())
+        return user, channel, self.preference_snapshot(user, channel)
 
     def crash(self):
         d = self.tmp
@@ -788,6 +838,8 @@ class Acceptance:
             print("remote system senders verified", flush=True)
             print("remote direct lookup verified", flush=True)
             print("remote login history verified", flush=True)
+            pref_user, pref_channel, pref_before = self.write_preferences(subject)
+            print("remote preferences replicated", flush=True)
             pending_login = int(self.sql(f"""SELECT n.log_id FROM privchat_login_notices n
                 JOIN privchat_login_logs l USING(log_id) WHERE l.user_id={subject}
                 AND l.is_new_device AND NOT l.notification_sent ORDER BY n.log_id LIMIT 1"""))
@@ -919,6 +971,8 @@ class Acceptance:
             if not initial_logins <= login_rows():
                 raise ValueError("login audit changed during failover")
             print("remote login audit preserved", flush=True)
+            assert self.preference_snapshot(pref_user, pref_channel) == pref_before
+            print("remote preferences recovered", flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
             verify_direct_lookup(self.db, self.admin, self.sql, planner_log)
             verify_system_senders(self.db, self.admin, self.sql, planner_log, stall=True, repair_dir=d)

@@ -285,6 +285,25 @@ def verify_login_session(log, offset):
         data = data[match.end():]
 
 
+def verify_preference_session(log, offset):
+    # Match only the statement prefix. Bind arguments can contain personal data.
+    statement = re.compile(
+        rb"^([^ \t]*)[ \t]+LOG:[ \t]+execute [^:\n]+: "
+        rb"(SELECT CASE WHEN COALESCE\(CASE|INSERT INTO privchat_user_channels AS u)[ \t]*$"
+    )
+    events = []
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            match = statement.match(line)
+            if match:
+                events.append((match[1], match[2].startswith(b"SELECT")))
+    read = (b"logic-planner", True)
+    write = (b"logic-projector", False)
+    if events != [read, write, read] * 3:
+        raise ValueError("invalid preference planning or projection sequence")
+
+
 def verify_privacy_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)
@@ -382,10 +401,10 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote login notice pending before crash", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote preferences replicated", "remote login notice pending before crash", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
-                "remote receipt session verified", "remote login audit preserved", "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
+                "remote receipt session verified", "remote login audit preserved", "remote preferences recovered", "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     if promotion:
@@ -398,6 +417,9 @@ def verify_projection_log(lines, *, promotion=False):
     order = [i for line in lines for i, value in enumerate(expected) if line.startswith(value)]
     if order != list(range(len(expected))):
         raise ValueError("out-of-order projection evidence")
+    if [line for line in lines if line.startswith("remote preferences")] != [
+            "remote preferences replicated", "remote preferences recovered"]:
+        raise ValueError("invalid preference handoff evidence")
     if lines.count("remote Logic replaced and leases renewed") != 1:
         raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
@@ -423,7 +445,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_history=True, remote_direct_lookup=True, remote_direct_repair=True, remote_system_senders=True, remote_login_notice=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_history=True, remote_direct_lookup=True, remote_direct_repair=True, remote_preferences=True, remote_system_senders=True, remote_login_notice=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:

@@ -1,4 +1,4 @@
-//! Local-only client for scripts/raft_native_ingress.py. Never print auth data.
+//! Loopback native ingress and regional preference acceptance client. Never print auth data.
 use anyhow::{ensure, Result};
 use msgtrans::{RequestOptions, TcpClientConfig, TransportClientBuilder};
 use privchat_protocol::{
@@ -73,6 +73,62 @@ async fn main() -> Result<()> {
         "auth failed {:?}",
         bound.error_code
     );
+    if let Some(peer) = std::env::args().nth(3) {
+        let target_user_id: u64 = peer.parse()?;
+        ensure!(
+            target_user_id > 0 && account.user_id != target_user_id,
+            "invalid peer"
+        );
+        let call = |route: &'static str, body: serde_json::Value| {
+            let request = &request;
+            async move {
+                let rpc = RpcRequest {
+                    route: route.into(),
+                    body: serde_json::to_vec(&body)?,
+                };
+                let raw = request(MessageType::RpcRequest, encode_message(&rpc)?)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("{route} transport failure"))?;
+                let reply: RpcResponse = decode_message(&raw)?;
+                ensure!(reply.code == 0, "{route} code {}", reply.code);
+                Ok::<serde_json::Value, anyhow::Error>(serde_json::from_slice(
+                    &reply.data.unwrap_or_default(),
+                )?)
+            }
+        };
+        let direct = call(
+            routes::channel::DIRECT_GET_OR_CREATE,
+            serde_json::json!({"target_user_id":target_user_id}),
+        )
+        .await?;
+        let channel = direct["channel_id"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("missing channel"))?;
+        ensure!(
+            channel > 0 && direct["created"] == true,
+            "expected new direct"
+        );
+        for (route, body) in [
+            (
+                routes::channel::PIN,
+                serde_json::json!({"channel_id":channel,"pinned":true}),
+            ),
+            (
+                routes::channel::MUTE,
+                serde_json::json!({"channel_id":channel,"muted":true}),
+            ),
+            (
+                routes::channel::HIDE,
+                serde_json::json!({"channel_id":channel}),
+            ),
+        ] {
+            for _ in 0..2 {
+                ensure!(call(route, body.clone()).await? == true, "{route} refused");
+            }
+        }
+        println!("preferences {} {}", account.user_id, channel);
+        return Ok(());
+    }
     std::fs::write("authenticated", "")?;
     timeout(Duration::from_secs(20), async {
         while !Path::new("channel").exists() {

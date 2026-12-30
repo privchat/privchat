@@ -180,6 +180,22 @@ class ProjectionEvidence(unittest.TestCase):
             sql.return_value = "3"
             self.assertTrue(notice.completed(3))
 
+    def test_preference_roles_and_idempotent_retries(self):
+        from directory_fixture import verify_preference_session
+        read = b"logic-planner LOG:  execute s1: SELECT CASE WHEN COALESCE(CASE\n"
+        write = b"logic-projector LOG:  execute s2: INSERT INTO privchat_user_channels AS u\n"
+        good = (read + write + read) * 3
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"pg.log"
+            log.write_bytes(write + good)
+            verify_preference_session(log, len(write))
+            for bad in (good.replace(b"logic-planner", b"msg", 1),
+                        good.replace(b"logic-projector", b"msg", 1),
+                        good + write, good[len(read):], (read + read + write) * 3):
+                log.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    verify_preference_session(log, 0)
+
     def test_privacy_update_requires_logic_plan_after_handoff(self):
         from directory_fixture import verify_privacy_session
         entry = (b"logic-planner LOG:  execute sqlx_s_8: SELECT sync_version, "
@@ -273,7 +289,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
             "remote login audit planned and projected",
-            "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote login notice pending before crash",
+            "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote preferences replicated", "remote login notice pending before crash",
             "remote privacy plan applied",
             "remote notice held",
             "remote timeline position verified",
@@ -286,7 +302,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote channel heads verified",
             "remote notice delivered by 3",
             "remote receipt session verified",
-            "remote login audit preserved",
+            "remote login audit preserved", "remote preferences recovered",
             "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash",
             "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
@@ -294,6 +310,10 @@ class ProjectionEvidence(unittest.TestCase):
             "identical applied prefixes across all voters through [7, 5]",
             "remote projection verified [[1,[2,9]],[3,[4,10]]]",
         ]
+        self.assertTrue(verify_projection_log(lines)["remote_preferences"])
+        with self.assertRaises(ValueError):
+            verify_projection_log([line.replace("preferences recovered", "preferences recovered partially")
+                                   for line in lines])
         self.assertTrue(verify_projection_log(lines)["remote_login_notice"])
         self.assertEqual(verify_projection_log(lines)["recovery_s"], 4.5)
         from directory_fixture import PG_PROMOTED

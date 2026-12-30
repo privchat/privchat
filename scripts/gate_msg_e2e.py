@@ -701,14 +701,16 @@ with ExitStack() as stack:
                 if split_soak:
                     logic_env["PRIVCHAT_LOOKUP_FAILURES"] = "1"
                 planner = db["DATABASE_URL"] + "?application_name=logic-planner"
+                projector = db["DATABASE_URL"] + "?application_name=logic-projector"
                 if args.acceptance == "crash":
                     planner += "&options=-c%20log_statement%3Dall"
+                    projector += "&options=-c%20log_statement%3Dall"
                 if args.acceptance == "crash" or split_soak:
                     for voter in range(1, args.raft_voters + 1):
                         discovery_env[str(voter)]["PRIVCHAT_RAFT_LOGIN_NOTICES"] = "1"
                 logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
                                  PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
-                                 PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
+                                 PRIVCHAT_PROJECTION_DATABASE_URL=projector)
             if file_ports:
                 writer_url = db["DATABASE_URL"] + "?application_name=logic-publication"
                 if single_directory:
@@ -1047,7 +1049,8 @@ with ExitStack() as stack:
                    children, targets, hits, start, start_msg, port, up, balance,
                    promote if pending_promotion or joint_promotion else None,
                    direct if args.lost_commit_receipt else None,
-                   blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic, admin=admin).run()
+                   blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic, admin=admin,
+                   preference_probe=binary/"examples/raft_native_probe").run()
         if args.single_seed:
             replacement = seeds[args.leader-1]
             assert replacement != original_seed

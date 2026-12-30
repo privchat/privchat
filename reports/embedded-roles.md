@@ -1756,7 +1756,14 @@ The audit requires publication counts of 0, 1 and 3 at the three checkpoints.
 
 The crash and burst scenarios exercise messaging. Two stages use real directory registration,
 two Gates, three voters and an independent Logic process. Use the same
-isolated build profile for the server and SDK accounts executable.
+isolated build profile for the server, the SDK accounts executable and
+the server example `raft_native_probe`. The Phase 3 build includes the
+probe. Manual builds must put it in the same profile's `release/examples`
+directory. The two-group crash tests run it against Gate before killing
+the coordinator. It registers an ephemeral account, opens a Direct and
+sends each of pin, mute and hide twice. The harness checks the planner
+and projector sessions, the channel partition on all voters and the
+persisted flags, timestamp and version before and after replacement.
 
 ```sh
 export PRIVCHAT_CAPACITY_BUILD="$profile"
@@ -2676,3 +2683,20 @@ and frozen Gate, File and SDK fixtures passed. After ACK loss, SIGKILL,
 Logic failover and PostgreSQL promotion, readback reconciled in 19.731 s
 with one commit and the original ID. All three voters agreed through
 [39, 15]. This run did not inject a concurrent preference change.
+
+### Preference handoff regression (2026-12-31)
+
+The native probe issued six successful RPCs through Gate. The trace
+required exactly six planner reads and three projector writes. The first
+run exposed missing statement logging on the projector connection. The
+crash fixture now enables it with bind values suppressed. No production
+logging settings changed.
+
+Development Msg, Logic and probe binaries with frozen Gate, File and SDK
+fixtures passed both two-group scenarios. Message reconciliation took
+17.689 seconds with PostgreSQL promotion and 17.498 seconds without it.
+Applied prefixes matched across all three voters through [50, 15] and
+[45, 20] respectively. In each case the pre-crash and post-recovery
+preference records matched, including the projected timestamp and version.
+The probe completes its writes before coordinator failure. This does not
+cover a preference RPC in flight during failure or a 24-hour soak.
