@@ -164,6 +164,7 @@ for repo in privchat privchat-sdk msgtrans privchat-protocol; do
 done
 step file python3 scripts/phase3_file.py "$profile"
 step download python3 scripts/phase3_file.py "$profile" --download
+step standalone bash scripts/gate-msg-e2e.sh multi --directory
 step frozen python3 scripts/raft_frozen_ingress.py --raft-release
 step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
 step native python3 scripts/raft_native_ingress.py --raft-release

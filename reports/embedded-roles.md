@@ -5,7 +5,14 @@
 Regional Raft, independent Logic business handling and File transfer ship
 together. The original monolith and Gate + Msg remain compatibility targets.
 The standalone Logic directory and publication lookup and the File proxy
-are partial implementations. The following checks remain open.
+are partial implementations.
+
+Phase 3 preflight runs `bash scripts/gate-msg-e2e.sh multi --directory`
+with the frozen release. Two Gates start without static Msg seeds and
+serve ten SDK phases through one standalone Msg. One Logic handles
+discovery and publication for two File workers. A test issuer drives
+resumable uploads and claims separately from the SDK. Msg still uses
+PostgreSQL directly. The following checks remain open.
 
 - [ ] Run multi-Gate, single Msg, single Logic and multiple File processes.
   Exercise login, permissions, business APIs, background jobs, upload,

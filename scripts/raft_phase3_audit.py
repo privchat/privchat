@@ -12,7 +12,7 @@ from raft_capacity_release import burst, short
 from raft_routed_soak import pins, route_series
 from raft_soak_release import fingerprints, verify, verify_services
 
-STAGES = "file download frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split()
+STAGES = "file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split()
 
 
 def read(path):
@@ -100,6 +100,19 @@ def reconnect(lines):
     return result
 
 
+def verify_standalone(lines, profile):
+    checkpoints = [
+        f"remote File owners 2 bytes each {size} published {count} claimed {count}"
+        for size, count in [(65536, 0), (131072, 1), (196608, 3)]
+    ]
+    if (lines[:1] != [f"isolated {profile} release"]
+            or [line for line in lines if line.startswith("remote File owners")] != checkpoints
+            or lines[-2:] != ["PASS standalone discovery and two File publications",
+                              "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):
+        raise ValueError("incomplete standalone discovery or publication evidence")
+    return dict(gates=2, msg=1, logic=1, files=2, sdk_phases=10, published=3, claimed=3)
+
+
 def check_preflight(root):
     if (root/"acceptance.status").read_text().splitlines() != STAGES:
         raise ValueError("incomplete preflight")
@@ -118,6 +131,7 @@ def check_preflight(root):
     evidence["remote-pg"] = evidence["remote-projection"]
     from phase3_file import verify as verify_file, verify_download
     timings = {"file_cases": verify_file((root/"file.log").read_text().splitlines(), root.name)}
+    timings["standalone"] = verify_standalone((root/"standalone.log").read_text().splitlines(), root.name)
     timings["download_cases"] = verify_download((root/"download.log").read_text().splitlines(), root.name)
     for step, markers in evidence.items():
         lines = (root/(step+".log")).read_text().splitlines()

@@ -56,7 +56,7 @@ parser.add_argument("--raft", action="store_true")
 parser.add_argument("--raft-release", action="store_true", help="use dedicated target/raft/release builds")
 parser.add_argument("--verify-gate-traces", action="store_true",
                     help="join per-request Gate and Msg IDs during a traced Raft burst or migration")
-parser.add_argument("--directory", action="store_true", help="use Logic discovery for the direct Raft migration test")
+parser.add_argument("--directory", action="store_true", help="discover Msg via Logic in standalone split or direct Raft tests")
 parser.add_argument("--remote-projection", action="store_true",
                     help="exercise remote Logic projection under coordinator loss")
 args = parser.parse_args()
@@ -67,7 +67,10 @@ if args.remote_projection:
             or (args.acceptance == "burst" and args.raft_groups in (1, 4)))):
         parser.error("--remote-projection requires three voters and soak, crash (two groups) or burst (one or four groups)")
     args.directory = True
-if args.directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate") or args.follower_ingress
+single_directory = args.directory and not (args.raft or args.raft_release or args.raft_groups > 1 or args.replace_voter)
+if single_directory and (not __debug__ or args.mode != "multi" or args.transport != "tcp" or args.proxy or args.capacity or args.acceptance or args.restart or args.pool or args.remote_projection):
+    parser.error("standalone discovery requires multi SDK smoke without restart or capacity modes")
+if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate") or args.follower_ingress
                        or args.routed_ingress or args.single_seed or args.pool or args.archive_restore):
     parser.error("--directory requires --raft-release with migration or remote projection and direct ingress")
 args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
@@ -204,7 +207,7 @@ root = Path(__file__).resolve().parents[1]
 profile = "raft/release" if args.raft_release else ("release" if args.capacity else "debug")
 # Compare monolith and two-Gate deployments with the exact same isolated
 # Release binaries as Raft. The environment never implicitly enables Raft.
-if (args.capacity or args.raft_release or (args.acceptance=="burst" and not args.raft)) and os.environ.get("PRIVCHAT_CAPACITY_BUILD"):
+if (single_directory or args.capacity or args.raft_release or (args.acceptance=="burst" and not args.raft)) and os.environ.get("PRIVCHAT_CAPACITY_BUILD"):
     import re
     build=os.environ["PRIVCHAT_CAPACITY_BUILD"]
     if not re.fullmatch(r"phase3(-[a-z0-9]+)*",build):
@@ -223,9 +226,9 @@ if args.membership_client:
         parser.error("membership client requires an isolated Raft run")
     sdk=args.membership_client
 assert args.capacity in ("connections","link") or sdk.is_file(), "build SDK accounts example first"
-if split_soak or (args.remote_projection and args.acceptance == "crash"):
+if single_directory or split_soak or (args.remote_projection and args.acceptance == "crash"):
     if not os.access(binary/"examples/file_listener_test", os.X_OK):
-        parser.error("remote crash or soak requires the frozen Phase 3 File test harness")
+        parser.error("split upload verification requires the frozen Phase 3 File test harness")
 host = "127.0.0.1"
 env = {k: os.environ[k] for k in ["PATH","HOME","TMPDIR","LANG"] if k in os.environ}
 ports = set()
@@ -401,7 +404,7 @@ with ExitStack() as stack:
         if local != "t":
             raise RuntimeError("capacity audit did not reach the fixture over its Unix socket")
         print("capacity PostgreSQL audit via Unix socket", flush=True)
-    if args.raft:
+    if args.raft or single_directory:
         def sql(statement):
             url=audit_url if args.capacity else db["DATABASE_URL"]
             return subprocess.check_output(["psql",url,"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
@@ -537,7 +540,7 @@ with ExitStack() as stack:
         keys={f"gate-{i}":secrets.token_hex(32) for i in range(args.reconnect_gates or 2)}
         def start_msg():
             return start("msg.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
-                         {**db,"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
+                         {**db,**discovery_env.get("1", {}),"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
         discovery_env, gate_ports = {}, {}
         seeds = [f"{host}:{msg}"]
         if args.raft:
@@ -572,74 +575,75 @@ with ExitStack() as stack:
             if not args.archive_stall: (tmp/"archive").mkdir()
             sample_raft = args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
             if sample_raft: (tmp/"metrics").mkdir()
-            if args.directory:
-                from directory_fixture import configure
-                gate_ports = {node: port() for node in keys}
-                file_ports = {}
-                if split_soak or (args.remote_projection and args.acceptance == "crash"):
-                    file_ports = {"file-1": port(), "file-2": port()}
-                backup = None
-                if split_soak or (args.remote_projection and args.acceptance == "crash"):
-                    backup = (f"{host}:{port()}", f"{host}:{port()}")
-                discovery_env = configure(tmp, f"{host}:{port()}", seeds,
-                                      {node: f"{host}:{t}" for node,t in gate_ports.items()},
-                                      projection=f"{host}:{port()}" if args.remote_projection else None,
-                                      files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak)
-                logic_env = dict(db)
-                if args.remote_projection:
-                    if args.acceptance == "burst":
-                        logic_env["PRIVCHAT_SUBMIT_TIMING"] = "1"
-                    planner = db["DATABASE_URL"] + "?application_name=logic-planner"
-                    if args.acceptance == "crash":
-                        planner += "&options=-c%20log_statement%3Dall"
-                    logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
-                                     PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
-                                     PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
-                if file_ports:
-                    logic_env.update(PRIVCHAT_PUBLICATION_DATABASE_URL=db["DATABASE_URL"],
-                                     PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-publication")
-                if split_soak:
-                    from directory_fixture import SoakHA
-                    ha = SoakHA(sql, direct)
-                    logic_env["DATABASE_URL"] = db["DATABASE_URL"] + "?application_name=directory-a"
-                logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else "--directory-only",
-                                             "--config-file", "logic.json"], logic_env)
-                if args.remote_projection:
-                    from directory_fixture import ProjectionAudit
-                    projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
-                if split_soak:
-                    alternate = start("backup.log", [binary/"privchat-logic", "--reads",
-                        "--config-file", "backup.json"], dict(logic_env, DATABASE_URL=db["DATABASE_URL"]+"?application_name=directory-b"))
-                    wait(alternate, "backup.log", lambda: all(up(int(a.rsplit(":", 1)[1])) for a in backup))
-                elif backup:
-                    def replace_logic():
-                        from gate_msg_acceptance import until
-                        standby = start("backup.log", [binary/"privchat-logic", "--reads",
-                                        "--config-file", "backup.json"], logic_env)
-                        wait(standby, "backup.log", lambda: all(up(int(a.rsplit(":", 1)[1])) for a in backup))
-                        assert logic.poll() is None
-                        logic.kill()
-                        assert logic.wait(timeout=5) == -signal.SIGKILL
-                        projection_audit.logic = standby
-                        sql("""CREATE TABLE before_logic_switch AS
-                               SELECT role,node,expires_at,generation,lease_id FROM privchat_service_slots
-                               WHERE cluster='fixture' AND role IN (1,2,3,4)""")
-                        def renewed():
-                            assert standby.poll() is None
-                            rows = sql("""SELECT s.role,s.node FROM privchat_service_slots s
-                                JOIN before_logic_switch b USING (role,node)
-                                WHERE s.cluster='fixture' AND s.expires_at>b.expires_at
-                                AND s.generation=b.generation AND s.lease_id=b.lease_id
-                                AND s.expires_at>clock_timestamp() AND NOT s.retired
-                                AND NOT s.draining""")
-                            return set(rows.splitlines()) == (
-                                {f"1|{name}" for name in keys} | {"2|1", "2|2", "2|3",
-                                "3|file-1", "3|file-2", "4|issuer"})
-                        until(renewed, 25)
-                        print("remote Logic replaced and leases renewed", flush=True)
-                if file_ports:
-                    from phase3_upload import UploadProbe
-                    uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql, db["DATABASE_URL"], defer=split_soak)
+        if args.directory:
+            from directory_fixture import configure
+            gate_ports = {node: port() for node in keys}
+            file_ports = {}
+            if single_directory or split_soak or (args.remote_projection and args.acceptance == "crash"):
+                file_ports = {"file-1": port(), "file-2": port()}
+            backup = None
+            if split_soak or (args.remote_projection and args.acceptance == "crash"):
+                backup = (f"{host}:{port()}", f"{host}:{port()}")
+            discovery_env = configure(tmp, f"{host}:{port()}", seeds,
+                                  {node: f"{host}:{t}" for node,t in gate_ports.items()},
+                                  projection=f"{host}:{port()}" if args.remote_projection else None,
+                                  files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak)
+            logic_env = dict(db)
+            if args.remote_projection:
+                if args.acceptance == "burst":
+                    logic_env["PRIVCHAT_SUBMIT_TIMING"] = "1"
+                planner = db["DATABASE_URL"] + "?application_name=logic-planner"
+                if args.acceptance == "crash":
+                    planner += "&options=-c%20log_statement%3Dall"
+                logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
+                                 PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
+                                 PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
+            if file_ports:
+                logic_env.update(PRIVCHAT_PUBLICATION_DATABASE_URL=db["DATABASE_URL"],
+                                 PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-publication")
+            if split_soak:
+                from directory_fixture import SoakHA
+                ha = SoakHA(sql, direct)
+                logic_env["DATABASE_URL"] = db["DATABASE_URL"] + "?application_name=directory-a"
+            logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else ("--publication" if single_directory else "--directory-only"),
+                                         "--config-file", "logic.json"], logic_env)
+            if args.remote_projection:
+                from directory_fixture import ProjectionAudit
+                projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
+            if split_soak:
+                alternate = start("backup.log", [binary/"privchat-logic", "--reads",
+                    "--config-file", "backup.json"], dict(logic_env, DATABASE_URL=db["DATABASE_URL"]+"?application_name=directory-b"))
+                wait(alternate, "backup.log", lambda: all(up(int(a.rsplit(":", 1)[1])) for a in backup))
+            elif backup:
+                def replace_logic():
+                    from gate_msg_acceptance import until
+                    standby = start("backup.log", [binary/"privchat-logic", "--reads",
+                                    "--config-file", "backup.json"], logic_env)
+                    wait(standby, "backup.log", lambda: all(up(int(a.rsplit(":", 1)[1])) for a in backup))
+                    assert logic.poll() is None
+                    logic.kill()
+                    assert logic.wait(timeout=5) == -signal.SIGKILL
+                    projection_audit.logic = standby
+                    sql("""CREATE TABLE before_logic_switch AS
+                           SELECT role,node,expires_at,generation,lease_id FROM privchat_service_slots
+                           WHERE cluster='fixture' AND role IN (1,2,3,4)""")
+                    def renewed():
+                        assert standby.poll() is None
+                        rows = sql("""SELECT s.role,s.node FROM privchat_service_slots s
+                            JOIN before_logic_switch b USING (role,node)
+                            WHERE s.cluster='fixture' AND s.expires_at>b.expires_at
+                            AND s.generation=b.generation AND s.lease_id=b.lease_id
+                            AND s.expires_at>clock_timestamp() AND NOT s.retired
+                            AND NOT s.draining""")
+                        return set(rows.splitlines()) == (
+                            {f"1|{name}" for name in keys} | {"2|1", "2|2", "2|3",
+                            "3|file-1", "3|file-2", "4|issuer"})
+                    until(renewed, 25)
+                    print("remote Logic replaced and leases renewed", flush=True)
+            if file_ports:
+                from phase3_upload import UploadProbe
+                uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql, db["DATABASE_URL"], defer=split_soak or single_directory)
+        if args.raft:
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
@@ -1938,4 +1942,17 @@ with ExitStack() as stack:
         assert sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")==before
         assert not any(up(int(seed.split(":")[1])) for seed in seeds)
         print("stale PG rejected without partial cursor changes")
+    if single_directory:
+        from gate_msg_acceptance import until
+        def registered():
+            rows = sql("""SELECT role,node FROM privchat_service_slots WHERE cluster='fixture'
+                AND NOT draining AND NOT retired AND expires_at>clock_timestamp() AND ready>0""")
+            return {f"1|{node}" for node in keys} | {"2|1","3|file-1","3|file-2"} <= set(rows.splitlines())
+        until(registered, 30)
+        uploads.issue()
+        for part in range(3):
+            uploads.advance(part)
+        if logic.poll() is not None or not registered():
+            raise RuntimeError("standalone split lost service registration")
+        print("PASS standalone discovery and two File publications", flush=True)
     print(args.mode,args.transport,args.proxy,args.phases,"passed")

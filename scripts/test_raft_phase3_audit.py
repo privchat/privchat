@@ -9,6 +9,22 @@ import raft_phase3_audit as audit
 
 
 class FileEvidence(unittest.TestCase):
+    def test_standalone_requires_discovery_all_checkpoints_and_sdk(self):
+        rows = [
+            "isolated phase3-123 release",
+            "remote File owners 2 bytes each 65536 published 0 claimed 0",
+            "remote File owners 2 bytes each 131072 published 1 claimed 1",
+            "remote File owners 2 bytes each 196608 published 3 claimed 3",
+            "PASS standalone discovery and two File publications",
+            "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
+        ]
+        self.assertEqual(audit.verify_standalone(rows, "phase3-123")["claimed"], 3)
+        for i in range(len(rows)):
+            with self.assertRaises(ValueError):
+                audit.verify_standalone(rows[:i] + rows[i+1:], "phase3-123")
+        with self.assertRaises(ValueError):
+            audit.verify_standalone(rows, "phase3-456")
+
     def test_requires_all_five_distinct_cases_for_the_exact_release(self):
         from phase3_file import CASES, verify
         profile = "phase3-20261228172052"
