@@ -1,4 +1,4 @@
-//! Resume-only File listener for an existing, node-local upload volume.
+//! File proxy and resume listener for an existing, node-local upload volume.
 mod complete;
 mod control;
 use anyhow::{ensure, Context, Result};
@@ -250,8 +250,9 @@ async fn main() -> Result<()> {
     }
     probe(&root)?;
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
+    let independent = cfg.completion.is_some();
     let agent = match &cfg.control {
-        Some(c) => Agent::start_proxy_file(settings, c.bind)?,
+        Some(c) => Agent::start_proxy_file(settings, c.bind, independent)?,
         None => Agent::start(settings, Role::File, Some(cfg.bind))?,
     };
     let lease = agent.view();
@@ -268,7 +269,7 @@ async fn main() -> Result<()> {
         app = app.route("/api/app/files/complete", post(complete::complete));
     }
     let service = Service {
-        worker,
+        worker: worker.clone(),
         publication,
         node: node.clone(),
         root: root.clone(),
@@ -287,9 +288,17 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let control = match cfg.control {
-        Some(c) => {
-            Some(control::listener(c, root.clone(), node, lease.clone(), cfg.max_inflight).await?)
-        }
+        Some(c) => Some(
+            control::listener(
+                c,
+                root.clone(),
+                node,
+                lease.clone(),
+                cfg.max_inflight,
+                worker,
+            )
+            .await?,
+        ),
         None => None,
     };
     let proxy = control.is_some();

@@ -273,7 +273,8 @@ impl FileService {
         } else {
             None
         };
-        let (token, expiry, node, upload_url) = owner.create(ids, input, trace).await.map_err(|e| {
+        let source = frozen.as_ref().map(|(_, source, _)| *source);
+        let (token, expiry, node, upload_url) = owner.create(ids, input, source, trace).await.map_err(|e| {
             tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
             ServerError::ServiceUnavailable("File session open unavailable".into())
         })?;

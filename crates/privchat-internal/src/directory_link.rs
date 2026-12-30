@@ -393,6 +393,9 @@ impl Request {
 /// The caller retains the original Request across an ambiguous retry.
 pub struct Client(TransportClient);
 impl Client {
+    pub(crate) async fn connected(&self) -> bool {
+        self.0.is_connected().await
+    }
     pub async fn connect(
         addr: SocketAddr,
         name: &str,

@@ -51,7 +51,7 @@ impl PublicationService {
             .ok_or_else(|| anyhow::anyhow!("publication disabled"))?;
         let (token, q, commit) = privchat_internal::directory_link::publish::decode(wire)?;
         d.require_live_owner(who, token).await?;
-        ensure!(who.capabilities & 3 == 3, "owner capability required");
+
         match crate::file_grant::resolve(pool, d.cluster(), &who.node, q, commit).await? {
             Some(result) => Ok(result.encode()?.to_vec()),
             None => Ok(vec![2]),

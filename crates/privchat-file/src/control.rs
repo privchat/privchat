@@ -36,6 +36,7 @@ pub struct Config {
 }
 
 struct Handler {
+    worker: Option<Arc<super::complete::Worker>>,
     reads: std::collections::HashMap<u32, (FileStorageSourceConfig, opendal::Operator)>,
     root: PathBuf,
     lease: View,
@@ -125,6 +126,8 @@ impl SessionHandler for Handler {
         use privchat_internal::file_read;
         let selector = if p.metadata().starts_with(file_read::HEADER) {
             file_read::HEADER
+        } else if self.worker.is_some() {
+            privchat_internal::file_open::PRIVATE_HEADER
         } else {
             HEADER
         };
@@ -160,7 +163,19 @@ impl SessionHandler for Handler {
                 check()?;
                 return file_read::reply(&url, expires);
             }
-            let cmd = Open::decode(p.payload())?;
+            let cmd = if let Some(worker) = &self.worker {
+                let body: &[u8] = p.payload();
+                ensure!(body.len() >= 4, "missing source");
+                let source = u32::from_be_bytes(body[..4].try_into()?);
+                let cmd = Open::decode(&body[4..])?;
+                ensure!(
+                    worker.accepts(source, cmd.input.encryption_key_id),
+                    "unsupported source or key"
+                );
+                cmd
+            } else {
+                Open::decode(p.payload())?
+            };
             ensure!(cmd.node == self.node, "wrong node");
             let digest = Sha256::digest(p.payload()).into();
             let root = self.root.clone();
@@ -193,6 +208,7 @@ pub async fn listener(
     node: String,
     lease: View,
     limit: usize,
+    worker: Option<Arc<super::complete::Worker>>,
 ) -> Result<TransportServer> {
     ensure!(
         cfg.bind.ip().is_loopback() && cfg.bind.port() != 0 && !cfg.logic_fingerprints.is_empty(),
@@ -234,6 +250,7 @@ pub async fn listener(
         )
         .max_connections(64)
         .build(Arc::new(Handler {
+            worker,
             reads,
             root,
             node,

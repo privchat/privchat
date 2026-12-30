@@ -24,6 +24,11 @@ pub struct Worker {
     bases: HashMap<u32, String>,
     keys: HashMap<u8, Vec<u8>>,
 }
+impl Worker {
+    pub(super) fn accepts(&self, source: u32, key_id: u8) -> bool {
+        self.source == source && self.keys.contains_key(&key_id)
+    }
+}
 impl Config {
     pub fn open(self, session_root: &std::path::Path) -> Result<Worker> {
         let root = self.storage_root.canonicalize()?;

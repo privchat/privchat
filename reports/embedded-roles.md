@@ -734,8 +734,9 @@ unchanged. For example, the following is the pool portion of the file.
 ```
 
 Each public HTTPS URL must identify exactly one owner. Route chunk PUT
-and status GET to its HTTP listener. Route complete on **each**
-public host to the embedded application. Keep the normal file API URL
+and status GET to its HTTP listener. For shared staging route complete on each
+public host to the embedded application. For private staging route it to
+the assigned File owner as described in independent proxy completion. Keep the normal file API URL
 configured for legacy and S3 requests. Never balance individual chunk
 requests across the pool. Neither directory advertisements nor clients
 supply the public URLs. Configuration rejects duplicate nodes, duplicate
@@ -896,7 +897,7 @@ below. File requires no PostgreSQL credentials.
    for a writer on that same database. Grant publication and placement
    transaction permissions and grant-table read/update access. The issuing
    application needs insert and expired-grant cleanup permissions.
-2. Use a dedicated pool of File proxy owners with capabilities 3. On each
+2. Set the File peer capabilities to `6` on every Logic seed. On each
    enable `publication_lookup` and add the following `completion` section.
    The session root must resolve to `storage_root/tmp/uploads`. Supply
    private base64url unpadded 32-byte attachment keys by ID. The example
@@ -922,6 +923,20 @@ below. File requires no PostgreSQL credentials.
    switch new issuance back first and keep old owners, keys and Logic
    writers available until all issued sessions finish or expire.
 
+File advertises `2` for resume only, `3` for shared staging (resume plus
+open bit 1), or `6` for independent completion (resume plus private open
+bit 4). Do not advertise both open bits. Discovery and request retries
+require the matching readiness bits. With no compatible owner issuance
+fails without falling back to local staging. The private open selector
+`PC/file/private-open/1` prefixes the existing open payload with the
+unsigned 32-bit big-endian storage source ID, within the same 8192-byte
+limit. File checks source and key ID before creating a manifest. Legacy
+opens keep `PC/file/open/1` and their original payload.
+
+When upgrading experimental private owners that advertised 3, drain
+those sessions before switching selectors and capability masks. Use new
+node IDs for a parallel rollout. Keep old endpoints pinned until drained.
+
 Before returning the upload token the issuer freezes the session identity,
 cluster, source and owner in PostgreSQL until session expiry. No bearer
 secret or attachment key enters this table. Each issuance removes up to
@@ -943,7 +958,11 @@ the directory database. Set `PRIVCHAT_PUBLICATION_DATABASE_URL` only on
 Logic to a read-only principal on the authoritative application database
 with SELECT on the required columns of `privchat_file_uploads` and
 `privchat_attachment_objects`. The publication pool and its four permits
-are separate from registration. Lease validation uses the directory.
+are separate from registration. File caches one mTLS publication connection
+per Logic seed. Only connection establishment is serialized. Grant lookups,
+commits and recovery checks reuse the connection with per-request trace
+metadata and a three-second overall deadline across seeds. Registration
+heartbeats use their own connection. Lease validation uses the directory.
 Deploy this mode on all seeds before setting `"publication_lookup": true`
 in the File proxy configuration. Both sides default to the old behavior.
 

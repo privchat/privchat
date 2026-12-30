@@ -38,6 +38,8 @@ impl Settings {
 
 /// File can serve existing proxy sessions. Bit 0 is reserved for new work.
 pub const FILE_RESUME: i64 = 2;
+/// Disjoint open bits prevent legacy issuers from selecting a private volume.
+pub const FILE_PRIVATE_OWNER: i64 = FILE_RESUME | 4;
 
 struct Credentials {
     config: Settings,
@@ -86,6 +88,7 @@ pub struct Target {
     pub node: String,
     pub generation: i64,
     caller: i64,
+    required: i64,
 }
 
 impl View {
@@ -121,18 +124,22 @@ impl View {
         state.epoch == epoch && state.generation == generation && Instant::now() < state.deadline
     }
     pub fn targets(&self) -> Vec<Target> {
+        self.targets_requiring(1)
+    }
+    pub(crate) fn targets_requiring(&self, required: i64) -> Vec<Target> {
         let state = self.state.read().unwrap();
         let Some(cache) = &state.endpoints else {
             return Vec::new();
         };
         cache
-            .eligible(Instant::now(), state.deadline, 1)
+            .eligible(Instant::now(), state.deadline, required)
             .map(|(name, address, generation)| Target {
                 address,
                 epoch: state.epoch,
                 node: name.to_owned(),
                 generation,
                 caller: state.generation,
+                required,
             })
             .collect()
     }
@@ -141,13 +148,13 @@ impl View {
         state.epoch == target.epoch
             && state.generation == target.caller
             && state.endpoints.as_ref().is_some_and(|cache| {
-                cache.eligible(Instant::now(), state.deadline, 1).any(
-                    |(node, address, generation)| {
+                cache
+                    .eligible(Instant::now(), state.deadline, target.required)
+                    .any(|(node, address, generation)| {
                         node == target.node
                             && address == target.address
                             && generation == target.generation
-                    },
-                )
+                    })
             })
     }
     fn revoke(&self) {
@@ -176,8 +183,17 @@ impl Agent {
             if role == Role::File { FILE_RESUME } else { 1 },
         )
     }
-    pub fn start_proxy_file(config: Settings, address: SocketAddr) -> Result<Self> {
-        Self::start_mask(config, Role::File, Some(address), FILE_RESUME | 1)
+    pub fn start_proxy_file(
+        config: Settings,
+        address: SocketAddr,
+        independent: bool,
+    ) -> Result<Self> {
+        let mask = if independent {
+            FILE_PRIVATE_OWNER
+        } else {
+            FILE_RESUME | 1
+        };
+        Self::start_mask(config, Role::File, Some(address), mask)
     }
     fn start_mask(
         config: Settings,
@@ -501,9 +517,14 @@ impl Worker {
     }
 }
 
+struct LogicSeed {
+    address: SocketAddr,
+    publication: tokio::sync::Mutex<Option<Arc<Client>>>,
+}
+
 /// Keep publication traffic off the registration connection.
 pub struct PublicationClient {
-    seeds: Vec<SocketAddr>,
+    seeds: Vec<LogicSeed>,
     name: String,
     ca: String,
     cert: String,
@@ -513,7 +534,14 @@ impl PublicationClient {
     pub fn new(cfg: &Settings) -> Result<Self> {
         ensure!(!cfg.seeds.is_empty(), "no Logic seed");
         Ok(Self {
-            seeds: cfg.seeds.clone(),
+            seeds: cfg
+                .seeds
+                .iter()
+                .map(|addr| LogicSeed {
+                    address: *addr,
+                    publication: tokio::sync::Mutex::new(None),
+                })
+                .collect(),
             name: cfg.server_name.clone(),
             ca: std::fs::read_to_string(&cfg.ca)?,
             cert: std::fs::read_to_string(&cfg.certificate)?,
@@ -528,9 +556,7 @@ impl PublicationClient {
         trace: Uuid,
     ) -> Result<Option<crate::directory_link::publish::Outcome>> {
         self.call(view, |client, grant| async move {
-            let result = client.publish(query, commit, grant, trace).await;
-            let _ = client.shutdown().await;
-            result
+            client.publish(query, commit, grant, trace).await
         })
         .await
     }
@@ -541,16 +567,14 @@ impl PublicationClient {
         trace: Uuid,
     ) -> Result<bool> {
         self.call(view, |client, grant| async move {
-            let result = client.published(query, grant, trace).await;
-            let _ = client.shutdown().await;
-            result
+            client.published(query, grant, trace).await
         })
         .await
     }
     async fn call<T, F>(
         &self,
         view: &View,
-        request: impl Fn(Client, crate::directory::Token) -> F,
+        request: impl Fn(Arc<Client>, crate::directory::Token) -> F,
     ) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>>,
@@ -574,8 +598,36 @@ impl PublicationClient {
                 now + (end - now) / 2
             };
             let check = async {
-                let client =
-                    Client::connect(*seed, &self.name, &self.ca, &self.cert, &self.key).await?;
+                // Single-flight the TLS handshake per seed. Concurrent requests
+                // share msgtrans correlation, never the registration socket.
+                let mut cached = seed.publication.lock().await;
+                if let Some(link) = cached.as_ref() {
+                    if !link.connected().await {
+                        *cached = None;
+                    }
+                }
+                let client = match cached.as_ref() {
+                    Some(link) => Arc::clone(link),
+                    None => {
+                        let link = Arc::new(
+                            Client::connect(
+                                seed.address,
+                                &self.name,
+                                &self.ca,
+                                &self.cert,
+                                &self.key,
+                            )
+                            .await?,
+                        );
+                        *cached = Some(Arc::clone(&link));
+                        link
+                    }
+                };
+                drop(cached);
+                ensure!(
+                    view.locally_ready() && view.owns(grant.epoch, grant.generation),
+                    "File lease changed"
+                );
                 request(client, grant).await
             };
             if let Ok(Ok(done)) = tokio::time::timeout_at(until, check).await {
@@ -638,7 +690,7 @@ impl View {
                 return Ok::<_, anyhow::Error>(c.clone());
             }
             let tls = &link.tls;
-            let addr = tls.seeds[slot.0];
+            let addr = tls.seeds[slot.0].address;
             slot.0 = (slot.0 + 1) % tls.seeds.len();
             let client =
                 Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);

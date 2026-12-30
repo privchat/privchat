@@ -459,7 +459,12 @@ impl Directory {
     #[cfg(feature = "directory-link")]
     pub(crate) async fn require_live_owner(&self, who: &Principal, t: Token) -> Result<()> {
         ensure!(who.role == Role::File, "wrong owner role");
-        self.require_grant(who, t, 3).await
+        self.require_grant(
+            who,
+            t,
+            privchat_internal::directory_agent::FILE_PRIVATE_OWNER,
+        )
+        .await
     }
     #[cfg(feature = "directory-link")]
     pub(crate) async fn require_live_file(&self, who: &Principal, t: Token) -> Result<()> {

@@ -98,7 +98,7 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
         "logic.json",
         json!({"cluster":cluster,"bind":logic,"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"max_inflight":4,
  "peers":[{"role":"file","address":if proxy {control} else {file},"node":"file-1","capabilities":capabilities,"fingerprint":pin},
- {"role":"file","address":control_b,"node":"file-2","capabilities":3,"fingerprint":pin_b},
+ {"role":"file","address":control_b,"node":"file-2","capabilities":if independent {6} else {3},"fingerprint":pin_b},
  {"role":"logic","address":logic,"node":"logic-1","capabilities":1,"fingerprint":owner_pin}]}),
     )?;
     save(
@@ -180,29 +180,32 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
         }
     })
     .await?;
-    let _logic = Process(
-        Command::new(binaries.join("privchat-logic"))
-            .env_clear()
-            .env("DATABASE_URL", &db)
-            .env(
-                "PRIVCHAT_PUBLICATION_DATABASE_URL",
-                privchat::require_test_database_url().unwrap(),
-            )
-            .env(
-                "PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL",
-                privchat::require_test_database_url().unwrap(),
-            )
-            .args([
-                if multi {
-                    "--publication"
-                } else {
-                    "--directory-only"
-                },
-                "--config-file",
-            ])
-            .arg(path("logic.json"))
-            .spawn()?,
-    );
+    let start_logic = || -> Result<Process> {
+        Ok(Process(
+            Command::new(binaries.join("privchat-logic"))
+                .env_clear()
+                .env("DATABASE_URL", &db)
+                .env(
+                    "PRIVCHAT_PUBLICATION_DATABASE_URL",
+                    privchat::require_test_database_url().unwrap(),
+                )
+                .env(
+                    "PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL",
+                    privchat::require_test_database_url().unwrap(),
+                )
+                .args([
+                    if multi {
+                        "--publication"
+                    } else {
+                        "--directory-only"
+                    },
+                    "--config-file",
+                ])
+                .arg(path("logic.json"))
+                .spawn()?,
+        ))
+    };
+    let logic_process = start_logic()?;
     tokio::time::timeout(Duration::from_secs(16), async {
         loop {
             if let Ok(r) = status().await {
@@ -309,12 +312,16 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
                     .await
                 }
             };
-            wait_count(2).await?;
+            wait_count(if independent { 1 } else { 2 }).await?;
             let first = issue().await.unwrap();
             let next = issue().await.unwrap();
             assert_eq!(
                 first.upload_url.as_deref(),
-                Some("https://one.invalid/api/app/files")
+                Some(if independent {
+                    "https://two.invalid/api/app/files"
+                } else {
+                    "https://one.invalid/api/app/files"
+                })
             );
             assert_eq!(
                 next.upload_url.as_deref(),
@@ -367,13 +374,58 @@ async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
                     fs::read(second_root.join(meta.file_path().trim_start_matches('/')))?,
                     sealed
                 );
+                // Lose the cached publication socket while keeping File and
+                // its volume alive. A local marker cannot replace authority.
+                drop(logic_process);
+                assert_eq!(complete().await?.status(), 503);
+                let _new_logic = start_logic()?;
+                let recovered = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let response = complete().await?;
+                        if response.status() == 200 {
+                            return response.json::<serde_json::Value>().await;
+                        }
+                        assert_eq!(response.status(), 503);
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                })
+                .await??;
+                assert_eq!(recovered, result);
                 drop(second);
-                wait_count(1).await?;
+                wait_count(0).await?;
+                assert_eq!(
+                    issue()
+                        .await
+                        .expect_err("legacy owner cannot complete")
+                        .code_value(),
+                    3
+                );
                 fs::remove_file(session.dir().join("completed.json"))?;
                 let _restart = start_second()?;
-                wait_count(2).await?;
+                wait_count(1).await?;
                 assert_eq!(complete().await?.json::<serde_json::Value>().await?, result);
                 assert_eq!(abort(&url, &b).await?.status(), 409);
+                fs::remove_file(session.dir().join("completed.json"))?;
+                let progress = || {
+                    client
+                        .get(format!("{url}/status"))
+                        .header("X-Upload-Token", &b)
+                        .send()
+                };
+                let repaired = progress().await?.json::<serde_json::Value>().await?;
+                assert_eq!(repaired["data"]["completed"], true, "{repaired}");
+                assert_eq!(session.completed_file_id()?, Some(id));
+                fs::remove_file(session.dir().join("completed.json"))?;
+                sqlx::query(
+                    "UPDATE privchat_file_publication_grants SET expires_at=now() WHERE file_id=$1",
+                )
+                .bind(id as i64)
+                .execute(pool.as_ref())
+                .await?;
+                assert_eq!(progress().await?.status(), 503);
+                assert_eq!(complete().await?.status(), 503);
+                assert_eq!(session.completed_file_id()?, None);
+                assert_eq!(rig.rows_of(&pool, uid).await, 1);
                 cleanup(&pool, &[uid]).await;
                 return Ok(());
             }

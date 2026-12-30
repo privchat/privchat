@@ -58,6 +58,7 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub const PRIVATE_HEADER: &[u8] = b"PC/file/private-open/1";
 pub const HEADER: &[u8] = b"PC/file/open/1";
 pub const LIMIT: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(4);
@@ -311,7 +312,11 @@ impl Opener {
         let mut live: std::collections::HashMap<_, _> = self
             .agent
             .view()
-            .targets()
+            .targets_requiring(if self.completion_cluster.is_some() {
+                crate::directory_agent::FILE_PRIVATE_OWNER
+            } else {
+                1
+            })
             .into_iter()
             .filter(|t| t.address.ip().is_loopback())
             .map(|t| (t.node.clone(), t))
@@ -415,8 +420,13 @@ impl Opener {
         &self,
         ids: SessionIds,
         input: NewSession,
+        source: Option<u32>,
         trace: Uuid,
     ) -> Result<(String, i64, String, Option<String>)> {
+        ensure!(
+            source.is_some() == self.completion_cluster.is_some(),
+            "wrong File open mode"
+        );
         // Only connection failures BEFORE sending can select another owner.
         let mut candidates = self.candidates();
         let n = candidates.len();
@@ -464,13 +474,22 @@ impl Opener {
             input,
         }
         .encode()?;
+        let (selector, wire) = if let Some(source) = source {
+            ensure!(wire.len() + 4 <= LIMIT, "oversized private upload command");
+            let mut buf = BytesMut::with_capacity(4 + wire.len());
+            buf.put_u32(source);
+            buf.extend_from_slice(&wire);
+            (PRIVATE_HEADER, buf.freeze())
+        } else {
+            (HEADER, wire)
+        };
         for attempt in 0..2 {
             if attempt == 1 {
                 c = tokio::time::timeout(TIMEOUT, self.connection(owner, &target)).await??;
             }
             ensure!(self.agent.view().permits(&target), "File owner expired");
             let opts = RequestOptions::new()
-                .metadata(trace_header::encode(HEADER, trace)?)
+                .metadata(trace_header::encode(selector, trace)?)
                 .timeout(TIMEOUT);
             if let Ok(Ok(reply)) =
                 tokio::time::timeout(TIMEOUT, c.request_with_options(wire.clone(), opts)).await
