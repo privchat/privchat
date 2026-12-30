@@ -2572,3 +2572,13 @@ ACK、补差和背压检查通过后，没有在规定时间内观察到首次�
 固定十批的短测增加 `paired latency worker` 诊断。按同一进程的 1,000 次端到端耗时排序，第 990 条的总耗时、准备耗时和提交耗时分别记录为 `p99_us`、`prepare_us` 和 `submit_us`。准备包含获取频道 PTS 和构造请求，提交包含 SDK 调度、网络及服务端处理。另记录第 990 至 1,000 条的两段累计耗时，以及整场达到一秒的请求数。不得把两段各自的 P99 相加或视为纯服务端耗时。长测不保存新增的样本对。
 
 同一服务端与 A 版 SDK 另跑一次新诊断，四个进程的 P99 为 900.098、871.960、881.115、844.619 毫秒，各有 8、8、5、2 次请求达到一秒。逐进程从原始样本复算第 990 条及超限总数，结果一致。进程 0 的该次请求准备耗时 293.443 毫秒，提交耗时 606.654 毫秒。进程 2 的该次请求分别为 531.746 和 349.368 毫秒。该场每秒核对 47.95 条，负载中位数 8.69，三票前缀 1200、3155。单场通过无法证明持续达标。
+
+### Routed soak interruption on 03e9fdd
+
+Server 03e9fdd with SDK 53ec8a9 completed 891 routed samples. During the
+next group submit (zero-based round 891), the client received code 3 with
+an unknown message outcome and the routed worker exited. This fails the
+24-hour gate. The last complete sample reported one-minute host load 67.29
+and a maximum head queue wait of 873.953 ms. Neither metric proves causation.
+The retained client error does not establish whether the proposal committed.
+The separate direct run cannot replace routed evidence.

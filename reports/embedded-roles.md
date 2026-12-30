@@ -2104,3 +2104,13 @@ previously built Gate, File and SDK clients passed Logic replacement and
 PostgreSQL promotion. Lost-ACK replay returned the same ID with one commit.
 Read reconciliation took 20.676 s and all three voters agreed through
 [34, 14]. This mixed build does not qualify release capacity or 24-hour soak.
+
+The Phase 3 remote-projection and remote-pg gates now require a fresh
+Logic planner visibility SELECT between coordinator readiness and the SDK
+cross-Gate difference confirmation. The audit rejects earlier statements,
+wrong session names, missing membership predicates and missing or repeated
+evidence. PostgreSQL parameter logging stays disabled, so the SQL evidence
+identifies the query path while the SDK checks the actual message and PTS.
+On the same local mixed build, recovery took 21.588 s without primary
+promotion and 28.622 s with promotion. Both runs committed the retry once
+and matched all three voters through [34, 14].

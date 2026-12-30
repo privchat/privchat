@@ -147,6 +147,25 @@ class ProjectionEvidence(unittest.TestCase):
             log.write_bytes(entry + entry)
             verify_privacy_session(log, len(entry))
 
+    def test_heads_require_fresh_authorized_logic_query(self):
+        from directory_fixture import verify_heads_session
+        entry = (b"logic-planner LOG:  execute sqlx_s_9: SELECT c.channel_id, COALESCE(p.current_pts, 0)\n"
+                 b" FROM privchat_channels c LEFT JOIN privchat_channel_pts p USING(channel_id)\n"
+                 b" WHERE c.channel_id=ANY($1) AND\n"
+                 b" ((c.channel_type=0 AND $2 IN (c.direct_user1_id,c.direct_user2_id)) OR\n"
+                 b" (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members m\n"
+                 b" WHERE m.group_id=c.group_id AND m.user_id=$2 AND m.left_at IS NULL)))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "postgres.log"
+            for bad in (b"", entry.replace(b"logic-planner", b"msg"),
+                        entry.replace(b"m.left_at IS NULL", b"true"),
+                        entry.replace(b"$2 IN", b"$1 IN"), entry[:-5]):
+                log.write_bytes(entry + bad)
+                with self.assertRaises(ValueError):
+                    verify_heads_session(log, len(entry))
+            log.write_bytes(entry + entry)
+            verify_heads_session(log, len(entry))
+
     def test_position_requires_fresh_versioned_planner_query(self):
         from directory_fixture import verify_position_session
         entry = (b"logic-planner LOG:  execute sqlx_s_3: SELECT COALESCE(p.current_pts,0)+1,"
@@ -189,6 +208,7 @@ class ProjectionEvidence(unittest.TestCase):
             "Raft leader 3",
             "replayed unread 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",
+            "remote channel heads verified",
             "remote notice delivered by 3",
             "remote receipt session verified",
             "remote privacy recovered",

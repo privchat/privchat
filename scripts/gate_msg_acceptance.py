@@ -567,6 +567,9 @@ class Acceptance:
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
         if self.args.remote_projection:
             until(lambda: marker("cross-gate-retry"), 60)
+            from directory_fixture import HEADS_VERIFIED, verify_heads_session
+            verify_heads_session(planner_log, planner_offset)
+            print(HEADS_VERIFIED, flush=True)
             notice.release()
             until(lambda: marker("notice-received"), 20)
             until(lambda: notice.completed(self.args.leader), 5)

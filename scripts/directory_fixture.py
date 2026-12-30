@@ -271,6 +271,27 @@ def verify_position_session(log, offset):
         raise ValueError("missing remote timeline position after Logic handoff")
 
 
+HEADS_VERIFIED = "remote channel heads verified"
+
+
+def verify_heads_session(log, offset):
+    # Only consider statements after the replacement coordinator was ready.
+    # Bound parameters remain disabled, including on the promoted primary.
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    statement = (
+        rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT c\.channel_id, COALESCE\(p\.current_pts, 0\)"
+        rb"\s+FROM privchat_channels c LEFT JOIN privchat_channel_pts p USING\(channel_id\)"
+        rb"\s+WHERE c\.channel_id=ANY\(\$1\) AND"
+        rb"\s+\(\(c\.channel_type=0 AND \$2 IN \(c\.direct_user1_id,c\.direct_user2_id\)\) OR"
+        rb"\s+\(c\.channel_type=1 AND EXISTS\(SELECT 1 FROM privchat_group_members m"
+        rb"\s+WHERE m\.group_id=c\.group_id AND m\.user_id=\$2 AND m\.left_at IS NULL\)\)\)\s*$"
+    )
+    if not re.search(statement, data):
+        raise ValueError("missing Logic channel visibility query after coordinator handoff")
+
+
 def verify_receipt_session(log, offset):
     # Only the dedicated planner session logs prepared statements. Never
     # copy the fixture's PostgreSQL log or any parameter values to reports.
@@ -301,7 +322,7 @@ def verify_projection_log(lines, *, promotion=False):
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
                 "remote Logic replaced and leases renewed", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
-                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", "remote notice delivered by ",
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", HEADS_VERIFIED, "remote notice delivered by ",
                 "remote receipt session verified", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
@@ -319,6 +340,8 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
         raise ValueError("missing replacement delivery")
+    if lines.count(HEADS_VERIFIED) != 1:
+        raise ValueError("invalid channel head evidence")
     if lines.count("remote receipt session verified") != 1:
         raise ValueError("invalid receipt evidence")
     unread = next(line for line in lines if line.startswith("replayed unread "))
@@ -331,7 +354,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_privacy=True, remote_position=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_privacy=True, remote_position=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:
