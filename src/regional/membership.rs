@@ -41,28 +41,6 @@ mod tests {
     const G: i64 = 831009001;
     const A: i64 = 831009002;
     const B: i64 = 831009003;
-    #[test]
-    fn archived_group_images_keep_their_shape() -> Result<()> {
-        // Literal inputs catch incompatible changes to the serde tags and field names.
-        for raw in [
-            r#"{"Membership":{"channel":17,"user":22,"ts":1000,"version":5,"pts":8,"owner":11,"prior_role":null,"group_version":7,"change":{"Approve":{"request":"j1","handler":11,"at":"1970-01-01T00:00:01Z"}}}}"#,
-            r#"{"Membership":{"channel":17,"user":22,"ts":1000,"version":5,"pts":8,"owner":11,"prior_role":null,"group_version":null,"change":{"Application":{"Reject":{"request":"j1","handler":11,"reason":null,"at":"1970-01-01T00:00:01Z"}}}}}"#,
-            r#"{"GroupProfile":{"channel":17,"operator":11,"previous_name":"g","previous_description":null,"name":"g","description":"new","updated_at":1000,"sync_version":8,"notice":null}}"#,
-        ] {
-            let image: Image = serde_json::from_str(raw)?;
-            image.validate()?;
-            assert_eq!(
-                serde_json::to_value(image)?,
-                serde_json::from_str::<serde_json::Value>(raw)?
-            );
-        }
-        let old: Image = serde_json::from_str(
-            r#"{"Membership":{"channel":17,"user":22,"ts":1000,"version":5,"pts":8,"owner":11,"prior_role":2,"change":"Leave"}}"#,
-        )?;
-        old.validate()?;
-        Ok(())
-    }
-
     async fn replay(
         tx: &mut Transaction<'_, Postgres>,
         user: i64,

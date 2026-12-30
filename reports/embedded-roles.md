@@ -1004,3 +1004,22 @@ cannot reorder the result. Expiry scans return at most 128 IDs.
 Only the embedded non-Raft startup path hydrates the approval cache.
 Regional servers skip that snapshot because projection recovery can
 still change pending rows. Their reads use the current projected state.
+
+## Regional projection ownership
+
+Logic owns the archived business image format, validation, partition-key
+selection, retired IDs and PostgreSQL replay. Msg still selects the
+committed WAL prefix and submits proposals. Both sides share the original
+partition hash. The root crate re-exports the image for embedded callers.
+
+The Logic adapter can probe a fenced cursor or apply up to 32 prepared
+entries. A write compares the previous index and log term under the
+same row lock that checks writer identity and coordinator term. For
+multi-group writes Logic recomputes the partition and checks its owner
+and epoch. A failed suffix rolls back prior changes and the cursor.
+After a lost reply the sender must probe and compare with its local WAL
+before resuming. Replaying a stale batch cannot count as a receipt.
+
+This adapter is in-process. Network projection writes and writer
+handoff to independent Logic instances remain Phase 3 work. The running
+projector still uses the embedded transaction path.

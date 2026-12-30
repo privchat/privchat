@@ -23,19 +23,13 @@ pub(crate) mod submit_view;
 use submit_timing::{mark, Stage};
 use anyhow::{ensure, Context, Result};
 pub(crate) use send_policy::DeviceFence;
-use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 pub use privchat_logic::batch::ProjectionStore;
 
-impl privchat_logic::batch::PersistImage for Image {
-    async fn persist_image(self, tx: &mut Transaction<'_, Postgres>, slot: i16) -> Result<()> {
-        self.record_retired_ids(tx, slot).await?;
-        self.persist(tx).await
-    }
-}
+pub use privchat_logic::image::{Event, Image};
 
 pub use privchat_internal::authority::*;
 
@@ -255,128 +249,13 @@ async fn message_order<'a>(
     Ok((guards, prefix))
 }
 
-#[derive(Serialize, Deserialize)]
-pub enum Image {
-    V1(Box<Event>),
-    ReadCursor(read_cursor::ReadCursor),
-    Delivered(crate::repository::MessageDeliveryReceiptRecord),
-    CreateGroup(Box<create_group::CreateGroup>),
-    GroupProfile(Box<profile::GroupProfile>),
-    Push(Box<push::Push>),
-    Account(Box<account::Account>),
-    Refresh(Box<refresh::Refresh>),
-    LoginAudit(login::LoginAudit),
-    Device(Box<device::DeviceChange>),
-    Relationship(Box<relationship::Relationship>),
-    CreateDirect(direct::CreateDirect),
-    Membership(membership::Membership),
-    Mute {
-        channel: i64,
-        user: i64,
-        until: Option<i64>,
-        ts: i64,
-    },
-    // A business refusal belongs to the same partition as the send, even
-    // though it has no timeline position. Rejected remains the legacy no-op.
-    SendDenied {
-        channel: i64,
-        sender: i64,
-        membership_version: i64,
-    },
-    Rejected,
+pub(crate) trait SubmitImage {
+    async fn submit_projected(&self) -> Result<()>;
+    async fn submit(&self) -> Result<()>;
 }
-pub use privchat_internal::timeline::Event;
 
-impl Image {
-    /// Called only by the regional projector, before cascading deletes.
-    /// The slot cursor and its retired IDs must commit atomically.
-    pub async fn record_retired_ids(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        slot: i16,
-    ) -> Result<()> {
-        let (channel, group, member, entity, device) = match self {
-            Self::Membership(m) => {
-                let Some(v) = m.retired_versions(tx).await? else {
-                    return Ok(());
-                };
-                (m.channel, v.group, v.member, v.entity, 0)
-            }
-            Self::Push(command) => match command.as_ref() {
-                push::Push::Device {
-                    previous: Some((id, _)),
-                    next: None,
-                    ..
-                } => (0, 0, 0, 0, *id),
-                _ => return Ok(()),
-            },
-            _ => return Ok(()),
-        };
-        privchat_logic::timeline::record_retired(tx, slot, (channel, group, member, entity, device))
-            .await
-    }
-
-    pub fn position(&self) -> Option<(i64, i64)> {
-        match self {
-            Self::GroupProfile(p) => p.position(),
-            Self::V1(e) => e.position(),
-            _ => None,
-        }
-    }
-    pub fn validate(&self) -> Result<()> {
-        if let Self::GroupProfile(p) = self {
-            return p.validate();
-        }
-        if let Self::Push(p) = self {
-            return p.validate();
-        }
-        if let Self::Refresh(r) = self {
-            return r.validate();
-        }
-        if let Self::LoginAudit(log) = self {
-            return log.validate();
-        }
-        if let Self::Device(d) = self {
-            return d.validate();
-        }
-        if let Self::Account(a) = self {
-            return a.validate();
-        }
-        if let Self::Relationship(r) = self {
-            return r.validate();
-        }
-        if let Self::CreateDirect(direct) = self {
-            return direct.validate();
-        }
-        if let Self::CreateGroup(group) = self {
-            return group.validate();
-        }
-        if let Self::Delivered(receipt) = self {
-            return delivery::validate(receipt);
-        }
-        if let Self::ReadCursor(change) = self {
-            return change.validate();
-        }
-        if let Self::SendDenied {
-            channel,
-            sender,
-            membership_version,
-        } = self
-        {
-            ensure!(
-                *channel > 0 && *sender > 0 && *membership_version >= 0,
-                "invalid send refusal"
-            );
-        }
-        if let Self::Membership(change) = self {
-            return change.validate();
-        }
-        if let Self::V1(e) = self {
-            return e.validate();
-        }
-        Ok(())
-    }
-    pub(crate) async fn submit_projected(&self) -> Result<()> {
+impl SubmitImage for Image {
+    async fn submit_projected(&self) -> Result<()> {
         self.validate()?;
         ACTIVE
             .get()
@@ -384,7 +263,7 @@ impl Image {
             .replicate_projected(serde_json::to_vec(self)?)
             .await
     }
-    pub(crate) async fn submit(&self) -> Result<()> {
+    async fn submit(&self) -> Result<()> {
         self.validate()?;
         ACTIVE
             .get()
@@ -392,50 +271,14 @@ impl Image {
             .replicate(serde_json::to_vec(self)?)
             .await
     }
-    pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-        self.validate()?;
-        match self {
-            Self::SendDenied { .. } | Self::Rejected => Ok(()),
-            Self::Membership(change) => change.persist(tx).await,
-            Self::GroupProfile(p) => p.persist(tx).await,
-            Self::Push(p) => p.persist(tx).await,
-            Self::Account(a) => a.persist(tx).await,
-            Self::Refresh(r) => r.persist(tx).await,
-            Self::LoginAudit(log) => log.persist(tx).await,
-            Self::Device(d) => d.persist(tx).await,
-            Self::Relationship(r) => r.persist(tx).await,
-            Self::CreateDirect(direct) => direct.persist(tx).await,
-            Self::CreateGroup(group) => group.persist(tx).await,
-            Self::ReadCursor(change) => privchat_logic::read_cursor::persist(change, tx).await,
-            Self::Delivered(receipt) => privchat_logic::timeline::delivered(tx, receipt).await,
-            Self::Mute {
-                channel,
-                user,
-                until,
-                ts,
-            } => privchat_logic::timeline::mute(tx, *channel, *user, *until, *ts).await,
-            Self::V1(e) => persist_event(e, tx).await,
-        }
-    }
-
-    pub(crate) async fn capture(
-        tx: &mut Transaction<'_, Postgres>,
-        id: i64,
-        revoke: Option<(i64, i64, i64)>,
-        rename: Option<(String, Option<String>, i64)>,
-    ) -> Result<Self> {
-        let event = privchat_logic::timeline::capture(tx, id, revoke, rename).await?;
-        Ok(Self::V1(Box::new(event)))
-    }
 }
 
-async fn persist_event(event: &Event, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-    privchat_logic::timeline::persist(
-        event,
-        tx,
+#[test]
+fn system_notice_type_matches_logic_storage() {
+    assert_eq!(
         privchat_protocol::ContentMessageType::System.as_u32(),
-    )
-    .await
+        privchat_logic::image::SYSTEM_MESSAGE_TYPE
+    );
 }
 
 use crate::repository::message_repo::{

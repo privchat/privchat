@@ -1,5 +1,4 @@
 use super::*;
-pub use privchat_logic::identity::device::DeviceChange;
 use privchat_logic::identity::device::Pending;
 use sqlx::PgPool;
 pub(crate) struct Edit {

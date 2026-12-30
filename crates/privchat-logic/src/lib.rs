@@ -9,8 +9,10 @@ pub mod directory;
 #[cfg(feature = "directory-link")]
 pub mod directory_link;
 pub mod identity;
+pub mod image;
 pub mod membership;
 pub mod migrate;
+pub mod prefix;
 pub mod profile;
 pub mod projection;
 pub mod proposal;

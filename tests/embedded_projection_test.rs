@@ -125,3 +125,58 @@ fn frozen_timeline_images_keep_their_wal_shape() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn prepared_prefix_rechecks_the_locked_cursor() -> anyhow::Result<()> {
+    use privchat_internal::ports::RouteWrite;
+    use privchat_logic::{batch::ProjectionStore, image::Image, prefix::PreparedPrefix};
+
+    let Some(db) = common::ScratchDatabase::create("prefix").await else {
+        return Ok(());
+    };
+    let pool = sqlx::PgPool::connect(&db.url()).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE privchat_raft_cursor(slot smallint PRIMARY KEY,
+        identity text NOT NULL, term bigint NOT NULL, persisted bigint NOT NULL,
+        persisted_term bigint NOT NULL);
+        INSERT INTO privchat_raft_cursor VALUES(1,'a',7,4,2)",
+    )
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    routes::init(&mut tx, 2).await?;
+    tx.commit().await?;
+    let store = ProjectionStore::from(pool.clone());
+    let apply = |term, prefix| store.apply_prefix("a".into(), 2, 0, term, Duration::from_secs(5), prefix);
+    let handoff = |previous| PreparedPrefix {
+        previous,
+        last_term: 3,
+        entries: vec![(RouteWrite::Move { partition: 2, epoch: 0, to: 1 }, Image::Rejected)],
+    };
+    assert_eq!(apply(7, None).await?, (4, 2));
+    for (term, from) in [(6, (4, 2)), (7, (4, 1)), (7, (3, 2))] {
+        assert!(matches!(apply(term, Some(handoff(from))).await, Err(e) if e.is::<FenceLost>()));
+    }
+    let denied = || Image::SendDenied { channel: 1, sender: 2, membership_version: 0 };
+    let wrong = denied().partition()? ^ 2;
+    for route in [RouteWrite::None, RouteWrite::Check { partition: wrong, epoch: 0 }] {
+        let prefix = PreparedPrefix {
+            previous: (4, 2),
+            last_term: 3,
+            entries: vec![(route, denied())],
+        };
+        let error = apply(7, Some(prefix)).await.unwrap_err();
+        assert!(error.to_string().contains("projection route"));
+    }
+    // The second move fails after the first has changed the directory.
+    let mut invalid = handoff((4, 2));
+    invalid.entries.extend(handoff((4, 2)).entries);
+    assert!(apply(7, Some(invalid)).await.is_err());
+    assert_eq!(apply(7, None).await?, (4, 2));
+    // Success here proves the first move rolled back too.
+    assert_eq!(apply(7, Some(handoff((4, 2)))).await?, (5, 3));
+    assert!(matches!(apply(7, Some(handoff((4, 2)))).await, Err(e) if e.is::<FenceLost>()));
+    assert_eq!(apply(7, None).await?, (5, 3));
+    pool.close().await;
+    Ok(())
+}

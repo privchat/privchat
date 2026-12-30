@@ -28,6 +28,7 @@ impl<T: PublicationLookup + ?Sized> PublicationLookup for std::sync::Arc<T> {
 }
 
 /// Msg interprets the WAL context. Logic applies this decision alongside the image.
+#[derive(Clone, Copy)]
 pub enum RouteWrite {
     None,
     Check {

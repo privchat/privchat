@@ -1,6 +1,5 @@
 use super::*;
 use privchat_logic::identity::push::Pending;
-pub use privchat_logic::identity::push::Push;
 use sqlx::PgPool;
 pub(crate) struct Write {
     pub(crate) tx: Transaction<'static, Postgres>,

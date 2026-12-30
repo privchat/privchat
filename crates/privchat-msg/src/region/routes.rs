@@ -11,28 +11,7 @@ type Route = (usize, i64);
 pub(super) type Routes = Vec<RwLock<Option<Route>>>;
 
 pub(super) fn partition(image: &regional::Image) -> Result<usize> {
-    let ch = match image {
-        regional::Image::V1(e) => e.commit["channel_id"]
-            .as_u64()
-            .context("missing partition key")?,
-        regional::Image::SendDenied { channel, .. } | regional::Image::Mute { channel, .. } => {
-            u64::try_from(*channel)?
-        }
-        regional::Image::GroupProfile(p) => u64::try_from(p.channel)?,
-        regional::Image::Push(p) => u64::try_from(p.user())?,
-        regional::Image::Refresh(r) => u64::try_from(r.user())?,
-        regional::Image::LoginAudit(log) => u64::try_from(log.user())?,
-        regional::Image::Device(d) => u64::try_from(d.user())?,
-        regional::Image::Account(_) => 0,
-        regional::Image::Relationship(r) => r.key(),
-        regional::Image::CreateDirect(c) => u64::try_from(c.channel)?,
-        regional::Image::CreateGroup(c) => u64::try_from(c.channel)?,
-        regional::Image::Delivered(r) => r.channel_id,
-        regional::Image::ReadCursor(c) => u64::try_from(c.channel)?,
-        regional::Image::Membership(m) => u64::try_from(m.channel)?,
-        regional::Image::Rejected => 0,
-    };
-    Ok(channel_partition(ch))
+    image.partition()
 }
 
 pub(super) fn projection_write(

@@ -1,7 +1,7 @@
 //! Ordered refresh metadata only. The signed token never enters this module.
 use super::*;
 use privchat_logic::identity::refresh as storage;
-pub use privchat_logic::identity::refresh::{Mutation, Refresh, Target};
+pub use privchat_logic::identity::refresh::{Mutation, Target};
 use sqlx::PgPool;
 
 async fn submit(

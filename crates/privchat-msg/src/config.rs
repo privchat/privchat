@@ -150,13 +150,7 @@ impl Config {
         Ok(())
     }
 }
-// Logical partition v1 is immutable across member and group count changes.
-pub fn channel_partition(channel: u64) -> usize {
-    let mut x = channel;
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-    ((x ^ (x >> 31)) & 4095) as usize
-}
+pub use privchat_internal::timeline::channel_partition;
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {

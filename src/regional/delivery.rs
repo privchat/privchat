@@ -6,24 +6,6 @@ use sqlx::PgPool;
 
 static RECEIPTS: [Mutex<()>; 1024] = [const { Mutex::const_new(()) }; 1024];
 
-pub(super) fn validate(r: &Receipt) -> Result<()> {
-    ensure!(
-        [
-            r.channel_id,
-            r.server_message_id,
-            r.sender_id,
-            r.recipient_user_id,
-            r.delivered_at
-        ]
-        .into_iter()
-        .all(|id| (1..=i64::MAX as u64).contains(&id))
-            && r.sender_id != r.recipient_user_id,
-        "invalid delivery receipt"
-    );
-    // Session IDs are opaque u64 bit patterns, stored as signed bigint.
-    Ok(())
-}
-
 use privchat_logic::proposal::plan_delivery as plan;
 
 pub(crate) async fn record(

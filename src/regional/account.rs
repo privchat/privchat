@@ -1,5 +1,4 @@
 use super::*;
-pub use privchat_logic::identity::account::Account;
 use privchat_logic::identity::account::Pending;
 use sqlx::PgPool;
 pub(crate) struct Write {

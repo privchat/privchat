@@ -17,6 +17,7 @@
 
 //! 消息仓库 - PostgreSQL 实现
 
+use crate::regional::SubmitImage as _;
 use crate::error::DatabaseError;
 use crate::model::message::Message;
 use privchat_protocol::rpc::sync::ServerCommit;

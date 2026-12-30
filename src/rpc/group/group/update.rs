@@ -2,6 +2,7 @@ use crate::rpc::{
     error::{RpcError, RpcResult},
     RpcServiceContext,
 };
+use crate::regional::SubmitImage as _;
 use privchat_protocol::rpc::group::group::{GroupUpdateRequest, GroupUpdateResponse};
 use serde_json::Value;
 

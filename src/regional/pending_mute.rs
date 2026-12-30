@@ -1,7 +1,7 @@
 //! Denial only, while an applied mute is waiting for its PG cursor.
 //! The original group cursor, not the lifetime of the management RPC,
 //! determines when the permission change is readable in PostgreSQL.
-use super::{Image, OrderGuard, ACTIVE};
+use super::{Image, SubmitImage, OrderGuard, ACTIVE};
 use anyhow::{Context, Result};
 use privchat_protocol::{rpc::sync::ClientSubmitRequest, ErrorCode};
 use std::sync::{
