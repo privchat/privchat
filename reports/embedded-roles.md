@@ -2042,3 +2042,37 @@ The directory preflight verifies a live setting change, a null boolean,
 a missing subject, recovery after repair, Gate rejection and an inactive
 Msg view. Monolith and embedded configurations retain local reads. Account
 updates and the ordered send recheck still use the coordinator transaction.
+
+### Remote privacy update planning for regional Msg
+
+In regional plan mode, Msg holds the account ordering guard from the
+projection barrier through projected submission. Logic reads the current
+account version on the same PostgreSQL primary as the projector, merges
+the JSONB patch and allocates a new version. The planner needs SELECT
+on user_id, privacy_settings and sync_version, EXECUTE on public.now_millis
+and USAGE on public.privchat_user_entity_sync_version_seq. The planner
+never updates the user row. A lost plan can consume a sequence number.
+All account writers must observe the regional ordering guard. Direct
+administrative changes to account rows during service can invalidate a
+committed predecessor and stop projection.
+
+Operation 22 uses the authenticated msgtrans moderation link. After the
+grant, the request carries a positive i64 subject and two bytes using
+the operation 21 bit order. The mask selects fields and the values byte
+sets them. Bits outside the mask must be zero. The reply echoes the
+subject and both bytes after a status byte. Status 2 means missing user
+and ends the frame. Status 1 adds the old version, new version and
+timestamp (three big-endian i64s), then the merged settings object in
+UTF-8 JSON. The complete reply is bounded to 64 KiB. Unknown settings
+survive the merge. Msg validates the echo, requested fields and version
+progression and constructs only the three permitted account columns.
+The existing Raft account image and idempotent projection format are
+unchanged. No local retry or direct SQL fallback follows planner failure.
+Standalone updates retain their embedded transaction.
+
+Upgrade the Logic seeds first. Use the matching SDK accounts example
+for the remote crash tests. After Logic replacement, the fixture checks
+a fresh planner SQL statement, the SDK subject and the privacy delta in
+applied WAL entries on distinct voters. After Msg recovery the SDK reads
+the setting again and the fixture checks PostgreSQL independently.
+The promotion variant also replaces the PostgreSQL primary.

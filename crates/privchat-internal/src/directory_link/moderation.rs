@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    PrivacyPlan(i64, u8, u8),
     Privacy(i64),
     Position(i64, i64),
     Notices(&'a [u8]),
@@ -44,6 +45,12 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::PrivacyPlan(user, mask, values) => {
+                b.put_u8(22);
+                b.put_i64(user);
+                b.put_u8(mask);
+                b.put_u8(values);
+            }
             Self::Privacy(user) => {
                 b.put_u8(21);
                 b.put_i64(user);
@@ -260,6 +267,15 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 22 {
+            let mask = r.byte()?;
+            let values = r.byte()?;
+            ensure!(
+                a > 0 && values & !mask == 0 && r.0.is_empty(),
+                "invalid privacy plan"
+            );
+            return Ok((token, Self::PrivacyPlan(a, mask, values)));
+        }
         if kind == 21 {
             ensure!(a > 0 && r.0.is_empty(), "invalid privacy subject");
             return Ok((token, Self::Privacy(a)));
@@ -459,6 +475,12 @@ fn decode_privacy(reply: &[u8], user: i64) -> Result<u8> {
 }
 
 impl Remote<'_> {
+    pub async fn privacy_plan(&self, user: i64, mask: u8, values: u8) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::PrivacyPlan(user, mask, values), self.trace)
+            .await
+    }
+
     pub async fn privacy(&self, user: i64) -> Result<u8> {
         let reply = self.view.moderation_call(Query::Privacy(user), self.trace).await?;
         decode_privacy(&reply, user)
@@ -953,6 +975,15 @@ fn privacy_wire_binds_the_user_and_rejects_invalid_frames() -> Result<()> {
         lease: Uuid::new_v4(),
         generation: 1,
     };
+    let mut plan = Query::PrivacyPlan(9, 3, 2).encode(token)?.to_vec();
+    assert!(matches!(Query::decode(&plan)?.1, Query::PrivacyPlan(9, 3, 2)));
+    assert!(Query::PrivacyPlan(0, 3, 2).encode(token).is_err());
+    assert!(Query::PrivacyPlan(9, 1, 2).encode(token).is_err());
+    for n in 0..plan.len() {
+        assert!(Query::decode(&plan[..n]).is_err());
+    }
+    plan.push(0);
+    assert!(Query::decode(&plan).is_err());
     let mut wire = Query::Privacy(9).encode(token)?.to_vec();
     assert!(matches!(Query::decode(&wire)?.1, Query::Privacy(9)));
     assert!(Query::Privacy(0).encode(token).is_err());

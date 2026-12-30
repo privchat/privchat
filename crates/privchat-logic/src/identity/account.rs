@@ -152,3 +152,28 @@ impl Pending {
         }))
     }
 }
+
+#[cfg(feature = "directory-link")]
+impl Account {
+    /// Construct only the three columns owned by a privacy patch.
+    pub(crate) fn privacy_change(
+        user: i64,
+        previous: i64,
+        next: i64,
+        at: i64,
+        settings: Value,
+    ) -> Result<Self> {
+        ensure!(at > 0 && settings.is_object(), "invalid privacy delta");
+        let change = Self {
+            user,
+            previous: Some(previous),
+            fields: Map::from_iter([
+                ("privacy_settings".into(), settings),
+                ("sync_version".into(), next.into()),
+                ("updated_at".into(), at.into()),
+            ]),
+        };
+        change.validate()?;
+        Ok(change)
+    }
+}

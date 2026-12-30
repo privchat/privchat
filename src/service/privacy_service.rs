@@ -513,6 +513,13 @@ impl PrivacyService {
             ));
         }
 
+        if let Some(view) = self.channel_service.moderation.get().filter(|_| crate::regional::enabled()) {
+            return crate::regional::account::update_privacy(view, user_id, &updates)
+                .await
+                .map_err(|_| ServerError::ServiceUnavailable("Logic privacy plan unavailable".into()))?
+                .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
+        }
+
         let mut write = crate::regional::account::Write::begin(self.channel_service.pool(), Some(user_id as i64))
             .await
             .map_err(|e| ServerError::Database(format!("开启隐私设置事务失败: {e}")))?;

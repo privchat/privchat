@@ -602,7 +602,45 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(!changed.allow_receive_message_from_non_friend);
         assert!(changed.allow_view_by_non_friend);
         assert!(!changed.allow_search_by_phone);
+        let patch = privacy::PrivacySettingsUpdate {
+            allow_receive_message_from_non_friend: Some(true),
+            allow_view_by_non_friend: Some(false),
+            ..Default::default()
+        };
+        {
+            use privchat_logic::image::Image;
+            let plan = || privacy::plan::remote(&remote, subject, &patch);
+            let (delta, predicted) = plan().await?.unwrap();
+            let (stale, _) = plan().await?.unwrap();
+            assert!(predicted.allow_receive_message_from_non_friend);
+            assert!(!predicted.allow_view_by_non_friend);
+            assert!(!predicted.allow_search_by_phone);
+            // Both plans are speculative, even when the first reply is lost.
+            assert!(!privacy::remote(&remote, subject).await?.allow_receive_message_from_non_friend);
+            let image = Image::Account(Box::new(delta));
+            let wire = serde_json::to_vec(&image)?;
+            let replay: Image = serde_json::from_slice(&wire)?;
+            replay.validate()?;
+            let mut tx = pool.begin().await?;
+            image.persist(&mut tx).await?;
+            replay.persist(&mut tx).await?;
+            tx.commit().await?;
+            let after = privacy::remote(&remote, subject).await?;
+            assert!(after.allow_receive_message_from_non_friend);
+            assert!(!after.allow_view_by_non_friend);
+            assert!(!after.allow_search_by_phone);
+            let unknown: i32 = sqlx::query_scalar(
+                "SELECT (privacy_settings->>'unknown')::int FROM privchat_users WHERE user_id=$1",
+            ).bind(member).fetch_one(&pool).await?;
+            assert_eq!(unknown, 42);
+            let mut tx = pool.begin().await?;
+            assert!(stale.persist(&mut tx).await.is_err());
+            tx.rollback().await?;
+            assert!(privacy::plan::remote(&remote, i64::MAX as u64, &patch).await?.is_none());
+        }
         change(json!({"allow_receive_message_from_non_friend": null})).await?;
+        assert!(privacy::plan::remote(&remote, subject, &Default::default()).await.is_err());
+        assert!(privacy::plan::remote(&remote, subject, &patch).await?.is_some());
         assert!(privacy::remote(&remote, subject).await.is_err());
         assert!(privacy::remote(&remote, i64::MAX as u64).await.is_err());
         change(json!({})).await?;
@@ -1380,6 +1418,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         assert!(privacy::remote(&wrong, subject).await.is_err());
+        assert!(privacy::plan::remote(&wrong, subject, &patch).await.is_err());
         assert!(initial_group.remote(&wrong).await.is_err());
         assert!(wrong.direct(owner, member, None, None).await.is_err());
         assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
@@ -1393,6 +1432,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(privacy::plan::remote(&remote, subject, &patch).await.is_err());
         assert!(privacy::remote(&remote, subject).await.is_err());
         assert!(delivery::remote(&remote, ack).await.is_err());
         assert!(delivery::remote(&remote, won).await.is_err());

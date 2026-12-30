@@ -203,6 +203,10 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::PrivacyPlan(user, mask, values) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("privacy planner disabled"))?;
+                crate::privacy::plan::prepare(pool, user, mask, values).await?
+            }
             Query::Privacy(user) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("privacy planner disabled"))?;
                 let prefs = crate::privacy::load(pool, user as u64)

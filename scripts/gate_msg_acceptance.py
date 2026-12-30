@@ -449,6 +449,8 @@ class Acceptance:
             until(self.uploads.ready, 20)
             self.uploads.advance(0)
             self.replace_logic()
+            privacy_offset = (d/"postgres.log").stat().st_size
+            (d/"probe-privacy").touch()
         proxy = self.port()
         # The Release profile adds a directory below target. Locate the
         # fixture by repository instead of assuming a binary path depth.
@@ -465,6 +467,24 @@ class Acceptance:
             return (d/name).exists()
         if self.args.remote_projection:
             until(lambda: marker("notice-message"), 60)
+            from directory_fixture import verify_privacy_session
+            verify_privacy_session(d/"postgres.log", privacy_offset)
+            subject = int((d/"privacy-applied").read_text())
+            assert subject > 0
+            privacy_sql = f"""SELECT privacy_settings->>'allow_receive_message_from_non_friend'
+                              FROM privchat_users WHERE user_id={subject}"""
+            assert self.sql(privacy_sql) == "false"
+            def privacy_quorum():
+                matches = set()
+                for path in d.glob("node-*/**/raft.wal"):
+                    for _, data in Journal(path).applied_rows():
+                        if (b'"allow_receive_message_from_non_friend":false' in data
+                                and f'"Account":{{"user":{subject},'.encode() in data):
+                            matches.add(path.relative_to(d).parts[0])
+                            break
+                return len(matches) >= 2
+            until(privacy_quorum, 10)
+            print("remote privacy plan applied", flush=True)
             until(notice.held, 15)
             position_offset = (d/"postgres.log").stat().st_size
             print("remote notice held", flush=True)
@@ -567,6 +587,9 @@ class Acceptance:
             assert (d/"cross-gate-retry").read_text().strip() == result
             verify_receipt_session(planner_log, planner_offset)
             print("remote receipt session verified", flush=True)
+            assert (d/"privacy-recovered").read_text() == str(subject)
+            assert self.sql(privacy_sql) == "false"
+            print("remote privacy recovered", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))
         assert elapsed < 60
 

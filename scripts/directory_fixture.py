@@ -247,6 +247,18 @@ class ProjectionAudit:
         print("remote projection verified", json.dumps([first[:2], second[:2]]), flush=True)
 
 
+def verify_privacy_session(log, offset):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    statement = (rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT sync_version, "
+                 rb"nextval\('public\.privchat_user_entity_sync_version_seq'\),\s+"
+                 rb"public\.now_millis\(\), COALESCE\(privacy_settings, '\{\}'::jsonb\) "
+                 rb"\|\| \$2::jsonb\s+FROM public\.privchat_users WHERE user_id=\$1\s*$")
+    if not re.search(statement, data):
+        raise ValueError("missing Logic privacy plan after handoff")
+
+
 def verify_position_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)
@@ -287,10 +299,10 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote Logic replaced and leases renewed", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", "remote notice delivered by ",
-                "remote receipt session verified", recovery,
+                "remote receipt session verified", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     if promotion:
@@ -319,7 +331,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_position=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_privacy=True, remote_position=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:

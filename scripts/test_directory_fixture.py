@@ -131,6 +131,22 @@ class ProjectionEvidence(unittest.TestCase):
             sql.return_value = "3"
             self.assertTrue(notice.completed(3))
 
+    def test_privacy_update_requires_logic_plan_after_handoff(self):
+        from directory_fixture import verify_privacy_session
+        entry = (b"logic-planner LOG:  execute sqlx_s_8: SELECT sync_version, "
+                 b"nextval('public.privchat_user_entity_sync_version_seq'),\n "
+                 b"public.now_millis(), COALESCE(privacy_settings, '{}'::jsonb) || $2::jsonb\n "
+                 b"FROM public.privchat_users WHERE user_id=$1\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"pg"
+            for row in (b"", entry.replace(b"logic-planner", b"msg"),
+                        entry.replace(b"privacy_settings", b"other")):
+                log.write_bytes(entry + row)
+                with self.assertRaises(ValueError):
+                    verify_privacy_session(log, len(entry))
+            log.write_bytes(entry + entry)
+            verify_privacy_session(log, len(entry))
+
     def test_position_requires_fresh_versioned_planner_query(self):
         from directory_fixture import verify_position_session
         entry = (b"logic-planner LOG:  execute sqlx_s_3: SELECT COALESCE(p.current_pts,0)+1,"
@@ -165,6 +181,7 @@ class ProjectionEvidence(unittest.TestCase):
             "Raft leader 1",
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
+            "remote privacy plan applied",
             "remote notice held",
             "remote timeline position verified",
             "quorum applied, PostgreSQL projection pending",
@@ -174,6 +191,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 196608 published 3 claimed 3",
             "remote notice delivered by 3",
             "remote receipt session verified",
+            "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",
             "identical applied prefixes across all voters through [7, 5]",

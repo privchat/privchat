@@ -349,3 +349,6 @@ fn privacy_flags_round_trip_all_combinations() {
     }
     assert_eq!(UserPrivacySettings::new(7).flags(), 0xbf);
 }
+
+#[cfg(feature = "directory-link")]
+pub mod plan;
