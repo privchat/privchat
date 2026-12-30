@@ -182,6 +182,29 @@ class ProjectionEvidence(unittest.TestCase):
             log.write_bytes(entry + entry)
             verify_position_session(log, len(entry))
 
+    def test_claim_recheck_must_surround_fresh_device_fence(self):
+        from directory_fixture import verify_claim_session
+        claim = (b"logic-planner LOG:  execute sqlx_s_1: SELECT r.channel_id,r.channel_type,r.server_msg_id,r.pts,r.decision,\n"
+                 b" r.created_at, NOT m.revoked\n"
+                 b" FROM privchat_client_msg_registry r LEFT JOIN privchat_messages m\n"
+                 b" ON m.message_id=r.server_msg_id AND m.channel_id=r.channel_id\n"
+                 b" AND m.sender_id=r.sender_id AND m.pts=r.pts AND m.local_message_id=r.local_message_id\n"
+                 b" WHERE r.sender_id=$1 AND r.device_id=$2 AND r.local_message_id=$3 LIMIT 2\n")
+        fence = (b"logic-planner LOG:  execute sqlx_s_2: SELECT session_state=0 AND session_version=$3\n"
+                 b" FROM privchat_devices WHERE user_id=$1 AND device_id=$2 FOR SHARE\n")
+        valid = claim + fence + claim
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root)/"postgres.log"
+            for invalid in (claim + fence, fence + claim*2, claim*2 + fence,
+                            valid.replace(b"logic-planner", b"msg", 1),
+                            valid.replace(b"r.device_id=$2", b"true"),
+                            valid.replace(b"FOR SHARE", b"")):
+                log.write_bytes(valid + invalid)
+                with self.assertRaises(ValueError):
+                    verify_claim_session(log, len(valid))
+            log.write_bytes(valid + valid)
+            verify_claim_session(log, len(valid))
+
     def test_receipt_requires_new_planner_lock(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root)/"postgres.log"
@@ -208,6 +231,7 @@ class ProjectionEvidence(unittest.TestCase):
             "Raft leader 3",
             "replayed unread 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",
+            "remote claim rechecked across device fence",
             "remote channel heads verified",
             "remote notice delivered by 3",
             "remote receipt session verified",

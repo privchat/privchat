@@ -494,6 +494,26 @@ impl PgMessageRepository {
         Ok(result)
     }
 
+    pub(crate) async fn projected_claim(
+        &self,
+        sender: u64,
+        device: &str,
+        local: u64,
+    ) -> crate::error::Result<Option<privchat_internal::timeline::ProjectedReceipt>> {
+        let result = if let Some(view) = self.receipt_view.get() {
+            let reader = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            reader.projected_receipt(sender as i64, device, local).await
+        } else {
+            privchat_logic::projected_receipt::lookup(self.pool(), sender as i64, device, local).await
+        };
+        result.map_err(|_| crate::ServerError::ServiceUnavailable(
+            "projected receipt unavailable".into(),
+        ))
+    }
+
     // A missing receipt can never justify proposing again. Only confirm
     // this exact write after a fresh quorum read and complete projection.
     async fn confirm_applied(
@@ -511,11 +531,10 @@ impl PgMessageRepository {
         }
         let check = async {
             read.await.ok()?;
-            let row = self.find_message_by_client_registry(m.sender_id, fence.device, local)
-                .await.ok()??;
-            if row.message_id != m.message_id || row.channel_id != m.channel_id
-                || row.sender_id != m.sender_id || row.local_message_id != Some(local)
-                || row.pts != Some(pts) || row.deleted || row.revoked
+            let row = self.projected_claim(m.sender_id, fence.device, local).await.ok()??;
+            if row.message as u64 != m.message_id || row.channel as u64 != m.channel_id
+                || row.pts != pts || !row.live
+                || row.decision != privchat_internal::timeline::ReceiptDecision::Accepted
             {
                 return None;
             }

@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    Receipt(i64, &'a str, u64),
     Heads(i64, Vec<i64>),
     PrivacyPlan(i64, u8, u8),
     Privacy(i64),
@@ -46,6 +47,12 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Receipt(sender, device, local) => {
+                b.put_u8(24);
+                b.put_i64(sender);
+                b.put_u64(local);
+                b.put_slice(device.as_bytes());
+            }
             Self::Heads(user, ref ids) => {
                 validate_heads(user, ids)?;
                 b.put_u8(23);
@@ -306,6 +313,9 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                24 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
+                    Self::Receipt(a, std::str::from_utf8(r.0)?, b as u64)
+                }
                 20 if b >= 0 && r.0.is_empty() => Self::Position(a, b),
                 17 | 18 => {
                     let session = r.number()? as u64;
@@ -1135,5 +1145,131 @@ fn heads_bind_user_channels_and_visibility() -> Result<()> {
     }
     reply.push(0);
     assert!(decode_heads(&reply, 7, &ids).is_err());
+    Ok(())
+}
+
+use crate::timeline::{ProjectedReceipt, ReceiptDecision};
+
+pub fn receipt_reply(
+    sender: i64,
+    device: &str,
+    local: u64,
+    row: Option<ProjectedReceipt>,
+) -> Vec<u8> {
+    let mut b = BytesMut::with_capacity(54 + device.len());
+    b.put_u8(1);
+    b.put_i64(sender);
+    b.put_u64(local);
+    b.put_u8(device.len() as u8);
+    b.put_slice(device.as_bytes());
+    match row {
+        None => b.put_u8(0),
+        Some(r) => {
+            b.put_u8(match r.decision {
+                ReceiptDecision::Accepted => 1,
+                ReceiptDecision::Transformed => 2,
+                ReceiptDecision::Rejected => 3,
+            });
+            b.put_i64(r.channel);
+            b.put_u8(r.kind);
+            b.put_i64(r.message);
+            b.put_i64(r.pts);
+            b.put_i64(r.timestamp);
+            b.put_u8(r.live as u8);
+        }
+    }
+    b.to_vec()
+}
+
+fn decode_receipt(
+    data: &[u8],
+    sender: i64,
+    device: &str,
+    local: u64,
+) -> Result<Option<ProjectedReceipt>> {
+    let mut r = Reader(data);
+    ensure!(
+        r.byte()? == 1
+            && r.number()? == sender
+            && r.number()? as u64 == local
+            && r.byte()? as usize == device.len()
+            && r.take(device.len())? == device.as_bytes(),
+        "wrong receipt key"
+    );
+    let decision = match r.byte()? {
+        0 if r.0.is_empty() => return Ok(None),
+        1 => ReceiptDecision::Accepted,
+        2 => ReceiptDecision::Transformed,
+        3 => ReceiptDecision::Rejected,
+        _ => bail!("invalid receipt decision"),
+    };
+    let row = ProjectedReceipt {
+        channel: r.number()?,
+        kind: r.byte()?,
+        message: r.number()?,
+        pts: r.number()?,
+        timestamp: r.number()?,
+        live: r.flag()?,
+        decision,
+    };
+    ensure!(
+        row.channel > 0 && row.message > 0 && row.pts > 0 && r.0.is_empty(),
+        "invalid receipt"
+    );
+    Ok(Some(row))
+}
+
+impl Remote<'_> {
+    pub async fn projected_receipt(
+        &self,
+        sender: i64,
+        device: &str,
+        local: u64,
+    ) -> Result<Option<ProjectedReceipt>> {
+        let reply = self
+            .view
+            .moderation_call(Query::Receipt(sender, device, local), self.trace)
+            .await?;
+        decode_receipt(&reply, sender, device, local)
+    }
+}
+
+#[test]
+fn receipt_identity_and_framing() -> Result<()> {
+    let t = Token {
+        epoch: Uuid::new_v4(),
+        boot: Uuid::new_v4(),
+        lease: Uuid::new_v4(),
+        generation: 1,
+    };
+    let q = Query::Receipt(7, "phone", u64::MAX).encode(t)?;
+    assert!(matches!(
+        Query::decode(&q)?.1,
+        Query::Receipt(7, "phone", u64::MAX)
+    ));
+    assert!(Query::Receipt(7, "phone", 0).encode(t).is_err());
+    assert!(Query::Receipt(7, "", 1).encode(t).is_err());
+    assert!(Query::Receipt(7, &"x".repeat(87), 1).encode(t).is_err());
+    let row = ProjectedReceipt {
+        channel: 3,
+        kind: 2,
+        message: 99,
+        pts: 8,
+        timestamp: 16,
+        decision: ReceiptDecision::Accepted,
+        live: true,
+    };
+    for expected in [None, Some(row)] {
+        let mut b = receipt_reply(7, "phone", u64::MAX, expected);
+        assert_eq!(decode_receipt(&b, 7, "phone", u64::MAX)?, expected);
+        assert!(decode_receipt(&b, 8, "phone", u64::MAX).is_err());
+        assert!(decode_receipt(&b, 7, "other", u64::MAX).is_err());
+        assert!(decode_receipt(&b, 7, "phone", 1).is_err());
+        for n in 0..b.len() {
+            assert!(decode_receipt(&b[..n], 7, "phone", u64::MAX).is_err());
+        }
+        b.push(0);
+        assert!(decode_receipt(&b, 7, "phone", u64::MAX).is_err());
+    }
     Ok(())
 }

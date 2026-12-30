@@ -194,6 +194,7 @@ impl ModerationService {
                 Query::Notices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
+                Query::Receipt(..) => "receipt",
                 _ => "other",
             },
             "admission",
@@ -204,6 +205,11 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Receipt(sender, device, local) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
+                let row = crate::projected_receipt::lookup(pool, sender, device, local).await?;
+                privchat_internal::directory_link::moderation::receipt_reply(sender, device, local, row)
+            }
             Query::Heads(user, ids) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("heads planner disabled"))?;
                 let heads = crate::channel::heads::visible(pool, &ids, user).await?;

@@ -271,6 +271,32 @@ def verify_position_session(log, offset):
         raise ValueError("missing remote timeline position after Logic handoff")
 
 
+SESSION_FENCE = (rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT session_state=0 AND session_version=\$3"
+                 rb"\s+FROM privchat_devices WHERE user_id=\$1 AND device_id=\$2 FOR SHARE\s*$")
+
+CLAIM_VERIFIED = "remote claim rechecked across device fence"
+
+
+def verify_claim_session(log, offset):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    # Only continuation lines from the same prepared statement may supply
+    # the join and key. No parameter values are logged or exported.
+    query = (
+        rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: SELECT r\.channel_id,r\.channel_type,r\.server_msg_id,r\.pts,r\.decision,"
+        rb"(?:\n[ \t]+[^\n]*){1,8}?\n[ \t]+FROM privchat_client_msg_registry r LEFT JOIN privchat_messages m"
+        rb"\s+ON m\.message_id=r\.server_msg_id AND m\.channel_id=r\.channel_id"
+        rb"\s+AND m\.sender_id=r\.sender_id AND m\.pts=r\.pts AND m\.local_message_id=r\.local_message_id"
+        rb"\s+WHERE r\.sender_id=\$1 AND r\.device_id=\$2 AND r\.local_message_id=\$3 LIMIT 2[ \t]*$"
+    )
+    claims = list(re.finditer(query, data))
+    if len(claims) < 2:
+        raise ValueError("missing Logic claim recheck after handoff")
+    if not re.search(SESSION_FENCE, data[claims[0].end():claims[-1].start()]):
+        raise ValueError("missing session fence between Logic claim reads")
+
+
 HEADS_VERIFIED = "remote channel heads verified"
 
 
@@ -298,9 +324,7 @@ def verify_receipt_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)
         data = stream.read()
-    statement = (rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT session_state=0 AND session_version=\$3"
-                 rb"\s+FROM privchat_devices WHERE user_id=\$1 AND device_id=\$2 FOR SHARE\s*$")
-    if not re.search(statement, data):
+    if not re.search(SESSION_FENCE, data):
         raise ValueError("missing remote receipt session check after handoff")
 
 
@@ -322,7 +346,7 @@ def verify_projection_log(lines, *, promotion=False):
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
                 "remote Logic replaced and leases renewed", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
-                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", HEADS_VERIFIED, "remote notice delivered by ",
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
                 "remote receipt session verified", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
@@ -340,6 +364,8 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
         raise ValueError("missing replacement delivery")
+    if lines.count(CLAIM_VERIFIED) != 1:
+        raise ValueError("invalid claim evidence")
     if lines.count(HEADS_VERIFIED) != 1:
         raise ValueError("invalid channel head evidence")
     if lines.count("remote receipt session verified") != 1:
@@ -354,7 +380,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_privacy=True, remote_position=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:

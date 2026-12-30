@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::{ChannelPtsDao, ClientMsgRegistryDao, CommitLogDao, SyncCache};
 use crate::error::Result;
@@ -457,37 +457,52 @@ impl SyncService {
         //    local_message_id=0 = 协议约定「无幂等键」，不参与 dedup（否则同 sender+device 的所有 0
         //    值请求共享一行 → 第一条后全部被误判重、静默丢消息）。真正的 exactly-once 由下方
         //    commit_dao.allocate_commit_and_claim 的**事务内 claim** 保证（并发/崩溃兜底）。
-        if req.local_message_id != 0 {
-            if let Some((channel, kind, existing)) = self
-                .registry_dao
-                .lookup_claim(sender_id, device_id, req.local_message_id)
-                .await?
-            {
-                if crate::regional::enabled() {
-                    let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
-                    let version = version.ok_or_else(|| crate::error::ServerError::Unauthorized(
-                        "Authenticated session required".into()))?;
-                    crate::regional::DeviceFence { device: device_id, version }
-                        .check_receipt(&self.message_repository, sender_id).await?;
-                    if channel != req.channel_id as i64 || kind != i16::from(req.channel_type) {
-                        return Err(crate::error::ServerError::Validation(
-                            "client claim belongs to another timeline".into(),
-                        ));
-                    }
-                    let prior = self.message_repository.find_message_by_client_registry(
-                        sender_id, device_id, req.local_message_id).await?;
-                    if !prior.is_some_and(|m| m.sender_id == sender_id && m.channel_id == req.channel_id
-                        && Some(m.message_id) == existing.server_msg_id
-                        && m.pts.and_then(|p| u64::try_from(p).ok()) == existing.pts) {
-                        return Err(crate::error::ServerError::Validation("client claim conflict".into()));
-                    }
-                }
-                info!("检测到重复提交: local_message_id={}", req.local_message_id);
-                return Ok(Some(existing));
-            }
+        if req.local_message_id == 0 {
+            return Ok(None);
+        }
+        if !crate::regional::enabled() {
+            return Ok(self.registry_dao.lookup_claim(sender_id, device_id, req.local_message_id)
+                .await?.map(|(_, _, receipt)| receipt));
         }
 
-        Ok(None)
+        use privchat_internal::timeline::ReceiptDecision;
+        let read = || self.message_repository.projected_claim(sender_id, device_id, req.local_message_id);
+        let Some(row) = read().await? else {
+            return Ok(None);
+        };
+        // Hits must survive a fresh barrier and device check. Do not grant
+        // a new write if the claim disappears or changes while acquiring ORDER.
+        let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
+        let version = version.ok_or_else(|| crate::error::ServerError::Unauthorized(
+            "Authenticated session required".into()))?;
+        crate::regional::DeviceFence { device: device_id, version }
+            .check_receipt(&self.message_repository, sender_id).await?;
+        if row.channel as u64 != req.channel_id || row.kind != req.channel_type {
+            return Err(crate::error::ServerError::Validation(
+                "client claim belongs to another timeline".into(),
+            ));
+        }
+        if read().await? != Some(row) {
+            return Err(crate::error::ServerError::Validation("client claim conflict".into()));
+        }
+        let decision = match row.decision {
+            ReceiptDecision::Accepted => ServerDecision::Accepted,
+            ReceiptDecision::Transformed => ServerDecision::Transformed {
+                reason: "Server transformed the message".into(),
+            },
+            ReceiptDecision::Rejected => ServerDecision::Rejected {
+                reason: "Message was rejected".into(),
+            },
+        };
+        Ok(Some(ClientSubmitResponse {
+            decision,
+            pts: Some(row.pts as u64),
+            server_msg_id: Some(row.message as u64),
+            server_timestamp: row.timestamp,
+            local_message_id: req.local_message_id,
+            has_gap: false,
+            current_pts: row.pts as u64,
+        }))
     }
 
     pub(crate) async fn submit_with_session(

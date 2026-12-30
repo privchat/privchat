@@ -179,3 +179,22 @@ pub fn channel_partition(channel: u64) -> usize {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
     ((x ^ (x >> 31)) & 4095) as usize
 }
+
+/// Regional receipt backed by both a device claim and its timeline row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectedReceipt {
+    pub channel: i64,
+    pub kind: u8,
+    pub message: i64,
+    pub pts: i64,
+    pub timestamp: i64,
+    pub decision: ReceiptDecision,
+    pub live: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptDecision {
+    Accepted,
+    Transformed,
+    Rejected,
+}

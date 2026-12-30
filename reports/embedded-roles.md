@@ -2114,3 +2114,39 @@ identifies the query path while the SDK checks the actual message and PTS.
 On the same local mixed build, recovery took 21.588 s without primary
 promotion and 28.622 s with promotion. Both runs committed the retry once
 and matched all three voters through [34, 14].
+
+### Projected submit receipts
+
+Upgrade Logic before Msg when using `PRIVCHAT_REMOTE_MODERATION=plan`.
+Operation 24 uses the primary planner pool to check a regional submit's
+device claim and its message, including the timestamp from the commit
+when retained. The planner needs SELECT on `privchat_client_msg_registry`,
+`privchat_messages` and `privchat_commit_log`. The request and response bind
+sender, exact device string and unsigned local ID. Trace context stays in
+msgtrans metadata. A failed transport may retry once with multiple seeds
+under the original lease and deadline. A negative reply cannot be retried
+as a miss. Configured remote reads never fall back to Msg SQL.
+
+Only an absent registry key is a miss. Logic rejects missing, inconsistent
+or ambiguous timeline matches. On a hit Msg takes the ordering guard,
+crosses a new projection barrier, checks the session and compares a second
+receipt before returning the original response. A changed receipt fails
+closed. The post-apply ambiguity check also uses this lookup and requires
+a live accepted message. Embedded regional mode calls the same Logic query.
+Standalone retains its existing retention rules. This moves the regional
+RPC preflight and ambiguous receipt check. The write-side duplicate probe
+under the claim lock still reads the full message in Msg.
+
+The recovery audit checks for two planner claim statements bracketing
+the device fence after handoff, before accepting the cross-Gate replay.
+Parameter logging remains disabled. The SDK checks the replay key, ID and
+PTS separately. The mTLS fixture exercises a missing key, wrong device,
+unsigned maximum local ID, conflicting local ID, duplicate message rows,
+a Gate caller and a disabled lease.
+
+Local recovery with development Msg and Logic and previously built Gate,
+File and SDK clients passed both checks. With PostgreSQL promotion the
+SDK reconciled in 18.648 s and all three voters matched through [34, 14].
+With the original primary it reconciled in 27.421 s through [34, 15].
+Both recovered the original ID with a single commit. These functional runs
+do not establish latency improvements, release capacity or soak stability.
