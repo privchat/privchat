@@ -1658,6 +1658,22 @@ fn retire() -> ! {
     std::process::exit(75)
 }
 
+// One tick is 100 ms. Keep the same quorum-check floor on the coordinator
+// and data groups. A temporary stall of a remote shard leader must not
+// routinely force the shard onto the coordinator and discard its tickets.
+const ELECTION_TICKS: usize = 15;
+fn election_window(group: usize, groups: usize, preferred: bool, backup: bool) -> (usize, usize) {
+    // raft-rs samples the half-open interval [min, max).
+    match (group, preferred) {
+        (0, _) if groups == 1 => (15, 30),
+        (0, true) => (15, 19),
+        (0, false) => (21, 30),
+        (_, true) => (15, 17),
+        (_, false) if backup => (17, 19),
+        (_, false) => (20, 25),
+    }
+}
+
 pub async fn run(
     file: String,
     cfg: ServerConfig,
@@ -1747,27 +1763,16 @@ pub async fn run(
             .iter()
             .find(|&&v| v != voters[config.group % voters.len()])
             == Some(&c.node_id);
+        let (min_election_tick, max_election_tick) =
+            election_window(config.group, c.groups, preferred, backup);
         let rc = raft::Config {
             id: c.node_id,
             applied: disk.applied,
             pre_vote: true,
             check_quorum: true,
-            election_tick: if config.group == 0 { 15 } else { 6 },
-            min_election_tick: match (config.group, preferred) {
-                (0, _) if c.groups == 1 => 15,
-                (0, true) => 15,
-                (0, false) => 21,
-                (_, true) => 6,
-                (_, false) if backup => 9,
-                (_, false) => 13,
-            },
-            max_election_tick: match (config.group, preferred) {
-                (0, true) if c.groups > 1 => 19,
-                (0, _) => 30,
-                (_, true) => 8,
-                (_, false) if backup => 11,
-                (_, false) => 18,
-            },
+            election_tick: ELECTION_TICKS,
+            min_election_tick,
+            max_election_tick,
             heartbeat_tick: if config.group == 0 { 2 } else { 1 },
             max_size_per_msg: FRAME_LIMIT as u64 / 2,
             max_inflight_msgs: 8,
@@ -2060,6 +2065,30 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn data_elections_allow_short_stalls_and_stagger_fallbacks() -> Result<()> {
+        for groups in [1, 2, 4, 16] {
+            for group in 0..groups {
+                let mut prior_end = 0;
+                for (preferred, backup) in [(true, false), (false, true), (false, false)] {
+                    let (min, max) = election_window(group, groups, preferred, backup);
+                    raft::Config {
+                        id: 1,
+                        election_tick: ELECTION_TICKS,
+                        min_election_tick: min,
+                        max_election_tick: max,
+                        heartbeat_tick: if group == 0 { 2 } else { 1 },
+                        ..Default::default()
+                    }.validate()?;
+                    if group != 0 {
+                        assert!(min >= 15 && min >= prior_end && max <= 25);
+                        prior_end = max;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn partition_v1_is_stable() {
         assert_eq!(

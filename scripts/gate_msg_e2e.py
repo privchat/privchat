@@ -591,7 +591,7 @@ with ExitStack() as stack:
                 archive_config='archive_dir="archive"\ncheckpoint_entries=512\n'
             credentials = {str(p["id"]): secrets.token_hex(32) for p in peers}
             if not args.archive_stall: (tmp/"archive").mkdir()
-            sample_raft = args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
+            sample_raft = args.shard_failover or args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
             if sample_raft: (tmp/"metrics").mkdir()
         if args.directory:
             from directory_fixture import configure
@@ -1799,15 +1799,73 @@ with ExitStack() as stack:
                 f"shard accepted group=1 leader={i} coordinator={coordinator} " in (tmp/f"raft-{i}.log").read_text()]
         assert len(remote)==1, "no independently serving group 1 leader"
         victim=remote[0]
+
+        # Stop only the isolated remote shard leader. The coordinator and
+        # the other voter keep ticking. Require fresh, unanimous samples on
+        # both sides, including the durable term even if a leader returns.
+        def stable_terms(after, excluded=None):
+            states = []
+            for voter in voters:
+                if voter == excluded:
+                    continue
+                path = tmp/"metrics"/f"privchat_raft.fixture.local.{voter}.prom"
+                if not path.exists() or path.stat().st_mtime <= after:
+                    return None
+                gauges = {}
+                for line in path.read_text().splitlines():
+                    for key in ("term", "leader_id"):
+                        if line.startswith("privchat_raft_"+key+"{"):
+                            group = int(line.split('group="')[1].split('"')[0])
+                            gauges[group, key] = int(line.split()[-1])
+                states.append(tuple((gauges[g, "leader_id"], gauges[g, "term"]) for g in (0, 1)))
+            if len(states) != (3 if excluded is None else 2) or len(set(states)) != 1:
+                return None
+            return states[0] if all(leader and term for leader, term in states[0]) else None
+
+        since = time.time()
+        original = until(lambda: stable_terms(since), 15)
+        assert (original[0][0], original[1][0]) == (coordinator, victim)
+        target = voters[victim]
+        target.send_signal(signal.SIGSTOP)
+        try:
+            def is_stopped():
+                stopped, status = os.waitpid(target.pid, os.WUNTRACED | os.WNOHANG)
+                if stopped:
+                    assert stopped == target.pid and os.WIFSTOPPED(status)
+                    return True
+                return False
+            until(is_stopped, 5)
+            pause_started = time.monotonic()
+            time.sleep(1.2)
+        finally:
+            target.send_signal(signal.SIGCONT)
+        elapsed = int((time.monotonic() - pause_started)*1000)
+        since = time.time() + 1
+        resumed = until(lambda: stable_terms(since), 15)
+        assert elapsed >= 1200 and resumed == original, (elapsed, original, resumed)
+        print("shard pause verified", victim, "ms", elapsed, "stable terms",
+              original[0][1], original[1][1], flush=True)
         current="SELECT persisted FROM privchat_raft_cursor WHERE slot=2"
         before=int(sql(current))
         term=sql("SELECT term FROM privchat_raft_cursor WHERE slot=1")
         rows="SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id"
         old=sql(rows).splitlines()
         assert old
+        crash = time.monotonic()
         voters[victim].kill()
         assert voters[victim].wait(timeout=10)==-signal.SIGKILL
-        until(lambda:int(sql(current))>before,20)
+        since = time.time()
+        def new_shard():
+            state = stable_terms(since, excluded=victim)
+            if not state or state[1][0] == victim or state[1][1] <= original[1][1]:
+                return None
+            assert state[0] == original[0]
+            return state[1] if int(sql(current)) > before else None
+        successor, shard_term = until(new_shard, 20)
+        recovery_ms = int((time.monotonic() - crash)*1000)
+        assert recovery_ms <= 20000
+        print("shard replacement verified", successor, "term", shard_term,
+              "observed ms", recovery_ms, flush=True)
         elected=int(sql(current))
         assert server.poll() is None and up(int(seeds[coordinator-1].split(":")[1]))
         again=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)

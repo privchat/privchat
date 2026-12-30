@@ -2609,3 +2609,13 @@ Voter prefixes agreed through [41, 58] and [41, 57] respectively. Both
 restored PostgreSQL through group dissolution. The fixture used a test Msg
 binary and a disposable client compiled from SDK 3bf5488 with the account
 refresh helper. These fault checks do not qualify release throughput or soak.
+
+## 数据分片选举与短暂停顿
+
+两次本机 routed 长测在 SDK 收到结果未知、要求复用原幂等键时停止。最后完整采样与失败采样之间，协调者任期未变，分片 1 均由节点 2 转到节点 1。采样无法证明换主是失败的唯一原因。
+
+在双组、三票环境下用 `--shard-failover` 暂停远端分片主节点至少 1200 ms。旧版本 `e9df8f3` 在 1202 ms 的暂停后分片任期从 1 变为 2，协调者任期仍为 1。数据组的选举下限由 6 tick 调至与协调组相同的 15 tick，每 tick 为 100 ms，心跳频率保持原值。代价是真实故障时可能更晚开始换主。该下限从上一次有效心跳计时，不保证任意 1.2 秒停顿都能保留原主。
+
+验收要求恢复后三票报告原有两个组的主节点和任期。随后强杀同一节点，剩余两票须确认分片新主和更高任期，协调者保持原任期，PostgreSQL 投影继续推进，SDK 能继续写入。该专项不能替代 24 小时长稳验收。
+
+本机开发构建复测通过。暂停 1210 ms 后两个组任期均为 1。强杀节点 2 后 3049 ms 观察到节点 1 接管分片，分片任期升至 2。协调者未变，Gate 无重连。节点恢复后三票应用前缀一致至 `[53, 28]`。该时间包含测试轮询，不能当作生产切换时延。

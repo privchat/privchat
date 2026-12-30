@@ -56,10 +56,17 @@ class RecoveryRelease(unittest.TestCase):
 
     def test_isolated_shard_and_quorum_are_distinct(self):
         lines = self.start + [PREFIX + "[2, 4]",
+                              "shard pause verified 2 ms 1201 stable terms 1 2",
+                              "shard replacement verified 1 term 3 observed ms 2300",
                               "independent shard failover 2 coordinator unchanged 1 no Gate reconnect",
                               PREFIX + "[3, 5]", self.done]
         self.assertEqual(verify(lines, self.profile, "shard"), [3, 5])
         for bad in [lines[:-1], lines + lines, lines[:2] + lines[3:],
+                    lines[:3] + lines[4:], lines[:2] + lines[2:4][::-1] + lines[4:],
+                    [s.replace("1201", "1199") for s in lines],
+                    [s.replace("term 3", "term 2") for s in lines],
+                    [s.replace("2300", "20001") for s in lines],
+                    [s.replace("replacement verified 1", "replacement verified 2") for s in lines],
                     [s.replace("failover 2", "failover 1") for s in lines],
                     [s.replace("[3, 5]", "[3, 4]") for s in lines]]:
             with self.assertRaises(ValueError):

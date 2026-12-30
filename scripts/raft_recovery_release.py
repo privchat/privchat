@@ -97,9 +97,20 @@ def verify(lines, profile, case):
         require(len(leaders) == 2 and "quorum lost, writer stopped, quorum restored" in lines,
                 "missing writer shutdown and recovery")
     elif case == "shard":
-        require(len(leaders) == 1 and len(progress) == 2 and progress[1][1] > progress[0][1] and
-                any(f"independent shard failover {v} coordinator unchanged {leaders[0]} no Gate reconnect"
-                    in lines for v in {1, 2, 3} - set(leaders)), "missing independent shard failover")
+        events = [s for s in lines if s.startswith(
+            (PREFIX, "shard pause ", "shard replacement ", "independent shard failover "))]
+        require(len(leaders) == 1 and leaders[0] in (1, 2, 3) and progress[1][1] > progress[0][1]
+                and len(events) == 5 and events[0].startswith(PREFIX) and events[-1].startswith(PREFIX),
+                "missing independent shard failover")
+        pause = re.fullmatch(r"shard pause verified ([123]) ms ([0-9]+) stable terms ([1-9][0-9]*) ([1-9][0-9]*)", events[1])
+        change = re.fullmatch(r"shard replacement verified ([123]) term ([0-9]+) observed ms ([0-9]+)", events[2])
+        require(pause and change, "missing shard pause or replacement evidence")
+        victim, duration, _, term = map(int, pause.groups())
+        successor, new_term, observed = map(int, change.groups())
+        require(duration >= 1200 and victim != leaders[0] and successor != victim and new_term > term
+                and 0 < observed <= 20000 and events[3] ==
+                f"independent shard failover {victim} coordinator unchanged {leaders[0]} no Gate reconnect",
+                "invalid shard pause or replacement")
     else:
         require(f"verified recovered WAL prefixes {groups*3}" in lines and
                 any(s.endswith("verified original commits and new writes") for s in lines),
