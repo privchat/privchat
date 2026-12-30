@@ -6,6 +6,7 @@ pub mod login;
 pub mod push;
 pub mod refresh;
 pub mod session_state;
+pub mod system_sender;
 
 /// 私人助理（ACCOUNT_IDENTITY_SPEC §6.5）。
 pub const USER_TYPE_PERSONAL_ASSISTANT: i16 = 3;

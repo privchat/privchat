@@ -43,6 +43,7 @@ pub enum Query<'a> {
     Membership(i64, i64, &'a [u8]),
     LoginHistory(&'a [u8]),
     LoginClaim,
+    SystemSender(&'a [u8]),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
     Approval(&'a [u8]),
@@ -193,6 +194,11 @@ impl<'a> Query<'a> {
                 b.put_u8(27);
                 b.extend_from_slice(data);
             }
+            Self::SystemSender(data) => {
+                ensure!((2..=10).contains(&data.len()), "invalid sender request");
+                b.put_u8(31);
+                b.extend_from_slice(data);
+            }
             Self::LoginClaim => b.put_u8(29),
             Self::LoginWrite(data) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid login write");
@@ -301,6 +307,10 @@ impl<'a> Query<'a> {
                 "invalid group plan request"
             );
             return Ok((token, Self::CreateGroup(r.0)));
+        }
+        if kind == 31 {
+            ensure!((2..=10).contains(&r.0.len()), "invalid sender request");
+            return Ok((token, Self::SystemSender(r.0)));
         }
         if kind == 29 {
             ensure!(r.0.is_empty(), "invalid login claim");
@@ -721,6 +731,9 @@ impl Remote<'_> {
             "direct plan unavailable"
         );
         Ok(reply)
+    }
+    pub async fn system_sender(&self, request: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::SystemSender(request), self.trace).await
     }
     pub async fn direct_lookup(&self, left: i64, right: i64) -> Result<Option<i64>> {
         let reply = self.view.moderation_call(Query::DirectLookup(left, right), self.trace).await?;

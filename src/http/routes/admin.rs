@@ -3076,6 +3076,19 @@ async fn search_messages(
     }))
 }
 
+async fn sender_reads(state: &AdminServerState) -> Result<privchat_logic::identity::system_sender::Reads<'_>> {
+    crate::regional::barrier().await.map_err(crate::regional::failure)?;
+    Ok(privchat_logic::identity::system_sender::Reads {
+        pool: state.channel_service.pool(),
+        remote: state.channel_service.moderation.get().map(|view| {
+            privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            }
+        }),
+    })
+}
+
 /// 列出 user_type ∈ {System, Bot} 的所有用户，作为 admin 系统消息可用 sender 列表。
 ///
 /// GET /api/service/system-messages/senders
@@ -3085,30 +3098,8 @@ async fn list_system_senders(
 ) -> ApiResult<serde_json::Value> {
     verify_service_key(&headers, &state).await?;
 
-    let rows: Vec<(i64, String, Option<String>, Option<String>, i16)> = sqlx::query_as(
-        r#"
-        SELECT user_id, username, display_name, avatar_url, user_type
-        FROM privchat_users
-        WHERE user_type IN (1, 2)
-        ORDER BY user_type ASC, user_id ASC
-        "#,
-    )
-    .fetch_all(state.channel_service.pool())
-    .await
-    .map_err(|e| ServerError::Database(format!("查询系统消息发送者失败: {}", e)))?;
-
-    let items: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|(user_id, username, display_name, avatar_url, user_type)| {
-            serde_json::json!({
-                "user_id": user_id as u64,
-                "username": username,
-                "display_name": display_name,
-                "avatar_url": avatar_url,
-                "user_type": user_type,
-            })
-        })
-        .collect();
+    let items = sender_reads(&state).await?.list().await
+        .map_err(|_| ServerError::Database("查询系统消息发送者失败".into()))?;
 
     Ok(ApiEnvelope::ok(serde_json::json!({ "items": items })))
 }
@@ -3120,12 +3111,11 @@ async fn list_system_senders(
 /// **底线**：普通用户（user_type=0）禁止作为系统消息 sender，否则后台可以伪造任意
 /// 用户身份发消息。spec SYSTEM_MESSAGE_ADMIN_SPEC §5（v1.5 sender 多元化）。
 async fn ensure_system_sender(state: &AdminServerState, sender_id: u64) -> Result<i16> {
-    let user_type: Option<i16> =
-        sqlx::query_scalar(r#"SELECT user_type FROM privchat_users WHERE user_id = $1"#)
-            .bind(sender_id as i64)
-            .fetch_optional(state.channel_service.pool())
-            .await
-            .map_err(|e| ServerError::Database(format!("查询 sender 失败: {}", e)))?;
+    if sender_id == 0 || sender_id > i64::MAX as u64 {
+        return Err(ServerError::Validation("无效的 sender_id".into()));
+    }
+    let user_type = sender_reads(state).await?.check(sender_id as i64).await
+        .map_err(|_| ServerError::Database("查询 sender 失败".into()))?;
 
     let user_type = user_type
         .ok_or_else(|| ServerError::NotFound(format!("sender_id {} 不存在", sender_id)))?;

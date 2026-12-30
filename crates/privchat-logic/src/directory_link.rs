@@ -350,6 +350,10 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
                 crate::channel::GroupIntent::serve(pool, data).await?
             }
+            Query::SystemSender(data) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                crate::identity::system_sender::serve(pool, data).await?
+            }
             Query::DirectLookup(left, right) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
                 let id = crate::channel::lookup_direct(pool, left, right).await?;

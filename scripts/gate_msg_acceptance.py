@@ -359,11 +359,16 @@ def report_submit_waits(root):
 def admin_reader(db, admin, route):
     from http.client import HTTPConnection
 
-    def get(path, status=200, authenticated=True):
+    def get(path, status=200, authenticated=True, *, payload=None):
         headers = {"X-Service-Key": db["SERVICE_MASTER_KEY"]} if authenticated else {}
         conn = HTTPConnection("127.0.0.1", admin, timeout=10)
         try:
-            conn.request("GET", "/api/service/" + route + path, headers=headers)
+            url = "/api/service/" + route + path
+            if payload is None:
+                conn.request("GET", url, headers=headers)
+            else:
+                headers["Content-Type"] = "application/json"
+                conn.request("POST", url, json.dumps(payload), headers)
             response = conn.getresponse()
             if response.status != status:
                 raise ValueError(f"unexpected {route} HTTP status {response.status}")
@@ -375,6 +380,54 @@ def admin_reader(db, admin, route):
             conn.close()
 
     return get
+
+
+def verify_system_senders(db, admin, sql, pg_log, *, stall=False):
+    listing = admin_reader(db, admin, "system-messages/senders")
+    send = admin_reader(db, admin, "messages/send-system")
+    ordinary = int(sql("SELECT user_id FROM privchat_users WHERE user_type=0 AND user_id>1 ORDER BY user_id LIMIT 1"))
+    channel = int(sql("SELECT min(channel_id) FROM privchat_channels WHERE channel_type=0"))
+    marker = "blocked-system-sender-fixture"
+
+    def reject(sender, status):
+        send("", status, payload=dict(sender_id=sender, channel_id=channel, content=marker))
+
+    if stall:
+        # Force more than one page with mixed types and nullable profile fields.
+        sql("""INSERT INTO privchat_users(user_id,username,user_type,qr_key)
+               SELECT 9000000000000000000 + i,'sender_fixture_'||i,1+(i%2),'sender_'||i
+               FROM generate_series(1,129) AS i""")
+    listing("", 401, False)
+    offset = pg_log.stat().st_size
+    items = listing("")["items"]
+    expected = json.loads(sql("""SELECT json_agg(s ORDER BY user_type,user_id) FROM
+        (SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users
+         WHERE user_type IN (1,2)) s"""))
+    assert items and items == expected
+    reject(ordinary, 400)
+    reject(2**63 - 1, 404)
+    reject(2**63, 400)
+    with pg_log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    prefix = rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: "
+    if not re.search(prefix + rb"SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users", data):
+        raise ValueError("missing remote sender listing")
+    if len(re.findall(prefix + rb"SELECT user_type FROM privchat_users WHERE user_id=\$1[ \t]*$", data)) != 2:
+        raise ValueError("missing remote sender checks")
+    if stall:
+        # The lock is transaction-scoped and expires even if the test fails.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as workers:
+            lock = workers.submit(sql, "BEGIN; LOCK TABLE privchat_users IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3); ROLLBACK")
+            until(lambda: sql("""SELECT EXISTS(SELECT FROM pg_locks WHERE granted AND
+                relation='privchat_users'::regclass AND mode='AccessExclusiveLock')""") == "t", 2)
+            attempt = workers.submit(reject, ordinary, 500)
+            until(lambda: sql("""SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='logic-planner'
+                AND wait_event_type='Lock' AND query LIKE 'SELECT user_type FROM privchat_users%')""") == "t", 2)
+            attempt.result(timeout=2)
+            lock.result(timeout=5)
+        reject(ordinary, 400)
+    assert sql(f"SELECT count(*) FROM privchat_messages WHERE content::text LIKE '%{marker}%'") == "0"
 
 
 def verify_direct_lookup(db, admin, sql, pg_log):
@@ -608,6 +661,8 @@ class Acceptance:
             print(LOGIN_VERIFIED, flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, d/"postgres.log")
             verify_direct_lookup(self.db, self.admin, self.sql, d/"postgres.log")
+            verify_system_senders(self.db, self.admin, self.sql, d/"postgres.log", stall=False)
+            print("remote system senders verified", flush=True)
             print("remote direct lookup verified", flush=True)
             print("remote login history verified", flush=True)
             pending_login = int(self.sql(f"""SELECT n.log_id FROM privchat_login_notices n
@@ -742,6 +797,8 @@ class Acceptance:
             print("remote login audit preserved", flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
             verify_direct_lookup(self.db, self.admin, self.sql, planner_log)
+            verify_system_senders(self.db, self.admin, self.sql, planner_log, stall=True)
+            print("remote system senders recovered", flush=True)
             print("remote direct lookup recovered", flush=True)
             print("remote login history recovered", flush=True)
             assert self.sql(f"SELECT count(*) FROM privchat_login_notices WHERE log_id={pending_login}") == "1"
