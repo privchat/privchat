@@ -1,0 +1,438 @@
+//! Channel, group and roster entity pages. Include one extra row for has_more.
+//! Hidden channels still sync. A deleted cursor restarts the since window.
+use anyhow::{ensure, Result};
+use bincode::Options;
+use privchat_internal::moderation::EntityQuery;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ChannelSyncRow {
+    pub channel_id: i64,
+    pub channel_type: i16,
+    pub direct_user1_id: Option<i64>,
+    pub direct_user2_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub last_message_at: Option<i64>,
+    pub group_name: Option<String>,
+    pub group_avatar_url: Option<String>,
+    pub peer_display_name: Option<String>,
+    pub peer_username: Option<String>,
+    pub peer_avatar_url: Option<String>,
+    pub unread_count: i32,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub sync_version: i64,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct GroupSyncRow {
+    pub group_id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub avatar_url: Option<String>,
+    pub owner_id: i64,
+    pub member_count: i32,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub sync_version: i64,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct GroupMemberSyncRow {
+    pub group_id: i64,
+    pub user_id: i64,
+    pub role: i16,
+    pub nickname: Option<String>,
+    pub mute_until: Option<i64>,
+    pub joined_at: i64,
+    pub left_at: Option<i64>,
+    pub updated_at: i64,
+    pub sync_version: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Page {
+    Channel(Vec<ChannelSyncRow>),
+    Group(Vec<GroupSyncRow>),
+    GroupMember(Vec<GroupMemberSyncRow>),
+}
+
+async fn load(pool: &PgPool, q: EntityQuery) -> Result<(Page, bool)> {
+    q.check()?;
+    let limit = i64::from(q.limit) + 1;
+    let page = match q.kind {
+        1 => Page::Channel(
+            sqlx::query_as::<_, ChannelSyncRow>(
+                r#"SELECT /* channel entity page */
+    c.channel_id,
+    c.channel_type,
+    c.direct_user1_id,
+    c.direct_user2_id,
+    c.group_id,
+    c.last_message_at,
+    g.name AS group_name,
+    g.avatar_url AS group_avatar_url,
+    pu.display_name AS peer_display_name,
+    pu.username AS peer_username,
+    pu.avatar_url AS peer_avatar_url,
+    COALESCE(uc.unread_count,0) AS unread_count,
+    COALESCE(uc.is_pinned,false) AS is_pinned,
+    COALESCE(uc.is_muted,false) AS is_muted,
+    GREATEST(c.sync_version, uc.sync_version) AS sync_version
+FROM privchat_user_channels uc
+INNER JOIN privchat_channels c
+    ON c.channel_id = uc.channel_id
+LEFT JOIN privchat_groups g
+    ON g.group_id = c.group_id
+LEFT JOIN privchat_users pu
+    ON c.channel_type = 0
+   AND pu.user_id = CASE
+        WHEN c.direct_user1_id = $1 THEN c.direct_user2_id
+        ELSE c.direct_user1_id
+    END
+WHERE uc.user_id = $1
+  AND (c.sync_version > $2 OR uc.sync_version > $2)
+  AND (
+    $3::BIGINT IS NULL
+    OR (GREATEST(c.sync_version, uc.sync_version), c.channel_id) > (
+        COALESCE(
+            (
+                SELECT GREATEST(c2.sync_version, uc2.sync_version)
+                FROM privchat_user_channels uc2
+                INNER JOIN privchat_channels c2
+                    ON c2.channel_id = uc2.channel_id
+                WHERE uc2.user_id = $1 AND uc2.channel_id = $3
+            ),
+            -1
+        ),
+        $3
+    )
+  )
+ORDER BY GREATEST(c.sync_version, uc.sync_version) ASC, c.channel_id ASC
+LIMIT $4
+
+"#,
+            )
+            .bind(q.user)
+            .bind(q.since)
+            .bind((q.scope > 0).then_some(q.scope))
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+        ),
+        2 => Page::Group(
+            sqlx::query_as::<_, GroupSyncRow>(
+                r#"
+SELECT
+    g.group_id,
+    g.name,
+    g.description,
+    g.avatar_url,
+    g.owner_id,
+    g.member_count,
+    g.created_at,
+    g.updated_at,
+    g.sync_version
+FROM privchat_groups g
+INNER JOIN privchat_group_members gm
+    ON gm.group_id = g.group_id
+WHERE gm.user_id = $1
+  AND gm.left_at IS NULL
+  AND g.status = 0
+  AND g.sync_version > $2
+ORDER BY g.sync_version ASC, g.group_id ASC
+LIMIT $3
+
+"#,
+            )
+            .bind(q.user)
+            .bind(q.since)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+        ),
+        3 => Page::GroupMember(
+            sqlx::query_as::<_, GroupMemberSyncRow>(
+                r#"
+SELECT
+    group_id,
+    user_id,
+    role,
+    nickname,
+    mute_until,
+    joined_at,
+    left_at,
+    updated_at,
+    sync_version
+FROM privchat_group_members
+WHERE group_id = $1
+  AND sync_version > $2
+  AND EXISTS (
+      SELECT 1 FROM privchat_group_members me
+      JOIN privchat_groups g ON g.group_id=me.group_id AND g.status=0
+      JOIN privchat_channels c ON c.group_id=g.group_id AND c.channel_type=1
+      JOIN privchat_channel_participants p ON p.channel_id=c.channel_id
+          AND p.user_id=me.user_id AND p.left_at IS NULL
+      WHERE me.group_id=$1 AND me.user_id=$3 AND me.left_at IS NULL
+  )
+ORDER BY sync_version ASC, user_id ASC
+LIMIT $4
+
+"#,
+            )
+            .bind(q.scope)
+            .bind(q.since)
+            .bind(q.user)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+        ),
+        _ => anyhow::bail!("invalid page kind"),
+    };
+    let (page, more) = match page {
+        Page::Channel(rows) => {
+            let (v, m) = take_sync_page(rows, q.limit)?;
+            (Page::Channel(v), m)
+        }
+        Page::Group(rows) => {
+            let (v, m) = take_sync_page(rows, q.limit)?;
+            (Page::Group(v), m)
+        }
+        Page::GroupMember(rows) => {
+            let (v, m) = take_sync_page(rows, q.limit)?;
+            (Page::GroupMember(v), m)
+        }
+    };
+    page.check(q, more)?;
+    Ok((page, more))
+}
+
+pub struct Reads<'a> {
+    pub pool: &'a PgPool,
+    #[cfg(feature = "directory-link")]
+    pub remote: Option<privchat_internal::directory_link::moderation::Remote<'a>>,
+}
+impl Reads<'_> {
+    async fn read(&self, q: EntityQuery) -> Result<(Page, bool)> {
+        q.check()?;
+        #[cfg(feature = "directory-link")]
+        if let Some(remote) = &self.remote {
+            return decode(q, &remote.entities(q).await?);
+        }
+        load(self.pool, q).await
+    }
+    pub async fn channels(
+        &self,
+        user: u64,
+        since: u64,
+        after: Option<u64>,
+        limit: u8,
+    ) -> Result<(Vec<ChannelSyncRow>, bool)> {
+        let q = EntityQuery {
+            user: i64::try_from(user)?,
+            since: i64::try_from(since)?,
+            scope: i64::try_from(after.unwrap_or(0))?,
+            kind: 1,
+            limit,
+        };
+        let (Page::Channel(rows), more) = self.read(q).await? else {
+            anyhow::bail!("wrong page kind")
+        };
+        Ok((rows, more))
+    }
+    pub async fn groups(
+        &self,
+        user: u64,
+        since: u64,
+        limit: u8,
+    ) -> Result<(Vec<GroupSyncRow>, bool)> {
+        let q = EntityQuery {
+            user: i64::try_from(user)?,
+            since: i64::try_from(since)?,
+            scope: i64::try_from(0)?,
+            kind: 2,
+            limit,
+        };
+        let (Page::Group(rows), more) = self.read(q).await? else {
+            anyhow::bail!("wrong page kind")
+        };
+        Ok((rows, more))
+    }
+    pub async fn members(
+        &self,
+        user: u64,
+        since: u64,
+        group: u64,
+        limit: u8,
+    ) -> Result<(Vec<GroupMemberSyncRow>, bool)> {
+        let q = EntityQuery {
+            user: i64::try_from(user)?,
+            since: i64::try_from(since)?,
+            scope: i64::try_from(group)?,
+            kind: 3,
+            limit,
+        };
+        let (Page::GroupMember(rows), more) = self.read(q).await? else {
+            anyhow::bail!("wrong page kind")
+        };
+        Ok((rows, more))
+    }
+}
+
+impl Page {
+    fn check(&self, q: EntityQuery, more: bool) -> Result<()> {
+        let mut last = (q.since, i64::MAX);
+        let mut advance = |version: i64, id: i64| -> Result<()> {
+            ensure!(id > 0 && (version, id) > last, "invalid entity page order");
+            last = (version, id);
+            Ok(())
+        };
+        let count = match self {
+            Self::Channel(rows) if q.kind == 1 => {
+                for r in rows {
+                    advance(r.sync_version, r.channel_id)?;
+                    ensure!(
+                        r.channel_id != q.scope
+                            && r.unread_count >= 0
+                            && match (
+                                r.channel_type,
+                                r.direct_user1_id,
+                                r.direct_user2_id,
+                                r.group_id
+                            ) {
+                                (0, Some(a), Some(b), None) =>
+                                    a > 0 && b > 0 && (a == q.user || b == q.user),
+                                (1, None, None, Some(g)) => g > 0,
+                                _ => false,
+                            },
+                        "invalid channel identity"
+                    );
+                }
+                rows.len()
+            }
+            Self::Group(rows) if q.kind == 2 => {
+                for r in rows {
+                    advance(r.sync_version, r.group_id)?;
+                }
+                rows.len()
+            }
+            Self::GroupMember(rows) if q.kind == 3 => {
+                for r in rows {
+                    ensure!(r.group_id == q.scope, "wrong roster");
+                    advance(r.sync_version, r.user_id)?;
+                }
+                rows.len()
+            }
+            _ => anyhow::bail!("unexpected entity page"),
+        };
+        ensure!(
+            count <= usize::from(q.limit) && (!more || count > 0),
+            "oversized entity page"
+        );
+        Ok(())
+    }
+}
+
+// Reserve space for the envelope, request echo, enum tag and row count.
+// No lookahead row is sent over the link. A single unrepresentable item
+// fails the call instead of returning an empty successful page.
+fn take_sync_page<T: Serialize>(mut rows: Vec<T>, limit: u8) -> Result<(Vec<T>, bool)> {
+    let mut left = 1024 * 1024 - 128;
+    let mut n = 0;
+    for row in rows.iter().take(limit as usize) {
+        let size = codec().serialized_size(row)?;
+        if size > left {
+            break;
+        }
+        left -= size;
+        n += 1;
+    }
+    ensure!(n > 0 || rows.is_empty(), "entity too large");
+    let more = n < rows.len();
+    rows.truncate(n);
+    Ok((rows, more))
+}
+
+fn codec() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_big_endian()
+        .with_limit(1024 * 1024 - 1)
+        .reject_trailing_bytes()
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn serve(pool: &PgPool, q: EntityQuery) -> Result<Vec<u8>> {
+    let page = load(pool, q).await?;
+    Ok(codec().serialize(&(q, page))?)
+}
+
+#[cfg(feature = "directory-link")]
+fn decode(q: EntityQuery, bytes: &[u8]) -> Result<(Page, bool)> {
+    ensure!(bytes.len() < 1024 * 1024, "oversized entity reply");
+    let (echo, (page, more)): (EntityQuery, (Page, bool)) = codec().deserialize(bytes)?;
+    ensure!(echo == q, "entity request mismatch");
+    page.check(q, more)?;
+    Ok((page, more))
+}
+
+#[cfg(all(test, feature = "directory-link"))]
+#[test]
+fn bind_entity_pages_to_user_kind_scope_version_and_limit() -> Result<()> {
+    let q = EntityQuery {
+        user: 11,
+        since: 4,
+        scope: 22,
+        kind: 3,
+        limit: 1,
+    };
+    let row = |group_id, user_id, sync_version| GroupMemberSyncRow {
+        group_id,
+        user_id,
+        role: 2,
+        nickname: None,
+        mute_until: None,
+        joined_at: 1,
+        left_at: None,
+        updated_at: 1,
+        sync_version,
+    };
+    let mut bytes = codec().serialize(&(q, (Page::GroupMember(vec![row(22, 11, 5)]), true)))?;
+    decode(q, &bytes)?;
+    for mismatch in [
+        EntityQuery { user: 12, ..q },
+        EntityQuery { scope: 33, ..q },
+        EntityQuery { since: 1, ..q },
+        EntityQuery { limit: 2, ..q },
+    ] {
+        assert!(decode(mismatch, &bytes).is_err());
+    }
+    bytes.push(0);
+    assert!(decode(q, &bytes).is_err());
+    for bad in [
+        Page::Group(vec![]),
+        Page::GroupMember(vec![row(33, 11, 5)]),
+        Page::GroupMember(vec![row(22, 11, 4)]),
+        Page::GroupMember(vec![row(22, 12, 6), row(22, 11, 5)]),
+        Page::GroupMember(vec![row(22, 11, 5), row(22, 12, 6), row(22, 13, 7)]),
+    ] {
+        assert!(decode(q, &codec().serialize(&(q, (bad, false)))?).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn take_sync_page_reports_has_more_only_when_over_limit() {
+    let (page, has_more) = take_sync_page(vec![1, 2, 3], 2).unwrap();
+    assert_eq!(page, vec![1, 2]);
+    assert!(has_more);
+
+    let (page, has_more) = take_sync_page(vec![1, 2], 2).unwrap();
+    assert_eq!(page, vec![1, 2]);
+    assert!(!has_more);
+    let (page, more) = take_sync_page(vec![vec![0u8; 600000]; 2], 2).unwrap();
+    assert!(more && page.len() == 1);
+    assert!(take_sync_page(vec![vec![0u8; 1024 * 1024]], 1).is_err());
+}

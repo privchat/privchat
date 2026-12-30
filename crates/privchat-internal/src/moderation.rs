@@ -1,6 +1,33 @@
 //! Ordered preflight reads. Never replicate a roster or consult it during replay.
 use anyhow::{ensure, Result};
 
+/// Entity sync over the read planner. Scope is the last channel ID, zero
+/// for the group list, or the required group ID for its member page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EntityQuery {
+    pub user: i64,
+    pub since: i64,
+    pub scope: i64,
+    pub kind: u8,
+    pub limit: u8,
+}
+
+impl EntityQuery {
+    pub fn check(self) -> Result<()> {
+        ensure!(
+            self.user > 0 && self.since >= 0 && (1..=200).contains(&self.limit)
+                && match self.kind {
+                    1 => self.scope >= 0,
+                    2 => self.scope == 0,
+                    3 => self.scope > 0,
+                    _ => false,
+                },
+            "invalid entity query"
+        );
+        Ok(())
+    }
+}
+
 /// A zero limit requests counts only. Retention comes from the server config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DetailQuery {

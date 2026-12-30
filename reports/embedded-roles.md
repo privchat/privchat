@@ -2700,3 +2700,27 @@ Applied prefixes matched across all three voters through [50, 15] and
 preference records matched, including the projected timestamp and version.
 The probe completes its writes before coordinator failure. This does not
 cover a preference RPC in flight during failure or a 24-hour soak.
+
+### Entity synchronization through Logic (2026-12-31)
+
+Channel, group and group-member pages use the same Logic queries in
+embedded and remote planner deployments. The regional read barrier runs
+before querying. Only a configured remote planner sends operation 34.
+The standalone administrative reader does not implicitly gain planner
+permissions. The client RPC and cursor formats are unchanged.
+
+All 33 internal tests, seven selected Logic channel tests, four directory
+integration tests, three regional PostgreSQL tests and 59 Python checks
+passed. The directory tests compared embedded and remote pages, denied a
+nonparticipant and a departed participant, and read a two-member group
+one row at a time. Cold replay returned a hidden Direct with the committed
+flags and an empty delta at the returned version.
+
+The Gate probe verified full and incremental channel sync through the
+remote Logic planner before coordinator failure. The post-failure checks
+compare the preference projection and applied WAL entries. They do not
+repeat the original probe's RPC on a reauthenticated connection.
+With development Msg, Logic and probe binaries and frozen Gate, File and
+SDK fixtures, message reconciliation took 27.746 seconds with PostgreSQL
+promotion and 18.580 seconds without promotion. All three voters matched
+through [50, 15] and [45, 20] respectively. Neither run measures capacity.

@@ -15,6 +15,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     );
     Ok(Some(text))
 }
+use crate::moderation::EntityQuery;
 use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
@@ -28,6 +29,7 @@ pub enum Query<'a> {
     Notices(&'a [u8]),
     Delivery(DeliveryCheck),
     Read(ReadWork),
+    Entities(EntityQuery),
     Detail(DetailQuery),
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
@@ -131,6 +133,14 @@ impl<'a> Query<'a> {
                 for v in [q.user, q.channel, q.message, q.days, q.after] {
                     b.put_i64(v);
                 }
+                b.put_u8(q.limit);
+            }
+            Self::Entities(q) => {
+                b.put_u8(34);
+                b.put_i64(q.user);
+                b.put_i64(q.since);
+                b.put_i64(q.scope);
+                b.put_u8(q.kind);
                 b.put_u8(q.limit);
             }
             Self::Cursors(user, since, scope, limit) => {
@@ -450,6 +460,13 @@ impl<'a> Query<'a> {
                 }
                 12 if b >= 0 && r.0.is_empty() => Self::ChannelIndex(a, b),
                 11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
+                34 if r.0.len() == 10 => {
+                    let q = EntityQuery {
+                        user: a, since: b, scope: r.number()?, kind: r.byte()?, limit: r.byte()?,
+                    };
+                    q.check()?;
+                    Self::Entities(q)
+                }
                 33 if b > 0 && r.0.len() == 1 && (1..=6).contains(&r.0[0]) => Self::Preference(a, b, r.byte()?),
                 30 if a < b && r.0.is_empty() => Self::DirectLookup(a, b),
                 9 if a < b && r.0.len() == 8 => {
@@ -705,6 +722,9 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::Detail(q), self.trace)
             .await
+    }
+    pub async fn entities(&self, query: EntityQuery) -> Result<Bytes> {
+        self.view.moderation_call(Query::Entities(query), self.trace).await
     }
     pub async fn cursors(
         &self,
@@ -1060,6 +1080,18 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     recipients.push(0);
     assert!(Query::decode(&recipients).is_err());
     assert!(Query::AdminRecipients(0).encode(t).is_err());
+    let q = EntityQuery { user: 1, since: 0, scope: 7, kind: 3, limit: 200 };
+    let mut page = Query::Entities(q).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&page)?.1, Query::Entities(x) if x == q));
+    page.push(0);
+    assert!(Query::decode(&page).is_err());
+    for bad in [
+        EntityQuery { scope: 0, ..q }, EntityQuery { kind: 2, ..q },
+        EntityQuery { kind: 4, ..q }, EntityQuery { limit: 201, ..q },
+        EntityQuery { since: -1, ..q }, EntityQuery { user: 0, ..q },
+    ] {
+        assert!(Query::Entities(bad).encode(t).is_err());
+    }
     for op in 1..=6 {
         let mut wire = Query::Preference(1, 2, op).encode(t)?.to_vec();
         assert!(matches!(Query::decode(&wire)?.1, Query::Preference(1, 2, n) if n == op));

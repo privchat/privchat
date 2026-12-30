@@ -733,7 +733,7 @@ class Acceptance:
         return entries
 
     def write_preferences(self, peer):
-        from directory_fixture import verify_preference_session
+        from directory_fixture import verify_preference_session, verify_channel_sync_session
         log = self.tmp/"postgres.log"
         offset = log.stat().st_size
         result = subprocess.run([self.preference_probe, str(self.targets[0]),
@@ -744,6 +744,8 @@ class Acceptance:
         if not match:
             raise ValueError("missing preference probe result")
         verify_preference_session(log, offset)
+        verify_channel_sync_session(log, offset)
+        print("remote channel entity sync verified", flush=True)
         user, channel = map(int, match.groups())
         return user, channel, self.preference_snapshot(user, channel)
 

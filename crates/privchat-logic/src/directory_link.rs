@@ -357,6 +357,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
                 crate::channel::detail::serve(pool, request).await?
             }
+            Query::Entities(query) => {
+                let pool = self.planner.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("entity reads disabled"))?;
+                crate::channel::entities::serve(pool, query).await?
+            }
             Query::Cursors(user, since, scope, limit) => {
                 let pool = self
                     .planner

@@ -684,6 +684,26 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
           FROM privchat_channels WHERE channel_id=$1").bind(group_id).fetch_one(&mut *tx).await?;
         assert_eq!(counts, (2, 2, 2, 2, 2));
         tx.commit().await?;
+        use privchat_logic::channel::entities::Reads as EntityReads;
+        let pages = EntityReads { pool: &pool, remote: Some(Remote { view: &lease, trace }) };
+        let local_pages = EntityReads { pool: &pool, remote: None };
+        let uid = owner as u64;
+        let gid = group_id as u64;
+        let groups = pages.groups(uid, 0, 200).await?;
+        assert_eq!(groups, local_pages.groups(uid, 0, 200).await?);
+        assert!(groups.0.iter().any(|r| r.group_id == group_id));
+        let (first, more) = pages.members(uid, 0, gid, 1).await?;
+        assert!(more && first.len() == 1);
+        let since = first[0].sync_version as u64;
+        let second = pages.members(uid, since, gid, 1).await?;
+        assert_eq!(second, local_pages.members(uid, since, gid, 1).await?);
+        assert!(!second.1 && second.0.len() == 1 && second.0[0].user_id != first[0].user_id);
+        assert!(pages.members(i64::MAX as u64, 0, gid, 200).await?.0.is_empty());
+        sqlx::query("UPDATE privchat_channel_participants SET left_at=now_millis() WHERE channel_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        assert!(pages.members(member as u64, 0, gid, 200).await?.0.is_empty());
+        sqlx::query("UPDATE privchat_channel_participants SET left_at=NULL WHERE channel_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
         use privchat_logic::channel::snapshot;
         sqlx::query("UPDATE privchat_channel_participants SET role=0,mute_until=111,nickname='test' WHERE channel_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
@@ -1165,6 +1185,16 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         tx.commit().await?;
         assert!(preference::remote(&remote, direct, owner, 4).await?.is_none());
         assert!(preference::remote(&remote, direct, i64::MAX, 4).await.is_err());
+        {
+            let channels = pages.channels(uid, 0, None, 200).await?;
+            assert_eq!(channels, local_pages.channels(uid, 0, None, 200).await?);
+            let pinned = channels.0.iter().find(|r| r.channel_id == direct).unwrap();
+            assert!(pinned.is_pinned);
+            let after = channels.0[0].channel_id as u64;
+            let rest = pages.channels(uid, 0, Some(after), 200).await?;
+            assert_eq!(rest.0, channels.0[1..]);
+            assert!(pages.channels(uid, channels.0.last().unwrap().sync_version as u64, None, 200).await?.0.is_empty());
+        }
         sqlx::query("DELETE FROM privchat_user_channels WHERE channel_id=$1")
             .bind(direct).execute(&pool).await?;
         let DirectPlan::Repair(repair) = DirectPlan::remote(&remote, owner, member, None, None).await?

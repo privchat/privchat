@@ -180,6 +180,19 @@ class ProjectionEvidence(unittest.TestCase):
             sql.return_value = "3"
             self.assertTrue(notice.completed(3))
 
+    def test_channel_entity_sync_requires_full_and_incremental_planner_reads(self):
+        from directory_fixture import verify_channel_sync_session
+        read = b"logic-planner LOG:  execute s1: SELECT /* channel entity page */\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"pg.log"
+            log.write_bytes(read * 3)
+            verify_channel_sync_session(log, len(read))
+            with self.assertRaises(ValueError):
+                verify_channel_sync_session(log, 2 * len(read))
+            log.write_bytes(read * 2 + read.replace(b"logic-planner", b"msg"))
+            with self.assertRaises(ValueError):
+                verify_channel_sync_session(log, 0)
+
     def test_preference_roles_and_idempotent_retries(self):
         from directory_fixture import verify_preference_session
         read = b"logic-planner LOG:  execute s1: SELECT CASE WHEN COALESCE(CASE\n"
@@ -289,7 +302,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
             "remote login audit planned and projected",
-            "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote preferences replicated", "remote login notice pending before crash",
+            "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote channel entity sync verified", "remote preferences replicated", "remote login notice pending before crash",
             "remote privacy plan applied",
             "remote notice held",
             "remote timeline position verified",

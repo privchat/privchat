@@ -201,6 +201,16 @@ impl ChannelService {
         panic!("new_default() 已废弃，请使用 new_with_repository()")
     }
 
+    fn entity_reads(&self) -> privchat_logic::channel::entities::Reads<'_> {
+        privchat_logic::channel::entities::Reads {
+            pool: self.pool(),
+            remote: self.moderation.get().map(|view| privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            }),
+        }
+    }
+
     pub(crate) fn sender_reads(&self) -> privchat_logic::identity::system_sender::Reads<'_> {
         privchat_logic::identity::system_sender::Reads {
             pool: self.pool(),
@@ -2570,51 +2580,10 @@ impl ChannelService {
         };
         let since_v = since_version.unwrap_or(0);
 
-        #[derive(sqlx::FromRow)]
-        struct GroupSyncRow {
-            group_id: i64,
-            name: String,
-            description: Option<String>,
-            avatar_url: Option<String>,
-            owner_id: i64,
-            member_count: i32,
-            created_at: i64,
-            updated_at: i64,
-            sync_version: i64,
-        }
-
-        let limit = limit.min(200).max(1) as i64;
-        let rows = sqlx::query_as::<_, GroupSyncRow>(
-            r#"
-            SELECT
-                g.group_id,
-                g.name,
-                g.description,
-                g.avatar_url,
-                g.owner_id,
-                g.member_count,
-                g.created_at,
-                g.updated_at,
-                g.sync_version
-            FROM privchat_groups g
-            INNER JOIN privchat_group_members gm
-                ON gm.group_id = g.group_id
-            WHERE gm.user_id = $1
-              AND gm.left_at IS NULL
-              AND g.status = 0
-              AND g.sync_version > $2
-            ORDER BY g.sync_version ASC, g.group_id ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(since_v as i64)
-        .bind(limit + 1)
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询群组同步分页失败: {}", e)))?;
-
-        let (page, has_more) = take_sync_page(rows, limit as usize);
+        let limit = limit.clamp(1, 200) as u8;
+        regional::barrier().await.map_err(regional::failure)?;
+        let (page, has_more) = self.entity_reads().groups(user_id, since_version.unwrap_or(0), limit)
+            .await.map_err(regional::failure)?;
 
         let items: Vec<SyncEntityItem> = page
             .iter()
@@ -2711,120 +2680,13 @@ impl ChannelService {
             ChannelSyncPayload, SyncEntitiesResponse, SyncEntityItem,
         };
 
-        #[derive(sqlx::FromRow)]
-        struct ChannelSyncRow {
-            channel_id: i64,
-            channel_type: i16,
-            direct_user1_id: Option<i64>,
-            direct_user2_id: Option<i64>,
-            group_id: Option<i64>,
-            last_message_id: Option<i64>,
-            last_message_at: Option<i64>,
-            message_count: i64,
-            created_at: i64,
-            updated_at: i64,
-            channel_sync_version: i64,
-            group_name: Option<String>,
-            group_avatar_url: Option<String>,
-            peer_display_name: Option<String>,
-            peer_username: Option<String>,
-            peer_avatar_url: Option<String>,
-            unread_count: i32,
-            is_pinned: bool,
-            is_muted: bool,
-            sync_version: i64,
-        }
-
-        // P0-12：since_version / cursor / hidden / LIMIT 全部下推到 SQL。
-        // 旧实现按 user_id 全量 fetch_all 再内存过滤分页——重连风暴下每一页都是
-        // O(用户全部 channel) 的查询、JOIN 与传输放大。增量 sync（since 命中 0~少数行）
-        // 现在只扫描并返回变化行。
-        //
-        // keyset 语义：ORDER BY (effective_version, channel_id)，游标沿用 wire 契约
-        // `scope="cursor:{last_channel_id}"`——先用子查询取游标行当前的 effective_version，
-        // 再做 row-value 比较。游标行已不存在/不可见时 COALESCE(-1) 退化为整个 since
-        // 窗口重扫（客户端 upsert 幂等，安全）。游标行版本在翻页间被并发抬升时的漂移
-        // 语义与旧内存分页一致（按当前排序重新定位），不劣化。
-        let limit = limit.min(200).max(1);
-        let since: Option<i64> = since_version.map(|v| v as i64);
-        let after_id: Option<i64> = scope
-            .and_then(|s| s.strip_prefix("cursor:"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .map(|v| v as i64);
-        // 隐藏（临时清理会话列表）是**纯客户端本地状态**——见 RECOVERY_ENTITY_STATE_MATRIX
-        // 冻结条款：channel 实体必须同步「存在性 / 列表归属」，而 temporary hide 与
-        // HideOnly 的「有新消息即重新浮现」都不属于被同步的 channel 状态。
-        //
-        // 这里曾把服务端 hidden 集合下推成 `AND NOT (channel_id = ANY(...))`，实体同步
-        // 因此看不见这些会话；一旦有新消息到达，客户端会以 version=0 的桩记录建会话，
-        // 表现为**会话列表空白行 + get_channel_pts 10201**（2026-07-26 生产实测：25 条
-        // 隐藏会话产生 6 条桩）。存在性必须无条件同步，是否展示由客户端投影决定。
-
-        let rows = sqlx::query_as::<_, ChannelSyncRow>(
-            r#"
-            SELECT
-                c.channel_id,
-                c.channel_type,
-                c.direct_user1_id,
-                c.direct_user2_id,
-                c.group_id,
-                c.last_message_id,
-                c.last_message_at,
-                c.message_count,
-                c.created_at,
-                c.updated_at,
-                c.sync_version AS channel_sync_version,
-                g.name AS group_name,
-                g.avatar_url AS group_avatar_url,
-                pu.display_name AS peer_display_name,
-                pu.username AS peer_username,
-                pu.avatar_url AS peer_avatar_url,
-                uc.unread_count,
-                uc.is_pinned,
-                uc.is_muted,
-                GREATEST(c.sync_version, uc.sync_version) AS sync_version
-            FROM privchat_user_channels uc
-            INNER JOIN privchat_channels c
-                ON c.channel_id = uc.channel_id
-            LEFT JOIN privchat_groups g
-                ON g.group_id = c.group_id
-            LEFT JOIN privchat_users pu
-                ON c.channel_type = 0
-               AND pu.user_id = CASE
-                    WHEN c.direct_user1_id = $1 THEN c.direct_user2_id
-                    ELSE c.direct_user1_id
-                END
-            WHERE uc.user_id = $1
-              AND ($2::BIGINT IS NULL OR c.sync_version > $2 OR uc.sync_version > $2)
-              AND (
-                $3::BIGINT IS NULL
-                OR (GREATEST(c.sync_version, uc.sync_version), c.channel_id) > (
-                    COALESCE(
-                        (
-                            SELECT GREATEST(c2.sync_version, uc2.sync_version)
-                            FROM privchat_user_channels uc2
-                            INNER JOIN privchat_channels c2
-                                ON c2.channel_id = uc2.channel_id
-                            WHERE uc2.user_id = $1 AND uc2.channel_id = $3
-                        ),
-                        -1
-                    ),
-                    $3
-                )
-              )
-            ORDER BY GREATEST(c.sync_version, uc.sync_version) ASC, c.channel_id ASC
-            LIMIT $4
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(since)
-        .bind(after_id)
-        .bind(limit as i64 + 1)
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询频道同步分页失败: {}", e)))?;
-
-        let (page, has_more) = take_sync_page(rows, limit as usize);
+        // Hidden channels still sync existence. The client controls list visibility.
+        let after = scope.and_then(|s| s.strip_prefix("cursor:"))
+            .and_then(|s| s.parse::<u64>().ok());
+        let limit = limit.clamp(1, 200) as u8;
+        regional::barrier().await.map_err(regional::failure)?;
+        let (page, has_more) = self.entity_reads().channels(user_id, since_version.unwrap_or(0), after, limit)
+            .await.map_err(regional::failure)?;
         let items: Vec<SyncEntityItem> = page
             .iter()
             .map(|row| {
@@ -2934,75 +2796,11 @@ impl ChannelService {
                 ServerError::Validation("group_member sync requires scope=group_id".to_string())
             })?;
 
-        let Some(channel) = self.get_channel_opt(group_id).await else {
-            return Ok(SyncEntitiesResponse {
-                items: vec![],
-                next_version: since_version.unwrap_or(0),
-                has_more: false,
-                min_version: None,
-            });
-        };
-
-        if channel.channel_type != ChannelType::Group {
-            return Ok(SyncEntitiesResponse {
-                items: vec![],
-                next_version: since_version.unwrap_or(0),
-                has_more: false,
-                min_version: None,
-            });
-        }
-
-        if !channel.members.contains_key(&user_id) {
-            return Ok(SyncEntitiesResponse {
-                items: vec![],
-                next_version: since_version.unwrap_or(0),
-                has_more: false,
-                min_version: None,
-            });
-        }
-
-        #[derive(sqlx::FromRow)]
-        struct GroupMemberSyncRow {
-            group_id: i64,
-            user_id: i64,
-            role: i16,
-            nickname: Option<String>,
-            mute_until: Option<i64>,
-            joined_at: i64,
-            left_at: Option<i64>,
-            updated_at: i64,
-            sync_version: i64,
-        }
-
         let since_v = since_version.unwrap_or(0);
-        let page_limit = limit.min(200).max(1) as i64;
-        let rows = sqlx::query_as::<_, GroupMemberSyncRow>(
-            r#"
-            SELECT
-                group_id,
-                user_id,
-                role,
-                nickname,
-                mute_until,
-                joined_at,
-                left_at,
-                updated_at,
-                sync_version
-            FROM privchat_group_members
-            WHERE group_id = $1
-              AND sync_version > $2
-            ORDER BY sync_version ASC, user_id ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(group_id as i64)
-        .bind(since_v as i64)
-        .bind(page_limit + 1)
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询群成员同步分页失败: {}", e)))?;
-
-        let (page_rows, has_more) = take_sync_page(rows, page_limit as usize);
+        let limit = limit.clamp(1, 200) as u8;
+        regional::barrier().await.map_err(regional::failure)?;
+        let (page_rows, has_more) = self.entity_reads().members(user_id, since_version.unwrap_or(0), group_id, limit)
+            .await.map_err(regional::failure)?;
         let next_version =
             next_version_from_page(&page_rows, since_v, |row| row.sync_version as u64);
 
@@ -4599,12 +4397,6 @@ impl ChannelService {
     }
 }
 
-fn take_sync_page<T>(rows: Vec<T>, limit: usize) -> (Vec<T>, bool) {
-    let has_more = rows.len() > limit;
-    let page = rows.into_iter().take(limit).collect();
-    (page, has_more)
-}
-
 fn next_version_from_page<T, F>(page: &[T], since_version: u64, version_of: F) -> u64
 where
     F: Fn(&T) -> u64,
@@ -4641,17 +4433,6 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
     use sqlx::Row;
     use std::sync::Arc;
-
-    #[test]
-    fn take_sync_page_reports_has_more_only_when_over_limit() {
-        let (page, has_more) = take_sync_page(vec![1, 2, 3], 2);
-        assert_eq!(page, vec![1, 2]);
-        assert!(has_more);
-
-        let (page, has_more) = take_sync_page(vec![1, 2], 2);
-        assert_eq!(page, vec![1, 2]);
-        assert!(!has_more);
-    }
 
     #[test]
     fn next_version_from_page_uses_last_row_or_since_version() {

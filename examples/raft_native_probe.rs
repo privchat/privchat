@@ -126,6 +126,37 @@ async fn main() -> Result<()> {
                 ensure!(call(route, body.clone()).await? == true, "{route} refused");
             }
         }
+        let page = call(
+            routes::entity::SYNC_ENTITIES,
+            serde_json::json!({"entity_type":"channel","limit":200}),
+        )
+        .await?;
+        let id = channel.to_string();
+        let item = page["items"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["entity_id"] == id))
+            .ok_or_else(|| anyhow::anyhow!("hidden channel missing from sync"))?;
+        ensure!(
+            item["payload"]["top"] == 1
+                && item["payload"]["mute"] == 1
+                && item["payload"]["peer_user_id"] == target_user_id,
+            "stale channel sync projection"
+        );
+        let version = item["version"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| anyhow::anyhow!("invalid entity version"))?;
+        let delta = call(
+            routes::entity::SYNC_ENTITIES,
+            serde_json::json!({"entity_type":"channel","since_version":version,"limit":200}),
+        )
+        .await?;
+        ensure!(
+            delta["items"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|r| r["entity_id"] != id)),
+            "channel repeated at same sync version"
+        );
         println!("preferences {} {}", account.user_id, channel);
         return Ok(());
     }

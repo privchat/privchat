@@ -161,6 +161,19 @@ async fn opposite_senders_share_one_replayable_channel() -> Result<()> {
     let cold = privchat::service::ChannelService::new_with_repository(Arc::new(restored));
     let list = cold.get_user_channels_enhanced(42).await;
     assert!(!list.channels.iter().any(|c| c.channel.id == left.id));
+    let sync = cold
+        .sync_entities_page_for_channels(42, None, None, 1)
+        .await?;
+    assert!(!sync.has_more && sync.items.len() == 1);
+    let payload = sync.items[0].payload.as_ref().unwrap();
+    assert_eq!(payload["mute"], 1);
+    assert_eq!(payload["top"], 0);
+    assert_eq!(sync.next_version, row.1 as u64);
+    assert!(cold
+        .sync_entities_page_for_channels(42, Some(sync.next_version), None, 1)
+        .await?
+        .items
+        .is_empty());
     service.hide_channel(42, left.id, false).await?;
     let show = recorder.log.lock().unwrap().last().unwrap().clone();
     recording::project(&restore, &show).await?;
