@@ -2,6 +2,16 @@
 
 保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。单区可选 [Msg Raft 实验模式](REGIONAL_RAFT.md)，由一个 Leader 对外服务。未配置时沿用单 Msg。跨区复制尚未实现。
 
+## 通过 Logic 目录发现 Raft 跟随节点入口
+
+单 Region 的应用层路由可让两台 Gate 各自维持到两个不同跟随节点的 msgtrans 连接。Gate 不参与 Raft。每个入口仍向当前协调者注册并转发请求，业务写权限、租约和投影检查保持不变。以下配置需要同一版本的 Gate 和 Msg，原有直连目录配置无需变更。
+
+1. 在每个 Raft peer 上设置 `ingress` 和 `routed = true`，保留独立的 `msg` 地址。入口的 TLS 证书须匹配 Gate 信任的证书指纹。在每台 Msg 上设置 `PRIVCHAT_DIRECTORY_ROUTED=1` 和 `PRIVCHAT_DIRECTORY_CLIENT`。
+2. 所有 Logic 实例使用相同的 mTLS 身份映射。每个 Msg 的登记地址填写该节点的 `ingress`，能力掩码填写 `17`。协调者完成追平并开放业务后发布就绪值 `1`。本地路由监听已启动、已知当前协调者、自己和协调者均为投票成员的跟随节点发布 `16`。它不能凭此就绪值调用要求业务就绪的 Logic 接口。选举中或无有效 Leader 时撤销跟随入口就绪值。
+3. Gate 设置 `PRIVCHAT_DIRECTORY_CLIENT`，在 TOML 中使用 `directory_routed = true`、`pool_size = 2`、`seeds = []`，省略 `discovery_dir`。Gate 只从有效目录租约中选择跟随入口。失去一条连接时，另一条可继续服务，恢复的槽位避开仍在线的端点。已绑定到失效连接的会话需要重连。
+
+回退时同步恢复 Logic 中的 Msg 直连地址和能力值 `1`，移除 Msg 的 `PRIVCHAT_DIRECTORY_ROUTED` 与 Gate 的 `directory_routed`，并将直连池恢复到单槽。更换目录身份映射前先排空旧连接，避免新旧地址同时生效。
+
 ## 独立 Logic 和 File
 
 仅启动 Gate 和 Msg 时保留内嵌处理路径。四服务构建后还需按[注册与独立服务配置](../reports/embedded-roles.md)配置服务身份、监听地址和调用方。独立 File 使用 `privchat-file --proxy --config-file file.json`，多节点各自注册，保留已有上传会话的归属。

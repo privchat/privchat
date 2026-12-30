@@ -12,7 +12,7 @@ import time
 
 import gate_capacity
 from gate_capacity import gate_evidence
-from raft_soak_release import fingerprints, verify
+from raft_soak_release import fingerprints, verify, verify_services
 
 
 class RoutedCapacity(gate_capacity.Capacity):
@@ -25,13 +25,13 @@ class RoutedCapacity(gate_capacity.Capacity):
         for gate in range(2):
             config = (self.tmp / f"gate-{gate}.toml").read_text().splitlines()
             seeds, = [json.loads(line[8:]) for line in config if line.startswith("seeds = ")]
-            if seeds != followers:
-                raise ValueError("Gate seeds do not match the two follower endpoints")
+            if seeds != [] or config.count("directory_routed = true") != 1:
+                raise ValueError("routed Gate must discover followers through Logic")
             log = (self.tmp / f"gate-{gate}.log").read_text().splitlines()
-            terms.append(gate_evidence(log, gate, seeds))
+            terms.append(gate_evidence(log, gate, followers))
         if terms[0] != terms[1] or any(p.poll() is not None for p in self.monitored):
             raise ValueError("inconsistent Gate terms or process exit")
-        return dict(term=terms[0], leader=self.leader, slots_per_gate=[2, 2], classified=self.classified)
+        return dict(term=terms[0], leader=self.leader, slots_per_gate=[2, 2], classified=self.classified, directory=True)
 
     def run(self, kind, seconds, groups, group_rounds=10, verify=None):
         if kind != "soak" or not self.raft or len(self.targets) != 2 or verify is None:
@@ -61,7 +61,7 @@ def route_series(rows):
     for row in rows:
         path = row["raft_audit"].get("routed", {})
         term, nodes, leader = path.get("term"), path.get("classified"), path.get("leader")
-        if ("direct" in row["raft_audit"] or type(term) is not int or term < 1 or path.get("slots_per_gate") != [2, 2]
+        if (path.get("directory") is not True or "direct" in row["raft_audit"] or type(term) is not int or term < 1 or path.get("slots_per_gate") != [2, 2]
                 or type(leader) is not int or leader not in (1, 2, 3)
                 or not isinstance(nodes, list) or len(nodes) != 2
                 or any(type(n) is not int or n not in (1, 2, 3) for n in nodes)
@@ -100,7 +100,7 @@ def main():
         gate_capacity.Capacity = RoutedCapacity
         runner = Path(__file__).with_name("gate_msg_e2e.py")
         sys.argv = [str(runner), "multi", "--raft-release", "--raft-groups", "2",
-                    "--capacity", "soak", "--seconds", str(seconds), "--pool", "--routed-ingress"]
+                    "--capacity", "soak", "--seconds", str(seconds), "--pool", "--routed-ingress", "--remote-projection"]
         runpy.run_path(str(runner), run_name="__main__")
         return
     out = args.output
@@ -116,6 +116,7 @@ def main():
     if pins(args.profile) != meta["sha256"]:
         raise ValueError("build or fixture changed during routed soak")
     result = verify(log, args.profile, 2, seconds, elapsed)
+    result["service_growth_kib"] = verify_services(log, seconds)
     with log.open() as stream:
         result["ingress"] = route_series(json.loads(line) for line in stream if line.startswith("{"))
     temp = out / "result.tmp"

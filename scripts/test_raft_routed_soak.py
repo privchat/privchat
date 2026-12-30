@@ -30,11 +30,11 @@ class RouteAudit(unittest.TestCase):
 
     def test_no_empty_direct_or_changed_route_series(self):
         def row(**changes):
-            path = dict(term=7, leader=1, slots_per_gate=[2, 2], classified=[2, 3])
+            path = dict(term=7, leader=1, slots_per_gate=[2, 2], classified=[2, 3], directory=True)
             return {"raft_audit": {"routed": {**path, **changes}}}
 
         self.assertEqual(route_series([row(), row()])["term"], 7)
-        for rows in ([], [{"raft_audit": {}}], [row(), row(term=8)], [row(term=False)],
+        for rows in ([], [{"raft_audit": {}}], [row(), row(term=8)], [row(term=False)], [row(directory=False)], [row(directory=1)],
                      [row(slots_per_gate=[2, 1])], [row(classified=[2, 2])],
                      [row(classified=[2])], [row(classified=[1, 2])], [row(leader=4)]):
             with self.subTest(rows=rows), self.assertRaises(ValueError):

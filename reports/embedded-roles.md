@@ -3131,3 +3131,22 @@ latency improvement. In the Logic and PostgreSQL failover test, a retry
 after lost ACK and SIGKILL committed once, reads reconciled in 26.801
 seconds and the three voters agreed through [52, 17]. The original
 24-hour failure still requires a full-duration rerun.
+
+### Directory-routed split soak
+
+The routed runner now requires remote projection and validates the same
+Logic, File, lease, synchronous standby and service RSS evidence as the
+direct runner. It also checks empty Gate seeds, distinct follower
+registrations on each Gate, the three advertised voter addresses and
+their serving or follower readiness on every batch. Logs from older
+embedded routed runs cannot qualify against these requirements.
+
+Development fixture phase3-20261231074402 passed 79 selected Rust and
+106 Python tests with a frozen SDK. The first routed 60-second run
+failed the unchanged 1,000 ms threshold at P99 1,016.897 ms. Its second
+batch had maximum SDK head and submit queue times of 410.344 and
+460.157 ms. The direct smoke passed at P99 650.977 ms. After the
+concurrent capacity stage ended, the routed repeat passed at P99
+378.858 ms with both followers handling writes and all service checks
+complete. Each run checked 200 messages. These shared-host observations
+do not establish causality or 24-hour stability.

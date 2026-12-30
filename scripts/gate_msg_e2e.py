@@ -61,6 +61,7 @@ parser.add_argument("--remote-projection", action="store_true",
                     help="exercise remote Logic projection under coordinator loss")
 args = parser.parse_args()
 split_soak = args.remote_projection and args.capacity == "soak" and not args.acceptance
+routed_split = split_soak and args.pool and args.routed_ingress and args.raft_groups == 2
 if args.remote_projection:
     if (args.raft_voters != 3 or not (
             split_soak or (args.acceptance == "crash" and args.raft_groups == 2)
@@ -70,9 +71,10 @@ if args.remote_projection:
 single_directory = args.directory and not (args.raft or args.raft_release or args.raft_groups > 1 or args.replace_voter)
 if single_directory and (not __debug__ or args.mode != "multi" or args.transport != "tcp" or args.proxy or args.capacity or args.acceptance or args.restart or args.pool or args.remote_projection):
     parser.error("standalone discovery requires multi SDK smoke without restart or capacity modes")
-if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate") or args.follower_ingress
-                       or args.routed_ingress or args.single_seed or args.pool or args.archive_restore):
-    parser.error("--directory requires --raft-release with migration or remote projection and direct ingress")
+if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate")
+                       or ((args.follower_ingress or args.routed_ingress or args.pool) and not routed_split)
+                       or args.single_seed or args.archive_restore):
+    parser.error("--directory requires --raft-release with direct ingress or a two-group routed split soak")
 args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
                           and os.getenv("PRIVCHAT_BURST_TRACE")=="1" else None)
 if args.verify_gate_traces and (not args.burst_trace_nonce or not (args.raft or args.raft_release)):
@@ -601,11 +603,12 @@ with ExitStack() as stack:
             backup = None
             if split_soak or (args.remote_projection and args.acceptance == "crash"):
                 backup = (f"{host}:{port()}", f"{host}:{port()}")
-            discovery_env = configure(tmp, f"{host}:{port()}", seeds,
+            endpoints = [p["ingress"] for p in peers] if routed_split else seeds
+            discovery_env = configure(tmp, f"{host}:{port()}", endpoints,
                                   {node: f"{host}:{t}" for node,t in gate_ports.items()},
                                   projection=f"{host}:{port()}" if args.remote_projection else None,
                                   files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak,
-                                  msg_issuer=single_directory)
+                                  msg_issuer=single_directory, routed=routed_split)
             logic_env = dict(db)
             if single_directory:
                 # Reuse one PostgreSQL backend across transactions. An IMMUTABLE
@@ -836,6 +839,7 @@ with ExitStack() as stack:
                     {**db, **discovery_env.get(str(i), {}), **({"PRIVCHAT_PROJECTOR_FIXTURE":"1"} if args.projector_exit else {}),
                      **({"PRIVCHAT_SNAPSHOT_LOSS_FIXTURE":"1"} if args.drop_first_snapshot else {}),
                      **({"PRIVCHAT_PARTITION_FIXTURE":"1"} if args.partition_fixture else {}), "PRIVCHAT_MSG_BIND": seeds[i-1], "PRIVCHAT_GATE_KEYS": json.dumps(keys),
+                     "PRIVCHAT_DIRECTORY_ROUTED": "1" if routed_split else "0",
                      **({"PRIVCHAT_MSG_ADVERTISE_FILE":str(topology)} if args.live_topology else {}),
                      **({"PRIVCHAT_MSG_ADVERTISE":""} if args.capacity=="link" else {}),
                      "PRIVCHAT_RAFT_CONFIG":str(path), "PRIVCHAT_RAFT_KEYS":json.dumps(credentials),
@@ -862,6 +866,17 @@ with ExitStack() as stack:
                     time.sleep(.1)
                 raise RuntimeError("election failed "+str([(tmp/f"raft-{i}.log").read_text()[-850:] for i in voters]))
         server=start_msg()
+        if routed_split:
+            from gate_msg_acceptance import until
+            def registered_routes():
+                rows = sql("""SELECT node,endpoint,ready FROM privchat_service_slots
+                          WHERE cluster='fixture' AND role=2 AND capabilities=17
+                            AND NOT draining AND NOT retired AND expires_at>clock_timestamp()
+                          ORDER BY node""")
+                return rows.splitlines() == [
+                    f"{i}|{endpoint}|{1 if i == args.leader else 16}"
+                    for i, endpoint in enumerate(endpoints, 1)]
+            until(registered_routes, 30)
         if not args.raft: wait(server,"msg.log",lambda: up(msg))
         children.append(server)
         targets=[]
@@ -883,6 +898,8 @@ with ExitStack() as stack:
                     config.update(pool_size=2, seeds=followers)
             if args.directory:
                 config["seeds"] = []
+                if routed_split:
+                    config["directory_routed"] = True
             if args.single_seed:
                 config["seeds"] = [original_seed]
                 config["discovery_dir"] = node + "-discovery"
@@ -942,12 +959,14 @@ with ExitStack() as stack:
         assert result[0]["elapsed_ms"]<=20000
         if args.capacity == "soak" and not args.follower_ingress:
             result[0]["direct"] = direct_evidence(tmp, seeds, args.leader)
-            if split_soak:
-                if any(p.poll() is not None for p in (logic, alternate, replica)) or not uploads.ready():
-                    raise RuntimeError("Logic exited or File leases lost")
-                result[0]["ha"] = ha.sample()
-                result[0]["service_rss_kib"] = [int(subprocess.check_output(
-                    ["ps", "-o", "rss=", "-p", str(proc.pid)])) for proc in (logic, alternate, *uploads.workers)]
+        if split_soak:
+            if routed_split and not registered_routes():
+                raise RuntimeError("routed service readiness changed")
+            if any(p.poll() is not None for p in (logic, alternate, replica)) or not uploads.ready():
+                raise RuntimeError("Logic exited or File leases lost")
+            result[0]["ha"] = ha.sample()
+            result[0]["service_rss_kib"] = [int(subprocess.check_output(
+                ["ps", "-o", "rss=", "-p", str(proc.pid)])) for proc in (logic, alternate, *uploads.workers)]
         return result
 
     def verify_media_projection(messages):

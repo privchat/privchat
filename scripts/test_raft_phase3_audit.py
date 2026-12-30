@@ -99,7 +99,7 @@ class Pair(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.profile = "phase3-20261228172052"
-        ingress = dict(term=1, leader=1, slots_per_gate=[2, 2], classified=[2, 3])
+        ingress = dict(term=1, leader=1, slots_per_gate=[2, 2], classified=[2, 3], directory=True)
         direct = dict(build="a")
         routed = dict(build="a", runner="b")
         outcome = dict(elapsed_s=75, result="smoke-only")
@@ -118,18 +118,27 @@ class Pair(unittest.TestCase):
                 result["ingress"] = row["routed"] = ingress
             else:
                 row["direct"] = dict(term=1, leader=1, slots_per_gate=[1, 1])
-                row["service_rss_kib"] = [10, 20, 30, 40]
-                row["ha"] = dict(directory_leases=[5, 2], flush=100, replay=101)
-                result["service_growth_kib"] = None
+            row["service_rss_kib"] = [10, 20, 30, 40]
+            row["ha"] = dict(directory_leases=[5, 2], flush=100, replay=101)
+            result["service_growth_kib"] = None
             (path/"inputs.json").write_text(json.dumps(meta))
             (path/"result.json").write_text(json.dumps({**meta, **result}))
             (path/"raft.log").write_text(json.dumps(dict(raft_audit=row, projection_sample={"groups": {"0": {"term": 1, "leader_id": 1}}})))
-            if name == "smoke":
-                from gate_soak_status import SPLIT_CHECKPOINTS
-                log = path/"raft.log"
-                next_row = json.loads(log.read_text())
-                next_row["raft_audit"]["ha"].update(flush=200, replay=201)
-                log.write_text("\n".join([log.read_text(), json.dumps(next_row), *SPLIT_CHECKPOINTS, "PASS raft verified"]))
+            from gate_soak_status import SPLIT_CHECKPOINTS
+            log = path/"raft.log"
+            next_row = json.loads(log.read_text())
+            next_row["raft_audit"]["ha"].update(flush=200, replay=201)
+            log.write_text("\n".join([log.read_text(), json.dumps(next_row), *SPLIT_CHECKPOINTS, "PASS raft verified"]))
+
+    def test_routed_requires_service_and_standby_evidence(self):
+        path = self.root/"routed-smoke/raft.log"
+        raw = path.read_text()
+        for invalid in (raw.replace("claimed 3", "claimed 1"),
+                        raw.replace('"replay": 101', '"replay": 99'),
+                        raw.replace('"service_rss_kib"', '"old_rss"')):
+            path.write_text(invalid)
+            with self.assertRaises(ValueError):
+                audit.check_pair(self.root, self.profile, 60)
 
     def test_missing_file_or_service_sample(self):
         path = self.root/"smoke/raft.log"

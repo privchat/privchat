@@ -45,6 +45,14 @@ async fn main() -> Result<()> {
         _ => anyhow::bail!("PRIVCHAT_REMOTE_MODERATION must be 0, 1 or plan"),
     };
     let settings = Settings::from_env()?;
+    let routed_directory = match std::env::var("PRIVCHAT_DIRECTORY_ROUTED") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PRIVCHAT_DIRECTORY_ROUTED must be 0 or 1"),
+    };
+    ensure!(!routed_directory || (raft && settings.is_some()),
+        "routed discovery requires registered Raft Msg");
     ensure!(
         !moderation || (raft && settings.is_some()),
         "remote moderation requires registered Raft Msg"
@@ -95,6 +103,7 @@ async fn main() -> Result<()> {
     let mut directory = None;
     let agent = settings
         .map(|settings| -> Result<_> {
+            let mut endpoint = bind.parse()?;
             if let Some(file) = &file {
                 let regional: privchat_msg::config::Config =
                     toml::from_str(&std::fs::read_to_string(file)?)?;
@@ -103,8 +112,14 @@ async fn main() -> Result<()> {
                         && settings.node == regional.node_id.to_string(),
                     "directory identity does not match Raft voter"
                 );
+                if routed_directory {
+                    let peer = regional.peers.iter().find(|p| p.id == regional.node_id && p.routed)
+                        .ok_or_else(|| anyhow::anyhow!("missing local routed ingress"))?;
+                    endpoint = peer.ingress.as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("missing ingress address"))?.parse()?;
+                }
             }
-            let agent = Agent::start(settings.clone(), Role::Msg, Some(bind.parse()?))?;
+            let agent = Agent::start(settings.clone(), Role::Msg, Some(endpoint))?;
             if history || admin_reads || channels {
                 let mut reads = agent.view();
                 reads.enable_moderation(&settings)?;

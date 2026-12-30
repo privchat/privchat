@@ -66,7 +66,7 @@ def check_pair(root, profile, seconds):
                 outcome["ingress"] = route_series(rows)
             else:
                 direct_links = check_direct(rows)
-                outcome["service_growth_kib"] = verify_services(log, seconds)
+        outcome["service_growth_kib"] = verify_services(log, seconds)
         if recorded != {**expected, **outcome}:
             raise ValueError(f"{name} summary mismatch")
         if name == "direct":

@@ -24,6 +24,8 @@ struct Config {
     #[serde(default = "single_link")]
     pool_size: u8,
     #[serde(default)]
+    directory_routed: bool,
+    #[serde(default)]
     seeds: Vec<String>,
     discovery_dir: Option<std::path::PathBuf>,
     pins: Vec<String>,
@@ -233,10 +235,18 @@ impl RemoteMsgBackend {
     ) -> Result<()> {
         // Directory mode ignores static and learned endpoints, including previously
         // persisted hints. Revalidate the same generation before registration.
-        let allowed = self.directory.as_ref().map(|view| view.targets());
+        let allowed = self.directory.as_ref().map(|view| {
+            if cfg.directory_routed { view.follower_ingress() } else { view.targets() }
+        });
         let candidates = if let Some(targets) = &allowed {
             let mut discovered: Vec<_> = targets.iter().map(|t| t.address.to_string()).collect();
-            if slot > 0 && discovered.len() > 1 {
+            if cfg.directory_routed {
+                let pool = self.pool.read().await;
+                let occupied = pool.links.iter().find_map(|l| {
+                    l.target.as_ref().map(|(_, t)| t.address.to_string())
+                });
+                discovered = routed_slot(discovered, cfg.pool_size, slot, occupied.as_deref());
+            } else if slot > 0 && discovered.len() > 1 {
                 discovered.swap(0, 1);
             }
             discovered
@@ -301,6 +311,10 @@ impl RemoteMsgBackend {
                     && lease.revision == pool.revision
                     && pool.endpoints != lease.endpoints)
                 || pool.links.iter().any(|l| l.generation == generation)
+                || (cfg.directory_routed && lease.topology_term == pool.term
+                    && pool.links.iter().any(|l| l.target.as_ref().is_some_and(|(_, t)| {
+                        t.address.to_string() == seed
+                    })))
             {
                 drop(pool);
                 let _ = link.client.shutdown().await;
@@ -564,6 +578,7 @@ async fn main() -> Result<()> {
     ensure!(args.next().is_none(), "unexpected argument");
     let cfg: Config = toml::from_str(&std::fs::read_to_string(file)?)?;
     let settings = directory_agent::Settings::from_env()?;
+    ensure!(!cfg.directory_routed || settings.is_some(), "routed discovery needs a directory");
     if let Some(directory) = &settings {
         ensure!(
             directory.node == cfg.node_id,
@@ -746,4 +761,28 @@ async fn retired_link_cannot_ack_on_reused_slot_or_generation() -> Result<()> {
         let _ = link.client.shutdown().await;
     }
     Ok(())
+}
+
+// Disjoint candidates keep racing dials from installing the same ingress
+// on both slots. A lone surviving ingress remains usable on slot zero.
+fn routed_slot(mut addresses: Vec<String>, width: u8, slot: u8, occupied: Option<&str>) -> Vec<String> {
+    addresses.sort_unstable();
+    addresses.dedup();
+    if let Some(active) = occupied {
+        addresses.retain(|address| address != active);
+        return addresses;
+    }
+    addresses.into_iter().skip(slot as usize).step_by(width as usize).collect()
+}
+
+#[test]
+fn routed_slots_split_duplicates_and_retain_a_single_survivor() {
+    let addresses = vec!["b".to_owned(), "a".to_owned(), "a".to_owned()];
+    // A surviving slot may move in the sorted order when a voter returns.
+    assert_eq!(routed_slot(addresses.clone(), 2, 1, Some("b")), ["a"]);
+    assert_eq!(routed_slot(addresses.clone(), 2, 0, Some("a")), ["b"]);
+    assert_eq!(routed_slot(addresses.clone(), 2, 0, None), ["a"]);
+    assert_eq!(routed_slot(addresses, 2, 1, None), ["b"]);
+    assert_eq!(routed_slot(vec!["b".into()], 2, 0, None), ["b"]);
+    assert!(routed_slot(vec!["b".into()], 2, 1, None).is_empty());
 }

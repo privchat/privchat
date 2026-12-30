@@ -1884,6 +1884,10 @@ pub async fn run(
         calls,
         persisted: positions,
     });
+    let routed_directory = registration.as_ref().filter(|_| {
+        std::env::var("PRIVCHAT_DIRECTORY_ROUTED").as_deref() == Ok("1")
+    });
+    let mut published_follower = false;
     let mut service = None;
     let mut scheduling = metrics::Scheduling::default();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -1898,6 +1902,17 @@ pub async fn run(
         client.leaders.update(nodes.iter().map(|n| (n.raw.raft.term, n.raw.raft.leader_id)));
         ingress.update(owner);
         let primary = nodes[0].raw.raft.state == StateRole::Leader;
+        if let Some(view) = routed_directory {
+            let raft = &nodes[0].raw.raft;
+            let voters = &nodes[0].raw.store().members.voters;
+            let eligible = raft.state == StateRole::Follower && owner.0 != 0
+                && owner.1 != 0 && owner.1 != c.node_id
+                && voters.contains(&c.node_id) && voters.contains(&owner.1);
+            if eligible != published_follower {
+                view.set_follower_ingress(eligible);
+                published_follower = eligible;
+            }
+        }
         if serving
             .as_ref()
             .is_some_and(|active| !primary || active[0] != owner.0)

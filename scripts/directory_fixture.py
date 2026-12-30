@@ -6,7 +6,7 @@ import ssl
 import subprocess
 
 
-def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None, split_clients=False, msg_issuer=False):
+def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None, split_clients=False, msg_issuer=False, routed=False):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=tmp, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -41,7 +41,7 @@ def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None
             standby = dict(settings, bind=backup[0], projection_bind=backup[1], peers=peers, max_inflight=32)
             continue
         der = ssl.PEM_cert_to_DER_cert(cert.read_text())
-        peers.append(dict(role=role, node=node, address=addr, capabilities=6 if role == "file" else 8 if node in ("issuer", "msg-issuer") else 1,
+        peers.append(dict(role=role, node=node, address=addr, capabilities=17 if role == "msg" and routed else 6 if role == "file" else 8 if node in ("issuer", "msg-issuer") else 1,
                           fingerprint=hashlib.sha256(der).hexdigest()))
         file = tmp / (node + ".json")
         addresses = [bind, backup[0]] if backup else [bind]

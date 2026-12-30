@@ -38,6 +38,25 @@ impl Settings {
 
 /// File can serve existing proxy sessions. Bit 0 is reserved for new work.
 pub const FILE_RESUME: i64 = 2;
+/// Routed follower ingress is distinct from Msg business readiness.
+pub const MSG_FOLLOWER_INGRESS: i64 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ready {
+    Offline,
+    Serving,
+    Follower,
+}
+impl Ready {
+    fn mask(self, serving: i64) -> i64 {
+        match self {
+            Self::Offline => 0,
+            Self::Serving => serving,
+            Self::Follower => MSG_FOLLOWER_INGRESS,
+        }
+    }
+}
+
 /// Disjoint open bits prevent legacy issuers from selecting a private volume.
 pub const FILE_PRIVATE_OWNER: i64 = FILE_RESUME | 4;
 
@@ -79,7 +98,7 @@ pub struct View {
     moderation: Option<Arc<ModerationLink>>,
     plan_moderation: bool,
     state: Arc<RwLock<State>>,
-    readiness: watch::Sender<bool>,
+    readiness: watch::Sender<Ready>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +113,20 @@ pub struct Target {
 
 impl View {
     pub fn set_ready(&self, ready: bool) {
+        self.publish(if ready { Ready::Serving } else { Ready::Offline });
+    }
+    /// Called only by a configured routed voter, after binding its listener.
+    pub fn set_follower_ingress(&self, eligible: bool) {
+        self.readiness.send_if_modified(|state| {
+            let next = if eligible { Ready::Follower } else { Ready::Offline };
+            if *state == Ready::Serving || *state == next {
+                return false;
+            }
+            *state = next;
+            true
+        });
+    }
+    fn publish(&self, ready: Ready) {
         self.readiness.send_if_modified(|v| {
             if *v == ready {
                 false
@@ -114,7 +147,7 @@ impl View {
         Ok(grant)
     }
     pub fn locally_ready(&self) -> bool {
-        *self.readiness.borrow() && self.live()
+        *self.readiness.borrow() == Ready::Serving && self.live()
     }
     pub fn live(&self) -> bool {
         let state = self.state.read().unwrap();
@@ -123,6 +156,9 @@ impl View {
     pub fn owns(&self, epoch: Uuid, generation: i64) -> bool {
         let state = self.state.read().unwrap();
         state.epoch == epoch && state.generation == generation && Instant::now() < state.deadline
+    }
+    pub fn follower_ingress(&self) -> Vec<Target> {
+        self.targets_requiring(MSG_FOLLOWER_INGRESS)
     }
     pub fn targets(&self) -> Vec<Target> {
         self.targets_requiring(1)
@@ -229,7 +265,7 @@ impl Agent {
             ready_mask,
             expected_address,
         };
-        let (readiness, ready) = watch::channel(false);
+        let (readiness, ready) = watch::channel(Ready::Offline);
         let (stop, shutdown) = watch::channel(false);
         let boot = Uuid::new_v4();
         let view = View {
@@ -287,7 +323,7 @@ impl Drop for Agent {
 struct Worker {
     credentials: Credentials,
     view: View,
-    ready: watch::Receiver<bool>,
+    ready: watch::Receiver<Ready>,
     boot: Uuid,
     epoch: Option<Uuid>,
     token: Option<Token>,
@@ -407,11 +443,7 @@ impl Worker {
                         let request = Request::new(Call::Renew {
                             token,
                             seq: self.seq,
-                            ready: if ready {
-                                self.credentials.ready_mask
-                            } else {
-                                0
-                            },
+                            ready: ready.mask(self.credentials.ready_mask),
                         });
                         let pending = (request, Uuid::new_v4());
                         self.renewal = Some(pending);
@@ -1251,4 +1283,13 @@ async fn queued_handshake_rechecks_grant_and_cancellation_releases_slot() -> Res
     assert!(seed.handshake.try_lock().is_ok());
     assert_eq!(*seed.acquire(|| Ok(()), || async { Ok(3) }).await?, 3);
     Ok(())
+}
+
+#[test]
+fn routed_readiness_never_grants_coordinator_reads() {
+    assert_eq!(Ready::Offline.mask(1), 0);
+    assert_eq!(Ready::Serving.mask(1), 1);
+    assert_eq!(Ready::Serving.mask(FILE_PRIVATE_OWNER), FILE_PRIVATE_OWNER);
+    assert_eq!(Ready::Follower.mask(1), MSG_FOLLOWER_INGRESS);
+    assert_eq!(Ready::Follower.mask(1) & 1, 0);
 }
