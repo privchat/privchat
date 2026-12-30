@@ -2647,3 +2647,32 @@ Logic and frozen Gate, File and SDK binaries from phase3-20261230212138
 passed both with PostgreSQL promotion (26.872 s) and without (27.543 s).
 Both runs ended at matching applied prefixes [39, 15]. These runs covered functional
 fault checks only.
+
+### User channel preferences (2026-12-31)
+
+Pin, mute and hide use one Logic write path. The regional coordinator
+holds the write barrier through planning and projection. A remote planner
+reserves a version only for an effective change. Standalone writes use
+the application pool in a Logic transaction. See the coordinated upgrade
+instructions in [Regional Raft](../docs/REGIONAL_RAFT.md).
+
+On isolated PostgreSQL databases, the regional Direct test rejected a
+nonparticipant and a forced projection failure without publishing a
+positive cache entry. Four effective changes produced four records despite
+a repeated pin. Replaying each twice preserved the peer view, field values,
+timestamp and version. A fresh service read the hidden and subsequently
+visible channel from the restored database. Reapplying a superseded pin
+failed. A standalone unmute retained the existing eight unread messages,
+pin and hidden state. The assistant regression also passed.
+
+The internal suite passed 33 tests, the Logic channel filter passed five
+and the four explicit directory integration tests passed. They exercised
+the planner over mTLS, including a no-op after projection. The regional
+test used a recording authority. This does not measure live quorum latency
+or prove failover during a preference change.
+
+The two-group remote projection regression with development Msg and Logic
+and frozen Gate, File and SDK fixtures passed. After ACK loss, SIGKILL,
+Logic failover and PostgreSQL promotion, readback reconciled in 19.731 s
+with one commit and the original ID. All three voters agreed through
+[39, 15]. This run did not inject a concurrent preference change.

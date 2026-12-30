@@ -33,6 +33,7 @@ pub enum Query<'a> {
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
+    Preference(i64, i64, u8),
     DirectLookup(i64, i64),
     AdminRecipients(i64),
     DirectRead(i64, i64, i64),
@@ -162,6 +163,12 @@ impl<'a> Query<'a> {
             Self::AdminRecipients(id) => {
                 b.put_u8(32);
                 b.put_i64(id);
+            }
+            Self::Preference(channel, user, op) => {
+                b.put_u8(33);
+                b.put_i64(channel);
+                b.put_i64(user);
+                b.put_u8(op);
             }
             Self::DirectLookup(left, right) => {
                 b.put_u8(30);
@@ -443,6 +450,7 @@ impl<'a> Query<'a> {
                 }
                 12 if b >= 0 && r.0.is_empty() => Self::ChannelIndex(a, b),
                 11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
+                33 if b > 0 && r.0.len() == 1 && (1..=6).contains(&r.0[0]) => Self::Preference(a, b, r.byte()?),
                 30 if a < b && r.0.is_empty() => Self::DirectLookup(a, b),
                 9 if a < b && r.0.len() == 8 => {
                     let id = r.number()?;
@@ -753,6 +761,9 @@ impl Remote<'_> {
     pub async fn admin_recipients(&self, id: i64) -> Result<Bytes> {
         self.view.moderation_call(Query::AdminRecipients(id), self.trace).await
     }
+    pub async fn preference(&self, channel: i64, user: i64, op: u8) -> Result<Bytes> {
+        self.view.moderation_call(Query::Preference(channel, user, op), self.trace).await
+    }
     pub async fn direct_lookup(&self, left: i64, right: i64) -> Result<Option<i64>> {
         let reply = self.view.moderation_call(Query::DirectLookup(left, right), self.trace).await?;
         decode_direct_lookup(&reply, left, right)
@@ -1049,6 +1060,14 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     recipients.push(0);
     assert!(Query::decode(&recipients).is_err());
     assert!(Query::AdminRecipients(0).encode(t).is_err());
+    for op in 1..=6 {
+        let mut wire = Query::Preference(1, 2, op).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&wire)?.1, Query::Preference(1, 2, n) if n == op));
+        wire.push(0);
+        assert!(Query::decode(&wire).is_err());
+    }
+    assert!(Query::Preference(1, 2, 7).encode(t).is_err());
+    assert!(Query::Preference(1, 0, 1).encode(t).is_err());
     let mut lookup = Query::DirectLookup(1, 2).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&lookup)?.1, Query::DirectLookup(1, 2)));
     lookup.push(0);

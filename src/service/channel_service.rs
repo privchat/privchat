@@ -135,6 +135,7 @@ pub struct ChannelService {
     /// 免打扰会话 (user_id, channel_id) -> is_muted
     muted_channels: Arc<RwLock<HashSet<(u64, u64)>>>,
     /// 隐藏会话 (user_id, channel_id) -> is_hidden
+    preference_writes: Arc<[tokio::sync::Mutex<()>; 128]>,
     hidden_channels: Arc<RwLock<HashSet<(u64, u64)>>>,
     /// 最后消息预览缓存 channel_id -> LastMessagePreview
     last_message_cache: Arc<RwLock<HashMap<u64, LastMessagePreview>>>,
@@ -179,6 +180,7 @@ impl ChannelService {
             direct_channel_index: Arc::new(RwLock::new(HashMap::new())),
             pinned_channels: Arc::new(RwLock::new(HashSet::new())),
             muted_channels: Arc::new(RwLock::new(HashSet::new())),
+            preference_writes: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             hidden_channels: Arc::new(RwLock::new(HashSet::new())),
             last_message_cache: Arc::new(RwLock::new(HashMap::new())),
             entity_invalidation_publisher: Arc::new(RwLock::new(None)),
@@ -260,46 +262,44 @@ impl ChannelService {
         }
     }
 
-    async fn persist_user_channel_flags(
-        &self,
-        user_id: u64,
-        channel_id: u64,
-        pinned: Option<bool>,
-        muted: Option<bool>,
-    ) -> Result<()> {
-        let now = chrono::Utc::now().timestamp_millis();
+    async fn set_preference(&self, user_id: u64, channel_id: u64, base: u8, value: bool) -> Result<()> {
+        use privchat_logic::channel::preference;
+        use regional::SubmitImage;
 
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_user_channels (
-                user_id,
-                channel_id,
-                is_pinned,
-                is_muted,
-                updated_at
-            )
-            VALUES (
-                $1,
-                $2,
-                COALESCE($3, false),
-                COALESCE($4, false),
-                $5
-            )
-            ON CONFLICT (user_id, channel_id) DO UPDATE SET
-                is_pinned = COALESCE($3, privchat_user_channels.is_pinned),
-                is_muted = COALESCE($4, privchat_user_channels.is_muted),
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(channel_id as i64)
-        .bind(pinned)
-        .bind(muted)
-        .bind(now)
-        .execute(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("persist user_channel flags failed: {}", e)))?;
-
+        let channel = i64::try_from(channel_id).map_err(regional::failure)?;
+        let user = i64::try_from(user_id).map_err(regional::failure)?;
+        let op = base + u8::from(value);
+        // Serialize publication with the write, without blocking readers on database I/O.
+        let _write = self.preference_writes[user_id as usize % 128].lock().await;
+        let _order = regional::order().await.map_err(regional::failure)?;
+        if _order.is_some() {
+            let plan = if let Some(view) = self.moderation.get() {
+                let remote = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                };
+                preference::remote(&remote, channel, user, op).await
+            } else {
+                preference::Change::preview(self.pool(), channel, user, op).await
+            }.map_err(regional::failure)?;
+            if let Some(change) = plan {
+                regional::Image::Preference(change).submit_projected().await.map_err(regional::failure)?;
+            }
+        } else {
+            preference::standalone(self.pool(), channel, user, op).await.map_err(regional::failure)?;
+        }
+        let cache = match base {
+            1 => &self.hidden_channels,
+            3 => &self.pinned_channels,
+            5 => &self.muted_channels,
+            _ => unreachable!(),
+        };
+        let mut entries = cache.write().await;
+        if value {
+            entries.insert((user_id, channel_id));
+        } else {
+            entries.remove(&(user_id, channel_id));
+        }
         Ok(())
     }
 
@@ -3556,6 +3556,7 @@ impl ChannelService {
             is_pinned: bool,
             is_muted: bool,
         }
+        let _write = self.preference_writes[user_id as usize % 128].lock().await;
         if let Ok(rows) = sqlx::query_as::<_, UserChannelFlagRow>(
             "SELECT channel_id, is_hidden, is_pinned, is_muted FROM privchat_user_channels WHERE user_id = $1",
         )
@@ -3563,9 +3564,9 @@ impl ChannelService {
         .fetch_all(self.channel_repository.pool())
         .await
         {
-            let mut hidden_channels = self.hidden_channels.write().await;
             let mut pinned_channels = self.pinned_channels.write().await;
             let mut muted_channels = self.muted_channels.write().await;
+            let mut hidden_channels = self.hidden_channels.write().await;
             for row in rows {
                 let cid = row.channel_id as u64;
                 if row.is_hidden {
@@ -3629,20 +3630,7 @@ impl ChannelService {
 
     /// 置顶会话
     pub async fn pin_channel(&self, user_id: u64, channel_id: u64, pinned: bool) -> Result<bool> {
-        let key = (user_id, channel_id);
-        let mut pinned_channels = self.pinned_channels.write().await;
-
-        if pinned {
-            pinned_channels.insert(key);
-            info!("User {} pinned channel {}", user_id, channel_id);
-        } else {
-            pinned_channels.remove(&key);
-            info!("User {} unpinned channel {}", user_id, channel_id);
-        }
-
-        self.persist_user_channel_flags(user_id, channel_id, Some(pinned), None)
-            .await?;
-
+        self.set_preference(user_id, channel_id, 3, pinned).await?;
         Ok(true)
     }
 
@@ -3655,21 +3643,7 @@ impl ChannelService {
 
     /// 设置会话免打扰
     pub async fn mute_channel(&self, user_id: u64, channel_id: u64, muted: bool) -> Result<()> {
-        let key = (user_id, channel_id);
-        let mut muted_channels = self.muted_channels.write().await;
-
-        if muted {
-            muted_channels.insert(key);
-            info!("User {} muted channel {}", user_id, channel_id);
-        } else {
-            muted_channels.remove(&key);
-            info!("User {} unmuted channel {}", user_id, channel_id);
-        }
-
-        self.persist_user_channel_flags(user_id, channel_id, None, Some(muted))
-            .await?;
-
-        Ok(())
+        self.set_preference(user_id, channel_id, 5, muted).await
     }
 
     /// 检查会话是否免打扰
@@ -3681,40 +3655,7 @@ impl ChannelService {
 
     /// 隐藏频道（不显示在会话列表中）
     pub async fn hide_channel(&self, user_id: u64, channel_id: u64, hidden: bool) -> Result<()> {
-        let key = (user_id, channel_id);
-
-        // 持久化到数据库
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_user_channels (user_id, channel_id, is_hidden, updated_at)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (user_id, channel_id) DO UPDATE SET
-                is_hidden = EXCLUDED.is_hidden,
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(channel_id as i64)
-        .bind(hidden)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(self.channel_repository.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("hide_channel DB update failed: {}", e)))?;
-
-        // 同步更新内存缓存
-        let mut hidden_channels = self.hidden_channels.write().await;
-        if hidden {
-            hidden_channels.insert(key);
-            info!("User {} hidden channel {} (persisted)", user_id, channel_id);
-        } else {
-            hidden_channels.remove(&key);
-            info!(
-                "User {} unhidden channel {} (persisted)",
-                user_id, channel_id
-            );
-        }
-
-        Ok(())
+        self.set_preference(user_id, channel_id, 1, hidden).await
     }
 
     /// 检查频道是否隐藏
@@ -3803,6 +3744,7 @@ impl ChannelService {
         drop(channels_lock);
         drop(pinned_lock);
         drop(muted_lock);
+        drop(hidden_lock);
         drop(cache_lock);
 
         // 排序：置顶的在前，然后按最后消息时间排序

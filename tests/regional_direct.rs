@@ -120,6 +120,69 @@ async fn opposite_senders_share_one_replayable_channel() -> Result<()> {
         last
     );
     assert_eq!(recorder.log.lock().unwrap().len(), 2);
+    // Reject the projection after planning. A failed write must not poison the local view.
+    sqlx::query("ALTER TABLE privchat_user_channels ADD CONSTRAINT reject_pin CHECK (user_id<>42 OR NOT is_pinned)")
+        .execute(&source).await?;
+    assert!(service.pin_channel(42, left.id, true).await.is_err());
+    assert!(!service.is_channel_pinned(42, left.id).await);
+    sqlx::query("ALTER TABLE privchat_user_channels DROP CONSTRAINT reject_pin")
+        .execute(&source)
+        .await?;
+    assert!(service.pin_channel(43, left.id, true).await.is_err());
+    assert!(!service.is_channel_pinned(43, left.id).await);
+    service.pin_channel(42, left.id, true).await?;
+    service.pin_channel(42, left.id, true).await?;
+    service.mute_channel(42, left.id, true).await?;
+    service.hide_channel(42, left.id, true).await?;
+    service.pin_channel(42, left.id, false).await?;
+    let events = recorder.log.lock().unwrap().clone();
+    assert_eq!(events.len(), 6);
+    let expected: Vec<Row> = sqlx::query_as(state)
+        .bind(channel)
+        .fetch_all(&source)
+        .await?;
+    assert_eq!(expected[0], before);
+    let row = expected[1];
+    assert_eq!((row.3, row.4, row.5, row.6), (0, false, true, true));
+    for event in &events[2..] {
+        let change: regional::Image = serde_json::from_slice(event)?;
+        assert!(matches!(change, regional::Image::Preference(_)));
+        assert_eq!(change.position(), None);
+        assert_eq!(change.partition()?, created.partition()?);
+        for _ in 0..2 {
+            recording::project(&restore, event).await?;
+        }
+    }
+    let replayed: Vec<Row> = sqlx::query_as(state)
+        .bind(channel)
+        .fetch_all(&restore)
+        .await?;
+    assert_eq!(replayed[1], row);
+    let cold = privchat::service::ChannelService::new_with_repository(Arc::new(restored));
+    let list = cold.get_user_channels_enhanced(42).await;
+    assert!(!list.channels.iter().any(|c| c.channel.id == left.id));
+    service.hide_channel(42, left.id, false).await?;
+    let show = recorder.log.lock().unwrap().last().unwrap().clone();
+    recording::project(&restore, &show).await?;
+    let list = cold.get_user_channels_enhanced(42).await;
+    let item = list
+        .channels
+        .iter()
+        .find(|c| c.channel.id == left.id)
+        .unwrap();
+    assert!(item.is_muted && !item.is_pinned);
+    assert!(recording::project(&restore, &events[2]).await.is_err());
+    // Standalone uses the same field mapping with a PostgreSQL-assigned version.
+    privchat_logic::channel::preference::standalone(&source, channel, 41, 5).await?;
+    let standalone: Row = sqlx::query_as(state)
+        .bind(channel)
+        .fetch_one(&source)
+        .await?;
+    assert!(standalone.1 > before.1);
+    assert_eq!(
+        (standalone.3, standalone.4, standalone.5, standalone.6),
+        (8, true, false, true)
+    );
     // A different pair must never receive the old channel's views on replay.
     sqlx::query(
         "UPDATE privchat_channels SET channel_type=0,direct_user2_id=41 WHERE channel_id=$1",

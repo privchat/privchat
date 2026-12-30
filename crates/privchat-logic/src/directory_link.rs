@@ -395,6 +395,10 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
                 crate::channel::snapshot::serve_recipients(pool, id).await?
             }
+            Query::Preference(channel, user, op) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("planner disabled"))?;
+                crate::channel::preference::serve(pool, channel, user, op).await?
+            }
             Query::DirectLookup(left, right) => {
                 let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;

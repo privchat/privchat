@@ -50,6 +50,7 @@ pub enum Image {
     },
     Rejected,
     RepairDirect(channel::RepairDirect),
+    Preference(channel::preference::Change),
 }
 pub use privchat_internal::timeline::Event;
 
@@ -69,6 +70,7 @@ impl Image {
             Self::Device(d) => u64::try_from(d.user())?,
             Self::Account(_) => 0,
             Self::Relationship(r) => r.key(),
+            Self::Preference(c) => u64::try_from(c.channel)?,
             Self::RepairDirect(c) => u64::try_from(c.channel)?,
             Self::CreateDirect(c) => u64::try_from(c.channel)?,
             Self::CreateGroup(c) => u64::try_from(c.channel)?,
@@ -136,6 +138,7 @@ impl Image {
         if let Self::Relationship(r) = self {
             return r.validate();
         }
+        if let Self::Preference(c) = self { return c.validate(); }
         if let Self::RepairDirect(direct) = self {
             return direct.validate();
         }
@@ -193,6 +196,7 @@ impl Image {
             }
             Self::Device(d) => d.persist(tx).await,
             Self::Relationship(r) => r.persist(tx).await,
+            Self::Preference(c) => c.persist(tx).await,
             Self::RepairDirect(direct) => direct.persist(tx).await,
             Self::CreateDirect(direct) => direct.persist(tx).await,
             Self::CreateGroup(group) => group.persist(tx).await,
