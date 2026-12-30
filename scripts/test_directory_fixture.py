@@ -2,10 +2,19 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from directory_fixture import verify_projection_log, verify_receipt_session
+from directory_fixture import ProjectionAudit, verify_projection_log, verify_receipt_session
+from unittest.mock import Mock
 
 
 class ProjectionEvidence(unittest.TestCase):
+    def test_burst_requires_distinct_valid_first_receipts(self):
+        for rows in ("0|0|0", "2|1|2", "2|2|1", "401|401|401"):
+            with self.subTest(rows=rows):
+                audit = ProjectionAudit(Mock(side_effect=["400", rows]), Mock(poll=lambda: None), 1)
+                audit.owners.append((1, [1], "boot"))
+                with self.assertRaises(AssertionError):
+                    audit.verify("burst")
+
     def test_receipt_requires_new_planner_lock(self):
         with tempfile.TemporaryDirectory() as root:
             log = Path(root)/"postgres.log"

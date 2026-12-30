@@ -80,11 +80,18 @@ class Capacity(unittest.TestCase):
         proof = "remote projection verified durable burst 400"
         for line in lines:
             if line == "PASS":
+                remote.append("remote first delivery receipts 351")
                 remote.append(proof)
             remote.append(line)
         self.assertEqual(len(burst(remote, "test", remote=True)), 6)
         with self.assertRaises(ValueError):
             burst(remote, "test")
+        self.assertEqual(burst(remote, "test", remote=True)[0]["first_delivery_receipts"], 351)
+        i = remote.index("remote first delivery receipts 351")
+        for bad in [[], ["remote first delivery receipts 0"], ["remote first delivery receipts 401"],
+                    [remote[i], remote[i]]]:
+            with self.assertRaises(ValueError):
+                burst(remote[:i] + bad + remote[i+1:], "test", remote=True)
         remote.remove(proof)
         with self.assertRaises(ValueError):
             burst(remote, "test", remote=True)

@@ -33,11 +33,20 @@ def burst(lines, profile, *, remote=False):
         proof = [s for s in run if s.startswith("remote projection verified")]
         require(proof == (["remote projection verified durable burst 400"] if remote else []),
                 f"wrong projection path in burst round {r}, groups={groups}")
+        receipts = [s for s in run if s.startswith("remote first delivery receipts")]
+        if remote:
+            require(len(receipts) == 1 and re.fullmatch(r"remote first delivery receipts [1-9][0-9]{0,2}", receipts[0])
+                    and int(receipts[0].split()[-1]) <= 400,
+                    f"invalid first delivery evidence in burst round {r}, groups={groups}")
+        else:
+            require(not receipts, "remote delivery evidence in embedded burst")
         for stage in ("before", "after"):
             require(f"verified WAL phases {stage} voter groups {3*groups}" in run, "missing WAL phases")
         samples = [float(s.split()[-2]) for s in run if s.startswith("400 submits incl. PTS fetch, p50/p95/p99/max ms ")]
         require(len(samples) == 1 and 0 <= samples[0] < 1000, "burst P99 missing or over budget")
         result.append(dict(round=r, groups=groups, p99_ms=samples[0]))
+        if remote:
+            result[-1]["first_delivery_receipts"] = int(receipts[0].split()[-1])
     return result
 
 

@@ -1245,6 +1245,29 @@ readers, including older cursors when the newest update has a lower PTS.
 A failed remote read fails sync without advancing its version. The result
 can lag Raft until projection catches up.
 
+## First direct delivery acknowledgments
+
+Deploy the Logic planner before enabling Msg plan mode. Operations 17 and
+18 require SELECT on `privchat_messages`, `privchat_channels` and
+`privchat_message_delivery_receipts` on the projection primary. Both calls
+use the authenticated Msg lease and the same trace in msgtrans metadata.
+No client protocol, WAL image or table layout changes are required.
+
+Msg serializes acknowledgments by message, crosses the delivery barrier
+and asks Logic for the direct pair. A group, sender echo, unrelated peer
+or existing receipt produces no proposal. Msg checks the dispatch channel
+before submitting `Image::Delivered`. The first projected receipt wins,
+regardless of timestamps. Logic verifies all six fields after projection
+before Msg can notify the sender. The session ID retains all 64 bits.
+A lease change between lookups, a mismatched reply or an unavailable
+planner fails the operation without falling back to Msg SQL. Notification
+is best effort. A crash after commit can leave a durable receipt without
+a live notification. Replaying a receipt never sends another push.
+
+Standalone calls Logic's atomic INSERT with the same direct-pair check
+and an optional dispatch channel constraint. Only the successful insert
+returns a notification candidate.
+
 ## Cursor advancement and notification targets
 
 Upgrade all Logic planning seeds before Msg. In regional plan mode,
@@ -1481,7 +1504,11 @@ the stage can pass.
 
 The burst stage injects a projection rollback, checks 400 durable
 messages per run and alternates one and four Raft groups for three
-rounds. Each run requires all three unaffected senders to finish within
+rounds. A trigger rejects delivery receipt inserts from any pool other
+than the Logic projector. Each remote run must record at least one first
+ACK and validate the distinct message IDs, direct pairs, sender, channel
+and timestamps of all observed receipts. The paused client may leave
+some messages unacknowledged. Each run requires all three unaffected senders to finish within
 12 seconds and P99 below 1000 ms including PTS lookup. The embedded
 capacity stage remains separate. Neither stage certifies 24-hour
 stability of the remote path.

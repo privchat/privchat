@@ -17,7 +17,9 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
 }
 use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
+use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    Delivery(DeliveryCheck),
     Read(ReadWork),
     Detail(DetailQuery),
     Cursors(i64, i64, Option<i64>, u8),
@@ -39,6 +41,17 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Delivery(q) => {
+                b.put_u8(if q.expected.is_some() { 18 } else { 17 });
+                b.put_i64(q.message);
+                b.put_i64(q.peer);
+                b.put_u64(q.session);
+                b.put_i64(q.at);
+                if let Some((channel, sender)) = q.expected {
+                    b.put_i64(channel);
+                    b.put_i64(sender);
+                }
+            }
             Self::Read(q) => {
                 b.put_u8(match q.task {
                     ReadTask::Preview { .. } => 15,
@@ -229,6 +242,25 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                17 | 18 => {
+                    let session = r.number()? as u64;
+                    let at = r.number()?;
+                    let expected = if kind == 18 {
+                        Some((r.number()?, r.number()?))
+                    } else {
+                        None
+                    };
+                    let q = DeliveryCheck {
+                        message: a,
+                        peer: b,
+                        session,
+                        at,
+                        expected,
+                    };
+                    q.check()?;
+                    ensure!(r.0.is_empty(), "trailing delivery bytes");
+                    Self::Delivery(q)
+                }
                 15 | 16 => {
                     let task = match kind {
                         15 => ReadTask::Preview {
@@ -367,6 +399,11 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn delivery(&self, q: DeliveryCheck) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::Delivery(q), self.trace)
+            .await
+    }
     pub async fn read_work(&self, q: ReadWork) -> Result<Bytes> {
         self.view.moderation_call(Query::Read(q), self.trace).await
     }
@@ -656,6 +693,37 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         })
         .encode(t)
         .is_err());
+    }
+    let delivery = DeliveryCheck {
+        message: 3,
+        peer: 2,
+        session: u64::MAX,
+        at: 90,
+        expected: None,
+    };
+    for expected in [None, Some((4, 1))] {
+        let req = DeliveryCheck {
+            expected,
+            ..delivery
+        };
+        let mut b = Query::Delivery(req).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&b)?.1,Query::Delivery(got) if got==req));
+        assert!(Query::decode(&b[..b.len() - 1]).is_err());
+        b.push(0);
+        assert!(Query::decode(&b).is_err());
+    }
+    for bad in [
+        DeliveryCheck { at: 0, ..delivery },
+        DeliveryCheck {
+            expected: Some((1, 2)),
+            ..delivery
+        },
+        DeliveryCheck {
+            peer: 0,
+            ..delivery
+        },
+    ] {
+        assert!(Query::Delivery(bad).encode(t).is_err());
     }
     assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
     assert!(Query::ChannelIndex(1, -1).encode(t).is_err());

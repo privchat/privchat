@@ -935,6 +935,70 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(
             matches!(work::remote(&remote,ReadWork{channel:direct,..notify}).await?,Reply::Direct(peer) if peer==member)
         );
+        use privchat_internal::timeline::DeliveryCheck;
+        use privchat_logic::delivery;
+        sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$1,$2,1,1,'direct delivery')")
+            .bind(direct).bind(owner).execute(&pool).await?;
+        let ack = DeliveryCheck {
+            message: direct,
+            peer: member,
+            session: u64::MAX,
+            at: 1000,
+            expected: None,
+        };
+        let second = DeliveryCheck {
+            session: 3,
+            at: 900,
+            ..ack
+        };
+        for bad in [
+            DeliveryCheck { peer: owner, ..ack },
+            DeliveryCheck {
+                peer: g + 99,
+                ..ack
+            },
+            DeliveryCheck {
+                message: group_id,
+                peer: owner,
+                ..ack
+            },
+        ] {
+            assert!(delivery::remote(&remote, bad).await?.is_none());
+        }
+        assert!(delivery::standalone(&pool, ack, Some(group_id as u64))
+            .await?
+            .is_none());
+        let (a, b) = tokio::try_join!(
+            delivery::remote(&remote, ack),
+            delivery::remote(&remote, second)
+        )?;
+        let a = a.unwrap();
+        assert_eq!(a, ack.receipt(direct, owner)?);
+        let won = DeliveryCheck {
+            expected: Some((direct, owner)),
+            ..ack
+        };
+        assert!(delivery::remote(&remote, won).await?.is_none());
+        // A delayed earlier timestamp cannot replace the first applied ACK.
+        let mut tx = pool.begin().await?;
+        for candidate in [a.clone(), b.unwrap(), a.clone()] {
+            privchat_logic::image::Image::Delivered(candidate)
+                .persist(&mut tx)
+                .await?;
+        }
+        tx.commit().await?;
+        assert_eq!(delivery::remote(&remote, won).await?, Some(a));
+        assert!(delivery::remote(&remote, ack).await?.is_none());
+        for losing in [
+            DeliveryCheck { session: 3, ..won },
+            DeliveryCheck { at: 900, ..won },
+            DeliveryCheck {
+                expected: Some((group_id, owner)),
+                ..won
+            },
+        ] {
+            assert!(delivery::remote(&remote, losing).await?.is_none());
+        }
         let dm = snapshot::remote(&remote, direct, None).await?.unwrap();
         assert_eq!(dm.head.direct_user1_id, Some(owner));
         assert_eq!(dm.head.direct_user2_id, Some(member));
@@ -1150,6 +1214,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(delivery::remote(&wrong, ack).await.is_err());
+        assert!(delivery::remote(&wrong, won).await.is_err());
         assert!(work::remote(&wrong, notify).await.is_err());
         assert!(work::remote(&wrong, preview(14, 14)).await.is_err());
         assert!(detail::remote(&wrong, receipt).await.is_err());
@@ -1169,6 +1235,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(delivery::remote(&remote, ack).await.is_err());
+        assert!(delivery::remote(&remote, won).await.is_err());
         assert!(remote.direct(owner, member, None, None).await.is_err());
         assert!(remote.claimed(11, &device, 7, Some(&key)).await.is_err());
         sqlx::query("DELETE FROM privchat_message_dedup WHERE dedup_key=$1")

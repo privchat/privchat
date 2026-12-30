@@ -193,45 +193,20 @@ impl PgMessageRepository {
         ack_session_id: u64,
         delivered_at: u64,
     ) -> Result<Option<MessageDeliveryReceiptRecord>, DatabaseError> {
+        let invalid = |_| DatabaseError::Database("invalid delivery ID or timestamp".into());
+        let request = privchat_internal::timeline::DeliveryCheck {
+            message: i64::try_from(server_message_id).map_err(invalid)?,
+            peer: i64::try_from(recipient_user_id).map_err(invalid)?,
+            session: ack_session_id,
+            at: i64::try_from(delivered_at).map_err(invalid)?,
+            expected: None,
+        };
         if crate::regional::enabled() {
-            return crate::regional::delivery::record(
-                self.pool(), channel, server_message_id, recipient_user_id, ack_session_id, delivered_at,
-            ).await.map_err(crate::regional::failure);
+            return crate::regional::delivery::record(self, channel, request)
+                .await.map_err(crate::regional::failure);
         }
-        let row = sqlx::query(
-            r#"
-            INSERT INTO privchat_message_delivery_receipts
-                (server_message_id, receipt_type, channel_id, sender_id,
-                 recipient_user_id, ack_session_id, delivered_at)
-            SELECT m.message_id, 'delivered', m.channel_id, m.sender_id,
-                   $2, $3, $4
-            FROM privchat_messages m
-            JOIN privchat_channels c ON c.channel_id = m.channel_id
-            WHERE m.message_id = $1
-              AND c.channel_type = 0
-              AND m.sender_id <> $2
-              AND $2 IN (c.direct_user1_id, c.direct_user2_id)
-            ON CONFLICT (server_message_id, receipt_type) DO NOTHING
-            RETURNING server_message_id, channel_id, sender_id,
-                      recipient_user_id, ack_session_id, delivered_at
-            "#,
-        )
-        .bind(server_message_id as i64)
-        .bind(recipient_user_id as i64)
-        .bind(ack_session_id as i64)
-        .bind(delivered_at as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))?;
-
-        Ok(row.map(|row| MessageDeliveryReceiptRecord {
-            server_message_id: row.get::<i64, _>("server_message_id") as u64,
-            channel_id: row.get::<i64, _>("channel_id") as u64,
-            sender_id: row.get::<i64, _>("sender_id") as u64,
-            recipient_user_id: row.get::<i64, _>("recipient_user_id") as u64,
-            ack_session_id: row.get::<i64, _>("ack_session_id") as u64,
-            delivered_at: row.get::<i64, _>("delivered_at") as u64,
-        }))
+        privchat_logic::delivery::standalone(self.pool(), request, channel)
+            .await.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
     }
 
     async fn create_dispatch_snapshot_in_tx(
@@ -2567,7 +2542,7 @@ mod atomic_dispatch_tests {
             .max_connections(2)
             .connect(&url)
             .await
-            .ok()?;
+            .expect("connect to configured message repository fixture");
         Some(PgMessageRepository::new(Arc::new(pool)))
     }
 

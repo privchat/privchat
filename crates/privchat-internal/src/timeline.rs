@@ -13,6 +13,49 @@ pub struct MessageDeliveryReceiptRecord {
     pub delivered_at: u64,
 }
 
+/// Before Raft the pair is resolved by Logic. After projection it must match exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryCheck {
+    pub message: i64,
+    pub peer: i64,
+    pub session: u64,
+    pub at: i64,
+    pub expected: Option<(i64, i64)>,
+}
+impl DeliveryCheck {
+    pub fn check(self) -> Result<()> {
+        ensure!(
+            self.message > 0
+                && self.peer > 0
+                && self.at > 0
+                && self.expected.is_none_or(|(channel, sender)| channel > 0
+                    && sender > 0
+                    && sender != self.peer),
+            "invalid delivery check"
+        );
+        Ok(())
+    }
+
+    pub fn receipt(self, channel: i64, sender: i64) -> Result<MessageDeliveryReceiptRecord> {
+        self.check()?;
+        ensure!(
+            channel > 0
+                && sender > 0
+                && sender != self.peer
+                && self.expected.is_none_or(|pair| pair == (channel, sender)),
+            "invalid delivery participants"
+        );
+        Ok(MessageDeliveryReceiptRecord {
+            server_message_id: self.message as u64,
+            channel_id: channel as u64,
+            sender_id: sender as u64,
+            recipient_user_id: self.peer as u64,
+            ack_session_id: self.session,
+            delivered_at: self.at as u64,
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Event {
     pub commit: Value,

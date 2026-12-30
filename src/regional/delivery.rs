@@ -2,20 +2,31 @@
 //! never contacts a live session or emits a second notification.
 use super::*;
 use crate::repository::MessageDeliveryReceiptRecord as Receipt;
-use sqlx::PgPool;
+use privchat_internal::timeline::DeliveryCheck;
 
 static RECEIPTS: [Mutex<()>; 1024] = [const { Mutex::const_new(()) }; 1024];
 
+#[cfg(test)]
 use privchat_logic::proposal::plan_delivery as plan;
 
 pub(crate) async fn record(
-    pool: &PgPool,
+    repo: &PgMessageRepository,
     channel: Option<u64>,
-    message: u64,
-    peer: u64,
-    session: u64,
-    at: u64,
+    request: DeliveryCheck,
 ) -> Result<Option<Receipt>> {
+    request.check()?;
+    ensure!(
+        request.expected.is_none(),
+        "unexpected delivery confirmation"
+    );
+    let message = request.message as u64;
+    let remote =
+        repo.receipt_view.get().map(
+            |view| privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            },
+        );
     // Independent receipts may coalesce with normal proposals. Do not take
     // the channel mutex while waiting for the asynchronous projection.
     let _guards = tokio::time::timeout(std::time::Duration::from_secs(6), async {
@@ -34,7 +45,27 @@ pub(crate) async fn record(
         }
         None => barrier().await?,
     }
-    let Some(r) = plan(pool, message, peer, session, at).await? else {
+    // Do not let a re-registration bridge the proposal and the winner read.
+    let grant = remote
+        .as_ref()
+        .map(|link| link.view.projection_grant())
+        .transpose()?;
+    let lookup = |q| {
+        let link = remote.as_ref();
+        async move {
+            if let Some(link) = link {
+                let current =
+                    || link.view.locally_ready() && link.view.projection_grant().ok() == grant;
+                ensure!(current(), "delivery lease expired");
+                let result = privchat_logic::delivery::remote(link, q).await?;
+                ensure!(current(), "delivery lease changed");
+                Ok::<_, anyhow::Error>(result)
+            } else {
+                privchat_logic::delivery::lookup(repo.pool(), q).await
+            }
+        }
+    };
+    let Some(r) = lookup(request).await? else {
         return Ok(None);
     };
     ensure!(
@@ -43,8 +74,11 @@ pub(crate) async fn record(
     );
     Image::Delivered(r.clone()).submit_projected().await?;
     // A previous proposal may have completed after an ambiguous timeout.
-    let won = proposal::delivery_won(pool, &r).await?;
-    Ok(won.then_some(r))
+    lookup(DeliveryCheck {
+        expected: Some((r.channel_id.try_into()?, r.sender_id.try_into()?)),
+        ..request
+    })
+    .await
 }
 
 #[cfg(test)]

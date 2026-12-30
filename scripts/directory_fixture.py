@@ -78,6 +78,8 @@ class ProjectionAudit:
                     END IF;
                     RETURN NEW;
                 END $$;
+                CREATE TRIGGER require_logic_delivery BEFORE INSERT ON privchat_message_delivery_receipts
+                FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
                 CREATE TRIGGER require_logic_cursor_fence BEFORE UPDATE OF term ON privchat_raft_cursor
                 FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
                 CREATE TRIGGER require_logic_binding BEFORE UPDATE OF term ON privchat_raft_projector
@@ -107,6 +109,23 @@ class ProjectionAudit:
             # The trigger above rejects every insert from another connection pool.
             count = self.sql("SELECT count(*) FROM privchat_commit_log WHERE content->>'content' LIKE 'gate-load-%'")
             assert count == "400"
+            # A stalled peer may not ACK every message. All first ACKs observed
+            # for this workload must belong to a direct pair and the right sender.
+            receipts = self.sql("""
+                SELECT count(*), count(DISTINCT r.server_message_id),
+                       count(*) FILTER (WHERE r.sender_id=m.sender_id AND r.channel_id=m.channel_id
+                         AND r.recipient_user_id<>m.sender_id AND c.channel_type=0
+                         AND ((c.direct_user1_id=m.sender_id AND c.direct_user2_id=r.recipient_user_id)
+                           OR (c.direct_user2_id=m.sender_id AND c.direct_user1_id=r.recipient_user_id))
+                         AND r.delivered_at>0 AND r.created_at=r.delivered_at)
+                FROM privchat_message_delivery_receipts r
+                JOIN privchat_commit_log l ON l.server_msg_id=r.server_message_id
+                LEFT JOIN privchat_messages m ON m.message_id=l.server_msg_id AND m.channel_id=l.channel_id
+                LEFT JOIN privchat_channels c ON c.channel_id=m.channel_id
+                WHERE l.content->>'content' LIKE 'gate-load-%' AND r.receipt_type='delivered'""")
+            total, unique, valid = map(int, receipts.split("|"))
+            assert 0 < total == unique == valid <= 400, "invalid first delivery acknowledgments"
+            print("remote first delivery receipts", total, flush=True)
             print("remote projection verified durable burst", count, flush=True)
             return
         assert scenario == "crash"
