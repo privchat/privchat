@@ -100,8 +100,10 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
         json!({"cluster":cluster,"node":"file-1","seeds":[logic],"server_name":"localhost","certificate":path("file"),"key":path("file.key"),"ca":path("ca")}),
     )?;
     let mut file_cfg = json!({"bind":file,"session_root":rig.state.file_service.upload_session_root()?,"max_inflight":4});
+    let read_source = json!({"id":9,"storage_type":"s3","endpoint":"https://objects.example.org",
+        "bucket":"files","path_prefix":"chat","access_key_id":"fixture","secret_access_key":"fixture-secret"});
     if proxy {
-        file_cfg["control"] = json!({"bind":control,"certificate":path("file"),"key":path("file.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin]});
+        file_cfg["control"] = json!({"bind":control,"certificate":path("file"),"key":path("file.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin],"read_sources":[read_source.clone()]});
     }
     save("file.json", file_cfg)?;
     let _file = Process(
@@ -423,6 +425,38 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
                 );
             let mut conn = TransportClientBuilder::new().protocol(tcp).build().await?;
             conn.connect().await?;
+            use privchat_internal::file_read;
+            let source = serde_json::from_value(read_source.clone())?;
+            let mut read = file_read::Read {
+                epoch,
+                generation,
+                node: "file-1".into(),
+                issued: command.issued,
+                source: 9,
+                scope: privchat_file::download::scope(&source),
+                key: "chat/images/a.png".into(),
+            };
+            let sign = |cmd: &file_read::Read| {
+                conn.request_with_options(
+                    cmd.encode().unwrap(),
+                    RequestOptions::new()
+                        .metadata(privchat_internal::trace_header::encode(
+                            file_read::HEADER, uuid::Uuid::new_v4()).unwrap())
+                        .timeout(Duration::from_secs(4)),
+                )
+            };
+            let signed = sign(&read).await?;
+            if leaf_name == "file" {
+                assert_eq!(signed.as_ref(), &[0]);
+            } else {
+                let (url, _) = file_read::parse_reply(&signed, command.issued as i64)?;
+                assert!(url.starts_with("https://objects.example.org/files/chat/images/a.png?"));
+                read.generation += 1;
+                assert_eq!(sign(&read).await?.as_ref(), &[0]);
+                read.generation -= 1;
+                read.scope[0] ^= 1;
+                assert_eq!(sign(&read).await?.as_ref(), &[0]);
+            }
             let send = |cmd: &Open| {
                 conn.request_with_options(
                     cmd.encode().unwrap(),

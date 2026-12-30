@@ -572,3 +572,5 @@ pub mod timeline;
 pub mod timing;
 #[cfg(feature = "directory-link")]
 pub mod file_open;
+#[cfg(feature = "directory-link")]
+pub mod file_read;

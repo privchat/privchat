@@ -808,3 +808,38 @@ a bucket. Run `cargo test -p privchat-file download::tests`.
 The signer currently runs in the embedded process. The independent File
 listener does not expose a URL signing endpoint. Remote authorization,
 replica selection and download failover still need integration tests.
+
+## Optional remote S3 download signing
+
+The embedded Logic handler still authorizes each `file/get_url` call and
+obtains the attachment key. To delegate URL issuance to an independent
+File process, add `"remote_read_sources": [9]` to the existing
+`PRIVCHAT_FILE_OPENER` JSON. First configure the eligible proxy File
+listeners with `control.read_sources`, an array of S3 storage source
+records with explicit HTTPS endpoints, bucket, ID, prefix, region,
+addressing style and File-local credentials. Keep the control configuration
+private. Enable this only for sources where all signers use the same
+authoritative object store. It does not route to asynchronous replicas.
+
+The default lists are empty. For enabled IDs the caller tries live
+configured owners within one four-second deadline and never falls back
+to a local signature or unsigned URL. Other sources keep the embedded
+behavior. The private listener trusts each pinned Logic certificate
+to authorize reads for all configured read sources. It checks its lease
+before and after signing. Only enable reads for trusted Logic peers.
+The upload and read paths share the bounded control listener and TLS
+connection pool. No public HTTP signing route is added.
+
+The msgtrans metadata selector `PC/file/read/1` carries the existing trace
+TLV. The payload contains the directory epoch, generation, issue time,
+source ID, a 32-byte SHA-256 digest of the source namespace, node and
+object key. The digest covers the JSON tuple of ID, storage type,
+endpoint, bucket, prefix, region and addressing style. Match these fields
+exactly across processes. Rotation of credentials does not change it.
+File rejects clock skew over 30 seconds. Success carries an eight-byte
+big-endian expiry followed by the signed HTTPS URL. Failure is a single
+zero byte. Neither user credentials nor attachment keys cross this link.
+
+This step delegates signing. Object publication and the access decision
+still use embedded services. Existing URLs can remain valid for up to
+15 minutes. Do not use this path where immediate revocation is required.

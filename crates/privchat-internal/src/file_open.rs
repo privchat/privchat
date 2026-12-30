@@ -67,19 +67,19 @@ pub struct Open {
     pub ids: SessionIds,
     pub input: NewSession,
 }
-fn field(b: &mut BytesMut, v: &str) -> Result<()> {
+pub(crate) fn field(b: &mut BytesMut, v: &str) -> Result<()> {
     ensure!(v.len() <= 2048, "oversized upload field");
     b.put_u16(v.len() as u16);
     b.extend_from_slice(v.as_bytes());
     Ok(())
 }
-fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+pub(crate) fn take<'a>(b: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
     ensure!(b.len() >= n, "short upload command");
     let (v, tail) = b.split_at(n);
     *b = tail;
     Ok(v)
 }
-fn text(b: &mut &[u8]) -> Result<String> {
+pub(crate) fn text(b: &mut &[u8]) -> Result<String> {
     let n = u16::from_be_bytes(take(b, 2)?.try_into()?) as usize;
     ensure!(n <= 2048, "oversized upload field");
     Ok(std::str::from_utf8(take(b, n)?)?.to_owned())
@@ -192,6 +192,8 @@ pub struct Config {
     pub file_server_name: Option<String>,
     #[serde(default)]
     pub files: Vec<Endpoint>,
+    #[serde(default)]
+    pub remote_read_sources: Vec<u32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -274,6 +276,7 @@ fn owners(
         .collect()
 }
 pub struct Opener {
+    reads: Vec<u32>,
     agent: Agent,
     owners: Vec<Owner>,
     next: AtomicUsize,
@@ -285,6 +288,7 @@ impl Opener {
     pub fn start(cfg: Config) -> Result<Self> {
         let c = cfg.directory;
         Ok(Self {
+            reads: cfg.remote_read_sources,
             owners: owners(cfg.file_node, cfg.file_server_name, cfg.files)?,
             next: AtomicUsize::new(0),
             ca: std::fs::read_to_string(&c.ca)?,
@@ -334,6 +338,69 @@ impl Opener {
         *slot = Some((target.clone(), c.clone()));
         Ok(c)
     }
+    pub fn remote_read(&self, source: u32) -> bool {
+        self.reads.contains(&source)
+    }
+
+    /// Signing is read-only. Try another live owner within the same deadline.
+    pub async fn sign_read(
+        &self,
+        source: u32,
+        scope: [u8; 32],
+        key: &str,
+        trace: Uuid,
+    ) -> Result<(String, i64)> {
+        use crate::file_read::{parse_reply, Read, HEADER as READ};
+        ensure!(self.remote_read(source), "remote signing disabled");
+        let mut candidates = self.candidates();
+        let n = candidates.len();
+        ensure!(n > 0, "no File signer");
+        candidates.rotate_left(self.next.fetch_add(1, Ordering::Relaxed) % n);
+        candidates.sort_by_cached_key(|(o, _)| o.inflight.load(Ordering::Relaxed));
+        let end = tokio::time::Instant::now() + TIMEOUT;
+        let issued = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        for (index, (owner, target)) in candidates.into_iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= end {
+                break;
+            }
+            let until = if index + 1 < n {
+                now + (end - now) / 2
+            } else {
+                end
+            };
+            let wire = Read {
+                epoch: target.epoch,
+                generation: target.generation,
+                node: target.node.clone(),
+                issued,
+                source,
+                scope,
+                key: key.to_owned(),
+            }
+            .encode()?;
+            let opts = RequestOptions::new()
+                .metadata(trace_header::encode(READ, trace)?)
+                .timeout(until - now);
+            owner.inflight.fetch_add(1, Ordering::Relaxed);
+            let _permit = Admission(owner);
+            let attempt = async {
+                let c = self.connection(owner, &target).await?;
+                ensure!(self.agent.view().permits(&target), "stale File");
+                let reply = c.request_with_options(wire, opts).await?;
+                ensure!(self.agent.view().permits(&target), "expired File");
+                parse_reply(
+                    &reply,
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64,
+                )
+            };
+            if let Ok(Ok(signed)) = tokio::time::timeout_at(until, attempt).await {
+                return Ok(signed);
+            }
+        }
+        anyhow::bail!("no File signed the requested object")
+    }
+
     pub async fn create(
         &self,
         ids: SessionIds,

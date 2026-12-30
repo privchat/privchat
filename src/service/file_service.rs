@@ -648,6 +648,11 @@ impl FileService {
 
     /// Bind embedded Logic to the configured owners of its staging volume.
     pub fn configure_proxy_owner(&self, cfg: privchat_internal::file_open::Config) -> Result<()> {
+        for id in &cfg.remote_read_sources {
+            if !self.sources_by_id.get(id).is_some_and(|src| src.storage_type == "s3") {
+                return Err(ServerError::Internal(format!("invalid remote File read source {id}")));
+            }
+        }
         let opener = privchat_internal::file_open::Opener::start(cfg)
             .map_err(|e| ServerError::Internal(format!("File control configuration: {e}")))?;
         self.proxy_opener.set(opener)
@@ -1879,6 +1884,11 @@ impl FileService {
                 self.build_access_url(file_path, storage_source_id),
                 Utc::now().timestamp() + SIGNED_URL_TTL.as_secs() as i64,
             ));
+        }
+        if let Some(signer) = self.proxy_opener.get().filter(|o| o.remote_read(storage_source_id)) {
+            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+            return signer.sign_read(storage_source_id, privchat_file::download::scope(source), file_path, trace)
+                .await.map_err(|_| unavailable());
         }
         let op = self.operator_for_source(storage_source_id).await.map_err(|_| unavailable())?;
         privchat_file::download::sign_read(source, &op, file_path).await.map_err(|_| {

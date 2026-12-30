@@ -4,6 +4,21 @@ use opendal::Operator;
 
 pub const SIGNED_URL_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// Match the bucket namespace without sharing S3 credentials across services.
+pub fn scope(src: &FileStorageSourceConfig) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let fields = (
+        src.id,
+        &src.storage_type,
+        &src.endpoint,
+        &src.bucket,
+        &src.path_prefix,
+        &src.region,
+        &src.addressing_style,
+    );
+    Sha256::digest(serde_json::to_vec(&fields).expect("storage scope")).into()
+}
+
 pub fn s3_operator(src: &FileStorageSourceConfig) -> Result<Operator, UploadError> {
     if src.storage_type != "s3" {
         return Err(UploadError::Validation("expected S3 source".into()));
@@ -149,11 +164,28 @@ mod tests {
             ] {
                 let before = chrono::Utc::now().timestamp();
                 let (url, expires) = sign_read(&src, &op, key).await.unwrap();
+                let wire = privchat_internal::file_read::reply(&url, expires).unwrap();
+                assert_eq!(
+                    privchat_internal::file_read::parse_reply(&wire, before)
+                        .unwrap()
+                        .0,
+                    url
+                );
                 assert!(url.starts_with(&format!("{base}{tail}?")));
                 assert!(url.contains("X-Amz-Expires=900") && url.contains("X-Amz-Signature="));
                 assert!((before + 900..=chrono::Utc::now().timestamp() + 900).contains(&expires));
             }
         }
+    }
+
+    #[test]
+    fn scope_binds_namespace_but_not_credentials() {
+        let mut s = source("path");
+        let original = scope(&s);
+        s.secret_access_key = Some("rotated".into());
+        assert_eq!(scope(&s), original);
+        s.bucket = Some("other".into());
+        assert_ne!(scope(&s), original);
     }
 
     #[tokio::test]

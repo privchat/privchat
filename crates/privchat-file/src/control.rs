@@ -5,6 +5,7 @@ use msgtrans::{
     TcpServerConfig, TransportServer, TransportServerBuilder,
 };
 use privchat_file::chunked_upload::{chunked_root, ChunkedSession};
+use privchat_file::{config::FileStorageSourceConfig, download};
 use privchat_internal::{
     directory_agent::{private_key, View},
     file_open::{Open, HEADER, LIMIT},
@@ -30,9 +31,12 @@ pub struct Config {
     key: PathBuf,
     ca: PathBuf,
     logic_fingerprints: Vec<String>,
+    #[serde(default)]
+    read_sources: Vec<FileStorageSourceConfig>,
 }
 
 struct Handler {
+    reads: std::collections::HashMap<u32, (FileStorageSourceConfig, opendal::Operator)>,
     root: PathBuf,
     lease: View,
     node: String,
@@ -118,12 +122,44 @@ impl SessionHandler for Handler {
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, p: Packet, reply: Responder) {
-        let Ok(trace) = trace_header::decode(HEADER, p.metadata()) else {
+        use privchat_internal::file_read;
+        let selector = if p.metadata().starts_with(file_read::HEADER) {
+            file_read::HEADER
+        } else {
+            HEADER
+        };
+        let Ok(trace) = trace_header::decode(selector, p.metadata()) else {
             return;
         };
         let outcome = async {
             ensure!(self.allowed.lock().unwrap().contains(&id), "unknown peer");
             let permit = self.permits.clone().try_acquire_owned()?;
+            if selector == file_read::HEADER {
+                let cmd = file_read::Read::decode(p.payload())?;
+                let (source, op) = self
+                    .reads
+                    .get(&cmd.source)
+                    .ok_or_else(|| anyhow::anyhow!("unknown source"))?;
+                let check = || -> Result<()> {
+                    ensure!(
+                        self.lease.locally_ready() && self.lease.owns(cmd.epoch, cmd.generation),
+                        "expired File"
+                    );
+                    cmd.check(
+                        &self.node,
+                        download::scope(source),
+                        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                    )
+                };
+                check()?;
+                let (url, expires) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    download::sign_read(source, op, &cmd.key),
+                )
+                .await??;
+                check()?;
+                return file_read::reply(&url, expires);
+            }
             let cmd = Open::decode(p.payload())?;
             ensure!(cmd.node == self.node, "wrong node");
             let digest = Sha256::digest(p.payload()).into();
@@ -140,8 +176,8 @@ impl SessionHandler for Handler {
             .await?
         }
         .await;
-        tracing::debug!(traceId=%trace.simple(),accepted=outcome.is_ok(),"File open");
-        if let Ok(h) = trace_header::encode(HEADER, trace) {
+        tracing::debug!(traceId=%trace.simple(),read=selector==file_read::HEADER,accepted=outcome.is_ok(),"File control");
+        if let Ok(h) = trace_header::encode(selector, trace) {
             let _ = reply
                 .respond_with_options(
                     outcome.unwrap_or_else(|_| vec![0]),
@@ -162,6 +198,21 @@ pub async fn listener(
         cfg.bind.ip().is_loopback() && cfg.bind.port() != 0 && !cfg.logic_fingerprints.is_empty(),
         "invalid control listener"
     );
+    let mut reads = std::collections::HashMap::new();
+    for source in cfg.read_sources {
+        ensure!(
+            source
+                .endpoint
+                .as_deref()
+                .is_some_and(|s| s.trim().starts_with("https://")),
+            "remote reads require HTTPS"
+        );
+        let op = download::s3_operator(&source)?;
+        ensure!(
+            reads.insert(source.id, (source, op)).is_none(),
+            "duplicate File read source"
+        );
+    }
     let mut pins = HashSet::new();
     for fingerprint in cfg.logic_fingerprints {
         let mut pin = [0; 32];
@@ -183,6 +234,7 @@ pub async fn listener(
         )
         .max_connections(64)
         .build(Arc::new(Handler {
+            reads,
             root,
             node,
             lease,
