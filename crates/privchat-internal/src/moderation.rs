@@ -67,6 +67,30 @@ pub enum Action {
     Member { operator: i64, until: Option<i64> },
     Expire(i64),
     Group(bool),
+    Join { role: i16, inviter: Option<i64> },
+    Leave,
+    Role { role: i16, operator: Option<i64> },
+    Transfer { previous: i64 },
+}
+
+impl Action {
+    pub fn allocates_group_version(self) -> bool {
+        matches!(
+            self,
+            Self::Group(_) | Self::Join { .. } | Self::Leave | Self::Transfer { .. }
+        )
+    }
+    pub fn allows_noop(self) -> bool {
+        matches!(self, Self::Expire(_) | Self::Join { .. } | Self::Leave)
+    }
+    pub fn accepts_prior_role(self, role: Option<i16>) -> bool {
+        match self {
+            Self::Join { .. } => role.is_none(),
+            Self::Group(_) => matches!(role, Some(0 | 1)),
+            Self::Expire(_) => matches!(role, Some(0..=2)),
+            _ => matches!(role, Some(1 | 2)),
+        }
+    }
 }
 
 /// Logic supplies predecessor fields. Msg retains the original operation.
@@ -76,6 +100,6 @@ pub struct Predecessor {
     pub version: i64,
     pub pts: i64,
     pub owner: i64,
-    pub role: i16,
+    pub role: Option<i16>,
     pub group_version: Option<i64>,
 }

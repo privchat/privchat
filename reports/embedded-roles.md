@@ -932,31 +932,38 @@ bytes without NUL. Legacy keys are reconstructed from authenticated
 sender, device and unsigned local ID. A lookup failure returns service
 unavailable. The Msg cursor check still precedes any replicated refusal.
 
-## Remote mute preflight
+## Remote membership preflight
 
-For dedicated mute commands, set `PRIVCHAT_MODERATION_PLAN_DATABASE_URL`
+For membership and dedicated mute commands, set `PRIVCHAT_MODERATION_PLAN_DATABASE_URL`
 on each Logic seed running `--reads`. Point both moderation pools at the
 same authoritative application database on the writable primary. The
 optional planner pool has four connections. Its principal must be able
 to lock channel and group rows, read PTS and membership, perform the
-existing membership and group updates (including triggers), and allocate
-group versions. Keep the ordinary lookup credential read-only. Enable
+existing group, membership, participant, membership interval and
+user channel writes (including triggers), and allocate group versions.
+Keep the ordinary lookup credential read-only. Enable
 `PRIVCHAT_REMOTE_MODERATION=plan` on registered regional Msg voters
 after deploying Logic. Set it back to `1` before removing the planner.
 
 Msg holds the existing order guard and drains earlier projections. The
-request authenticates the current Msg lease and carries one of member
-mute, member unmute, expiry with expected deadline, or a dedicated
-group mute toggle. Logic plans and executes the mutation inside a
+request authenticates the current Msg lease. Supported actions include
+member mute and unmute, expiry with an expected deadline, a dedicated
+group mute toggle, direct join, leave, role change and ownership
+transfer. The planner uses the original invitation and operator fields.
+A missing inviter or operator remains reserved for the existing trusted
+internal call paths. Logic plans and executes the mutation inside a
 rollback-only transaction. Sequence values may be consumed even on
 rollback. A successful 43-byte reply supplies the timestamp, membership
-version, PTS, owner, group version and previous role. Only conditional
-expiry can return a no-op. Msg reconstructs the existing WAL command
+version, PTS, owner, group version and previous role. The signed role
+value -1 means absent and is accepted only for a join. Conditional
+expiry, duplicate join and repeated leave may return a no-op.
+Msg reconstructs the existing WAL command
 from its original intent, validates it and submits through Raft. A
 failed preflight never retries against the local pool. Projection
 still checks the predecessor before applying the change.
 
 In plan mode, the pending group mute keeps a lookup marker and queries
 Logic for the sender during projection lag. It never copies a full
-roster over the network. Other membership operations and mixed group
-settings still use embedded preflight. The projection writer is unchanged.
+roster over the network. QR joins, QR rotation, approval workflows,
+dissolution and mixed group settings still use embedded preflight.
+The projection writer is unchanged.

@@ -17,6 +17,25 @@ impl<'a> Query<'a> {
                 b.put_i64(channel);
                 b.put_i64(user);
                 match action {
+                    Action::Join { role, inviter }
+                    | Action::Role {
+                        role,
+                        operator: inviter,
+                    } => {
+                        ensure!(inviter.is_none_or(|id| id > 0), "invalid membership actor");
+                        b.put_u8(if matches!(action, Action::Join { .. }) {
+                            4
+                        } else {
+                            6
+                        });
+                        b.put_i16(role);
+                        b.put_i64(inviter.unwrap_or(0));
+                    }
+                    Action::Leave => b.put_u8(5),
+                    Action::Transfer { previous } => {
+                        b.put_u8(7);
+                        b.put_i64(previous);
+                    }
                     Action::Member { operator, until } => {
                         ensure!(until != Some(0), "zero deadline");
                         b.put_u8(1);
@@ -90,6 +109,29 @@ impl<'a> Query<'a> {
                             Action::Expire(expected)
                         }
                         3 => Action::Group(r.flag()?),
+                        tag @ (4 | 6) => {
+                            let role = i16::from_be_bytes(r.take(2)?.try_into()?);
+                            let actor = r.number()?;
+                            ensure!(matches!(role, 1 | 2) && actor >= 0, "invalid role or actor");
+                            let actor = (actor != 0).then_some(actor);
+                            if tag == 4 {
+                                Action::Join {
+                                    role,
+                                    inviter: actor,
+                                }
+                            } else {
+                                Action::Role {
+                                    role,
+                                    operator: actor,
+                                }
+                            }
+                        }
+                        5 => Action::Leave,
+                        7 => {
+                            let previous = r.number()?;
+                            ensure!(previous > 0 && previous != b, "invalid previous owner");
+                            Action::Transfer { previous }
+                        }
                         _ => bail!("invalid action"),
                     };
                     ensure!(r.0.is_empty(), "trailing action data");
@@ -117,11 +159,11 @@ pub fn encode_plan(plan: Option<Predecessor>) -> Vec<u8> {
     ] {
         data.put_i64(value);
     }
-    data.put_i16(p.role);
+    data.put_i16(p.role.unwrap_or(-1));
     data
 }
 fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
-    if reply == [2] && matches!(action, Action::Expire(_)) {
+    if reply == [2] && action.allows_noop() {
         return Ok(None);
     }
     ensure!(
@@ -137,14 +179,15 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
         r.number()?,
     );
     let role = i16::from_be_bytes(r.take(2)?.try_into()?);
+    let role = (role != -1).then_some(role);
     ensure!(
         ts > 0
             && version >= 0
             && pts >= 0
             && owner > 0
-            && (0..=2).contains(&role)
+            && action.accepts_prior_role(role)
             && group >= 0
-            && (group > 0) == matches!(action, Action::Group(_)),
+            && (group > 0) == action.allocates_group_version(),
         "invalid predecessor"
     );
     Ok(Some(Predecessor {
@@ -276,6 +319,24 @@ fn moderation_plan_rejects_truncation_wrong_shape_and_unexpected_noop() -> Resul
             until: None,
         },
         Action::Expire(10),
+        Action::Join {
+            role: 2,
+            inviter: Some(3),
+        },
+        Action::Join {
+            role: 2,
+            inviter: None,
+        },
+        Action::Leave,
+        Action::Role {
+            role: 1,
+            operator: Some(3),
+        },
+        Action::Role {
+            role: 2,
+            operator: None,
+        },
+        Action::Transfer { previous: 3 },
     ] {
         let mut b = Query::Plan(1, 2, action).encode(t)?.to_vec();
         assert!(matches!(Query::decode(&b)?.1,Query::Plan(1,2,a) if a==action));
@@ -289,20 +350,31 @@ fn moderation_plan_rejects_truncation_wrong_shape_and_unexpected_noop() -> Resul
             version: 2,
             pts: 3,
             owner: 3,
-            role: 1,
-            group_version: matches!(action, Action::Group(_)).then_some(9),
+            role: if matches!(action, Action::Join { .. }) {
+                None
+            } else {
+                Some(1)
+            },
+            group_version: action.allocates_group_version().then_some(9),
         }));
+        let mut invalid = reply.clone();
+        invalid[41..].copy_from_slice(
+            &if matches!(action, Action::Join { .. }) {
+                2i16
+            } else {
+                -1i16
+            }
+            .to_be_bytes(),
+        );
+        assert!(decode_plan(&invalid, action).is_err());
         assert_eq!(decode_plan(&reply, action)?.unwrap().owner, 3);
         for n in 0..reply.len() {
             assert!(decode_plan(&reply[..n], action).is_err());
         }
-        assert_eq!(
-            decode_plan(&[2], action).is_ok(),
-            matches!(action, Action::Expire(_))
-        );
+        assert_eq!(decode_plan(&[2], action).is_ok(), action.allows_noop());
         assert!(decode_plan(
             &reply,
-            if matches!(action, Action::Group(_)) {
+            if action.allocates_group_version() {
                 Action::Expire(4)
             } else {
                 Action::Group(true)

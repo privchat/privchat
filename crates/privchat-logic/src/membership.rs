@@ -754,6 +754,18 @@ use privchat_internal::moderation::{Action, Predecessor};
 impl Change {
     pub fn moderation_action(&self) -> Option<Action> {
         match self {
+            Self::Join { role, inviter } => Some(Action::Join {
+                role: *role,
+                inviter: *inviter,
+            }),
+            Self::Leave => Some(Action::Leave),
+            Self::Role { role, operator } => Some(Action::Role {
+                role: *role,
+                operator: *operator,
+            }),
+            Self::Transfer { previous } => Some(Action::Transfer {
+                previous: *previous,
+            }),
             Self::Moderate { operator, until } => Some(Action::Member {
                 operator: *operator,
                 until: *until,
@@ -777,6 +789,10 @@ impl Change {
     }
     fn from_action(action: Action) -> Self {
         match action {
+            Action::Join { role, inviter } => Self::Join { role, inviter },
+            Action::Leave => Self::Leave,
+            Action::Role { role, operator } => Self::Role { role, operator },
+            Action::Transfer { previous } => Self::Transfer { previous },
             Action::Member { operator, until } => Self::Moderate { operator, until },
             Action::Expire(expected) => Self::ExpireMute { expected },
             Action::Group(enabled) => Self::Policy {
@@ -805,8 +821,9 @@ impl Membership {
         p: Predecessor,
     ) -> Result<Self> {
         ensure!(
-            matches!(action, Action::Group(_)) == p.group_version.is_some(),
-            "unexpected group version"
+            action.allocates_group_version() == p.group_version.is_some()
+                && action.accepts_prior_role(p.role),
+            "invalid membership predecessor"
         );
         let command = Self {
             channel,
@@ -815,7 +832,7 @@ impl Membership {
             version: p.version,
             pts: p.pts,
             owner: p.owner,
-            prior_role: Some(p.role),
+            prior_role: p.role,
             group_version: p.group_version,
             retired: None,
             change: Change::from_action(action),
@@ -842,7 +859,7 @@ impl Membership {
                 version: m.version,
                 pts: m.pts,
                 owner: m.owner,
-                role: m.prior_role.context("missing member")?,
+                role: m.prior_role,
                 group_version: m.group_version,
             })
         })

@@ -483,6 +483,89 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         let mut tx = pool.begin().await?;
         group_command.persist(&mut tx).await?;
         tx.rollback().await?;
+        // Only the explicit replay commits. Every preflight must roll back.
+        let newcomer = g + 3;
+        sqlx::query(
+            "INSERT INTO privchat_users(user_id,username,display_name,qr_key) VALUES ($1,$2,$2,$3)",
+        )
+        .bind(newcomer)
+        .bind(format!("test{newcomer}"))
+        .bind(Uuid::new_v4().simple().to_string()[..16].to_owned())
+        .execute(&pool)
+        .await?;
+        let join = Action::Join {
+            role: 2,
+            inviter: Some(owner),
+        };
+        assert!(remote
+            .plan(
+                g,
+                newcomer,
+                Action::Join {
+                    role: 2,
+                    inviter: Some(g)
+                }
+            )
+            .await
+            .is_err());
+        let joined = remote.plan(g, newcomer, join).await?.unwrap();
+        assert_eq!(joined.role, None);
+        assert_eq!(remote.ordinary_until(g, newcomer).await?, None);
+        let mut tx = pool.begin().await?;
+        Membership::from_moderation(g, newcomer, join, joined)?
+            .persist(&mut tx)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(remote.ordinary_until(g, newcomer).await?, Some(0));
+        assert!(remote.plan(g, newcomer, join).await?.is_none());
+        assert!(remote.plan(g, owner, Action::Leave).await.is_err());
+        assert!(remote
+            .plan(
+                g,
+                newcomer,
+                Action::Role {
+                    role: 1,
+                    operator: Some(member)
+                }
+            )
+            .await
+            .is_err());
+        let promote = Action::Role {
+            role: 1,
+            operator: Some(owner),
+        };
+        let promotion = remote.plan(g, newcomer, promote).await?.unwrap();
+        assert_eq!(promotion.role, Some(2));
+        assert_eq!(remote.ordinary_until(g, newcomer).await?, Some(0));
+        let mut tx = pool.begin().await?;
+        Membership::from_moderation(g, newcomer, promote, promotion)?
+            .persist(&mut tx)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(remote.ordinary_until(g, newcomer).await?, None);
+        let leave = remote.plan(g, newcomer, Action::Leave).await?.unwrap();
+        assert_eq!(leave.role, Some(1));
+        let mut tx = pool.begin().await?;
+        Membership::from_moderation(g, newcomer, Action::Leave, leave)?
+            .persist(&mut tx)
+            .await?;
+        tx.commit().await?;
+        assert!(remote.plan(g, newcomer, Action::Leave).await?.is_none());
+        let closed:bool=sqlx::query_scalar("SELECT left_pts IS NOT NULL FROM privchat_channel_membership_interval WHERE channel_id=$1 AND user_id=$2").bind(g).bind(newcomer).fetch_one(&pool).await?;
+        assert!(closed);
+        let transfer = Action::Transfer { previous: owner };
+        let successor = remote.plan(g, member, transfer).await?.unwrap();
+        assert_eq!(successor.owner, owner);
+        let mut tx = pool.begin().await?;
+        Membership::from_moderation(g, member, transfer, successor)?
+            .persist(&mut tx)
+            .await?;
+        tx.commit().await?;
+        assert_eq!(remote.ordinary_until(g, owner).await?, Some(0));
+        assert!(remote.plan(g, member, Action::Leave).await.is_err());
+        assert!(remote.plan(g, member, transfer).await.is_err());
+        assert!(remote.plan(g, owner, Action::Group(true)).await.is_err());
+        assert!(remote.plan(g, member, Action::Group(true)).await?.is_some());
         let device = Uuid::new_v4().to_string();
         let key = format!("client:11:{device}:7");
         sqlx::query(
