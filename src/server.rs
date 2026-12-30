@@ -364,6 +364,8 @@ impl ChatServer {
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
             anyhow::ensure!(self.channel_repository.direct_view.set(view.clone()).is_ok(),
                 "duplicate standalone Direct writer");
+            anyhow::ensure!(self.friend_service.writer.0.set((view.clone(), false)).is_ok(),
+                "duplicate standalone relationship writer");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -411,6 +413,7 @@ impl ChatServer {
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.login_log_repository.planner.set(view.clone()).is_ok(), "duplicate login planner configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
+            assert!(self.friend_service.writer.0.set((view.clone(), true)).is_ok(), "duplicate relationship planner");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
         self.msg_directory = directory;
@@ -755,10 +758,9 @@ impl ChatServer {
         let friend_service = Arc::new(crate::service::FriendService::new(pool.clone()));
 
         // 创建黑名单服务
-        let blacklist_service = Arc::new(crate::service::BlacklistService::new(
-            pool.clone(),
-            cache_manager.clone(),
-        ));
+        let mut blacklist_service = crate::service::BlacklistService::new(pool.clone(), cache_manager.clone());
+        blacklist_service.writer = friend_service.writer.clone();
+        let blacklist_service = Arc::new(blacklist_service);
         info!("✅ 黑名单服务初始化完成");
 
         // 创建二维码服务

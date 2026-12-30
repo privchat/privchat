@@ -74,8 +74,11 @@ fn source_to_strings(source: &Option<FriendRequestSource>) -> (Option<String>, O
     }
 }
 
-/// 好友服务（基于内存存储）
+use privchat_logic::relationship::command::{Action, Outcome};
+
+/// 好友服务
 pub struct FriendService {
+    pub(crate) writer: crate::regional::relationship::Writer,
     /// 数据库连接池
     pool: Arc<PgPool>,
 }
@@ -83,7 +86,7 @@ pub struct FriendService {
 impl FriendService {
     /// 创建新的好友服务
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self { pool, writer: Default::default() }
     }
 
     /// 发送好友请求
@@ -116,48 +119,13 @@ impl FriendService {
             ));
         }
 
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, from_user_id, to_user_id).await?;
-        // The grant and the initial lookup can predate a concurrent block.
-        if pair.blocked().await? {
-            return Err(ServerError::Forbidden("friend request blocked".to_string()));
+        let (source, source_id) = source_to_strings(&source);
+        let action = Action::Apply { message, source, source_id };
+        match self.writer.change(&self.pool, from_user_id, to_user_id, action).await? {
+            Outcome::Applied(now) => Ok(now as u64),
+            Outcome::AlreadyFriends => Err(ServerError::Duplicate("Already friends".into())),
+            _ => Err(ServerError::Database("invalid application outcome".into())),
         }
-        if pair.friends().await? {
-            return Err(ServerError::Duplicate("Already friends".to_string()));
-        }
-
-        let (source_str, source_id_str) = source_to_strings(&source);
-        let now = chrono::Utc::now().timestamp_millis();
-
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_friendships (
-                user_id, friend_id, status, source, source_id, request_message, created_at, updated_at
-            )
-            VALUES ($1, $2, 0, $3, $4, $5, $6, $6)
-            ON CONFLICT (user_id, friend_id) DO UPDATE SET
-                status = CASE
-                    WHEN privchat_friendships.status = 1 THEN 1
-                    ELSE 0
-                END,
-                source = EXCLUDED.source,
-                source_id = EXCLUDED.source_id,
-                request_message = EXCLUDED.request_message,
-                updated_at = EXCLUDED.updated_at
-            "#
-        )
-        .bind(from_user_id as i64)
-        .bind(to_user_id as i64)
-        .bind(source_str)
-        .bind(source_id_str)
-        .bind(message)
-        .bind(now)
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to save friend request: {}", e)))?;
-
-        pair.commit().await?;
-        info!("✅ 好友请求已发送: {} -> {}", from_user_id, to_user_id);
-        Ok(now as u64)
     }
 
     /// 接受好友请求
@@ -182,27 +150,7 @@ impl FriendService {
     pub async fn reject_friend_request(&self, user_id: u64, from_user_id: u64) -> Result<bool> {
         info!("🛑 用户 {} 拒绝来自 {} 的好友申请", user_id, from_user_id);
 
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, from_user_id).await?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let affected = sqlx::query(
-            r#"
-            UPDATE privchat_friendships
-            SET status = 3, updated_at = $3
-            WHERE user_id = $1
-              AND friend_id = $2
-              AND status = 0
-            "#,
-        )
-        .bind(from_user_id as i64)
-        .bind(user_id as i64)
-        .bind(now)
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to reject friend request: {}", e)))?
-        .rows_affected();
-
-        pair.commit().await?;
-        Ok(affected > 0)
+        self.writer.changed(&self.pool, user_id, from_user_id, Action::Reject).await
     }
 
     /// 撤回好友申请——requester 自己把 pending(0) row 改成 Recalled(4)。
@@ -219,27 +167,7 @@ impl FriendService {
             requester_id, target_user_id
         );
 
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, requester_id, target_user_id).await?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let affected = sqlx::query(
-            r#"
-            UPDATE privchat_friendships
-            SET status = 4, updated_at = $3
-            WHERE user_id = $1
-              AND friend_id = $2
-              AND status = 0
-            "#,
-        )
-        .bind(requester_id as i64)
-        .bind(target_user_id as i64)
-        .bind(now)
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to recall friend request: {}", e)))?
-        .rows_affected();
-
-        pair.commit().await?;
-        Ok(affected > 0)
+        self.writer.changed(&self.pool, requester_id, target_user_id, Action::Recall).await
     }
 
     /// 检查接受好友申请的状态
@@ -280,91 +208,11 @@ impl FriendService {
     ) -> Result<AcceptFriendRequestResult> {
         info!("✅ 用户 {} 接受来自 {} 的好友请求", user_id, from_user_id);
 
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, from_user_id).await?;
-        if pair.friends().await? {
-            info!("ℹ️ 用户 {} 与 {} 已是好友", user_id, from_user_id);
-            return Ok(AcceptFriendRequestResult::AlreadyFriends);
-        }
-
-        let pending_row = sqlx::query_as::<_, (Option<String>, Option<String>)>(
-            r#"
-            SELECT source, source_id
-            FROM privchat_friendships
-            WHERE user_id = $1
-              AND friend_id = $2
-              AND status = 0
-            FOR UPDATE
-            "#,
-        )
-        .bind(from_user_id as i64)
-        .bind(user_id as i64)
-        .fetch_optional(pair.tx.as_mut())
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to query pending request: {}", e)))?;
-
-        if let Some((source_str, source_id_str)) = pending_row {
-            let now = chrono::Utc::now().timestamp_millis();
-
-            sqlx::query(
-                r#"
-                UPDATE privchat_friendships
-                SET status = 1, updated_at = $3
-                WHERE user_id = $1
-                  AND friend_id = $2
-                  AND status = 0
-                "#,
-            )
-            .bind(from_user_id as i64)
-            .bind(user_id as i64)
-            .bind(now)
-            .execute(pair.tx.as_mut())
-            .await
-            .map_err(|e| {
-                ServerError::Database(format!("Failed to update request status: {}", e))
-            })?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO privchat_friendships (
-                    user_id, friend_id, status, source, source_id, request_message, created_at, updated_at
-                )
-                VALUES ($1, $2, 1, $3, $4, NULL, $5, $5)
-                ON CONFLICT (user_id, friend_id) DO UPDATE SET
-                    status = 1,
-                    source = EXCLUDED.source,
-                    source_id = EXCLUDED.source_id,
-                    updated_at = EXCLUDED.updated_at
-                "#
-            )
-            .bind(user_id as i64)
-            .bind(from_user_id as i64)
-            .bind(source_str.clone())
-            .bind(source_id_str.clone())
-            .bind(now)
-            .execute(pair.tx.as_mut())
-            .await
-            .map_err(|e| ServerError::Database(format!("Failed to upsert reciprocal friendship: {}", e)))?;
-
-            pair.commit().await?;
-
-            let source = source_from_strings(source_str, source_id_str);
-            info!("✅ 好友关系已建立: {} <-> {}", user_id, from_user_id);
-            Ok(AcceptFriendRequestResult::Accepted(source))
-        } else {
-            // 兜底二次检查，避免并发下把“已是好友”误判为过期
-            if pair.friends().await? {
-                info!(
-                    "ℹ️ 用户 {} 与 {} 已是好友（并发兜底）",
-                    user_id, from_user_id
-                );
-                Ok(AcceptFriendRequestResult::AlreadyFriends)
-            } else {
-                warn!(
-                    "⚠️ 未找到待处理的好友请求（已过期或已处理）: {} -> {}",
-                    from_user_id, user_id
-                );
-                Err(ServerError::NotFound("Friend request expired".to_string()))
-            }
+        match self.writer.change(&self.pool, user_id, from_user_id, Action::Accept).await? {
+            Outcome::Accepted(source, id) => Ok(AcceptFriendRequestResult::Accepted(source_from_strings(source, id))),
+            Outcome::AlreadyFriends => Ok(AcceptFriendRequestResult::AlreadyFriends),
+            Outcome::Expired => Err(ServerError::NotFound("Friend request expired".into())),
+            _ => Err(ServerError::Database("invalid acceptance outcome".into())),
         }
     }
 
@@ -393,28 +241,7 @@ impl FriendService {
     pub async fn remove_friend(&self, user_id: u64, friend_id: u64) -> Result<()> {
         info!("🗑️ 用户 {} 删除好友 {}", user_id, friend_id);
 
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, friend_id).await?;
-        crate::service::assistant_direct::guard_relationship_removal(&mut pair.tx, user_id, friend_id).await?;
-
-        sqlx::query(
-            r#"
-            UPDATE privchat_friendships
-            SET status = 2,
-                updated_at = $3
-            WHERE (user_id = $1 AND friend_id = $2)
-               OR (user_id = $2 AND friend_id = $1)
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(friend_id as i64)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to remove friendship: {}", e)))?;
-
-        pair.commit().await?;
-
-        info!("✅ 好友关系已删除: {} <-> {}", user_id, friend_id);
+        self.writer.changed(&self.pool, user_id, friend_id, Action::Remove).await?;
         Ok(())
     }
 
@@ -513,39 +340,7 @@ impl FriendService {
         alias: Option<String>,
     ) -> Result<bool> {
         // 先检查好友关系
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, friend_id).await?;
-        let is_friend = pair.friends().await?;
-        if !is_friend {
-            return Err(ServerError::Validation(
-                "不是好友关系，无法设置备注".to_string(),
-            ));
-        }
-
-        let alias_val = alias.filter(|a| !a.trim().is_empty());
-
-        sqlx::query(
-            r#"
-            UPDATE privchat_friendships
-            SET alias = $3, updated_at = now_millis()
-            WHERE user_id = $1 AND friend_id = $2
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(friend_id as i64)
-        .bind(&alias_val)
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to set alias: {}", e)))?;
-
-        pair.commit().await?;
-        tracing::info!(
-            "✅ 设置好友备注: user_id={}, friend_id={}, alias={:?}",
-            user_id,
-            friend_id,
-            alias_val
-        );
-
-        Ok(true)
+        self.writer.changed(&self.pool, user_id, friend_id, Action::Alias(alias)).await
     }
 
     /// 获取待处理的好友申请列表（接收到的）

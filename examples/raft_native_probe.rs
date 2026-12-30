@@ -167,6 +167,13 @@ async fn main() -> Result<()> {
             let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
             let reply: RpcResponse = decode_message(&raw)?;
             ensure!(reply.code != 0, "search bypassed revoked friendship read");
+            let rpc = RpcRequest {
+                route: routes::blacklist::ADD.into(),
+                body: serde_json::to_vec(&serde_json::json!({"user_id":account.user_id,"blocked_user_id":target_user_id}))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(reply.code != 0 && reply.code != 10100, "invalid block denial {} after revoking Logic write",reply.code);
             println!("denied {} {}", account.user_id, channel);
             return Ok(());
         }
@@ -313,6 +320,12 @@ async fn main() -> Result<()> {
                 );
                 since = next;
             }
+        }
+        for route in [routes::blacklist::ADD, routes::blacklist::REMOVE] {
+            ensure!(
+                call(route, serde_json::json!({"user_id":account.user_id,"blocked_user_id":target_user_id})).await? == true,
+                "{route} refused"
+            );
         }
         println!("preferences {} {}", account.user_id, channel);
         return Ok(());

@@ -242,6 +242,15 @@ impl ModerationService {
         }
         let ready: bool = sqlx::query_scalar(
             "SELECT has_sequence_privilege('privchat_channel_entity_sync_version_seq','USAGE')
+                AND has_sequence_privilege('privchat_friend_sync_version_seq','USAGE')
+                AND (SELECT bool_and(has_column_privilege('privchat_friendships',col,'INSERT'))
+                    FROM unnest(ARRAY['user_id','friend_id','status','source','source_id','request_message','created_at','updated_at']) col)
+                AND (SELECT bool_and(has_column_privilege('privchat_friendships',col,'UPDATE'))
+                    FROM unnest(ARRAY['status','source','source_id','request_message','updated_at','alias']) col)
+                AND (SELECT bool_and(has_column_privilege('privchat_blacklist',col,'INSERT'))
+                    FROM unnest(ARRAY['user_id','blocked_user_id','reason','created_at']) col)
+                AND has_column_privilege('privchat_blacklist','reason','UPDATE')
+                AND has_table_privilege('privchat_blacklist','DELETE')
                 AND has_sequence_privilege('privchat_channels_channel_id_seq','USAGE')
                 AND (SELECT bool_and(has_column_privilege('privchat_channels',col,'INSERT'))
                     FROM unnest(ARRAY['channel_id','channel_type','direct_user1_id','direct_user2_id',
@@ -289,7 +298,7 @@ impl ModerationService {
     async fn check_profile_reads(pool: &sqlx::PgPool) -> Result<()> {
         for sql in [
             "SELECT user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings FROM privchat_users LIMIT 0",
-            "SELECT user_id,blocked_user_id FROM privchat_blacklist LIMIT 0",
+            "SELECT user_id,blocked_user_id,reason FROM privchat_blacklist LIMIT 0",
             "SELECT key,value FROM privchat_platform_settings LIMIT 0",
             "SELECT user_id,bot_user_id,status FROM privchat_bot_follow LIMIT 0",
             "SELECT user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version FROM privchat_friendships LIMIT 0",
@@ -429,6 +438,14 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("standalone channel writes disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::Preference(channel, user, op)).await?
+            }
+            Query::Relationship(data, true) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("relationship planner disabled"))?;
+                crate::relationship::command::plan(pool, data).await?
+            }
+            Query::Relationship(data, false) => {
+                let pool = self.channels.as_ref().ok_or_else(|| anyhow::anyhow!("relationship writes disabled"))?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::Relationship(data)).await?
             }
             Query::AccountSearch(viewer, query) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())

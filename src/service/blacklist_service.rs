@@ -43,6 +43,7 @@ pub struct BlacklistEntry {
 /// 拉黑是「对方不能再发消息给我」这类用户明确预期长期生效的设置，
 /// 掉一次就是「我明明拉黑了他，他还能发」。
 pub struct BlacklistService {
+    pub(crate) writer: crate::regional::relationship::Writer,
     pool: Arc<sqlx::PgPool>,
     cache_manager: Arc<CacheManager>,
 }
@@ -53,6 +54,7 @@ impl BlacklistService {
         Self {
             pool,
             cache_manager,
+            writer: Default::default(),
         }
     }
 
@@ -78,22 +80,8 @@ impl BlacklistService {
             ));
         }
 
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, blocked_user_id).await?;
-        crate::service::assistant_direct::guard_relationship_removal(&mut pair.tx, user_id, blocked_user_id).await?;
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_blacklist (user_id, blocked_user_id, reason, created_at)
-            VALUES ($1, $2, $3, now_millis())
-            ON CONFLICT (user_id, blocked_user_id) DO UPDATE SET reason = EXCLUDED.reason
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(blocked_user_id as i64)
-        .bind(reason.as_deref())
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| crate::error::ServerError::Database(format!("写入黑名单失败: {e}")))?;
-        pair.commit().await?;
+        self.writer.changed(&self.pool, user_id, blocked_user_id,
+            privchat_logic::relationship::command::Action::Block(reason.clone())).await?;
 
         info!("✅ 用户 {} 已将 {} 加入黑名单", user_id, blocked_user_id);
         Ok(BlacklistEntry {
@@ -113,17 +101,8 @@ impl BlacklistService {
     /// # Returns
     /// 是否成功移除
     pub async fn remove_from_blacklist(&self, user_id: u64, blocked_user_id: u64) -> Result<bool> {
-        let mut pair = crate::regional::relationship::PairWrite::begin(&self.pool, user_id, blocked_user_id).await?;
-        let result = sqlx::query(
-            "DELETE FROM privchat_blacklist WHERE user_id = $1 AND blocked_user_id = $2",
-        )
-        .bind(user_id as i64)
-        .bind(blocked_user_id as i64)
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| crate::error::ServerError::Database(format!("移除黑名单失败: {e}")))?;
-        pair.commit().await?;
-        Ok(result.rows_affected() > 0)
+        self.writer.changed(&self.pool, user_id, blocked_user_id,
+            privchat_logic::relationship::command::Action::Unblock).await
     }
 
     /// 检查用户是否在黑名单中

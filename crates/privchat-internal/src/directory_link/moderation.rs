@@ -52,6 +52,7 @@ pub enum Query<'a> {
     LoginHistory(&'a [u8]),
     LoginClaim,
     SystemSender(&'a [u8]),
+    Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
     Approval(&'a [u8]),
@@ -138,6 +139,11 @@ impl<'a> Query<'a> {
                     b.put_i64(v);
                 }
                 b.put_u8(q.limit);
+            }
+            Self::Relationship(data, plan) => {
+                ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid relationship command");
+                b.put_u8(if plan { 39 } else { 40 });
+                b.put_slice(data);
             }
             Self::AccountSearch(viewer, query) => {
                 b.put_u8(38);
@@ -333,6 +339,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if matches!(kind, 39 | 40) {
+            ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
+            return Ok((token, Self::Relationship(r.0, kind == 39)));
+        }
         if kind == 19 {
             ensure!(
                 (4..=300).contains(&r.0.len()),
@@ -752,6 +762,9 @@ impl Remote<'_> {
             .moderation_call(Query::Detail(q), self.trace)
             .await
     }
+    pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
+    }
     pub async fn account_search(&self, viewer: i64, query: &str) -> Result<Bytes> {
         self.view.moderation_call(Query::AccountSearch(viewer, query), self.trace).await
     }
@@ -1126,6 +1139,11 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     recipients.push(0);
     assert!(Query::decode(&recipients).is_err());
     assert!(Query::AdminRecipients(0).encode(t).is_err());
+    for plan in [false, true] {
+        let wire = Query::Relationship(b"pair", plan).encode(t)?;
+        assert!(matches!(Query::decode(&wire)?.1, Query::Relationship(b"pair", mode) if mode == plan));
+        assert!(Query::Relationship(&[], plan).encode(t).is_err());
+    }
     let search = Query::AccountSearch(1, "Alice").encode(t)?;
     assert!(matches!(Query::decode(&search)?.1, Query::AccountSearch(1, "Alice")));
     for invalid in ["", " bad", "bad\0", &"a".repeat(1025)] {

@@ -5,6 +5,75 @@ pub use privchat_logic::relationship::Relationship;
 use privchat_logic::relationship::{self as storage, Pending};
 use sqlx::PgPool;
 
+use privchat_internal::directory_agent::View;
+use storage::command::{self, Action, Command, Outcome};
+
+#[derive(Default, Clone)]
+pub(crate) struct Writer(pub(crate) std::sync::Arc<std::sync::OnceLock<(View, bool)>>);
+
+impl Writer {
+    pub(crate) async fn change(
+        &self,
+        pool: &PgPool,
+        actor: u64,
+        peer: u64,
+        action: Action,
+    ) -> ServiceResult<Outcome> {
+        let q = Command::new(actor, peer, action).map_err(failure)?;
+        let guard = order().await.map_err(failure)?;
+        let plan = guard.is_some();
+        let (result, image) = if let Some((view, expected)) = self.0.get() {
+            if *expected != plan {
+                return Err(failure("relationship authority mode changed"));
+            }
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            let grant = view.projection_grant().map_err(failure)?;
+            let reply = command::remote(&link, &q, plan).await.map_err(failure)?;
+            if !view.locally_ready() || view.projection_grant().ok() != Some(grant) {
+                return Err(failure("relationship lease changed"));
+            }
+            reply
+        } else {
+            command::execute(pool, &q, plan).await.map_err(failure)?
+        };
+        if let Some(change) = image {
+            Image::Relationship(Box::new(change))
+                .submit_projected()
+                .await
+                .map_err(failure)?;
+        }
+        drop(guard);
+        match result {
+            Outcome::Permanent => Err(crate::error::ServerError::Authorization(
+                "私人助理与主人的好友关系不可删除或拉黑".into(),
+            )),
+            Outcome::Blocked => Err(crate::error::ServerError::Forbidden(
+                "friend request blocked".into(),
+            )),
+            value => Ok(value),
+        }
+    }
+
+    pub(crate) async fn changed(
+        &self,
+        pool: &PgPool,
+        actor: u64,
+        peer: u64,
+        action: Action,
+    ) -> ServiceResult<bool> {
+        match self.change(pool, actor, peer, action).await? {
+            Outcome::Changed(changed) => Ok(changed),
+            Outcome::NotFriends => Err(crate::error::ServerError::Validation(
+                "不是好友关系，无法设置备注".into(),
+            )),
+            _ => Err(failure("invalid relationship outcome")),
+        }
+    }
+}
+
 pub(crate) struct PairWrite {
     pub(crate) tx: Transaction<'static, Postgres>,
     pair: [i64; 2],
@@ -33,8 +102,13 @@ impl PairWrite {
                     .map_err(failure)?,
             )
         } else {
-            tokio::time::timeout(std::time::Duration::from_secs(3), storage::lock_pair(&mut tx, pair))
-                .await.map_err(failure)?.map_err(failure)?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                storage::lock_pair(&mut tx, pair),
+            )
+            .await
+            .map_err(failure)?
+            .map_err(failure)?;
             None
         };
         Ok(Self {
@@ -43,14 +117,6 @@ impl PairWrite {
             pending,
             _order: guard,
         })
-    }
-    pub(crate) async fn blocked(&mut self) -> ServiceResult<bool> {
-        storage::blocked(&mut self.tx, self.pair).await.map_err(failure)
-    }
-    pub(crate) async fn friends(&mut self) -> ServiceResult<bool> {
-        storage::friends(&mut self.tx, self.pair)
-            .await
-            .map_err(failure)
     }
     pub(crate) async fn commit(self) -> ServiceResult<()> {
         self.finish(None).await

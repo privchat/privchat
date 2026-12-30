@@ -1,6 +1,7 @@
 //! A pair is the atomic unit for reciprocal friendships and directional blocks.
 //! Execute existing business SQL speculatively, freezing trigger-generated versions.
 mod assistant;
+pub mod command;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};

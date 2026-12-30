@@ -7,19 +7,8 @@ pub use privchat_logic::relationship::SOURCE;
 pub async fn guard_relationship_removal(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, a: u64, b: u64,
 ) -> Result<(), ServerError> {
-    let db = |e| ServerError::Database(format!("assistant relationship guard: {e}"));
-    let assistants: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM privchat_users WHERE user_id IN ($1,$2) AND user_type=3 ORDER BY user_id")
-        .bind(a as i64).bind(b as i64).fetch_all(&mut **tx).await.map_err(db)?;
-    for assistant in assistants {
-        sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(assistant)
-            .execute(&mut **tx).await.map_err(db)?;
-    }
-    // Ownership survives account disablement; do not use the active-only owner_channel lookup.
-    let permanent: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM privchat_channels WHERE channel_type=0 AND create_source=$3
-         AND ((direct_user1_id=$1 AND direct_user2_id=$2) OR (direct_user1_id=$2 AND direct_user2_id=$1)))")
-        .bind(a as i64).bind(b as i64).bind(SOURCE).fetch_one(&mut **tx).await.map_err(db)?;
+    let permanent = privchat_logic::relationship::command::permanent(tx,a as i64,b as i64)
+        .await.map_err(|e| ServerError::Database(format!("assistant relationship guard: {e}")))?;
     if permanent {
         return Err(ServerError::Authorization("私人助理与主人的好友关系不可删除或拉黑".into()));
     }

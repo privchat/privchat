@@ -3054,3 +3054,21 @@ download checkpoint, three File publication counts, both Logic writers
 and synchronous standby evidence. The prior 6e32ef5 release smoke stopped
 at the outdated checkpoint parser. Its original log passed the corrected
 status and service checks, but no 24-hour qualification is inferred.
+
+### Relationship writes through Logic
+
+The isolated phase3-20261231064117 development build exercised eight
+friendship and blacklist operations against PostgreSQL. The database
+test checked rollback before submission and replay after projection.
+With remote channel writes enabled, the two-Gate, one-Msg, one-Logic,
+two-File fixture passed ten SDK phases. The probe checked block and
+unblock SQL on the Logic writer and rejected a block after revoking
+the writer's INSERT privilege. The two-group fixture checked both
+operations on the Logic planner connection, then exercised replacement
+and PostgreSQL promotion. Lost-ACK retry produced one commit, reads
+reconciled in 16.972 seconds and voters agreed through [52, 17].
+
+These checks cover selected paths with a frozen Gate and SDK. The
+remaining six commands have database replay coverage here, without
+individual end-to-end failover evidence. This run does not establish
+24-hour stability or complete migration of Msg database access.

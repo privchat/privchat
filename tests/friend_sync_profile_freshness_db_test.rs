@@ -331,3 +331,58 @@ async fn application_serializes_with_reverse_block_and_rechecks_after_wait() {
     service.send_friend_request(hi as u64,lo as u64,None).await.unwrap();
     cleanup(&pool,&[lo,hi]).await;
 }
+
+#[tokio::test]
+async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
+    use privchat_logic::relationship::{
+        command::{execute, Action::*, Command, Outcome},
+        State,
+    };
+    let Some(pool) = open_test_pool().await else {
+        anyhow::ensure!(std::env::var_os("PRIVCHAT_TEST_DATABASE_URL").is_none(), "test database unavailable");
+        return Ok(());
+    };
+    let (a, b) = (990191, 990192);
+    let pair = [a, b];
+    cleanup(&pool, &pair).await;
+    ensure_user(&pool, a, "relplan_a", "Plan A").await;
+    ensure_user(&pool, b, "relplan_b", "Plan B").await;
+    let apply = Apply {
+        message: Some("hello".into()),
+        source: Some("search".into()),
+        source_id: None,
+    };
+    for (actor, peer, action) in [
+        (a, b, apply.clone()),
+        (a, b, Recall),
+        (a, b, apply.clone()),
+        (b, a, Reject),
+        (a, b, apply.clone()),
+        (b, a, Accept),
+        (a, b, Alias(Some("peer".into()))),
+        (b, a, Remove),
+        (b, a, Block(Some("test".into()))),
+        (b, a, Unblock),
+    ] {
+        let q = Command::new(actor as u64, peer as u64, action)?;
+        let mut tx = pool.begin().await?;
+        let before = State::load(&mut tx, pair).await?;
+        tx.rollback().await?;
+        let (_, image) = execute(&pool, &q, true).await?;
+        let image = image.expect("expected a transition");
+        let mut tx = pool.begin().await?;
+        assert_eq!(State::load(&mut tx, pair).await?, before);
+        image.persist(&mut tx).await?;
+        let after = State::load(&mut tx, pair).await?;
+        assert_ne!(after, before);
+        tx.commit().await?;
+        let mut tx = pool.begin().await?;
+        image.persist(&mut tx).await?;
+        assert_eq!(State::load(&mut tx, pair).await?, after);
+        tx.commit().await?;
+    }
+    let q = Command::new(a as u64, b as u64, apply)?;
+    assert!(matches!(execute(&pool, &q, false).await?, (Outcome::Applied(_), None)));
+    cleanup(&pool, &pair).await;
+    Ok(())
+}

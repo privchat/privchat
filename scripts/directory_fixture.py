@@ -319,6 +319,10 @@ def verify_channel_sync_session(log, offset):
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* friendship page \*/", queries)
         profiles = re.findall(
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)
+    for operation in (rb"INSERT /\* relationship block \*/", rb"DELETE /\* relationship unblock \*/"):
+        writers = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: " + operation, queries)
+        if set(writers) != {b"logic-planner"}:
+            raise ValueError("unexpected relationship SQL writer or missing operation")
     if len(searches) < 2 or set(searches) != {b"logic-planner"}:
         raise ValueError("missing account search planner reads")
     if len(details) < 2 or set(details) != {b"logic-planner"}:

@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    Relationship(&'a [u8]),
     Login(&'a [u8]),
     Preference(i64, i64, u8),
     OpenDirect(i64, i64, Option<&'a str>, Option<&'a str>),
@@ -65,6 +66,7 @@ pub(super) async fn commit_command(
         "standalone writes disabled on Raft database"
     );
     let reply = match command {
+        Command::Relationship(data) => crate::relationship::command::standalone(&mut tx, data).await?,
         Command::Login(data) => planning::write(&mut tx, data).await?,
         Command::OpenDirect(left, right, source, source_id) => {
             let (row, created) =

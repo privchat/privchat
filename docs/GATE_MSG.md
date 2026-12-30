@@ -31,10 +31,15 @@
 
 详情和搜索在各自的 PostgreSQL 语句内读取双向黑名单和非好友消息权限，仅返回能力判断。好友申请携带查看凭证时仍须检查当前黑名单，查询失败时拒绝写入。单 Msg 的好友和拉黑操作对排序后的用户对持有事务级锁，等待锁最多三秒。Raft 模式沿用区域写入顺序。两种模式都在创建申请的事务内重新检查黑名单。升级需补齐下面的字段授权并同步更新 Msg 和 Logic。
 
+好友申请、通过、拒绝、撤回、备注、删除和黑名单增删共用 Logic 的双人关系命令。远程单 Msg 通过内部操作 40 使用当前写入租约直接提交事务。区域 Raft 通过操作 39 请求 Logic 生成变更，预演事务回滚后由 Msg 校验命令、模式、关系方向和状态，再提交 Raft 并等待投影。相同状态的重复投影不再递增版本。远程写入失败禁止回退到 Msg 直写。内嵌单 Msg 的双人锁等待上限为三秒，远程写入和区域预演使用 200 毫秒锁等待预算。
+
 ```sql
 GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
 GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
-GRANT SELECT(user_id,blocked_user_id) ON privchat_blacklist TO channel_writer;
+GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
+GRANT INSERT(user_id,friend_id,status,source,source_id,request_message,created_at,updated_at), UPDATE(status,source,source_id,request_message,updated_at,alias) ON privchat_friendships TO channel_writer;
+GRANT INSERT(user_id,blocked_user_id,reason,created_at), UPDATE(reason), DELETE ON privchat_blacklist TO channel_writer;
+GRANT SELECT(user_id,blocked_user_id,reason) ON privchat_blacklist TO channel_writer;
 GRANT SELECT(user_id,bot_user_id,status) ON privchat_bot_follow TO channel_writer;
 GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
 GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
