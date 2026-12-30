@@ -652,11 +652,11 @@ with ExitStack() as stack:
                            FOR EACH ROW EXECUTE FUNCTION record_direct();
                        CREATE TRIGGER view_created AFTER INSERT ON privchat_user_channels
                            FOR EACH ROW EXECUTE FUNCTION record_direct();
-                       CREATE TABLE preference_changes(actor text,uid bigint,channel bigint);
+                       CREATE TABLE preference_changes(actor text,uid bigint,channel bigint,was_hidden boolean,hidden boolean,version bigint);
                        GRANT INSERT ON preference_changes TO channel_writer;
                        CREATE FUNCTION record_preference() RETURNS trigger LANGUAGE plpgsql AS $$
                        BEGIN
-                           INSERT INTO preference_changes VALUES(current_user,NEW.user_id,NEW.channel_id);
+                           INSERT INTO preference_changes VALUES(current_user,NEW.user_id,NEW.channel_id,OLD.is_hidden,NEW.is_hidden,NEW.sync_version);
                            RETURN NEW;
                        END $$;
                        CREATE TRIGGER record_preference AFTER UPDATE OF is_muted,is_hidden,is_pinned
@@ -2290,9 +2290,9 @@ with ExitStack() as stack:
         verify_direct_lookup(db, admin, sql, tmp/"postgres.log", revoke=True)
         verify_system_senders(db, admin, sql, tmp/"postgres.log", stall=True, revoke=True)
         print("PASS standalone Logic admin column grants and revocation", flush=True)
-        def channel_probe(denied):
+        def channel_probe(denied, restore=False):
             command = [binary/"examples/raft_native_probe", str(targets[0]), pin, str(subject)]
-            command.append("expect-denied" if denied else "check-index")
+            command.append("expect-restore-denied" if restore else "expect-denied" if denied else "check-index")
             out = subprocess.check_output(command, env=env, cwd=tmp, timeout=35, text=True)
             match = re.fullmatch(("denied" if denied else "preferences") + r" ([1-9][0-9]*) ([1-9][0-9]*)", out.strip())
             if not match:
@@ -2300,18 +2300,35 @@ with ExitStack() as stack:
             uid, channel = map(int, match.groups())
             row = sql(f"""SELECT is_pinned,is_muted,is_hidden FROM privchat_user_channels
                 WHERE user_id={uid} AND channel_id={channel}""")
-            assert row == ("f|f|f" if denied else "t|t|t")
+            assert row == ("f|f|t" if restore else "f|f|f" if denied else "t|t|t")
             assert sql(f"""SELECT count(*),count(DISTINCT transaction_id),
                 count(*) FILTER (WHERE relation='privchat_channels'),
                 count(*) FILTER (WHERE relation='privchat_channel_participants'),
                 count(*) FILTER (WHERE relation='privchat_user_channels'),
                 bool_and(actor='channel_writer') FROM direct_changes WHERE channel={channel}""") == "5|1|1|2|2|t"
-            changes = sql(f"""SELECT actor FROM preference_changes
-                WHERE uid={uid} AND channel={channel}""").splitlines()
-            assert changes == ([] if denied else ["channel_writer"] * 3)
+            changes = sql(f"""SELECT actor,was_hidden,hidden FROM preference_changes
+                WHERE uid={uid} AND channel={channel} ORDER BY version""").splitlines()
+            assert changes == ([] if denied else ["channel_writer|" + flags for flags in
+                ("t|f", "f|f", "f|f", "f|t", "t|f", "f|t")])
+            peer = sql(f"""SELECT is_hidden FROM privchat_user_channels
+                WHERE user_id={subject} AND channel_id={channel}""")
+            assert peer == ("f" if denied and not restore else "t")
 
+        # Seed persisted flags unknown to Msg, as after a cold restart.
+        sql("""CREATE FUNCTION seed_hidden() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN NEW.is_hidden := true; RETURN NEW; END $$;
+               CREATE TRIGGER cold_visibility BEFORE INSERT ON privchat_user_channels
+               FOR EACH ROW WHEN (current_user = 'channel_writer') EXECUTE FUNCTION seed_hidden()""")
         offset = (tmp/"postgres.log").stat().st_size
-        channel_probe(False)
+        try:
+            channel_probe(False)
+            sql("REVOKE UPDATE(is_hidden) ON privchat_user_channels FROM channel_writer")
+            try:
+                channel_probe(True, restore=True)
+            finally:
+                sql("GRANT UPDATE(is_hidden) ON privchat_user_channels TO channel_writer")
+        finally:
+            sql("DROP TRIGGER cold_visibility ON privchat_user_channels")
         with (tmp/"postgres.log").open("rb") as stream:
             stream.seek(offset)
             queries = stream.read()

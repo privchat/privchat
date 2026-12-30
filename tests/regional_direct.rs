@@ -174,6 +174,15 @@ async fn opposite_senders_share_one_replayable_channel() -> Result<()> {
         .await?
         .items
         .is_empty());
+    // Background retries on a warm coordinator must not undo an explicit hide.
+    assert!(service.is_channel_hidden(42, left.id).await);
+    let before_retry = recorder.log.lock().unwrap().len();
+    let retry = service
+        .get_or_create_direct_channel(42, 41, None, None)
+        .await?;
+    assert_eq!(retry, (left.id, false));
+    assert!(service.is_channel_hidden(42, left.id).await);
+    assert_eq!(recorder.log.lock().unwrap().len(), before_retry);
     service.hide_channel(42, left.id, false).await?;
     let show = recorder.log.lock().unwrap().last().unwrap().clone();
     recording::project(&restore, &show).await?;

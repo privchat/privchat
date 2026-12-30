@@ -2803,3 +2803,28 @@ The two-group regression replaced Logic and promoted PostgreSQL. After
 a lost acknowledgement and forced termination, retry recovered the same
 ID with one commit. Reads reconciled in 27.67 seconds and all three
 voters agreed through [50, 15]. The 24-hour gate remains separate.
+
+## Explicit Direct visibility
+
+The ordinary Direct RPC now restores only the caller's existing view
+through the preference writer. This follows creation or repair in a
+separate operation. If the visibility write fails, the RPC reports an
+error and retry reuses the pair. Background provisioning and repair
+preserve visibility even when Msg remembers the hidden flag.
+
+The two-Gate single-Msg fixture seeded hidden views in PostgreSQL without
+populating the Msg cache. The native probe reopened, pinned, muted, hid,
+reopened twice and hid again. The fixture checked the six effective
+transitions under channel_writer, including the initial restore. The peer
+stayed hidden. Revoking the hidden column's update grant made the RPC fail
+and left both views hidden. This simulates cold state without restarting
+Msg during the RPC. All ten SDK phases passed with two File workers.
+The selected Rust suites passed 48 tests and six Python suites passed 83.
+
+With two Raft groups, a visible retry produced no event. Each voter's
+WAL contained exactly pin, mute, hide, show and hide for the probe pair.
+After PostgreSQL promotion and Logic replacement, the projected flags,
+timestamp and version matched the WAL. Reads reconciled in 27.367 seconds
+and all three voters agreed through [52, 15]. This development build
+used frozen Gate, File and SDK fixtures. It does not cover failure between
+the two Direct RPC steps or replace the release soak.

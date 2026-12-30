@@ -73,6 +73,16 @@ pub async fn handle(
         .await
         .map_err(|e| RpcError::internal(format!("获取或创建会话失败: {}", e)))?;
 
+    // A cold Msg cannot infer visibility from its local preference cache.
+    // Only an explicit open may restore the caller's existing Direct.
+    if !created {
+        services
+            .channel_service
+            .hide_channel(user_id, channel_id, false)
+            .await
+            .map_err(|e| RpcError::internal(format!("恢复会话可见性失败: {}", e)))?;
+    }
+
     let response = GetOrCreateDirectChannelResponse {
         channel_id,
         created,

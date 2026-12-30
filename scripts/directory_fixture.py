@@ -300,7 +300,8 @@ def verify_preference_session(log, offset):
                 events.append((match[1], match[2].startswith(b"SELECT")))
     read = (b"logic-planner", True)
     write = (b"logic-projector", False)
-    if events != [read, write, read] * 3:
+    # Visible retry, pin/mute/hide/reopen with retries, then hide again.
+    if events != [read] + [read, write, read] * 4 + [read, write]:
         raise ValueError("invalid preference planning or projection sequence")
 
 

@@ -108,6 +108,17 @@ async fn main() -> Result<()> {
             channel > 0 && direct["created"] == true,
             "expected new direct"
         );
+        if std::env::args().nth(4).as_deref() == Some("expect-restore-denied") {
+            let rpc = RpcRequest {
+                route: routes::channel::DIRECT_GET_OR_CREATE.into(),
+                body: serde_json::to_vec(&serde_json::json!({"target_user_id":target_user_id}))?,
+            };
+            let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(reply.code != 0, "unexpected success after restore denial");
+            println!("denied {} {}", account.user_id, channel);
+            return Ok(());
+        }
         let reopened = call(
             routes::channel::DIRECT_GET_OR_CREATE,
             serde_json::json!({"target_user_id":target_user_id}),
@@ -149,6 +160,21 @@ async fn main() -> Result<()> {
                 ensure!(call(route, body.clone()).await? == true, "{route} refused");
             }
         }
+        for _ in 0..2 {
+            let restored = call(
+                routes::channel::DIRECT_GET_OR_CREATE,
+                serde_json::json!({"target_user_id":target_user_id}),
+            )
+            .await?;
+            ensure!(
+                restored["channel_id"] == channel && restored["created"] == false,
+                "hidden Direct retry changed identity"
+            );
+        }
+        ensure!(
+            call(routes::channel::HIDE, serde_json::json!({"channel_id":channel})).await? == true,
+            "rehide refused"
+        );
         let page = call(
             routes::entity::SYNC_ENTITIES,
             serde_json::json!({"entity_type":"channel","limit":200}),

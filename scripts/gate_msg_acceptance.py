@@ -699,7 +699,7 @@ class Acceptance:
         print("two consecutive idle samples on", len(logs), "processes", flush=True)
 
     def preference_snapshot(self, user, channel):
-        # Only the three effective RPCs should survive. Compare the log indexes,
+        # Only the five effective RPCs should survive. Compare the log indexes,
         # timestamps and versions as well as the flags on the promoted writer.
         def commands():
             copies = []
@@ -718,9 +718,9 @@ class Acceptance:
                         expected = root/f"group-{slot}" if slot else root
                         assert path.parent == expected, "preference routed to wrong group"
                         records.append((index, change["op"], change["at"], change["version"]))
-                if len(records) < 3:
+                if len(records) < 5:
                     return None
-                assert [row[1] for row in records] == [4, 6, 2], "duplicate or missing preference"
+                assert [row[1] for row in records] == [4, 6, 2, 1, 2], "duplicate or missing preference"
                 assert all(a[0] < b[0] and 0 < a[3] < b[3] for a, b in zip(records, records[1:]))
                 copies.append(records)
             assert copies[0] == copies[1] == copies[2], "preference log divergence"

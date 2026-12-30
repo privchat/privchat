@@ -197,7 +197,7 @@ class ProjectionEvidence(unittest.TestCase):
         from directory_fixture import verify_preference_session
         read = b"logic-planner LOG:  execute s1: SELECT CASE WHEN COALESCE(CASE\n"
         write = b"logic-projector LOG:  execute s2: INSERT INTO privchat_user_channels AS u\n"
-        good = (read + write + read) * 3
+        good = read + (read + write + read) * 4 + read + write
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp)/"pg.log"
             log.write_bytes(write + good)

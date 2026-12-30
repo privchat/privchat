@@ -145,6 +145,21 @@ pub(crate) async fn write_standalone(
     .fetch_one(&mut **tx)
     .await?;
     ensure!(active, "inactive channel participant");
+    if op == 1 {
+        // Missing preferences are visible by default. An ordinary reopen
+        // must not allocate a version or require pin and mute privileges.
+        sqlx::query(
+            "UPDATE privchat_user_channels SET is_hidden=false,updated_at=$3,
+             sync_version=nextval('privchat_channel_entity_sync_version_seq')
+             WHERE channel_id=$1 AND user_id=$2 AND is_hidden",
+        )
+        .bind(channel)
+        .bind(user)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    }
     write(
         tx,
         channel,

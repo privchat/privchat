@@ -3661,18 +3661,7 @@ impl ChannelService {
             .await
             .insert(Self::make_direct_key(user_id, target_user_id), channel_id);
 
-        // 如果该频道之前被用户隐藏过，自动取消隐藏
-        if self.is_channel_hidden(user_id, channel_id).await {
-            if let Err(e) = self.hide_channel(user_id, channel_id, false).await {
-                tracing::warn!(
-                    "⚠️ 自动取消隐藏频道失败: user={} channel={} error={}",
-                    user_id,
-                    channel_id,
-                    e
-                );
-            }
-        }
-
+        // Background provisioning and repair must preserve both users' preferences.
         Ok((channel_id, created))
     }
 
