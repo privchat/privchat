@@ -412,9 +412,18 @@ impl PgMessageRepository {
         still_waiting: impl Fn() -> bool + Send,
     ) -> crate::error::Result<AtomicMessageCommitResult> {
         mark(Stage::Registry);
-        let (_guards, prefix) = message_order(r.message.channel_id, std::iter::once(&r)).await.map_err(|_| {
-            crate::error::ServerError::ServiceUnavailable("message order unavailable before proposal".into())
-        })?;
+        // A handle is shared across channels and Raft groups. Keep the
+        // exclusive order and full projection barrier of the capture path.
+        let (_exclusive, _shared, prefix) = if r.attachment_refs.is_empty() {
+            let (guards, prefix) = message_order(r.message.channel_id, std::iter::once(&r))
+                .await
+                .map_err(|_| crate::error::ServerError::ServiceUnavailable(
+                    "message order unavailable before proposal".into(),
+                ))?;
+            (None, Some(guards), prefix)
+        } else {
+            (order().await.map_err(failure)?, None, None)
+        };
         if !still_waiting() {
             return Err(channel_batch::busy());
         }
@@ -461,7 +470,7 @@ impl PgMessageRepository {
         Ok(result)
     }
 
-    async fn prepare_message<'db>(
+    pub(crate) async fn prepare_message<'db>(
         tx: Transaction<'db, Postgres>,
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
@@ -483,6 +492,16 @@ impl PgMessageRepository {
         let ch = m.channel_id as i64;
         let (mut tx, ty, version, recipients) =
             authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence, prefix.is_some()).await?;
+        for file in crate::service::legacy_media_refs::unique_file_ids_of(&r.attachment_refs) {
+            if file == 0 || file > i64::MAX as u64 || !privchat_logic::file_upload::lock_bindable(
+                &mut tx, file as i64, m.sender_id as i64, m.message_id as i64,
+            ).await.map_err(failure)? {
+                return Err(crate::error::ServerError::Validation(format!(
+                    "ATTACHMENT_BINDING_REJECTED attachment file_id={file} rejected while binding message_id={}",
+                    m.message_id,
+                )));
+            }
+        }
         mark(Stage::Authorize);
         let now = chrono::Utc::now().timestamp_millis();
         let (base, id) = proposal::next_position(&mut tx, ch).await.map_err(failure)?;
@@ -531,7 +550,11 @@ impl PgMessageRepository {
             dedup,
             outbox,
             recipients,
-            files: vec![],
+            files: r.attachment_refs.iter().map(|f| json!({
+                "message_id": mid, "message_created_at": created,
+                "file_id": f.file_id, "role": f.role.as_i16(), "ordinal": f.ordinal,
+                "created_at": created,
+            })).collect(),
             revoke: None,
             rename: None,
         }));

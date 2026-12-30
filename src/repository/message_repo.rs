@@ -429,7 +429,7 @@ impl PgMessageRepository {
         request: AtomicMessageCommitRequest,
         fence: Option<crate::regional::DeviceFence<'_>>,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
-        if crate::regional::enabled() && request.attachment_refs.is_empty() {
+        if crate::regional::enabled() {
             return self.propose_message(request, fence).await;
         }
         let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
@@ -438,24 +438,7 @@ impl PgMessageRepository {
             .begin()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to begin message tx: {e}")))?;
-        let channel_id = request.message.channel_id;
-        if crate::regional::enabled() {
-            tx = crate::regional::authorize_proposal(
-                tx, channel_id as i64, request.message.sender_id, request.channel_type as u8, fence, false,
-            ).await?.0;
-        }
         let result = self.create_message_in_transaction(&mut tx, request).await?;
-        if crate::regional::enabled() && result.message.channel_id != channel_id {
-            return Err(DatabaseError::Validation("client claim conflict".into()));
-        }
-        if crate::regional::enabled() && result.inserted {
-            let id = result.event_id.ok_or_else(|| crate::regional::failure("missing event id"))?;
-            let image = crate::regional::Image::capture(&mut tx, id as i64, None, None)
-                .await.map_err(crate::regional::failure)?;
-            image.submit().await.map_err(crate::regional::failure)?;
-            drop(tx);
-            return Ok(result);
-        }
         tx.commit()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to commit message tx: {e}")))?;
@@ -2772,6 +2755,69 @@ mod atomic_dispatch_tests {
         .expect("read channel head")
     }
 
+    async fn check_raft_media(repo: &PgMessageRepository, request: AtomicMessageCommitRequest) {
+        use crate::regional::Image;
+        let mut missing = request.clone();
+        missing.attachment_refs[1].file_id = 0;
+        let refused = PgMessageRepository::prepare_message(
+            repo.pool().begin().await.unwrap(), missing, None, 0, None,
+        ).await;
+        assert!(matches!(refused, Err(crate::ServerError::Validation(_))));
+        drop(refused);
+
+        let (mut tx, image, _) = PgMessageRepository::prepare_message(
+            repo.pool().begin().await.unwrap(), request.clone(), None, 0, None,
+        ).await.unwrap();
+        let staged: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM privchat_messages WHERE message_id=$1"
+        ).bind(MESSAGE_ID as i64).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(staged, 0);
+        // Neither a different channel nor a second sender may claim either
+        // handle while the first proposal is waiting for its quorum.
+        for id in [100_i64, 200] {
+            let conflict = sqlx::query(
+                "SELECT file_id FROM privchat_file_uploads WHERE file_id=$1 FOR UPDATE NOWAIT"
+            ).bind(id).fetch_one(repo.pool()).await.unwrap_err();
+            assert_eq!(
+                conflict.as_database_error().unwrap().code().as_deref(),
+                Some("55P03")
+            );
+        }
+        let raw = serde_json::to_vec(&image).unwrap();
+        tx.rollback().await.unwrap();
+        // An existing conflicting binding must be rejected at admission.
+        let mut other = repo.pool().begin().await.unwrap();
+        assert!(privchat_logic::file_upload::bind_message(
+            &mut other, 200, OWNER_ID, MESSAGE_ID as i64 + 1,
+        ).await.unwrap());
+        let conflict = PgMessageRepository::prepare_message(
+            other, request.clone(), None, 0, None,
+        ).await;
+        assert!(matches!(conflict, Err(crate::ServerError::Validation(_))));
+        drop(conflict);
+
+        let mut corrupt: Image = serde_json::from_slice(&raw).unwrap();
+        let Image::V1(e) = &mut corrupt else { panic!("expected timeline image") };
+        assert_eq!(e.files.len(), 2);
+        e.files[1]["role"] = serde_json::json!(0);
+        assert!(corrupt.validate().is_err());
+
+        // A failed projection transaction must be replayable from the same bytes.
+        for _ in 0..2 {
+            let mut tx = repo.pool().begin().await.unwrap();
+            let replay: Image = serde_json::from_slice(&raw).unwrap();
+            replay.persist(&mut tx).await.unwrap();
+            let refs: Vec<(i64, i16)> = sqlx::query_as(
+                "SELECT f.file_id, f.role FROM privchat_message_file_refs f
+                 JOIN privchat_file_uploads u USING(file_id)
+                 WHERE f.message_id=$1 AND u.business_id=f.message_id::text
+                 AND u.business_type='message' ORDER BY role"
+            ).bind(MESSAGE_ID as i64).fetch_all(&mut *tx).await.unwrap();
+            assert_eq!(refs, [(100, 0), (200, 1)]);
+            tx.rollback().await.unwrap();
+        }
+    }
+
     /// 【发布门禁】提交一条图片消息，引用表必须在**同一事务**里拿到两条带角色的引用。
     ///
     /// 这条只能在真库上验证：字段类型（`role` 是 SMALLINT）、外键指向分区表的
@@ -2860,7 +2906,7 @@ mod atomic_dispatch_tests {
             seed_file_row(repo.pool(), file_id, OWNER_ID).await;
         }
 
-        repo.create_message_and_commit_atomic(AtomicMessageCommitRequest {
+        let request = AtomicMessageCommitRequest {
             message,
             dedup_key: Some("test:p2:group-snapshot".to_string()),
             client_registry_claim: None,
@@ -2885,9 +2931,11 @@ mod atomic_dispatch_tests {
                 ),
             }),
             sender_username: None,
-        })
-        .await
-        .expect("atomic media message commit");
+        };
+        check_raft_media(&repo, request.clone()).await;
+        repo.create_message_and_commit_atomic(request)
+            .await
+            .expect("atomic media message commit");
 
         let refs: Vec<(i64, i16)> = sqlx::query_as(
             "SELECT file_id, role FROM privchat_message_file_refs \

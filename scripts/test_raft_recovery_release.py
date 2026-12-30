@@ -9,6 +9,27 @@ class RecoveryRelease(unittest.TestCase):
     start = ["isolated " + profile + " release", "Raft leader 1"]
     done = "multi tcp None phase1,phase2,phase3 passed"
 
+    def test_cold_requires_both_media_checks(self):
+        before = "verified media WAL and single projection messages=1 refs=2"
+        after = "verified media WAL and single projection messages=2 refs=4"
+        lines = self.start + [
+            PREFIX + "[10, 8, 16, 6]", before,
+            "standalone Msg rejected each orphaned Raft metadata table",
+            "cold restart refused empty PostgreSQL before creating cursors or replaying messages",
+            "wrong log term rejected without partial generation changes",
+            "Raft leader 2", "verified recovered WAL prefixes 12",
+            "upgraded PG log IDs match retained entries",
+            "all voters restarted verified original commits and new writes",
+            PREFIX + "[11, 9, 17, 7]", after,
+            "cold restart refused conflicting system account before Gate ingress",
+            "multi tcp None phase1,phase2,phase3,phase4,phase42 passed",
+        ]
+        self.assertEqual(verify(lines, self.profile, "cold"), [11, 9, 17, 7])
+        for bad in ([s for s in lines if s != before], [s for s in lines if s != after],
+                    lines[:-1] + [self.done], [before] + lines):
+            with self.assertRaises(ValueError):
+                verify(bad, self.profile, "cold")
+
     def test_timeout_requires_exact_outcome_without_election(self):
         common = self.start + [
             "multi interrupt clients_per_listener=32",

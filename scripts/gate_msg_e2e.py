@@ -347,6 +347,9 @@ with ExitStack() as stack:
     pg,redis,tcp,ws,msg,admin,http = [port() for _ in range(7)]
     db = dict(DATABASE_URL=f"postgres://fixture@{host}:{pg}/postgres",
               REDIS_URL=f"redis://{host}:{redis}",SERVICE_MASTER_KEY=secrets.token_hex(32))
+    media_restart = args.raft and args.restart_all and "phase42" in args.phases.split(",")
+    if media_restart:
+        db["PRIVCHAT_ATTACHMENT_KEYS"] = "1:" + secrets.token_urlsafe(32)
     if args.acceptance or args.capacity:
         env["PRIVCHAT_DRAIN_STATS"] = "1"
         db["PRIVCHAT_MAX_CONNECTIONS"] = "12000" if args.capacity else "32"
@@ -518,6 +521,21 @@ with ExitStack() as stack:
     text = cfg.read_text().replace('0.0.0.0',host).replace('# host = "127.0.0.1"', 'host = "127.0.0.1"')
     for before,after in [(9001,tcp),(9080,ws),(9090,admin),(9083,http),(6379,redis)]:
         text = text.replace("port = "+str(before)+"\n","port = "+str(after)+"\n").replace(":"+str(before),":"+str(after))
+    if media_restart:
+        import sys
+        static_port = port()
+        storage = tmp/"storage/files"
+        storage.mkdir(parents=True, exist_ok=True)
+        static = start("media-http.log", [sys.executable, "-m", "http.server",
+                       str(static_port), "--bind", host, "--directory", str(storage)], {})
+        wait(static, "media-http.log", lambda: up(static_port))
+        text = text.replace("http://127.0.0.1:8000", f"http://{host}:{static_port}")
+        # Sequence increments survive rollback, exposing speculative inserts.
+        sql("""CREATE SEQUENCE media_insert_attempt;
+            CREATE FUNCTION record_media_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM nextval('media_insert_attempt'); RETURN NEW; END $$;
+            CREATE TRIGGER record_media_attempt BEFORE INSERT ON privchat_message_file_refs
+            FOR EACH ROW EXECUTE FUNCTION record_media_attempt()""")
     cfg.write_text(text)
     pub = subprocess.check_output(["openssl","x509","-in",tmp/"certs/server.crt","-pubkey","-noout"])
     der = subprocess.check_output(["openssl","pkey","-pubin","-outform","DER"],input=pub)
@@ -775,6 +793,42 @@ with ExitStack() as stack:
                 result[0]["service_rss_kib"] = [int(subprocess.check_output(
                     ["ps", "-o", "rss=", "-p", str(proc.pid)])) for proc in (logic, alternate, *uploads.workers)]
         return result
+
+    def verify_media_projection(messages):
+        rows = sql("""SELECT f.message_id,f.message_created_at,f.file_id,f.role,f.ordinal
+            FROM privchat_message_file_refs f
+            JOIN privchat_file_uploads u ON u.file_id=f.file_id AND u.business_id=f.message_id::text
+            JOIN privchat_messages m ON m.message_id=f.message_id AND m.created_at=f.message_created_at
+            WHERE u.business_type='message' AND u.uploader_id=m.sender_id ORDER BY 1,4""")
+        projected = [tuple(map(int, row.split("|"))) for row in rows.splitlines()]
+        pairs = {}
+        for mid, _, fid, role, ordinal in projected:
+            if ordinal != 0 or role not in (0, 1) or role in pairs.setdefault(mid, {}):
+                raise RuntimeError("unexpected media role or ordinal")
+            pairs[mid][role] = fid
+        if len(pairs) != messages or any(set(pair) != {0, 1} for pair in pairs.values()):
+            raise RuntimeError("missing original or thumbnail binding")
+        for voter in voters:
+            logged = []
+            for group in range(args.raft_groups):
+                for _, entry in voter_wal(voter, group).applied_rows():
+                    raw = wal_fields(entry).get(4, b"")
+                    if b'"files":[{' not in raw:
+                        continue
+                    event = json.loads(raw)["V1"]
+                    for ref in event["files"]:
+                        if (ref["message_id"] != event["message"]["message_id"]
+                                or ref["message_created_at"] != event["message"]["created_at"]):
+                            raise RuntimeError("WAL media reference belongs to another message")
+                        logged.append(tuple(ref[k] for k in
+                            ("message_id", "message_created_at", "file_id", "role", "ordinal")))
+            if sorted(logged) != sorted(projected):
+                raise RuntimeError(f"voter {voter} media bindings disagree with PostgreSQL")
+        attempts = int(sql("SELECT last_value FROM media_insert_attempt"))
+        if attempts != len(projected):
+            raise RuntimeError(f"{attempts} media inserts for {len(projected)} visible references")
+        print(f"verified media WAL and single projection messages={messages} refs={attempts}", flush=True)
+        return set(projected)
 
     def verify_voters():
         from gate_msg_acceptance import until
@@ -1766,6 +1820,8 @@ with ExitStack() as stack:
         from gate_msg_acceptance import until
         verify_refresh=prepare_refresh()
         verify_voters()
+        if media_restart:
+            media_before = verify_media_projection(1)
         before=sql("SELECT term,persisted FROM privchat_raft_cursor ORDER BY slot")
         rows=sql("SELECT id,channel_id,pts,server_msg_id FROM privchat_commit_log ORDER BY id")
         assert rows
@@ -1908,6 +1964,8 @@ with ExitStack() as stack:
                   else "all voters restarted" if args.restart_all else "synchronous PostgreSQL promotion")
         print(scenario,before,"->",after,"verified original commits and new writes")
     if args.raft: verify_voters()
+    if media_restart and not media_before < verify_media_projection(2):
+        raise RuntimeError("media references changed during cold restart")
     if args.replacement_load:
         reopened = sequences()
         assert all(reopened[k]>=n for k,n in replacement_seq.items())

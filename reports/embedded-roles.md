@@ -25,17 +25,28 @@ even when the object is available in the local database. During the SDK
 upload, the fixture requires four existence queries on the Logic writer
 connection. PostgreSQL bind parameter logging is disabled.
 
-The audit matches the
-returned file ID to a fourth sealed Logic grant and its callback hash.
+The audit matches the returned file ID to a fourth sealed Logic grant and its callback hash.
 The example maps two reserved `.invalid` URLs to loopback File listeners
 only when `PRIVCHAT_TEST_FILE_PORTS` is set. This test does not exercise
 public TLS termination or byte downloads.
 
-For ordinary media sends, the handler checks typed references before
-commit. Logic checks ownership and previous binding in the conditional
-update inside the message transaction, including thumbnail references.
-The transaction still runs in the application process for messages with
-attachments. Those messages do not yet use the Raft proposal path.
+In regional mode, ordinary media sends use the same Raft timeline event
+as text. Previously the coordinator captured that event from a provisional
+message transaction and discarded the transaction after submission. It now
+locks each distinct upload in file ID order and checks ownership and binding
+before proposing. A handle may be used in competing channels, so these sends
+retain exclusive regional ordering and a full projection barrier. Both role
+references survive when a single handle serves as original and thumbnail.
+Logic rechecks the binding predicate when it applies the message, attachments
+and dispatch rows in one PostgreSQL transaction. Standalone sends retain
+their synchronous transaction.
+
+The four-group cold restart test sends and downloads an SDK image before
+and after restart. It compares both roles in every voter's applied WAL to
+the database and counts attempted reference inserts, including rolled-back
+ones. Its isolated HTTP listener serves only the fixture storage directory.
+This checks the embedded File path separately from independent File upload.
+
 Msg still uses PostgreSQL directly. The following checks remain open.
 
 - [ ] Run multi-Gate, single Msg, single Logic and multiple File processes.

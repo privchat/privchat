@@ -10,6 +10,10 @@ import sys
 
 from raft_fault_release import CASES as FAULTS, inputs, verify as verify_fault
 
+def sdk_phases(case):
+    return "phase1,phase2,phase3" + (",phase4,phase42" if case == "cold" else "")
+
+
 TIMEOUT = (1, "--acceptance", "interrupt", "--projection-timeout")
 CASES = {
     "timeout-rollback": TIMEOUT,
@@ -86,7 +90,7 @@ def verify(lines, profile, case):
         require(len(progress) == 8 and lines[-1] == "verified WAL writes after rolling restart",
                 "missing rolling restart checks")
         return progress[-1]
-    require(lines[-1] == "multi tcp None phase1,phase2,phase3 passed", "incomplete SDK run")
+    require(lines[-1] == f"multi tcp None {sdk_phases(case)} passed", "incomplete SDK run")
     require(len(progress) == {"quorum": 1, "shard": 2, "cold": 2, "voter": 5, "leader": 5}[case],
             "incomplete voter comparisons")
     if case == "quorum":
@@ -101,6 +105,10 @@ def verify(lines, profile, case):
                 any(s.endswith("verified original commits and new writes") for s in lines),
                 "incomplete cold restart")
         if case == "cold":
+            require([s for s in lines if s.startswith("verified media WAL")] == [
+                "verified media WAL and single projection messages=1 refs=2",
+                "verified media WAL and single projection messages=2 refs=4",
+            ], "incomplete media recovery")
             for expected in (
                 "standalone Msg rejected each orphaned Raft metadata table",
                 "cold restart refused empty PostgreSQL before creating cursors or replaying messages",
@@ -162,7 +170,7 @@ def main():
     for case, (groups, *flags) in CASES.items():
         log = out / (case + ".log")
         cmd = [sys.executable, "scripts/gate_msg_e2e.py", "multi", "--raft-release",
-               "--phases", "phase1,phase2,phase3", "--raft-groups", str(groups), *flags]
+               "--phases", sdk_phases(case), "--raft-groups", str(groups), *flags]
         with log.open("xb") as stream:
             code = subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT).returncode
         require(inputs(profile) == pins and hashlib.sha256(runner.read_bytes()).hexdigest() == verifier,

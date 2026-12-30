@@ -133,6 +133,24 @@ impl Event {
                     && m["message_id"] == self.commit["server_msg_id"],
                 "invalid message identity"
             );
+            if !self.files.is_empty() {
+                let mut roles = std::collections::HashSet::new();
+                for file in &self.files {
+                    let role = file["role"].as_i64().context("missing attachment role")?;
+                    let ordinal = file["ordinal"].as_i64().context("missing attachment ordinal")?;
+                    ensure!(
+                        file["message_id"] == m["message_id"]
+                            && file["message_created_at"] == m["created_at"]
+                            && file["message_created_at"].is_i64()
+                            && file["created_at"].is_i64()
+                            && file["file_id"].as_i64().is_some_and(|id| id > 0)
+                            && matches!(role, 0 | 1)
+                            && (0..=i32::MAX as i64).contains(&ordinal)
+                            && roles.insert((role, ordinal)),
+                        "invalid attachment identity"
+                    );
+                }
+            }
         }
         if let Some(r) = &self.registry {
             ensure!(

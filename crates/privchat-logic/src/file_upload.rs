@@ -54,20 +54,49 @@ pub async fn matches_callback(
         .await
 }
 
-/// Shared by embedded commits, Raft preflight and replay. Keep the binding
-/// in the same transaction as the message and its attachment references.
+// One predicate for proposal admission and committed application. A token
+// may set the category before it is bound to a particular message.
+macro_rules! binding_sql {
+    ($statement:literal, $suffix:literal) => {
+        concat!(
+            $statement,
+            " WHERE file_id=$2 AND uploader_id=$3 AND (business_type IS NULL OR business_type=''
+              OR business_id IS NULL OR business_id='' OR (business_type='message' AND business_id=$1))",
+            $suffix
+        )
+    };
+}
+
+/// Retain the row lock through Raft admission without staging a binding.
+pub async fn lock_bindable(
+    conn: &mut sqlx::PgConnection,
+    file: i64,
+    sender: i64,
+    message: i64,
+) -> sqlx::Result<bool> {
+    Ok(sqlx::query(binding_sql!(
+        "SELECT file_id FROM privchat_file_uploads",
+        " FOR UPDATE"
+    ))
+    .bind(message.to_string())
+    .bind(file)
+    .bind(sender)
+    .fetch_optional(conn)
+    .await?
+    .is_some())
+}
+
+/// Apply the binding in the same transaction as the message and its references.
 pub async fn bind_message(
     conn: &mut sqlx::PgConnection,
     file: i64,
     sender: i64,
     message: i64,
 ) -> std::result::Result<bool, sqlx::Error> {
-    // Upload tokens may set the category before a specific message exists.
-    let changed = sqlx::query(
-        "UPDATE privchat_file_uploads SET business_type='message', business_id=$1
-         WHERE file_id=$2 AND uploader_id=$3 AND (business_type IS NULL OR business_type=''
-         OR business_id IS NULL OR business_id='' OR (business_type='message' AND business_id=$1))",
-    )
+    let changed = sqlx::query(binding_sql!(
+        "UPDATE privchat_file_uploads SET business_type='message', business_id=$1",
+        ""
+    ))
     .bind(message.to_string())
     .bind(file)
     .bind(sender)
