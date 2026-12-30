@@ -122,6 +122,12 @@ def worker_quantiles(rows, worker, rounds):
     return [samples[len(samples) * p // 100 - 1] / 1000 for p in (50, 95, 99)]
 
 
+SPLIT_CHECKPOINTS = [
+    f"remote File owners 2 bytes each {part*65536} published {count} claimed {count}"
+    for part, count in enumerate((0, 1, 3), 1)
+] + ["PASS independent Logic and two File owners"]
+
+
 def status(path):
     if not path.is_file():
         return "MISSING", 1
@@ -189,6 +195,8 @@ def status(path):
             summary += ", legacy final-only verification"
     done = lines[-1] == "PASS raft verified" if raft else lines[-1].startswith("PASS drained")
     if done:
+        if raft and lines[-5:-1] == SPLIT_CHECKPOINTS:
+            lines = lines[:-5] + lines[-1:]
         if raft and not (lines[-3].startswith("PASS drained rss_KiB ")
                          and lines[-2].startswith("identical applied prefixes across all voters through [")):
             return "MISSING drain or quorum verification "+summary, 1

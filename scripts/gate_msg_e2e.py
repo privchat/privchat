@@ -60,11 +60,12 @@ parser.add_argument("--directory", action="store_true", help="use Logic discover
 parser.add_argument("--remote-projection", action="store_true",
                     help="exercise remote Logic projection under coordinator loss")
 args = parser.parse_args()
+split_soak = args.remote_projection and args.capacity == "soak" and not args.acceptance
 if args.remote_projection:
     if (args.raft_voters != 3 or not (
-            (args.acceptance == "crash" and args.raft_groups == 2)
+            split_soak or (args.acceptance == "crash" and args.raft_groups == 2)
             or (args.acceptance == "burst" and args.raft_groups in (1, 4)))):
-        parser.error("--remote-projection requires three voters and crash (two groups) or burst (one or four groups)")
+        parser.error("--remote-projection requires three voters and soak, crash (two groups) or burst (one or four groups)")
     args.directory = True
 if args.directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate") or args.follower_ingress
                        or args.routed_ingress or args.single_seed or args.pool or args.archive_restore):
@@ -221,9 +222,9 @@ if args.membership_client:
         parser.error("membership client requires an isolated Raft run")
     sdk=args.membership_client
 assert args.capacity in ("connections","link") or sdk.is_file(), "build SDK accounts example first"
-if args.remote_projection and args.acceptance == "crash":
+if split_soak or (args.remote_projection and args.acceptance == "crash"):
     if not os.access(binary/"examples/file_listener_test", os.X_OK):
-        parser.error("remote crash requires the frozen Phase 3 File test harness")
+        parser.error("remote crash or soak requires the frozen Phase 3 File test harness")
 host = "127.0.0.1"
 env = {k: os.environ[k] for k in ["PATH","HOME","TMPDIR","LANG"] if k in os.environ}
 ports = set()
@@ -570,7 +571,7 @@ with ExitStack() as stack:
                 from directory_fixture import configure
                 gate_ports = {node: port() for node in keys}
                 file_ports = {}
-                if args.remote_projection and args.acceptance == "crash":
+                if split_soak or (args.remote_projection and args.acceptance == "crash"):
                     file_ports = {"file-1": port(), "file-2": port()}
                 discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                       {node: f"{host}:{t}" for node,t in gate_ports.items()},
@@ -596,7 +597,7 @@ with ExitStack() as stack:
                     projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
                 if file_ports:
                     from phase3_upload import UploadProbe
-                    uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql, db["DATABASE_URL"])
+                    uploads = UploadProbe(tmp, binary, file_ports, discovery_env, start, sql, db["DATABASE_URL"], defer=split_soak)
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
@@ -717,6 +718,11 @@ with ExitStack() as stack:
         assert result[0]["elapsed_ms"]<=20000
         if args.capacity == "soak" and not args.follower_ingress:
             result[0]["direct"] = direct_evidence(tmp, seeds, args.leader)
+            if split_soak:
+                if logic.poll() is not None or not uploads.ready():
+                    raise RuntimeError("Logic exited or File leases lost")
+                result[0]["service_rss_kib"] = [int(subprocess.check_output(
+                    ["ps", "-o", "rss=", "-p", str(proc.pid)])) for proc in (logic, *uploads.workers)]
         return result
 
     def verify_voters():
@@ -820,11 +826,19 @@ with ExitStack() as stack:
         print("PASS coordinator reconnect", len(targets), flush=True)
         raise SystemExit(0)
     if args.capacity:
+        if split_soak:
+            from gate_msg_acceptance import until
+            until(uploads.ready, 30)
         Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
                  targets, link, audit_url, voters if args.raft else None,
                  args.leader if args.raft else None,audit_batch).run(
                      args.capacity, args.seconds, args.groups, args.group_rounds or 10,
                      verify=verify_voters if args.raft else None)
+        if split_soak:
+            uploads.issue()
+            for part in range(3):
+                uploads.advance(part)
+            projection_audit.verify("soak")
         if args.raft:
             print("PASS raft verified",flush=True)
         raise SystemExit(0)

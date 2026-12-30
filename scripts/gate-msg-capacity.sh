@@ -79,7 +79,7 @@ case "${1:-short}" in
         test "$failures" -eq 0
         ;;
     raft-soak)
-        exec bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups "${3:-2}" --capacity soak --seconds "${2:-86400}"
+        exec bash scripts/gate-msg-e2e.sh multi --raft-release --remote-projection --raft-groups "${3:-2}" --capacity soak --seconds "${2:-86400}"
         ;;
     short)
         for mode in monolith multi; do

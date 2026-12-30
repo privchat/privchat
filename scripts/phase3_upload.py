@@ -5,7 +5,7 @@ import time
 
 
 class UploadProbe:
-    def __init__(self, tmp, binary, ports, clients, start, sql, database):
+    def __init__(self, tmp, binary, ports, clients, start, sql, database, defer=False):
         self.tmp, self.sql = tmp, sql
         self.workers = []
         peers = {p["node"]: p for p in json.loads((tmp/"logic.json").read_text())["peers"]}
@@ -59,9 +59,14 @@ class UploadProbe:
             FOR EACH ROW WHEN (NEW.claim_key_hash IS NOT NULL) EXECUTE FUNCTION fixture_publication_writer();
             CREATE TRIGGER check_publication BEFORE UPDATE OF sealed ON privchat_file_publication_grants
             FOR EACH ROW EXECUTE FUNCTION fixture_publication_writer()""")
-        self.issuer = start("file-issuer.log", [binary/"examples/file_listener_test",
+        self.launch = lambda: start("file-issuer.log", [binary/"examples/file_listener_test",
                             "--ignored", "--exact", "coordinator::publish_across_coordinator_loss"],
                             {"PRIVCHAT_TEST_DATABASE_URL":database})
+        if not defer:
+            self.issue()
+
+    def issue(self):
+        self.issuer = self.launch()
 
     def ready(self):
         if any(p.poll() is not None for p in self.workers):

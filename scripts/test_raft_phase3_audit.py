@@ -49,9 +49,24 @@ class Pair(unittest.TestCase):
                 result["ingress"] = row["routed"] = ingress
             else:
                 row["direct"] = dict(term=1, leader=1, slots_per_gate=[1, 1])
+                row["service_rss_kib"] = [10, 20, 30]
+                result["service_growth_kib"] = None
             (path/"inputs.json").write_text(json.dumps(meta))
             (path/"result.json").write_text(json.dumps({**meta, **result}))
             (path/"raft.log").write_text(json.dumps(dict(raft_audit=row, projection_sample={"groups": {"0": {"term": 1, "leader_id": 1}}})))
+            if name == "smoke":
+                from gate_soak_status import SPLIT_CHECKPOINTS
+                log = path/"raft.log"
+                log.write_text("\n".join([log.read_text()] * 2 + SPLIT_CHECKPOINTS + ["PASS raft verified"]))
+
+    def test_missing_file_or_service_sample(self):
+        path = self.root/"smoke/raft.log"
+        raw = path.read_text()
+        for broken in (raw.replace("claimed 3", "claimed 2"),
+                       raw.replace("[10, 20, 30]", "[10, 20]", 1)):
+            path.write_text(broken)
+            with self.assertRaisesRegex(ValueError, "Logic"):
+                audit.check_pair(self.root, self.profile, 60)
 
     def test_smoke_cannot_pass_long(self):
         self.assertEqual(set(audit.check_pair(self.root, self.profile, 60)), {"direct", "routed"})
@@ -72,11 +87,11 @@ class Pair(unittest.TestCase):
 
     def test_direct_requires_stable_confirmed_coordinator(self):
         path = self.root/"smoke/raft.log"
-        row = json.loads(path.read_text())
+        row = json.loads(path.read_text().splitlines()[0])
         self.assertEqual(audit.check_direct([row, row])["slots_per_gate"], [1, 1])
         for field, value in (("term", 2), ("leader", 3), ("slots_per_gate", [1, 2]),
                              ("slots_per_gate", [True, True])):
-            changed = json.loads(path.read_text())
+            changed = json.loads(path.read_text().splitlines()[0])
             changed["raft_audit"]["direct"][field] = value
             with self.assertRaises(ValueError):
                 audit.check_direct([row, changed])

@@ -10,7 +10,7 @@ import subprocess
 import raft_recovery_release as recovery
 from raft_capacity_release import burst, short
 from raft_routed_soak import pins, route_series
-from raft_soak_release import fingerprints, verify
+from raft_soak_release import fingerprints, verify, verify_services
 
 STAGES = "file frozen timeout native faults recovery archive migrate remote-projection remote-burst capacity pool smoke routed-smoke passed".split()
 
@@ -59,13 +59,14 @@ def check_pair(root, profile, seconds):
             raise ValueError(f"{name} input mismatch")
         recorded = read(d/"result.json")
         log = d/"raft.log"
-        outcome = verify(log, profile, 2, seconds, recorded["elapsed_s"])
+        outcome = verify(log, profile, 2, seconds, recorded["elapsed_s"]).copy()
         with log.open() as stream:
             rows = (json.loads(line) for line in stream if line.startswith("{"))
             if name == "routed":
                 outcome["ingress"] = route_series(rows)
             else:
                 direct_links = check_direct(rows)
+                outcome["service_growth_kib"] = verify_services(log, seconds)
         if recorded != {**expected, **outcome}:
             raise ValueError(f"{name} summary mismatch")
         if name == "direct":

@@ -12,7 +12,7 @@ def configure(tmp, bind, voters, gates, projection=None, files=None):
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
     ca = tmp / "directory-ca.pem"
-    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
             "-subj", "/CN=fixture", "-keyout", "ca.key", "-out", ca)
     (tmp / "leaf.ext").write_text("subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n")
     peers, clients = [], {}
@@ -28,7 +28,7 @@ def configure(tmp, bind, voters, gates, projection=None, files=None):
                 "-keyout", key, "-out", "leaf.csr")
         key.chmod(0o600)
         openssl("x509", "-req", "-in", "leaf.csr", "-CA", ca, "-CAkey", "ca.key",
-                "-set_serial", str(serial), "-days", "1", "-extfile", "leaf.ext", "-out", cert)
+                "-set_serial", str(serial), "-days", "2", "-extfile", "leaf.ext", "-out", cert)
         settings = dict(cluster="fixture", ca=str(ca), certificate=str(cert), key=str(key))
         if role == "logic" and node == "server":
             server = dict(settings, bind=bind, peers=peers, max_inflight=32)
@@ -185,6 +185,11 @@ class ProjectionAudit:
 
     def verify(self, scenario):
         assert self.logic.poll() is None
+        if scenario == "soak":
+            assert len(self.owners) == 1
+            assert int(self.sql("SELECT count(*) FROM privchat_commit_log")) >= 100
+            print("PASS independent Logic and two File owners", flush=True)
+            return
         if scenario == "burst":
             assert len(self.owners) == 1
             # The trigger above rejects every insert from another connection pool.

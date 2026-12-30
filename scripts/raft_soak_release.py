@@ -10,18 +10,18 @@ import statistics
 import subprocess
 import time
 
-from gate_soak_status import batch_latencies, check_hot_pages, status
+from gate_soak_status import SPLIT_CHECKPOINTS, batch_latencies, check_hot_pages, status
 
 
 def fingerprints(profile):
     base = Path("target") / profile / "release"
     files = [base / name for name in ("privchat", "privchat-msg", "privchat-gate",
-                                       "examples/capacity_ping")]
+                                       "privchat-logic", "privchat-file", "examples/file_listener_test", "examples/capacity_ping")]
     files.append(Path("../privchat-sdk") / base / "examples/accounts")
     files.extend(Path("scripts") / name for name in (
         "raft_soak_release.py", "gate-msg-capacity.sh", "gate-msg-e2e.sh",
         "gate_msg_acceptance.py", "gate_msg_e2e.py", "pg_fixture_slots.py", "gate_capacity.py",
-        "gate_soak_status.py", "raft_wal.py", "raft_prefix_audit.py", "gate_burst_io.py",
+        "directory_fixture.py", "phase3_upload.py", "gate_soak_status.py", "raft_wal.py", "raft_prefix_audit.py", "gate_burst_io.py",
     ))
     result = {}
     for path in files:
@@ -33,12 +33,12 @@ def fingerprints(profile):
     return result
 
 
-def rss_growth(rows):
+def rss_growth(rows, width=5):
     samples = [row["rss_kib"] for row in rows]
     if len(samples) != 1441 or any(
-            len(row) != 5 or any(type(n) is not int or n <= 0 for n in row)
+            len(row) != width or any(type(n) is not int or n <= 0 for n in row)
             for row in samples):
-        raise ValueError("incomplete five-process RSS series")
+        raise ValueError("incomplete RSS series")
     growth = [statistics.median(values[-60:]) - statistics.median(values[60:120])
               for values in zip(*samples)]
     if max(growth) >= 256 * 1024:
@@ -106,6 +106,18 @@ def verify(path, profile, groups, seconds, elapsed):
                 result="passed-24h" if seconds == 86400 else "smoke-only")
 
 
+def verify_services(path, seconds):
+    lines = path.read_text().splitlines()
+    if lines[-5:] != SPLIT_CHECKPOINTS + ["PASS raft verified"]:
+        raise ValueError("missing Logic and File checkpoints")
+    samples = [json.loads(line)["raft_audit"].get("service_rss_kib") for line in lines if line.startswith("{")]
+    if len(samples) != seconds // 60 + 1 or any(
+            not isinstance(row, list) or len(row) != 3 or any(type(n) is not int or n <= 0 for n in row)
+            for row in samples):
+        raise ValueError("missing Logic or File RSS samples")
+    return rss_growth([dict(rss_kib=row) for row in samples], 3) if seconds == 86400 else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile")
@@ -135,6 +147,7 @@ def main():
     if pins != fingerprints(args.profile):
         raise ValueError("release changed during soak")
     outcome = verify(path, args.profile, args.groups, seconds, elapsed)
+    outcome["service_growth_kib"] = verify_services(path, seconds)
     temp = args.output / "result.tmp"
     temp.write_text(json.dumps(dict(**metadata, **outcome), indent=2))
     temp.replace(args.output / "result.json")
