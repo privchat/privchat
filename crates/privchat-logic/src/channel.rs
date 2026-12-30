@@ -227,11 +227,26 @@ impl CreateDirect {
         source_id: Option<&str>,
     ) -> Result<DirectPlan> {
         ensure!(left > 0 && left < right, "invalid direct pair");
-        let current:Option<i64>=sqlx::query_scalar("SELECT channel_id FROM privchat_channels WHERE channel_type=0
-            AND LEAST(direct_user1_id,direct_user2_id)=$1 AND GREATEST(direct_user1_id,direct_user2_id)=$2")
-            .bind(left).bind(right).fetch_optional(&mut **tx).await?;
-        if let Some(id) = current {
-            return Ok(DirectPlan::Existing(id.try_into()?));
+        // Allocate a sync version only for a missing side. An ordinary reopen
+        // must not advance either entity sequence or write a WAL entry.
+        let current: Option<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT c.channel_id,
+              CASE WHEN l.user_id IS NULL THEN nextval('privchat_channel_entity_sync_version_seq') ELSE 0 END,
+              CASE WHEN r.user_id IS NULL THEN nextval('privchat_channel_entity_sync_version_seq') ELSE 0 END
+             FROM privchat_channels c
+             LEFT JOIN privchat_user_channels l ON l.channel_id=c.channel_id AND l.user_id=$1
+             LEFT JOIN privchat_user_channels r ON r.channel_id=c.channel_id AND r.user_id=$2
+             WHERE c.channel_type=0 AND LEAST(c.direct_user1_id,c.direct_user2_id)=$1
+               AND GREATEST(c.direct_user1_id,c.direct_user2_id)=$2"
+        ).bind(left).bind(right).fetch_optional(&mut **tx).await?;
+        if let Some((channel, a, b)) = current {
+            if a == 0 && b == 0 {
+                return Ok(DirectPlan::Existing(channel.try_into()?));
+            }
+            return Ok(DirectPlan::Repair(RepairDirect {
+                channel, left, right, updated: chrono::Utc::now().timestamp_millis(),
+                versions: [a, b],
+            }));
         }
         let (channel,a,b,c)=sqlx::query_as("SELECT nextval('privchat_channels_channel_id_seq'),
             nextval('privchat_channel_entity_sync_version_seq'),nextval('privchat_channel_entity_sync_version_seq'),
@@ -248,8 +263,55 @@ impl CreateDirect {
     }
 }
 
+/// Repair missing user views without changing channel history or settings.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RepairDirect {
+    pub channel: i64,
+    left: i64,
+    right: i64,
+    updated: i64,
+    // Zero preserves an existing side, positive values are frozen at planning.
+    versions: [i64; 2],
+}
+
+impl RepairDirect {
+    pub fn validate(&self) -> Result<()> {
+        let [a, b] = self.versions;
+        ensure!(self.channel > 0 && self.left > 0 && self.left < self.right
+            && self.updated > 0 && a >= 0 && b >= 0 && a != b,
+            "invalid direct repair");
+        Ok(())
+    }
+
+    pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        self.validate()?;
+        sqlx::query_scalar::<_, i64>(
+            "SELECT channel_id FROM privchat_channels WHERE channel_id=$1 AND channel_type=0
+               AND LEAST(direct_user1_id,direct_user2_id)=$2
+               AND GREATEST(direct_user1_id,direct_user2_id)=$3 FOR SHARE"
+        ).bind(self.channel).bind(self.left).bind(self.right)
+            .fetch_one(&mut **tx).await.context("direct repair pair changed")?;
+        self.insert_missing(tx).await
+    }
+
+    async fn insert_missing(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        for (user, version) in [self.left, self.right].into_iter().zip(self.versions) {
+            if version == 0 {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO privchat_user_channels(channel_id,user_id,updated_at,sync_version)
+                 VALUES($1,$2,$3,$4) ON CONFLICT(user_id,channel_id) DO NOTHING"
+            ).bind(self.channel).bind(user).bind(self.updated).bind(version)
+                .execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+}
+
 pub enum DirectPlan {
     Existing(u64),
+    Repair(RepairDirect),
     New(CreateDirect),
 }
 
@@ -268,6 +330,12 @@ impl DirectPlan {
             cmd.validate()?;
             cmd.persist(&mut tx).await?;
         }
+        if let Self::Repair(cmd) = &plan {
+            cmd.validate()?;
+            // The planner only needs SELECT on the channel. The projection
+            // writer rechecks and locks the canonical pair before insertion.
+            cmd.insert_missing(&mut tx).await?;
+        }
         tx.rollback().await?;
         Ok(plan)
     }
@@ -275,17 +343,25 @@ impl DirectPlan {
     #[cfg(feature = "directory-link")]
     pub(crate) fn reply(&self, left: i64, right: i64) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(57);
-        let channel = match self {
-            Self::Existing(id) => i64::try_from(*id)?,
-            Self::New(cmd) => cmd.channel,
+        let (tag, channel) = match self {
+            Self::Existing(id) => (1, i64::try_from(*id)?),
+            Self::New(cmd) => (2, cmd.channel),
+            Self::Repair(cmd) => (3, cmd.channel),
         };
         ensure!(channel > 0, "invalid direct ID");
-        buf.push(if matches!(self, Self::New(_)) { 2 } else { 1 });
+        buf.push(tag);
         for n in [left, right, channel] {
             buf.extend_from_slice(&n.to_be_bytes());
         }
         if let Self::New(cmd) = self {
             for n in std::iter::once(cmd.created).chain(cmd.versions) {
+                buf.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        if let Self::Repair(cmd) = self {
+            cmd.validate()?;
+            ensure!((cmd.left, cmd.right) == (left, right), "wrong repair pair");
+            for n in [cmd.updated, cmd.versions[0], cmd.versions[1]] {
                 buf.extend_from_slice(&n.to_be_bytes());
             }
         }
@@ -313,7 +389,7 @@ impl DirectPlan {
         source_id: Option<&str>,
     ) -> Result<Self> {
         ensure!(
-            matches!((data.first(), data.len()), (Some(1), 25) | (Some(2), 57)),
+            privchat_internal::directory_link::moderation::direct_plan_shape(data),
             "invalid direct reply"
         );
         let number =
@@ -324,6 +400,14 @@ impl DirectPlan {
         );
         if data[0] == 1 {
             return Ok(Self::Existing(number(17) as u64));
+        }
+        if data[0] == 3 {
+            let cmd = RepairDirect {
+                channel: number(17), left, right, updated: number(25),
+                versions: [number(33), number(41)],
+            };
+            cmd.validate()?;
+            return Ok(Self::Repair(cmd));
         }
         let cmd = CreateDirect {
             channel: number(17),
@@ -360,6 +444,20 @@ fn moderation_direct_reply_is_bound_to_pair_and_version_order() {
     assert!(DirectPlan::decode(&wire, 2, 4, None, None).is_err());
     wire[56] = 2;
     assert!(decode(&wire).is_err());
+    let repair = DirectPlan::Repair(RepairDirect {
+        channel: 9, left: 2, right: 3, updated: 12, versions: [0, 11],
+    });
+    assert!(repair.reply(2, 4).is_err());
+    let mut payload = repair.reply(2, 3).unwrap();
+    assert!(matches!(decode(&payload), Ok(DirectPlan::Repair(_))));
+    for n in 0..payload.len() {
+        assert!(decode(&payload[..n]).is_err());
+    }
+    assert!(DirectPlan::decode(&payload, 2, 4, None, None).is_err());
+    payload[41..].fill(0);
+    assert!(decode(&payload).is_err());
+    payload[41..].fill(255);
+    assert!(decode(&payload).is_err());
     let mut old = DirectPlan::Existing(4).reply(2, 3).unwrap();
     assert!(matches!(decode(&old), Ok(DirectPlan::Existing(4))));
     old.push(0);
@@ -393,8 +491,10 @@ impl DirectRow {
         Ok(())
     }
     pub async fn read(pool: &sqlx::PgPool, left: i64, right: i64, id: i64) -> Result<Self> {
-        let row=sqlx::query_as::<_,Self>("SELECT channel_id,direct_user1_id,direct_user2_id,last_message_id,last_message_at,message_count,created_at,updated_at,sync_version FROM privchat_channels WHERE channel_id=$1 AND channel_type=0")
-            .bind(id).fetch_one(pool).await?;
+        let row=sqlx::query_as::<_,Self>("SELECT channel_id,direct_user1_id,direct_user2_id,last_message_id,last_message_at,message_count,created_at,updated_at,sync_version FROM privchat_channels c WHERE c.channel_id=$1 AND c.channel_type=0
+             AND EXISTS (SELECT FROM privchat_user_channels WHERE channel_id=c.channel_id AND user_id=$2)
+             AND EXISTS (SELECT FROM privchat_user_channels WHERE channel_id=c.channel_id AND user_id=$3)")
+            .bind(id).bind(left).bind(right).fetch_one(pool).await?;
         row.check(left, right, id)?;
         Ok(row)
     }

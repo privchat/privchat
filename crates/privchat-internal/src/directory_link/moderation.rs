@@ -545,6 +545,12 @@ pub fn position_reply(channel: i64, version: i64, base: i64, event: i64) -> Vec<
     reply
 }
 
+/// Existing, newly created, or repaired Direct. Reject unknown tags and
+/// lengths before the Logic decoder indexes the fixed-width fields.
+pub fn direct_plan_shape(data: &[u8]) -> bool {
+    matches!((data.first(), data.len()), (Some(1), 25) | (Some(2), 57) | (Some(3), 49))
+}
+
 pub fn direct_lookup_reply(left: i64, right: i64, id: Option<i64>) -> Result<Vec<u8>> {
     ensure!(left > 0 && left < right && id.is_none_or(|n| n > 0), "invalid direct lookup");
     let mut out = Vec::with_capacity(25);
@@ -736,7 +742,7 @@ impl Remote<'_> {
             .moderation_call(Query::Direct(left, right, source, source_id), self.trace)
             .await?;
         ensure!(
-            matches!((reply.first(), reply.len()), (Some(1), 25) | (Some(2), 57)),
+            direct_plan_shape(&reply),
             "direct plan unavailable"
         );
         Ok(reply)

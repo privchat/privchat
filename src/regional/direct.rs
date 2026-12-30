@@ -30,6 +30,11 @@ pub(crate) async fn get_or_create(
     };
     let (id, created) = match plan {
         DirectPlan::Existing(id) => (i64::try_from(id)?, false),
+        DirectPlan::Repair(command) => {
+            let channel = command.channel;
+            Image::RepairDirect(command).submit_projected().await?;
+            (channel, false)
+        }
         DirectPlan::New(command) => {
             let channel = command.channel;
             Image::CreateDirect(command).submit_projected().await?;

@@ -58,5 +58,75 @@ async fn opposite_senders_share_one_replayable_channel() -> Result<()> {
         .await?;
         assert_eq!(rows, (1, 2, 2));
     }
+    let channel = i64::try_from(left.id)?;
+    let service = privchat::service::ChannelService::new_with_repository(Arc::new(repo));
+    let state = "SELECT user_id,sync_version,updated_at,unread_count,is_pinned,is_muted,is_hidden
+                 FROM privchat_user_channels WHERE channel_id=$1 ORDER BY user_id";
+    type Row = (i64, i64, i64, i32, bool, bool, bool);
+    for pool in [&source, &restore] {
+        sqlx::query("DELETE FROM privchat_user_channels WHERE channel_id=$1 AND user_id=42")
+            .bind(channel)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query("UPDATE privchat_user_channels SET unread_count=8,is_pinned=true,is_muted=true,is_hidden=true
+                 WHERE channel_id=$1 AND user_id=41")
+        .bind(channel).execute(&source).await?;
+    let before: Row = sqlx::query_as(state)
+        .bind(channel)
+        .fetch_one(&source)
+        .await?;
+    let (first, reverse) = tokio::join!(
+        service.get_or_create_direct_channel(41, 42, None, None),
+        service.get_or_create_direct_channel(42, 41, None, None),
+    );
+    assert_eq!(first?, (left.id, false));
+    assert_eq!(reverse?, (left.id, false));
+    let log = recorder.log.lock().unwrap().clone();
+    assert_eq!(log.len(), 2);
+    let image: regional::Image = serde_json::from_slice(&log[1])?;
+    assert!(matches!(image, regional::Image::RepairDirect(_)));
+    assert_eq!(image.position(), None);
+    let created: regional::Image = serde_json::from_slice(&log[0])?;
+    assert_eq!(image.partition()?, created.partition()?);
+    let current: Vec<Row> = sqlx::query_as(state)
+        .bind(channel)
+        .fetch_all(&source)
+        .await?;
+    assert_eq!(current.len(), 2);
+    assert_eq!(current[0], before);
+    assert_eq!(current[1].0, 42);
+    assert!(current[1].1 > 0 && current[1].2 > 0);
+    for _ in 0..2 {
+        recording::project(&restore, &log[1]).await?;
+        let rows: Vec<Row> = sqlx::query_as(state)
+            .bind(channel)
+            .fetch_all(&restore)
+            .await?;
+        assert_eq!(rows[1], current[1]);
+    }
+    let sequence = "SELECT last_value FROM privchat_channel_entity_sync_version_seq";
+    let last: i64 = sqlx::query_scalar(sequence).fetch_one(&source).await?;
+    assert_eq!(
+        service
+            .get_or_create_direct_channel(42, 41, None, None)
+            .await?,
+        (left.id, false)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(sequence)
+            .fetch_one(&source)
+            .await?,
+        last
+    );
+    assert_eq!(recorder.log.lock().unwrap().len(), 2);
+    // A different pair must never receive the old channel's views on replay.
+    sqlx::query(
+        "UPDATE privchat_channels SET channel_type=0,direct_user2_id=41 WHERE channel_id=$1",
+    )
+    .bind(channel)
+    .execute(&restore)
+    .await?;
+    assert!(recording::project(&restore, &log[1]).await.is_err());
     Ok(())
 }

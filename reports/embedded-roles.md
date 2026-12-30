@@ -1559,16 +1559,27 @@ previews the channel, both participants and both user rows, then rolls the
 transaction back. PostgreSQL sequence gaps after a failed preview are
 expected. No conversation is published by the planner. Msg reconstructs
 the existing CreateDirect command using the original source fields and
-submits it through Raft. The WAL format is unchanged.
+submits it through Raft. The native WAL container format is unchanged.
 
-Use a planner principal on the projection primary with SELECT on channels,
+An existing channel missing either user view now produces a RepairDirect
+command. Logic freezes the timestamp and sync versions of just the missing
+rows. Msg submits it to the channel partition and waits for projection.
+The writer rechecks the pair under a shared lock. Inserts never overwrite
+existing state. A healthy reopen needs no repair command and consumes no
+sync version. Repairs keep the channel ID, return created=false and do not
+advance PTS. Assistant provisioning already carries its own repair in the
+relationship command. Neither regional path performs a follow-up insert
+from ChannelService.
+
+Use a planner principal on the projection primary with SELECT on channels and user channels,
 INSERT on channels, participants and user channels, and USAGE on the
-channel ID and channel entity version sequences. Upgrade all planning
-seeds before enabling this path. An unavailable planner or readback fails
+channel ID and channel entity version sequences. Stop writes and upgrade
+all voters, planning seeds and projection workers together before reopening
+traffic. Old binaries cannot apply RepairDirect. Do not restore a WAL
+containing this command with an older reader. An unavailable planner or readback fails
 the request without a local retry. A lost response after projection can
 be retried with the same pair. A new Msg process still needs database
-access for other operations, including legacy user row repair on an
-existing conversation. Embedded regional mode calls the same Logic
+access for other operations, including message admission. Embedded regional mode calls the same Logic
 preview and read routines directly.
 
 Operations 8 and 9 use the leased Msg moderation connection with the same
@@ -1578,7 +1589,10 @@ strings, each prefixed with a 16-bit byte count (65535 means absent).
 Source and source ID allow 64 and 256 Unicode characters respectively.
 An existing response carries tag 1, the pair and the channel ID (25 bytes).
 Tag 2 adds creation time in milliseconds and three increasing versions
-(57 bytes). Operation 9 supplies the channel ID and returns version 1
+(57 bytes). Tag 3 adds repair time in milliseconds and two signed 64-bit
+sync versions in ascending user ID order (49 bytes). A zero preserves the
+existing row. At least one version must be positive and the two must differ.
+Operation 9 requires both projected user views and supplies the channel ID and returns version 1
 plus a bounded fixed-integer big-endian bincode DirectRow. Both ends
 verify the pair and the projected channel ID. A group cannot satisfy
 this read. The service caches the validated direct members without
@@ -2617,3 +2631,19 @@ With the same development builds, two Gates, one Msg, one Logic and two
 File workers passed ten SDK phases, including the remote administrative
 permission checks and the SDK resumable upload. The fixture verified four
 publications and three claims.
+
+### Direct repair regression (2026-12-31)
+
+The regional PostgreSQL test concurrently reopened a one-sided Direct in
+both directions. It recorded one repair, replayed it twice on a second
+database, compared the restored version and timestamp, preserved the other
+user's flags and unread count, and refused replay against a different pair.
+The mTLS planner test removed both views and proved preview rollback.
+
+The two-group crash fixture removed one side after coordinator replacement.
+It required the original channel ID, two projected rows and one identical
+applied RepairDirect entry per voter. Local runs with development Msg and
+Logic and frozen Gate, File and SDK binaries from phase3-20261230212138
+passed both with PostgreSQL promotion (26.872 s) and without (27.543 s).
+Both runs ended at matching applied prefixes [39, 15]. These runs covered functional
+fault checks only.

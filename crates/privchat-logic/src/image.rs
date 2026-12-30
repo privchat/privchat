@@ -49,6 +49,7 @@ pub enum Image {
         membership_version: i64,
     },
     Rejected,
+    RepairDirect(channel::RepairDirect),
 }
 pub use privchat_internal::timeline::Event;
 
@@ -68,6 +69,7 @@ impl Image {
             Self::Device(d) => u64::try_from(d.user())?,
             Self::Account(_) => 0,
             Self::Relationship(r) => r.key(),
+            Self::RepairDirect(c) => u64::try_from(c.channel)?,
             Self::CreateDirect(c) => u64::try_from(c.channel)?,
             Self::CreateGroup(c) => u64::try_from(c.channel)?,
             Self::Delivered(r) => r.channel_id,
@@ -134,6 +136,9 @@ impl Image {
         if let Self::Relationship(r) = self {
             return r.validate();
         }
+        if let Self::RepairDirect(direct) = self {
+            return direct.validate();
+        }
         if let Self::CreateDirect(direct) = self {
             return direct.validate();
         }
@@ -188,6 +193,7 @@ impl Image {
             }
             Self::Device(d) => d.persist(tx).await,
             Self::Relationship(r) => r.persist(tx).await,
+            Self::RepairDirect(direct) => direct.persist(tx).await,
             Self::CreateDirect(direct) => direct.persist(tx).await,
             Self::CreateGroup(group) => group.persist(tx).await,
             Self::ReadCursor(change) => crate::read_cursor::persist(change, tx).await,

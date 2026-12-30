@@ -402,7 +402,7 @@ def admin_reader(db, admin, route):
     return get
 
 
-def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False):
+def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, repair_dir=None):
     listing = admin_reader(db, admin, "system-messages/senders")
     send = admin_reader(db, admin, "messages/send-system")
     ordinary = int(sql("SELECT user_id FROM privchat_users WHERE user_type=0 AND user_id>1 ORDER BY user_id LIMIT 1"))
@@ -491,6 +491,31 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False):
         until(lambda: sql(f"""SELECT count(*) FROM privchat_messages WHERE
             message_id={int(result['message_id'])} AND sender_id={bot} AND channel_id={channel}""") == "1")
         print("remote system sender demotion fenced", flush=True)
+        if repair_dir is not None:
+            # Simulate a legacy missing user row after promotion. A normal
+            # send may also upsert views, so require the repair on every voter.
+            removed = sql(f"""WITH removed AS (DELETE FROM privchat_user_channels
+                WHERE channel_id={channel} AND user_id={peer} RETURNING sync_version)
+                SELECT sync_version FROM removed""")
+            assert int(removed) > 0
+            reopened = create("", payload=dict(sender_id=bot, user_id=peer, content="repair-direct"))
+            assert reopened["success"] and int(reopened["channel_id"]) == channel
+            def verified():
+                copies = []
+                for voter in (1, 2, 3):
+                    commands = []
+                    for wal in (repair_dir/f"node-{voter}").rglob("raft.wal"):
+                        for _, data in Journal(wal).applied_rows():
+                            if b'"RepairDirect":' in data and f'"channel":{channel},'.encode() in data:
+                                commands.append(data)
+                    if len(commands) != 1:
+                        return False
+                    copies.append(commands[0])
+                return len(set(copies)) == 1
+            until(verified, 12)
+            assert sql(f"""SELECT count(*) FROM privchat_user_channels WHERE channel_id={channel}
+                AND user_id IN ({bot},{peer}) AND sync_version>0""") == "2"
+            print("remote direct repair replicated", flush=True)
         if revoke:
             assistant = peer + 1
             sql(f"""INSERT INTO privchat_users(user_id,username,user_type,qr_key)
@@ -896,7 +921,7 @@ class Acceptance:
             print("remote login audit preserved", flush=True)
             verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
             verify_direct_lookup(self.db, self.admin, self.sql, planner_log)
-            verify_system_senders(self.db, self.admin, self.sql, planner_log, stall=True)
+            verify_system_senders(self.db, self.admin, self.sql, planner_log, stall=True, repair_dir=d)
             print("remote system senders recovered", flush=True)
             print("remote direct lookup recovered", flush=True)
             print("remote login history recovered", flush=True)

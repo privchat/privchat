@@ -1157,6 +1157,20 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(
             matches!(DirectPlan::remote(&remote,owner,member,None,None).await?,DirectPlan::Existing(id) if id==direct as u64)
         );
+        sqlx::query("DELETE FROM privchat_user_channels WHERE channel_id=$1")
+            .bind(direct).execute(&pool).await?;
+        let DirectPlan::Repair(repair) = DirectPlan::remote(&remote, owner, member, None, None).await?
+        else {
+            anyhow::bail!("expected a direct repair");
+        };
+        let count = "SELECT count(*) FROM privchat_user_channels WHERE channel_id=$1";
+        assert_eq!(sqlx::query_scalar::<_,i64>(count).bind(direct).fetch_one(&pool).await?, 0);
+        let mut tx = pool.begin().await?;
+        repair.persist(&mut tx).await?;
+        tx.commit().await?;
+        assert_eq!(sqlx::query_scalar::<_,i64>(count).bind(direct).fetch_one(&pool).await?, 2);
+        assert!(matches!(DirectPlan::remote(&remote,owner,member,None,None).await?,
+            DirectPlan::Existing(id) if id==direct as u64));
         assert!(remote.direct(member, owner, None, None).await.is_err());
         let projected =
             privchat_logic::channel::DirectRow::remote(&remote, owner, member, direct).await?;

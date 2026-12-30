@@ -3865,7 +3865,10 @@ impl ChannelService {
     pub async fn ensure_assistant_direct(&self, owner: u64, assistant: u64) -> Result<(u64, bool)> {
         let (channel_id, created) =
             crate::service::assistant_direct::ensure(self.pool(), owner, assistant).await?;
-        self.ensure_user_channel_rows(channel_id, &[owner, assistant]).await?;
+        // The regional relationship command already includes both user rows.
+        if !regional::enabled() {
+            self.ensure_user_channel_rows(channel_id, &[owner, assistant]).await?;
+        }
         // Provisioning/status repair is not an explicit chat-open action. Preserve hidden state.
         if self.get_channel_opt(channel_id).await.is_none() {
             self.create_private_chat_with_id(owner, assistant, channel_id).await?;
@@ -3891,11 +3894,9 @@ impl ChannelService {
             .await
             .map_err(|e| ServerError::Database(format!("get_or_create_direct_channel: {}", e)))?;
         let channel_id = channel.id;
-        // Regional readback already validated the canonical pair after projection.
-        // New commands install both user rows atomically. Retain legacy row repair
-        // only for existing conversations and the non-regional path.
+        // Both new and repaired regional user views arrive through projection.
         let regional = regional::enabled();
-        if !regional || !created {
+        if !regional {
             self.ensure_user_channel_rows(channel_id, &[user_id, target_user_id])
                 .await?;
         }
