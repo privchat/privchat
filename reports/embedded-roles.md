@@ -2259,3 +2259,36 @@ FK, retry, device conflict, refresh and duplicate notification behavior.
 The binary/JSON compatibility test passed, Msg passed 118 tests with five
 fixture-specific skips, and 110 acceptance script tests passed. This
 diagnostic does not establish release capacity or 24-hour stability.
+
+### Login history through Logic
+
+The two service-key-protected login log GET routes share Logic's history
+reader. With regional planning enabled, authenticated Msg peers use
+operation 27 with the normal lease check and msgtrans trace metadata.
+Deploy Logic first. The audit planner already needs SELECT on the audit
+table. A page request is capped at 100 summaries. The binary request
+limit is 1 KiB and the reply limit is 256 KiB. An oversized detail record
+or an unavailable planner fails the lookup. A successful missing-record
+response is distinct from a refused read.
+
+The count and page use the same read-only repeatable-read transaction.
+SQL filters are parameterized and the page sorts by creation time and
+log ID, both descending. The receiver checks the echoed filter, total,
+page size, ordering and detail identity. Separate pages can still reflect
+new commits. Only the detail route requests the token identifier and
+variable JSON fields. The repository's full-row helpers remain available
+for embedded callers.
+
+The isolated directory integration test compared local and remote pages
+with tied timestamps and verified the empty page, detail identity, bind
+filters, Gate refusal and lease expiry. All three focused login tests
+passed. Msg passed 118 tests with five fixture-specific skips. The
+acceptance script suite passed 111 tests.
+
+The two-group lost-ACK exercise used development Msg and Logic with Gate,
+File and SDK from phase3-20261230212138. It checked HTTP authentication,
+summary fields, detail, missing records, page validation and planner SQL
+after Logic replacement and again after coordinator loss. Recovery took
+18.976 s with PostgreSQL promotion and 16.840 s with the same primary.
+Both runs verified the original log records, one message commit and
+voter prefixes [34, 14]. These are local functional checks.

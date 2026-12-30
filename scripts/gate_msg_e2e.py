@@ -954,7 +954,7 @@ with ExitStack() as stack:
                    children, targets, hits, start, start_msg, port, up, balance,
                    promote if pending_promotion or joint_promotion else None,
                    direct if args.lost_commit_receipt else None,
-                   blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic).run()
+                   blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic, admin=admin).run()
         if args.single_seed:
             replacement = seeds[args.leader-1]
             assert replacement != original_seed

@@ -250,6 +250,24 @@ class ProjectionAudit:
 LOGIN_VERIFIED = "remote login audit planned and projected"
 
 
+def verify_history_session(log, offset):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    prefix = rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: "
+    for query in (
+        rb"SELECT count\(\*\) FROM privchat_login_logs WHERE TRUE AND user_id=\$1[ \t]*$",
+        rb"SELECT log_id,user_id,device_id,device_type,device_name,ip_address,status,risk_score,"
+        rb"is_new_device,is_new_location,created_at FROM privchat_login_logs WHERE TRUE AND user_id=\$1"
+        rb" ORDER BY created_at DESC, log_id DESC LIMIT \$2 OFFSET \$3[ \t]*$",
+        rb"SELECT \* FROM privchat_login_logs WHERE log_id=\$1[ \t]*$",
+    ):
+        match = re.search(prefix + query, data)
+        if not match:
+            raise ValueError("missing Logic login history query")
+        data = data[match.end():]
+
+
 def verify_login_session(log, offset):
     # Never export token identifiers, addresses or bind parameters.
     with log.open("rb") as stream:
@@ -364,10 +382,10 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
-                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
+                "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote login history verified", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
-                "remote receipt session verified", "remote login audit preserved", "remote privacy recovered", recovery,
+                "remote receipt session verified", "remote login audit preserved", "remote login history recovered", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     if promotion:
@@ -384,6 +402,9 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("missing Logic replacement")
     if lines.count("remote notice held") != 1 or lines.count(f"remote notice delivered by {leaders[1]}") != 1:
         raise ValueError("missing replacement delivery")
+    if [line for line in lines if line.startswith("remote login history")] != [
+            "remote login history verified", "remote login history recovered"]:
+        raise ValueError("invalid login history evidence")
     if lines.count(LOGIN_VERIFIED) != 1 or lines.count("remote login audit preserved") != 1:
         raise ValueError("invalid login evidence")
     if lines.count(CLAIM_VERIFIED) != 1:
@@ -402,7 +423,7 @@ def verify_projection_log(lines, *, promotion=False):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
+    return dict(owners=rows[0], recovery_s=times[0], logic_failover=True, pg_failover=promotion, remote_login=True, remote_history=True, remote_privacy=True, remote_position=True, remote_claim=True, remote_heads=True, remote_receipt=True, remote_notice=True, file_owners=2, claimed_files=3)
 
 
 class PromotionAudit:

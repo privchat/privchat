@@ -345,6 +345,10 @@ impl ModerationService {
                 reply.extend_from_slice(&version.to_be_bytes());
                 reply
             }
+            Query::LoginHistory(data) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("audit lookup disabled"))?;
+                crate::identity::login::history::serve(pool, data).await?
+            }
             Query::LoginPlan(data) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("login planning disabled"))?;
                 crate::identity::login::planning::serve(pool, data).await?

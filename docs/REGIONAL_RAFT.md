@@ -841,7 +841,9 @@ Raft 模式下 sync/submit 在频道锁内为新消息分配连续 PTS，回执�
 
 启用 `PRIVCHAT_REMOTE_MODERATION=plan` 时，注册后的 Msg 在原有审计锁和读屏障内，通过 msgtrans 请求 Logic 预检登录记录及通知回执。先升级全部 Logic，再升级 Msg。回退时顺序相反。Logic 的 `PRIVCHAT_MODERATION_PLAN_DATABASE_URL` 必须连接主库。该角色需要 `privchat_login_logs` 的 SELECT、INSERT，三个通知列 `notification_sent`、`notification_method`、`notification_sent_at` 的 UPDATE，以及 `privchat_login_logs_log_id_seq` 的 USAGE。启动时验证这些权限。普通审核只读角色无需新增权限。
 
-预检事务在返回前回滚，已分配的日志 ID 可有间隔。禁止在该表上安装会产生不可回滚外部副作用的触发器。Msg 只提交需要变更的 LoginAudit，远程调用失败时拒绝本次预检。不要把预检结果当作登录成功，也不要在出错时绕过 Logic 直写数据库。会话和历史列表的其他读取仍需保留 Msg 的数据库配置。
+预检事务在返回前回滚，已分配的日志 ID 可有间隔。禁止在该表上安装会产生不可回滚外部副作用的触发器。Msg 只提交需要变更的 LoginAudit，远程调用失败时拒绝本次预检。不要把预检结果当作登录成功，也不要在出错时绕过 Logic 直写数据库。会话等其他业务仍需保留 Msg 的数据库配置。
+
+管理端 `GET /api/service/login-logs` 和 `GET /api/service/login-logs/{log_id}` 仍先检查 `X-Service-Key`。启用上述远程规划时，两条路径经 msgtrans 请求 Logic，其余部署调用内嵌 Logic。列表总数和当前页使用同一 PostgreSQL 只读快照，按创建时间和记录 ID 降序排列。同一时刻的记录顺序稳定，不同请求之间仍可能出现新登录。页码和每页条数必须为正数，默认每页 20 条，最多 100 条。偏移量溢出返回 HTTP 400。列表不读取令牌标识、风险详情和元数据。远程读取失败时不回退到 Msg 直查，也不返回空列表伪装成功。
 
 单 Region Raft 的 LoginAudit 按用户分片，与该用户的设备变更同序。首次使用令牌时，在会话绑定和发布在线状态之前确认审计投影。审计不可用时返回内部错误，客户端需要退避重试。已记录的同一令牌标识须匹配用户和设备，重连复用原记录。同一设备换新令牌会新增审计记录，但不再视作首次设备登录。查重和写入经过写屏障，首次登录增加一次共识与等待 PostgreSQL 投影的延迟。单体和非 Raft 部署保留后台写入。
 

@@ -1355,7 +1355,11 @@ async fn list_login_logs(
 
     let page = params.page.unwrap_or(1);
     let page_size = params.page_size.unwrap_or(20).min(100);
-    let offset = (page - 1) * page_size;
+    if page < 1 || page_size < 1 {
+        return Err(ServerError::Validation("页码和每页条数必须为正数".into()));
+    }
+    let offset = (page - 1).checked_mul(page_size)
+        .ok_or_else(|| ServerError::Validation("分页范围过大".into()))?;
 
     let query = crate::repository::LoginLogQuery {
         user_id: params.user_id,
@@ -1368,36 +1372,11 @@ async fn list_login_logs(
         offset: Some(offset),
     };
 
-    let total = state
+    let (total, log_list) = state
         .login_log_repository
-        .count_user_logs(&query)
+        .admin_page(query)
         .await
-        .map_err(|e| ServerError::Database(format!("统计登录日志失败: {}", e)))?;
-
-    let logs = state
-        .login_log_repository
-        .get_user_logs(query)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询登录日志失败: {}", e)))?;
-
-    let log_list: Vec<Value> = logs
-        .into_iter()
-        .map(|log| {
-            json!({
-                "log_id": log.log_id,
-                "user_id": log.user_id,
-                "device_id": log.device_id.to_string(),
-                "device_type": log.device_type,
-                "device_name": log.device_name,
-                "ip_address": log.ip_address,
-                "status": log.status,
-                "risk_score": log.risk_score,
-                "is_new_device": log.is_new_device,
-                "is_new_location": log.is_new_location,
-                "created_at": log.created_at,
-            })
-        })
-        .collect();
+        .map_err(|_| ServerError::Database("查询登录日志失败".into()))?;
 
     Ok(ApiEnvelope::ok(json!({
         "logs": log_list,

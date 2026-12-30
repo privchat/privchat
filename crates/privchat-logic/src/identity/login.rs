@@ -2,6 +2,7 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+pub mod history;
 pub mod planning;
 /// 登录日志记录
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]

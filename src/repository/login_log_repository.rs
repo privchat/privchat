@@ -20,22 +20,11 @@ use moka::future::Cache;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
-use uuid::Uuid;
+use privchat_logic::identity::login::history::{Answer, Request, Summary};
 
 pub use privchat_logic::identity::login::{CreateLoginLogRequest,LoginLog};
 
-/// 登录日志查询条件
-#[derive(Debug, Clone, Default)]
-pub struct LoginLogQuery {
-    pub user_id: Option<i64>,
-    pub device_id: Option<Uuid>,
-    pub ip_address: Option<String>,
-    pub status: Option<i16>, // 0: Success, 1: Suspicious, 2: Blocked
-    pub start_time: Option<i64>,
-    pub end_time: Option<i64>,
-    pub limit: Option<i64>,
-    pub offset: Option<i64>,
-}
+pub use privchat_logic::identity::login::history::LoginLogQuery;
 
 /// 登录日志仓库
 pub struct LoginLogRepository {
@@ -197,169 +186,39 @@ impl LoginLogRepository {
 
     /// 获取用户的登录日志
     pub async fn get_user_logs(&self, query: LoginLogQuery) -> Result<Vec<LoginLog>> {
-        let mut sql = String::from(
-            r#"
-            SELECT
-                log_id, user_id, device_id, token_jti, token_created_at, token_first_used_at,
-                device_type, device_name, device_model, os_version,
-                app_id, app_version, ip_address, user_agent,
-                login_method, auth_source,
-                status, risk_score, is_new_device, is_new_location, risk_factors,
-                notification_sent, notification_method, notification_sent_at,
-                metadata, created_at
-            FROM privchat_login_logs
-            WHERE 1=1
-            "#,
-        );
-
-        let mut bind_count = 0;
-        if query.user_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND user_id = ${}", bind_count));
-        }
-        if query.device_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND device_id = ${}", bind_count));
-        }
-        if query.ip_address.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND ip_address = ${}", bind_count));
-        }
-        if query.status.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND status = ${}", bind_count));
-        }
-        if query.start_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND created_at >= ${}", bind_count));
-        }
-        if query.end_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND created_at <= ${}", bind_count));
-        }
-
-        sql.push_str(" ORDER BY created_at DESC");
-
-        if let Some(_limit) = query.limit {
-            bind_count += 1;
-            sql.push_str(&format!(" LIMIT ${}", bind_count));
-        }
-        if let Some(_offset) = query.offset {
-            bind_count += 1;
-            sql.push_str(&format!(" OFFSET ${}", bind_count));
-        }
-
-        let mut query_builder = sqlx::query_as::<_, LoginLog>(&sql);
-
-        if let Some(user_id) = query.user_id {
-            query_builder = query_builder.bind(user_id);
-        }
-        if let Some(device_id) = query.device_id {
-            query_builder = query_builder.bind(device_id);
-        }
-        if let Some(ip_address) = query.ip_address {
-            query_builder = query_builder.bind(ip_address);
-        }
-        if let Some(status) = query.status {
-            query_builder = query_builder.bind(status);
-        }
-        if let Some(start_time) = query.start_time {
-            query_builder = query_builder.bind(start_time);
-        }
-        if let Some(end_time) = query.end_time {
-            query_builder = query_builder.bind(end_time);
-        }
-        if let Some(limit) = query.limit {
-            query_builder = query_builder.bind(limit);
-        }
-        if let Some(offset) = query.offset {
-            query_builder = query_builder.bind(offset);
-        }
-
-        let logs = query_builder.fetch_all(&*self.db_pool).await?;
-
-        Ok(logs)
+        query.rows(&self.db_pool).await
     }
 
-    /// Count login logs with the same filters used by [get_user_logs].
     pub async fn count_user_logs(&self, query: &LoginLogQuery) -> Result<i64> {
-        let mut sql = String::from("SELECT COUNT(*) FROM privchat_login_logs WHERE 1=1");
-        let mut bind_count = 0;
-
-        if query.user_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND user_id = ${}", bind_count));
-        }
-        if query.device_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND device_id = ${}", bind_count));
-        }
-        if query.ip_address.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND ip_address = ${}", bind_count));
-        }
-        if query.status.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND status = ${}", bind_count));
-        }
-        if query.start_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND created_at >= ${}", bind_count));
-        }
-        if query.end_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND created_at <= ${}", bind_count));
-        }
-
-        let mut query_builder = sqlx::query_scalar::<_, i64>(&sql);
-        if let Some(user_id) = query.user_id {
-            query_builder = query_builder.bind(user_id);
-        }
-        if let Some(device_id) = query.device_id {
-            query_builder = query_builder.bind(device_id);
-        }
-        if let Some(ip_address) = &query.ip_address {
-            query_builder = query_builder.bind(ip_address);
-        }
-        if let Some(status) = query.status {
-            query_builder = query_builder.bind(status);
-        }
-        if let Some(start_time) = query.start_time {
-            query_builder = query_builder.bind(start_time);
-        }
-        if let Some(end_time) = query.end_time {
-            query_builder = query_builder.bind(end_time);
-        }
-
-        Ok(query_builder.fetch_one(&*self.db_pool).await?)
+        query.count(&self.db_pool).await
     }
 
-    /// 根据 log_id 获取登录日志详情（管理 API）
+    async fn history(&self, request: Request) -> Result<Answer> {
+        let Some(view) = self.planner.get() else {
+            return request.execute(&self.db_pool).await;
+        };
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        let reply = remote.login_history(&request.encode()?).await?;
+        request.decode_reply(&reply)
+    }
+
+    pub async fn admin_page(&self, query: LoginLogQuery) -> Result<(i64, Vec<Summary>)> {
+        let Answer::Page { total, logs } = self.history(Request::Page(query)).await? else {
+            anyhow::bail!("missing audit page")
+        };
+        Ok((total, logs))
+    }
+
     pub async fn get_by_id(&self, log_id: i64) -> Result<Option<LoginLog>> {
-        let log = sqlx::query_as!(
-            LoginLog,
-            r#"
-            SELECT
-                log_id, user_id, device_id, token_jti, token_created_at, token_first_used_at,
-                device_type, device_name, device_model, os_version,
-                app_id, app_version, ip_address, user_agent,
-                login_method, auth_source,
-                status, risk_score, is_new_device, is_new_location, risk_factors,
-                notification_sent, notification_method, notification_sent_at,
-                metadata, created_at
-            FROM privchat_login_logs
-            WHERE log_id = $1
-            LIMIT 1
-            "#,
-            log_id,
-        )
-        .fetch_optional(&*self.db_pool)
-        .await?;
-
-        Ok(log)
+        let Answer::Detail(row) = self.history(Request::Detail(log_id)).await? else {
+            anyhow::bail!("missing audit detail response")
+        };
+        Ok(row.map(|row| *row))
     }
 
-    /// 标记通知已发送
     pub async fn mark_notification_sent(
         &self,
         log_id: i64,

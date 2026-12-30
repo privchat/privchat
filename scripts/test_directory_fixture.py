@@ -7,6 +7,29 @@ from unittest.mock import Mock, patch
 
 
 class LoginEvidence(unittest.TestCase):
+    def test_history_requires_remote_count_page_and_detail_after_offset(self):
+        from directory_fixture import verify_history_session
+        prefix = b"logic-planner LOG: execute sqlx_s_1: "
+        rows = [prefix + text + b"\n" for text in (
+            b"SELECT count(*) FROM privchat_login_logs WHERE TRUE AND user_id=$1",
+            b"SELECT log_id,user_id,device_id,device_type,device_name,ip_address,status,risk_score,"
+            b"is_new_device,is_new_location,created_at FROM privchat_login_logs WHERE TRUE AND user_id=$1"
+            b" ORDER BY created_at DESC, log_id DESC LIMIT $2 OFFSET $3",
+            b"SELECT * FROM privchat_login_logs WHERE log_id=$1",
+        )]
+        good = b"".join(rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"pg.log"
+            log.write_bytes(good)
+            verify_history_session(log, 0)
+            for bad in (good.replace(b"logic-planner", b"msg"), b"".join(reversed(rows)),
+                        good.replace(b"created_at DESC, log_id DESC", b"created_at DESC"),
+                        good.replace(b"log_id,user_id", b"log_id,token_jti,user_id"),
+                        *[good.replace(row, b"") for row in rows]):
+                log.write_bytes(good + bad)
+                with self.assertRaises(ValueError):
+                    verify_history_session(log, len(good))
+
     def test_only_post_handoff_planner_statements_in_order(self):
         from directory_fixture import verify_login_session
         prefix = b"logic-planner LOG: execute sqlx_s_1: "
@@ -245,6 +268,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote Logic replaced and leases renewed",
             "remote login audit planned and projected",
+            "remote login history verified",
             "remote privacy plan applied",
             "remote notice held",
             "remote timeline position verified",
@@ -258,6 +282,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote notice delivered by 3",
             "remote receipt session verified",
             "remote login audit preserved",
+            "remote login history recovered",
             "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",

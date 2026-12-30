@@ -1482,6 +1482,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
+        let history = privchat_logic::identity::login::history::Request::Detail(1).encode()?;
+        assert!(wrong.login_history(&history).await.is_err());
         assert!(wrong.login_plan(&login_request).await.is_err());
         assert!(wrong.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.projected_receipt(member, receipt_device, 1).await.is_err());
@@ -1501,6 +1503,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.login_history(&history).await.is_err());
         assert!(remote.login_plan(&login_request).await.is_err());
         assert!(remote.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(remote.projected_receipt(member, receipt_device, 1).await.is_err());
@@ -1999,6 +2002,7 @@ async fn audit_planning(
         anyhow::bail!("audit duplicated")
     };
     assert_eq!(old, row);
+    audit_history(pool, remote, &row).await?;
     let mut conflict = req.clone();
     conflict.device_id = Uuid::new_v4();
     assert!(remote
@@ -2065,4 +2069,84 @@ async fn audit_planning(
     assert!(remote.login_plan(&trailing).await.is_err());
     assert!(remote.login_plan(&vec![1; 65537]).await.is_err());
     Ok(data)
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn audit_history(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    row: &privchat_logic::identity::login::LoginLog,
+) -> Result<()> {
+    use privchat_logic::identity::login::{
+        history::{Answer, LoginLogQuery, Request},
+        LoginAudit,
+    };
+    let mut second = row.clone();
+    second.log_id = sqlx::query_scalar("SELECT nextval('privchat_login_logs_log_id_seq')")
+        .fetch_one(pool)
+        .await?;
+    second.token_jti = Uuid::new_v4().to_string();
+    second.is_new_device = false;
+    let mut tx = pool.begin().await?;
+    LoginAudit::Created(Box::new(second.clone()))
+        .persist(&mut tx)
+        .await?;
+    tx.commit().await?;
+    let q = LoginLogQuery {
+        user_id: Some(row.user_id),
+        device_id: Some(row.device_id),
+        ip_address: Some(row.ip_address.clone()),
+        status: Some(row.status),
+        start_time: Some(row.created_at),
+        end_time: Some(row.created_at),
+        limit: Some(1),
+        offset: Some(0),
+    };
+    assert_eq!(q.count(pool).await?, 2);
+    assert_eq!(q.rows(pool).await?, vec![second.clone()]);
+    for (offset, expected) in [(0, Some(second.log_id)), (1, Some(row.log_id)), (2, None)] {
+        let request = Request::Page(LoginLogQuery {
+            offset: Some(offset),
+            ..q.clone()
+        });
+        let bytes = remote.login_history(&request.encode()?).await?;
+        for token in [&row.token_jti, &second.token_jti] {
+            assert!(!bytes.windows(token.len()).any(|s| s == token.as_bytes()));
+        }
+        let Answer::Page { total, logs } = request.decode_reply(&bytes)? else {
+            anyhow::bail!("missing audit page")
+        };
+        assert_eq!(total, 2);
+        assert_eq!(logs.first().map(|r| r.log_id), expected);
+        let Answer::Page {
+            total: direct,
+            logs: local,
+        } = request.execute(pool).await?
+        else {
+            anyhow::bail!("missing local page")
+        };
+        assert_eq!((total, logs), (direct, local));
+    }
+    let filter = Request::Page(LoginLogQuery {
+        ip_address: Some("x' OR TRUE --".into()),
+        ..q
+    });
+    assert!(
+        matches!(filter.decode_reply(&remote.login_history(&filter.encode()?).await?)?,
+        Answer::Page{total:0,logs} if logs.is_empty())
+    );
+    let detail = Request::Detail(row.log_id);
+    let bytes = remote.login_history(&detail.encode()?).await?;
+    assert!(matches!(detail.decode_reply(&bytes)?,Answer::Detail(Some(found)) if *found==*row));
+    assert!(Request::Detail(second.log_id).decode_reply(&bytes).is_err());
+    let absent = Request::Detail(-1);
+    assert!(matches!(
+        absent.decode_reply(&remote.login_history(&absent.encode()?).await?)?,
+        Answer::Detail(None)
+    ));
+    let mut trailing = detail.encode()?;
+    trailing.push(1);
+    assert!(remote.login_history(&trailing).await.is_err());
+    assert!(remote.login_history(&vec![1; 1025]).await.is_err());
+    Ok(())
 }
