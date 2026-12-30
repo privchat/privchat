@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from gate_msg_acceptance import actor_sample, report_submit_waits, until
+from gate_msg_acceptance import actor_sample, report_lookup_failures, report_submit_waits, until
 from gate_soak_status import check_native_wal, check_hot_pages, check_proposal_lanes
 
 
@@ -479,6 +479,7 @@ class Capacity:
                     registrations=sum(b"registered at" in line for line in log)
                 report_line("gate",i,"registrations",registrations,"drain",self.stats(name),flush=True)
             if self.raft:
+                report_lookup_failures(self.tmp, kind)
                 report_line("voter log events", {node: voter_events(self.tmp/f"raft-{node}.log")
                                                   for node in self.voter_ids})
                 report_line("order failures in coordinator log tail", order_failures(self.tmp/self.leader_log))

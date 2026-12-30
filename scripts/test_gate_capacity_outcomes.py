@@ -107,6 +107,23 @@ class CapacityOutcomes(unittest.TestCase):
                 report_lookup_failures(root)
             self.assertEqual(out.getvalue(), "burst Msg snapshot failures {'refused': 2}\n")
 
+    def test_soak_lookup_evidence_includes_backup_without_raw_log_fields(self):
+        from gate_msg_acceptance import report_lookup_failures
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"logic.log").write_text("logic_read_failure heads lookup timeout\n")
+            (root/"backup.log").write_text("logic_read_failure snapshot grant refused\n"
+                "logic_read_failure snapshot grant timeout secret\n")
+            (root/"raft-1.log").write_text("msg_snapshot_failure timeout\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                report_lookup_failures(root, "soak")
+            self.assertEqual(out.getvalue().splitlines(), [
+                "soak Logic failures {'heads lookup timeout': 1}",
+                "soak backup Logic failures {'snapshot grant refused': 1}",
+                "soak Msg snapshot failures {'timeout': 1}",
+            ])
+
     def test_burst_worker_failure_redacts_raw_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

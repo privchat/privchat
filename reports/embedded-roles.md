@@ -1262,7 +1262,7 @@ Logic acquires the delivery permit before the shared permit. Cancellation
 releases both. The live grant check runs after admission so queued calls
 cannot rely on an earlier registration.
 
-With `PRIVCHAT_SUBMIT_TIMING` enabled, refusals and timeouts emit a
+With `PRIVCHAT_SUBMIT_TIMING` or `PRIVCHAT_LOOKUP_FAILURES` enabled, refusals and timeouts emit a
 `logic_read_failure` record with fixed operation, stage and outcome labels.
 Msg distinguishes timeout, transport failure and negative replies with
 `msg_snapshot_failure`. Burst diagnostics count complete records in the last MiB. They never
@@ -1939,9 +1939,13 @@ The local direct soak of ca479d4 stopped after 54 completed batches
 with code 3 (channel snapshot unavailable). The error alone does not
 identify a transport failure, a lease change or a Logic refusal.
 
-For a channel snapshot with multiple Logic seeds, Msg can repeat a failed
+For channel snapshots, heads and both receipt reads with multiple Logic seeds,
+Msg can repeat a failed
 connection or transport exchange once within the original 500 ms deadline.
-It keeps the same admission permit, encoded request, trace metadata and
+The first attempt gets 60% of the remaining budget so a silent TLS peer or
+stalled RPC leaves time for another seed. A slow healthy primary can therefore
+be abandoned early, even when the backup is unavailable. Single-seed reads
+retain the full budget. Msg keeps the same admission permit, encoded request, trace metadata and
 Msg grant. Failed connections are evicted by identity so a concurrent
 replacement survives. The normal seed rotation supplies the next connection.
 A changed grant, an expired budget or a completed response ends the exchange.
@@ -1959,7 +1963,9 @@ It cuts the established msgtrans mTLS tunnel to the first process while
 leaving Msg registration live, changes a nickname and issues one snapshot
 call. Only the second process is reachable through the configured read
 seeds. The returned nickname must reflect the change and the Msg grant
-must remain identical. Use a fresh disposable database for each run.
+must remain identical. The test repeats these checks with a stalled TLS
+handshake and a stalled established tunnel that stays open. Use a fresh
+disposable database for each run.
 
 ```sh
 cargo test --locked -p privchat-logic --features directory-link --test directory -- remote_moderation_checks_claim_role_and_lease --ignored

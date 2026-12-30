@@ -563,7 +563,8 @@ impl SessionHandler for Handler {
                 };
                 let response = result.ok().and_then(Result::ok);
                 tracing::debug!(traceId=%trace.simple(),operation=phase.0,stage=phase.1,outcome,"moderation lookup");
-                if response.is_none() && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some() {
+                if response.is_none() && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
+                    || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some()) {
                     eprintln!("logic_read_failure {} {} {}", phase.0, phase.1, outcome);
                 }
                 let _ = tokio::time::timeout(

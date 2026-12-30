@@ -761,6 +761,48 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                 recovered.members[1].nickname.as_deref(),
                 Some("after-disconnect")
             );
+            // A TCP connection can remain open after the read path stops.
+            // Test both a blocked TLS handshake and a silent established peer.
+            for warm in [false, true] {
+                let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                config.seeds = vec![relay.local_addr()?, seeds[1]];
+                let mut stalled = msg.view();
+                stalled.enable_moderation_plans(&config)?;
+                let caller = Remote { view: &stalled, trace };
+                let (stop, paused) = tokio::sync::oneshot::channel::<()>();
+                let (observed, mut blocked) = tokio::sync::oneshot::channel();
+                let tunnel = tokio::spawn(async move {
+                    let (mut incoming, _) = relay.accept().await?;
+                    drop(relay);
+                    let mut upstream = tokio::net::TcpStream::connect(primary).await?;
+                    if warm {
+                        tokio::select! {
+                            _ = paused => (),
+                            _ = tokio::io::copy_bidirectional(&mut incoming, &mut upstream) =>
+                                anyhow::bail!("relay closed before pause"),
+                        }
+                    }
+                    let _ = observed.send(());
+                    // Keep both sockets open without relaying more bytes.
+                    std::future::pending::<()>().await;
+                    Ok::<_, anyhow::Error>(())
+                });
+                if warm {
+                    snapshot::remote(&caller, group_id, None).await?.unwrap();
+                    stop.send(()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(1), &mut blocked).await??;
+                }
+                let name = if warm { "after-stalled-rpc" } else { "after-stalled-tls" };
+                rename(name).await?;
+                let result = snapshot::remote(&caller, group_id, None).await;
+                let blocked_peer = !tunnel.is_finished() && (warm || blocked.try_recv().is_ok());
+                tunnel.abort();
+                let _ = tunnel.await;
+                assert!(blocked_peer);
+                let updated = result?.unwrap();
+                assert_eq!(updated.members[1].nickname.as_deref(), Some(name));
+                assert!(stalled.projection_grant()? == grant);
+            }
             rename("test").await?;
             assert_eq!(recovered.policy.unwrap().owner_id, owner);
             assert_eq!(recovered.members.len(), 2);

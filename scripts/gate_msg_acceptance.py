@@ -136,23 +136,24 @@ def failure_tail(path):
 
 
 def logic_failures(path):
-    rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|other) "
+    rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|position|receipt|wire_receipt|heads|other) "
                       rb"(?:decode|admission|grant|lookup) (?:refused|timeout))\n", failure_tail(path))
     return dict(Counter(row.decode("ascii") for row in rows))
 
 
-def report_lookup_failures(directory):
+def report_lookup_failures(directory, scenario="burst"):
     # Count only fixed categories on complete lines. Never echo identifiers,
     # database errors, trace metadata or untrusted message contents.
-    failures = logic_failures(directory/"logic.log")
-    if failures:
-        print("burst Logic failures", failures, flush=True)
+    for name, label in (("logic.log", "Logic"), ("backup.log", "backup Logic")):
+        failures = logic_failures(directory/name)
+        if failures:
+            print(scenario, label, "failures", failures, flush=True)
     tags = Counter()
     for path in directory.glob("raft-*.log"):
         rows = re.findall(rb"(?m)^msg_snapshot_failure (timeout|transport|refused)\n", failure_tail(path))
         tags.update(row.decode("ascii") for row in rows)
     if tags:
-        print("burst Msg snapshot failures", dict(tags), flush=True)
+        print(scenario, "Msg snapshot failures", dict(tags), flush=True)
 
 
 def burst_markers(clients, name):

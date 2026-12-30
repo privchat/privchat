@@ -748,23 +748,35 @@ async fn moderation_exchange<F, Fut>(
     mut exchange: F,
 ) -> Result<bytes::Bytes>
 where
-    F: FnMut() -> Fut,
+    F: FnMut(tokio::time::Instant) -> Fut,
     Fut: std::future::Future<Output = Result<bytes::Bytes>>,
 {
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
-    let mut retry = seeds > 1 && (snapshot || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
+    let mut retry = seeds > 1
+        && (snapshot || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
         ensure!(current(), "Msg lease changed");
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "Logic deadline elapsed"
-        );
-        let result = exchange().await;
+        let now = tokio::time::Instant::now();
+        ensure!(now < deadline, "Logic deadline elapsed");
+        // Reserve 40% of the remaining RPC budget for one fresh transport.
+        // Even a silent TLS peer must leave time to reach the next seed.
+        // Msg drops its first wait before retrying. Logic can still be
+        // finishing the read, so this path must not allocate or mutate.
+        let attempt = if retry {
+            now + (deadline - now) * 3 / 5
+        } else {
+            deadline
+        };
+        let result = exchange(attempt).await;
         ensure!(current(), "Msg lease changed");
-        if snapshot && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some() {
+        if snapshot
+            && !matches!(&result, Ok(data) if data.first() == Some(&1))
+            && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
+                || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some())
+        {
             match &result {
-                Err(_) if tokio::time::Instant::now() >= deadline => {
+                Err(_) if tokio::time::Instant::now() >= attempt => {
                     eprintln!("msg_snapshot_failure timeout")
                 }
                 Err(_) => eprintln!("msg_snapshot_failure transport"),
@@ -772,7 +784,8 @@ where
                 _ => (),
             }
         }
-        if !retry || result.is_ok() || tokio::time::Instant::now() >= deadline {
+        ensure!(tokio::time::Instant::now() < deadline, "Logic deadline elapsed");
+        if !retry || result.is_ok() {
             return result;
         }
         retry = false;
@@ -839,36 +852,39 @@ impl View {
         );
         let data = query.encode(grant)?;
         let current = || self.locally_ready() && self.projection_grant().ok() == Some(grant);
-        moderation_exchange(&query, link.tls.seeds.len(), deadline, current, || async {
-            let client = tokio::time::timeout_at(deadline, async {
-                let mut slot = connection.lock().await;
-                if let Some(c) = &slot.1 {
-                    return Ok::<_, anyhow::Error>(c.clone());
-                }
-                let tls = &link.tls;
-                let addr = tls.seeds[slot.0].address;
-                slot.0 = (slot.0 + 1) % tls.seeds.len();
-                let client =
-                    Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
-                slot.1 = Some(client.clone());
-                Ok(client)
-            })
-            .await??;
-            ensure!(
-                self.locally_ready() && self.projection_grant()? == grant,
-                "Msg lease changed"
-            );
-            let result =
-                tokio::time::timeout_at(deadline, client.moderation_request(data.clone(), trace))
-                    .await;
-            if !matches!(&result, Ok(Ok(_))) {
-                if let Ok(mut slot) = tokio::time::timeout_at(deadline, connection.lock()).await {
-                    if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
-                        slot.1 = None;
+        moderation_exchange(&query, link.tls.seeds.len(), deadline, current, |attempt| {
+            let data = &data;
+            async move {
+                let client = tokio::time::timeout_at(attempt, async {
+                    let mut slot = connection.lock().await;
+                    if let Some(c) = &slot.1 {
+                        return Ok::<_, anyhow::Error>(c.clone());
+                    }
+                    let tls = &link.tls;
+                    let addr = tls.seeds[slot.0].address;
+                    slot.0 = (slot.0 + 1) % tls.seeds.len();
+                    let client =
+                        Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
+                    slot.1 = Some(client.clone());
+                    Ok(client)
+                })
+                .await??;
+                ensure!(
+                    self.locally_ready() && self.projection_grant()? == grant,
+                    "Msg lease changed"
+                );
+                let result =
+                    tokio::time::timeout_at(attempt, client.moderation_request(data.clone(), trace))
+                        .await;
+                if !matches!(&result, Ok(Ok(_))) {
+                    if let Ok(mut slot) = tokio::time::timeout_at(deadline, connection.lock()).await {
+                        if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                            slot.1 = None;
+                        }
                     }
                 }
+                result?
             }
-            result?
         })
         .await
     }
@@ -912,6 +928,7 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         (&snapshot, 2, false, false, 1),
         (&snapshot, 1, true, false, 1),
         (&Query::Position(1, 2), 2, true, false, 1),
+        (&Query::LoginPlan(&[1]), 2, true, false, 1),
     ] {
         let count = Cell::new(0);
         let result = moderation_exchange(
@@ -919,7 +936,7 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
             seeds,
             Instant::now() + Duration::from_secs(1),
             || allowed || count.get() == 0,
-            || {
+            |_| {
                 count.set(count.get() + 1);
                 std::future::ready(if refused {
                     Ok(bytes::Bytes::from_static(&[0]))
@@ -949,7 +966,7 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         3,
         Instant::now() + Duration::from_secs(1),
         || true,
-        || {
+        |_| {
             calls += 1;
             std::future::ready(Err(anyhow::anyhow!("offline")))
         }
@@ -962,8 +979,49 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         2,
         Instant::now(),
         || true,
-        || { std::future::ready(Ok(bytes::Bytes::new())) }
+        |_| { std::future::ready(Ok(bytes::Bytes::new())) }
     )
     .await
     .is_err());
+}
+
+#[tokio::test]
+async fn stalled_snapshot_leaves_time_for_another_seed_only_under_the_same_grant() -> Result<()> {
+    use crate::directory_link::moderation::Query;
+    use std::cell::Cell;
+    use tokio::time::Instant;
+
+    for valid in [true, false] {
+        let calls = Cell::new(0);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(500);
+        let result = moderation_exchange(
+            &Query::Channel(9, None),
+            2,
+            deadline,
+            || valid || calls.get() == 0,
+            |until| {
+                let first = calls.replace(calls.get() + 1) == 0;
+                async move {
+                    if first {
+                        assert!(until < deadline && until > started);
+                        tokio::time::timeout_at(until, std::future::pending::<()>()).await?;
+                    } else {
+                        assert_eq!(until, deadline);
+                    }
+                    Ok(bytes::Bytes::from_static(&[1]))
+                }
+            },
+        ).await;
+        assert_eq!(calls.get(), if valid { 2 } else { 1 });
+        assert_eq!(result.is_ok(), valid);
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for (query, seeds) in [(Query::Channel(1, None), 1), (Query::Position(1, 5), 2)] {
+        moderation_exchange(&query, seeds, deadline, || true, |until| {
+            assert_eq!(until, deadline);
+            std::future::ready(Ok(bytes::Bytes::new()))
+        }).await?;
+    }
+    Ok(())
 }
