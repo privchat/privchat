@@ -2716,7 +2716,7 @@ pub fn init_read_detail_retention_days(days: i64) {
     let _ = READ_DETAIL_RETENTION_DAYS.set(days.max(0));
 }
 
-/// 发送时用它算截止时间；查询时优先用消息上已固定的值，见 policy::authorize_read_detail。
+/// 发送时用它算截止时间；查询时优先用消息上已固定的值，见 privchat_logic::channel::detail::Access::authorize。
 pub fn read_detail_retention_days_global() -> i64 {
     *READ_DETAIL_RETENTION_DAYS
         .get()

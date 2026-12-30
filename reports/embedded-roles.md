@@ -1245,6 +1245,32 @@ readers, including older cursors when the newest update has a lower PTS.
 A failed remote read fails sync without advancing its version. The result
 can lag Raft until projection catches up.
 
+## Read receipt counts and reader lists
+
+Operation 14 serves both RPCs through the same Logic implementation.
+Deploy the planner before Msg. In addition to cursor and membership
+access it needs SELECT on `privchat_messages`,
+`privchat_channel_membership_interval` and the `user_id`, `display_name`
+and `avatar_url` columns of `privchat_users`. Msg supplies the authenticated
+requester and server retention setting. The public RPC checks the
+configured receipt mode before issuing a query.
+
+Logic opens a read-only repeatable-read transaction per request. It
+checks the message sender, channel, current access, revocation and
+deletion. The fixed expiry on the message takes precedence over the
+legacy send-time fallback. Logic rechecks expiry before returning a
+successful result. This is a projected snapshot. Revocations and exits
+become visible once their projection commits.
+
+An eligible recipient has an interval with `joined_pts < message_pts`
+and no exit before that message. Counts include distinct eligible
+recipients across all pages. A count-only request (limit zero) returns
+no identities. A list request selects up to 100 readers ordered by user
+ID, loads public profiles in one batch and uses one extra ID to determine
+`has_more`. Later pages have their own snapshot. Refresh from the start
+to see new readers below the last ID. A failed remote query never falls
+back to a cached roster or an empty successful result.
+
 ## Direct conversation creation
 
 In a single Region with `PRIVCHAT_REMOTE_MODERATION=plan`, Msg holds the

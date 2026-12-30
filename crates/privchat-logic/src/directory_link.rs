@@ -124,6 +124,13 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Detail(request) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
+                crate::channel::detail::serve(pool, request).await?
+            }
             Query::Cursors(user, since, scope, limit) => {
                 let pool = self
                     .planner

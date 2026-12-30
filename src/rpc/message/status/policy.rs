@@ -41,57 +41,63 @@ pub fn read_detail_retention_days(config: &crate::config::MessageConfig) -> i64 
     config.read_detail_retention_days.max(0)
 }
 
-/// 已读明细查询的**唯一**授权入口：人数与名单共用。
-///
-/// 逐条对应 READ_STATUS_SPEC §6.5.5：
-/// 1. 请求者是该消息的发送者；
-/// 2. 消息属于所声明的频道；
-/// 3. 消息未撤回；
-/// 4. 未超过 §6.5.4 的窗口。
-///
-/// 返回明细截止时间，交给调用方下发——客户端据此决定显不显示入口，不自己写死天数。
-pub fn authorize_read_detail(
+use privchat_internal::moderation::DetailQuery;
+use privchat_logic::channel::detail::{Denied, Page};
+
+fn denial(reason: Denied) -> RpcError {
+    match reason {
+        Denied::Missing => RpcError::not_found("消息不存在"),
+        Denied::Channel => RpcError::validation("message_id 与 channel_id 不匹配"),
+        Denied::Sender => RpcError::forbidden("only the sender may query who read this message"),
+        Denied::Membership => RpcError::forbidden("requester no longer has access to this channel"),
+        Denied::Revoked => RpcError::not_found("message is revoked"),
+        Denied::Expired => RpcError::forbidden("read detail window expired"),
+    }
+}
+
+pub async fn read_detail(
+    services: &crate::rpc::RpcServiceContext,
+    requester: u64,
+    channel: u64,
+    message: u64,
+    after: u64,
+    limit: u8,
+) -> RpcResult<Page> {
+    let invalid = |_| RpcError::validation("invalid read detail ID");
+    let query = DetailQuery {
+        user: i64::try_from(requester).map_err(invalid)?,
+        channel: i64::try_from(channel).map_err(invalid)?,
+        message: i64::try_from(message).map_err(invalid)?,
+        days: read_detail_retention_days(&services.config.message),
+        after: i64::try_from(after).map_err(invalid)?,
+        limit,
+    };
+    query.check().map_err(|_| RpcError::validation("invalid read detail query"))?;
+    services.read_state_service.read_detail(query).await
+        .map_err(|e| RpcError::internal(e.to_string()))?
+        .map_err(denial)
+}
+
+#[cfg(test)]
+fn authorize_read_detail(
     requester_id: u64,
     message: &crate::model::message::Message,
     channel_id: u64,
     channel: &crate::model::channel::Channel,
     retention_days: i64,
-) -> RpcResult<chrono::DateTime<chrono::Utc>> {
-    if message.channel_id != channel_id {
-        return Err(RpcError::validation(
-            "message_id 与 channel_id 不匹配".to_string(),
-        ));
-    }
-    // 只有发送者能看谁读了自己的消息。三家产品一致，没有争议。
-    if message.sender_id != requester_id {
-        return Err(RpcError::forbidden(
-            "only the sender may query who read this message".to_string(),
-        ));
-    }
-    // 🔴 "以前发过" ≠ "现在还能看"。被移出群之后不该还能查群成员的阅读情况。
-    // 只校验 message.channel_id == channel_id 是不够的——那只说明消息属于这个频道。
-    if !channel.is_member(requester_id) {
-        return Err(RpcError::forbidden(
-            "requester no longer has access to this channel".to_string(),
-        ));
-    }
-    if message.revoked || message.deleted {
-        return Err(RpcError::not_found("message is revoked".to_string()));
-    }
-    // 🔴 优先用消息上**固定**的截止时间。
-    //
-    // 若每次都按当前配置现算，把保留期从 7 天调到 30 天会让早已过期的旧名单重新开放，
-    // 违反 §6.5.4。存量消息没有这个字段时才回落到"发送时间 + 当前配置"。
-    let expires_at = message
-        .read_detail_expires_at
-        .unwrap_or(message.created_at + chrono::Duration::days(retention_days));
-    if chrono::Utc::now() >= expires_at {
-        // 过期要能和"无人已读"区分开：这里必须是错误，不能返回空列表。
-        return Err(RpcError::forbidden(
-            "read detail window expired".to_string(),
-        ));
-    }
-    Ok(expires_at)
+) -> RpcResult<i64> {
+    privchat_logic::channel::detail::Access {
+        channel_id: message.channel_id as i64,
+        sender_id: message.sender_id as i64,
+        member: channel.is_member(requester_id),
+        revoked: message.revoked || message.deleted,
+        created_at: message.created_at.timestamp_millis(),
+        read_detail_expires_at: message.read_detail_expires_at.map(|t| t.timestamp_millis()),
+        pts: 1,
+    }.authorize(DetailQuery {
+        user: requester_id as i64, channel: channel_id as i64, message: 1,
+        days: retention_days, after: 0, limit: 0,
+    }, chrono::Utc::now().timestamp_millis()).map_err(denial)
 }
 
 pub fn ensure_read_stats_allowed(mode: ReadReceiptMode) -> RpcResult<()> {

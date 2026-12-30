@@ -39,13 +39,6 @@ pub struct ChannelReadCursorRow {
     pub version: u64,
 }
 
-#[derive(Debug, Clone)]
-pub struct ChannelReadMemberRow {
-    pub user_id: UserId,
-    pub last_read_pts: u64,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct UpsertCursorResult {
     last_read_pts: u64,
@@ -384,148 +377,24 @@ impl ReadStateService {
             .collect())
     }
 
-    /// 键集分页版：只取 `user_id > after_user_id` 的一页。
-    ///
-    /// offset 分页在这里是错的——名单会持续增长。第一页拿到 [20,30] 之后有人（uid=10）
-    /// 读了，第二页从 offset=2 开始会把 30 再返回一次。按稳定键翻页没有这个问题，
-    /// 新读者靠刷新看到，符合 spec §6.5.7 的「查询时刻实时结果」语义。
-    /// 某条消息**发送时**有权接收它的其他用户（READ_STATUS_SPEC §6.5.3）。
-    ///
-    /// 不能用当前成员表：退群者会从统计里消失、消息之后入群的人会混进来。
-    /// 判据是成员区间覆盖了这条消息的 pts：
-    ///
-    /// ```text
-    /// joined_pts < message_pts  且  (left_pts IS NULL 或 left_pts >= message_pts)
-    /// ```
-    ///
-    /// 也不能用 privchat_message_dispatch_recipient 那份投递快照——它虽然正是发送时的
-    /// 收件人，但投递完成 24 小时后就被清理了（DISPATCHED_RETENTION_MS），撑不住 7 天窗口。
-    pub async fn recipients_at_send_time(
+    pub async fn read_detail(
         &self,
-        channel_id: ChannelId,
-        message_pts: u64,
-        sender_id: UserId,
-    ) -> Result<Vec<UserId>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT DISTINCT user_id
-            FROM privchat_channel_membership_interval
-            WHERE channel_id = $1
-              AND user_id <> $2
-              AND joined_pts < $3
-              AND (left_pts IS NULL OR left_pts >= $3)
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(sender_id as i64)
-        .bind(message_pts as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询发送时收件人失败: {}", e)))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| row.get::<i64, _>("user_id") as u64)
-            .collect())
-    }
-
-    pub async fn page_read_members_by_message_pts(
-        &self,
-        channel_id: ChannelId,
-        message_pts: u64,
-        member_ids: &[UserId],
-        after_user_id: u64,
-        limit: u32,
-    ) -> Result<Vec<ChannelReadMemberRow>> {
-        let ids: Vec<i64> = member_ids.iter().map(|v| *v as i64).collect();
-        let rows = sqlx::query(
-            r#"
-            SELECT user_id, last_read_pts, updated_at
-            FROM privchat_channel_read_cursor
-            WHERE channel_id = $1
-              AND user_id = ANY($2)
-              AND last_read_pts >= $3
-              AND user_id > $4
-            ORDER BY user_id
-            LIMIT $5
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(&ids)
-        .bind(message_pts as i64)
-        .bind(after_user_id as i64)
-        .bind(limit as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询 read_list 分页失败: {}", e)))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ChannelReadMemberRow {
-                user_id: row.get::<i64, _>("user_id") as u64,
-                last_read_pts: row.get::<i64, _>("last_read_pts") as u64,
-                updated_at: row.get("updated_at"),
-            })
-            .collect())
-    }
-
-    pub async fn list_read_members_by_message_pts(
-        &self,
-        channel_id: ChannelId,
-        message_pts: u64,
-        member_ids: &[UserId],
-    ) -> Result<Vec<ChannelReadMemberRow>> {
-        let ids: Vec<i64> = member_ids.iter().map(|v| *v as i64).collect();
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                user_id,
-                last_read_pts,
-                updated_at
-            FROM privchat_channel_read_cursor
-            WHERE channel_id = $1
-              AND user_id = ANY($2)
-              AND last_read_pts >= $3
-            ORDER BY updated_at DESC
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(&ids)
-        .bind(message_pts as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询 read_list 失败: {}", e)))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ChannelReadMemberRow {
-                user_id: row.get::<i64, _>("user_id") as u64,
-                last_read_pts: row.get::<i64, _>("last_read_pts") as u64,
-                updated_at: row.get::<chrono::DateTime<chrono::Utc>, _>("updated_at"),
-            })
-            .collect())
-    }
-
-    pub async fn count_read_members_by_message_pts(
-        &self,
-        channel_id: ChannelId,
-        message_pts: u64,
-        member_ids: &[UserId],
-    ) -> Result<u32> {
-        let ids: Vec<i64> = member_ids.iter().map(|v| *v as i64).collect();
-        let row = sqlx::query(
-            r#"
-            SELECT COUNT(*)::BIGINT AS read_count
-            FROM privchat_channel_read_cursor
-            WHERE channel_id = $1
-              AND user_id = ANY($2)
-              AND last_read_pts >= $3
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(&ids)
-        .bind(message_pts as i64)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询 read_stats 失败: {}", e)))?;
-        Ok(row.get::<i64, _>("read_count") as u32)
+        request: privchat_internal::moderation::DetailQuery,
+    ) -> Result<privchat_logic::channel::detail::Answer> {
+        use privchat_logic::channel::detail;
+        if let Some(view) = self.channel_service.moderation.get() {
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            detail::remote(&link, request).await
+        } else {
+            detail::load(self.pool.as_ref(), request).await
+        }
+        .map_err(|e| {
+            tracing::warn!(error = %e, "receipt query failed");
+            ServerError::ServiceUnavailable("receipt query unavailable".into())
+        })
     }
 
     async fn broadcast_read_cursor(

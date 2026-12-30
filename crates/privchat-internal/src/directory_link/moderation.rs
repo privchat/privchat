@@ -15,7 +15,9 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     );
     Ok(Some(text))
 }
+use crate::moderation::DetailQuery;
 pub enum Query<'a> {
+    Detail(DetailQuery),
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
@@ -35,6 +37,13 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Detail(q) => {
+                b.put_u8(14);
+                for v in [q.user, q.channel, q.message, q.days, q.after] {
+                    b.put_i64(v);
+                }
+                b.put_u8(q.limit);
+            }
             Self::Cursors(user, since, scope, limit) => {
                 ensure!(scope.is_none_or(|v| v > 0), "invalid cursor scope");
                 b.put_u8(13);
@@ -192,6 +201,18 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                14 if r.0.len() == 25 => {
+                    let q = DetailQuery {
+                        user: a,
+                        channel: b,
+                        message: r.number()?,
+                        days: r.number()?,
+                        after: r.number()?,
+                        limit: r.byte()?,
+                    };
+                    q.check()?;
+                    Self::Detail(q)
+                }
                 13 if b >= 0 && r.0.len() == 9 => {
                     let scope = r.number()?;
                     let limit = r.byte()?;
@@ -297,6 +318,11 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn detail(&self, q: DetailQuery) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::Detail(q), self.trace)
+            .await
+    }
     pub async fn cursors(
         &self,
         user: i64,
@@ -509,6 +535,30 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         Query::Cursors(1, 0, None, 0),
     ] {
         assert!(q.encode(t).is_err());
+    }
+    let q = DetailQuery {
+        user: 1,
+        channel: 2,
+        message: 3,
+        days: 7,
+        after: 0,
+        limit: 100,
+    };
+    let mut req = Query::Detail(q).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&req)?.1,Query::Detail(got) if got==q));
+    req.push(0);
+    assert!(Query::decode(&req).is_err());
+    for bad in [
+        DetailQuery { limit: 101, ..q },
+        DetailQuery {
+            limit: 0,
+            after: 1,
+            ..q
+        },
+        DetailQuery { days: -1, ..q },
+        DetailQuery { message: 0, ..q },
+    ] {
+        assert!(Query::Detail(bad).encode(t).is_err());
     }
     assert!(Query::ChannelIndex(0, 0).encode(t).is_err());
     assert!(Query::ChannelIndex(1, -1).encode(t).is_err());

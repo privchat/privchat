@@ -1,6 +1,32 @@
 //! Ordered preflight reads. Never replicate a roster or consult it during replay.
 use anyhow::{ensure, Result};
 
+/// A zero limit requests counts only. Retention comes from the server config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DetailQuery {
+    pub user: i64,
+    pub channel: i64,
+    pub message: i64,
+    pub days: i64,
+    pub after: i64,
+    pub limit: u8,
+}
+impl DetailQuery {
+    pub fn check(self) -> Result<()> {
+        ensure!(
+            self.user > 0
+                && self.channel > 0
+                && self.message > 0
+                && self.days >= 0
+                && self.after >= 0
+                && self.limit <= 100
+                && (self.limit != 0 || self.after == 0),
+            "invalid receipt query"
+        );
+        Ok(())
+    }
+}
+
 pub enum Target {
     Member { user: i64, until: i64 },
     Group,

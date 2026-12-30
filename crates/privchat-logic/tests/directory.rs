@@ -659,6 +659,110 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             cursors::remote(&remote, member, page[0].version, None, 1).await?,
             page[1..]
         );
+        use privchat_internal::moderation::DetailQuery;
+        use privchat_logic::channel::detail::{self, Denied};
+        let receipt = DetailQuery {
+            channel: group_id,
+            user: member,
+            message: group_id,
+            days: 7,
+            after: 0,
+            limit: 1,
+        };
+        sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$1,$2,9,1,'receipt')")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        let first = detail::remote(&remote, receipt).await?.unwrap();
+        assert_eq!((first.recipients, first.reads, first.more), (1, 1, false));
+        assert_eq!(first.readers.len(), 1);
+        assert_eq!(first.readers[0].id, owner);
+        assert!(first.readers[0].loaded);
+        assert_eq!(detail::load(&pool, receipt).await?.unwrap(), first);
+        let count = detail::remote(
+            &remote,
+            DetailQuery {
+                limit: 0,
+                ..receipt
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!(
+            (count.reads, count.readers.len(), count.more),
+            (1, 0, false)
+        );
+        assert!(detail::remote(
+            &remote,
+            DetailQuery {
+                after: owner,
+                ..receipt
+            }
+        )
+        .await?
+        .unwrap()
+        .readers
+        .is_empty());
+        assert_eq!(
+            detail::remote(
+                &remote,
+                DetailQuery {
+                    user: owner,
+                    ..receipt
+                }
+            )
+            .await?,
+            Err(Denied::Sender)
+        );
+        assert_eq!(
+            detail::remote(
+                &remote,
+                DetailQuery {
+                    channel: g,
+                    ..receipt
+                }
+            )
+            .await?,
+            Err(Denied::Channel)
+        );
+        // A reader leaving exactly at the message PTS remains eligible. A join at
+        // that PTS does not count, even with an advanced cursor.
+        for (uid, joined, left) in [(g + 30, 1_i64, Some(9_i64)), (g + 40, 9, None)] {
+            sqlx::query("INSERT INTO privchat_users(user_id,qr_key) VALUES($1,$2)")
+                .bind(uid)
+                .bind(Uuid::new_v4().simple().to_string()[..16].to_owned())
+                .execute(&pool)
+                .await?;
+            sqlx::query("INSERT INTO privchat_channel_membership_interval(channel_id,user_id,joined_pts,left_pts) VALUES($1,$2,$3,$4)").bind(group_id).bind(uid).bind(joined).bind(left).execute(&pool).await?;
+            sqlx::query("INSERT INTO privchat_channel_read_cursor(channel_id,user_id,last_read_pts) VALUES ($1,$2,10)").bind(group_id).bind(uid).execute(&pool).await?;
+        }
+        let p1 = detail::remote(&remote, receipt).await?.unwrap();
+        assert_eq!((p1.reads, p1.recipients, p1.more), (2, 2, true));
+        assert_eq!(p1.readers[0].nickname, format!("test{owner}"));
+        let p2 = detail::remote(
+            &remote,
+            DetailQuery {
+                after: p1.readers[0].id,
+                ..receipt
+            },
+        )
+        .await?
+        .unwrap();
+        assert_eq!((p2.readers[0].id, p2.more), (g + 30, false));
+        for (set, reason) in [
+            ("revoked=true", Denied::Revoked),
+            ("revoked=false,read_detail_expires_at=1", Denied::Expired),
+        ] {
+            sqlx::query(&format!(
+                "UPDATE privchat_messages SET {set} WHERE message_id=$1"
+            ))
+            .bind(group_id)
+            .execute(&pool)
+            .await?;
+            assert_eq!(detail::remote(&remote, receipt).await?, Err(reason));
+        }
+        sqlx::query("UPDATE privchat_messages SET read_detail_expires_at=NULL WHERE message_id=$1")
+            .bind(group_id)
+            .execute(&pool)
+            .await?;
         let partial = snapshot::remote(&remote, group_id, Some(member))
             .await?
             .unwrap();
@@ -690,6 +794,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!(
             cursors::remote(&remote, member, 0, Some(group_id), 200).await?,
             page[1..]
+        );
+        assert_eq!(
+            detail::remote(&remote, receipt).await?,
+            Err(Denied::Membership)
         );
         let DirectPlan::New(cmd) =
             DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
@@ -945,6 +1053,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(detail::remote(&wrong, receipt).await.is_err());
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
