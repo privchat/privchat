@@ -21,22 +21,28 @@ impl Drop for Process {
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn file_resumes_embedded_session_without_database_credentials() -> Result<()> {
-    exercise(false, false).await
+    exercise(false, false, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn logic_opens_a_proxy_upload_on_registered_file() -> Result<()> {
-    exercise(true, false).await
+    exercise(true, false, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL and prebuilt Logic and File binaries"]
 async fn placement_avoids_dead_workers_and_preserves_existing_uploads() -> Result<()> {
-    exercise(true, true).await
+    exercise(true, true, false).await
 }
 
-async fn exercise(proxy: bool, multi: bool) -> Result<()> {
+#[tokio::test]
+#[ignore = "requires migrated disposable PostgreSQL and prebuilt Logic and File"]
+async fn independent_file_completes_with_private_staging() -> Result<()> {
+    exercise(true, true, true).await
+}
+
+async fn exercise(proxy: bool, multi: bool, independent: bool) -> Result<()> {
     let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
     let directory = sqlx::PgPool::connect(&db).await?;
     let binaries = std::env::var_os("PRIVCHAT_TEST_BIN_DIR")
@@ -117,6 +123,16 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             .arg(path("file.json"))
             .spawn()?,
     );
+    let second_root = path("private-volume");
+    let mut second_sessions = rig.state.file_service.upload_session_root()?;
+    let mut completion = serde_json::Value::Null;
+    if independent {
+        second_sessions = second_root.join("tmp/uploads");
+        fs::create_dir_all(&second_sessions)?;
+        fs::write(path("site.key"), site_key_b64())?;
+        fs::set_permissions(path("site.key"), fs::Permissions::from_mode(0o600))?;
+        completion = json!({"source":0,"storage_root":second_root,"base_urls":{"0":"https://two.invalid/files"},"keys":{"1":path("site.key")}});
+    }
     let start_second = || -> Result<Process> {
         save(
             "client-b.json",
@@ -124,7 +140,7 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
         )?;
         save(
             "file-b.json",
-            json!({"bind":other,"publication_lookup":true,"session_root":rig.state.file_service.upload_session_root()?,"max_inflight":4,
+            json!({"bind":other,"publication_lookup":true,"session_root":second_sessions,"completion":completion,"max_inflight":4,
             "control":{"bind":control_b,"certificate":path("file2"),"key":path("file2.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin]}}),
         )?;
         Ok(Process(
@@ -168,8 +184,22 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
         Command::new(binaries.join("privchat-logic"))
             .env_clear()
             .env("DATABASE_URL", &db)
-            .env("PRIVCHAT_PUBLICATION_DATABASE_URL", privchat::require_test_database_url().unwrap())
-            .args([if multi { "--publication" } else { "--directory-only" }, "--config-file"])
+            .env(
+                "PRIVCHAT_PUBLICATION_DATABASE_URL",
+                privchat::require_test_database_url().unwrap(),
+            )
+            .env(
+                "PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL",
+                privchat::require_test_database_url().unwrap(),
+            )
+            .args([
+                if multi {
+                    "--publication"
+                } else {
+                    "--directory-only"
+                },
+                "--config-file",
+            ])
             .arg(path("logic.json"))
             .spawn()?,
     );
@@ -217,6 +247,7 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             json!({"file_node":"file-1","file_server_name":"localhost"})
         };
         config["directory"] = json!({"cluster":cluster,"node":"logic-1","seeds":[logic],"server_name":"localhost","certificate":path("owner"),"key":path("owner.key"),"ca":path("ca")});
+        config["independent_completion"] = json!(independent);
         let opener = serde_json::from_value(config)?;
         // Hold the directory row until the first attempt has failed. An
         // unregistered Logic must never create a manifest locally.
@@ -291,6 +322,61 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             );
             let a = first.upload_token.unwrap();
             let b = next.upload_token.unwrap();
+            if independent {
+                let session = ChunkedSession::open(&second_sessions, &b).unwrap();
+                let id = session.manifest().reserved_file_id;
+                assert!(
+                    ChunkedSession::open(&rig.state.file_service.upload_session_root()?, &b)
+                        .is_err()
+                );
+                let url = format!("http://{other}/api/app/files");
+                let complete = || {
+                    client
+                        .post(format!("{url}/complete"))
+                        .header("X-Upload-Token", &b)
+                        .send()
+                };
+                let missing = complete().await?;
+                assert_eq!(missing.status(), 409, "{}", missing.text().await?);
+                let put = client
+                    .put(format!("{url}/chunk?offset=0"))
+                    .header("X-Upload-Token", &b)
+                    .header("X-Chunk-SHA256", sha256_hex(&sealed))
+                    .body(sealed.clone())
+                    .send()
+                    .await?;
+                assert_eq!(put.status(), 200, "{}", put.text().await?);
+                for node in ["file-1", "file-2"] {
+                    sqlx::query(
+                        "UPDATE privchat_file_publication_grants SET node=$1 WHERE file_id=$2",
+                    )
+                    .bind(node)
+                    .bind(id as i64)
+                    .execute(pool.as_ref())
+                    .await?;
+                    if node == "file-1" {
+                        assert_eq!(complete().await?.status(), 503);
+                    }
+                }
+                let result = complete().await?.json::<serde_json::Value>().await?;
+                assert_eq!(result["code"], 0, "{result}");
+                assert_eq!(file_id_of(&result), id);
+                assert_eq!(result["data"]["file_size"], source.len());
+                let meta = rig.state.file_service.get_file_metadata(id).await?.unwrap();
+                assert_eq!(
+                    fs::read(second_root.join(meta.file_path().trim_start_matches('/')))?,
+                    sealed
+                );
+                drop(second);
+                wait_count(1).await?;
+                fs::remove_file(session.dir().join("completed.json"))?;
+                let _restart = start_second()?;
+                wait_count(2).await?;
+                assert_eq!(complete().await?.json::<serde_json::Value>().await?, result);
+                assert_eq!(abort(&url, &b).await?.status(), 409);
+                cleanup(&pool, &[uid]).await;
+                return Ok(());
+            }
             let root = rig.state.file_service.upload_session_root()?;
             let b_session = ChunkedSession::open(&root, &b).unwrap();
             assert_eq!(b_session.manifest().file_node.as_deref(), Some("file-2"));
@@ -360,17 +446,24 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
             // Only Logic can see the publication database. The File process
             // must confirm the committed identity without clearing the fence.
             let held = b_session.try_lock()?.unwrap();
-            let busy = client.get(format!("{base_b}/status"))
-                .header("X-Upload-Token", &b).send().await?;
+            let busy = client
+                .get(format!("{base_b}/status"))
+                .header("X-Upload-Token", &b)
+                .send()
+                .await?;
             assert_eq!(busy.status(), 503);
             assert!(b_session.completed_file_id()?.is_none());
             drop(held);
             let progress = client
                 .get(format!("{base_b}/status"))
                 .header("X-Upload-Token", &b)
-                .send().await?;
+                .send()
+                .await?;
             assert_eq!(progress.status(), 200);
-            assert_eq!(progress.json::<serde_json::Value>().await?["data"]["completed"], true);
+            assert_eq!(
+                progress.json::<serde_json::Value>().await?["data"]["completed"],
+                true
+            );
             assert_eq!(b_session.completed_file_id()?, Some(file_id_of(&result)));
             assert!(b_session.publication_started()?);
             let pending = abort(&base_b, &b).await?;
@@ -457,8 +550,13 @@ async fn exercise(proxy: bool, multi: bool) -> Result<()> {
                 conn.request_with_options(
                     cmd.encode().unwrap(),
                     RequestOptions::new()
-                        .metadata(privchat_internal::trace_header::encode(
-                            file_read::HEADER, uuid::Uuid::new_v4()).unwrap())
+                        .metadata(
+                            privchat_internal::trace_header::encode(
+                                file_read::HEADER,
+                                uuid::Uuid::new_v4(),
+                            )
+                            .unwrap(),
+                        )
                         .timeout(Duration::from_secs(4)),
                 )
             };

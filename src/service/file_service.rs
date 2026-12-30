@@ -254,18 +254,43 @@ impl FileService {
         &self,
         root: &std::path::Path,
         input: privchat_file::chunked_upload::NewSession,
-    ) -> Result<(privchat_file::chunked_upload::ChunkedSession, String, i64, Option<String>)> {
+    ) -> Result<(String, String, i64, Option<String>)> {
         use privchat_file::chunked_upload::{ChunkedSession, new_session_ids};
         let Some(owner) = self.proxy_opener.get() else {
             let (session, token, expiry) = ChunkedSession::create(root, input)?;
-            return Ok((session, token, expiry, None));
+            return Ok((session.upload_id().to_owned(), token, expiry, None));
         };
         let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
         let reservation = input.reserved_file_id;
-        let (token, expiry, node, upload_url) = owner.create(new_session_ids(), input, trace).await.map_err(|e| {
+        let ids = new_session_ids();
+        let upload_id = ids.upload_id.clone();
+        let frozen = if let Some(cluster) = &owner.completion_cluster {
+            let source = self.resolve_storage_source()?;
+            if source.storage_type != "local" || source.id > i32::MAX as u32 {
+                return Err(ServerError::Configuration("Independent completion needs a local source".into()));
+            }
+            Some((cluster, source.id, input.clone()))
+        } else {
+            None
+        };
+        let (token, expiry, node, upload_url) = owner.create(ids, input, trace).await.map_err(|e| {
             tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
             ServerError::ServiceUnavailable("File session open unavailable".into())
         })?;
+        if let Some((cluster, source, input)) = frozen {
+            if upload_url.is_none() {
+                return Err(ServerError::Configuration("Independent completion needs a local source and File URL".into()));
+            }
+            let mut upload = [0; 16];
+            hex::decode_to_slice(&upload_id, &mut upload)
+                .map_err(|_| ServerError::Internal("Invalid upload ID".into()))?;
+            let grant = privchat_internal::directory_link::publish::Reservation {
+                upload, source, input,
+            };
+            privchat_logic::file_grant::issue(self.file_upload_repo.pool(), cluster, &node, &grant, expiry)
+                .await.map_err(|_| ServerError::ServiceUnavailable("File grant unavailable".into()))?;
+            return Ok((upload_id, token, expiry, upload_url));
+        }
         // Completion still reads the same manifest. Never issue an unusable
         // credential if the two processes were mounted on different volumes.
         let session = ChunkedSession::open(root, &token)
@@ -276,7 +301,7 @@ impl FileService {
         {
             return Err(ServerError::ServiceUnavailable("File reservation mismatch".into()));
         }
-        Ok((session, token, expiry, upload_url))
+        Ok((upload_id, token, expiry, upload_url))
     }
 
     pub fn source_count(&self) -> usize {

@@ -16,6 +16,7 @@ use std::{
 use tokio::sync::Semaphore;
 
 pub struct PublicationService {
+    writer: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
     permits: Semaphore,
 }
@@ -27,9 +28,34 @@ impl PublicationService {
             .await?;
         sqlx::query("SELECT u.file_id,u.uploader_id,o.plaintext_size,o.plaintext_sha256 FROM public.privchat_file_uploads u JOIN public.privchat_attachment_objects o USING(object_id) LIMIT 0").execute(&pool).await?;
         Ok(Self {
+            writer: None,
             pool,
             permits: Semaphore::new(4),
         })
+    }
+    pub async fn with_writer(mut self, url: &str) -> Result<Self> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect(url)
+            .await?;
+        let ok:bool=sqlx::query_scalar("SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off' AND to_regclass('public.privchat_file_publication_grants') IS NOT NULL").fetch_one(&pool).await?;
+        ensure!(ok, "publication requires a migrated writable primary");
+        self.writer = Some(pool);
+        Ok(self)
+    }
+    async fn publish(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+        let _permit = self.permits.try_acquire()?;
+        let pool = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("publication disabled"))?;
+        let (token, q, commit) = privchat_internal::directory_link::publish::decode(wire)?;
+        d.require_live_owner(who, token).await?;
+        ensure!(who.capabilities & 3 == 3, "owner capability required");
+        match crate::file_grant::resolve(pool, d.cluster(), &who.node, q, commit).await? {
+            Some(result) => Ok(result.encode()?.to_vec()),
+            None => Ok(vec![2]),
+        }
     }
     async fn check(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<bool> {
         let _permit = self.permits.try_acquire()?;
@@ -318,6 +344,31 @@ impl SessionHandler for Handler {
             }
             return;
         }
+        use privchat_internal::directory_link::publish::HEADER as PUBLISH;
+        if let Ok(trace) = trace_header::decode(PUBLISH, packet.metadata()) {
+            let who = self.peers.lock().unwrap().get(&id).cloned();
+            let response = match (&self.publication, who) {
+                (Some(service), Some(who)) => tokio::time::timeout(
+                    DEADLINE / 2,
+                    service.publish(&self.directory, &who, packet.payload()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok),
+                _ => None,
+            };
+            if let Ok(h) = trace_header::encode(PUBLISH, trace) {
+                let _ = tokio::time::timeout(
+                    DEADLINE / 2,
+                    reply.respond_with_options(
+                        response.unwrap_or_else(|| vec![0]),
+                        msgtrans::SendOptions::new().metadata(h),
+                    ),
+                )
+                .await;
+            }
+            return;
+        }
         if let Ok(trace) = trace_header::decode(PUBLICATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let result = match (&self.publication, who) {
@@ -472,7 +523,11 @@ pub async fn build_listener(
                 } else if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
-                    160
+                    if publication.as_ref().is_some_and(|p| p.writer.is_some()) {
+                        privchat_internal::directory_link::publish::LIMIT
+                    } else {
+                        160
+                    }
                 })
                 .max_metadata_size(64),
         )

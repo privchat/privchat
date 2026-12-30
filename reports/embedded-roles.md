@@ -614,11 +614,11 @@ The multipart crash helper ran only through its parent cases.
 This optional step moves manifest creation for new local proxy sessions
 to File. Embedded Logic still authenticates the user, checks attachment
 policy, negotiates transport, reserves the file ID in PostgreSQL and
-handles publication. Whole uploads, S3 and existing-object claims keep
+by default handles publication. Whole uploads, S3 and existing-object claims keep
 their own code paths. Start with a single owner or configure the local
-pool below. All participating processes must see the same staging volume
-on the same host. Cross-host publication and ownership transfer remain
-outstanding.
+pool below. In the default mode all participating processes must see the same staging volume
+on the same host. See independent proxy completion below for private staging.
+Cross-host validation and ownership transfer remain outstanding.
 
 1. Provision a dedicated Logic client certificate and a File server
    certificate with a distinct DNS name for the private control endpoint.
@@ -885,10 +885,55 @@ commits. It checks the frozen source, upload owner and ETag. If cleanup
 fails, abort cannot discard the committed session. Retry complete to
 finish cleanup and restore the marker. A matching final key is retained.
 
-The root HTTP handler still coordinates these calls. Independent File
-can repair a guarded completion through the lookup below. It cannot yet
-commit a fresh upload without the embedded coordinator. No database
-credentials are needed on File.
+The root HTTP handler still coordinates S3 and whole uploads. Independent
+File can complete new proxy uploads through Logic with the opt-in settings
+below. File requires no PostgreSQL credentials.
+
+## Independent proxy completion
+
+1. Apply migration 014 on the application database. Configure every Logic
+   publication seed as below and add `PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL`
+   for a writer on that same database. Grant publication and placement
+   transaction permissions and grant-table read/update access. The issuing
+   application needs insert and expired-grant cleanup permissions.
+2. Use a dedicated pool of File proxy owners with capabilities 3. On each
+   enable `publication_lookup` and add the following `completion` section.
+   The session root must resolve to `storage_root/tmp/uploads`. Supply
+   private base64url unpadded 32-byte attachment keys by ID. The example
+   assumes local source 0. Configure HTTPS bases for all possible deduplication
+   winners. The download service must be able to resolve the final object
+   for its source even after a worker restart. Private staging alone does
+   not provide replicated object storage.
+
+```json
+{
+  "completion": {
+    "source": 0,
+    "storage_root": "/srv/attachments",
+    "base_urls": {"0": "https://media.example.org/files"},
+    "keys": {"1": "/run/secrets/attachment-1"}
+  }
+}
+```
+
+3. Enable `independent_completion` on the embedded issuer with a `files`
+   list and per-owner upload URLs. Route chunk, status, abort and complete
+   to the assigned worker. Drain legacy sessions separately. To roll back,
+   switch new issuance back first and keep old owners, keys and Logic
+   writers available until all issued sessions finish or expire.
+
+Before returning the upload token the issuer freezes the session identity,
+cluster, source and owner in PostgreSQL until session expiry. No bearer
+secret or attachment key enters this table. Each issuance removes up to
+16 expired grants. File checks the grant via the mTLS msgtrans selector
+`PC/logic/file-publish/1` with trace ID in metadata. It verifies and
+publishes the sealed object before requesting the database commit. Logic
+checks the lease and locks the exact grant. The sealed digest, reference
+and placement commit together. A retry can recover the receipt after a
+lost reply. Status can restore a marker but cannot initiate publication.
+A crash after object creation and before database commit can leave an
+unreferenced object if retries expire. Reconcile those against live grants
+and authoritative object references before removal.
 
 ## Independent Logic publication checks
 

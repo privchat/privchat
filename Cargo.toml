@@ -30,7 +30,7 @@ name = "media_ref_prod_sweep"
 path = "examples/media_ref_prod_sweep.rs"
 
 [dependencies]
-privchat-logic = { path = "crates/privchat-logic" }
+privchat-logic = { path = "crates/privchat-logic", features = ["directory-link"] }
 privchat-file = { path = "crates/privchat-file" }
 privchat-internal = { path = "crates/privchat-internal", features = ["link", "msg-ingress", "directory-link"] }
 privchat-gate = { path = "crates/privchat-gate" }

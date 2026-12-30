@@ -301,12 +301,19 @@ impl FileUploadRepository {
     /// File has already published and verified the bytes. Resolve and
     /// commit the reference atomically without any call back to storage.
     pub async fn record_published(&self, upload: PublishedUpload) -> Result<FileMetadata> {
-        let input = upload.placement;
-        let mut tx = self
+        let tx = self
             .pool
             .begin()
             .await
             .map_err(|e| Self::map_lock_error("开启上传收敛事务失败", e))?;
+        self.record_in(tx, upload).await
+    }
+    pub(crate) async fn record_in(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        upload: PublishedUpload,
+    ) -> Result<FileMetadata> {
+        let input = upload.placement;
         let placement = crate::placement::converge_upload(&mut tx, &input).await?;
         let meta = FileMetadata {
             file_id: upload.file_id,

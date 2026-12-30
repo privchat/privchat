@@ -1,4 +1,5 @@
 //! Resume-only File listener for an existing, node-local upload volume.
+mod complete;
 mod control;
 use anyhow::{ensure, Context, Result};
 use axum::{
@@ -31,11 +32,13 @@ struct Config {
     control: Option<control::Config>,
     #[serde(default)]
     publication_lookup: bool,
+    completion: Option<complete::Config>,
 }
 
 #[derive(Clone)]
 struct Service {
     publication: Option<Arc<PublicationClient>>,
+    worker: Option<Arc<complete::Worker>>,
     node: String,
     root: PathBuf,
     lease: View,
@@ -152,7 +155,7 @@ async fn status(
     State(service): State<Service>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Error> {
-    let session = service.open(headers).await?;
+    let session = service.open(headers.clone()).await?;
     let mut data = proxy::status(&session).await?;
     if let Some(logic) = &service.publication {
         let m = session.manifest();
@@ -167,6 +170,10 @@ async fn status(
                     .map_err(|_| Error::storage())?
             }
         {
+            if service.worker.is_some() {
+                data.completed = complete::replay(service.clone(), headers).await?;
+                return Ok(Json(json!({"code":0,"message":"OK","data":data})));
+            }
             let mut sha256 = [0; 32];
             hex::decode_to_slice(&m.plaintext_sha256, &mut sha256).map_err(|_| Error::storage())?;
             let query = privchat_internal::directory_link::Publication {
@@ -180,8 +187,11 @@ async fn status(
                 .await
                 .map_err(|_| Error::unavailable())?;
             if confirmed {
-                if !session.restore_confirmed_publication(&service.node).await
-                    .map_err(|_| Error::storage())? {
+                if !session
+                    .restore_confirmed_publication(&service.node)
+                    .await
+                    .map_err(|_| Error::storage())?
+                {
                     return Err(Error::unavailable());
                 }
                 data.completed = true;
@@ -245,14 +255,27 @@ async fn main() -> Result<()> {
         None => Agent::start(settings, Role::File, Some(cfg.bind))?,
     };
     let lease = agent.view();
+    ensure!(
+        cfg.completion.is_none() || publication.is_some(),
+        "completion requires publication lookup"
+    );
+    let worker = cfg
+        .completion
+        .map(|c| c.open(&root).map(Arc::new))
+        .transpose()?;
+    let mut app = Router::new();
+    if worker.is_some() {
+        app = app.route("/api/app/files/complete", post(complete::complete));
+    }
     let service = Service {
+        worker,
         publication,
         node: node.clone(),
         root: root.clone(),
         lease: lease.clone(),
         permits: Arc::new(Semaphore::new(cfg.max_inflight)),
     };
-    let app = Router::new()
+    let app = app
         .route("/api/app/files/chunk", put(chunk))
         .route("/api/app/files/status", get(status))
         .route("/api/app/files/abort", post(abort))

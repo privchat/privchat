@@ -501,8 +501,7 @@ impl Worker {
     }
 }
 
-/// Keep publication traffic off the registration connection. Only used for
-/// interrupted publications, never on the normal chunk-write path.
+/// Keep publication traffic off the registration connection.
 pub struct PublicationClient {
     seeds: Vec<SocketAddr>,
     name: String,
@@ -521,12 +520,41 @@ impl PublicationClient {
             key: private_key(&cfg.key)?,
         })
     }
+    pub async fn publish(
+        &self,
+        view: &View,
+        query: &crate::directory_link::publish::Reservation,
+        commit: Option<&crate::directory_link::publish::Commit>,
+        trace: Uuid,
+    ) -> Result<Option<crate::directory_link::publish::Outcome>> {
+        self.call(view, |client, grant| async move {
+            let result = client.publish(query, commit, grant, trace).await;
+            let _ = client.shutdown().await;
+            result
+        })
+        .await
+    }
     pub async fn published(
         &self,
         view: &View,
         query: &crate::directory_link::Publication,
         trace: Uuid,
     ) -> Result<bool> {
+        self.call(view, |client, grant| async move {
+            let result = client.published(query, grant, trace).await;
+            let _ = client.shutdown().await;
+            result
+        })
+        .await
+    }
+    async fn call<T, F>(
+        &self,
+        view: &View,
+        request: impl Fn(Client, crate::directory::Token) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
         ensure!(view.locally_ready(), "inactive File");
         let grant = view
             .state
@@ -548,9 +576,7 @@ impl PublicationClient {
             let check = async {
                 let client =
                     Client::connect(*seed, &self.name, &self.ca, &self.cert, &self.key).await?;
-                let result = client.published(query, grant, trace).await;
-                let _ = client.shutdown().await;
-                result
+                request(client, grant).await
             };
             if let Ok(Ok(done)) = tokio::time::timeout_at(until, check).await {
                 ensure!(

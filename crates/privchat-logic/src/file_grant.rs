@@ -1,0 +1,124 @@
+//! Issue on the trusted application side, consume only from a live File lease.
+use crate::file_upload::{FileUploadRepository, PublishedUpload};
+use crate::placement::UploadPlacement;
+use anyhow::{ensure, Context, Result};
+use privchat_internal::{
+    directory_link::publish::{Commit, Outcome, Reservation},
+    file_upload::FileType,
+};
+use sqlx::PgPool;
+use std::sync::Arc;
+
+pub async fn issue(
+    pool: &PgPool,
+    cluster: &str,
+    node: &str,
+    q: &Reservation,
+    expiry: i64,
+) -> Result<()> {
+    let bytes = q.encode()?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM public.privchat_file_publication_grants WHERE file_id IN
+        (SELECT file_id FROM public.privchat_file_publication_grants WHERE expires_at < now()
+         ORDER BY expires_at LIMIT 16 FOR UPDATE SKIP LOCKED)",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let inserted = sqlx::query(
+        "INSERT INTO public.privchat_file_publication_grants
+        (file_id,cluster,node,identity,expires_at)
+        SELECT $1,$2,$3,$4,to_timestamp($5) WHERE to_timestamp($5)>now()
+        AND to_timestamp($5)<=now()+interval '24 hours 1 minute'",
+    )
+    .bind(q.input.reserved_file_id as i64)
+    .bind(cluster)
+    .bind(node)
+    .bind(bytes.as_ref())
+    .bind(expiry as f64)
+    .execute(&mut *tx)
+    .await?;
+    ensure!(inserted.rows_affected() == 1, "invalid grant lifetime");
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn resolve(
+    pool: &PgPool,
+    cluster: &str,
+    node: &str,
+    q: Reservation,
+    commit: Option<Commit>,
+) -> Result<Option<Outcome>> {
+    let identity = q.encode()?;
+    let id = q.input.reserved_file_id;
+    let mut tx = pool.begin().await?;
+    let published:Option<Vec<u8>>=sqlx::query_scalar("SELECT sealed FROM public.privchat_file_publication_grants
+        WHERE file_id=$1 AND cluster=$2 AND node=$3 AND identity=$4 AND expires_at>clock_timestamp() FOR UPDATE")
+        .bind(id as i64).bind(cluster).bind(node).bind(identity.as_ref()).fetch_one(&mut *tx).await?;
+    let existing = FileUploadRepository::get_by_file_id_within(&mut tx, id).await?;
+    let (stored, sealed) = if let Some(seal) = published {
+        let row = existing.context("publication retired")?;
+        ensure!(
+            row.uploader_id == q.input.uploader_id
+                && row.file_type.as_str() == q.input.file_type
+                && row
+                    .object
+                    .plaintext_sha256
+                    .eq_ignore_ascii_case(&q.input.plaintext_sha256)
+                && row.object.plaintext_size == q.input.plaintext_size,
+            "publication changed"
+        );
+        tx.rollback().await?;
+        (row, seal.as_slice().try_into()?)
+    } else {
+        ensure!(existing.is_none(), "reserved ID already in use");
+        let Some(c) = commit else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let path = q.path(&c.sealed);
+        let i = q.input;
+        let upload = PublishedUpload {
+            file_id: id,
+            uploader_id: i.uploader_id,
+            uploader_ip: None,
+            original_filename: i.filename,
+            file_type: FileType::from_str(&i.file_type).context("file type")?,
+            mime_type: i.mime_type,
+            business_type: i.business_type,
+            business_id: c.business_id,
+            placement: UploadPlacement {
+                plaintext_sha256: i.plaintext_sha256,
+                plaintext_size: i.plaintext_size,
+                sealed_sha256: hex::encode(c.sealed),
+                sealed_size: i.total_size,
+                my_path: path,
+                my_source_id: q.source as i32,
+                format_version: i.format_version,
+                encryption_key_id: i.encryption_key_id,
+            },
+        };
+        let changed = sqlx::query(
+            "UPDATE public.privchat_file_publication_grants SET sealed=$2
+            WHERE file_id=$1 AND sealed IS NULL AND expires_at>clock_timestamp()",
+        )
+        .bind(id as i64)
+        .bind(c.sealed.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        ensure!(changed.rows_affected() == 1, "expired grant");
+        (
+            FileUploadRepository::new(Arc::new(pool.clone()))
+                .record_in(tx, upload)
+                .await?,
+            c.sealed,
+        )
+    };
+    Ok(Some(Outcome {
+        sealed,
+        source: stored.object.storage_source_id,
+        path: stored.object.file_path,
+        uploaded_at: stored.uploaded_at,
+    }))
+}

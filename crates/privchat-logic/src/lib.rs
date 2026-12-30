@@ -27,3 +27,6 @@ pub mod timeline;
 
 #[cfg(feature = "directory-link")]
 pub mod remote_projection;
+
+#[cfg(feature = "directory-link")]
+pub mod file_grant;

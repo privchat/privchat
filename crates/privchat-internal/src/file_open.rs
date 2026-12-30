@@ -1,5 +1,6 @@
 //! Frozen proxy session contract between Logic and File.
 /// 建会话时的输入：除 secret / id / 时间之外的全部冻结事实。
+#[derive(Clone)]
 pub struct NewSession {
     pub uploader_id: u64,
     /// token 冻结的身份，原样落进 manifest。
@@ -24,6 +25,7 @@ pub struct NewSession {
 /// S3 会话的冻结字段（RESUMABLE §3.2）：建会话时一次写成，complete 建行按它校验，
 /// 🔴 绝不重新读取当前默认存储源。`provider_upload_id` 来自建会话前的
 /// `CreateMultipartUpload`（§2.2：先建 MPU 再写 manifest）。
+#[derive(Clone)]
 pub struct S3SessionSetup {
     pub part_size: u64,
     pub total_parts: u32,
@@ -193,6 +195,8 @@ pub struct Config {
     #[serde(default)]
     pub files: Vec<Endpoint>,
     #[serde(default)]
+    pub independent_completion: bool,
+    #[serde(default)]
     pub remote_read_sources: Vec<u32>,
 }
 
@@ -276,6 +280,7 @@ fn owners(
         .collect()
 }
 pub struct Opener {
+    pub completion_cluster: Option<String>,
     reads: Vec<u32>,
     agent: Agent,
     owners: Vec<Owner>,
@@ -286,8 +291,13 @@ pub struct Opener {
 }
 impl Opener {
     pub fn start(cfg: Config) -> Result<Self> {
+        ensure!(
+            !cfg.independent_completion || !cfg.files.is_empty(),
+            "independent completion requires File URLs"
+        );
         let c = cfg.directory;
         Ok(Self {
+            completion_cluster: cfg.independent_completion.then(|| c.cluster.clone()),
             reads: cfg.remote_read_sources,
             owners: owners(cfg.file_node, cfg.file_server_name, cfg.files)?,
             next: AtomicUsize::new(0),

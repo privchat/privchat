@@ -88,10 +88,15 @@ async fn main() -> Result<()> {
     let publication = if args[0] == "--publication"
         || (args[0] == "--reads" && std::env::var_os("PRIVCHAT_PUBLICATION_DATABASE_URL").is_some())
     {
-        Some(
+        let mut service =
             PublicationService::connect(&std::env::var("PRIVCHAT_PUBLICATION_DATABASE_URL")?)
-                .await?,
-        )
+                .await?;
+        if std::env::var_os("PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL").is_some() {
+            service = service
+                .with_writer(&std::env::var("PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL")?)
+                .await?;
+        }
+        Some(service)
     } else {
         None
     };

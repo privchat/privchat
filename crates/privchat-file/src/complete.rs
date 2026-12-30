@@ -1,0 +1,243 @@
+//! Opt-in completion of sessions assigned by the trusted opener.
+use super::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use privchat_file::{
+    attachment_verify::{verify_staged_object, FrozenIdentity, VerifyError},
+    chunked_upload::{AssembleError, NewSession, TRANSPORT_PROXY_OFFSET_V1},
+    publication::{publish_object, verify_object, PublishOutcome},
+};
+use privchat_internal::directory_link::publish::{Commit, Reservation};
+use std::collections::HashMap;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    source: u32,
+    storage_root: PathBuf,
+    base_urls: HashMap<u32, String>,
+    keys: HashMap<u8, PathBuf>,
+}
+pub struct Worker {
+    source: u32,
+    root: String,
+    op: opendal::Operator,
+    bases: HashMap<u32, String>,
+    keys: HashMap<u8, Vec<u8>>,
+}
+impl Config {
+    pub fn open(self, session_root: &std::path::Path) -> Result<Worker> {
+        let root = self.storage_root.canonicalize()?;
+        ensure!(
+            root.join("tmp/uploads").canonicalize()? == session_root,
+            "wrong publication volume"
+        );
+        let root = root.to_str().context("invalid storage root")?.to_owned();
+        let op = opendal::Operator::new(opendal::services::Fs::default().root(&root))?.finish();
+        ensure!(
+            self.base_urls.contains_key(&self.source) && !self.keys.is_empty(),
+            "missing publication settings"
+        );
+        for base in self.base_urls.values() {
+            let url = reqwest::Url::parse(base)?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "invalid public base"
+            );
+        }
+        let mut keys = HashMap::new();
+        for (id, path) in self.keys {
+            let key = privchat_internal::directory_agent::private_key(&path)?;
+            let key = URL_SAFE_NO_PAD.decode(key.trim())?;
+            ensure!(key.len() == 32, "invalid attachment key");
+            keys.insert(id, key);
+        }
+        Ok(Worker {
+            source: self.source,
+            root,
+            op,
+            bases: self.base_urls,
+            keys,
+        })
+    }
+}
+#[derive(Default, Deserialize)]
+pub struct Extra {
+    business_id: Option<String>,
+}
+
+pub async fn complete(
+    State(s): State<Service>,
+    headers: HeaderMap,
+    extra: Option<Json<Extra>>,
+) -> Result<Json<serde_json::Value>, Error> {
+    run(s, headers, extra, false)
+        .await?
+        .ok_or_else(Error::unavailable)
+}
+
+pub async fn replay(s: Service, headers: HeaderMap) -> Result<bool, Error> {
+    Ok(run(s, headers, None, true).await?.is_some())
+}
+
+async fn run(
+    s: Service,
+    headers: HeaderMap,
+    extra: Option<Json<Extra>>,
+    replay_only: bool,
+) -> Result<Option<Json<serde_json::Value>>, Error> {
+    let worker = s.worker.as_ref().ok_or_else(Error::unavailable)?;
+    let logic = s.publication.as_ref().ok_or_else(Error::unavailable)?;
+    let session = s.open(headers.clone()).await?;
+    let _lock = session
+        .lock(Duration::from_secs(1))
+        .await
+        .map_err(|_| Error::storage())?
+        .ok_or_else(|| Error(409, 20612, "Upload busy".into()))?;
+    // Reopen after locking so a queued abort or expiry cannot be missed.
+    let session = s.open(headers).await?;
+    let m = session.manifest();
+    if m.file_node.as_deref() != Some(s.node.as_str())
+        || m.publication_guard != Some(1)
+        || m.transport != TRANSPORT_PROXY_OFFSET_V1
+    {
+        return Err(Error::unavailable());
+    }
+    let mut upload = [0; 16];
+    hex::decode_to_slice(session.upload_id(), &mut upload).map_err(|_| Error::storage())?;
+    let query = Reservation {
+        upload,
+        source: worker.source,
+        input: NewSession {
+            uploader_id: m.uploader_id,
+            plaintext_sha256: m.plaintext_sha256.clone(),
+            plaintext_size: m.plaintext_size,
+            format_version: m.format_version,
+            encryption_key_id: m.encryption_key_id,
+            chunk_plain_size: m.chunk_plain_size,
+            total_size: m.total_size,
+            file_type: m.file_type.clone(),
+            business_type: m.business_type.clone(),
+            filename: m.filename.clone(),
+            mime_type: m.mime_type.clone(),
+            reserved_file_id: m.reserved_file_id,
+            transport: m.transport.clone(),
+            s3: None,
+        },
+    };
+    let trace = uuid::Uuid::new_v4();
+    let marker = session
+        .completed_file_id_async()
+        .await
+        .map_err(|_| Error::storage())?;
+    if marker.is_some_and(|id| id != m.reserved_file_id) {
+        return Err(Error::storage());
+    }
+    let receipt = match logic
+        .publish(&s.lease, &query, None, trace)
+        .await
+        .map_err(|_| Error::unavailable())?
+    {
+        Some(receipt) => receipt,
+        None if marker.is_some() => return Err(Error::unavailable()),
+        None if replay_only => return Ok(None),
+        None => {
+            let business_id = extra.map(|v| v.0).unwrap_or_default().business_id;
+            if business_id
+                .as_ref()
+                .is_some_and(|id| id.len() > 2048 || id.contains('\0'))
+            {
+                return Err(Error(400, 10100, "Invalid business ID".into()));
+            }
+            let key = worker
+                .keys
+                .get(&m.encryption_key_id)
+                .ok_or_else(Error::unavailable)?;
+            let (_, size, assembled) = session.assemble_async().await.map_err(|e| match e {
+                AssembleError::Missing(_) => Error(409, 20615, "Missing ranges".into()),
+                AssembleError::Overlap => Error(409, 20610, "Overlapping ranges".into()),
+                AssembleError::Io(_) => Error::storage(),
+            })?;
+            let staging = format!(
+                "tmp/uploads/chunked/{}/body.complete.tmp",
+                session.upload_id()
+            );
+            let frozen = FrozenIdentity {
+                plaintext_sha256: m.plaintext_sha256.clone(),
+                plaintext_size: m.plaintext_size,
+                sealed_size: m.total_size,
+                format_version: m.format_version,
+                encryption_key_id: m.encryption_key_id,
+                chunk_plain_size: m.chunk_plain_size,
+            };
+            let verified = verify_staged_object(&worker.op, &staging, &frozen, key)
+                .await
+                .map_err(|e| match e {
+                    VerifyError::Validation(_) => {
+                        Error(422, 20618, "Attachment verification failed".into())
+                    }
+                    VerifyError::ServiceUnavailable(_) => Error::unavailable(),
+                })?;
+            if size != m.total_size
+                || verified.sealed_sha256 != assembled
+                || !s.lease.locally_ready()
+            {
+                return Err(Error::unavailable());
+            }
+            let mut sealed = [0; 32];
+            hex::decode_to_slice(&verified.sealed_sha256, &mut sealed)
+                .map_err(|_| Error::storage())?;
+            let path = query.path(&sealed);
+            session
+                .begin_publication()
+                .await
+                .map_err(|_| Error::storage())?;
+            let result = publish_object(&worker.op, Some(&worker.root), &staging, &path)
+                .await
+                .map_err(|_| Error::storage())?;
+            if result == PublishOutcome::AlreadyPresent
+                && !verify_object(&worker.op, &path, size, &verified.sealed_sha256)
+                    .await
+                    .map_err(|_| Error::storage())?
+            {
+                return Err(Error::storage());
+            }
+            let commit = Commit {
+                sealed,
+                business_id,
+            };
+            logic
+                .publish(&s.lease, &query, Some(&commit), trace)
+                .await
+                .map_err(|_| Error::unavailable())?
+                .ok_or_else(Error::unavailable)?
+        }
+    };
+    let base = worker
+        .bases
+        .get(&receipt.source)
+        .ok_or_else(Error::unavailable)?;
+    if marker.is_none() {
+        let redundant = query.path(&receipt.sealed);
+        if redundant != receipt.path {
+            worker
+                .op
+                .delete(&redundant)
+                .await
+                .map_err(|_| Error::storage())?;
+        }
+        session
+            .write_completed_async(m.reserved_file_id)
+            .await
+            .map_err(|_| Error::storage())?;
+        session.drop_payload_async().await;
+    }
+    Ok(Some(Json(json!({"code":0,"message":"OK","data":{
+        "file_id":m.reserved_file_id,"file_size":m.plaintext_size,"file_url":format!("{}/{}",base.trim_end_matches('/'),receipt.path),
+        "thumbnail_url":null,"original_size":null,"width":null,"height":null,"mime_type":m.mime_type,
+        "storage_source_id":receipt.source,"uploaded_at":receipt.uploaded_at
+    }}))))
+}
