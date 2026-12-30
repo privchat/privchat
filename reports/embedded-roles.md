@@ -29,7 +29,8 @@ The audit matches the returned file ID to a fourth sealed Logic grant and its ca
 The example maps two reserved `.invalid` URLs to loopback File listeners
 only when `PRIVCHAT_TEST_FILE_PORTS` is set. The SDK example checks
 metadata. The separate issuer fixture checks encrypted byte downloads
-on both File nodes. Neither exercises public TLS termination.
+on both File nodes through HTTPS terminators on loopback. The public edge
+and its certificate chain still need deployment-specific verification.
 
 In regional mode, ordinary media sends use the same Raft timeline event
 as text. Previously the coordinator captured that event from a provisional
@@ -2859,3 +2860,44 @@ promotion and Logic replacement. A lost acknowledgement and forced exit
 produced one message commit and the same ID on retry. Reads reconciled in
 21.992 seconds and all three voters agreed through [52, 15]. This is a
 functional regression, not the release soak.
+
+## Remote burst regression on fcb3891
+
+The local frozen run phase3-20261231030812 failed the release gate.
+In the second four-group round, the three unaffected senders took
+13.400, 13.737 and 13.259 seconds for 100 sequential operations each.
+None met the 12-second ACK deadline, although aggregate P99 was
+507.494 ms against the 1000 ms limit. All 400 writes were durable and
+the voters agreed through [165, 238, 224, 226]. The other five rounds
+passed. The runner stopped before the 24-hour stage.
+
+Worker 1 spent 4.471 seconds querying PTS and 8.929 seconds submitting.
+The first voter's four WAL sync means ranged from 20.513 to 24.513 ms.
+These concurrent measurements do not isolate a cause. Keep the quorum
+reads, durability requirements and both performance thresholds in place
+when comparing future runs.
+
+## HTTPS download acceptance
+
+The private File fixture now runs two loopback TLS listeners with separate
+DNS identities. Before reporting readiness each listener checks its own
+certificate against the fixture CA and confirms a wrong hostname fails.
+The issuer trusts only that CA, maps the reserved names to loopback,
+disables redirects and preserves the signed path and query. The proxy
+forwards only GET and HEAD under /files/ to the assigned worker and
+suppresses request logging. The release manifest includes the proxy code.
+
+The standalone run verified three distinct encrypted objects over HTTPS.
+It checked HEAD size and cache policy, full content, exact range bytes
+and Content-Range, invalid ranges, missing signatures, modified signatures
+and wrong-volume access. Ten SDK phases passed. These local tests used
+development builds of Msg, Logic, File and the native issuer with frozen
+Gate and SDK fixtures. The selected Rust suites passed 52 tests and six
+Python suites passed 84. This covers TLS termination on the download path
+only. Uploads still use loopback HTTP in the fixture.
+
+The two-group regression verified the same HTTPS checks during the
+PostgreSQL promotion and Logic replacement scenario. The lost-ACK retry
+reused the message ID with a single commit. Reads reconciled in 18.779
+seconds and voter prefixes matched through [52, 15]. The earlier burst
+failure still requires a passing release run.

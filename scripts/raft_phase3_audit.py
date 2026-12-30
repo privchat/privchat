@@ -122,7 +122,7 @@ def verify_standalone(lines, profile):
     ]
     if (lines[:1] != [f"isolated {profile} release"]
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, demotion, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
-            or lines.count("PASS signed File downloads and byte ranges on three objects") != 1
+            or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
             or lines[-5:] != ["PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS Logic executed four SDK existence checks",

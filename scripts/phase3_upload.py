@@ -1,6 +1,8 @@
 """Exercise private File owners and the Logic publication pool across Msg loss."""
 import base64
 import secrets
+import sys
+from pathlib import Path
 import json
 import time
 import re
@@ -88,6 +90,12 @@ class UploadProbe:
             clients["1"]["PRIVCHAT_ATTACHMENT_KEYS"] = "1:" + key.read_text()
             clients["1"]["PRIVCHAT_FILE_OPENER"] = str(tmp/"msg-issuer.json")
         (tmp/"file-ports.json").write_text(json.dumps(list(ports.values())))
+        self.tls = start("file-tls.log", [sys.executable, str(Path(__file__).resolve().with_name("phase3_file_tls.py"))], {})
+        deadline = time.monotonic() + 15
+        while not (tmp/"tls-ports.json").is_file():
+            if self.tls.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("File TLS origins failed to initialize")
+            time.sleep(.025)
         sql("""
             CREATE SEQUENCE fixture_grant_attempt;
             CREATE FUNCTION fixture_reject_first_grant() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -123,7 +131,7 @@ class UploadProbe:
         self.issuer = self.launch()
 
     def ready(self):
-        if any(p.poll() is not None for p in self.workers):
+        if self.tls.poll() is not None or any(p.poll() is not None for p in self.workers):
             raise RuntimeError("File exited during coordinator recovery")
         return self.sql("""
             SELECT count(DISTINCT node) FROM privchat_service_slots
@@ -165,6 +173,6 @@ class UploadProbe:
             downloads = self.tmp/"signed-downloads"
             if not downloads.is_file() or downloads.read_text() != "3":
                 raise RuntimeError("missing signed File downloads")
-            print("PASS signed File downloads and byte ranges on three objects", flush=True)
+            print("PASS signed HTTPS File downloads and byte ranges on three objects", flush=True)
         print("remote File owners 2 bytes each", (part+1)*65536, "published", expected,
               "claimed", expected, flush=True)

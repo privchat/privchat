@@ -44,6 +44,19 @@ async fn publish_across_coordinator_loss() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()?;
+    let tls_ports: [u16; 2] = serde_json::from_slice(&fs::read("tls-ports.json")?)?;
+    let hosts = ["one.invalid", "two.invalid"];
+    let mut edge = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(reqwest::Certificate::from_pem(&fs::read("directory-ca.pem")?)?)
+        .timeout(Duration::from_secs(5));
+    for host in hosts {
+        edge = edge.resolve(host, ([127, 0, 0, 1], 0).into());
+    }
+    let edge = edge.build()?;
     let mut downloads = std::collections::HashSet::new();
     let mut uploads = Vec::new();
     for stage in 0..3 {
@@ -214,17 +227,28 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 let signed = reqwest::Url::parse(&response.file_url)?;
                 let query = signed.query().context("unsigned private download")?;
                 let object_url = response.file_url.split_once('?').context("missing signature")?.0;
-                let fetch = |i: usize| format!("http://127.0.0.1:{}{}", ports[i], signed.path());
+                // Preserve the signed path, query, DNS name and TLS verification.
+                // Only the listener ports differ from the public origin.
+                let fetch = |i: usize| format!("https://{}:{}{}", hosts[i], tls_ports[i], signed.path());
                 let local = format!("{}?{query}", fetch(*owner));
                 let redact = reqwest::Error::without_url;
-                let full = client.get(&local).send().await.map_err(redact)?;
+                let head = edge.head(&local).send().await.map_err(redact)?;
+                ensure!(head.status() == 200 && head.headers()["content-length"] == sealed.len().to_string());
+                ensure!(head.headers()["cache-control"] == "private, no-store");
+                ensure!(head.bytes().await.map_err(redact)?.is_empty());
+                let full = edge.get(&local).send().await.map_err(redact)?;
                 ensure!(full.status() == 200 && full.bytes().await.map_err(redact)?.as_ref() == sealed.as_slice());
-                let partial = client.get(&local).header("range","bytes=2-17")
+                let partial = edge.get(&local).header("range","bytes=2-17")
                     .send().await.map_err(redact)?;
+                ensure!(partial.headers()["content-range"] == format!("bytes 2-17/{}",sealed.len()));
                 ensure!(partial.status() == 206 && partial.bytes().await.map_err(redact)?.as_ref() == &sealed[2..18]);
-                ensure!(client.get(&local).header("range","bytes=-0").send().await.map_err(redact)?.status() == 416);
-                ensure!(client.get(fetch(*owner)).send().await.map_err(redact)?.status() == 400);
-                ensure!(client.get(format!("{}?{query}",fetch(1-*owner))).send().await.map_err(redact)?.status() == 403);
+                ensure!(edge.get(&local).header("range","bytes=-0").send().await.map_err(redact)?.status() == 416);
+                ensure!(edge.get(fetch(*owner)).send().await.map_err(redact)?.status() == 400);
+                ensure!(edge.get(format!("{}?{query}",fetch(1-*owner))).send().await.map_err(redact)?.status() == 403);
+                let mut tampered = local.clone();
+                let last = tampered.pop().context("missing signed URL")?;
+                tampered.push(if last == '0' { '1' } else { '0' });
+                ensure!(edge.get(tampered).send().await.map_err(redact)?.status() == 403);
                 ensure!(downloads.insert(*id));
                 ensure!(response.attachment_key.is_some());
                 ensure!(response.plaintext_sha256.as_deref() == Some(digest.as_str()));
