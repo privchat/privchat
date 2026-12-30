@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import time
 
-from gate_soak_status import SPLIT_CHECKPOINTS, service_samples, batch_latencies, check_hot_pages, status
+from gate_soak_status import complete_split_checkpoints, service_samples, batch_latencies, check_hot_pages, status
 
 
 def fingerprints(profile):
@@ -108,7 +108,7 @@ def verify(path, profile, groups, seconds, elapsed):
 
 def verify_services(path, seconds):
     lines = path.read_text().splitlines()
-    if lines[-len(SPLIT_CHECKPOINTS)-1:] != SPLIT_CHECKPOINTS + ["PASS raft verified"]:
+    if not complete_split_checkpoints(lines):
         raise ValueError("missing Logic and File checkpoints")
     samples = service_samples(json.loads(line) for line in lines if line.startswith("{"))
     if len(samples) != seconds // 60 + 1:

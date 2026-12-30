@@ -122,16 +122,27 @@ def worker_quantiles(rows, worker, rounds):
     return [samples[len(samples) * p // 100 - 1] / 1000 for p in (50, 95, 99)]
 
 
+# The issuer verifies all three signed downloads just before reporting
+# the final publication count. Keep this order identical to Upload.advance.
+SIGNED_DOWNLOADS = "PASS signed HTTPS File downloads and byte ranges on three objects"
 SINGLE_LOGIC_CHECKPOINTS = [
-    f"remote File owners 2 bytes each {part*65536} published {count} claimed {count}"
-    for part, count in enumerate((0, 1, 3), 1)
-] + ["PASS independent Logic and two File owners"]
+    "remote File owners 2 bytes each 65536 published 0 claimed 0",
+    "remote File owners 2 bytes each 131072 published 1 claimed 1",
+    SIGNED_DOWNLOADS,
+    "remote File owners 2 bytes each 196608 published 3 claimed 3",
+    "PASS independent Logic and two File owners",
+]
 
 SPLIT_CHECKPOINTS = SINGLE_LOGIC_CHECKPOINTS[:-1] + [
     "PASS drained login notices match synchronous standby",
     "PASS two active Logic writers and synchronous standby with six file rows",
     SINGLE_LOGIC_CHECKPOINTS[-1],
 ]
+
+
+def complete_split_checkpoints(lines):
+    return (lines[-len(SPLIT_CHECKPOINTS)-1:] == SPLIT_CHECKPOINTS + ["PASS raft verified"]
+            and all(lines.count(marker) == 1 for marker in SPLIT_CHECKPOINTS))
 
 
 def service_samples(rows):
@@ -232,7 +243,7 @@ def status(path):
     done = lines[-1] == "PASS raft verified" if raft else lines[-1].startswith("PASS drained")
     if done:
         if raft:
-            if ha_run and lines[-len(SPLIT_CHECKPOINTS)-1:-1] != SPLIT_CHECKPOINTS:
+            if ha_run and not complete_split_checkpoints(lines):
                 return "MISSING standby reconciliation "+summary, 1
             for checkpoints in (SPLIT_CHECKPOINTS, SINGLE_LOGIC_CHECKPOINTS):
                 start = -len(checkpoints) - 1
