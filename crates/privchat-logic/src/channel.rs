@@ -7,6 +7,7 @@ use sqlx::{Postgres, Transaction};
 mod group_plan;
 pub mod cursors;
 pub mod detail;
+pub mod heads;
 pub mod index;
 pub mod snapshot;
 pub use group_plan::GroupIntent;

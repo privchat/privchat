@@ -738,7 +738,7 @@ impl DeliveryBudget {
     }
 }
 
-// Only the channel snapshot is safe to replay here. In particular Position
+// Replay only channel snapshots and visible heads. In particular Position
 // allocates a sequence value. A negative Logic reply is a completed exchange.
 async fn moderation_exchange<F, Fut>(
     query: &crate::directory_link::moderation::Query<'_>,
@@ -753,7 +753,7 @@ where
 {
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
-    let mut retry = snapshot && seeds > 1;
+    let mut retry = seeds > 1 && (snapshot || matches!(query, Query::Heads(..)));
     loop {
         ensure!(current(), "Msg lease changed");
         ensure!(
@@ -898,6 +898,9 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
     use tokio::time::Instant;
     let snapshot = Query::Channel(1, Some(2));
     for (query, seeds, allowed, refused, expected) in [
+        (&Query::Heads(7, vec![1]), 2, true, false, 2),
+        (&Query::Heads(7, vec![1]), 2, false, false, 1),
+        (&Query::Heads(7, vec![1]), 2, true, true, 1),
         (&snapshot, 2, true, false, 2),
         (&snapshot, 3, true, true, 1),
         (&snapshot, 2, false, false, 1),

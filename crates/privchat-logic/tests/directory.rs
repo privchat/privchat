@@ -700,6 +700,11 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .bind(group_id)
         .execute(&pool)
         .await?;
+        let channels = [group_id, i64::MAX];
+        let heads = remote.visible_heads(member, &channels).await?;
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[&group_id], 0);
+        assert!(remote.visible_heads(i64::MAX, &channels).await?.is_empty());
         let full = snapshot::remote(&remote, group_id, None).await?.unwrap();
         let policy = full.policy.unwrap();
         assert_eq!(policy.owner_id, owner);
@@ -803,6 +808,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         };
         sqlx::query("INSERT INTO privchat_channel_pts(channel_id,current_pts) VALUES ($1,20) ON CONFLICT(channel_id) DO UPDATE SET current_pts=20")
             .bind(group_id).execute(&pool).await?;
+        assert_eq!(remote.visible_heads(owner, &channels).await?[&group_id], 20);
         assert!(matches!(
             work::remote(&remote, preview(21, 10)).await?,
             Reply::BeyondHead(20)
@@ -1417,6 +1423,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(cursors::remote(&wrong, member, 0, None, 200).await.is_err());
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
+        assert!(wrong.visible_heads(member, &channels).await.is_err());
         assert!(privacy::remote(&wrong, subject).await.is_err());
         assert!(privacy::plan::remote(&wrong, subject, &patch).await.is_err());
         assert!(initial_group.remote(&wrong).await.is_err());
@@ -1432,6 +1439,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.visible_heads(member, &channels).await.is_err());
         assert!(privacy::plan::remote(&remote, subject, &patch).await.is_err());
         assert!(privacy::remote(&remote, subject).await.is_err());
         assert!(delivery::remote(&remote, ack).await.is_err());

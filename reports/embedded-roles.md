@@ -2076,3 +2076,31 @@ a fresh planner SQL statement, the SDK subject and the privacy delta in
 applied WAL entries on distinct voters. After Msg recovery the SDK reads
 the setting again and the fixture checks PostgreSQL independently.
 The promotion variant also replaces the PostgreSQL primary.
+
+### Regional channel visibility and projected PTS
+
+With `PRIVCHAT_REMOTE_MODERATION=plan`, upgrade all Logic replicas before Msg.
+Regional difference and batch head requests use moderation operation 23 over
+the existing mTLS msgtrans connection. Logic requires a live Msg grant and
+runs one SELECT per page on its planner pool. Embedded mode calls the same
+Logic query in process. This moves the visibility and head lookup only.
+Msg still owns the quorum barrier, pending journal merge and response.
+
+Msg keeps the membership read guard across the lookup and merge. It sorts
+and deduplicates positive channel IDs, sends at most 2,048 per page and
+reconstructs results in client order. Pages can observe different projection
+positions. Each reply binds the user and every requested ID in order.
+Missing and hidden channels both encode as -1. Zero denotes a visible
+empty channel. A pending entry cannot grant access. The trace stays in
+metadata. A failed transport may retry once with multiple seeds within
+the same 500 ms page deadline and lease. Refusal, invalid reply or exhausted
+deadline fails the operation without returning partial results or falling
+back to SQL on Msg.
+
+Local verification used a private PostgreSQL instance and the mTLS directory
+fixture for member, missing channel, outsider, wrong role and inactive lease
+checks. A separate two-group crash drill with development Msg and Logic and
+previously built Gate, File and SDK clients passed Logic replacement and
+PostgreSQL promotion. Lost-ACK replay returned the same ID with one commit.
+Read reconciliation took 20.676 s and all three voters agreed through
+[34, 14]. This mixed build does not qualify release capacity or 24-hour soak.

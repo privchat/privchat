@@ -127,20 +127,26 @@ async fn visible_heads(
     ids: &[i64],
     user_id: u64,
 ) -> RpcResult<std::collections::HashMap<i64, i64>> {
-    let rows = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT c.channel_id, COALESCE(p.current_pts, 0)
-         FROM privchat_channels c LEFT JOIN privchat_channel_pts p USING(channel_id)
-         WHERE c.channel_id=ANY($1) AND
-         ((c.channel_type=0 AND $2 IN (c.direct_user1_id,c.direct_user2_id)) OR
-         (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members m
-          WHERE m.group_id=c.group_id AND m.user_id=$2 AND m.left_at IS NULL)))",
-    )
-    .bind(ids)
-    .bind(user_id as i64)
-    .fetch_all(services.channel_service.pool())
-    .await
-    .map_err(view_unavailable)?;
-    Ok(rows.into_iter().collect())
+    let user = i64::try_from(user_id).map_err(view_unavailable)?;
+    if let Some(view) = services.channel_service.moderation.get() {
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        let mut keys: Vec<_> = ids.iter().copied().filter(|id| *id > 0).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        // Caller retains the membership guard across every page. Never return
+        // a partial authorization result if a later page fails.
+        let mut heads = std::collections::HashMap::new();
+        for page in keys.chunks(privchat_internal::directory_link::moderation::MAX_HEADS) {
+            heads.extend(remote.visible_heads(user, page).await.map_err(view_unavailable)?);
+        }
+        return Ok(heads);
+    }
+    privchat_logic::channel::heads::visible(services.channel_service.pool(), ids, user)
+        .await
+        .map_err(view_unavailable)
 }
 
 fn view_unavailable(e: impl std::fmt::Display) -> RpcError {

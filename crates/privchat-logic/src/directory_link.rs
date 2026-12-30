@@ -193,6 +193,7 @@ impl ModerationService {
                 Query::Delivery(_) => "delivery",
                 Query::Notices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
+                Query::Heads(..) => "heads",
                 _ => "other",
             },
             "admission",
@@ -203,6 +204,11 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Heads(user, ids) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("heads planner disabled"))?;
+                let heads = crate::channel::heads::visible(pool, &ids, user).await?;
+                privchat_internal::directory_link::moderation::heads_reply(user, &ids, &heads)?
+            }
             Query::PrivacyPlan(user, mask, values) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("privacy planner disabled"))?;
                 crate::privacy::plan::prepare(pool, user, mask, values).await?

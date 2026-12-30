@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    Heads(i64, Vec<i64>),
     PrivacyPlan(i64, u8, u8),
     Privacy(i64),
     Position(i64, i64),
@@ -45,6 +46,14 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Heads(user, ref ids) => {
+                validate_heads(user, ids)?;
+                b.put_u8(23);
+                b.put_i64(user);
+                for &id in ids {
+                    b.put_i64(id);
+                }
+            }
             Self::PrivacyPlan(user, mask, values) => {
                 b.put_u8(22);
                 b.put_i64(user);
@@ -267,6 +276,18 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 23 {
+            ensure!(
+                r.0.len() <= MAX_HEADS * 8 && r.0.len() % 8 == 0,
+                "invalid heads length"
+            );
+            let mut ids = Vec::with_capacity(r.0.len() / 8);
+            while !r.0.is_empty() {
+                ids.push(r.number()?);
+            }
+            validate_heads(a, &ids)?;
+            return Ok((token, Self::Heads(a, ids)));
+        }
         if kind == 22 {
             let mask = r.byte()?;
             let values = r.byte()?;
@@ -452,10 +473,74 @@ pub fn position_reply(channel: i64, version: i64, base: i64, event: i64) -> Vec<
 
 fn decode_position(data: &[u8], channel: i64, version: i64) -> Result<(i64, i64)> {
     let mut r = Reader(data);
-    ensure!(r.number()? == channel && r.number()? == version, "stale position");
+    ensure!(
+        r.number()? == channel && r.number()? == version,
+        "stale position"
+    );
     let position = (r.number()?, r.number()?);
-    ensure!(position.0 > 0 && position.1 > 0 && r.0.is_empty(), "invalid position");
+    ensure!(
+        position.0 > 0 && position.1 > 0 && r.0.is_empty(),
+        "invalid position"
+    );
     Ok(position)
+}
+
+pub const MAX_HEADS: usize = 2048;
+type Heads = std::collections::HashMap<i64, i64>;
+
+fn validate_heads(user: i64, ids: &[i64]) -> Result<()> {
+    ensure!(
+        user > 0
+            && (1..=MAX_HEADS).contains(&ids.len())
+            && ids[0] > 0
+            && ids.windows(2).all(|w| w[0] < w[1]),
+        "invalid heads request"
+    );
+    Ok(())
+}
+
+pub fn heads_reply(user: i64, ids: &[i64], heads: &Heads) -> Result<Vec<u8>> {
+    validate_heads(user, ids)?;
+    let mut b = BytesMut::with_capacity(9 + 16 * ids.len());
+    b.put_u8(1);
+    b.put_i64(user);
+    for id in ids {
+        b.put_i64(*id);
+        // Empty channels have PTS zero. Missing and invisible are indistinguishable.
+        if let Some(&pts) = heads.get(id) {
+            ensure!(pts >= 0, "negative channel PTS");
+            b.put_i64(pts);
+        } else {
+            b.put_i64(-1);
+        }
+    }
+    Ok(b.to_vec())
+}
+
+fn decode_heads(data: &[u8], user: i64, ids: &[i64]) -> Result<Heads> {
+    let mut r = Reader(data);
+    ensure!(r.byte()? == 1 && r.number()? == user, "wrong heads subject");
+    let mut heads = Heads::new();
+    for &id in ids {
+        ensure!(r.number()? == id, "wrong channel");
+        let pts = r.number()?;
+        ensure!(pts >= -1, "invalid head");
+        if pts >= 0 {
+            heads.insert(id, pts);
+        }
+    }
+    ensure!(r.0.is_empty(), "trailing heads data");
+    Ok(heads)
+}
+
+impl Remote<'_> {
+    pub async fn visible_heads(&self, user: i64, ids: &[i64]) -> Result<Heads> {
+        let reply = self
+            .view
+            .moderation_call(Query::Heads(user, ids.to_vec()), self.trace)
+            .await?;
+        decode_heads(&reply, user, ids)
+    }
 }
 
 pub fn privacy_reply(user: i64, flags: u8) -> Vec<u8> {
@@ -482,12 +567,18 @@ impl Remote<'_> {
     }
 
     pub async fn privacy(&self, user: i64) -> Result<u8> {
-        let reply = self.view.moderation_call(Query::Privacy(user), self.trace).await?;
+        let reply = self
+            .view
+            .moderation_call(Query::Privacy(user), self.trace)
+            .await?;
         decode_privacy(&reply, user)
     }
 
     pub async fn position(&self, channel: i64, version: i64) -> Result<(i64, i64)> {
-        let reply = self.view.moderation_call(Query::Position(channel, version), self.trace).await?;
+        let reply = self
+            .view
+            .moderation_call(Query::Position(channel, version), self.trace)
+            .await?;
         decode_position(&reply, channel, version)
     }
 
@@ -941,7 +1032,10 @@ fn moderation_plan_rejects_truncation_wrong_shape_and_unexpected_noop() -> Resul
 #[test]
 fn position_wire_binds_the_channel_and_membership_version() -> Result<()> {
     let token = Token {
-        epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1,
+        epoch: Uuid::new_v4(),
+        boot: Uuid::new_v4(),
+        lease: Uuid::new_v4(),
+        generation: 1,
     };
     let wire = Query::Position(9, 0).encode(token)?;
     assert!(matches!(Query::decode(&wire)?.1, Query::Position(9, 0)));
@@ -976,7 +1070,10 @@ fn privacy_wire_binds_the_user_and_rejects_invalid_frames() -> Result<()> {
         generation: 1,
     };
     let mut plan = Query::PrivacyPlan(9, 3, 2).encode(token)?.to_vec();
-    assert!(matches!(Query::decode(&plan)?.1, Query::PrivacyPlan(9, 3, 2)));
+    assert!(matches!(
+        Query::decode(&plan)?.1,
+        Query::PrivacyPlan(9, 3, 2)
+    ));
     assert!(Query::PrivacyPlan(0, 3, 2).encode(token).is_err());
     assert!(Query::PrivacyPlan(9, 1, 2).encode(token).is_err());
     for n in 0..plan.len() {
@@ -1004,5 +1101,39 @@ fn privacy_wire_binds_the_user_and_rejects_invalid_frames() -> Result<()> {
     reply[0] = 1;
     reply.push(0);
     assert!(decode_privacy(&reply, 9).is_err());
+    Ok(())
+}
+
+#[test]
+fn heads_bind_user_channels_and_visibility() -> Result<()> {
+    let t = Token {
+        epoch: Uuid::new_v4(),
+        boot: Uuid::new_v4(),
+        lease: Uuid::new_v4(),
+        generation: 1,
+    };
+    for ids in [
+        vec![],
+        vec![0],
+        vec![1, 1],
+        vec![2, 1],
+        (1..=MAX_HEADS as i64 + 1).collect(),
+    ] {
+        assert!(Query::Heads(7, ids).encode(t).is_err());
+    }
+    let ids = [2, 3, 4];
+    let mut request = Query::Heads(7, ids.to_vec()).encode(t)?.to_vec();
+    request.pop();
+    assert!(Query::decode(&request).is_err());
+    let heads = Heads::from([(2, 0), (4, 77)]);
+    let mut reply = heads_reply(7, &ids, &heads)?;
+    assert_eq!(decode_heads(&reply, 7, &ids)?, heads);
+    assert!(decode_heads(&reply, 8, &ids).is_err());
+    assert!(decode_heads(&reply, 7, &[2, 3, 5]).is_err());
+    for n in 0..reply.len() {
+        assert!(decode_heads(&reply[..n], 7, &ids).is_err());
+    }
+    reply.push(0);
+    assert!(decode_heads(&reply, 7, &ids).is_err());
     Ok(())
 }
