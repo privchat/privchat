@@ -14,6 +14,42 @@ from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_ma
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_failed_burst_reports_incomplete_waits_without_masking_exit(self):
+        fixture = object.__new__(Acceptance)
+        key = ("2", "projection_wait")
+        zero = dict(completed_total=0, microseconds_total=0, slow_total=0,
+                    incomplete_total=0, max_microseconds=0)
+        fixture.wait_samples = Mock(return_value={
+            key: dict(zero, incomplete_total=3),
+            ("1", "proposal"): dict(zero, completed_total=1),
+            ("0", "read_index"): {"completed_total": 1},
+        })
+        initial = {key: zero, ("1", "proposal"): dict(zero, completed_total=2),
+                   ("0", "read_index"): {"completed_total": 0}}
+        fixture.tmp = Path("unused")
+        fixture.report_burst_journals = Mock(side_effect=ValueError("sensitive log"))
+        out = io.StringIO()
+        with patch("gate_msg_acceptance.report_submit_waits") as submit, contextlib.redirect_stdout(out):
+            with self.assertRaisesRegex(RuntimeError, "original timeout"), contextlib.ExitStack() as stack:
+                stack.push(fixture.burst_failure_reporter(initial, {}, {}))
+                raise RuntimeError("original timeout")
+            submit.assert_called_once_with(fixture.tmp)
+        fixture.report_burst_journals.assert_called_once_with({}, {})
+        self.assertIn("projection_wait samples 0 avg_us unavailable slow 0 incomplete 3", out.getvalue())
+        self.assertIn("burst diagnostics unavailable journals", out.getvalue())
+        self.assertNotIn("sensitive", out.getvalue())
+        self.assertNotIn("proposal", out.getvalue())
+        self.assertNotIn("read_index", out.getvalue())
+
+    def test_burst_success_does_not_duplicate_failure_diagnostics(self):
+        fixture = object.__new__(Acceptance)
+        fixture.report_barriers = Mock()
+        fixture.report_burst_journals = Mock()
+        with contextlib.ExitStack() as stack:
+            stack.push(fixture.burst_failure_reporter({}, {}, {}))
+        fixture.report_barriers.assert_not_called()
+        fixture.report_burst_journals.assert_not_called()
+
     def test_crash_diagnostics_exclude_raw_driver_and_marker_contents(self):
         from gate_msg_acceptance import crash_progress
         with tempfile.TemporaryDirectory() as directory:

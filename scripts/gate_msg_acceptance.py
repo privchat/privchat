@@ -1181,6 +1181,58 @@ class Acceptance:
             raise AssertionError(f"first peer receipt count/unique/valid {summary}")
         print("verified first direct peer receipts",count,flush=True)
 
+    def report_barriers(self, baseline):
+        required = {"completed_total", "microseconds_total", "slow_total",
+                    "incomplete_total", "max_microseconds"}
+        for key, current in sorted(self.wait_samples().items()):
+            previous = baseline.get(key)
+            if not previous or current.keys() != previous.keys() or not required <= current.keys():
+                continue
+            delta = {k: n - previous[k] for k, n in current.items() if k.endswith("_total")}
+            if min(delta.values()) < 0 or not any(delta.values()):
+                continue
+            group, stage = key
+            count = delta["completed_total"]
+            print("barrier delta", group, stage, "samples", count,
+                  "avg_us", delta["microseconds_total"] // count if count else "unavailable",
+                  "slow", delta["slow_total"], "incomplete", delta["incomplete_total"],
+                  "retries", delta.get("retries_total", 0),
+                  "late_confirmations", delta.get("late_confirmations_total", 0),
+                  "process_max_us", current["max_microseconds"], flush=True)
+
+    def report_burst_journals(self, before, phases_before):
+        phases_after = {}
+        journals = self.journal_samples(phases_after)
+        report_journal_phases(phases_before, phases_after)
+        for name, (flushes, micros, parallel, replayable, overlap, draining, probes, responses, queued_merges, reused, caught_up, mixed, standalone, paired) in journals.items():
+            print("journal", name, "flushes", flushes, "avg_us", micros//flushes,
+                  "parallel_group_rounds", parallel, "replayable", replayable, flush=True)
+            if name in before:
+                count, duration, rounds, prior, prev_overlap, prev_draining, prev_probes, prev_responses, prev_queued_merges, prev_reused, prev_caught_up, prev_mixed, prev_standalone, prev_paired = before[name]
+                if flushes > count and all(current >= prior_value for current, prior_value in zip(journals[name], before[name])):
+                    print("journal sample delta", name, "flushes", flushes-count, "avg_us",
+                          (micros-duration)//(flushes-count),
+                          "parallel_group_rounds", parallel-rounds, "replayable", replayable-prior, "overlapping_reads", overlap-prev_overlap, "draining_read_replies", draining-prev_draining, "draining_read_probes", probes-prev_probes,
+                          "overlapping_responses", responses-prev_responses, "queued_receipt_merges", queued_merges-prev_queued_merges, "reused_views", reused-prev_reused, "caught_up_views", caught_up-prev_caught_up, "mixed_receipts", mixed-prev_mixed, "standalone_receipt_batches", standalone-prev_standalone, "paired_dispatches", paired-prev_paired, flush=True)
+
+    def burst_failure_reporter(self, initial_waits, before, phases_before):
+        # ExitStack runs this after resume and before SDK teardown. In particular,
+        # a timeout can leave only incomplete waits with no latency denominator.
+        def on_exit(exc_type, exc, traceback):
+            if exc_type is None:
+                return
+            for label, report in (
+                ("barriers", lambda: self.report_barriers(initial_waits)),
+                ("submit", lambda: report_submit_waits(self.tmp)),
+                ("journals", lambda: self.report_burst_journals(before, phases_before)),
+            ):
+                try:
+                    report()
+                except Exception:
+                    # A torn snapshot must not replace the original failure.
+                    print("burst diagnostics unavailable", label, flush=True)
+        return on_exit
+
     def burst(self):
         # This sequence survives rollback, proving each injected failure ran.
         if self.args.raft:
@@ -1266,6 +1318,8 @@ class Acceptance:
             if self.args.raft and self.args.acceptance=="burst" and os.getenv("PRIVCHAT_BURST_IO")=="1":
                 from gate_burst_io import BurstIO, journal_paths
                 sampler = BurstIO(journal_paths(self.tmp, clients))
+            if self.args.raft:
+                stack.push(self.burst_failure_reporter(initial_waits, before, phases_before))
             hold.set()
             start = time.monotonic()
             if sampler:
@@ -1351,31 +1405,8 @@ class Acceptance:
             # Collect diagnostics only after the hold, so slow SQL or log IO
             # cannot accidentally extend the admission window for senders.
             if self.args.raft:
-                for (group,stage), current in sorted(self.wait_samples().items()):
-                    previous=initial_waits.get((group,stage))
-                    if not previous or current.keys()!=previous.keys():
-                        continue
-                    delta={key:n-previous[key] for key,n in current.items() if key.endswith("_total")}
-                    if min(delta.values())<0 or not delta["completed_total"]:
-                        continue
-                    print("barrier delta",group,stage,"samples",delta["completed_total"],
-                          "avg_us",delta["microseconds_total"]//delta["completed_total"],
-                          "slow",delta["slow_total"],"incomplete",delta["incomplete_total"],
-                          "retries",delta.get("retries_total",0),
-                          "late_confirmations",delta.get("late_confirmations_total",0),"process_max_us",current["max_microseconds"],flush=True)
-                phases_after = {}
-                journals = self.journal_samples(phases_after)
-                report_journal_phases(phases_before, phases_after)
-                for name, (flushes, micros, parallel, replayable, overlap, draining, probes, responses, queued_merges, reused, caught_up, mixed, standalone, paired) in journals.items():
-                    print("journal", name, "flushes", flushes, "avg_us", micros//flushes,
-                          "parallel_group_rounds", parallel, "replayable", replayable, flush=True)
-                    if name in before:
-                        count, duration, rounds, prior, prev_overlap, prev_draining, prev_probes, prev_responses, prev_queued_merges, prev_reused, prev_caught_up, prev_mixed, prev_standalone, prev_paired = before[name]
-                        if flushes > count and all(current >= prior_value for current, prior_value in zip(journals[name], before[name])):
-                            print("journal sample delta", name, "flushes", flushes-count, "avg_us",
-                                  (micros-duration)//(flushes-count),
-                                  "parallel_group_rounds", parallel-rounds, "replayable", replayable-prior, "overlapping_reads", overlap-prev_overlap, "draining_read_replies", draining-prev_draining, "draining_read_probes", probes-prev_probes,
-                                  "overlapping_responses", responses-prev_responses, "queued_receipt_merges", queued_merges-prev_queued_merges, "reused_views", reused-prev_reused, "caught_up_views", caught_up-prev_caught_up, "mixed_receipts", mixed-prev_mixed, "standalone_receipt_batches", standalone-prev_standalone, "paired_dispatches", paired-prev_paired, flush=True)
+                self.report_barriers(initial_waits)
+                self.report_burst_journals(before, phases_before)
                 ids = ",".join(str(int(batch[0][0])) for batch in worker_rows)
                 channels = dict(tuple(map(int, row.split("|"))) for row in self.sql(
                     f"SELECT server_msg_id,channel_id FROM privchat_commit_log WHERE server_msg_id IN ({ids})"
