@@ -64,7 +64,8 @@ class Pair(unittest.TestCase):
                 result["ingress"] = row["routed"] = ingress
             else:
                 row["direct"] = dict(term=1, leader=1, slots_per_gate=[1, 1])
-                row["service_rss_kib"] = [10, 20, 30]
+                row["service_rss_kib"] = [10, 20, 30, 40]
+                row["ha"] = dict(directory_leases=[5, 2], flush=100, replay=101)
                 result["service_growth_kib"] = None
             (path/"inputs.json").write_text(json.dumps(meta))
             (path/"result.json").write_text(json.dumps({**meta, **result}))
@@ -72,15 +73,29 @@ class Pair(unittest.TestCase):
             if name == "smoke":
                 from gate_soak_status import SPLIT_CHECKPOINTS
                 log = path/"raft.log"
-                log.write_text("\n".join([log.read_text()] * 2 + SPLIT_CHECKPOINTS + ["PASS raft verified"]))
+                next_row = json.loads(log.read_text())
+                next_row["raft_audit"]["ha"].update(flush=200, replay=201)
+                log.write_text("\n".join([log.read_text(), json.dumps(next_row), *SPLIT_CHECKPOINTS, "PASS raft verified"]))
 
     def test_missing_file_or_service_sample(self):
         path = self.root/"smoke/raft.log"
         raw = path.read_text()
         for broken in (raw.replace("claimed 3", "claimed 2"),
-                       raw.replace("[10, 20, 30]", "[10, 20]", 1)):
+                       raw.replace("[10, 20, 30, 40]", "[10, 20, 30]", 1),
+                       raw.replace("[5, 2]", "[7, 0]", 1)):
             path.write_text(broken)
             with self.assertRaisesRegex(ValueError, "Logic"):
+                audit.check_pair(self.root, self.profile, 60)
+
+    def test_reject_stale_or_missing_standby(self):
+        path = self.root/"smoke/raft.log"
+        raw = path.read_text()
+        for broken in (raw.replace('"replay": 101', '"replay": 99'),
+                       raw.replace('"flush": 200', '"flush": 100'),
+                       raw.replace('"replay": 201', '"replay": true'),
+                       raw.replace('"replay": 101', '"missing": 101')):
+            path.write_text(broken)
+            with self.assertRaisesRegex(ValueError, "standby"):
                 audit.check_pair(self.root, self.profile, 60)
 
     def test_smoke_cannot_pass_long(self):

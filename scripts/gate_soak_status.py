@@ -122,10 +122,37 @@ def worker_quantiles(rows, worker, rounds):
     return [samples[len(samples) * p // 100 - 1] / 1000 for p in (50, 95, 99)]
 
 
-SPLIT_CHECKPOINTS = [
+SINGLE_LOGIC_CHECKPOINTS = [
     f"remote File owners 2 bytes each {part*65536} published {count} claimed {count}"
     for part, count in enumerate((0, 1, 3), 1)
 ] + ["PASS independent Logic and two File owners"]
+
+SPLIT_CHECKPOINTS = SINGLE_LOGIC_CHECKPOINTS[:-1] + [
+    "PASS two active Logic writers and synchronous standby with six file rows",
+    SINGLE_LOGIC_CHECKPOINTS[-1],
+]
+
+
+def service_samples(rows):
+    samples = []
+    last_flush = last_replay = 0
+    for row in rows:
+        audit = row.get("raft_audit", {})
+        ha = audit.get("ha")
+        leases = ha.get("directory_leases") if isinstance(ha, dict) else None
+        if leases != [5, 2] or not all(type(n) is int for n in leases):
+            raise ValueError("missing dual Logic evidence")
+        flush, replay = ha.get("flush"), ha.get("replay")
+        if (type(flush) is not int or type(replay) is not int or
+                not last_flush < flush <= replay or replay < last_replay):
+            raise ValueError("invalid PostgreSQL standby replay evidence")
+        last_flush, last_replay = flush, replay
+        samples.append(audit.get("service_rss_kib"))
+    if not samples or any(
+            not isinstance(row, list) or len(row) != 4 or any(type(n) is not int or n <= 0 for n in row)
+            for row in samples):
+        raise ValueError("missing Logic or File RSS samples")
+    return samples
 
 
 def status(path):
@@ -169,6 +196,14 @@ def status(path):
     summary = (f"{len(rows)}/{expected} batches, {len(rows)*100} verified messages, "
                f"RSS MiB {[round(k/1024,1) for k in latest['rss_kib']]}, "
                f"last batch P99 {latest['p99_ms']:.1f} ms")
+    ha_run = raft and (SPLIT_CHECKPOINTS[-2] in lines or any(
+        isinstance(row.get("raft_audit"), dict) and "ha" in row["raft_audit"] for row in rows))
+    if ha_run:
+        try:
+            rss = service_samples(rows)[-1]
+        except (AttributeError, ValueError) as exc:
+            return f"INVALID HA samples ({exc})", 1
+        summary += f", Logic and File RSS MiB {[round(k/1024,1) for k in rss]}, standby caught up"
     if timings:
         timings.sort()
         p99 = timings[len(timings) * 99 // 100 - 1] / 1000
@@ -195,8 +230,14 @@ def status(path):
             summary += ", legacy final-only verification"
     done = lines[-1] == "PASS raft verified" if raft else lines[-1].startswith("PASS drained")
     if done:
-        if raft and lines[-5:-1] == SPLIT_CHECKPOINTS:
-            lines = lines[:-5] + lines[-1:]
+        if raft:
+            if ha_run and lines[-len(SPLIT_CHECKPOINTS)-1:-1] != SPLIT_CHECKPOINTS:
+                return "MISSING standby reconciliation "+summary, 1
+            for checkpoints in (SPLIT_CHECKPOINTS, SINGLE_LOGIC_CHECKPOINTS):
+                start = -len(checkpoints) - 1
+                if lines[start:-1] == checkpoints:
+                    lines = lines[:start] + lines[-1:]
+                    break
         if raft and not (lines[-3].startswith("PASS drained rss_KiB ")
                          and lines[-2].startswith("identical applied prefixes across all voters through [")):
             return "MISSING drain or quorum verification "+summary, 1

@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import time
 
-from gate_soak_status import SPLIT_CHECKPOINTS, batch_latencies, check_hot_pages, status
+from gate_soak_status import SPLIT_CHECKPOINTS, service_samples, batch_latencies, check_hot_pages, status
 
 
 def fingerprints(profile):
@@ -108,14 +108,12 @@ def verify(path, profile, groups, seconds, elapsed):
 
 def verify_services(path, seconds):
     lines = path.read_text().splitlines()
-    if lines[-5:] != SPLIT_CHECKPOINTS + ["PASS raft verified"]:
+    if lines[-len(SPLIT_CHECKPOINTS)-1:] != SPLIT_CHECKPOINTS + ["PASS raft verified"]:
         raise ValueError("missing Logic and File checkpoints")
-    samples = [json.loads(line)["raft_audit"].get("service_rss_kib") for line in lines if line.startswith("{")]
-    if len(samples) != seconds // 60 + 1 or any(
-            not isinstance(row, list) or len(row) != 3 or any(type(n) is not int or n <= 0 for n in row)
-            for row in samples):
+    samples = service_samples(json.loads(line) for line in lines if line.startswith("{"))
+    if len(samples) != seconds // 60 + 1:
         raise ValueError("missing Logic or File RSS samples")
-    return rss_growth([dict(rss_kib=row) for row in samples], 3) if seconds == 86400 else None
+    return rss_growth([dict(rss_kib=row) for row in samples], 4) if seconds == 86400 else None
 
 
 def main():

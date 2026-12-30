@@ -6,7 +6,7 @@ import ssl
 import subprocess
 
 
-def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None):
+def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None, split_clients=False):
     def openssl(*args):
         subprocess.run(["openssl", *args], cwd=tmp, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -42,7 +42,10 @@ def configure(tmp, bind, voters, gates, projection=None, files=None, backup=None
         peers.append(dict(role=role, node=node, address=addr, capabilities=6 if role == "file" else 8 if node == "issuer" else 1,
                           fingerprint=hashlib.sha256(der).hexdigest()))
         file = tmp / (node + ".json")
-        file.write_text(json.dumps(dict(settings, node=node, seeds=[bind, backup[0]] if backup else [bind], server_name="localhost")))
+        addresses = [bind, backup[0]] if backup else [bind]
+        if split_clients and node in ("gate-1", "file-2"):
+            addresses.reverse()
+        file.write_text(json.dumps(dict(settings, node=node, seeds=addresses, server_name="localhost")))
         clients[node] = {"PRIVCHAT_DIRECTORY_CLIENT": str(file)}
     if projection:
         server["projection_bind"] = projection
@@ -333,3 +336,61 @@ class PromotionAudit:
         self.faults = int(direct("SELECT last_value FROM fault_once"))
         assert self.grants >= 3 and self.faults >= 1
         print(PG_PROMOTED, flush=True)
+
+
+class SoakHA:
+    """Check both directory writers and the physical standby on a finite WAL prefix."""
+
+    def __init__(self, sql, direct):
+        self.sql, self.direct = sql, direct
+        sql("""
+            CREATE TABLE fixture_directory_writers(
+                role smallint, node text, writer text, expiry timestamptz, PRIMARY KEY(role,node));
+            CREATE FUNCTION fixture_record_directory() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO fixture_directory_writers VALUES
+                    (NEW.role, NEW.node, current_setting('application_name'), NEW.expires_at)
+                ON CONFLICT(role,node) DO UPDATE SET writer=excluded.writer,expiry=excluded.expiry;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER track_directory AFTER INSERT OR UPDATE OF expires_at
+            ON privchat_service_slots FOR EACH ROW EXECUTE FUNCTION fixture_record_directory()""")
+
+    def sample(self):
+        from gate_msg_acceptance import until
+        writers = self.sql("""
+            SELECT w.writer,s.role,s.node FROM fixture_directory_writers w
+            JOIN privchat_service_slots s USING(role,node)
+            WHERE s.cluster='fixture' AND s.role IN (1,2,3) AND s.expires_at=w.expiry
+              AND s.expires_at>clock_timestamp() AND NOT s.retired AND NOT s.draining
+            ORDER BY w.writer,s.role,s.node""")
+        if writers.splitlines() != [
+                "directory-a|1|gate-0", "directory-a|2|1", "directory-a|2|2", "directory-a|2|3",
+                "directory-a|3|file-1", "directory-b|1|gate-1", "directory-b|3|file-2"]:
+
+            raise ValueError("missing two active Logic writers or seven live service leases")
+        if self.sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'") != "sync":
+            raise ValueError("PostgreSQL synchronous standby unavailable")
+        target = int(self.sql("SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(),'0/0')::bigint"))
+
+        def replay():
+            value = self.direct("""SELECT pg_wal_lsn_diff(pg_last_wal_replay_lsn(),'0/0')::bigint
+                                   WHERE pg_is_in_recovery()""")
+            if not value:
+                raise ValueError("expected a physical standby")
+            return int(value) if int(value) >= target else None
+
+        return dict(directory_leases=[writers.count("directory-a|"), writers.count("directory-b|")],
+                    flush=target, replay=until(replay, 10))
+
+    def finish(self):
+        self.sample()
+        # Verify the same committed file identities, including claims and bindings.
+        query = """SELECT u.file_id,u.object_id,u.uploader_id,u.claim_key_hash,u.callback_sha256,g.sealed
+                   FROM privchat_file_uploads u
+                   LEFT JOIN privchat_file_publication_grants g USING(file_id)
+                   ORDER BY u.file_id"""
+        rows = self.sql(query)
+        if len(rows.splitlines()) != 6 or rows != self.direct(query):
+            raise ValueError("standby upload rows differ")
+        print("PASS two active Logic writers and synchronous standby with six file rows", flush=True)

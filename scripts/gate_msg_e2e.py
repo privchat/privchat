@@ -338,7 +338,7 @@ with ExitStack() as stack:
         with socket.socket() as sock:
             return sock.connect_ex((host,p))==0
 
-    needs_standby = args.pg_failover or args.lost_commit_receipt
+    needs_standby = args.pg_failover or args.lost_commit_receipt or split_soak
     starting = stack.enter_context(ExitStack())
     starting.enter_context(pg_fixture_slots.startup(needs_standby))
     pg,redis,tcp,ws,msg,admin,http = [port() for _ in range(7)]
@@ -460,15 +460,16 @@ with ExitStack() as stack:
         sql("ALTER SYSTEM SET synchronous_standby_names='*'")
         sql("SELECT pg_reload_conf()")
         wait(replica,"standby.log",lambda: sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'")=="sync")
-        endpoint = stack.enter_context(socket.socket())
-        endpoint.bind((host,pg_front))
-        endpoint.listen()
-        writer = [pg]
-        threading.Thread(target=balance,args=(endpoint,writer,[]),daemon=True).start()
-        db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg_front}/postgres"
+        if not split_soak:
+            endpoint = stack.enter_context(socket.socket())
+            endpoint.bind((host,pg_front))
+            endpoint.listen()
+            writer = [pg]
+            threading.Thread(target=balance,args=(endpoint,writer,[]),daemon=True).start()
+            db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg_front}/postgres"
         def direct(statement):
             return subprocess.check_output(["psql","-XAt","-v","ON_ERROR_STOP=1",
-                    "-U","fixture","-h",host,"-p",str(standby),"-d","postgres","-c",statement],
+                    "-U","fixture","-h",str(tmp) if split_soak else host,"-p",str(standby),"-d","postgres","-c",statement],
                     cwd=tmp,env=env,text=True,timeout=10).strip()
         def promote(before_route=None):
             # Fence the old primary and keep clients off the promoted DB
@@ -578,12 +579,12 @@ with ExitStack() as stack:
                 if split_soak or (args.remote_projection and args.acceptance == "crash"):
                     file_ports = {"file-1": port(), "file-2": port()}
                 backup = None
-                if args.remote_projection and args.acceptance == "crash":
+                if split_soak or (args.remote_projection and args.acceptance == "crash"):
                     backup = (f"{host}:{port()}", f"{host}:{port()}")
                 discovery_env = configure(tmp, f"{host}:{port()}", seeds,
                                       {node: f"{host}:{t}" for node,t in gate_ports.items()},
                                       projection=f"{host}:{port()}" if args.remote_projection else None,
-                                      files={node: f"{host}:{port()}" for node in file_ports}, backup=backup)
+                                      files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak)
                 logic_env = dict(db)
                 if args.remote_projection:
                     if args.acceptance == "burst":
@@ -597,12 +598,20 @@ with ExitStack() as stack:
                 if file_ports:
                     logic_env.update(PRIVCHAT_PUBLICATION_DATABASE_URL=db["DATABASE_URL"],
                                      PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-publication")
+                if split_soak:
+                    from directory_fixture import SoakHA
+                    ha = SoakHA(sql, direct)
+                    logic_env["DATABASE_URL"] = db["DATABASE_URL"] + "?application_name=directory-a"
                 logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else "--directory-only",
                                              "--config-file", "logic.json"], logic_env)
                 if args.remote_projection:
                     from directory_fixture import ProjectionAudit
                     projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
-                if backup:
+                if split_soak:
+                    alternate = start("backup.log", [binary/"privchat-logic", "--reads",
+                        "--config-file", "backup.json"], dict(logic_env, DATABASE_URL=db["DATABASE_URL"]+"?application_name=directory-b"))
+                    wait(alternate, "backup.log", lambda: all(up(int(a.rsplit(":", 1)[1])) for a in backup))
+                elif backup:
                     def replace_logic():
                         from gate_msg_acceptance import until
                         standby = start("backup.log", [binary/"privchat-logic", "--reads",
@@ -752,10 +761,11 @@ with ExitStack() as stack:
         if args.capacity == "soak" and not args.follower_ingress:
             result[0]["direct"] = direct_evidence(tmp, seeds, args.leader)
             if split_soak:
-                if logic.poll() is not None or not uploads.ready():
+                if any(p.poll() is not None for p in (logic, alternate, replica)) or not uploads.ready():
                     raise RuntimeError("Logic exited or File leases lost")
+                result[0]["ha"] = ha.sample()
                 result[0]["service_rss_kib"] = [int(subprocess.check_output(
-                    ["ps", "-o", "rss=", "-p", str(proc.pid)])) for proc in (logic, *uploads.workers)]
+                    ["ps", "-o", "rss=", "-p", str(proc.pid)])) for proc in (logic, alternate, *uploads.workers)]
         return result
 
     def verify_voters():
@@ -871,6 +881,7 @@ with ExitStack() as stack:
             uploads.issue()
             for part in range(3):
                 uploads.advance(part)
+            ha.finish()
             projection_audit.verify("soak")
         if args.raft:
             print("PASS raft verified",flush=True)

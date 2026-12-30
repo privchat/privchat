@@ -7,6 +7,24 @@ from unittest.mock import Mock, patch
 
 
 class ProjectionEvidence(unittest.TestCase):
+    def test_soak_rejects_single_writer_async_standby_or_missing_file(self):
+        from directory_fixture import SoakHA
+        writers = "\n".join(["directory-a|1|gate-0", "directory-a|2|1", "directory-a|2|2",
+                             "directory-a|2|3", "directory-a|3|file-1", "directory-b|1|gate-1",
+                             "directory-b|3|file-2"])
+        rows = "\n".join(map(str, range(6)))
+        for owners, mode, replay, copy in [
+                (writers.replace("directory-b", "directory-a"), "sync", "12", rows),
+                (writers, "async", "12", rows), (writers, "sync", "", rows),
+                (writers, "sync", "12", rows[:-1])]:
+            primary = Mock(side_effect=["", owners, mode, "12", rows])
+            secondary = Mock(side_effect=[replay, copy])
+            with self.assertRaises(ValueError):
+                SoakHA(primary, secondary).finish()
+        primary = Mock(side_effect=["", writers, "sync", "12"])
+        secondary = Mock(side_effect=["10", "13"])
+        self.assertEqual(SoakHA(primary, secondary).sample()["replay"], 13)
+
     def test_promoted_state_must_precede_wal_replay(self):
         from directory_fixture import PromotionAudit
         state = ["\n".join(str(i) for i in range(8)), "first\nsecond", "12|8|99"]

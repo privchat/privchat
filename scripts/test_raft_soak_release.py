@@ -40,6 +40,23 @@ class ReleaseTest(unittest.TestCase):
         self.path.write_text("\n".join(self.lines))
         return verify(self.path, profile, groups, seconds, elapsed)
 
+    def test_live_status_checks_ha_before_reporting_pass(self):
+        from gate_soak_status import SPLIT_CHECKPOINTS
+        for i in (3, 4):
+            row = json.loads(self.lines[i])
+            row["raft_audit"].update(service_rss_kib=[10, 12, 20, 23],
+                ha=dict(directory_leases=[5, 2], flush=i, replay=i))
+            self.lines[i] = json.dumps(row)
+        self.lines[-1:-1] = SPLIT_CHECKPOINTS
+        self.run_check()
+        self.assertIn("standby caught up", status(self.path)[0])
+        raw = self.path.read_text()
+        for broken in (raw.replace('"replay": 4', '"replay": 2'),
+                       raw.replace("[5, 2]", "[7, 0]"),
+                       raw.replace(SPLIT_CHECKPOINTS[-2]+"\n", "")):
+            self.path.write_text(broken)
+            self.assertEqual(status(self.path)[1], 1)
+
     def test_smoke_is_never_a_day(self):
         self.assertEqual(self.run_check()["result"], "smoke-only")
         with self.assertRaises(ValueError):
