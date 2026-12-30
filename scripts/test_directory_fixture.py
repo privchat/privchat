@@ -1,15 +1,31 @@
+import tempfile
+from pathlib import Path
 import unittest
 
-from directory_fixture import verify_projection_log
+from directory_fixture import verify_projection_log, verify_receipt_session
 
 
 class ProjectionEvidence(unittest.TestCase):
+    def test_receipt_requires_new_planner_lock(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root)/"postgres.log"
+            entry = (b"logic-planner LOG:  execute sqlx_s_2: SELECT session_state=0 AND session_version=$3\n"
+                     b"\t   FROM privchat_devices WHERE user_id=$1 AND device_id=$2 FOR SHARE\n")
+            for invalid in (b"", entry.replace(b"logic-planner", b"logic-projector"),
+                            entry.replace(b" FOR SHARE", b""), entry.replace(b"$3", b"1")):
+                log.write_bytes(entry + invalid)
+                with self.assertRaises(ValueError):
+                    verify_receipt_session(log, len(entry))
+            log.write_bytes(entry + entry)
+            verify_receipt_session(log, len(entry))
+
     def test_requires_both_terms_and_exact_recovery(self):
         lines = [
             "Raft leader 1",
             "quorum applied, PostgreSQL projection pending",
             "Raft leader 3",
             "replayed unread 1",
+            "remote receipt session verified",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",
             "identical applied prefixes across all voters through [7, 5]",

@@ -1106,8 +1106,9 @@ access until the remaining application migration is complete.
 
 ### Remote projection release checks
 
-The Phase 3 preflight builds and hashes the Logic executable alongside
-the existing test binaries. Two stages use real directory registration,
+The Phase 3 preflight builds and hashes the monolith, Gate, Msg, Logic,
+File and the test executables. Hashing File checks artifact integrity
+only. The crash and burst scenarios exercise messaging. Two stages use real directory registration,
 two Gates, three voters and an independent Logic process. Use the same
 isolated build profile for the server and SDK accounts executable.
 
@@ -1117,8 +1118,8 @@ bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2 --acceptance c
 bash scripts/gate-msg-capacity.sh raft-remote-burst 3
 ```
 
-The fixture tags only Logic's projection pool with a PostgreSQL
-application name. A test trigger rejects commit inserts from other
+The fixture enables remote moderation planning and uses distinct
+PostgreSQL application names for Logic's projection and planner pools. A test trigger rejects commit inserts from other
 pools. This tag is test evidence only. Runtime authorization uses the
 certificate, live lease, boot binding and locked cursor.
 
@@ -1128,7 +1129,13 @@ The replacement must have a different node and boot, advance both
 writer terms and project the original message exactly once. The trigger
 captures the replacement owner in the same transaction. Additional
 triggers require Logic to change the cursor term, projector binding
-and recovery marker on handoff. SDK recovery,
+and recovery marker on handoff. After replay, the SDK must switch from
+Gate 0 to Gate 1 and recover the same message ID and PTS. The test
+requires a new device session check with a shared row lock from the
+Logic planner after the replacement is ready. Only the local fixture's
+planner enables statement logging, with parameter logging disabled.
+The audit retains the verification result and excludes database logs.
+SDK recovery,
 unread state, drain and all three applied prefixes are checked before
 the stage can pass.
 

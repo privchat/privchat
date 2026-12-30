@@ -52,7 +52,7 @@ class Phase3Runner(unittest.TestCase):
                 if [[ ${FAIL:-} == sdk-build ]]; then exit 17; fi
                 touch "$d/examples/accounts"
             else
-                touch "$d"/{privchat,privchat-msg,privchat-gate,privchat-logic,examples/capacity_ping,examples/raft_native_probe}
+                touch "$d"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe}
             fi
             chmod +x "$d"/* "$d"/examples/*""",
             "python3": """
@@ -83,6 +83,14 @@ class Phase3Runner(unittest.TestCase):
         self.check_cleanup()
         self.assertEqual((other/"privchat").read_text(), "running")
         self.assertFalse((self.out/"acceptance.status").exists())
+
+    def test_rejects_changed_file_worker(self):
+        result = self.invoke("build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        worker = self.repo/"target"/self.profile/"release/privchat-file"
+        self.assertTrue(worker.is_file())
+        worker.write_text("edit")
+        self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)
 
     def test_success_and_tampered_sdk(self):
         result = self.invoke("preflight")

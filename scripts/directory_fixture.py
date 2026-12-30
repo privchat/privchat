@@ -1,6 +1,7 @@
 """Short-lived mTLS identities for the local Raft migration test."""
 import hashlib
 import json
+import re
 import ssl
 import subprocess
 
@@ -38,6 +39,7 @@ def configure(tmp, bind, voters, gates, projection=None):
     if projection:
         server["projection_bind"] = projection
         for i in range(1, len(voters) + 1):
+            clients[str(i)]["PRIVCHAT_REMOTE_MODERATION"] = "plan"
             clients[str(i)]["PRIVCHAT_PROJECTION_SEEDS"] = json.dumps([projection])
     (tmp / "logic.json").write_text(json.dumps(server))
     return clients
@@ -119,6 +121,18 @@ class ProjectionAudit:
         print("remote projection verified", json.dumps([first[:2], second[:2]]), flush=True)
 
 
+def verify_receipt_session(log, offset):
+    # Only the dedicated planner session logs prepared statements. Never
+    # copy the fixture's PostgreSQL log or any parameter values to reports.
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    statement = (rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT session_state=0 AND session_version=\$3"
+                 rb"\s+FROM privchat_devices WHERE user_id=\$1 AND device_id=\$2 FOR SHARE\s*$")
+    if not re.search(statement, data):
+        raise ValueError("missing remote receipt session check after handoff")
+
+
 def verify_projection_log(lines):
     """Cross-check elected nodes, both writer terms and the SDK recovery budget."""
     marker = "remote projection verified "
@@ -132,12 +146,14 @@ def verify_projection_log(lines):
         raise ValueError("incomplete projection handoff")
     # Reject spliced logs even if each individual marker is present.
     expected = [f"Raft leader {leaders[0]}", "quorum applied, PostgreSQL projection pending",
-                f"Raft leader {leaders[1]}", "replayed unread ", recovery,
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote receipt session verified", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker]
     order = [i for line in lines for i, value in enumerate(expected) if line.startswith(value)]
     if order != list(range(len(expected))):
         raise ValueError("out-of-order projection evidence")
+    if lines.count("remote receipt session verified") != 1:
+        raise ValueError("invalid receipt evidence")
     unread = next(line for line in lines if line.startswith("replayed unread "))
     if int(unread.split()[-1]) <= 0:
         raise ValueError("missing replayed unread")
@@ -148,4 +164,4 @@ def verify_projection_log(lines):
             raise ValueError("invalid projection owner")
     if not all(a < b for a, b in zip(rows[0][0][1], rows[0][1][1])):
         raise ValueError("stale projection writer")
-    return dict(owners=rows[0], recovery_s=times[0])
+    return dict(owners=rows[0], recovery_s=times[0], remote_receipt=True)

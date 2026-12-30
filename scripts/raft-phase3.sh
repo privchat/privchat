@@ -33,7 +33,7 @@ fixture_hashes() {
 }
 
 binary_hashes() {
-    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,examples/capacity_ping,examples/raft_native_probe} \
+    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe} \
         "../privchat-sdk/$release/examples/accounts"
 }
 
@@ -54,7 +54,7 @@ build_and_keep() (
     trap 'if [[ -e "$work" ]]; then cargo clean --offline --target-dir "$work" || exit 1; fi; rmdir "$base" || exit 1' EXIT
     local files=()
     case "$repo" in
-        server) files=(privchat privchat-msg privchat-gate privchat-logic examples/capacity_ping examples/raft_native_probe) ;;
+        server) files=(privchat privchat-msg privchat-gate privchat-logic privchat-file examples/capacity_ping examples/raft_native_probe) ;;
         sdk) files=(examples/accounts) ;;
         *) return 2 ;;
     esac
@@ -78,7 +78,7 @@ compile_release() {
         fi
     fi
     build_and_keep server -p privchat -p privchat-msg \
-        -p privchat-gate -p privchat-logic --features privchat-logic/directory-link --bins --example capacity_ping --example raft_native_probe
+        -p privchat-gate -p privchat-file -p privchat-logic --features privchat-logic/directory-link --bins --example capacity_ping --example raft_native_probe
     (cd ../privchat-sdk && build_and_keep sdk \
         -p privchat-sdk --example accounts)
 }

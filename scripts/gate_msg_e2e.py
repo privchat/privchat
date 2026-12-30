@@ -353,6 +353,9 @@ with ExitStack() as stack:
         env["PGPASSWORD"] = password
     run("initdb","-U","fixture","-D","pg",*auth,"--locale=C","-E","UTF8")
     pg_cmd = ["postgres","-D","pg","-k",str(tmp),"-h",host,"-p",str(pg)]
+    if args.remote_projection and args.acceptance == "crash":
+        pg_cmd.extend(["-c", "log_line_prefix=%a ", "-c", "log_parameter_max_length=0",
+                       "-c", "log_parameter_max_length_on_error=0", "-c", "lc_messages=C"])
     postgres = start("postgres.log",pg_cmd,{})
 
     @contextmanager
@@ -567,7 +570,11 @@ with ExitStack() as stack:
                                       projection=f"{host}:{port()}" if args.remote_projection else None)
                 logic_env = dict(db)
                 if args.remote_projection:
+                    planner = db["DATABASE_URL"] + "?application_name=logic-planner"
+                    if args.acceptance == "crash":
+                        planner += "&options=-c%20log_statement%3Dall"
                     logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
+                                     PRIVCHAT_MODERATION_PLAN_DATABASE_URL=planner,
                                      PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
                 logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else "--directory-only",
                                              "--config-file", "logic.json"], logic_env)

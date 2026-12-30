@@ -429,6 +429,8 @@ class Acceptance:
             print("replayed unread", unread,flush=True)
             assert int(unread) >= 1
         previous_hits = len(self.hits)
+        if self.args.remote_projection:
+            planner_offset = (d/"postgres.log").stat().st_size
         (d/"ready.tmp").write_text(mid)
         (d/"ready.tmp").rename(d/"server-restarted")
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
@@ -442,6 +444,12 @@ class Acceptance:
         assert (d/"passed").read_text() == mid and self.sql(query) == result
         assert self.sql(f"SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='{tag}'") == "1"
         elapsed = time.monotonic()-start
+        if self.args.remote_projection:
+            from directory_fixture import verify_receipt_session
+            assert (d/"recovery-gate").read_text() == str(self.targets[1])
+            assert (d/"cross-gate-retry").read_text().strip() == result
+            verify_receipt_session(d/"postgres.log", planner_offset)
+            print("remote receipt session verified", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))
         assert elapsed < 60
 
