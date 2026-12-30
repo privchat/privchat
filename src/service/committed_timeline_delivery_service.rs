@@ -15,6 +15,7 @@ use privchat_protocol::{
     CanonicalTimelineEvent, ContentMessageType, FlatBufferMessage, MessageSetting,
     PushMessageRequest, CANONICAL_TIMELINE_EVENT_SCHEMA_V1, CANONICAL_TIMELINE_PUSH_TOPIC_V1,
 };
+use privchat_logic::notices::{self, Batch, Notice, Request};
 use sqlx::{FromRow, PgPool, Row};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -545,6 +546,7 @@ pub struct CommittedTimelineDeliveryService {
     message_repository: Arc<PgMessageRepository>,
     offline_queue: Arc<OfflineQueueService>,
     global_fanout: Arc<Semaphore>,
+    notice_wake: Arc<tokio::sync::Notify>,
     immediate_events: Arc<Semaphore>,
     worker_id: String,
 }
@@ -564,6 +566,7 @@ impl CommittedTimelineDeliveryService {
             message_repository,
             offline_queue,
             global_fanout,
+            notice_wake: Default::default(),
             immediate_events: Arc::new(Semaphore::new(MAX_IMMEDIATE_EVENTS)),
             worker_id: worker_id.into(),
         }
@@ -750,7 +753,7 @@ impl CommittedTimelineDeliveryService {
                     .copied()
                 {
                     if let Err(error) = self
-                        .record_and_push_delivered_receipt(&claim, ack_session_id)
+                        .record_delivered_receipt(&claim, ack_session_id)
                         .await
                     {
                         return DispatchResolution::Completion(DispatchCompletion::new(
@@ -817,7 +820,7 @@ impl CommittedTimelineDeliveryService {
             .collect()
     }
 
-    async fn record_and_push_delivered_receipt(
+    async fn record_delivered_receipt(
         &self,
         claim: &ClaimedDispatchRecipient,
         ack_session_id: msgtrans::SessionId,
@@ -842,16 +845,90 @@ impl CommittedTimelineDeliveryService {
                     claim.server_msg_id
                 ))
             })?;
-        let Some(receipt) = receipt else {
-            return Ok(());
-        };
+        if receipt.is_some() {
+            self.notice_wake.notify_one();
+        }
+        Ok(())
+    }
 
+    // Poll only within the serving coordinator lifetime, after remote planning
+    // has been configured. A cancelled batch becomes eligible after its lease.
+    pub(crate) async fn run_notices(
+        &self,
+        directory: Option<&privchat_internal::directory_agent::View>,
+    ) -> Result<()> {
+        loop {
+            if directory.is_none_or(|view| view.locally_ready()) {
+                match self.notice_batch().await {
+                    Ok(32) => continue,
+                    Ok(_) => (),
+                    Err(error) => {
+                        warn!(%error, "delivery notification batch failed");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+            }
+            tokio::select! {
+                _ = self.notice_wake.notified() => (),
+                _ = tokio::time::sleep(Duration::from_secs(1)) => (),
+            }
+        }
+    }
+
+    async fn notice_batch(&self) -> anyhow::Result<usize> {
+        let link = self.message_repository.receipt_view.get().map(|view| {
+            privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: uuid::Uuid::new_v4(),
+            }
+        });
+        let queue = async |request| -> anyhow::Result<Batch> {
+            match &link {
+                Some(remote) => notices::remote(remote, request).await,
+                None => notices::execute(&self.store.pool, uuid::Uuid::nil(), request).await,
+            }
+        };
+        let batch = queue(Request::Claim).await?;
+        let count = batch.rows.len();
+        if count > 0 {
+            let sent: Vec<i64> = stream::iter(batch.rows)
+                .map(|row| async move {
+                    let id = row.server_message_id;
+                    match tokio::time::timeout(Duration::from_secs(3), self.push_notice(row)).await
+                    {
+                        Ok(Ok(success)) => success.then_some(id),
+                        Ok(Err(error)) => {
+                            tracing::debug!(id, %error, "delivery notification route failed");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::debug!(id, "delivery notification route timed out");
+                            None
+                        }
+                    }
+                })
+                .buffer_unordered(16)
+                .filter_map(std::future::ready)
+                .collect()
+                .await;
+            tracing::debug!(
+                claimed = count,
+                handed_off = sent.len(),
+                "delivery notification batch"
+            );
+            queue(Request::Finish(batch.id, sent)).await?;
+        }
+        Ok(count)
+    }
+
+    async fn push_notice(&self, receipt: Notice) -> anyhow::Result<bool> {
         let notification = privchat_protocol::notification::MessageDeliveryReceiptNotification::new(
-            receipt.channel_id,
+            receipt.channel_id as u64,
             1,
-            receipt.server_message_id,
-            receipt.recipient_user_id,
-            receipt.delivered_at,
+            receipt.server_message_id as u64,
+            receipt.recipient_user_id as u64,
+            receipt.delivered_at as u64,
         );
         let payload = serde_json::to_vec(&notification).map_err(|error| {
             ServerError::Protocol(format!(
@@ -862,35 +939,27 @@ impl CommittedTimelineDeliveryService {
         let push = PushMessageRequest {
             setting: Default::default(),
             msg_key: String::new(),
-            server_message_id: receipt.server_message_id,
-            message_seq: claim.pts as u32,
+            server_message_id: receipt.server_message_id as u64,
+            message_seq: receipt.notify_pts as u32,
             local_message_id: 0,
             stream_no: String::new(),
             stream_seq: 0,
             stream_flag: 0,
             timestamp: chrono::Utc::now().timestamp() as u32,
-            channel_id: receipt.channel_id,
+            channel_id: receipt.channel_id as u64,
             channel_type: 1,
             message_type: ContentMessageType::System.as_u32(),
             expire: 0,
             topic: String::new(),
-            from_uid: receipt.recipient_user_id,
+            from_uid: receipt.recipient_user_id as u64,
             payload,
             deleted: false,
         };
-        if let Err(error) = self
+        let result = self
             .message_router
-            .route_message_to_user(&receipt.sender_id, push)
-            .await
-        {
-            warn!(
-                sender_id = receipt.sender_id,
-                server_message_id = receipt.server_message_id,
-                %error,
-                "push delivered receipt notification failed"
-            );
-        }
-        Ok(())
+            .route_message_to_user(&(receipt.sender_id as u64), push)
+            .await?;
+        Ok(result.success_count > 0)
     }
 }
 

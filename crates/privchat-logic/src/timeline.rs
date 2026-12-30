@@ -219,8 +219,8 @@ pub async fn delivered(tx: &mut Transaction<'_, Postgres>, r: &Receipt) -> Resul
     // Do not silently advance the projection on a missing or conflicting row.
     let inserted = sqlx::query(
         "INSERT INTO privchat_message_delivery_receipts
-          (server_message_id,receipt_type,channel_id,sender_id,recipient_user_id,ack_session_id,delivered_at,created_at)
-         SELECT m.message_id,'delivered',m.channel_id,m.sender_id,$4,$5,$6,$6
+          (server_message_id,receipt_type,channel_id,sender_id,recipient_user_id,ack_session_id,delivered_at,created_at,notify_pts,notify_due)
+         SELECT m.message_id,'delivered',m.channel_id,m.sender_id,$4,$5,$6,$6,m.pts,(extract(epoch from statement_timestamp())*1000)::bigint
          FROM privchat_messages m JOIN privchat_channels c ON m.channel_id=c.channel_id
          WHERE m.message_id=$1 AND m.channel_id=$2 AND m.sender_id=$3 AND c.channel_type=0
          AND ((c.direct_user1_id=$3 AND c.direct_user2_id=$4)

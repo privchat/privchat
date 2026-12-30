@@ -124,6 +124,13 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Notices(data) => {
+                let pool = self
+                    .planner
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("notification queue disabled"))?;
+                crate::notices::serve(pool, token.lease, data).await?
+            }
             Query::Delivery(request) => {
                 let pool = self
                     .planner

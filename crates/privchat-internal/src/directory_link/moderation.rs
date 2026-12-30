@@ -19,6 +19,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    Notices(&'a [u8]),
     Delivery(DeliveryCheck),
     Read(ReadWork),
     Detail(DetailQuery),
@@ -41,6 +42,10 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Notices(data) => {
+                b.put_u8(19);
+                b.extend_from_slice(data);
+            }
             Self::Delivery(q) => {
                 b.put_u8(if q.expected.is_some() { 18 } else { 17 });
                 b.put_i64(q.message);
@@ -222,6 +227,13 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 19 {
+            ensure!(
+                (4..=300).contains(&r.0.len()),
+                "invalid notification request"
+            );
+            return Ok((token, Self::Notices(r.0)));
+        }
         if kind == 10 {
             ensure!(
                 (2..=MAX_CHANGE).contains(&r.0.len()) && r.0[0] == 1,
@@ -399,6 +411,11 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn notices(&self, data: &[u8]) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::Notices(data), self.trace)
+            .await
+    }
     pub async fn delivery(&self, q: DeliveryCheck) -> Result<Bytes> {
         self.view
             .moderation_call(Query::Delivery(q), self.trace)

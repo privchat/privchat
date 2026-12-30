@@ -15,8 +15,8 @@ pub async fn standalone(
     ensure!(q.expected.is_none(), "unexpected delivery confirmation");
     let inserted=sqlx::query_as::<_,(i64,i64)>(r#"
         INSERT INTO privchat_message_delivery_receipts
-            (server_message_id,receipt_type,channel_id,sender_id,recipient_user_id,ack_session_id,delivered_at)
-        SELECT m.message_id,'delivered',m.channel_id,m.sender_id,$2,$3,$4
+            (server_message_id,receipt_type,channel_id,sender_id,recipient_user_id,ack_session_id,delivered_at,notify_pts,notify_due)
+        SELECT m.message_id,'delivered',m.channel_id,m.sender_id,$2,$3,$4,m.pts,(extract(epoch from statement_timestamp())*1000)::bigint
         FROM privchat_messages m JOIN privchat_channels c USING(channel_id)
         WHERE m.message_id=$1 AND c.channel_type=0 AND m.sender_id<>$2
           AND ($5::bigint IS NULL OR m.channel_id=$5)

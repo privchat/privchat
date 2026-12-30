@@ -18,6 +18,8 @@ pub mod projection;
 pub mod file_upload;
 pub mod placement;
 pub mod delivery;
+#[cfg(feature = "directory-link")]
+pub mod notices;
 pub mod proposal;
 pub mod read_cursor;
 pub mod relationship;

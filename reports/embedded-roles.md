@@ -1257,16 +1257,34 @@ Msg serializes acknowledgments by message, crosses the delivery barrier
 and asks Logic for the direct pair. A group, sender echo, unrelated peer
 or existing receipt produces no proposal. Msg checks the dispatch channel
 before submitting `Image::Delivered`. The first projected receipt wins,
-regardless of timestamps. Logic verifies all six fields after projection
-before Msg can notify the sender. The session ID retains all 64 bits.
-A lease change between lookups, a mismatched reply or an unavailable
-planner fails the operation without falling back to Msg SQL. Notification
-is best effort. A crash after commit can leave a durable receipt without
-a live notification. Replaying a receipt never sends another push.
+regardless of timestamps. Logic verifies all six fields for the ACK caller.
+The session ID retains all 64 bits. A lease change between lookups,
+a mismatched reply or an unavailable planner fails that lookup without
+falling back to Msg SQL. Standalone uses the same direct-pair constraint.
 
-Standalone calls Logic's atomic INSERT with the same direct-pair check
-and an optional dispatch channel constraint. Only the successful insert
-returns a notification candidate.
+### Recovering delivery notifications
+
+Apply migration 015 before deploying Logic and Msg. Existing receipts stay
+terminal. The Logic planner account needs SELECT and UPDATE on
+`privchat_message_delivery_receipts`. Deploy Logic before enabling the
+new remote worker. Stop old coordinators before switching writers.
+
+The winning INSERT also saves the message PTS and schedules the sender
+notification. Replay cannot requeue an existing row. A wakeup reduces
+latency, while a one-second poll recovers lost wakeups after a crash.
+The serving coordinator claims up to 32 rows for 30 seconds, with at
+most 16 concurrent routes per batch. Remote claims and completions use
+authenticated Msg leases over msgtrans. A replacement lease cannot finish
+an earlier batch. Notification state is local dispatch bookkeeping outside
+the Raft log.
+
+A successful route to any sender session completes the notification.
+This measures socket handoff, not SDK persistence. Failed or offline
+routes retry with exponential delays from 2 to 1024 seconds. The worker
+discards notifications older than 24 hours at claim time, retaining the
+receipt. A crash between handoff and completion can repeat a push, as
+can rebuilding a recent receipt from an archive. The SDK applies the
+delivered transition once per stored message.
 
 ## Cursor advancement and notification targets
 

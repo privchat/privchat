@@ -3343,6 +3343,15 @@ mod atomic_dispatch_tests {
         .await
         .unwrap();
         assert_eq!(receipt_count, 1);
+        let pending: (i64, bool) = sqlx::query_as(
+            "SELECT notify_pts, notify_due IS NOT NULL AND notify_sent IS NULL
+             FROM privchat_message_delivery_receipts WHERE server_message_id=$1 AND receipt_type='delivered'",
+        )
+        .bind(DIRECT_MESSAGE_ID as i64)
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(pending, (1, true));
         cleanup(&repo).await;
     }
 }

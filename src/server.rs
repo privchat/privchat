@@ -289,6 +289,7 @@ pub struct ChatServer {
     user_repository: Arc<UserRepository>,
     /// 会话仓库
     channel_repository: Arc<PgChannelRepository>,
+    notice_worker: Arc<crate::service::CommittedTimelineDeliveryService>,
     /// 消息仓库
     message_repository: Arc<PgMessageRepository>,
     /// 安全服务（分层防护）
@@ -1768,6 +1769,7 @@ impl ChatServer {
             database,
             user_repository,
             channel_repository,
+            notice_worker: committed_delivery_service,
             message_repository,
             security_service,
             security_middleware,
@@ -1980,6 +1982,7 @@ impl ChatServer {
         });
         let serve_result = tokio::select! {
             result = serve => result,
+            result = self.notice_worker.run_notices(self.msg_directory.as_ref()) => result,
             signal = Self::wait_for_shutdown_signal() => {
                 info!("Received shutdown signal: {signal}");
                 Ok(())

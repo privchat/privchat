@@ -943,7 +943,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             message: direct,
             peer: member,
             session: u64::MAX,
-            at: 1000,
+            at: chrono::Utc::now().timestamp_millis(),
             expected: None,
         };
         let second = DeliveryCheck {
@@ -987,7 +987,35 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                 .await?;
         }
         tx.commit().await?;
-        assert_eq!(delivery::remote(&remote, won).await?, Some(a));
+        assert_eq!(delivery::remote(&remote, won).await?, Some(a.clone()));
+        use privchat_logic::notices::{
+            remote as queue,
+            Request::{Claim, Finish},
+        };
+        let first = queue(&remote, Claim).await?;
+        assert_eq!(first.rows.len(), 1);
+        assert_eq!(first.rows[0].server_message_id, direct);
+        assert_eq!(first.rows[0].delivered_at, ack.at);
+        assert!(queue(&remote, Claim).await?.rows.is_empty());
+        let expire =
+            "UPDATE privchat_message_delivery_receipts SET notify_due=0 WHERE server_message_id=$1";
+        sqlx::query(expire).bind(direct).execute(&pool).await?;
+        let retry = queue(&remote, Claim).await?;
+        assert_eq!(retry.rows.len(), 1);
+        assert!(queue(&remote, Finish(first.id, vec![direct]))
+            .await
+            .is_err());
+        queue(&remote, Finish(retry.id, vec![])).await?;
+        assert!(queue(&remote, Claim).await?.rows.is_empty());
+        sqlx::query(expire).bind(direct).execute(&pool).await?;
+        let last = queue(&remote, Claim).await?;
+        queue(&remote, Finish(last.id, vec![direct])).await?;
+        let mut replay = pool.begin().await?;
+        privchat_logic::image::Image::Delivered(a)
+            .persist(&mut replay)
+            .await?;
+        replay.commit().await?;
+        assert!(queue(&remote, Claim).await?.rows.is_empty());
         assert!(delivery::remote(&remote, ack).await?.is_none());
         for losing in [
             DeliveryCheck { session: 3, ..won },
@@ -1214,6 +1242,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(queue(&wrong, Claim).await.is_err());
         assert!(delivery::remote(&wrong, ack).await.is_err());
         assert!(delivery::remote(&wrong, won).await.is_err());
         assert!(work::remote(&wrong, notify).await.is_err());

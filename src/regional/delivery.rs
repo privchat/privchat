@@ -84,6 +84,52 @@ pub(crate) async fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
+    async fn notice_batch_is_bounded_and_fenced_by_owner() -> Result<()> {
+        use privchat_logic::notices::{
+            execute,
+            Request::{Claim, Finish},
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("PRIVCHAT_TEST_DATABASE_URL")?)
+            .await?;
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE privchat_message_delivery_receipts
+            (LIKE public.privchat_message_delivery_receipts INCLUDING ALL);
+            INSERT INTO privchat_message_delivery_receipts
+            (server_message_id,receipt_type,channel_id,sender_id,recipient_user_id,
+             ack_session_id,delivered_at,notify_pts,notify_due)
+            SELECT n,'delivered',11,1,2,3,public.now_millis(),n,0
+            FROM generate_series(1,33) n",
+        )
+        .execute(&pool)
+        .await?;
+        let owner = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        let batch = execute(&pool, owner, Claim).await?;
+        assert_eq!(batch.rows.len(), 32);
+        assert_eq!(execute(&pool, other, Claim).await?.rows.len(), 1);
+        assert!(execute(&pool, other, Finish(batch.id, vec![1]))
+            .await
+            .is_err());
+        assert!(execute(&pool, owner, Finish(batch.id, vec![1, 1]))
+            .await
+            .is_err());
+        execute(&pool, owner, Finish(batch.id, vec![1, 2])).await?;
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(notify_sent),count(notify_batch),
+             count(*) FILTER (WHERE notify_due IS NOT NULL AND notify_batch IS NULL)
+             FROM privchat_message_delivery_receipts",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(counts, (2, 1, 30));
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
     async fn first_ack_survives_retry_and_restore_without_session() -> Result<()> {
@@ -95,7 +141,7 @@ mod tests {
              (LIKE public.privchat_message_delivery_receipts INCLUDING ALL);
              CREATE TEMP TABLE privchat_channels(channel_id bigint,channel_type integer,
                  direct_user1_id bigint,direct_user2_id bigint);
-             CREATE TEMP TABLE privchat_messages(message_id bigint,channel_id bigint,sender_id bigint);
+             CREATE TEMP TABLE privchat_messages(message_id bigint,channel_id bigint,sender_id bigint,pts bigint DEFAULT 1);
              INSERT INTO privchat_channels VALUES(11,0,1,2),(12,1,2,1);
              INSERT INTO privchat_messages VALUES(100,11,1),(101,11,2),(102,12,2);")
              .execute(&pool).await?;
@@ -116,6 +162,16 @@ mod tests {
             assert!(plan(&pool, 100, 2, 8, 1100).await?.is_none());
             let rows:Vec<(i64,i64,i64)>=sqlx::query_as("SELECT ack_session_id,delivered_at,created_at FROM privchat_message_delivery_receipts").fetch_all(&pool).await?;
             assert_eq!(rows, vec![(-1, 1000, 1000)]);
+            // Ancient receipts restored from an archive must not flood active sessions.
+            use privchat_logic::notices::{execute, Request};
+            let expired = execute(&pool, uuid::Uuid::nil(), Request::Claim).await?;
+            assert!(expired.rows.is_empty());
+            let pending: bool = sqlx::query_scalar(
+                "SELECT notify_due IS NOT NULL FROM privchat_message_delivery_receipts",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert!(!pending);
             let mut tx = pool.begin().await?;
             for invalid in [
                 Receipt {
