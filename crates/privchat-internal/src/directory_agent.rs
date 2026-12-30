@@ -738,6 +738,47 @@ impl DeliveryBudget {
     }
 }
 
+// Only the channel snapshot is safe to replay here. In particular Position
+// allocates a sequence value. A negative Logic reply is a completed exchange.
+async fn moderation_exchange<F, Fut>(
+    query: &crate::directory_link::moderation::Query<'_>,
+    seeds: usize,
+    deadline: tokio::time::Instant,
+    current: impl Fn() -> bool,
+    mut exchange: F,
+) -> Result<bytes::Bytes>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bytes::Bytes>>,
+{
+    use crate::directory_link::moderation::Query;
+    let snapshot = matches!(query, Query::Channel(_, _));
+    let mut retry = snapshot && seeds > 1;
+    loop {
+        ensure!(current(), "Msg lease changed");
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Logic deadline elapsed"
+        );
+        let result = exchange().await;
+        ensure!(current(), "Msg lease changed");
+        if snapshot && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some() {
+            match &result {
+                Err(_) if tokio::time::Instant::now() >= deadline => {
+                    eprintln!("msg_snapshot_failure timeout")
+                }
+                Err(_) => eprintln!("msg_snapshot_failure transport"),
+                Ok(data) if data.first() != Some(&1) => eprintln!("msg_snapshot_failure refused"),
+                _ => (),
+            }
+        }
+        if !retry || result.is_ok() || tokio::time::Instant::now() >= deadline {
+            return result;
+        }
+        retry = false;
+    }
+}
+
 struct ModerationLink {
     tls: PublicationClient,
     slot: LookupSlot,
@@ -797,50 +838,39 @@ impl View {
             "Msg lease changed"
         );
         let data = query.encode(grant)?;
-        let client = tokio::time::timeout_at(deadline, async {
-            let mut slot = connection.lock().await;
-            if let Some(c) = &slot.1 {
-                return Ok::<_, anyhow::Error>(c.clone());
+        let current = || self.locally_ready() && self.projection_grant().ok() == Some(grant);
+        moderation_exchange(&query, link.tls.seeds.len(), deadline, current, || async {
+            let client = tokio::time::timeout_at(deadline, async {
+                let mut slot = connection.lock().await;
+                if let Some(c) = &slot.1 {
+                    return Ok::<_, anyhow::Error>(c.clone());
+                }
+                let tls = &link.tls;
+                let addr = tls.seeds[slot.0].address;
+                slot.0 = (slot.0 + 1) % tls.seeds.len();
+                let client =
+                    Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
+                slot.1 = Some(client.clone());
+                Ok(client)
+            })
+            .await??;
+            ensure!(
+                self.locally_ready() && self.projection_grant()? == grant,
+                "Msg lease changed"
+            );
+            let result =
+                tokio::time::timeout_at(deadline, client.moderation_request(data.clone(), trace))
+                    .await;
+            if !matches!(&result, Ok(Ok(_))) {
+                if let Ok(mut slot) = tokio::time::timeout_at(deadline, connection.lock()).await {
+                    if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                        slot.1 = None;
+                    }
+                }
             }
-            let tls = &link.tls;
-            let addr = tls.seeds[slot.0].address;
-            slot.0 = (slot.0 + 1) % tls.seeds.len();
-            let client =
-                Arc::new(Client::connect(addr, &tls.name, &tls.ca, &tls.cert, &tls.key).await?);
-            slot.1 = Some(client.clone());
-            Ok(client)
+            result?
         })
-        .await??;
-        ensure!(
-            self.locally_ready() && self.projection_grant()? == grant,
-            "Msg lease changed"
-        );
-        let result =
-            tokio::time::timeout_at(deadline, client.moderation_request(data, trace)).await;
-        if matches!(query, Query::Channel(_, _))
-            && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
-        {
-            match &result {
-                Err(_) => eprintln!("msg_snapshot_failure timeout"),
-                Ok(Err(_)) => eprintln!("msg_snapshot_failure transport"),
-                Ok(Ok(data)) if data.first() != Some(&1) => {
-                    eprintln!("msg_snapshot_failure refused")
-                }
-                _ => (),
-            }
-        }
-        if !matches!(&result, Ok(Ok(_))) {
-            if let Ok(mut slot) = connection.try_lock() {
-                if slot.1.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
-                    slot.1 = None;
-                }
-            }
-        }
-        ensure!(
-            self.locally_ready() && self.projection_grant()? == grant,
-            "Msg lease changed"
-        );
-        Ok(result??)
+        .await
     }
 }
 
@@ -859,4 +889,72 @@ async fn moderation_delivery_wait_does_not_consume_notice_capacity() -> Result<(
     assert_eq!(budget.calls.available_permits(), 6);
     assert_eq!(budget.notices.available_permits(), 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_reconnect_is_bounded_and_fenced() {
+    use crate::directory_link::moderation::Query;
+    use std::cell::Cell;
+    use tokio::time::Instant;
+    let snapshot = Query::Channel(1, Some(2));
+    for (query, seeds, allowed, refused, expected) in [
+        (&snapshot, 2, true, false, 2),
+        (&snapshot, 3, true, true, 1),
+        (&snapshot, 2, false, false, 1),
+        (&snapshot, 1, true, false, 1),
+        (&Query::Position(1, 2), 2, true, false, 1),
+    ] {
+        let count = Cell::new(0);
+        let result = moderation_exchange(
+            query,
+            seeds,
+            Instant::now() + Duration::from_secs(1),
+            || allowed || count.get() == 0,
+            || {
+                count.set(count.get() + 1);
+                std::future::ready(if refused {
+                    Ok(bytes::Bytes::from_static(&[0]))
+                } else if count.get() == 1 {
+                    Err(anyhow::anyhow!("closed"))
+                } else {
+                    Ok(bytes::Bytes::from_static(&[1]))
+                })
+            },
+        )
+        .await;
+        assert_eq!(count.get(), expected);
+        assert_eq!(
+            result.ok().map(|v| v[0]),
+            if refused {
+                Some(0)
+            } else if expected == 2 {
+                Some(1)
+            } else {
+                None
+            }
+        );
+    }
+    let mut calls = 0;
+    assert!(moderation_exchange(
+        &snapshot,
+        3,
+        Instant::now() + Duration::from_secs(1),
+        || true,
+        || {
+            calls += 1;
+            std::future::ready(Err(anyhow::anyhow!("offline")))
+        }
+    )
+    .await
+    .is_err());
+    assert_eq!(calls, 2);
+    assert!(moderation_exchange(
+        &snapshot,
+        2,
+        Instant::now(),
+        || true,
+        || { std::future::ready(Ok(bytes::Bytes::new())) }
+    )
+    .await
+    .is_err());
 }

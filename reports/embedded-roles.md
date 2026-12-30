@@ -1932,3 +1932,23 @@ Gate, Msg and File from fe7ea20 and SDK a237044. Coordinator 1 was
 replaced by 3 with message reconciliation in 12.117 s. All three voters
 agreed through [33, 15]. The five independent File cases took 107.46 s.
 This local fault run does not cover a database-free Msg process.
+
+### Channel snapshot reconnect policy
+
+The local direct soak of ca479d4 stopped after 54 completed batches
+with code 3 (channel snapshot unavailable). The error alone does not
+identify a transport failure, a lease change or a Logic refusal.
+
+For a channel snapshot with multiple Logic seeds, Msg can repeat a failed
+connection or transport exchange once within the original 500 ms deadline.
+It keeps the same admission permit, encoded request, trace metadata and
+Msg grant. Failed connections are evicted by identity so a concurrent
+replacement survives. The normal seed rotation supplies the next connection.
+A changed grant, an expired budget or a completed response ends the exchange.
+Logic refusals and invalid snapshot bodies remain errors. No local database
+fallback is enabled. Other operations, including event ID allocation, receive
+no additional attempts. Diagnostic snapshot failure counters count attempts,
+including failures followed by a successful retry.
+
+The retry policy test exercises synthetic exchange outcomes. Reproducing
+the soak failure and meeting the full duration gate require separate runs.
