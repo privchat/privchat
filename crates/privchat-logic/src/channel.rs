@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
 mod group_plan;
+pub mod snapshot;
 pub use group_plan::GroupIntent;
 
 pub struct InitialGroup<'a> {

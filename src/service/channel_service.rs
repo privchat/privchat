@@ -15,6 +15,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod snapshot;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -2258,48 +2260,17 @@ impl ChannelService {
         if !regional::enabled() {
             return Ok(self.get_channel_opt(channel_id).await);
         }
-        let unavailable = || ServerError::ServiceUnavailable("send policy unavailable".into());
-        let Some(mut channel) = self.channel_repository.find_by_id(channel_id)
-            .await.map_err(|_| unavailable())? else {
-            return Ok(None);
-        };
-        if channel.channel_type == ChannelType::Group {
-            let group = channel.group_id.ok_or_else(unavailable)?;
-            let row = sqlx::query_as::<_, (i16, serde_json::Value, Option<i64>, i64)>(
-                "SELECT m.role, COALESCE(p.permissions,'{}'::jsonb),
-                        GREATEST(m.mute_until,p.mute_until), p.joined_at
-                 FROM privchat_group_members m
-                 JOIN privchat_channel_participants p ON p.user_id=m.user_id
-                 WHERE m.group_id=$1 AND m.user_id=$2 AND p.channel_id=$3
-                   AND m.left_at IS NULL AND p.left_at IS NULL",
-            )
-            .bind(group as i64)
-            .bind(sender as i64)
-            .bind(channel_id as i64)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(|_| unavailable())?;
-            if let Some((role, permissions, mute_until, joined_at)) = row {
-                let member = crate::model::ChannelParticipant::from_db_row(
-                    channel_id as i64, sender as i64, role, None, permissions,
-                    mute_until, joined_at, None,
-                ).to_channel_member();
-                channel.members.insert(sender, member);
-            }
-        } else if channel.channel_type != ChannelType::Direct {
-            return Ok(self.get_channel_opt(channel_id).await);
-        }
-        Ok(Some(channel))
+        self.regional_snapshot(channel_id, Some(sender)).await
     }
 
     /// 获取会话（返回 Option，用于可选场景）
     pub async fn get_channel_opt(&self, channel_id: u64) -> Option<Channel> {
         // Remote applies and replay do not pass through this process's cache.
-        if !regional::enabled() {
-            let channels = self.channels.read().await;
-            if let Some(conv) = channels.get(&channel_id) {
-                return Some(conv.clone());
-            }
+        if regional::enabled() {
+            return self.regional_snapshot(channel_id, None).await.ok().flatten();
+        }
+        if let Some(conv) = self.channels.read().await.get(&channel_id) {
+            return Some(conv.clone());
         }
 
         // 如果内存缓存中没有，从数据库查询
@@ -2475,9 +2446,12 @@ impl ChannelService {
 
     /// 获取会话（返回 Result，用于需要错误处理的场景）
     pub async fn get_channel(&self, channel_id: &u64) -> std::result::Result<Channel, ServerError> {
-        self.get_channel_opt(*channel_id)
-            .await
-            .ok_or_else(|| ServerError::NotFound(format!("Channel not found: {}", channel_id)))
+        let channel = if regional::enabled() {
+            self.regional_snapshot(*channel_id, None).await?
+        } else {
+            self.get_channel_opt(*channel_id).await
+        };
+        channel.ok_or_else(|| ServerError::NotFound(format!("Channel not found: {}", channel_id)))
     }
 
     /// 获取会话参与者（从数据库查询）

@@ -1185,8 +1185,38 @@ preview the six inserts (groups, members, channels, participants, user
 channels and membership intervals), including trigger permissions.
 Deploy all Logic seeds first. A successful preview rolls back all six
 tables. Sequence reservations can leave gaps. Only the projected Raft
-command installs the group. The post-projection group cache hydration
-still uses the application database.
+command installs the group. The regional cache then loads the projected
+channel from Logic.
+
+## Regional channel snapshots
+
+The regional channel lookup and sender policy check use independent
+Logic in plan mode and embedded Logic otherwise. Operation 11 on the
+moderation link takes a positive channel ID and a sender ID as two
+big-endian signed 64-bit integers. Zero requests a complete snapshot.
+The reply starts with version 1 and carries the channel ID, optional
+sender and optional snapshot using fixed-width big-endian bincode.
+Missing channels are explicit. Errors and mismatched subjects cannot
+populate the cache. The link never falls back to local SQL.
+
+Complete reads use one read-only repeatable-read transaction on the
+projection primary. Direct membership comes from the two channel user
+IDs. Group policy and active roles come from groups and group members.
+A stale participant cannot restore a departed user or grant elevation.
+An active participant supplies nickname, permissions and join time.
+The later mute deadline applies. The response rejects more than 8192
+members or more than 1 MiB on the wire without returning a partial roster.
+Deploy all planning seeds first and grant SELECT on channels, groups,
+group members and participants. Check these bounds before enabling
+plan mode for an existing installation.
+
+Sender-only reads use one SQL statement and require both membership
+and an active delivery row to include the sender. No other group member
+or group policy is returned. This result never enters the channel cache.
+The existing proposal checks and pending Raft changes still apply.
+The snapshot describes projected state, not a barrier for unprojected
+writes. User channel lists and unrelated participant queries retain
+their own retrieval paths.
 
 ## Direct conversation creation
 

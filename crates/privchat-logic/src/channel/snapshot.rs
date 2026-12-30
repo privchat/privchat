@@ -1,0 +1,203 @@
+//! A complete projected channel or a sender-only policy read. Partial reads must not be cached.
+use anyhow::{ensure, Result};
+#[cfg(feature = "directory-link")]
+use bincode::Options;
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+
+const MAX_MEMBERS: usize = 8192;
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct Head {
+    pub channel_id: i64,
+    pub channel_type: i16,
+    pub direct_user1_id: Option<i64>,
+    pub direct_user2_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub last_message_id: Option<i64>,
+    pub last_message_at: Option<i64>,
+    pub message_count: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub sync_version: i64,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct Policy {
+    pub group_id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub avatar_url: Option<String>,
+    pub allow_search: bool,
+    pub join_policy: i16,
+    pub allow_member_invite: bool,
+    pub allow_member_add_friend: bool,
+    pub all_muted: bool,
+    pub owner_id: i64,
+    pub max_members: Option<i32>,
+    pub announcement: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, sqlx::FromRow)]
+pub struct Member {
+    pub user_id: i64,
+    pub role: i16,
+    pub nickname: Option<String>,
+    pub permissions: String,
+    pub mute_until: Option<i64>,
+    pub joined_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Snapshot {
+    pub head: Head,
+    pub policy: Option<Policy>,
+    pub members: Vec<Member>,
+}
+
+impl Snapshot {
+    fn check(&self, id: i64, sender: Option<i64>) -> Result<()> {
+        let h = &self.head;
+        ensure!(
+            id > 0 && h.channel_id == id && sender.is_none_or(|v| v > 0),
+            "wrong channel"
+        );
+        match (
+            h.channel_type,
+            h.group_id,
+            h.direct_user1_id,
+            h.direct_user2_id,
+        ) {
+            (0, None, Some(a), Some(b)) if a > 0 && b > 0 => {
+                ensure!(
+                    self.policy.is_none() && self.members.is_empty(),
+                    "invalid direct snapshot"
+                );
+            }
+            (1, Some(g), None, None) if g > 0 => match (&self.policy, sender) {
+                (Some(p), None) => ensure!(
+                    p.group_id == g && p.owner_id > 0 && (0..=2).contains(&p.join_policy),
+                    "invalid group policy"
+                ),
+                (None, Some(uid)) => ensure!(
+                    self.members.iter().all(|m| m.user_id == uid),
+                    "wrong policy subject"
+                ),
+                _ => anyhow::bail!("wrong snapshot scope"),
+            },
+            _ => anyhow::bail!("invalid channel shape"),
+        }
+        ensure!(
+            self.members.len() <= MAX_MEMBERS
+                && self.members.windows(2).all(|w| w[0].user_id < w[1].user_id)
+                && self
+                    .members
+                    .iter()
+                    .all(|m| m.user_id > 0 && (0..=2).contains(&m.role)),
+            "invalid channel members"
+        );
+        Ok(())
+    }
+}
+
+// The send path needs just one statement snapshot, even for a large group.
+// An inactive delivery row or membership produces an empty sender projection.
+async fn send_policy(pool: &PgPool, id: i64, uid: i64) -> Result<Option<Snapshot>> {
+    use sqlx::{FromRow, Row};
+    let row=sqlx::query("SELECT c.channel_id,c.channel_type,c.direct_user1_id,c.direct_user2_id,c.group_id,
+            c.last_message_id,c.last_message_at,c.message_count,c.created_at,c.updated_at,c.sync_version,
+            m.user_id,m.role,p.nickname,COALESCE(p.permissions,'{}'::jsonb)::text AS permissions,
+            GREATEST(m.mute_until,p.mute_until) AS mute_until,p.joined_at
+        FROM privchat_channels c
+        LEFT JOIN privchat_channel_participants p ON c.channel_type=1 AND p.channel_id=c.channel_id
+            AND p.user_id=$2 AND p.left_at IS NULL
+        LEFT JOIN privchat_group_members m ON m.group_id=c.group_id AND m.user_id=p.user_id AND m.left_at IS NULL
+        WHERE c.channel_id=$1")
+        .bind(id).bind(uid).fetch_optional(pool).await?;
+    let Some(row) = row else { return Ok(None) };
+    let mut snapshot = Snapshot {
+        head: Head::from_row(&row)?,
+        policy: None,
+        members: vec![],
+    };
+    if row.try_get::<Option<i64>, _>("user_id")?.is_some() {
+        snapshot.members.push(Member::from_row(&row)?);
+    }
+    snapshot.check(id, Some(uid))?;
+    Ok(Some(snapshot))
+}
+
+pub async fn load(pool: &PgPool, id: i64, sender: Option<i64>) -> Result<Option<Snapshot>> {
+    ensure!(id > 0 && sender.is_none_or(|v| v > 0), "invalid read");
+    if let Some(uid) = sender {
+        return send_policy(pool, id, uid).await;
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let head=sqlx::query_as::<_,Head>("SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_id,last_message_at,message_count,created_at,updated_at,sync_version FROM privchat_channels WHERE channel_id=$1")
+        .bind(id).fetch_optional(&mut *tx).await?;
+    let Some(head) = head else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    let mut result = Snapshot {
+        head,
+        policy: None,
+        members: vec![],
+    };
+    if let Some(group) = result.head.group_id {
+        result.policy=Some(sqlx::query_as::<_,Policy>("SELECT group_id,name,description,avatar_url,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,owner_id,max_members,settings->>'announcement' AS announcement FROM privchat_groups WHERE group_id=$1")
+                .bind(group).fetch_one(&mut *tx).await?);
+        // A stale delivery mirror cannot restore a departed member or grant a role.
+        result.members=sqlx::query_as::<_,Member>("SELECT m.user_id,m.role,COALESCE(p.nickname,m.nickname) AS nickname,
+            COALESCE(p.permissions,'{}'::jsonb)::text AS permissions,GREATEST(m.mute_until,p.mute_until) AS mute_until,
+            COALESCE(p.joined_at,m.joined_at) AS joined_at
+            FROM privchat_group_members m LEFT JOIN privchat_channel_participants p
+            ON p.channel_id=$1 AND p.user_id=m.user_id AND p.left_at IS NULL
+            WHERE m.group_id=$2 AND m.left_at IS NULL
+            ORDER BY m.user_id LIMIT $3")
+            .bind(id).bind(group).bind(MAX_MEMBERS as i64+1).fetch_all(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    result.check(id, sender)?;
+    Ok(Some(result))
+}
+
+#[cfg(feature = "directory-link")]
+fn codec() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_big_endian()
+        .with_limit(1024 * 1024 - 1)
+        .reject_trailing_bytes()
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn serve(pool: &PgPool, id: i64, sender: Option<i64>) -> Result<Vec<u8>> {
+    let snapshot = load(pool, id, sender).await?;
+    let mut data = vec![1];
+    codec().serialize_into(&mut data, &(id, sender, snapshot))?;
+    Ok(data)
+}
+
+#[cfg(feature = "directory-link")]
+pub async fn remote(
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    id: i64,
+    sender: Option<i64>,
+) -> Result<Option<Snapshot>> {
+    let data = link.channel(id, sender).await?;
+    ensure!(
+        data.len() <= 1024 * 1024 && data.first() == Some(&1),
+        "invalid channel reply"
+    );
+    let (channel, subject, snapshot): (i64, Option<i64>, Option<Snapshot>) =
+        codec().deserialize(&data[1..])?;
+    ensure!((channel, subject) == (id, sender), "channel reply mismatch");
+    if let Some(value) = &snapshot {
+        value.check(id, sender)?;
+    }
+    Ok(snapshot)
+}

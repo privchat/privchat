@@ -16,6 +16,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     Ok(Some(text))
 }
 pub enum Query<'a> {
+    Channel(i64, Option<i64>),
     CreateGroup(&'a [u8]),
     DirectRead(i64, i64, i64),
     Direct(i64, i64, Option<&'a str>, Option<&'a str>),
@@ -32,6 +33,12 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Channel(channel, sender) => {
+                ensure!(sender.is_none_or(|v| v > 0), "invalid channel sender");
+                b.put_u8(11);
+                b.put_i64(channel);
+                b.put_i64(sender.unwrap_or_default());
+            }
             Self::CreateGroup(data) => {
                 ensure!(
                     (2..=MAX_CHANGE).contains(&data.len()) && data[0] == 1,
@@ -170,6 +177,7 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                11 if b >= 0 && r.0.is_empty() => Self::Channel(a, (b != 0).then_some(b)),
                 9 if a < b && r.0.len() == 8 => {
                     let id = r.number()?;
                     ensure!(id > 0, "invalid direct ID");
@@ -264,6 +272,14 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn channel(&self, channel: i64, sender: Option<i64>) -> Result<Bytes> {
+        let reply = self
+            .view
+            .moderation_call(Query::Channel(channel, sender), self.trace)
+            .await?;
+        ensure!(reply.first() == Some(&1), "channel read unavailable");
+        Ok(reply)
+    }
     pub async fn create_group(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self
             .view
@@ -438,6 +454,14 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         Query::decode(&group)?.1,
         Query::CreateGroup([1, 2])
     ));
+    for sender in [None, Some(42)] {
+        let mut data = Query::Channel(1, sender).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&data)?.1,Query::Channel(1,value) if value==sender));
+        assert!(Query::decode(&data[..data.len() - 1]).is_err());
+        data.push(0);
+        assert!(Query::decode(&data).is_err());
+    }
+    assert!(Query::Channel(1, Some(0)).encode(t).is_err());
     let mut direct = Query::Direct(1, 2, Some("来源"), None).encode(t)?.to_vec();
     assert!(matches!(
         Query::decode(&direct)?.1,

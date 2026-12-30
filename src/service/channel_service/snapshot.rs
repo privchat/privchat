@@ -1,0 +1,87 @@
+use super::*;
+use privchat_logic::channel::snapshot;
+
+impl ChannelService {
+    pub(super) async fn regional_snapshot(
+        &self,
+        channel_id: u64,
+        sender: Option<u64>,
+    ) -> Result<Option<Channel>> {
+        let unavailable = || ServerError::ServiceUnavailable("channel snapshot unavailable".into());
+        let id = i64::try_from(channel_id).map_err(|_| unavailable())?;
+        let uid = sender
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| unavailable())?;
+        let read = if let Some(view) = self.moderation.get() {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            snapshot::remote(&remote, id, uid).await
+        } else {
+            snapshot::load(self.pool(), id, uid).await
+        };
+        let Some(value) = read.map_err(|e| {
+            warn!(channel_id,error=%e,"regional channel snapshot unavailable");
+            unavailable()
+        })?
+        else {
+            return Ok(None);
+        };
+        let h = value.head;
+        let mut channel = Channel::from_db_row(
+            h.channel_id,
+            h.channel_type,
+            h.direct_user1_id,
+            h.direct_user2_id,
+            h.group_id,
+            h.last_message_id,
+            h.last_message_at,
+            h.message_count,
+            h.created_at,
+            h.updated_at,
+            h.sync_version,
+        );
+        if let Some(policy) = value.policy {
+            channel.creator_id = policy.owner_id as u64;
+            channel.metadata.name = Some(policy.name);
+            channel.metadata.description = policy.description;
+            channel.metadata.avatar_url = policy.avatar_url;
+            channel.metadata.announcement = policy.announcement;
+            channel.metadata.max_members = policy.max_members.and_then(|n| usize::try_from(n).ok());
+            let settings = channel
+                .settings
+                .get_or_insert_with(crate::model::channel::ChannelSettings::default);
+            settings.max_members = policy.max_members.and_then(|n| u32::try_from(n).ok());
+            settings.is_muted = policy.all_muted;
+            settings.allow_search = policy.allow_search;
+            settings.join_policy = policy.join_policy as u8;
+            settings.require_approval = policy.join_policy == 1;
+            settings.allow_member_invite = policy.allow_member_invite;
+            settings.allow_member_add_friend = policy.allow_member_add_friend;
+        }
+        for m in value.members {
+            let permissions = serde_json::from_str(&m.permissions).map_err(|_| unavailable())?;
+            let member = crate::model::ChannelParticipant::from_db_row(
+                id,
+                m.user_id,
+                m.role,
+                m.nickname,
+                permissions,
+                m.mute_until,
+                m.joined_at,
+                None,
+            )
+            .to_channel_member();
+            channel.members.insert(member.user_id, member);
+        }
+        if sender.is_none() {
+            self.channels
+                .write()
+                .await
+                .insert(channel_id, channel.clone());
+        }
+        Ok(Some(channel))
+    }
+}

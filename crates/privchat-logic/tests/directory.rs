@@ -615,7 +615,58 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
           (SELECT count(*) FROM privchat_channel_membership_interval WHERE channel_id=$1 AND joined_pts=0)
           FROM privchat_channels WHERE channel_id=$1").bind(group_id).fetch_one(&mut *tx).await?;
         assert_eq!(counts, (2, 2, 2, 2, 2));
-        tx.rollback().await?;
+        tx.commit().await?;
+        use privchat_logic::channel::snapshot;
+        sqlx::query("UPDATE privchat_channel_participants SET role=0,mute_until=111,nickname='test' WHERE channel_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        sqlx::query(
+            "UPDATE privchat_group_members SET mute_until=222 WHERE group_id=$1 AND user_id=$2",
+        )
+        .bind(group_id)
+        .bind(member)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "UPDATE privchat_groups SET all_muted=true,allow_member_invite=false WHERE group_id=$1",
+        )
+        .bind(group_id)
+        .execute(&pool)
+        .await?;
+        let full = snapshot::remote(&remote, group_id, None).await?.unwrap();
+        let policy = full.policy.unwrap();
+        assert_eq!(policy.owner_id, owner);
+        assert!(policy.all_muted && !policy.allow_member_invite);
+        assert_eq!(full.members.len(), 2);
+        assert_eq!(full.members[0].role, 0);
+        assert_eq!(full.members[1].role, 2);
+        assert_eq!(full.members[1].nickname.as_deref(), Some("test"));
+        let partial = snapshot::remote(&remote, group_id, Some(member))
+            .await?
+            .unwrap();
+        assert!(partial.policy.is_none());
+        assert_eq!(partial.members.len(), 1);
+        assert_eq!(partial.members[0].mute_until, Some(222));
+        sqlx::query(
+            "UPDATE privchat_group_members SET left_at=333 WHERE group_id=$1 AND user_id=$2",
+        )
+        .bind(group_id)
+        .bind(member)
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            snapshot::remote(&remote, group_id, None)
+                .await?
+                .unwrap()
+                .members
+                .len(),
+            1
+        );
+        assert!(snapshot::remote(&remote, group_id, Some(member))
+            .await?
+            .unwrap()
+            .members
+            .is_empty());
+        assert!(snapshot::remote(&remote, i64::MAX, None).await?.is_none());
 
         let DirectPlan::New(cmd) =
             DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
@@ -643,6 +694,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         let projected =
             privchat_logic::channel::DirectRow::remote(&remote, owner, member, direct).await?;
         assert_eq!(projected.channel_id, direct);
+        let dm = snapshot::remote(&remote, direct, None).await?.unwrap();
+        assert_eq!(dm.head.direct_user1_id, Some(owner));
+        assert_eq!(dm.head.direct_user2_id, Some(member));
+        assert!(dm.members.is_empty() && dm.policy.is_none());
         assert!(remote.direct_read(owner, member + 1, direct).await.is_err());
         assert!(remote.direct_read(owner, member, g).await.is_err());
         use privchat_internal::moderation::Action;
@@ -854,6 +909,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         assert!(initial_group.remote(&wrong).await.is_err());
         assert!(wrong.direct(owner, member, None, None).await.is_err());
         assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
