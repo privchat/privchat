@@ -959,32 +959,99 @@ pub enum AssembleError {
 /// 否则目录一删，`provider_upload_id`/`final_key`/session_id 永久丢失，删除失败的
 /// 对象连重试入口都没了。
 pub fn sweep_expired(session_root: &Path) -> usize {
+    sweep_proxy(session_root, None, || true).removed
+}
+
+#[derive(Default, Debug)]
+pub struct SweepReport {
+    pub removed: usize,
+    pub pending: usize,
+    pub errors: usize,
+}
+
+/// Only a registered File owner may reclaim its own assigned staging directories.
+/// The caller must revalidate the same lease, including after a blocking disk read.
+pub fn sweep_owned_proxy(
+    session_root: &Path,
+    owner: &str,
+    active: impl Fn() -> bool,
+) -> SweepReport {
+    if owner.is_empty() {
+        return SweepReport::default();
+    }
+    sweep_proxy(session_root, Some(owner), active)
+}
+
+fn sweep_proxy(
+    session_root: &Path,
+    owner: Option<&str>,
+    active: impl Fn() -> bool,
+) -> SweepReport {
+    let mut report = SweepReport::default();
     let root = chunked_root(session_root);
-    let Ok(rd) = std::fs::read_dir(&root) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        report.errors += 1;
+        return report;
+    };
     let now = now_secs();
-    let mut removed = 0;
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
+    for entry in rd {
+        if !active() {
+            break;
+        }
+        let Ok(entry) = entry else {
+            report.errors += 1;
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit())
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
             continue;
         }
-        // A missing manifest may be an in-flight create. A read failure
-        // cannot prove expiry or rule out an S3 session. Never guess.
+        let dir = entry.path();
+        // Missing files may indicate an in-flight create. Never invent a lock.
         let Ok(lock) = OpenOptions::new().read(true).write(true).open(dir.join("session.lock"))
             else { continue };
         if !matches!(flock_nb(&lock), Ok(true)) {
             continue;
         }
         let Ok(Some(manifest)) = read_json::<Manifest>(&dir.join("manifest.json"))
-            else { continue };
-        if now <= manifest.expires_at || manifest.transport != TRANSPORT_PROXY_OFFSET_V1 {
+            else {
+                report.errors += 1;
+                continue;
+            };
+        if manifest.file_node.as_deref() != owner
+            || manifest.expires_at <= 0 || now <= manifest.expires_at
+            || manifest.transport != TRANSPORT_PROXY_OFFSET_V1
+            || manifest.publication_guard.is_some_and(|v| v != 1)
+            || (owner.is_some() && manifest.publication_guard != Some(1))
+        {
             continue;
         }
+        // A crash between publication and the durable receipt needs reconciliation.
+        // Preserve the manifest even after expiry. Never touch a final object here.
+        let id = manifest.reserved_file_id;
+        match (read_json::<Completed>(&dir.join("publishing.json")),
+               read_json::<Completed>(&dir.join("completed.json"))) {
+            (Ok(None), Ok(None)) => {}
+            (Ok(fence), Ok(Some(done))) if done.file_id == id
+                && fence.as_ref().is_none_or(|f| f.file_id == id) => {}
+            _ => {
+                report.pending += 1;
+                continue;
+            }
+        }
+        if !active() {
+            break;
+        }
         if std::fs::remove_dir_all(&dir).is_ok() {
-            removed += 1;
+            report.removed += 1;
+        } else {
+            report.errors += 1;
         }
     }
-    removed
+    report
 }
 
 /// abort MPU 并用 `ListParts` 确认清空（RESUMABLE §8.7 判据 20，第十六轮评审 P1）：
@@ -1510,6 +1577,43 @@ mod tests {
         std::fs::remove_file(s.dir().join("session.lock")).unwrap();
         assert_eq!(sweep_expired(root.path()), 0);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn owner_sweep_fences_expiry_lock_lease_and_unconfirmed_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let (s, _, _) = ChunkedSession::create_for_owner(
+            root.path(), new_session_ids(), new_input(1, "aa"), Some("a".into())
+        ).unwrap();
+        let sweep = || sweep_owned_proxy(root.path(), "a", || true);
+        assert_eq!(sweep().removed, 0);
+        let mut m = s.manifest().clone();
+        m.expires_at = 1;
+        write_json_atomic(s.dir(), "manifest.json", &m).unwrap();
+        assert_eq!(sweep_expired(root.path()), 0);
+        assert_eq!(sweep_owned_proxy(root.path(), "b", || true).removed, 0);
+        let held = s.try_lock().unwrap().unwrap();
+        assert_eq!(sweep().removed, 0);
+        drop(held);
+        let calls = std::cell::Cell::new(0);
+        let lost = sweep_owned_proxy(root.path(), "a", || {
+            calls.set(calls.get() + 1);
+            calls.get() == 1
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(lost.removed, 0);
+        let id = m.reserved_file_id;
+        write_json_atomic(s.dir(), "publishing.json", &Completed { file_id: id }).unwrap();
+        assert_eq!(sweep().pending, 1);
+        s.write_completed(id + 1).unwrap();
+        assert_eq!(sweep().pending, 1);
+        s.write_completed(id).unwrap();
+        let final_path = root.path().join("final.bin");
+        std::fs::write(&final_path, b"kept").unwrap();
+        assert_eq!(sweep().removed, 1);
+        assert!(!s.dir().exists());
+        assert_eq!(std::fs::read(final_path).unwrap(), b"kept");
+        assert_eq!(sweep().removed, 0);
     }
 
     #[test]

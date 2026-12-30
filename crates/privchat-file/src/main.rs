@@ -292,7 +292,7 @@ async fn main() -> Result<()> {
             control::listener(
                 c,
                 root.clone(),
-                node,
+                node.clone(),
                 lease.clone(),
                 cfg.max_inflight,
                 worker,
@@ -303,17 +303,47 @@ async fn main() -> Result<()> {
     };
     let proxy = control.is_some();
     lease.set_ready(true);
+    // Disk walks must never delay the independent volume readiness probe.
+    let maintenance = proxy.then(|| {
+        let view = lease.clone();
+        let volume = root.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok(grant) = view.projection_grant() else {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                };
+                let owner = node.clone();
+                let root = volume.clone();
+                let lease = view.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let active =
+                        || lease.locally_ready() && lease.projection_grant().ok() == Some(grant);
+                    if active() {
+                        let report =
+                            privchat_file::chunked_upload::sweep_owned_proxy(&root, &owner, active);
+                        if report.pending > 0 || report.errors > 0 {
+                            eprintln!(
+                                "File staging sweep pending={} errors={}",
+                                report.pending, report.errors
+                            );
+                        }
+                        if active() && control::purge(&root, active).is_err() {
+                            eprintln!("File claim cleanup failed");
+                        }
+                    }
+                });
+                if task.await.is_err() {
+                    eprintln!("File staging sweep interrupted");
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        })
+    });
     let monitor = lease.clone();
     let health = tokio::spawn(async move {
-        let mut ticks = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            ticks += 1;
-            if proxy && ticks == 30 {
-                ticks = 0;
-                let volume = root.clone();
-                let _ = tokio::task::spawn_blocking(move || control::purge(&volume)).await;
-            }
             let volume = root.clone();
             let ok = matches!(
                 tokio::task::spawn_blocking(move || probe(&volume)).await,
@@ -327,8 +357,11 @@ async fn main() -> Result<()> {
         tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
-        health.abort();
         lease.set_ready(false);
+        health.abort();
+        if let Some(task) = maintenance {
+            task.abort();
+        }
     };
     let http = axum::serve(listener, app).with_graceful_shutdown(stop);
     let result = if let Some(server) = control {

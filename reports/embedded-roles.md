@@ -995,6 +995,28 @@ A crash after object creation and before database commit can leave an
 unreferenced object if retries expire. Reconcile those against live grants
 and authoritative object references before removal.
 
+## Expired proxy staging
+
+A registered `--proxy` worker checks its volume after acquiring its
+lease and then sleeps five minutes between scans. The blocking walk
+runs separately from readiness probes. It stops when the local lease
+expires, changes identity or loses readiness. The worker checks the
+same grant again immediately before removing a session directory.
+
+The embedded sweeper handles unassigned sessions. Assigned sessions
+require the matching File node ID and a v1 publication guard. Keep that
+owner available through the drain period. A resume-only listener does
+not reclaim another process's staging. If retiring a node, retain its
+volume and restart its proxy under the same identity to finish cleanup.
+
+Both paths require a positive, elapsed expiry and an exclusive session
+lock. They skip S3 and preserve unreadable manifests. A publishing
+fence without a matching durable completion marker, conflicting IDs or
+unreadable markers require reconciliation. Check the pending and error
+counts on File stderr and preserve these sessions for investigation.
+Neither sweep deletes final objects or changes PostgreSQL references.
+Direct user deletion remains disabled for shared attachments.
+
 ## Independent Logic publication checks
 
 Start `privchat-logic --publication --config-file logic.json` with the same

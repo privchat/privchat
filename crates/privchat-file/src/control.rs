@@ -88,8 +88,11 @@ fn create(root: &Path, cmd: Open, digest: [u8; 32]) -> Result<Vec<u8>> {
 
 // Requests older than 30 seconds are rejected before consulting the marker.
 // Retain for much longer than both the skew allowance and the retry window.
-pub fn purge(root: &Path) -> Result<()> {
+pub fn purge(root: &Path, active: impl Fn() -> bool) -> Result<()> {
     for entry in fs::read_dir(root.join("open-claims"))? {
+        if !active() {
+            break;
+        }
         let entry = entry?;
         let name = entry.file_name();
         let n = name.to_string_lossy();
