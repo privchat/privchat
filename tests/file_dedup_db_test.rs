@@ -1577,3 +1577,48 @@ async fn a_content_lock_timeout_is_retryable_not_terminal() {
 
     cleanup(&pool).await;
 }
+
+#[tokio::test]
+async fn placement_checks_identity_before_reusing_a_physical_path() {
+    use privchat::service::file_service::{converge_upload, UploadPlacement};
+    let _guard = fixture_lock().lock().await;
+    let Some(pool) = pool().await else { return };
+    let mut tx = pool.begin().await.unwrap();
+    let original = UploadPlacement {
+        plaintext_sha256: "a3".repeat(32),
+        plaintext_size: 100,
+        sealed_sha256: "b4".repeat(32),
+        sealed_size: 168,
+        my_path: "fixture/identity.bin".into(),
+        my_source_id: 0,
+        format_version: 1,
+        encryption_key_id: 1,
+    };
+    let first = converge_upload(&mut tx, &original).await.unwrap();
+    assert!(!first.duplicate);
+    for conflict in [
+        UploadPlacement { plaintext_sha256: "a4".repeat(32), ..original.clone() },
+        UploadPlacement { plaintext_size: 101, ..original.clone() },
+        UploadPlacement { sealed_sha256: "b5".repeat(32), ..original.clone() },
+        UploadPlacement { sealed_size: 169, ..original.clone() },
+        UploadPlacement { encryption_key_id: 2, ..original.clone() },
+        UploadPlacement { sealed_size: u64::MAX, ..original.clone() },
+    ] {
+        assert!(converge_upload(&mut tx, &conflict).await.is_err());
+    }
+    // A fresh encryption of the same plaintext at a different path must
+    // resolve to the first object's storage identity and original key.
+    let resealed = UploadPlacement {
+        my_path: "fixture/resealed.bin".into(),
+        sealed_sha256: "b5".repeat(32),
+        encryption_key_id: 2,
+        ..original.clone()
+    };
+    for input in [original, resealed] {
+        let placement = converge_upload(&mut tx, &input).await.unwrap();
+        assert!(placement.duplicate);
+        assert_eq!(placement.object_id, first.object_id);
+        assert_eq!(placement.encryption_key_id, 1);
+    }
+    tx.rollback().await.unwrap();
+}

@@ -1,4 +1,4 @@
-//! Shared session identity. No transport or storage runtime.
+//! Shared session identity and upload types. No transport or storage runtime.
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,3 +8,5 @@ pub struct Binding {
     pub device: String,
     pub epoch: u64,
 }
+
+pub mod file_upload;

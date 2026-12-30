@@ -18,3 +18,4 @@ pub mod config;
 pub mod download;
 pub mod s3_backend;
 pub mod proxy;
+pub mod publication;

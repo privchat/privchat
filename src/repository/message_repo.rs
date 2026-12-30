@@ -593,30 +593,12 @@ impl PgMessageRepository {
             // P1-19 归属守卫：file_id 来自客户端可控的 metadata，必须校验
             // ① 上传者就是发送者（不能引用他人的 file）
             // ② 未绑定到其它业务（不能把已绑定的附件重绑劫持；同消息重绑幂等放行）
-            let updated = sqlx::query(
-                r#"
-                UPDATE privchat_file_uploads
-                SET business_type = $1, business_id = $2
-                WHERE file_id = $3
-                  AND uploader_id = $4
-                  AND (
-                    business_type IS NULL
-                    OR business_type = ''
-                    -- 上传 token 会预设 business_type='message'（业务分类），但此时
-                    -- business_id 仍为空 —— 文件还没附着到任何具体消息，可以绑定。
-                    -- 归属守卫真正要防的是「已指向其它 business_id」的劫持，判据应看
-                    -- business_id 是否已落到具体实体，而非 business_type 是否已分类。
-                    OR business_id IS NULL
-                    OR business_id = ''
-                    OR (business_type = $1 AND business_id = $2)
-                  )
-                "#,
+            let updated = privchat_logic::file_upload::bind_message(
+                &mut tx,
+                file_id as i64,
+                request.message.sender_id as i64,
+                request.message.message_id as i64,
             )
-            .bind("message")
-            .bind(request.message.message_id.to_string())
-            .bind(file_id as i64)
-            .bind(request.message.sender_id as i64)
-            .execute(&mut *tx)
             .await
             .map_err(|e| {
                 DatabaseError::Database(format!(
@@ -625,7 +607,7 @@ impl PgMessageRepository {
                 ))
             })?;
 
-            if updated.rows_affected() == 0 {
+            if !updated {
                 // 终局判定，不是数据库故障：文件不存在 / 不属于发送者 / 已被别的消息占用，
                 // 三种情形重试多少次都是同一个结果。走 ATTACHMENT_BINDING_REJECTED 哨兵
                 // 映射到不可重试码（见 error.rs::subcode_from_message），客户端据此把

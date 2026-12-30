@@ -174,7 +174,7 @@ impl Lease {
 pub mod link;
 pub mod ports;
 pub mod moderation;
-pub use privchat_core::Binding;
+pub use privchat_core::{file_upload, Binding};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Origin {

@@ -160,12 +160,13 @@ pub async fn persist(
         }
         let mid = m["message_id"].as_i64().context("missing message id")?;
         for f in &event.files {
-            let changed=sqlx::query("UPDATE privchat_file_uploads SET business_type='message',business_id=$1
-                    WHERE file_id=$2 AND uploader_id=$3 AND (business_type IS NULL OR business_type=''
-                    OR business_id IS NULL OR business_id='' OR (business_type='message' AND business_id=$1))")
-                    .bind(mid.to_string()).bind(f["file_id"].as_i64().context("missing file")?)
-                    .bind(m["sender_id"].as_i64().context("sender")?).execute(&mut **tx).await?;
-            ensure!(changed.rows_affected() == 1, "attachment ownership changed");
+            let changed = crate::file_upload::bind_message(
+                tx,
+                f["file_id"].as_i64().context("missing file")?,
+                m["sender_id"].as_i64().context("sender")?,
+                mid,
+            ).await?;
+            ensure!(changed, "attachment ownership changed");
             insert!("privchat_message_file_refs", f);
         }
         sqlx::query(PROJECT_CHANNEL_MESSAGE_HEAD_SQL)

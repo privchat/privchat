@@ -15,6 +15,8 @@ pub mod migrate;
 pub mod prefix;
 pub mod profile;
 pub mod projection;
+pub mod file_upload;
+pub mod placement;
 pub mod proposal;
 pub mod read_cursor;
 pub mod relationship;

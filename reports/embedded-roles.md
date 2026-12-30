@@ -859,6 +859,27 @@ This step delegates signing. Object publication and the access decision
 still use embedded services. Existing URLs can remain valid for up to
 15 minutes. Do not use this path where immediate revocation is required.
 
+## Upload publication ownership
+
+The embedded upload handler calls the same modules used to build the
+split services. Core owns the file types, size limits and object and
+reference metadata. File owns conditional object writes, local and
+cross-filesystem publication, directory synchronization and verification
+of an existing object. Storage keys must be relative and canonical.
+Keep the local storage root and its mount points under operator control.
+
+Logic owns upload records, claim keys, reference counts and placement.
+Content and object locks remain scoped to the caller's PostgreSQL
+transaction. Reusing a path requires matching plaintext and sealed
+digests, lengths, format and key ID. A fresh encryption of the same
+plaintext at a different path may reuse the first physical object and
+its original key ID. A lock timeout remains retryable.
+
+The root handler still coordinates verification, publication and the
+database transaction. Independent File can repair a guarded completion
+through the lookup below. It cannot yet commit a fresh upload without
+the embedded coordinator. No database credentials are needed on File.
+
 ## Independent Logic publication checks
 
 Start `privchat-logic --publication --config-file logic.json` with the same
