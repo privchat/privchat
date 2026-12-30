@@ -115,6 +115,13 @@ def verify(lines, profile, case):
             require(len(changes) == 1 and changes[0] in ([1, 2, 4], [1, 3, 4], [2, 3, 4])
                     and (leaders[0] in changes[0]) == (case == "voter")
                     and leaders[-1] in changes[0], "unexpected voter set")
+            if case == "leader":
+                require(len(leaders) == 3 and leaders[1] in changes[0], "missing interim leader")
+                marker = f"replacement leader {leaders[1]} registered gates 2"
+                require(lines.count(marker) == 1 and
+                        lines.index(f"Raft leader {leaders[1]}") < lines.index(marker) <
+                        next((i for i, s in enumerate(lines) if s.startswith("replacement WAL progress ")), -1),
+                        "missing Gate registration before replacement load")
             require(any(s.startswith("stale follower restored through checkpoint ") for s in lines)
                     and any(s.startswith("replacement WAL progress ") for s in lines)
                     and "verified 400 durable receipts after replacement and cold restart" in lines

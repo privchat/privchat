@@ -83,6 +83,13 @@ class RecoveryRelease(unittest.TestCase):
         self.assertEqual(verify(lines, self.profile, "voter"), [5, 5])
         with self.assertRaises(ValueError):
             verify(lines, self.profile, "leader")
+        marker = "replacement leader 2 registered gates 2"
+        leader = lines[:3] + ["Raft leader 2", marker,
+            "learner caught up and joint consensus completed [2, 3, 4]"] + lines[4:]
+        self.assertEqual(verify(leader, self.profile, "leader"), [5, 5])
+        for wrong in ["", marker[:-1]+"1", marker.replace("leader 2", "leader 3")]:
+            with self.assertRaises(ValueError):
+                verify([wrong if s == marker else s for s in leader], self.profile, "leader")
         for missing in ["verified 400", "stale PG", "replacement WAL", "verified recovered", PREFIX]:
             with self.assertRaises(ValueError):
                 verify([s for s in lines if not s.startswith(missing)], self.profile, "voter")

@@ -1600,7 +1600,10 @@ with ExitStack() as stack:
         verify_voters()
         print("stale follower restored through checkpoint",floor(old),flush=True)
         launch(4)
-        if args.replace_leader: old=args.leader
+        if args.replace_leader:
+            old=args.leader
+            # Re-registration can complete while the joint configuration is applying.
+            replacement_marks = {node:(tmp/(node+".log")).stat().st_size for node in keys}
         target=sorted({1,2,3,4}-{old})
         for i in voters:
             directory=tmp/f"node-{i}"
@@ -1634,6 +1637,11 @@ with ExitStack() as stack:
         if args.replace_leader:
             server=children[0]=start_msg()
             assert args.leader in target
+            # A listening Msg socket does not imply that Gate can accept authentication.
+            for i,node in enumerate(keys):
+                registered=f"Gate {node} registered at {seeds[args.leader-1]}".encode()
+                wait(children[i+1],node+".log",lambda: registered in (tmp/(node+".log")).read_bytes()[replacement_marks[node]:])
+            print(f"replacement leader {args.leader} registered gates {len(keys)}",flush=True)
         print("learner caught up and joint consensus completed",target,flush=True)
         if args.replacement_load:
             verify_voters()
