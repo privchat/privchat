@@ -57,10 +57,18 @@ parser.add_argument("--raft-release", action="store_true", help="use dedicated t
 parser.add_argument("--verify-gate-traces", action="store_true",
                     help="join per-request Gate and Msg IDs during a traced Raft burst or migration")
 parser.add_argument("--directory", action="store_true", help="use Logic discovery for the direct Raft migration test")
+parser.add_argument("--remote-projection", action="store_true",
+                    help="exercise remote Logic projection under coordinator loss")
 args = parser.parse_args()
-if args.directory and (not args.raft_release or args.acceptance != "migrate" or args.follower_ingress
+if args.remote_projection:
+    if (args.raft_voters != 3 or not (
+            (args.acceptance == "crash" and args.raft_groups == 2)
+            or (args.acceptance == "burst" and args.raft_groups in (1, 4)))):
+        parser.error("--remote-projection requires three voters and crash (two groups) or burst (one or four groups)")
+    args.directory = True
+if args.directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate") or args.follower_ingress
                        or args.routed_ingress or args.single_seed or args.pool or args.archive_restore):
-    parser.error("--directory requires --raft-release --acceptance migrate and direct ingress")
+    parser.error("--directory requires --raft-release with migration or remote projection and direct ingress")
 args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
                           and os.getenv("PRIVCHAT_BURST_TRACE")=="1" else None)
 if args.verify_gate_traces and (not args.burst_trace_nonce or not (args.raft or args.raft_release)):
@@ -555,8 +563,17 @@ with ExitStack() as stack:
                 from directory_fixture import configure
                 gate_ports = {node: port() for node in keys}
                 discovery_env = configure(tmp, f"{host}:{port()}", seeds,
-                                      {node: f"{host}:{t}" for node,t in gate_ports.items()})
-                start("logic.log", [binary/"privchat-logic", "--directory-only", "--config-file", "logic.json"], db)
+                                      {node: f"{host}:{t}" for node,t in gate_ports.items()},
+                                      projection=f"{host}:{port()}" if args.remote_projection else None)
+                logic_env = dict(db)
+                if args.remote_projection:
+                    logic_env.update(PRIVCHAT_MODERATION_DATABASE_URL=db["DATABASE_URL"],
+                                     PRIVCHAT_PROJECTION_DATABASE_URL=db["DATABASE_URL"]+"?application_name=logic-projector")
+                logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection else "--directory-only",
+                                             "--config-file", "logic.json"], logic_env)
+                if args.remote_projection:
+                    from directory_fixture import ProjectionAudit
+                    projection_audit = ProjectionAudit(sql, logic, args.raft_groups)
             voters = {}
             def launch(i):
                 path = tmp/f"raft-{i}.toml"
@@ -589,6 +606,8 @@ with ExitStack() as stack:
                         if v.poll() is None and up(int(seeds[i-1].split(":")[1])):
                             for old in dead: launch(old)
                             args.leader = i
+                            if args.remote_projection:
+                                projection_audit.elected(i)
                             print("Raft leader",i,flush=True)
                             return v
                     time.sleep(.1)
@@ -840,6 +859,8 @@ with ExitStack() as stack:
                 assert not up(int(original_seed.rsplit(":", 1)[1]))
             print("both restarted Gates registered with the discovered coordinator while the only seed was offline", flush=True)
         if args.raft: verify_voters()
+        if args.remote_projection:
+            projection_audit.verify(args.acceptance)
         if args.acceptance=="migrate":
             from gate_msg_acceptance import until
             routes="SELECT partition_id,owner_group,epoch,previous_group,source_index FROM privchat_raft_routes WHERE epoch>0"

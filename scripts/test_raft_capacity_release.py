@@ -76,6 +76,18 @@ class Capacity(unittest.TestCase):
                               PREFIX + json.dumps([2]*g), "PASS"])
         lines.append("Raft burst failures 0/6")
         self.assertEqual(len(burst(lines, "test")), 6)
+        remote = []
+        proof = "remote projection verified durable burst 400"
+        for line in lines:
+            if line == "PASS":
+                remote.append(proof)
+            remote.append(line)
+        self.assertEqual(len(burst(remote, "test", remote=True)), 6)
+        with self.assertRaises(ValueError):
+            burst(remote, "test")
+        remote.remove(proof)
+        with self.assertRaises(ValueError):
+            burst(remote, "test", remote=True)
         for index in (1, 2, 3, 4, 5, 6, 7, 8, 9):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 burst(lines[:index] + lines[index+1:], "test")

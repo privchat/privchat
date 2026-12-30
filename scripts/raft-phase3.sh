@@ -28,12 +28,12 @@ snapshot_sources() {
 fixture_hashes() {
     shasum -a 256 scripts/raft-phase3.sh scripts/raft_phase3_audit.py scripts/raft_{native_ingress,frozen_ingress,reconnect,routed_soak}.py \
         scripts/raft_{fault,recovery,capacity,soak}_release.py scripts/gate-msg-{capacity,e2e}.sh \
-        scripts/{gate_msg_e2e,pg_fixture_slots,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
+        scripts/{gate_msg_e2e,directory_fixture,pg_fixture_slots,gate_msg_acceptance,gate_capacity,gate_soak_status,raft_wal,raft_prefix_audit,gate_burst_io}.py \
         ../privchat-sdk/scripts/restart-fault-proxy.py
 }
 
 binary_hashes() {
-    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,examples/capacity_ping,examples/raft_native_probe} \
+    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,examples/capacity_ping,examples/raft_native_probe} \
         "../privchat-sdk/$release/examples/accounts"
 }
 
@@ -54,7 +54,7 @@ build_and_keep() (
     trap 'if [[ -e "$work" ]]; then cargo clean --offline --target-dir "$work" || exit 1; fi; rmdir "$base" || exit 1' EXIT
     local files=()
     case "$repo" in
-        server) files=(privchat privchat-msg privchat-gate examples/capacity_ping examples/raft_native_probe) ;;
+        server) files=(privchat privchat-msg privchat-gate privchat-logic examples/capacity_ping examples/raft_native_probe) ;;
         sdk) files=(examples/accounts) ;;
         *) return 2 ;;
     esac
@@ -78,7 +78,7 @@ compile_release() {
         fi
     fi
     build_and_keep server -p privchat -p privchat-msg \
-        -p privchat-gate --bins --example capacity_ping --example raft_native_probe
+        -p privchat-gate -p privchat-logic --features privchat-logic/directory-link --bins --example capacity_ping --example raft_native_probe
     (cd ../privchat-sdk && build_and_keep sdk \
         -p privchat-sdk --example accounts)
 }
@@ -143,6 +143,8 @@ step recovery python3 scripts/raft_recovery_release.py "$profile" "$dir/recovery
 base=(bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2)
 step archive "${base[@]}" --acceptance migrate --archive-restore
 step migrate "${base[@]}" --acceptance migrate --routed-ingress
+step remote-projection "${base[@]}" --acceptance crash --remote-projection
+step remote-burst bash scripts/gate-msg-capacity.sh raft-remote-burst 3
 step capacity python3 scripts/raft_capacity_release.py "$profile" "$dir/capacity"
 step pool "${base[@]}" --reconnect-gates 16 --pool-cut --routed-ingress
 step smoke python3 scripts/raft_soak_release.py "$profile" "$dir/smoke" --smoke

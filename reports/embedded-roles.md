@@ -1060,3 +1060,36 @@ This moves steady-state batch writes to Logic. Msg still uses embedded
 startup fencing, sequence repair, route reads and other SQL paths.
 The extra probe and write round trips need separate capacity and fault
 testing before enabling this option by default.
+
+### Remote projection release checks
+
+The Phase 3 preflight builds and hashes the Logic executable alongside
+the existing test binaries. Two stages use real directory registration,
+two Gates, three voters and an independent Logic process. Use the same
+isolated build profile for the server and SDK accounts executable.
+
+```sh
+export PRIVCHAT_CAPACITY_BUILD="$profile"
+bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2 --acceptance crash --remote-projection
+bash scripts/gate-msg-capacity.sh raft-remote-burst 3
+```
+
+The fixture tags only Logic's projection pool with a PostgreSQL
+application name. A test trigger rejects commit inserts from other
+pools. This tag is test evidence only. Runtime authorization uses the
+certificate, live lease, boot binding and locked cursor.
+
+The crash stage drops the client receipt, stalls a quorum-applied
+message before its first database commit and kills the coordinator.
+The replacement must have a different node and boot, advance both
+writer terms and project the original message exactly once. The trigger
+captures the replacement owner in the same transaction. SDK recovery,
+unread state, drain and all three applied prefixes are checked before
+the stage can pass.
+
+The burst stage injects a projection rollback, checks 400 durable
+messages per run and alternates one and four Raft groups for three
+rounds. Each run requires all three unaffected senders to finish within
+12 seconds and P99 below 1000 ms including PTS lookup. The embedded
+capacity stage remains separate. Neither stage certifies 24-hour
+stability of the remote path.

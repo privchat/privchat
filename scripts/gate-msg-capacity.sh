@@ -26,13 +26,14 @@ case "${1:-short}" in
         cargo build --locked --release --target-dir target/raft -p privchat -p privchat-msg -p privchat-gate --bins --example capacity_ping
         (cd ../privchat-sdk && cargo build --locked --release --target-dir target/raft -p privchat-sdk --example accounts)
         ;;
-    raft-burst)
+    raft-burst|raft-remote-burst)
         rounds=${2:-1}
         [[ "$rounds" =~ ^[1-9][0-9]?$ ]] || { echo "rounds must be 1..99" >&2; exit 2; }
         failures=0
         for ((r=1; r<=rounds; r++)); do
             for groups in 1 4; do
                 flags=(--raft-groups "$groups")
+                if [[ "$1" == raft-remote-burst ]]; then flags+=(--remote-projection); fi
                 if [[ "$groups" == 4 ]]; then flags+=(--spread-burst); fi
                 echo "Raft burst round $r/$rounds groups=$groups"
                 if bash scripts/gate-msg-e2e.sh multi --raft-release "${flags[@]}" --acceptance burst; then
@@ -91,5 +92,5 @@ case "${1:-short}" in
         mode=${2:?expected monolith or multi}
         exec bash scripts/gate-msg-e2e.sh "$mode" --capacity soak --seconds "${3:-86400}"
         ;;
-    *) echo "usage: $0 phase3-build|build|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-short [groups] | raft-pairs | raft-soak [seconds] [groups]" >&2; exit 2 ;;
+    *) echo "usage: $0 phase3-build|build|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-remote-burst [rounds] | raft-short [groups] | raft-pairs | raft-soak [seconds] [groups]" >&2; exit 2 ;;
 esac

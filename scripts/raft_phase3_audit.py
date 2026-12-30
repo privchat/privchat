@@ -12,7 +12,7 @@ from raft_capacity_release import burst, short
 from raft_routed_soak import pins, route_series
 from raft_soak_release import fingerprints, verify
 
-STAGES = "frozen timeout native faults recovery archive migrate capacity pool smoke routed-smoke passed".split()
+STAGES = "frozen timeout native faults recovery archive migrate remote-projection remote-burst capacity pool smoke routed-smoke passed".split()
 
 
 def read(path):
@@ -108,6 +108,9 @@ def check_preflight(root):
         "native": ["native refusal and same-connection pong after ", "native rejection without PTS"],
         "archive": ["restored PG backup and replayed archived messages"],
         "migrate": ["['Msg ingress refreshed partition="],
+        "remote-projection": ["quorum applied, PostgreSQL projection pending",
+                              "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled ",
+                              "remote projection verified "],
         "pool": ["routed ingress classified writes on followers", "pre-cut SDK differences verified before projection 16",
                  "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
     }
@@ -119,6 +122,9 @@ def check_preflight(root):
                 or not recovery.positions(lines, 2)
                 or any(sum(line.startswith(m) for line in lines) != 1 for m in markers)):
             raise ValueError(f"incomplete {step}")
+        if step == "remote-projection":
+            from directory_fixture import verify_projection_log
+            timings["remote_projection"] = verify_projection_log(lines)
         if step == "pool":
             timings["reconnect"] = reconnect(lines)
         if step in ("timeout", "native"):
@@ -127,6 +133,7 @@ def check_preflight(root):
             if not 1900 <= ms < 3250:
                 raise ValueError(f"unexpected {step} refusal time")
             timings[step+"_refusal_ms"] = ms
+    remote_burst = burst((root/"remote-burst.log").read_text().splitlines(), root.name, remote=True)
     hashes = recovery.inputs(root.name)
     faults = recovery.check_faults(root, hashes)
     for case in ("recovery", "capacity"):
@@ -143,7 +150,7 @@ def check_preflight(root):
                 for name, check in (("raft-burst", burst), ("raft-short", short))}
     if read(root/"capacity/result.json") != dict(profile=root.name, **capacity):
         raise ValueError("capacity evidence mismatch")
-    return dict(faults=faults, recovery=applied, capacity=capacity, timings=timings)
+    return dict(faults=faults, recovery=applied, capacity=capacity, remote_burst=remote_burst, timings=timings)
 
 
 def main():

@@ -18,7 +18,7 @@ def split(lines, prefix, headers, footer):
     return [lines[i:j] for i, j in zip(starts, starts[1:] + [len(lines)-1])]
 
 
-def burst(lines, profile):
+def burst(lines, profile, *, remote=False):
     cases = [(r, g) for r in range(1, 4) for g in (1, 4)]
     headers = [f"Raft burst round {r}/3 groups={g}" for r, g in cases]
     runs = split(lines, "Raft burst round ", headers, "Raft burst failures 0/6")
@@ -30,6 +30,9 @@ def burst(lines, profile):
                 and "two consecutive idle samples on 3 processes" in run
                 and any(s.startswith("unaffected senders finished within 12s 3 ") for s in run),
                 f"incomplete burst round {r}, groups={groups}")
+        proof = [s for s in run if s.startswith("remote projection verified")]
+        require(proof == (["remote projection verified durable burst 400"] if remote else []),
+                f"wrong projection path in burst round {r}, groups={groups}")
         for stage in ("before", "after"):
             require(f"verified WAL phases {stage} voter groups {3*groups}" in run, "missing WAL phases")
         samples = [float(s.split()[-2]) for s in run if s.startswith("400 submits incl. PTS fetch, p50/p95/p99/max ms ")]

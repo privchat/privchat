@@ -1,0 +1,99 @@
+{
+  "server": "41d9927d589ad4b59a18c98759d9a725e9e9df49",
+  "sdk": "ce86d9b",
+  "scope": "Local remote projection only. Separate runs outside the full Phase 3 preflight.",
+  "crash": [
+    {
+      "owners": [
+        [
+          1,
+          [
+            1,
+            1
+          ]
+        ],
+        [
+          3,
+          [
+            2,
+            2
+          ]
+        ]
+      ],
+      "recovery_s": 20.809,
+      "positions": [
+        [
+          31,
+          15
+        ]
+      ]
+    },
+    {
+      "owners": [
+        [
+          1,
+          [
+            1,
+            1
+          ]
+        ],
+        [
+          3,
+          [
+            2,
+            2
+          ]
+        ]
+      ],
+      "recovery_s": 20.59,
+      "positions": [
+        [
+          31,
+          15
+        ]
+      ]
+    }
+  ],
+  "burst": [
+    {
+      "round": 1,
+      "groups": 1,
+      "p99_ms": 76.39
+    },
+    {
+      "round": 1,
+      "groups": 4,
+      "p99_ms": 322.837
+    },
+    {
+      "round": 2,
+      "groups": 1,
+      "p99_ms": 60.309
+    },
+    {
+      "round": 2,
+      "groups": 4,
+      "p99_ms": 167.335
+    },
+    {
+      "round": 3,
+      "groups": 1,
+      "p99_ms": 54.417
+    },
+    {
+      "round": 3,
+      "groups": 4,
+      "p99_ms": 117.268
+    }
+  ],
+  "sha256": {
+    "privchat": "5e503b7e6ee2a85cc7e50f63d9a467b83e956d3e1d01fc1421a0a07cbb499787",
+    "privchat-gate": "c05695466b2e1380caf0995d202f52c678c8eeb30aafa9389d19cc74c673ab20",
+    "privchat-msg": "0b0843a1b969b7b81986e243f4b12dbf65622ae5a4c6323baf65ee222bc26949",
+    "privchat-logic": "74239b0a828c3765e745f13d5cb27a2f39a9a48e952d7bbf1e3c1da1bf87b699",
+    "accounts": "dcb0a4554001dffd2f322c2273bcc0d642dda36cf1a20155fbce52c1b2a1f217",
+    "failover1.log": "5ef719ee8fe97a2ac841cb85e7be4883454d41a90ad1e4575b2671b320b427dc",
+    "remote-failover.log": "0b25db810b5fb2fa998a463bb3cf063864969817685c47e0173a69bc5aaa54ca",
+    "remote-six.log": "f0772e8a6de08321e27896b30cbc42f1ada8a0781c1829ea4cb1702e29011cfe"
+  }
+}

@@ -52,7 +52,7 @@ class Phase3Runner(unittest.TestCase):
                 if [[ ${FAIL:-} == sdk-build ]]; then exit 17; fi
                 touch "$d/examples/accounts"
             else
-                touch "$d"/{privchat,privchat-msg,privchat-gate,examples/capacity_ping,examples/raft_native_probe}
+                touch "$d"/{privchat,privchat-msg,privchat-gate,privchat-logic,examples/capacity_ping,examples/raft_native_probe}
             fi
             chmod +x "$d"/* "$d"/examples/*""",
             "python3": """
@@ -91,7 +91,7 @@ class Phase3Runner(unittest.TestCase):
         for repo in (self.repo, self.repo.parent/"privchat-sdk"):
             self.assertFalse((repo/"target"/self.profile/"release/intermediate").exists())
         self.assertEqual((self.out/"acceptance.status").read_text().splitlines(),
-                         "frozen timeout native faults recovery archive migrate capacity pool smoke routed-smoke passed".split())
+                         "frozen timeout native faults recovery archive migrate remote-projection remote-burst capacity pool smoke routed-smoke passed".split())
         self.assertEqual(self.invoke("verify-inputs").returncode, 0)
         (self.repo.parent/"privchat-sdk/target"/self.profile/"release/examples/accounts").write_text("edit")
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)
