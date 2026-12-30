@@ -627,7 +627,7 @@ with ExitStack() as stack:
                        GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
                        GRANT INSERT(user_id,friend_id,status,source,source_id,request_message,created_at,updated_at), UPDATE(status,source,source_id,request_message,updated_at,alias) ON privchat_friendships TO channel_writer;
                        GRANT INSERT(user_id,blocked_user_id,reason,created_at), UPDATE(reason), DELETE ON privchat_blacklist TO channel_writer;
-                       GRANT SELECT(user_id,blocked_user_id,reason) ON privchat_blacklist TO channel_writer;
+                       GRANT SELECT(user_id,blocked_user_id,reason,created_at) ON privchat_blacklist TO channel_writer;
                        GRANT SELECT(user_id,bot_user_id,status) ON privchat_bot_follow TO channel_writer;
                        GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
                        GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
@@ -2347,6 +2347,11 @@ with ExitStack() as stack:
             details = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account detail \*/", queries)
             assert len(details) >= 2 and set(details) == {b"logic-channels"}
             searches = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* account search \*/", queries)
+            for query, minimum in ((b"pending", 1), (b"blocks", 2)):
+                pattern = rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship " + query + rb" \*/"
+                readers = re.findall(pattern, queries)
+                if len(readers) < minimum or set(readers) != {b"logic-channels"}:
+                    raise ValueError("unexpected or missing relationship list reader")
             policies = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship policy \*/", queries)
             if len(policies) < 2 or set(policies) != {b"logic-channels"}:
                 raise ValueError("unexpected relationship policy reader or missing checks")
@@ -2357,12 +2362,14 @@ with ExitStack() as stack:
             assert len(searches) >= 2 and set(searches) == {b"logic-channels"}
 
         sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer; "
+            "REVOKE SELECT(created_at) ON privchat_blacklist FROM channel_writer; "
             "REVOKE INSERT(reason) ON privchat_blacklist FROM channel_writer; "
             "REVOKE SELECT(friend_id) ON privchat_friendships FROM channel_writer")
         try:
             channel_probe(True)
         finally:
             sql("GRANT UPDATE(is_pinned) ON privchat_user_channels TO channel_writer; "
+                "GRANT SELECT(created_at) ON privchat_blacklist TO channel_writer; "
                 "GRANT INSERT(reason) ON privchat_blacklist TO channel_writer; "
                 "GRANT SELECT(friend_id) ON privchat_friendships TO channel_writer")
         print("PASS standalone Logic Direct atomic creation and retry", flush=True)

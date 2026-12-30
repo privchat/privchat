@@ -3090,3 +3090,21 @@ through [52, 17]. A local 60-second development smoke with frozen Gate
 and SDK fixtures verified 200 messages, P99 398.201 ms and maximum
 472.688 ms. This smoke gives no comparative throughput or 24-hour
 stability result. Profile, list and privacy reads have separate paths.
+
+### Relationship lists and point reads
+
+The development fixture phase3-20261231071059 ran 78 Rust and 87
+Python tests. Seven relationship queries were compared with database
+state after each replayed transition. Fragment tests covered changed
+content, truncation and mismatched offsets. Whole-list responses larger
+than 960 KiB repeat the query for each fragment. End-to-end coverage
+used small lists and did not measure the cost of large lists.
+
+The two-Gate, one-Msg, one-Logic, two-File test passed ten SDK phases.
+Revoking column reads denied pending requests and blacklist listing.
+Both standalone and regional probes checked the SQL connection and
+read the blacklist after adding and removing a peer. The two-group
+Logic replacement and PostgreSQL promotion test reconciled reads in
+26.590 seconds. The lost-ACK retry committed once and all three voters
+agreed through [52, 17]. This run used frozen Gate and SDK fixtures and
+does not certify 24-hour stability.

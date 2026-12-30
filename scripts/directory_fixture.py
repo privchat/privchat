@@ -319,6 +319,11 @@ def verify_channel_sync_session(log, offset):
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* friendship page \*/", queries)
         profiles = re.findall(
             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* related profile page \*/", queries)
+    for query, minimum in ((b"pending", 1), (b"blocks", 2)):
+        pattern = rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship " + query + rb" \*/"
+        readers = re.findall(pattern, queries)
+        if len(readers) < minimum or set(readers) != {b"logic-planner"}:
+            raise ValueError("unexpected or missing relationship list reader")
     policies = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship policy \*/", queries)
     if len(policies) < 2 or set(policies) != {b"logic-planner"}:
         raise ValueError("unexpected relationship policy reader or missing checks")

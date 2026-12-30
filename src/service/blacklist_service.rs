@@ -21,6 +21,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::error::Result;
+use privchat_logic::relationship::read::{Read, Rows};
 use crate::infra::CacheManager;
 
 /// 黑名单条目
@@ -125,15 +126,13 @@ impl BlacklistService {
     /// # Returns
     /// 黑名单条目列表
     pub async fn get_blacklist(&self, user_id: u64) -> Result<Vec<BlacklistEntry>> {
-        let rows: Vec<(i64, i64, Option<String>, i64)> = sqlx::query_as(
-            "SELECT user_id, blocked_user_id, reason, created_at FROM privchat_blacklist \
-             WHERE user_id = $1 ORDER BY created_at DESC",
-        )
-        .bind(user_id as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| crate::error::ServerError::Database(format!("查询黑名单列表失败: {e}")))?;
+        self.entries(user_id, Read::Blocks).await
+    }
 
+    async fn entries(&self, user_id: u64, query: Read) -> Result<Vec<BlacklistEntry>> {
+        let Rows::Blocks(rows) = self.writer.read(&self.pool, user_id, query).await? else {
+            return Err(crate::error::ServerError::Database("invalid blacklist".into()));
+        };
         Ok(rows
             .into_iter()
             .map(|(user_id, blocked_user_id, reason, created_at)| BlacklistEntry {
@@ -151,23 +150,7 @@ impl BlacklistService {
         user_id: u64,
         blocked_user_id: u64,
     ) -> Result<Option<BlacklistEntry>> {
-        let row: Option<(Option<String>, i64)> = sqlx::query_as(
-            "SELECT reason, created_at FROM privchat_blacklist \
-             WHERE user_id = $1 AND blocked_user_id = $2",
-        )
-        .bind(user_id as i64)
-        .bind(blocked_user_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| crate::error::ServerError::Database(format!("查询黑名单条目失败: {e}")))?;
-
-        Ok(row.map(|(reason, created_at)| BlacklistEntry {
-            user_id,
-            blocked_user_id,
-            blocked_at: chrono::DateTime::from_timestamp_millis(created_at)
-                .unwrap_or_else(Utc::now),
-            reason,
-        }))
+        Ok(self.entries(user_id, Read::Block(blocked_user_id as i64)).await?.pop())
     }
 
     /// 检查两个用户之间是否存在任意方向的拉黑关系
@@ -195,14 +178,9 @@ impl BlacklistService {
     /// # Returns
     /// 黑名单数量
     pub async fn get_blacklist_count(&self, user_id: u64) -> Result<usize> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT count(*) FROM privchat_blacklist WHERE user_id = $1")
-                .bind(user_id as i64)
-                .fetch_one(self.pool.as_ref())
-                .await
-                .map_err(|e| {
-                    crate::error::ServerError::Database(format!("统计黑名单失败: {e}"))
-                })?;
+        let Rows::Count(count) = self.writer.read(&self.pool, user_id, Read::Count).await? else {
+            return Err(crate::error::ServerError::Database("invalid blacklist count".into()));
+        };
         Ok(count as usize)
     }
 }

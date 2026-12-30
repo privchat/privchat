@@ -298,7 +298,7 @@ impl ModerationService {
     async fn check_profile_reads(pool: &sqlx::PgPool) -> Result<()> {
         for sql in [
             "SELECT user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings FROM privchat_users LIMIT 0",
-            "SELECT user_id,blocked_user_id,reason FROM privchat_blacklist LIMIT 0",
+            "SELECT user_id,blocked_user_id,reason,created_at FROM privchat_blacklist LIMIT 0",
             "SELECT key,value FROM privchat_platform_settings LIMIT 0",
             "SELECT user_id,bot_user_id,status FROM privchat_bot_follow LIMIT 0",
             "SELECT user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version FROM privchat_friendships LIMIT 0",
@@ -438,6 +438,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("standalone channel writes disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::Preference(channel, user, op)).await?
+            }
+            Query::RelationshipRead(data, regional) => {
+                let pool = if regional { &self.planner } else { &self.channels };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
+                crate::relationship::read::serve(pool, data).await?
             }
             Query::PairPolicy(a, b, regional) => {
                 let pool = if regional { &self.planner } else { &self.channels };

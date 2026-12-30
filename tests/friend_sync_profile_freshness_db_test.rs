@@ -387,6 +387,21 @@ async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
         assert_eq!(forward.removed, reverse.removed);
         assert_eq!(forward.incoming, reverse.outgoing);
         assert_eq!(forward.outgoing, reverse.incoming);
+        use privchat_logic::relationship::read::{load as list, Read, Rows};
+        let Rows::Friends(ids) = list(&pool, actor, Read::Friends).await? else { unreachable!() };
+        assert_eq!(ids.contains(&peer), forward.friends);
+        let Rows::Friendship(row) = list(&pool, actor, Read::Friendship(peer)).await? else { unreachable!() };
+        assert_eq!(row.is_some_and(|r| r.2 == 1), forward.friends);
+        let Rows::Requests(sent) = list(&pool, actor, Read::Sent).await? else { unreachable!() };
+        let Rows::Requests(pending) = list(&pool, peer, Read::Pending).await? else { unreachable!() };
+        assert_eq!(sent, pending);
+        assert_eq!(!sent.is_empty(), reverse.pending_in);
+        let Rows::Blocks(entries) = list(&pool, actor, Read::Blocks).await? else { unreachable!() };
+        let Rows::Blocks(entry) = list(&pool, actor, Read::Block(peer)).await? else { unreachable!() };
+        let Rows::Count(count) = list(&pool, actor, Read::Count).await? else { unreachable!() };
+        assert_eq!(entries, entry);
+        assert_eq!(entries.len(), count as usize);
+        assert_eq!(!entries.is_empty(), forward.outgoing);
         match action {
             Apply { .. } => assert!(!forward.pending_in && reverse.pending_in),
             Reject | Recall => assert!(!forward.pending_in && !reverse.pending_in),

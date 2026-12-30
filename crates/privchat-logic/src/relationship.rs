@@ -3,6 +3,7 @@
 mod assistant;
 pub mod command;
 pub mod policy;
+pub mod read;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};

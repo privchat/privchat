@@ -35,13 +35,17 @@
 
 内部操作 41 查询双人关系。请求按调用者、对端顺序携带两个正整数用户 ID 和部署模式。Logic 校验 Msg 租约，单 Msg 使用渠道写入连接，区域 Raft 使用规划连接。单条 PostgreSQL 查询同时读取主动拉黑、被拉黑、好友、删除记录和对端待处理申请。响应依次回显两个大端 64 位 ID，最后一个字节的低五位按上述顺序表示结果，高三位必须为零。Msg 拒绝方向不符、长度异常和租约已变化的响应。私聊发送先检查对端拉黑，再检查本人拉黑，然后判断助理、好友、删除记录和陌生人隐私限制。查询失败返回策略不可用，禁止降级到本地查询。此操作合并关系判定，不覆盖用户类型或隐私配置查询。
 
+内部操作 42 读取好友 ID、单条好友关系、收到或发出的待处理申请、黑名单列表、单条拉黑记录和黑名单数量。单 Msg 与区域 Raft 沿用操作 41 的连接选择。升级前给单 Msg 的 Logic 角色补齐黑名单创建时间的读取权限。按时间倒序返回的列表用对端 ID 升序打破平局。Msg 校验查询回显、用户范围、读租约和结果类型，失败不回退到本地 SQL。
+
+旧接口仍返回完整列表。内部每个响应最多携带 960 KiB 的结果数据，超过时 Logic 每次重新查询和序列化列表，携带完整长度和 SHA-256 摘要，按字节偏移返回对应片段。Msg 在最后一片验证完整内容，拒绝跨版本拼接、错序和截断。此路径不跨请求持有数据库连接，代价是超大列表会重复查询并占用与完整结果成比例的内存。增量同步继续使用已有的实体分页接口。
+
 ```sql
 GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
 GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
 GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
 GRANT INSERT(user_id,friend_id,status,source,source_id,request_message,created_at,updated_at), UPDATE(status,source,source_id,request_message,updated_at,alias) ON privchat_friendships TO channel_writer;
 GRANT INSERT(user_id,blocked_user_id,reason,created_at), UPDATE(reason), DELETE ON privchat_blacklist TO channel_writer;
-GRANT SELECT(user_id,blocked_user_id,reason) ON privchat_blacklist TO channel_writer;
+GRANT SELECT(user_id,blocked_user_id,reason,created_at) ON privchat_blacklist TO channel_writer;
 GRANT SELECT(user_id,bot_user_id,status) ON privchat_bot_follow TO channel_writer;
 GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
 GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;

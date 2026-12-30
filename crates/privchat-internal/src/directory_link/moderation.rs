@@ -52,6 +52,7 @@ pub enum Query<'a> {
     LoginHistory(&'a [u8]),
     LoginClaim,
     SystemSender(&'a [u8]),
+    RelationshipRead(&'a [u8], bool),
     PairPolicy(i64, i64, bool),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
@@ -140,6 +141,11 @@ impl<'a> Query<'a> {
                     b.put_i64(v);
                 }
                 b.put_u8(q.limit);
+            }
+            Self::RelationshipRead(data, regional) => {
+                b.put_u8(42);
+                b.put_u8(regional as u8);
+                b.put_slice(data);
             }
             Self::PairPolicy(a, peer, regional) => {
                 b.put_u8(41);
@@ -346,6 +352,11 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 42 {
+            let mode = r.byte()?;
+            ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
+            return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
         if matches!(kind, 39 | 40) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
             return Ok((token, Self::Relationship(r.0, kind == 39)));
@@ -775,6 +786,9 @@ impl Remote<'_> {
             .moderation_call(Query::Detail(q), self.trace)
             .await
     }
+    pub async fn relationship_read(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::RelationshipRead(data, regional), self.trace).await
+    }
     pub async fn pair_policy(&self, a: i64, b: i64, regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::PairPolicy(a, b, regional), self.trace).await
     }
@@ -1161,6 +1175,10 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::Relationship(&[], plan).encode(t).is_err());
     }
     for regional in [true, false] {
+        let key = [0; 20];
+        let wire = Query::RelationshipRead(&key, regional).encode(t)?;
+        assert!(matches!(Query::decode(&wire)?.1, Query::RelationshipRead(k, mode) if k == key && mode == regional));
+        assert!(Query::RelationshipRead(&key[..19], regional).encode(t).is_err());
         let wire = Query::PairPolicy(1, 2, regional).encode(t)?;
         assert!(matches!(Query::decode(&wire)?.1, Query::PairPolicy(1, 2, mode) if mode == regional));
         let mut bad = wire.to_vec();

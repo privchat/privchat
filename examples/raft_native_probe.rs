@@ -174,6 +174,15 @@ async fn main() -> Result<()> {
             let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
             let reply: RpcResponse = decode_message(&raw)?;
             ensure!(reply.code != 0 && reply.code != 10100, "policy bypassed revoked Logic read");
+            for route in [routes::friend::PENDING, routes::blacklist::LIST] {
+                let rpc = RpcRequest {
+                    route: route.into(),
+                    body: serde_json::to_vec(&serde_json::json!({"user_id":account.user_id}))?,
+                };
+                let raw = request(MessageType::RpcRequest, encode_message(&rpc)?).await?;
+                let reply: RpcResponse = decode_message(&raw)?;
+                ensure!(reply.code != 0 && reply.code != 10100, "{route} bypassed revoked Logic read");
+            }
             let rpc = RpcRequest {
                 route: routes::blacklist::ADD.into(),
                 body: serde_json::to_vec(&serde_json::json!({"user_id":account.user_id,"blocked_user_id":target_user_id}))?,
@@ -328,6 +337,9 @@ async fn main() -> Result<()> {
                 since = next;
             }
         }
+        let pending = call(routes::friend::PENDING, serde_json::json!({})).await?;
+        ensure!(pending["requests"].as_array().is_some_and(|rows| pending["total"] == rows.len()),
+            "invalid pending request list");
         for route in [routes::blacklist::ADD, routes::blacklist::REMOVE] {
             ensure!(
                 call(route, serde_json::json!({"user_id":account.user_id,"blocked_user_id":target_user_id})).await? == true,
@@ -338,6 +350,11 @@ async fn main() -> Result<()> {
                 serde_json::json!({"user_id":account.user_id,"target_user_id":target_user_id}),
             ).await?;
             ensure!(checked["blocked"] == (route == routes::blacklist::ADD), "stale block policy");
+            let list = call(routes::blacklist::LIST, serde_json::json!({"user_id":account.user_id})).await?;
+            let rows = list["users"].as_array().ok_or_else(|| anyhow::anyhow!("missing block list"))?;
+            ensure!(rows.iter().all(|row| row["user_id"] == account.user_id)
+                && rows.iter().filter(|row| row["blocked_user_id"] == target_user_id).count()
+                    == usize::from(route == routes::blacklist::ADD), "wrong blacklist scope or stale rows");
         }
         println!("preferences {} {}", account.user_id, channel);
         return Ok(());

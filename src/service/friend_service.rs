@@ -74,6 +74,7 @@ fn source_to_strings(source: &Option<FriendRequestSource>) -> (Option<String>, O
     }
 }
 
+use privchat_logic::relationship::read::{Read, Rows};
 use privchat_logic::relationship::command::{Action, Outcome};
 
 /// 好友服务
@@ -199,21 +200,10 @@ impl FriendService {
     pub async fn get_friends(&self, user_id: u64) -> Result<Vec<u64>> {
         info!("📋 获取用户 {} 的好友列表", user_id);
 
-        let rows = sqlx::query_as::<_, (i64,)>(
-            r#"
-            SELECT friend_id
-            FROM privchat_friendships
-            WHERE user_id = $1
-              AND status = 1
-            ORDER BY updated_at DESC
-            "#,
-        )
-        .bind(user_id as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to query friends: {}", e)))?;
-
-        Ok(rows.into_iter().map(|(id,)| id as u64).collect())
+        let Rows::Friends(rows) = self.writer.read(&self.pool, user_id, Read::Friends).await? else {
+            return Err(ServerError::Database("invalid friend list".into()));
+        };
+        Ok(rows.into_iter().map(|id| id as u64).collect())
     }
 
     /// 删除好友
@@ -244,34 +234,10 @@ impl FriendService {
 
     /// 获取与某用户的好友关系（用于列表返回 source_type/source_id）
     pub async fn get_friendship(&self, user_id: u64, friend_id: u64) -> Option<Friendship> {
-        let row = sqlx::query_as::<
-            _,
-            (
-                i64,
-                i64,
-                i16,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                i64,
-                i64,
-            ),
-        >(
-            r#"
-            SELECT user_id, friend_id, status, source, source_id, alias, created_at, updated_at
-            FROM privchat_friendships
-            WHERE user_id = $1
-              AND friend_id = $2
-            LIMIT 1
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(friend_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .ok()
-        .flatten()?;
-
+        let Rows::Friendship(Some(row)) = self.writer
+            .read(&self.pool, user_id, Read::Friendship(friend_id as i64)).await.ok()? else {
+            return None;
+        };
         Some(Friendship::from_db_row(
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7,
         ))
@@ -290,83 +256,17 @@ impl FriendService {
 
     /// 获取待处理的好友申请列表（接收到的）
     pub async fn get_pending_requests(&self, user_id: u64) -> Result<Vec<FriendRequest>> {
-        info!("📋 获取用户 {} 的待处理好友申请列表", user_id);
-
-        let rows = sqlx::query_as::<
-            _,
-            (
-                i64,
-                i64,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                i64,
-                i64,
-            ),
-        >(
-            r#"
-            SELECT user_id, friend_id, request_message, source, source_id, created_at, updated_at
-            FROM privchat_friendships
-            WHERE friend_id = $1
-              AND status = 0
-            ORDER BY updated_at DESC
-            "#,
-        )
-        .bind(user_id as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to query pending requests: {}", e)))?;
-
-        Ok(rows
-            .into_iter()
-            .map(
-                |(from_uid, to_uid, msg, source, source_id, created_at, updated_at)| {
-                    FriendRequest {
-                        id: build_request_id(from_uid as u64, to_uid as u64, created_at),
-                        from_user_id: from_uid as u64,
-                        to_user_id: to_uid as u64,
-                        message: msg,
-                        status: FriendshipStatus::Pending,
-                        source: source_from_strings(source, source_id),
-                        created_at: chrono::DateTime::from_timestamp_millis(created_at)
-                            .unwrap_or_else(chrono::Utc::now),
-                        updated_at: chrono::DateTime::from_timestamp_millis(updated_at)
-                            .unwrap_or_else(chrono::Utc::now),
-                    }
-                },
-            )
-            .collect())
+        self.requests(user_id, Read::Pending).await
     }
 
-    /// 获取发送的好友申请列表（已发送但未处理）
     pub async fn get_sent_requests(&self, user_id: u64) -> Result<Vec<FriendRequest>> {
-        info!("📋 获取用户 {} 已发送的好友申请列表", user_id);
+        self.requests(user_id, Read::Sent).await
+    }
 
-        let rows = sqlx::query_as::<
-            _,
-            (
-                i64,
-                i64,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                i64,
-                i64,
-            ),
-        >(
-            r#"
-            SELECT user_id, friend_id, request_message, source, source_id, created_at, updated_at
-            FROM privchat_friendships
-            WHERE user_id = $1
-              AND status = 0
-            ORDER BY updated_at DESC
-            "#,
-        )
-        .bind(user_id as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("Failed to query sent requests: {}", e)))?;
-
+    async fn requests(&self, user_id: u64, query: Read) -> Result<Vec<FriendRequest>> {
+        let Rows::Requests(rows) = self.writer.read(&self.pool, user_id, query).await? else {
+            return Err(ServerError::Database("invalid friend requests".into()));
+        };
         Ok(rows
             .into_iter()
             .map(
