@@ -48,6 +48,30 @@ async fn trusted_ensure_is_concurrent_idempotent_owner_only_and_hydrates_real_di
             .unwrap(),
         None
     );
+    use privchat_logic::identity::system_sender::{lock_assistant, Pair, Reads};
+    let reads = Reads { pool: &pool, remote: None };
+    for (first, second) in [(71001,71002),(71002,71001)] {
+        assert_eq!(reads.pair(first, second).await.unwrap(),
+            Pair::Provisioned { owner: 71001, channel: a.0 as i64 });
+    }
+    assert_eq!(reads.pair(71003,71002).await.unwrap(), Pair::Denied);
+    assert_eq!(reads.pair(71003,71001).await.unwrap(), Pair::Ordinary);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(lock_assistant(&mut tx,71001,71002,a.0).await.unwrap());
+    let mut write = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='150ms'").execute(&mut *write).await.unwrap();
+    let disable = "UPDATE privchat_users SET status=1 WHERE user_id=71002";
+    let error = sqlx::query(disable).execute(&mut *write).await.unwrap_err();
+    assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("55P03"));
+    write.rollback().await.unwrap();
+    tx.rollback().await.unwrap();
+    sqlx::query(disable).execute(pool.as_ref()).await.unwrap();
+    assert_eq!(reads.pair(71001,71002).await.unwrap(), Pair::Denied);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(!lock_assistant(&mut tx,71001,71002,a.0).await.unwrap());
+    tx.rollback().await.unwrap();
+    sqlx::query("UPDATE privchat_users SET status=0 WHERE user_id=71002")
+        .execute(pool.as_ref()).await.unwrap();
     let service =
         ChannelService::new_with_repository(Arc::new(PgChannelRepository::new(pool.clone())));
     let (id, created) = service

@@ -845,6 +845,8 @@ Raft 模式下 sync/submit 在频道锁内为新消息分配连续 PTS，回执�
 
 管理接口 `GET /api/service/direct-channels/lookup?user_a=…&user_b=…` 先校验 `X-Service-Key` 和两个不同的正整数用户 ID，再等待 Raft 投影屏障。启用 `PRIVCHAT_REMOTE_MODERATION=plan` 后，Msg 按用户 ID 升序通过 msgtrans 操作 30 查询 Logic。先升级全部 Logic，再升级 Msg。`PRIVCHAT_MODERATION_PLAN_DATABASE_URL` 对应的主库角色需要读取 `privchat_channels`。返回值必须匹配请求中的用户对。查无频道返回 404，不分配频道 ID 或同步版本。远端失败时返回错误，禁止回退到 Msg 查库。未启用远程规划时调用内嵌 Logic。HTTP 响应保留原始参数顺序。
 
+启用远程规划时，私聊入口通过操作 31 查询双方是否涉及私人助理。Logic 需要读取用户类型和状态、频道来源及来源 ID。只有已配置的有效归属关系才返回助理私聊。助理发送时，在提议前用共享行锁复核频道和双方账号，遇到冲突立即失败。锁覆盖本地提交或 Raft 提议过程，不跨越异步投影窗口。
+
 管理端按频道发送系统消息或卡片时，同样先等待投影屏障。操作 32 由 Logic 在同一条 SQL 中读取频道和有效成员，规划角色需要读取 `privchat_channels` 和 `privchat_group_members`。响应包含请求的频道 ID、投递类型和按升序排列的用户 ID，私聊双方相同只投递一次。成员超过 8192 或远程读取失败时停止本次发送。先升级全部 Logic，再升级 Msg。该查询提供读取时的成员快照，不锁定发送提交前的成员变更。
 
 启用 `PRIVCHAT_REMOTE_MODERATION=plan` 时，注册后的 Msg 在原有审计锁和读屏障内，通过 msgtrans 请求 Logic 预检登录记录及通知回执。先升级全部 Logic，再升级 Msg。回退时顺序相反。Logic 的 `PRIVCHAT_MODERATION_PLAN_DATABASE_URL` 必须连接主库。该角色需要 `privchat_login_logs` 的 SELECT、INSERT，三个通知列 `notification_sent`、`notification_method`、`notification_sent_at` 的 UPDATE，以及 `privchat_login_logs_log_id_seq` 的 USAGE。启动时验证这些权限。普通审核只读角色无需新增权限。

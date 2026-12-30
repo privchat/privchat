@@ -225,8 +225,8 @@ impl ModerationService {
         ensure!(self.planner.is_none(), "planner already handles administrative reads");
         let pool = primary::connect(url, primary::Access::Read, 4).await?;
         for sql in [
-            "SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0",
-            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id FROM privchat_channels LIMIT 0",
+            "SELECT user_id,username,display_name,avatar_url,user_type,status FROM privchat_users LIMIT 0",
+            "SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id FROM privchat_channels LIMIT 0",
             "SELECT group_id,user_id,left_at FROM privchat_group_members LIMIT 0",
         ] {
             sqlx::query(sql).execute(&pool).await?;

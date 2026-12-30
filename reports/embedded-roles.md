@@ -1299,6 +1299,14 @@ The planner only serves matching channel versions. Missing or mismatched
 responses return a retryable error before Raft admission. Msg never retries
 the allocation on its own pool in plan mode.
 
+Position requests use separate per-seed connections. With multiple Logic
+seeds a failed transport can switch once under the same grant, channel lock
+and membership version. The first attempt gets 60% of the remaining 500 ms
+budget. A returned refusal or malformed reply ends the request. If both
+servers allocate, only the accepted response supplies an event ID to Raft.
+Diagnostics count timeout, deadline, transport and refused responses under
+`msg_position_failure` without logging the request.
+
 Msg retains the channel lock, validates any pending Raft prefix and calculates
 the final PTS. A discarded allocation can leave a gap in the event ID sequence.
 The planner never advances channel PTS. Device, recipient and attachment locks

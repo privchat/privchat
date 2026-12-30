@@ -281,7 +281,7 @@ impl MessageService {
         &self,
         req: ServerSendMessageRequest,
     ) -> anyhow::Result<ServerSendMessageResult> {
-        self.send_server_message(req, false).await
+        self.send_server_message(req, false, None).await
     }
 
     pub(crate) async fn send_system_as_admin(
@@ -289,38 +289,55 @@ impl MessageService {
         req: ServerSendMessageRequest,
     ) -> anyhow::Result<ServerSendMessageResult> {
         let require_role = req.sender_id != crate::config::SYSTEM_USER_ID;
-        self.send_server_message(req, require_role).await
+        self.send_server_message(req, require_role, None).await
+    }
+
+    pub(crate) async fn send_as_admin(
+        &self,
+        req: ServerSendMessageRequest,
+        delegated: Option<u64>,
+    ) -> anyhow::Result<ServerSendMessageResult> {
+        self.send_server_message(req, false, delegated).await
     }
 
     async fn send_server_message(
         &self,
         req: ServerSendMessageRequest,
         require_role: bool,
+        delegated: Option<u64>,
     ) -> anyhow::Result<ServerSendMessageResult> {
         let sender_type = if require_role {
             // The admin handler checked the role. Recheck under the write lock below.
             None
         } else {
-            privchat_logic::identity::system_sender::Reads {
-                pool: self.channel_service.pool(),
-                remote: None,
-            }.check(i64::try_from(req.sender_id)?).await?
+            self.channel_service.sender_reads().check(i64::try_from(req.sender_id)?).await?
         };
+        let mut assistant_owner = None;
+        if delegated.is_some() && sender_type != Some(3) {
+            return Err(ServerError::Validation("invalid delegated notice".into()).into());
+        }
         if sender_type == Some(3) {
             let owner = req.recipient_user_ids.iter().copied().find(|id| *id != req.sender_id)
                 .ok_or_else(|| ServerError::Authorization("assistant reply requires owner recipient".into()))?;
-            if req.channel_type != 1 || crate::service::assistant_direct::owner_channel(
-                self.channel_service.pool(), owner, req.sender_id).await? != Some(req.channel_id)
+            let pair = self.channel_service.sender_reads().pair(owner, req.sender_id).await?;
+            let expected = privchat_logic::identity::system_sender::Pair::Provisioned {
+                owner: i64::try_from(owner)?,
+                channel: i64::try_from(req.channel_id)?,
+            };
+            if req.channel_type != 1 || pair != expected || delegated.is_some_and(|id| id != owner)
                 || req.recipient_user_ids.iter().any(|id| *id != owner && *id != req.sender_id) {
                 return Err(ServerError::Authorization("assistant reply requires provisioned owner Direct".into()).into());
             }
+            assistant_owner = Some(owner);
             if !req.dedup_key.as_deref().is_some_and(|key| !key.trim().is_empty()) {
                 return Err(ServerError::Validation("assistant reply requires dedup_key".into()).into());
             }
         }
         let (request, commit_content) = Self::prepare_server_message(&req)?;
-        let tx_result = if require_role {
-            self.message_repository.commit_admin_message(request).await
+        let tx_result = if require_role || assistant_owner.is_some() {
+            use crate::regional::SenderGuard;
+            let guard = assistant_owner.map_or(SenderGuard::System, SenderGuard::Assistant);
+            self.message_repository.commit_admin_message(request, guard).await
         } else {
             self.message_repository.create_message_and_commit_atomic(request).await
         }

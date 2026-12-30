@@ -115,7 +115,7 @@ class CapacityOutcomes(unittest.TestCase):
             (root/"backup.log").write_text("logic_read_failure snapshot grant refused\n"
                 "logic_read_failure snapshot grant timeout secret\n")
             (root/"raft-1.log").write_text("msg_snapshot_failure timeout\n"
-                "msg_heads_failure deadline\nmsg_heads_failure timeout secret\n"
+                "msg_position_failure timeout\nmsg_position_failure refused private\nmsg_heads_failure deadline\nmsg_heads_failure timeout secret\n"
                 "msg_difference_failure heads\nmsg_difference_failure secret\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -125,6 +125,7 @@ class CapacityOutcomes(unittest.TestCase):
                 "soak backup Logic failures {'snapshot grant refused': 1}",
                 "soak Msg snapshot failures {'timeout': 1}",
                 "soak Msg heads failures {'deadline': 1}",
+                "soak Msg position failures {'timeout': 1}",
                 "soak Msg difference failures {'heads': 1}",
             ])
 

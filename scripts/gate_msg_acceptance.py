@@ -148,11 +148,11 @@ def report_lookup_failures(directory, scenario="burst"):
         failures = logic_failures(directory/name)
         if failures:
             print(scenario, label, "failures", failures, flush=True)
-    counters = {name: Counter() for name in ("snapshot", "heads", "difference")}
+    counters = {name: Counter() for name in ("snapshot", "heads", "position", "difference")}
     for path in directory.glob("raft-*.log"):
         data = failure_tail(path)
         for kind, reason in re.findall(
-                rb"(?m)^msg_(snapshot|heads)_failure (deadline|timeout|transport|refused)\n", data):
+                rb"(?m)^msg_(snapshot|heads|position)_failure (deadline|timeout|transport|refused)\n", data):
             counters[kind.decode("ascii")][reason.decode("ascii")] += 1
         stages = re.findall(rb"(?m)^msg_difference_failure (subject|heads|embedded|tail|batch)\n", data)
         counters["difference"].update(stage.decode("ascii") for stage in stages)
@@ -476,6 +476,27 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False):
         until(lambda: sql(f"""SELECT count(*) FROM privchat_messages WHERE
             message_id={int(result['message_id'])} AND sender_id={bot} AND channel_id={channel}""") == "1")
         print("remote system sender demotion fenced", flush=True)
+        if revoke:
+            assistant = peer + 1
+            sql(f"""INSERT INTO privchat_users(user_id,username,user_type,qr_key)
+                    VALUES({assistant},'sender_assistant',3,'sender_asst_qr')""")
+            ensure = admin_reader(db, admin, "direct-channels/ensure")
+            direct = ensure("", payload=dict(owner_user_id=peer, assistant_uid=assistant))
+            delegated = admin_reader(db, admin, "messages/send")
+            payload = dict(sender_id=assistant, channel_id=int(direct["channel_id"]),
+                           content="delegated-notice-fixture",
+                           dedup_key=f"service-notice:1:{peer}:workspace:fixture")
+            sql("REVOKE SELECT(create_source_id) ON privchat_channels FROM admin_reader")
+            try:
+                delegated("", 500, payload=payload)
+            finally:
+                sql("GRANT SELECT(create_source_id) ON privchat_channels TO admin_reader")
+            count = f"SELECT count(*) FROM privchat_message_dedup WHERE dedup_key='{payload['dedup_key']}'"
+            assert sql(count) == "0"
+            first = delegated("", payload=payload)
+            retry = delegated("", payload=payload)
+            assert first["message_id"] == retry["message_id"] and sql(count) == "1"
+            print("PASS delegated assistant send uses Logic and deduplicates after recovery", flush=True)
     assert sql(f"SELECT count(*) FROM privchat_messages WHERE content::text LIKE '%{marker}%'") == "0"
 
 

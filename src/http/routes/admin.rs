@@ -2481,14 +2481,7 @@ async fn send_message(
     let delegated = if let Some(key) = request.dedup_key.as_deref().filter(|s| s.starts_with("service-notice:")) {
         let owner = recipients.iter().copied().find(|id| *id != request.sender_id)
             .ok_or_else(|| ServerError::Validation("missing direct recipient".into()))?;
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM privchat_channels c JOIN privchat_users u ON u.user_id=$2
-             WHERE c.channel_id=$1 AND c.channel_type=0 AND u.user_type=3 AND
-             ((c.direct_user1_id=$2 AND c.direct_user2_id=$3) OR (c.direct_user2_id=$2 AND c.direct_user1_id=$3)))")
-            .bind(request.channel_id as i64).bind(request.sender_id as i64).bind(owner as i64)
-            .fetch_one(state.channel_service.pool()).await
-            .map_err(|e| ServerError::Database(e.to_string()))?;
-        if !valid || recipients.len() != 2 || !recipients.contains(&request.sender_id)
+        if channel_type != 1 || recipients.len() != 2 || !recipients.contains(&request.sender_id)
             || !key.starts_with(&format!("service-notice:{}:{owner}:workspace:", crate::config::SYSTEM_USER_ID)) {
             return Err(ServerError::Validation("invalid delegated notice".into()));
         }
@@ -2497,7 +2490,7 @@ async fn send_message(
 
     let result = state
         .message_service
-        .send_message(crate::service::ServerSendMessageRequest {
+        .send_as_admin(crate::service::ServerSendMessageRequest {
             channel_id: request.channel_id,
             sender_id: request.sender_id,
             content: request.content.clone(),
@@ -2507,7 +2500,7 @@ async fn send_message(
             recipient_user_ids: recipients,
             dedup_key: request.dedup_key.clone(),
             attachment_refs_override: None,
-        })
+        }, delegated)
         .await
         .map_err(|e| {
             warn!(
@@ -3082,15 +3075,7 @@ fn admin_read_view(state: &AdminServerState) -> Option<&privchat_internal::direc
 
 async fn sender_reads(state: &AdminServerState) -> Result<privchat_logic::identity::system_sender::Reads<'_>> {
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
-    Ok(privchat_logic::identity::system_sender::Reads {
-        pool: state.channel_service.pool(),
-        remote: admin_read_view(state).map(|view| {
-            privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            }
-        }),
-    })
+    Ok(state.channel_service.sender_reads())
 }
 
 /// 列出 user_type ∈ {System, Bot} 的所有用户，作为 admin 系统消息可用 sender 列表。

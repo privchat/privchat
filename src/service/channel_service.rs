@@ -199,6 +199,18 @@ impl ChannelService {
         panic!("new_default() 已废弃，请使用 new_with_repository()")
     }
 
+    pub(crate) fn sender_reads(&self) -> privchat_logic::identity::system_sender::Reads<'_> {
+        privchat_logic::identity::system_sender::Reads {
+            pool: self.pool(),
+            remote: self.admin_reads.get().or_else(|| self.moderation.get()).map(|view| {
+                privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                }
+            }),
+        }
+    }
+
     /// 获取数据库连接池（用于事务操作）
     pub fn pool(&self) -> &sqlx::PgPool {
         self.channel_repository.pool()

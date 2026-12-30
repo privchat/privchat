@@ -396,6 +396,12 @@ pub(crate) async fn authorize_proposal<'db>(
     Ok((tx, ty, version, recipients))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SenderGuard {
+    System,
+    Assistant(u64),
+}
+
 impl PgMessageRepository {
     // Caller holds ORDER through the apply receipt. No business INSERT/UPDATE
     // on the proposal path. Sequence allocation may leave unused event IDs.
@@ -413,21 +419,22 @@ impl PgMessageRepository {
         fence: Option<DeviceFence<'_>>,
         still_waiting: impl Fn() -> bool + Send,
     ) -> crate::error::Result<DeviceCommit> {
-        self.propose_checked(r, fence, still_waiting, false).await
+        self.propose_checked(r, fence, still_waiting, None).await
     }
 
     pub(crate) async fn commit_admin_message(
         &self,
         r: AtomicMessageCommitRequest,
+        guard: SenderGuard,
     ) -> crate::error::Result<AtomicMessageCommitResult> {
         if enabled() {
-            return match self.propose_checked(r, None, || true, true).await? {
+            return match self.propose_checked(r, None, || true, Some(guard)).await? {
                 DeviceCommit::Full(result) => Ok(result),
                 DeviceCommit::Replay(_) => Err(failure("unexpected admin device receipt")),
             };
         }
         let mut tx = self.pool().begin().await.map_err(failure)?;
-        Self::lock_admin_sender(&mut tx, r.message.sender_id).await?;
+        Self::lock_admin_sender(&mut tx, r.message.sender_id, r.message.channel_id, guard).await?;
         let result = self.create_message_in_transaction(&mut tx, r).await?;
         tx.commit().await.map_err(failure)?;
         Ok(result)
@@ -436,9 +443,18 @@ impl PgMessageRepository {
     async fn lock_admin_sender(
         tx: &mut Transaction<'_, Postgres>,
         sender: u64,
+        channel: u64,
+        guard: SenderGuard,
     ) -> crate::error::Result<()> {
-        if !privchat_logic::identity::system_sender::lock_authorized(tx, sender).await.map_err(failure)? {
-            return Err(crate::error::ServerError::Authorization("system sender role changed".into()));
+        use privchat_logic::identity::system_sender;
+        let allowed = match guard {
+            SenderGuard::System => system_sender::lock_authorized(tx, sender).await,
+            SenderGuard::Assistant(owner) => {
+                system_sender::lock_assistant(tx, owner, sender, channel).await
+            }
+        }.map_err(failure)?;
+        if !allowed {
+            return Err(crate::error::ServerError::Authorization("sender authorization changed".into()));
         }
         Ok(())
     }
@@ -448,7 +464,7 @@ impl PgMessageRepository {
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
         still_waiting: impl Fn() -> bool + Send,
-        require_admin_sender: bool,
+        sender_guard: Option<SenderGuard>,
     ) -> crate::error::Result<DeviceCommit> {
         mark(Stage::Registry);
         // A handle is shared across channels and Raft groups. Keep the
@@ -525,8 +541,8 @@ impl PgMessageRepository {
                 })
         }).map(|f| DeviceFence { device: f.device, version: f.version });
         let mut tx = self.pool().begin().await.map_err(failure)?;
-        if require_admin_sender {
-            Self::lock_admin_sender(&mut tx, r.message.sender_id).await?;
+        if let Some(guard) = sender_guard {
+            Self::lock_admin_sender(&mut tx, r.message.sender_id, r.message.channel_id, guard).await?;
         }
         let (tx,image,result) = self.prepare_message(tx,r,fence,0,checked.prefix).await?;
         // The channel worker outlives its callers. Only cancel before

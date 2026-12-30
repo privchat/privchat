@@ -623,9 +623,9 @@ with ExitStack() as stack:
                 print("PASS prepared login clock advanced across transactions", flush=True)
                 sql("""CREATE ROLE admin_reader LOGIN;
                        ALTER ROLE admin_reader SET log_statement='all';
-                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type)
+                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status)
                          ON privchat_users TO admin_reader;
-                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id)
+                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id)
                          ON privchat_channels TO admin_reader;
                        GRANT SELECT(group_id,user_id,left_at) ON privchat_group_members TO admin_reader""")
                 logic_env["PRIVCHAT_ADMIN_READ_DATABASE_URL"] = (

@@ -834,8 +834,9 @@ where
 {
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
+    let position = matches!(query, Query::Position(..));
     let mut retry = seeds > 1
-        && (snapshot || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
+        && (snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
         ensure!(current(), "Msg lease changed");
         let now = tokio::time::Instant::now();
@@ -843,7 +844,8 @@ where
         // Reserve 40% of the remaining RPC budget for one fresh transport.
         // Even a silent TLS peer must leave time to reach the next seed.
         // Msg drops its first wait before retrying. Logic can still be
-        // finishing the read, so this path must not allocate or mutate.
+        // finishing the read. Position may burn an unused event sequence ID,
+        // but only the accepted reply enters Raft. Neither call advances PTS.
         let attempt = if retry {
             now + (deadline - now) * 3 / 5
         } else {
@@ -851,16 +853,23 @@ where
         };
         let result = exchange(attempt).await;
         ensure!(current(), "Msg lease changed");
-        if (snapshot || matches!(query, Query::Heads(..)))
+        if (snapshot || position || matches!(query, Query::Heads(..)))
             && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
                 || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some())
         {
-            let label = if snapshot { "msg_snapshot_failure" } else { "msg_heads_failure" };
+            let label = if snapshot {
+                "msg_snapshot_failure"
+            } else if position {
+                "msg_position_failure"
+            } else {
+                "msg_heads_failure"
+            };
             match &result {
                 _ if tokio::time::Instant::now() >= deadline => eprintln!("{label} deadline"),
                 Err(_) if tokio::time::Instant::now() >= attempt => eprintln!("{label} timeout"),
                 Err(_) => eprintln!("{label} transport"),
-                Ok(data) if data.first() != Some(&1) => eprintln!("{label} refused"),
+                Ok(data) if position && data.len() != 32 => eprintln!("{label} refused"),
+                Ok(data) if !position && data.first() != Some(&1) => eprintln!("{label} refused"),
                 _ => (),
             }
         }
@@ -877,6 +886,7 @@ struct ModerationLink {
     slot: LookupSlots,
     delivery_slot: LookupSlots,
     heads_slot: LookupSlots,
+    position_slot: LookupSlots,
     delivery: DeliveryBudget,
     permits: tokio::sync::Semaphore,
 }
@@ -886,6 +896,7 @@ impl View {
         self.moderation = Some(Arc::new(ModerationLink {
             slot: LookupSlots::new(tls.seeds.len()),
             heads_slot: LookupSlots::new(tls.seeds.len()),
+            position_slot: LookupSlots::new(tls.seeds.len()),
             delivery_slot: LookupSlots::new(tls.seeds.len()),
             tls,
             delivery: DeliveryBudget::new(),
@@ -924,6 +935,9 @@ impl View {
         };
         let connection = if delivery.is_some() {
             &link.delivery_slot
+        } else if matches!(&query, Query::Position(..)) {
+            // A snapshot timeout must not tear down an in-flight allocation.
+            &link.position_slot
         } else if matches!(&query, Query::Heads(..)) {
             // An unrelated plan timeout must not evict the connection used
             // for difference authorization while the membership guard is held.
@@ -1015,7 +1029,10 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         (&snapshot, 3, true, true, 1),
         (&snapshot, 2, false, false, 1),
         (&snapshot, 1, true, false, 1),
-        (&Query::Position(1, 2), 2, true, false, 1),
+        (&Query::Position(1, 2), 2, true, false, 2),
+        (&Query::Position(1, 2), 2, false, false, 1),
+        (&Query::Position(1, 2), 2, true, true, 1),
+        (&Query::Position(1, 2), 1, true, false, 1),
         (&Query::LoginPlan(&[1]), 2, true, false, 1),
     ] {
         let count = Cell::new(0);
@@ -1105,12 +1122,37 @@ async fn stalled_snapshot_leaves_time_for_another_seed_only_under_the_same_grant
         assert_eq!(result.is_ok(), valid);
     }
     let deadline = Instant::now() + Duration::from_secs(1);
-    for (query, seeds) in [(Query::Channel(1, None), 1), (Query::Position(1, 5), 2)] {
+    for (query, seeds) in [(Query::Channel(1, None), 1), (Query::LoginPlan(&[1]), 2)] {
         moderation_exchange(&query, seeds, deadline, || true, |until| {
             assert_eq!(until, deadline);
             std::future::ready(Ok(bytes::Bytes::new()))
         }).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_position_reply_discards_only_the_first_event_id() -> Result<()> {
+    use crate::directory_link::moderation::{position_reply, Query};
+    use tokio::time::{timeout_at, Instant};
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut allocated = 40;
+    let reply = moderation_exchange(
+        &Query::Position(9, 3), 2, deadline, || true, |until| {
+            allocated += 1;
+            let event = allocated;
+            async move {
+                if event == 41 {
+                    assert!(until < deadline);
+                    timeout_at(until, std::future::pending::<()>()).await?;
+                }
+                assert_eq!(until, deadline);
+                Ok(position_reply(9, 3, 7, event).into())
+            }
+        },
+    ).await?;
+    assert_eq!(allocated, 42);
+    assert_eq!(&reply[..], position_reply(9, 3, 7, 42));
     Ok(())
 }
 

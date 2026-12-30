@@ -200,7 +200,7 @@ impl<'a> Query<'a> {
                 b.extend_from_slice(data);
             }
             Self::SystemSender(data) => {
-                ensure!((2..=10).contains(&data.len()), "invalid sender request");
+                ensure!((2..=19).contains(&data.len()), "invalid sender request");
                 b.put_u8(31);
                 b.extend_from_slice(data);
             }
@@ -314,7 +314,7 @@ impl<'a> Query<'a> {
             return Ok((token, Self::CreateGroup(r.0)));
         }
         if kind == 31 {
-            ensure!((2..=10).contains(&r.0.len()), "invalid sender request");
+            ensure!((2..=19).contains(&r.0.len()), "invalid sender request");
             return Ok((token, Self::SystemSender(r.0)));
         }
         if kind == 29 {

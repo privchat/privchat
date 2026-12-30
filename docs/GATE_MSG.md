@@ -13,13 +13,15 @@
 已注册的单 Msg 可单独启用远程管理查询，无需启用 Raft 或远程登录审计。先升级所有 Logic，使用 `--reads` 启动并配置 `PRIVCHAT_MODERATION_DATABASE_URL`。另将 `PRIVCHAT_ADMIN_READ_DATABASE_URL` 指向同一 PostgreSQL 主库，使用专用只读角色。下例假设已创建 `admin_reader`，且该角色具有连接数据库和使用 public 模式的权限。
 
 ```sql
-GRANT SELECT(user_id, username, display_name, avatar_url, user_type)
+GRANT SELECT(user_id, username, display_name, avatar_url, user_type, status)
     ON public.privchat_users TO admin_reader;
-GRANT SELECT(channel_id, channel_type, direct_user1_id, direct_user2_id, group_id)
+GRANT SELECT(channel_id, channel_type, direct_user1_id, direct_user2_id, group_id, create_source, create_source_id)
     ON public.privchat_channels TO admin_reader;
 GRANT SELECT(group_id, user_id, left_at)
     ON public.privchat_group_members TO admin_reader;
 ```
+
+启用远程管理查询也会将私聊创建前的私人助理归属检查和服务端发送者类型查询交给 Logic。升级时先授权读取用户状态、频道来源和来源 ID，再更新 Logic，最后更新 Msg。Logic 在同一只读事务中识别助理和有效的归属频道。查询失败时禁止创建普通私聊或代发通知。Msg 提交助理消息时仍需在写事务内锁定双方账号和频道并复核归属。
 
 Logic 启动时检查主库和列权限。这个连接池最多使用 4 个连接，默认事务只读。不要同时配置区域规划连接 `PRIVCHAT_MODERATION_PLAN_DATABASE_URL`。Raft 部署沿用[区域规划配置](REGIONAL_RAFT.md)。
 

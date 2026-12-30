@@ -43,35 +43,18 @@ pub async fn handle(
     if request.source.as_deref() == Some(crate::service::assistant_direct::SOURCE) {
         return Err(RpcError::validation("reserved Direct source"));
     }
-    let types: Vec<i16> =
-        sqlx::query_scalar("SELECT user_type FROM privchat_users WHERE user_id IN ($1,$2)")
-            .bind(user_id as i64)
-            .bind(target_user_id as i64)
-            .fetch_all(services.channel_service.pool())
-            .await
-            .map_err(|e| RpcError::internal(e.to_string()))?;
-    if types.contains(&3) {
-        let mut channel_id = crate::service::assistant_direct::owner_channel(
-            services.channel_service.pool(),
-            user_id,
-            target_user_id,
-        )
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
-        if channel_id.is_none() {
-            channel_id = crate::service::assistant_direct::owner_channel(
-                services.channel_service.pool(),
-                target_user_id,
-                user_id,
-            )
-            .await
-            .map_err(|e| RpcError::internal(e.to_string()))?;
+    use privchat_logic::identity::system_sender::Pair;
+    crate::regional::barrier().await.map_err(|e| RpcError::internal(e.to_string()))?;
+    match services.channel_service.sender_reads().pair(user_id, target_user_id).await
+        .map_err(|_| RpcError::internal("Direct ownership lookup unavailable".to_string()))? {
+        Pair::Denied => return Err(RpcError::not_found("User not found")),
+        Pair::Provisioned { channel, .. } => {
+            return Ok(json!(GetOrCreateDirectChannelResponse {
+                channel_id: channel as u64,
+                created: false
+            }));
         }
-        let channel_id = channel_id.ok_or_else(|| RpcError::not_found("User not found"))?;
-        return Ok(json!(GetOrCreateDirectChannelResponse {
-            channel_id,
-            created: false
-        }));
+        Pair::Ordinary => {}
     }
     // Unprovisioned type3 targets remain unreachable to ordinary clients.
     crate::rpc::helpers::ensure_reachable_user(target_user_id, &services, || {

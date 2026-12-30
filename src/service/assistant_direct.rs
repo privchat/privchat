@@ -26,26 +26,7 @@ pub async fn guard_relationship_removal(
     Ok(())
 }
 
-pub async fn owner_channel(
-    pool: &PgPool,
-    owner: u64,
-    assistant: u64,
-) -> Result<Option<u64>, sqlx::Error> {
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT c.channel_id FROM privchat_channels c
-         JOIN privchat_users o ON o.user_id=$1 AND o.user_type=0 AND o.status=0
-         JOIN privchat_users a ON a.user_id=$2 AND a.user_type=3 AND a.status=0
-         WHERE c.channel_type=0 AND c.create_source=$3 AND c.create_source_id=($1::bigint)::text
-         AND ((c.direct_user1_id=$1 AND c.direct_user2_id=$2) OR
-              (c.direct_user1_id=$2 AND c.direct_user2_id=$1))",
-    )
-    .bind(owner as i64)
-    .bind(assistant as i64)
-    .bind(SOURCE)
-    .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|r| r.0 as u64))
-}
+pub use privchat_logic::identity::system_sender::owner_channel;
 
 pub async fn authorized_pair(
     pool: &PgPool,
