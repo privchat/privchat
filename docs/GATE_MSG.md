@@ -2,6 +2,12 @@
 
 保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。单区可选 [Msg Raft 实验模式](REGIONAL_RAFT.md)，由一个 Leader 对外服务。未配置时沿用单 Msg。跨区复制尚未实现。
 
+## 独立 Logic 和 File
+
+仅启动 Gate 和 Msg 时保留内嵌处理路径。四服务构建后还需按[注册与独立服务配置](../reports/embedded-roles.md)配置服务身份、监听地址和调用方。独立 File 使用 `privchat-file --proxy --config-file file.json`，多节点各自注册，保留已有上传会话的归属。
+
+单 Msg 仍在本地处理投影和审核。只有已注册的 Raft Msg 可以配置 `PRIVCHAT_PROJECTION_SEEDS` 启用远程投影，或设置 `PRIVCHAT_REMOTE_MODERATION=1` 或 `plan` 启用远程审核。即使两项均启用，Msg 仍需要 PostgreSQL 连接和写入者锁。请保留 Msg 的数据库配置。
+
 ## 构建
 
 从同级目录检出 privchat、privchat-protocol 和 msgtrans。必须使用包含 ConnectionInfo 来源信息、before_tls 和 on_upgrade 的配套 msgtrans 代码。Cargo.toml 使用相邻源码路径。业务协议依赖 flatc 25.12.19。Raft 直接编译仓库内的 Rust 类型。以下命令在 privchat 目录执行。

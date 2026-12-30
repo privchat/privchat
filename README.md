@@ -67,15 +67,20 @@ is in the code now and can be checked by reading it.*
 **Cost-effective target deployment** uses multiple Gates, one Msg, one
 Logic and multiple File nodes in one region. Msg and Logic can share a
 host as separate processes. Place File nodes in separate failure domains
-and scale attachment bandwidth independently of Gate connections. Only Logic connects to PostgreSQL.
-Independent Logic and File executables are pending. The table and
-diagram below describe the current binaries.
+and scale attachment bandwidth independently of Gate connections.
+
+Both independent executables are available. Configure [registration and remote
+services](reports/embedded-roles.md) explicitly. Msg still needs PostgreSQL.
+Remote projection and remote moderation require registered Raft voters, so
+the single-Msg layout retains those responsibilities locally. The diagram
+below focuses on Gate and Msg.
 
 | Deployment | Processes | When to use it |
 |---|---|---|
 | Standalone (default) | `privchat` | Start locally with one process for connections and messaging. Writes use PostgreSQL transactions. |
 | Distributed ingress (compatibility mode) | Multiple `privchat-gate` nodes and one `privchat-msg` | Put entry points near users and scale connection capacity independently of the message writer. |
-| Regional Raft (experimental) | Multiple Gates and 3, 5 or 7 voting Msg nodes | Exercise quorum commits, failover, shard migration and recovery in an isolated environment. |
+| Split services | Multiple Gates, one Msg, one Logic and multiple File nodes | Scale file traffic independently. Keep Raft-only features disabled. |
+| Regional Raft (experimental) | Multiple Gates and 3, 5 or 7 voting Msg nodes with optional independent Logic and File services | Exercise quorum commits, failover, shard migration and recovery in an isolated environment. |
 
 ```text
  Native (QUIC/TCP)    Web (WSS via proxy)
