@@ -221,7 +221,7 @@ fn claim_slot(r: &AtomicMessageCommitRequest) -> Option<usize> {
 async fn message_order<'a>(
     channel_id: u64,
     requests: impl Iterator<Item = &'a AtomicMessageCommitRequest> + Send,
-) -> Result<(MessageGuards, Option<(i64,i64)>)> {
+) -> Result<(MessageGuards, submit_view::Checked)> {
     let mut keys = Vec::new();
     let mut scope = None;
     for (index, r) in requests.enumerate() {
@@ -292,7 +292,7 @@ fn system_notice_type_matches_logic_storage() {
 }
 
 use crate::repository::message_repo::{
-    AtomicMessageCommitRequest, AtomicMessageCommitResult, PgMessageRepository,
+    AtomicMessageCommitRequest, AtomicMessageCommitResult, DeviceCommit, PgMessageRepository,
 };
 use privchat_protocol::{
     CanonicalTimelineEvent, FlatBufferMessage, CANONICAL_TIMELINE_EVENT_SCHEMA_V1,
@@ -403,7 +403,7 @@ impl PgMessageRepository {
         &self,
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
-    ) -> crate::error::Result<AtomicMessageCommitResult> {
+    ) -> crate::error::Result<DeviceCommit> {
         self.propose_one_while(r, fence, || true).await
     }
 
@@ -412,11 +412,11 @@ impl PgMessageRepository {
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
         still_waiting: impl Fn() -> bool + Send,
-    ) -> crate::error::Result<AtomicMessageCommitResult> {
+    ) -> crate::error::Result<DeviceCommit> {
         mark(Stage::Registry);
         // A handle is shared across channels and Raft groups. Keep the
         // exclusive order and full projection barrier of the capture path.
-        let (_exclusive, _shared, prefix) = if r.attachment_refs.is_empty() {
+        let (_exclusive, _shared, checked) = if r.attachment_refs.is_empty() {
             let (guards, prefix) = message_order(r.message.channel_id, std::iter::once(&r))
                 .await
                 .map_err(|_| crate::error::ServerError::ServiceUnavailable(
@@ -424,17 +424,39 @@ impl PgMessageRepository {
                 ))?;
             (None, Some(guards), prefix)
         } else {
-            (order().await.map_err(failure)?, None, None)
+            (order().await.map_err(failure)?, None, submit_view::Checked::default())
         };
         if !still_waiting() {
             return Err(channel_batch::busy());
         }
         let m = &r.message;
         let local = m.local_message_id.unwrap_or_default();
-        let duplicate = match (&r.dedup_key, &r.client_registry_claim) {
-            (Some(_), Some(_)) => return Err(failure("conflicting claims")),
-            (Some(key), None) => self.find_message_by_dedup_key(key).await?,
-            (None, Some(claim)) if local != 0 => {
+        let duplicate = match (&r.dedup_key, &r.client_registry_claim, fence.as_ref()) {
+            (Some(_), Some(_), _) => return Err(failure("conflicting claims")),
+            (Some(key), None, _) => self.find_message_by_dedup_key(key).await?,
+            (None, Some(claim), Some(session)) if local != 0 => {
+                if session.device != claim.device_id {
+                    return Err(crate::ServerError::Unauthorized("Device claim mismatch".into()));
+                }
+                let receipt = if checked.absent {
+                    None
+                } else {
+                    self.projected_claim(m.sender_id, session.device, local).await?
+                };
+                if let Some(row) = receipt {
+                    mark(Stage::Duplicate);
+                    session.check_receipt(self, m.sender_id).await?;
+                    if row.channel as u64 != m.channel_id || i16::from(row.kind) != r.channel_type {
+                        return Err(crate::ServerError::Validation(
+                            "client claim belongs to another timeline".into(),
+                        ));
+                    }
+                    return Ok(DeviceCommit::Replay(row));
+                }
+                None
+            }
+            // Internal writers without a device session still require the full row.
+            (None, Some(claim), None) if local != 0 => {
                 self.find_message_by_client_registry(m.sender_id, &claim.device_id, local)
                     .await?
             }
@@ -450,13 +472,13 @@ impl PgMessageRepository {
                     "client claim belongs to another timeline".into(),
                 ));
             }
-            return Ok(AtomicMessageCommitResult {
+            return Ok(DeviceCommit::Full(AtomicMessageCommitResult {
                 message,
                 inserted: false,
                 event_id: None,
                 event_schema_version: None,
                 canonical_event: None,
-            });
+            }));
         }
         let keyed = r.dedup_key.is_some() || (r.client_registry_claim.is_some() && local!=0);
         let recovery_fence = fence.as_ref().filter(|f| {
@@ -466,7 +488,7 @@ impl PgMessageRepository {
                 })
         }).map(|f| DeviceFence { device: f.device, version: f.version });
         let tx = self.pool().begin().await.map_err(failure)?;
-        let (tx,image,result) = self.prepare_message(tx,r,fence,0,prefix).await?;
+        let (tx,image,result) = self.prepare_message(tx,r,fence,0,checked.prefix).await?;
         // The channel worker outlives its callers. Only cancel before
         // handing off to Raft. An admitted write must resolve normally.
         if !still_waiting() {
@@ -484,14 +506,14 @@ impl PgMessageRepository {
                     };
                     if self.confirm_applied(&result, fence, read).await {
                         mark(Stage::Proposal);
-                        return Ok(result);
+                        return Ok(DeviceCommit::Full(result));
                     }
                 }
             }
             return Err(message_proposal_failure(error, keyed));
         }
         mark(Stage::Proposal);
-        Ok(result)
+        Ok(DeviceCommit::Full(result))
     }
 
     pub(crate) async fn projected_claim(

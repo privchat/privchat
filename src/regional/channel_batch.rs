@@ -10,7 +10,7 @@ use std::{
 };
 use tokio::sync::{oneshot, Semaphore};
 
-type Reply = crate::error::Result<AtomicMessageCommitResult>;
+type Reply = crate::error::Result<DeviceCommit>;
 // Limit how many senders must wait for the last result of a series.
 // The Raft decoder continues to accept older eight-entry batches.
 fn take_pair<T>(
@@ -196,7 +196,7 @@ impl PgMessageRepository {
         match self.try_channel_batch(&batch).await {
             Attempt::Sent(Ok(rows)) => {
                 for (job, result) in batch.into_iter().zip(rows) {
-                    let _ = job.answer.send(Ok(result));
+                    let _ = job.answer.send(Ok(DeviceCommit::Full(result)));
                 }
             }
             Attempt::Sent(Err(e)) => {
@@ -250,7 +250,7 @@ impl PgMessageRepository {
         for (i, job) in jobs.iter().enumerate() {
             let m = &job.request.message;
             match self
-                .find_message_by_client_registry(
+                .projected_claim(
                     m.sender_id,
                     job.device(),
                     m.local_message_id.unwrap(),
@@ -464,14 +464,22 @@ mod tests {
             }
             assert!(!repo.confirm_applied(&mismatch, fence().unwrap(), fresh()).await);
         }
+        let mut conflict = request(104, 71);
+        conflict.channel_type = 2;
+        assert!(matches!(repo.propose_one(conflict, fence()).await, Err(ServerError::Validation(_))));
+        let mut impostor = request(104, 71);
+        impostor.client_registry_claim.as_mut().unwrap().device_id = wrong_device;
+        assert!(matches!(repo.propose_one(impostor, fence()).await, Err(ServerError::Unauthorized(_))));
+        assert!(matches!(repo.propose_one(request(104, 71), Some(DeviceFence {
+            device: &device, version: 2,
+        })).await, Err(ServerError::Unauthorized(_))));
         let duplicate = repo.propose_one(request(104, 71), fence()).await?;
-        assert!(!duplicate.inserted);
-        assert_eq!(
-            (duplicate.message.message_id, duplicate.message.pts),
-            (101, Some(1))
-        );
+        let DeviceCommit::Replay(row) = duplicate else {
+            anyhow::bail!("expected compact device receipt");
+        };
+        assert_eq!((row.message, row.pts), (101, 1));
         assert!(repo
-            .find_message_by_client_registry(41, &device, 72)
+            .projected_claim(41, &device, 72)
             .await?
             .is_none());
         let (tx, retry, _) = repo.prepare_message(
@@ -490,11 +498,10 @@ mod tests {
         assert!(lost.persist(&mut tx).await.is_err());
         tx.rollback().await?;
         let duplicate = repo.propose_one(request(105, 72), fence()).await?;
-        assert!(!duplicate.inserted);
-        assert_eq!(
-            (duplicate.message.message_id, duplicate.message.pts),
-            (103, Some(2))
-        );
+        let DeviceCommit::Replay(row) = duplicate else {
+            anyhow::bail!("expected compact device receipt");
+        };
+        assert_eq!((row.message, row.pts), (103, 2));
         let counts: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT
             (SELECT current_pts FROM privchat_channel_pts WHERE channel_id=7),

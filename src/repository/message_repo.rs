@@ -144,6 +144,13 @@ pub struct AtomicMessageCommitResult {
     pub canonical_event: Option<Vec<u8>>,
 }
 
+/// A fenced replay never supplies message content to history or fanout.
+#[derive(Debug)]
+pub(crate) enum DeviceCommit {
+    Full(AtomicMessageCommitResult),
+    Replay(privchat_internal::timeline::ProjectedReceipt),
+}
+
 pub use privchat_internal::timeline::MessageDeliveryReceiptRecord;
 pub(crate) use privchat_logic::timeline::ADVANCE_CHANNEL_MESSAGE_HEAD_SQL;
 #[cfg(test)]
@@ -421,14 +428,19 @@ impl PgMessageRepository {
         &self,
         request: AtomicMessageCommitRequest,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
-        self.commit_with_device(request, None).await
+        match self.commit_with_device(request, None).await? {
+            DeviceCommit::Full(result) => Ok(result),
+            DeviceCommit::Replay(_) => Err(DatabaseError::Database(
+                "unexpected device receipt for internal write".into(),
+            )),
+        }
     }
 
     pub(crate) async fn commit_with_device(
         &self,
         request: AtomicMessageCommitRequest,
         fence: Option<crate::regional::DeviceFence<'_>>,
-    ) -> Result<AtomicMessageCommitResult, DatabaseError> {
+    ) -> Result<DeviceCommit, DatabaseError> {
         if crate::regional::enabled() {
             return self.propose_message(request, fence).await;
         }
@@ -442,7 +454,7 @@ impl PgMessageRepository {
         tx.commit()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to commit message tx: {e}")))?;
-        Ok(result)
+        Ok(DeviceCommit::Full(result))
     }
 
     /// Writes the canonical message and dispatch snapshot under the caller's transaction.

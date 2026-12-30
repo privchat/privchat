@@ -315,12 +315,28 @@ impl MessageHandler for SendMessageHandler {
         if let Some(existing_message) = match client_dedup_key.as_deref() {
             Some(key) if crate::regional::enabled() => {
                 let repo = &self.message_repository;
-                let prior = match repo.find_message_by_client_registry(
+                if let Some(row) = repo.projected_claim(
                     from_uid, &sender_device_id, send_message_request.local_message_id,
                 ).await? {
-                    Some(message) => Some(message),
-                    None => repo.find_message_by_dedup_key(key).await?,
-                };
+                    let _guard = crate::regional::order().await.map_err(crate::regional::failure)?;
+                    crate::regional::DeviceFence {
+                        device: &sender_device_id,
+                        version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
+                    }.check_receipt(repo, from_uid).await?;
+                    if row.channel as u64 != channel_id {
+                        return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
+                            "幂等键已用于其他频道").await;
+                    }
+                    if repo.projected_claim(from_uid, &sender_device_id, send_message_request.local_message_id)
+                        .await? != Some(row)
+                    {
+                        return Err(ServerError::Validation("client claim conflict".into()));
+                    }
+                    drop(_guard);
+                    return self.replay_success(&send_message_request, row).await;
+                }
+                // Pre-Raft installations may still have a legacy dedup key.
+                let prior = repo.find_message_by_dedup_key(key).await?;
                 if prior.is_some() {
                     let _guard = crate::regional::order().await.map_err(crate::regional::failure)?;
                     crate::regional::DeviceFence {
@@ -342,7 +358,6 @@ impl MessageHandler for SendMessageHandler {
                     "幂等键已用于其他频道").await;
             }
             let existing_pts = existing_message.pts.unwrap_or(0).max(0) as u64;
-            let existing_record = Self::message_to_history_record(&existing_message);
             info!(
                 "🔄 SendMessageHandler: DB 幂等命中 - user={}, local_message_id={}, message_id={}, pts={}",
                 from_uid,
@@ -351,7 +366,7 @@ impl MessageHandler for SendMessageHandler {
                 existing_pts
             );
             return self
-                .create_success_response(&send_message_request, &existing_record, existing_pts)
+                .create_success_response(&send_message_request, existing_message.message_id, existing_pts)
                 .await;
         }
 
@@ -1191,7 +1206,10 @@ impl MessageHandler for SendMessageHandler {
             }))
             .await
         {
-            Ok(result) => result,
+            Ok(crate::repository::message_repo::DeviceCommit::Full(result)) => result,
+            Ok(crate::repository::message_repo::DeviceCommit::Replay(row)) => {
+                return self.replay_success(&send_message_request, row).await;
+            }
             Err(e) => {
                 error!(
                     "❌ SendMessageHandler: 事务化保存消息失败 channel_id={} user={} local_message_id={}: {}",
@@ -1226,7 +1244,7 @@ impl MessageHandler for SendMessageHandler {
                 from_uid, send_message_request.local_message_id, message.message_id, pts
             );
             return self
-                .create_success_response(&send_message_request, &message_record, pts)
+                .create_success_response(&send_message_request, message_record.message_id, pts)
                 .await;
         }
 
@@ -1549,7 +1567,7 @@ impl MessageHandler for SendMessageHandler {
 
         // 7. 先创建成功响应（不阻塞客户端）
         let response = self
-            .create_success_response(&send_message_request, &message_record, pts as u64)
+            .create_success_response(&send_message_request, message_record.message_id, pts as u64)
             .await;
 
         crate::infra::metrics::record_message_sent();
@@ -1987,16 +2005,27 @@ impl SendMessageHandler {
     }
 
     /// 创建成功响应
+    async fn replay_success(
+        &self,
+        request: &privchat_protocol::protocol::SendMessageRequest,
+        row: privchat_internal::timeline::ProjectedReceipt,
+    ) -> Result<Option<Vec<u8>>> {
+        if row.decision == privchat_internal::timeline::ReceiptDecision::Rejected {
+            return self.create_error_response(request, ErrorCode::InvalidParams, "消息已被拒绝").await;
+        }
+        self.create_success_response(request, row.message as u64, row.pts as u64).await
+    }
+
     async fn create_success_response(
         &self,
         request: &privchat_protocol::protocol::SendMessageRequest,
-        message_record: &crate::service::message_history_service::MessageHistoryRecord,
+        message_id: u64,
         pts: u64,
     ) -> Result<Option<Vec<u8>>> {
         // message_id 现在已经是 u64 类型，直接使用
         let response = privchat_protocol::protocol::SendMessageResponse {
             client_seq: request.client_seq,
-            server_message_id: message_record.message_id,
+            server_message_id: message_id,
             message_seq: pts as u32,
             reason_code: 0, // 成功
         };
@@ -2006,7 +2035,7 @@ impl SendMessageHandler {
 
         info!(
             "✅ SendMessageHandler: 消息发送成功 - 消息ID: {}, 序号: {}",
-            message_record.message_id, message_record.seq
+            message_id, pts
         );
 
         Ok(Some(response_bytes))

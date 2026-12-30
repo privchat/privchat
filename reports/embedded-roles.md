@@ -2133,9 +2133,8 @@ crosses a new projection barrier, checks the session and compares a second
 receipt before returning the original response. A changed receipt fails
 closed. The post-apply ambiguity check also uses this lookup and requires
 a live accepted message. Embedded regional mode calls the same Logic query.
-Standalone retains its existing retention rules. This moves the regional
-RPC preflight and ambiguous receipt check. The write-side duplicate probe
-under the claim lock still reads the full message in Msg.
+Standalone retains its existing retention rules. Both the regional RPC preflight
+and the ambiguous receipt check use the Logic lookup.
 
 The recovery audit checks for two planner claim statements bracketing
 the device fence after handoff, before accepting the cross-Gate replay.
@@ -2150,3 +2149,51 @@ SDK reconciled in 18.648 s and all three voters matched through [34, 14].
 With the original primary it reconciled in 27.421 s through [34, 15].
 Both recovered the original ID with a single commit. These functional runs
 do not establish latency improvements, release capacity or soak stability.
+
+
+### Authenticated replay inside the channel lock
+
+Regional sync and wire sends return a typed device receipt on a registry
+hit. This keeps the original server ID and PTS without transferring the
+message body back from Logic or creating a new history or delivery entry.
+Msg checks the session and the target timeline before returning a replay.
+The optional channel batch path probes the same registry and falls back to
+serial processing on a hit. A pre-Raft wire deduplication key can still
+require the legacy Msg query. Internal callers without an authenticated
+device that request a full message retain their existing API.
+
+For an ordinary keyed sync submit, a negative primary lookup can cover the
+second lookup only inside the same task-local RPC. The ingress quorum view
+must already be fully projected when the miss is recorded. Under ORDER,
+channel and claim locks, Msg consumes the view once, checks the original
+100 ms age limit and validates the write generation for the channel and
+sender. Channel, sender, device and unsigned local ID must all match.
+Any change, pending suffix, catch-up view, attachment or batch disables
+this shortcut. A failed lookup never authorizes a new proposal. This does
+not skip the device or send policy checks.
+
+The private PostgreSQL series test replays a committed prefix, rejects an
+incorrect channel type, mismatched device and stale session, and verifies
+the durable row counts after retrying the suffix.
+
+Four local mixed-build diagnostics ran in the order below. Gate, File and
+the SDK client were reused. Msg and Logic were development builds. Each
+run exercised four groups, a stalled receiver and 400 sends with remote
+projection. All four verified 400 durable messages, PTS and dispatch rows.
+
+| Msg build | Unaffected senders within 12 s | P99 incl. head read (ms) | Voter mean flush range (ms) |
+| --- | --- | --- | --- |
+| Locked receipt path | 0/3 | 868.546 | 14.824–15.629 |
+| 84c3819 | 3/3 | 814.179 | 13.665–14.419 |
+| 84c3819 | 0/3 | 1153.322 | 18.087–19.320 |
+| Locked receipt path | 3/3 | 361.372 | 13.188–14.230 |
+
+Both variants failed one run. The variation does not support a throughput
+or latency improvement claim. Release qualification and 24-hour runs
+remain separate.
+
+Two-group lost-ACK recovery with the locked receipt path passed after
+Logic replacement and coordinator SIGKILL. The SDK reconciled in 15.036 s
+with PostgreSQL promotion and 27.293 s with the original primary. Both
+checks confirmed a single commit, the original ID, planner reads across
+the session fence and identical voter prefixes through [34, 14].

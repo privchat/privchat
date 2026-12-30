@@ -465,9 +465,11 @@ impl SyncService {
                 .await?.map(|(_, _, receipt)| receipt));
         }
 
-        use privchat_internal::timeline::ReceiptDecision;
         let read = || self.message_repository.projected_claim(sender_id, device_id, req.local_message_id);
         let Some(row) = read().await? else {
+            crate::regional::submit_view::note_absent(
+                req.channel_id, sender_id, device_id, req.local_message_id,
+            );
             return Ok(None);
         };
         // Hits must survive a fresh barrier and device check. Do not grant
@@ -485,6 +487,14 @@ impl SyncService {
         if read().await? != Some(row) {
             return Err(crate::error::ServerError::Validation("client claim conflict".into()));
         }
+        Ok(Some(Self::replay_response(row, req.local_message_id)))
+    }
+
+    fn replay_response(
+        row: privchat_internal::timeline::ProjectedReceipt,
+        local_message_id: u64,
+    ) -> ClientSubmitResponse {
+        use privchat_internal::timeline::ReceiptDecision;
         let decision = match row.decision {
             ReceiptDecision::Accepted => ServerDecision::Accepted,
             ReceiptDecision::Transformed => ServerDecision::Transformed {
@@ -494,15 +504,15 @@ impl SyncService {
                 reason: "Message was rejected".into(),
             },
         };
-        Ok(Some(ClientSubmitResponse {
+        ClientSubmitResponse {
             decision,
             pts: Some(row.pts as u64),
             server_msg_id: Some(row.message as u64),
             server_timestamp: row.timestamp,
-            local_message_id: req.local_message_id,
+            local_message_id,
             has_gap: false,
             current_pts: row.pts as u64,
-        }))
+        }
     }
 
     pub(crate) async fn submit_with_session(
@@ -569,6 +579,11 @@ impl SyncService {
             }, version.map(|version| crate::regional::DeviceFence { device: device_id, version }))
             .await?;
 
+        use crate::repository::message_repo::DeviceCommit;
+        let tx_result = match tx_result {
+            DeviceCommit::Full(result) => result,
+            DeviceCommit::Replay(row) => return Ok(Self::replay_response(row, req.local_message_id)),
+        };
         let message = tx_result.message;
         let new_pts = message.pts.unwrap_or(0).max(0) as u64;
         let (server_pts, has_gap) =

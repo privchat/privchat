@@ -8,6 +8,7 @@ use std::{
 
 pub(crate) struct View {
     receipts: Vec<super::PendingReceipt>,
+    absent: Option<(u64, u64, String, u64)>,
     generation: Option<u64>,
     catch_up: Option<(u64, Vec<u64>)>,
     read: Option<Instant>,
@@ -90,6 +91,7 @@ pub(crate) async fn ingress(sender: Option<u64>) -> anyhow::Result<Option<View>>
     Ok(
         (generation.is_some() || read.is_some() || !receipts.is_empty()).then(|| View {
             receipts,
+            absent: None,
             generation,
             catch_up,
             started,
@@ -106,22 +108,54 @@ pub(crate) async fn dispatch<T>(view: Option<View>, handler: impl Future<Output 
     }
 }
 
+/// Record a successful primary miss only on a fully projected ingress view.
+/// The write still has to validate its generation under both key locks.
+pub(crate) fn note_absent(channel: u64, sender: u64, device: &str, local: u64) {
+    if local == 0 || device.is_empty() {
+        return;
+    }
+    let _ = VIEW.try_with(|cell| {
+        if let Some(v) = cell.borrow_mut().as_mut() {
+            if v.generation.is_some() && v.catch_up.is_none() && v.receipts.is_empty() {
+                v.absent = Some((channel, sender, device.to_owned(), local));
+            }
+        }
+    });
+}
+
+type Scope<'a> = (u64, u64, &'a str, u64);
+#[derive(Default)]
+pub(super) struct Checked {
+    pub prefix: Option<(i64, i64)>,
+    pub absent: bool,
+}
+
+fn consume_checked(
+    scope: Option<Scope<'_>>,
+    valid: impl FnOnce(u64, Option<(u64, Vec<u64>)>) -> bool,
+) -> Option<Checked> {
+    let v = VIEW.try_with(RefCell::take).ok()??;
+    if !v.receipts.is_empty() || v.started.elapsed() >= Duration::from_millis(100) {
+        return None;
+    }
+    let absent = v.catch_up.is_none()
+        && v.absent
+            .as_ref()
+            .is_some_and(|(c, s, d, l)| scope == Some((*c, *s, d.as_str(), *l)));
+    valid(v.generation?, v.catch_up).then_some(Checked {
+        prefix: None,
+        absent,
+    })
+}
+
+#[cfg(test)]
 fn consume(valid: impl FnOnce(u64, Option<(u64, Vec<u64>)>) -> bool) -> bool {
-    VIEW.try_with(RefCell::take)
-        .ok()
-        .flatten()
-        .is_some_and(|v| {
-            v.receipts.is_empty()
-                && v.started.elapsed() < Duration::from_millis(100)
-                && v.generation.is_some_and(|n| valid(n, v.catch_up))
-        })
+    consume_checked(None, valid).is_some()
 }
 
 /// Called only after ORDER, the channel lock and all claim locks are held.
-pub(super) async fn check(
-    scope: Option<(u64, u64, &str, u64)>,
-) -> anyhow::Result<Option<(i64, i64)>> {
-    if consume(|n, catch_up| {
+pub(super) async fn check(scope: Option<Scope<'_>>) -> anyhow::Result<Checked> {
+    if let Some(view) = consume_checked(scope, |n, catch_up| {
         super::ACTIVE.get().is_some_and(|a| {
             if let Some((sender, indexes)) = catch_up {
                 return scope.is_some_and(|(channel, user, device, local)| {
@@ -137,14 +171,18 @@ pub(super) async fn check(
             }
         })
     }) {
-        return Ok(None);
+        return Ok(view);
     }
-    match (super::ACTIVE.get(), scope) {
+    let prefix = match (super::ACTIVE.get(), scope) {
         (Some(a), Some((channel, sender, device, local))) => {
             a.message_barrier(channel, sender, device, local).await
         }
         _ => super::barrier().await.map(|_| None),
-    }
+    }?;
+    Ok(Checked {
+        prefix,
+        absent: false,
+    })
 }
 
 #[tokio::test]
@@ -152,6 +190,7 @@ async fn ingress_view_is_one_shot_task_local_and_expires() {
     assert!(!consume(|_, _| true));
     for (age, current, ok) in [(0, 8, true), (0, 9, false), (101, 8, false)] {
         let view = View {
+            absent: None,
             receipts: vec![],
             generation: Some(8),
             catch_up: None,
@@ -176,6 +215,7 @@ async fn ingress_view_is_one_shot_task_local_and_expires() {
 async fn tracing_a_busy_ingress_never_grants_reuse() {
     let t = Instant::now() - Duration::from_millis(20);
     let v = View {
+        absent: None,
         started: t,
         receipts: vec![],
         generation: None,
@@ -313,6 +353,7 @@ async fn pending_claim_cannot_grant_a_second_write() {
     ] {
         let t = Instant::now();
         let view = View {
+            absent: None,
             receipts: vec![super::PendingReceipt {
                 sender: 1,
                 device: "phone".into(),
@@ -347,6 +388,39 @@ async fn pending_claim_cannot_grant_a_second_write() {
                 expected
             );
             assert!(!consume(|_, _| true));
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn projected_miss_requires_exact_key_and_current_generation() {
+    let key = (7, 1, "phone", 9);
+    for (scope, valid, lag, reusable) in [
+        (Some(key), true, false, true),
+        (Some(key), false, false, false),
+        (Some(key), true, true, false),
+        (Some((8, 1, "phone", 9)), true, false, false),
+        (Some((7, 2, "phone", 9)), true, false, false),
+        (Some((7, 1, "other", 9)), true, false, false),
+        (Some((7, 1, "phone", 10)), true, false, false),
+        (None, true, false, false),
+    ] {
+        let now = Instant::now();
+        let v = View {
+            receipts: vec![],
+            absent: None,
+            generation: Some(8),
+            catch_up: lag.then_some((1, vec![5])),
+            read: None,
+            started: now,
+            done: now,
+        };
+        dispatch(Some(v), async {
+            note_absent(7, 1, "phone", 9);
+            let checked = consume_checked(scope, |n, _| valid && n == 8);
+            assert_eq!(checked.is_some_and(|c| c.absent), reusable);
+            assert!(consume_checked(scope, |_, _| true).is_none());
         })
         .await;
     }
