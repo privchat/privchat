@@ -34,7 +34,7 @@ fixture_hashes() {
 }
 
 binary_hashes() {
-    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe,examples/file_listener_test,examples/attachment_authz_db_test} \
+    shasum -a 256 "$release"/{privchat,privchat-msg,privchat-gate,privchat-logic,privchat-file,examples/capacity_ping,examples/raft_native_probe,examples/file_listener_test,examples/attachment_authz_db_test,examples/directory} \
         "../privchat-sdk/$release/examples/"{accounts,chunked}
 }
 
@@ -56,12 +56,16 @@ build_and_keep() (
     local files=() args=() expected=() mode
     case "$repo" in
         server)
+            # Cargo test targets may relink binaries with dev dependencies.
+            # Freeze each deployment mode before building any harness.
             # Reuse dependencies, but resolve features independently for each release.
             for mode in monolith split; do
                 server_targets "$mode"
                 cargo build --locked --release --target-dir "$work" "${args[@]}"
+                mkdir -p "$work/frozen"
                 for binary in "${expected[@]}"; do
                     test -x "$work/release/$binary"
+                    cp "$work/release/$binary" "$work/frozen/$binary"
                     files+=("$binary")
                 done
             done
@@ -69,8 +73,10 @@ build_and_keep() (
                 --example capacity_ping --example raft_native_probe
             cargo build --locked --release --target-dir "$work" -p privchat \
                 --test resumable_upload_e2e_test --test attachment_authz_db_test
+            cargo build --locked --release --target-dir "$work" -p privchat-logic \
+                --features directory-link --test directory
             local harnesses=() test_name artifact
-            for test_name in resumable_upload_e2e_test attachment_authz_db_test; do
+            for test_name in resumable_upload_e2e_test attachment_authz_db_test directory; do
                 harnesses=()
                 for binary in "$work"/release/deps/"$test_name"-*; do
                     if [[ -f "$binary" && -x "$binary" ]]; then harnesses+=("$binary"); fi
@@ -90,10 +96,15 @@ build_and_keep() (
     mkdir -p target
     mkdir "target/$profile"
     mkdir -p "$release/examples"
+    local source_path
     for binary in "${files[@]}"; do
-        test -x "$work/release/$binary"
-        cp "$work/release/$binary" "$release/$binary"
-        cmp "$work/release/$binary" "$release/$binary"
+        source_path="$work/release/$binary"
+        if [[ $repo == server && $binary != examples/* ]]; then
+            source_path="$work/frozen/$binary"
+        fi
+        test -x "$source_path"
+        cp "$source_path" "$release/$binary"
+        cmp "$source_path" "$release/$binary"
     done
 )
 
@@ -162,6 +173,7 @@ snapshot_sources start
 for repo in privchat privchat-sdk msgtrans privchat-protocol; do
     cmp "$dir/$repo.sources" "$dir/$repo.start"
 done
+step directory python3 scripts/phase3_file.py "$profile" --directory
 step file python3 scripts/phase3_file.py "$profile"
 step download python3 scripts/phase3_file.py "$profile" --download
 step standalone bash scripts/gate-msg-e2e.sh multi --directory

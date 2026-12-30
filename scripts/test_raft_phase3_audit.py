@@ -9,6 +9,22 @@ import raft_phase3_audit as audit
 
 
 class FileEvidence(unittest.TestCase):
+    def test_directory_requires_exact_frozen_case_and_success(self):
+        from phase3_file import DIRECTORY_CASE, verify_directory
+        profile = "phase3-20261230123456"
+        header = f"isolated {profile} Directory release"
+        case = f"test {DIRECTORY_CASE} ... ok"
+        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 7.82s"
+        self.assertEqual(verify_directory([header, case, summary], profile), DIRECTORY_CASE)
+        for rows in ([case, summary], [header, case], [header, case, case, summary],
+                     [header, case.replace("ok", "ignored"), summary],
+                     [header, "test unrelated ... ok", summary],
+                     [header, case, summary.replace("1 passed", "0 passed")],
+                     [header + " stale", case, summary]):
+            with self.assertRaises(ValueError):
+                verify_directory(rows, profile)
+
+
     def test_standalone_requires_discovery_all_checkpoints_and_sdk(self):
         rows = [
             "isolated phase3-123 release",

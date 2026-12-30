@@ -64,6 +64,11 @@ class Phase3Runner(unittest.TestCase):
                 mkdir -p "$d/deps"
                 [[ "$command" == *" --test attachment_authz_db_test "* ]]
                 touch "$d/deps/resumable_upload_e2e_test-fake" "$d/deps/attachment_authz_db_test-fake"
+            elif [[ "$command" == *" --test directory "* ]]; then
+                [[ "$command" == *" -p privchat-logic "* && "$command" == *" --features directory-link "* ]]
+                echo test-only >"$d/privchat-logic"
+                echo test-only >"$d/privchat"
+                touch "$d/deps/directory-fake"
             elif [[ "$command" == *" --example capacity_ping "* ]]; then
                 touch "$d"/examples/{capacity_ping,raft_native_probe}
             else
@@ -99,6 +104,15 @@ class Phase3Runner(unittest.TestCase):
         self.assertEqual((other/"privchat").read_text(), "running")
         self.assertFalse((self.out/"acceptance.status").exists())
 
+    def test_directory_harness_cannot_replace_deployment_binaries(self):
+        result = self.invoke("build")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        release = self.repo/"target"/self.profile/"release"
+        for name in ("privchat", "privchat-logic"):
+            self.assertEqual((release/name).read_bytes(), b"")
+        (release/"examples/directory").write_text("edit")
+        self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)
+
     def test_rejects_changed_file_worker(self):
         result = self.invoke("build")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -114,7 +128,7 @@ class Phase3Runner(unittest.TestCase):
         for repo in (self.repo, self.repo.parent/"privchat-sdk"):
             self.assertFalse((repo/"target"/self.profile/"release/intermediate").exists())
         self.assertEqual((self.out/"acceptance.status").read_text().splitlines(),
-                         "file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split())
+                         "directory file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split())
         self.assertEqual(self.invoke("verify-inputs").returncode, 0)
         (self.repo.parent/"privchat-sdk/target"/self.profile/"release/examples/accounts").write_text("edit")
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)

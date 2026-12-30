@@ -345,7 +345,11 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         let file = path(&format!("logic{i}.json"));
         fs::write(&file, serde_json::to_vec(&cfg)?)?;
         Ok(Server(
-            Command::new(env!("CARGO_BIN_EXE_privchat-logic"))
+            Command::new(
+                std::env::var_os("PRIVCHAT_TEST_BIN_DIR")
+                    .map(|dir| std::path::PathBuf::from(dir).join("privchat-logic"))
+                    .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
+            )
                 .env("DATABASE_URL", &db)
                 .env("PRIVCHAT_PROJECTION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)

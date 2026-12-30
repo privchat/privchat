@@ -1970,3 +1970,18 @@ applies its own migrations. With the same test and rebuilt dependencies,
 ce0da14 returned a connection error and 0690d24 passed. This establishes
 recovery from an interrupted read connection in a local fixture. It does
 not attribute the earlier soak failure to a particular cause.
+
+Phase 3 now requires the `directory` preflight before the File checks.
+The runner copies each deployment binary before building test targets,
+which can relink the same names with different features. It hashes the
+directory harness alongside the release binaries. The harness launches
+both Logic processes from the frozen release via `PRIVCHAT_TEST_BIN_DIR`.
+Only the private Phase 3 fixture contains the harness. The monolith and
+split delivery lists are unchanged.
+
+To repeat this check on a built profile, run
+`python3 scripts/phase3_file.py "$profile" --directory`. The runner
+starts private PostgreSQL, applies the release migrations and selects the
+exact ignored case. The combined audit requires the matching profile,
+one named success and zero skipped or failed cases in `directory.log`.
+An older profile without this stage cannot satisfy the new audit.

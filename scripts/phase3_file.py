@@ -53,11 +53,26 @@ def verify_download(lines, profile):
     return sorted(DOWNLOAD_CASES)
 
 
-def main(profile, download=False):
+DIRECTORY_CASE = "remote_moderation_checks_claim_role_and_lease"
+
+
+def verify_directory(lines, profile):
+    headers = [line for line in lines if line.startswith("isolated ")]
+    results = [line for line in lines if line.startswith("test ")]
+    if (headers != [f"isolated {profile} Directory release"]
+            or len(results) != 2 or results[0] != f"test {DIRECTORY_CASE} ... ok"
+            or not re.fullmatch(
+                r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s",
+                results[1])):
+        raise ValueError("missing or invalid Logic snapshot failover evidence")
+    return DIRECTORY_CASE
+
+
+def main(profile, download=False, directory=False):
     if not re.fullmatch(r"phase3-\d{14}", profile):
         raise ValueError("invalid profile")
     release = (Path("target") / profile / "release").resolve(strict=True)
-    title = "Download" if download else "File"
+    title = "Directory" if directory else "Download" if download else "File"
     header = f"isolated {profile} {title} release"
     print(header, flush=True)
     with tempfile.TemporaryDirectory(prefix="pc-file-", dir="/tmp") as tmp:
@@ -74,7 +89,8 @@ def main(profile, download=False):
             with startup(False):
                 run("pg_ctl", "-D", "pg", "-o", f"-h '' -k {tmp}", "-l", "pg.log", "-w", "start")
             url = "postgres://fixture@" + quote(tmp, safe="") + "/"
-            for db in (("files_test",) if download else ("files_test", "directory_test")):
+            databases = ("directory_test",) if directory else ("files_test",) if download else ("files_test", "directory_test")
+            for db in databases:
                 run("createdb", db)
                 env["DATABASE_URL"] = url + db
                 run(release / "privchat-logic", "migrate")
@@ -88,8 +104,11 @@ def main(profile, download=False):
                 print(output, flush=True)
                 verify_download([header, *output.splitlines()], profile)
                 return
-            cmd = [release / "examples/file_listener_test", "file_listener::", "--ignored",
-                   "--test-threads=1", "--color=never"]
+            if directory:
+                cmd = [release / "examples/directory", "--exact", DIRECTORY_CASE]
+            else:
+                cmd = [release / "examples/file_listener_test", "file_listener::"]
+            cmd.extend(["--ignored", "--test-threads=1", "--color=never"])
             # A killed Rust harness cannot run its child-process Drop guards.
             with subprocess.Popen(cmd, env=env, cwd=tmp, start_new_session=True,
                                   stdout=subprocess.PIPE, text=True) as proc:
@@ -103,13 +122,14 @@ def main(profile, download=False):
                         os.killpg(proc.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-            verify([f"isolated {profile} File release", *output.splitlines()], profile)
+            check = verify_directory if directory else verify
+            check([header, *output.splitlines()], profile)
         finally:
             if (Path(tmp) / "pg/postmaster.pid").exists():
                 run("pg_ctl", "-D", "pg", "-m", "fast", "-w", "stop")
 
 
 if __name__ == "__main__":
-    if sys.argv[2:] not in ([], ["--download"]):
-        raise SystemExit("expected profile [--download]")
-    main(sys.argv[1], len(sys.argv) == 3)
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--download"], ["--directory"]):
+        raise SystemExit("expected profile [--download|--directory]")
+    main(sys.argv[1], download=sys.argv[2:] == ["--download"], directory=sys.argv[2:] == ["--directory"])
