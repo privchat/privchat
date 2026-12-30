@@ -13,7 +13,7 @@ impl ChannelService {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| unavailable())?;
-        let read = if let Some(view) = self.moderation.get() {
+        let read = if let Some(view) = self.moderation.get().or_else(|| self.channel_writer.get()) {
             let remote = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
@@ -95,7 +95,7 @@ impl ChannelService {
         let mut after = 0;
         let mut items = Vec::new();
         loop {
-            let page = if let Some(view) = self.moderation.get() {
+            let page = if let Some(view) = self.moderation.get().or_else(|| self.channel_writer.get()) {
                 let remote = privchat_internal::directory_link::moderation::Remote {
                     view,
                     trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),

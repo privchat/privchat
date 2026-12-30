@@ -180,6 +180,20 @@ async fn main() -> Result<()> {
                 .is_some_and(|rows| rows.iter().all(|r| r["entity_id"] != id)),
             "channel repeated at same sync version"
         );
+        if std::env::args().nth(4).as_deref() == Some("check-index") {
+            let users = call(
+                routes::entity::SYNC_ENTITIES,
+                serde_json::json!({"entity_type":"user","limit":200}),
+            )
+            .await?;
+            let peer = target_user_id.to_string();
+            ensure!(
+                users["items"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["entity_id"] == peer)),
+                "channel index omitted Direct peer"
+            );
+        }
         println!("preferences {} {}", account.user_id, channel);
         return Ok(());
     }

@@ -629,9 +629,9 @@ with ExitStack() as stack:
                        GRANT INSERT(unread_count) ON privchat_user_channels TO channel_writer;
                        GRANT USAGE ON SEQUENCE privchat_channels_channel_id_seq TO channel_writer;
                        GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
-                       GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version) ON privchat_groups TO channel_writer;
+                       GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,max_members,settings) ON privchat_groups TO channel_writer;
                        GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
-                       GRANT SELECT(channel_id,user_id,left_at) ON privchat_channel_participants TO channel_writer;
+                       GRANT SELECT(channel_id,user_id,left_at,nickname,permissions,mute_until,joined_at) ON privchat_channel_participants TO channel_writer;
                        GRANT SELECT(channel_id,user_id,is_pinned,is_muted,is_hidden,unread_count,updated_at,sync_version),
                              INSERT(channel_id,user_id,is_pinned,is_muted,is_hidden,updated_at,sync_version),
                              UPDATE(is_pinned,is_muted,is_hidden,updated_at,sync_version) ON privchat_user_channels TO channel_writer;
@@ -2292,8 +2292,7 @@ with ExitStack() as stack:
         print("PASS standalone Logic admin column grants and revocation", flush=True)
         def channel_probe(denied):
             command = [binary/"examples/raft_native_probe", str(targets[0]), pin, str(subject)]
-            if denied:
-                command.append("expect-denied")
+            command.append("expect-denied" if denied else "check-index")
             out = subprocess.check_output(command, env=env, cwd=tmp, timeout=35, text=True)
             match = re.fullmatch(("denied" if denied else "preferences") + r" ([1-9][0-9]*) ([1-9][0-9]*)", out.strip())
             if not match:
@@ -2315,7 +2314,12 @@ with ExitStack() as stack:
         channel_probe(False)
         with (tmp/"postgres.log").open("rb") as stream:
             stream.seek(offset)
-            assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", stream.read())) >= 2
+            queries = stream.read()
+            assert len(re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT /\* channel entity page \*/", queries)) >= 2
+            for prefix in (b"SELECT c.channel_id,COALESCE(u.is_hidden,false)",
+                           b"SELECT channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_id"):
+                assert re.search(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: " + re.escape(prefix), queries), prefix
+
         sql("REVOKE UPDATE(is_pinned) ON privchat_user_channels FROM channel_writer")
         try:
             channel_probe(True)

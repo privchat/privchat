@@ -2781,3 +2781,25 @@ of Msg, Logic and the probe with frozen Gate, File and SDK fixtures.
 The two-group remote projection regression with PostgreSQL promotion
 and Logic replacement reconciled in 27.711 seconds. All voters agreed
 through [50, 15]. This was a functional test, not the 24-hour gate.
+
+## Standalone channel membership and snapshots
+
+With PRIVCHAT_REMOTE_CHANNELS enabled, a single Msg uses Logic's channel
+index and snapshot operations for channel lists and point reads. A cached
+Direct no longer short-circuits membership discovery during related-user
+sync. Each page holds at most 256 IDs and flags, with four concurrent
+snapshot requests per list. A snapshot uses one repeatable-read transaction.
+The list as a whole can span changes in membership.
+
+In the two-Gate standalone fixture a native client opened a Direct twice,
+pinned, muted and hid it, then verified that related-user sync included
+the peer. PostgreSQL logs required both index and snapshot queries on the
+Logic channel connection. All ten SDK phases passed with two File workers.
+Msg, Logic and the probe used development builds with frozen Gate, File
+and SDK fixtures. The selected Rust suites passed 48 tests and six Python
+suites passed 83. This fixture does not measure large-list latency.
+
+The two-group regression replaced Logic and promoted PostgreSQL. After
+a lost acknowledgement and forced termination, retry recovered the same
+ID with one commit. Reads reconciled in 27.67 seconds and all three
+voters agreed through [50, 15]. The 24-hour gate remains separate.

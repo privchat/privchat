@@ -2298,7 +2298,7 @@ impl ChannelService {
     /// 获取会话（返回 Option，用于可选场景）
     pub async fn get_channel_opt(&self, channel_id: u64) -> Option<Channel> {
         // Remote applies and replay do not pass through this process's cache.
-        if regional::enabled() {
+        if regional::enabled() || self.channel_writer.get().is_some() {
             return self.regional_snapshot(channel_id, None).await.ok().flatten();
         }
         if let Some(conv) = self.channels.read().await.get(&channel_id) {
@@ -2478,7 +2478,7 @@ impl ChannelService {
 
     /// 获取会话（返回 Result，用于需要错误处理的场景）
     pub async fn get_channel(&self, channel_id: &u64) -> std::result::Result<Channel, ServerError> {
-        let channel = if regional::enabled() {
+        let channel = if regional::enabled() || self.channel_writer.get().is_some() {
             self.regional_snapshot(*channel_id, None).await?
         } else {
             self.get_channel_opt(*channel_id).await
@@ -2515,7 +2515,7 @@ impl ChannelService {
     }
 
     pub async fn try_user_channels(&self, user_id: u64) -> Result<ChannelListResponse> {
-        if regional::enabled() {
+        if regional::enabled() || self.channel_writer.get().is_some() {
             let mut channels: Vec<_> = self.regional_list(user_id).await?
                 .into_iter().map(|(channel, _)| channel).collect();
             channels.sort_by(|a, b| b.last_message_at.cmp(&a.last_message_at));
@@ -3486,7 +3486,7 @@ impl ChannelService {
     /// 获取增强的用户会话列表（包含预览、未读、置顶等信息）
     pub async fn get_user_channels_enhanced(&self, user_id: u64) -> EnhancedChannelListResponse {
         let mut fresh = std::collections::HashMap::new();
-        let channel_ids: Vec<u64> = if regional::enabled() {
+        let channel_ids: Vec<u64> = if regional::enabled() || self.channel_writer.get().is_some() {
             for (channel, flags) in self.regional_list(user_id).await.unwrap_or_default() {
                 fresh.insert(channel.id, (channel, flags));
             }
