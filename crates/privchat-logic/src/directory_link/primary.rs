@@ -4,12 +4,12 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
 
-pub(super) async fn connect(url: &str, access: Access, limit: u32) -> sqlx::Result<PgPool> {
+pub(crate) async fn connect(url: &str, access: Access, limit: u32) -> sqlx::Result<PgPool> {
     PgPoolOptions::new()
         .max_connections(limit)
         .acquire_timeout(Duration::from_secs(3))
@@ -86,6 +86,20 @@ mod tests {
             pool.close().await;
             std::fs::remove_file(&route)?;
         }
+        // A writable server may still route the projection role to a
+        // read-only session. Never silently override its transaction mode.
+        symlink(&primary, &route)?;
+        let restricted = format!("{url}&options=-c%20default_transaction_read_only%3Don");
+        let probe = PgPool::connect(&restricted).await?;
+        let flags: (bool, bool) = sqlx::query_as(
+            "SELECT pg_is_in_recovery(),current_setting('transaction_read_only')::boolean",
+        )
+        .fetch_one(&probe)
+        .await?;
+        assert_eq!(flags, (false, true));
+        probe.close().await;
+        assert!(crate::remote_projection::Service::connect(&restricted).await.is_err());
+        let _projection = crate::remote_projection::Service::connect(&url).await?;
         Ok(())
     }
 }

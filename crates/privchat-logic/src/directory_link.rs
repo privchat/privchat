@@ -22,10 +22,7 @@ pub struct PublicationService {
 }
 impl PublicationService {
     pub async fn connect(url: &str) -> Result<Self> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .connect(url)
-            .await?;
+        let pool = primary::connect(url, primary::Access::Read, 4).await?;
         sqlx::query("SELECT u.file_id,u.uploader_id,o.plaintext_size,o.plaintext_sha256 FROM public.privchat_file_uploads u JOIN public.privchat_attachment_objects o USING(object_id) LIMIT 0").execute(&pool).await?;
         Ok(Self {
             writer: None,
@@ -34,10 +31,7 @@ impl PublicationService {
         })
     }
     pub async fn with_writer(mut self, url: &str) -> Result<Self> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(4)
-            .connect(url)
-            .await?;
+        let pool = primary::connect(url, primary::Access::Write, 4).await?;
         let ok:bool=sqlx::query_scalar("SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off' AND to_regclass('public.privchat_file_publication_grants') IS NOT NULL").fetch_one(&pool).await?;
         ensure!(ok, "publication requires a migrated writable primary");
         sqlx::query("SELECT g.callback_sha256,u.callback_sha256
@@ -131,7 +125,16 @@ impl PublicationService {
 }
 
 mod admission;
-mod primary;
+pub(crate) mod primary;
+
+impl Directory {
+    /// The standalone Logic listener owns this pool for its entire lifetime.
+    pub async fn connect(url: &str, cluster: String) -> Result<Self> {
+        let pool = primary::connect(url, primary::Access::Write, 8).await?;
+        Self::open(pool, cluster).await
+    }
+}
+
 mod login_writer;
 pub use login_writer::mark_login_writer;
 
@@ -145,10 +148,7 @@ pub struct ModerationService {
 }
 impl ModerationService {
     pub async fn connect(url: &str) -> Result<Self> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(8)
-            .connect(url)
-            .await?;
+        let pool = primary::connect(url, primary::Access::Read, 8).await?;
         for sql in [
             "SELECT group_id,user_id,role,left_at,mute_until FROM privchat_group_members LIMIT 0",
             "SELECT sender_id,device_id,local_message_id FROM privchat_client_msg_registry LIMIT 0",

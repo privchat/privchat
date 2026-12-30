@@ -2505,11 +2505,28 @@ the replacement and its seed preference intact.
 
 ### PostgreSQL role checks after reconnect
 
-Logic checks every new physical connection used by standalone login history,
-administrative reads, login writes and regional planning. History and admin
-sessions enable read-only transactions on the primary. Login writers and
-regional planners require writable transactions. A connection to a physical
-standby is rejected even if read-only queries would otherwise succeed.
+The standalone Logic binary checks every new physical connection in its
+service pools, including replacements after failover. All endpoints must
+target the same authoritative PostgreSQL primary. A physical standby is
+rejected even when it could serve the query. The checks verify recovery
+state and transaction mode. They cannot identify two unrelated writable
+primaries.
+
+| Pool | Transaction mode | Connection limit |
+| --- | --- | ---: |
+| Service directory | Writable | 8 |
+| Publication verification | Read-only | 4 |
+| Publication grants and claims | Writable | 4 |
+| Moderation and approval queries | Read-only | 8 |
+| Login history | Read-only | 4 |
+| Administrative reads | Read-only | 4 |
+| Standalone login writes | Writable | 8 |
+| Regional planning | Writable | 4 |
+| Regional projection | Writable | 17 |
+
+Only enabled pools consume connections. The checks apply to the dedicated
+service constructors. Code injecting an existing pool via `Directory::open`
+must enforce its own endpoint policy.
 Pool acquisition is bounded at three seconds. Shorter RPC deadlines still
 apply. This checks a new connection only. Operators must still fence the
 old primary and terminate its sessions during a promotion.
@@ -2519,4 +2536,5 @@ on PATH. The isolated test starts a local primary and a streaming replica
 on private Unix sockets. It redirects a one-connection pool after the first
 connection closes, checks that the replica is independently reachable but
 rejected by the pool, then switches back and verifies the transaction mode
-on the replacement session. It exercises both read and write pools.
+on the replacement session. It exercises both read and write pools and
+checks that a read-only primary session cannot start the remote projector.

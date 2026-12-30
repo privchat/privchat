@@ -77,11 +77,7 @@ async fn main() -> Result<()> {
             "duplicate peer fingerprint"
         );
     }
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&std::env::var("DATABASE_URL")?)
-        .await?;
-    let dir = Directory::open(pool, cfg.cluster).await?;
+    let dir = Directory::connect(&std::env::var("DATABASE_URL")?, cfg.cluster).await?;
     dir.version().await?;
     let admin_reads = std::env::var_os("PRIVCHAT_ADMIN_READ_DATABASE_URL");
     ensure!(admin_reads.is_none() || args[0] == "--reads", "administrative reads require --reads");

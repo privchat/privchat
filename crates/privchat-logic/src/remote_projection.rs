@@ -61,16 +61,8 @@ impl ProjectionStore {
 pub struct Service(ProjectionStore);
 impl Service {
     pub async fn connect(url: &str) -> Result<Self> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(17)
-            .connect(url)
-            .await?;
-        let writable: bool = sqlx::query_scalar(
-            "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off'",
-        )
-        .fetch_one(&pool)
-        .await?;
-        ensure!(writable, "projection requires writable PostgreSQL");
+        use crate::directory_link::primary::{connect, Access};
+        let pool = connect(url, Access::Write, 17).await?;
         Ok(Self(pool.into()))
     }
     pub(crate) async fn recover(

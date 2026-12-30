@@ -27,14 +27,13 @@ async fn start(d: &Directory, p: &Principal, epoch: Uuid) -> Result<Token> {
 async fn two_logic_replicas_fence_replays_and_restore() -> Result<()> {
     let url = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
     let first = PgPool::connect(&url).await?;
-    let second = PgPool::connect(&url).await?;
     let mut conn = first.acquire().await?;
     migrate::apply_pending(&mut conn, |_| {}).await?;
     assert!(migrate::apply_pending(&mut conn, |_| {}).await?.is_empty());
     drop(conn);
     let cluster = Uuid::new_v4().to_string();
     let a = Directory::open(first.clone(), cluster.clone()).await?;
-    let b = Directory::open(second, cluster.clone()).await?;
+    let b = Directory::connect(&url, cluster.clone()).await?;
     let initial = a.version().await?;
     assert_eq!(initial, b.version().await?);
     let epoch = initial.epoch;
