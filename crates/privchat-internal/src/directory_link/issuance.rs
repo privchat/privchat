@@ -7,20 +7,32 @@ pub const ISSUER: i64 = 8;
 pub enum Request<'a> {
     Exists([u8; 32]),
     Allocate,
+    Callback {
+        user: i64,
+        file: i64,
+        digest: [u8; 32],
+    },
     Grant {
         node: &'a str,
         generation: i64,
         expiry: i64,
+        callback: [u8; 32],
         reservation: &'a Reservation,
     },
 }
 pub enum Command<'a> {
     Exists([u8; 32]),
     Allocate,
+    Callback {
+        user: i64,
+        file: i64,
+        digest: [u8; 32],
+    },
     Grant {
         node: &'a str,
         generation: i64,
         expiry: i64,
+        callback: Option<[u8; 32]>,
         reservation: Reservation,
     },
 }
@@ -34,7 +46,15 @@ impl Request<'_> {
                 b.put_slice(&hash);
             }
             Self::Allocate => b.put_u8(2),
+            Self::Callback { user, file, digest } => {
+                ensure!(user > 0 && file > 0, "invalid callback identity");
+                b.put_u8(5);
+                b.put_i64(user);
+                b.put_i64(file);
+                b.put_slice(&digest);
+            }
             Self::Grant {
+                callback,
                 node,
                 generation,
                 expiry,
@@ -44,7 +64,8 @@ impl Request<'_> {
                     (1..=128).contains(&node.len()) && generation > 0 && expiry > 0,
                     "invalid File owner"
                 );
-                b.put_u8(3);
+                b.put_u8(4);
+                b.put_slice(&callback);
                 b.put_u8(node.len() as u8);
                 b.put_slice(node.as_bytes());
                 b.put_i64(generation);
@@ -63,7 +84,22 @@ pub fn decode(data: &[u8]) -> Result<(Token, Command<'_>)> {
     let cmd = match r.byte()? {
         1 => Command::Exists(r.take(32)?.try_into()?),
         2 => Command::Allocate,
-        3 => {
+        5 => {
+            let user = r.number()?;
+            let file = r.number()?;
+            ensure!(user > 0 && file > 0, "invalid callback identity");
+            Command::Callback {
+                user,
+                file,
+                digest: r.take(32)?.try_into()?,
+            }
+        }
+        tag @ (3 | 4) => {
+            let callback = if tag == 4 {
+                Some(r.take(32)?.try_into()?)
+            } else {
+                None
+            };
             let node = r.text()?;
             let generation = r.number()?;
             let expiry = r.number()?;
@@ -72,6 +108,7 @@ pub fn decode(data: &[u8]) -> Result<(Token, Command<'_>)> {
             return Ok((
                 token,
                 Command::Grant {
+                    callback,
                     node,
                     generation,
                     expiry,
@@ -102,7 +139,7 @@ impl Client {
         let value = i64::from_be_bytes(data.as_ref().try_into()?);
         ensure!(
             match q {
-                Request::Exists(_) => matches!(value, 0 | 1),
+                Request::Exists(_) | Request::Callback { .. } => matches!(value, 0 | 1),
                 Request::Allocate => value > 0,
                 Request::Grant { reservation, .. } =>
                     value > 0 && value as u64 == reservation.input.reserved_file_id,
@@ -143,16 +180,34 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
         },
     };
     let grant = |generation| Request::Grant {
+        callback: [9; 32],
         node: "file-2",
         generation,
         expiry: 99,
         reservation: &reservation,
     };
-    for q in [Request::Allocate, Request::Exists([7; 32]), grant(2)] {
+    for q in [
+        Request::Allocate,
+        Request::Exists([7; 32]),
+        grant(2),
+        Request::Callback {
+            user: 5,
+            file: 7,
+            digest: [8; 32],
+        },
+    ] {
         let frame = q.encode(t)?;
         let (token, cmd) = decode(&frame)?;
         assert!(token == t);
         match (q, cmd) {
+            (
+                Request::Callback { .. },
+                Command::Callback {
+                    user: 5,
+                    file: 7,
+                    digest,
+                },
+            ) => assert_eq!(digest, [8; 32]),
             (Request::Allocate, Command::Allocate) => {}
             (Request::Exists(a), Command::Exists(b)) => assert_eq!(a, b),
             (
@@ -161,9 +216,11 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
                     node: "file-2",
                     generation: 2,
                     expiry: 99,
+                    callback: Some(callback),
                     reservation: r,
                 },
             ) => {
+                assert_eq!(callback, [9; 32]);
                 assert_eq!(r.encode()?, reservation.encode()?);
             }
             _ => panic!("wrong command"),
@@ -178,6 +235,15 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
         invalid[..16].fill(0);
         assert!(decode(&invalid).is_err());
     }
+    // A pre-migration issuer sent tag 3 without a callback digest.
+    let mut prefix = BytesMut::new();
+    put_token(&mut prefix, t);
+    let modern = grant(2).encode(t)?;
+    let body = prefix.len() + 1 + 32;
+    prefix.put_u8(3);
+    prefix.put_slice(&modern[body..]);
+    assert!(matches!(decode(&prefix)?.1, Command::Grant { callback: None, .. }));
+    assert!(Request::Callback { user: 0, file: 1, digest: [8; 32] }.encode(t).is_err());
     assert!(grant(0).encode(t).is_err());
     Ok(())
 }

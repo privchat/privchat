@@ -40,6 +40,10 @@ impl PublicationService {
             .await?;
         let ok:bool=sqlx::query_scalar("SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off' AND to_regclass('public.privchat_file_publication_grants') IS NOT NULL").fetch_one(&pool).await?;
         ensure!(ok, "publication requires a migrated writable primary");
+        sqlx::query("SELECT g.callback_sha256,u.callback_sha256
+            FROM public.privchat_file_publication_grants g
+            JOIN public.privchat_file_uploads u USING (file_id) LIMIT 0")
+            .execute(&pool).await?;
         self.writer = Some(pool);
         Ok(self)
     }
@@ -75,14 +79,18 @@ impl PublicationService {
                     .fetch_one(pool)
                     .await?
             }
+            Command::Callback { user, file, digest } => {
+                i64::from(crate::file_upload::matches_callback(pool, user, file, &digest).await?)
+            }
             Command::Grant {
+                callback,
                 node,
                 generation,
                 expiry,
                 reservation,
             } => {
                 d.require_private_target(token, node, generation).await?;
-                crate::file_grant::issue(pool, d.cluster(), node, &reservation, expiry).await?;
+                crate::file_grant::issue(pool, d.cluster(), node, &reservation, expiry, callback).await?;
                 reservation.input.reserved_file_id as i64
             }
         };

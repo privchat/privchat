@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use privchat::rpc::file::request_chunked_upload_token::{
     issue_chunked_upload_token, ChunkedTokenServices,
 };
+use privchat::rpc::file::upload_callback::verify_published_callback;
 use privchat_protocol::rpc::FileRequestChunkedUploadTokenRequest;
 use std::{fs, time::Duration};
 
@@ -152,6 +153,8 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                     .is_empty()
                     == (end == sealed.len())
             );
+            ensure!(verify_published_callback(service, *uid, token, *id)
+                .await.unwrap_err().code_value() == privchat::rpc::RpcError::validation("pending").code_value());
             if end == sealed.len() {
                 for _ in 0..2 {
                     let result = client
@@ -166,6 +169,21 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                         file_id_of(&result) == *id
                             && result["data"]["storage_source_id"] == 16 + owner
                     );
+                }
+                for _ in 0..2 {
+                    verify_published_callback(service, *uid, token, *id).await
+                        .map_err(|_| anyhow::anyhow!("private upload callback failed"))?;
+                }
+                let bad = format!("{}{}", &token[..token.len()-1],
+                    if token.ends_with('0') { '1' } else { '0' });
+                for (user, bearer, file) in [
+                    (*uid + 1, token.as_str(), *id),
+                    (*uid, bad.as_str(), *id),
+                    (*uid, token.as_str(), uploads[(index + 1) % uploads.len()].3),
+                ] {
+                    let rejected = verify_published_callback(service, user, bearer, file).await;
+                    ensure!(rejected.unwrap_err().code_value() ==
+                        privchat::rpc::RpcError::validation("mismatch").code_value());
                 }
                 let meta = auditor
                     .get_by_file_id(*id)
@@ -241,6 +259,8 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                     claimed.uploader_id == claimant && claimed.original_filename == "claimant.bin"
                 );
                 ensure!(claimed.object.object_id == meta.object.object_id);
+                ensure!(verify_published_callback(service, claimant, token, claimed.file_id)
+                    .await.unwrap_err().code_value() == privchat::rpc::RpcError::validation("claim").code_value());
                 use privchat::rpc::file::upload_callback::verify_non_chunked_callback;
                 verify_non_chunked_callback(
                     service,

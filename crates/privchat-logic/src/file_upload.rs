@@ -24,6 +24,26 @@ use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, PlacementError>;
 
+/// Completed private uploads bind their original bearer digest to the uploader.
+/// Legacy rows retain owner-only replay. Claims always use the claim path.
+pub async fn matches_callback(
+    pool: &PgPool,
+    user: i64,
+    file: i64,
+    digest: &[u8; 32],
+) -> std::result::Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (
+        SELECT 1 FROM public.privchat_file_uploads u
+        JOIN public.privchat_attachment_objects o USING (object_id)
+        WHERE u.file_id=$1 AND u.uploader_id=$2 AND u.claim_key_hash IS NULL
+        AND (u.callback_sha256 IS NULL OR u.callback_sha256=$3))")
+        .bind(file)
+        .bind(user)
+        .bind(digest.as_slice())
+        .fetch_one(pool)
+        .await
+}
+
 /// Shared by embedded commits, Raft preflight and replay. Keep the binding
 /// in the same transaction as the message and its attachment references.
 pub async fn bind_message(
@@ -306,12 +326,13 @@ impl FileUploadRepository {
             .begin()
             .await
             .map_err(|e| Self::map_lock_error("开启上传收敛事务失败", e))?;
-        self.record_in(tx, upload).await
+        self.record_in(tx, upload, None).await
     }
     pub(crate) async fn record_in(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         upload: PublishedUpload,
+        callback: Option<&[u8]>,
     ) -> Result<FileMetadata> {
         let input = upload.placement;
         let placement = crate::placement::converge_upload(&mut tx, &input).await?;
@@ -340,17 +361,29 @@ impl FileUploadRepository {
                 encryption_key_id: placement.encryption_key_id,
             },
         };
-        self.finish_publication(tx, &meta).await
+        self.finish_with_callback(tx, &meta, callback).await
     }
 
     /// Resolve replay and deduplication against the actual stored object.
     /// The returned digest and size must describe the winning ciphertext.
     pub async fn finish_publication(
         &self,
-        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
         meta: &FileMetadata,
     ) -> Result<FileMetadata> {
-        self.insert_within(&mut tx, meta).await?;
+        self.finish_with_callback(tx, meta, None).await
+    }
+
+    async fn finish_with_callback(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        meta: &FileMetadata,
+        callback: Option<&[u8]>,
+    ) -> Result<FileMetadata> {
+        let inserted = self.insert_within(&mut tx, meta, callback).await?;
+        if !inserted && callback.is_some() {
+            return Err(PlacementError::Database("reserved upload already exists".into()));
+        }
         let stored = Self::get_by_file_id_within(&mut tx, meta.file_id)
             .await?
             .ok_or_else(|| PlacementError::Database("上传记录不可见".into()))?;
@@ -373,14 +406,15 @@ impl FileUploadRepository {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         meta: &FileMetadata,
+        callback: Option<&[u8]>,
     ) -> Result<bool> {
         let done = sqlx::query(
             r#"
             INSERT INTO privchat_file_uploads (
                 file_id, original_filename, file_type, mime_type,
                 object_id, uploader_id, uploader_ip, uploaded_at,
-                width, height, business_type, business_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                width, height, business_type, business_id, callback_sha256
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             ON CONFLICT (file_id) DO NOTHING
             "#,
         )
@@ -396,6 +430,7 @@ impl FileUploadRepository {
         .bind(meta.height.map(|v| v as i32))
         .bind(&meta.business_type)
         .bind(&meta.business_id)
+        .bind(callback)
         .execute(&mut **tx)
         .await
         .map_err(|e| PlacementError::Database(format!("插入上传记录失败: {e}")))?;

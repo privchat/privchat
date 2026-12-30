@@ -91,7 +91,8 @@ class UploadProbe:
         if part == 2 and self.issuer.wait(timeout=5) != 0:
             raise RuntimeError("upload issuer failed")
         rows = self.sql("""
-            SELECT count(*),count(DISTINCT g.node),count(g.sealed),count(u.file_id)
+            SELECT count(*),count(DISTINCT g.node),count(g.sealed),
+                   count(u.file_id) FILTER (WHERE u.callback_sha256=g.callback_sha256)
             FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
             WHERE g.cluster='fixture'""")
         if self.sql("SELECT last_value FROM fixture_grant_attempt") != str((3,4,4)[part] + self.attempt_offset):

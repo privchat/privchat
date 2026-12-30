@@ -1099,6 +1099,24 @@ impl FileService {
             .await
     }
 
+    pub(crate) async fn matches_upload_callback(
+        &self,
+        user: i64,
+        file: i64,
+        digest: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        if let Some(owner) = self.remote_file_issuer() {
+            let request = privchat_internal::directory_link::issuance::Request::Callback {
+                user, file, digest,
+            };
+            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+            return Ok(owner.issue_file(request, trace).await? == 1);
+        }
+        Ok(privchat_logic::file_upload::matches_callback(
+            self.file_upload_repo.pool(), user, file, &digest,
+        ).await?)
+    }
+
     pub(crate) fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
         self.proxy_opener.get().filter(|owner| owner.remote_grants())
     }

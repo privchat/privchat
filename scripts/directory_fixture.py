@@ -310,7 +310,7 @@ class PromotionAudit:
 
     leases = """SELECT role,node,generation,lease_id FROM privchat_service_slots
                 WHERE cluster='fixture' ORDER BY role,node"""
-    files = """SELECT file_id,node,identity,expires_at,sealed IS NULL
+    files = """SELECT file_id,node,identity,callback_sha256,expires_at,sealed IS NULL
                FROM privchat_file_publication_grants WHERE cluster='fixture' ORDER BY file_id"""
 
     def __init__(self, sql, notice, tag):

@@ -339,6 +339,32 @@ pub async fn verify_non_chunked_callback(
     Ok(())
 }
 
+/// Verify the committed upload after the session has expired or lives on a private File volume.
+/// The caller must come from the authenticated RPC context.
+pub async fn verify_published_callback(
+    files: &crate::service::file_service::FileService,
+    caller: u64,
+    raw_token: &str,
+    reported: u64,
+) -> RpcResult<()> {
+    use sha2::{Digest, Sha256};
+    let invalid = || RpcError::validation("上传凭证与已发布文件不符");
+    if !crate::service::chunked_upload::looks_like_chunked_token(raw_token)
+        || caller == 0 || reported == 0
+    {
+        return Err(invalid());
+    }
+    let accepted = files.matches_upload_callback(
+        caller.try_into().map_err(|_| invalid())?,
+        reported.try_into().map_err(|_| invalid())?,
+        Sha256::digest(raw_token.trim().as_bytes()).into(),
+    ).await.map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?;
+    if !accepted {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// 分片上传的完成回调。
 async fn chunked_callback(
     services: &RpcServiceContext,
@@ -364,21 +390,11 @@ async fn chunked_callback(
             warn!("❌ 分片上传回调 secret 不符（file_id={reported}）");
             return Err(RpcError::validation("上传 token 无效".to_string()));
         }
-        // 目录已不在（上次 callback 已删 / 扫描已清 / 过期）：只要这条行确实是
-        // 调用者本人的，就是幂等成功——上传早已完成，回执重发而已。
+        // Private owners keep the manifest on File. A missing local session
+        // alone never proves publication.
         Err(OpenError::Gone) | Err(OpenError::Expired) => {
             let caller = crate::rpc::get_current_user_id(ctx)?;
-            let meta = services
-                .file_service
-                .get_file_metadata(reported)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-                .ok_or_else(|| RpcError::validation("file_id 不存在".to_string()))?;
-            if meta.uploader_id != caller {
-                warn!("❌ 分片上传回调 file_id={reported} 不属于调用者 {caller}");
-                return Err(RpcError::validation("file_id 与本次上传的身份不符".to_string()));
-            }
-            tracing::info!("♻️ 分片会话已清理，回调按幂等成功处理 file_id={reported}");
+            verify_published_callback(&services.file_service, caller, raw_token, reported).await?;
             return Ok(ok);
         }
         Err(OpenError::Io(e)) => return Err(RpcError::internal(e.to_string())),

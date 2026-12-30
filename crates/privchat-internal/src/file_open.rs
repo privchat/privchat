@@ -372,6 +372,7 @@ impl Opener {
     pub async fn grant(
         &self,
         opened: &Opened,
+        callback: [u8; 32],
         reservation: &crate::directory_link::publish::Reservation,
         trace: Uuid,
     ) -> Result<()> {
@@ -381,6 +382,7 @@ impl Opener {
         );
         self.issue_file(
             crate::directory_link::issuance::Request::Grant {
+                callback,
                 node: &opened.node,
                 generation: opened.target.generation,
                 expiry: opened.expiry,

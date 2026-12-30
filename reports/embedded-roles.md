@@ -978,6 +978,27 @@ error without a local database fallback. S3 multipart and whole-file byte
 transfers retain their existing paths. This option alone does not remove
 the application's other database dependencies.
 
+### Private upload completion callbacks
+
+Apply migration 016 before updating the Logic seeds, then upgrade issuers.
+The private upload grant carries a SHA-256 digest of the complete opaque
+token. Publication copies it to the original upload row in the same
+PostgreSQL transaction. A replay of a grant must match its digest. No
+bearer or site key is sent to the publication writer.
+
+With `remote_grants`, an expired or absent local chunk manifest triggers
+an issuer-only lookup over `PC/logic/file-issue/1` with the trace ID in
+msgtrans metadata. Logic checks the authenticated user, reported file ID,
+original upload and digest. A pending grant or a claim reference cannot
+satisfy this lookup. The check survives expiry and cleanup of the grant.
+An unavailable Logic service produces a retryable error. An existing
+local manifest with an invalid secret still fails before the lookup.
+
+Older grants and uploads lack the digest. For those records the missing
+session path retains the owner and published file ID check. Legacy
+issuers can finish in flight with the original grant frame. New issuers
+require upgraded Logic servers for both grant and callback operations.
+
 ### Claiming an existing attachment through Logic
 
 With `remote_grants` enabled, use the same publication writer and issuer
