@@ -1,5 +1,5 @@
 //! Registration and optional publication verification on authenticated msgtrans.
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use privchat_internal::{directory::Role, directory_agent::private_key};
 use privchat_logic::{
     directory::{Directory, Principal},
@@ -32,13 +32,23 @@ struct Peer {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "migrate" {
+        use sqlx::Connection;
+        let url = std::env::var("DATABASE_URL").context("migrate requires DATABASE_URL")?;
+        let mut connection = sqlx::PgConnection::connect(&url).await?;
+        let applied =
+            privchat_logic::migrate::apply_pending(&mut connection, |line| println!("{line}"))
+                .await?;
+        println!("Applied {} migrations", applied.len());
+        return Ok(());
+    }
     ensure!(
         args.len() == 3
             && (args[0] == "--directory-only"
                 || args[0] == "--publication"
                 || args[0] == "--reads")
             && args[1] == "--config-file",
-        "usage: privchat-logic (--directory-only | --publication | --reads) --config-file PATH"
+        "usage: privchat-logic migrate | privchat-logic (--directory-only | --publication | --reads) --config-file PATH"
     );
     let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     let mut allowed = HashMap::new();
