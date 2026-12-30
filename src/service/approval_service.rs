@@ -197,7 +197,7 @@ impl ApprovalService {
     /// 获取群组的所有待审批请求
     pub async fn get_pending_requests_by_group(&self, group_id: u64) -> Result<Vec<JoinRequest>> {
         if crate::regional::enabled() {
-            crate::regional::barrier()
+            let _view = crate::regional::approval_view()
                 .await
                 .map_err(crate::regional::failure)?;
             let mut pending = self.repo.list_pending_by_group(group_id).await?;
@@ -241,7 +241,7 @@ impl ApprovalService {
     /// 获取用户的加群请求历史
     pub async fn get_requests_by_user(&self, user_id: u64) -> Result<Vec<JoinRequest>> {
         if crate::regional::enabled() {
-            crate::regional::barrier()
+            let _view = crate::regional::approval_view()
                 .await
                 .map_err(crate::regional::failure)?;
             return self.repo.user_history(user_id).await;

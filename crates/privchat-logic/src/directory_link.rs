@@ -80,6 +80,12 @@ impl ModerationService {
         .fetch_one(&pool)
         .await?;
         ensure!(writer, "moderation requires a writable primary");
+        sqlx::query("SELECT * FROM privchat_group_join_requests LIMIT 0")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("SELECT group_id,status,join_policy,qr_key FROM privchat_groups LIMIT 0")
+            .execute(&self.pool)
+            .await?;
         self.planner = Some(pool);
         Ok(self)
     }
@@ -92,6 +98,10 @@ impl ModerationService {
         d.require_live_reader(who, token, Role::Msg).await?;
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::Approval(data) => {
+                ensure!(self.planner.is_some(), "approval disabled");
+                crate::approval::serve(&self.pool, data).await?
+            }
             Query::Membership(channel, user, data) => {
                 let pool = self
                     .planner

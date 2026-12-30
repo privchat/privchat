@@ -801,6 +801,36 @@ async fn extended_membership(
     };
     let request = Uuid::new_v4().to_string();
     apply(user, create(&request, true)).await?;
+    use privchat_logic::approval::{self, Answer, Read};
+    let read = |query: Read| async move {
+        let reply = remote.approval(&query.encode()?).await?;
+        query.decode_reply(&reply)
+    };
+    assert!(
+        matches!(read(Read::Expired(Utc::now())).await?,Answer::Expired(ids) if ids.contains(&request))
+    );
+    assert!(matches!(
+        read(Read::Pending {
+            group: g as u64,
+            user: user as u64,
+            qr: Some("obsolete".into())
+        })
+        .await?,
+        Answer::QrChanged
+    ));
+    assert!(
+        matches!(read(Read::Pending{group:g as u64,user:user as u64,qr:Some(key.clone())}).await?,Answer::Row(Some(row)) if row.request_id==request)
+    );
+    assert!(
+        matches!(read(Read::One(request.clone())).await?,Answer::Row(Some(row)) if row.message.as_deref()==Some("申请"))
+    );
+    assert!(
+        matches!(read(Read::Group(g as u64,None)).await?,Answer::Page(rows,false) if rows.len()==1&&rows[0].request_id==request)
+    );
+    assert!(approval::load_pending(pool)
+        .await?
+        .iter()
+        .any(|r| r.request_id == request));
     apply(
         user,
         Change::Application(Application::Expire {
@@ -855,8 +885,65 @@ async fn extended_membership(
         .await?;
     tx.commit().await?;
     assert!(plan(user, Change::QrJoin { key: old }).await.is_err());
-    apply(user, Change::QrJoin { key }).await?;
+    apply(user, Change::QrJoin { key: key.clone() }).await?;
     assert!(plan(user, Change::AdminDissolve).await.is_err());
+    assert!(
+        matches!(read(Read::Group(g as u64,None)).await?,Answer::Page(rows,false) if rows.is_empty())
+    );
+    let prefix = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO privchat_group_join_requests(request_id,group_id,user_id,method_type,status,created_at,updated_at) SELECT $1::text||i::text,$2,$3,'qrcode',2,now(),now() FROM generate_series(1,130) i")
+        .bind(&prefix).bind(g).bind(user).execute(pool).await?;
+    let mut cursor = None;
+    let mut seen = std::collections::HashSet::new();
+    for index in 0..3 {
+        let query = Read::History(user as u64, cursor.take());
+        let response = remote.approval(&query.encode()?).await?;
+        assert!(Read::History(owner as u64, None)
+            .decode_reply(&response)
+            .is_err());
+        assert!(query.decode_reply(&response[..response.len() - 1]).is_err());
+        let Answer::Page(rows, more) = query.decode_reply(&response)? else {
+            anyhow::bail!("wrong history response")
+        };
+        assert_eq!(more, index != 2);
+        for r in &rows {
+            assert!(seen.insert(r.request_id.clone()));
+        }
+        cursor = rows.last().map(|r| (r.created_at, r.request_id.clone()));
+    }
+    assert_eq!(seen.len(), 133);
+    let Change::Application(Application::Create(req)) = create(&Uuid::new_v4().to_string(), false)
+    else {
+        unreachable!()
+    };
+    approval::insert(pool, &req).await?;
+    assert!(
+        approval::update(
+            pool,
+            &req.request_id,
+            JoinRequestStatus::Rejected,
+            Some(owner as u64),
+            None,
+            Utc::now(),
+            true
+        )
+        .await?
+    );
+    assert!(
+        !approval::update(
+            pool,
+            &req.request_id,
+            JoinRequestStatus::Expired,
+            None,
+            None,
+            Utc::now(),
+            true
+        )
+        .await?
+    );
+    assert!(
+        matches!(read(Read::One(req.request_id.clone())).await?,Answer::Row(Some(r)) if r.status==JoinRequestStatus::Rejected)
+    );
     let dissolve = plan(owner, Change::AdminDissolve).await?.unwrap();
     let mut tx = pool.begin().await?;
     let retired = dissolve.retired_versions(&mut tx).await?.unwrap();

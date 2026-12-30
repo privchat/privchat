@@ -970,8 +970,7 @@ still checks the predecessor before applying the change.
 
 In plan mode, the pending group mute keeps a lookup marker and queries
 Logic for the sender during projection lag. It never copies a full
-roster over the network. Approval cache hydration, request lookups,
-history and the projection writer still use embedded storage.
+roster over the network. The projection writer still uses embedded storage.
 
 Extended requests use operation 4 under the same msgtrans selector.
 The 73-byte prefix includes the directory token, operation, channel and
@@ -983,3 +982,25 @@ rejected. Preserve enum ordering and field layout for that version.
 The original 160-byte request limit remains on listeners without
 a planner. Deploy all Logic seeds before enabling the new voters.
 The Raft WAL and client protocol remain unchanged.
+
+## Approval reads
+
+With `PRIVCHAT_REMOTE_MODERATION=plan`, the approval repository sends
+record lookups, pending checks with the current QR key, expiry scans,
+group queues and user history to Logic. Give the moderation read
+principal SELECT on the join request table and the group ID, status,
+join policy and QR key on the same primary. The planner checks these
+permissions at startup. A failed lookup never falls back to local SQL.
+The embedded modes use the same Logic queries in process.
+
+Operation 5 carries a leased Msg token and a versioned binary query.
+Pages contain up to 64 rows, ordered by descending creation time and
+request ID in byte order. The reply budget is 512 KiB. A row that
+cannot fit fails the read. Msg checks the requested subject and cursor
+before accepting a page. Regional lists hold a shared order guard from
+the projection barrier through the final page so membership writers
+cannot reorder the result. Expiry scans return at most 128 IDs.
+
+Only the embedded non-Raft startup path hydrates the approval cache.
+Regional servers skip that snapshot because projection recovery can
+still change pending rows. Their reads use the current projected state.

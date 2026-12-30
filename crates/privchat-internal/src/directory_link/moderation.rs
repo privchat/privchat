@@ -7,6 +7,7 @@ pub enum Query<'a> {
     Until(i64, i64),
     Plan(i64, i64, Action),
     Membership(i64, i64, &'a [u8]),
+    Approval(&'a [u8]),
     Claim(i64, &'a str, u64, bool),
 }
 impl<'a> Query<'a> {
@@ -14,6 +15,14 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
+            Self::Approval(data) => {
+                ensure!(
+                    (1..=MAX_CHANGE).contains(&data.len()),
+                    "invalid approval query"
+                );
+                b.put_u8(5);
+                b.extend_from_slice(data);
+            }
             Self::Membership(channel, user, change) => {
                 ensure!(
                     (1..=MAX_CHANGE).contains(&change.len()),
@@ -86,6 +95,13 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 5 {
+            ensure!(
+                (1..=MAX_CHANGE).contains(&r.0.len()),
+                "invalid approval query"
+            );
+            return Ok((token, Self::Approval(r.0)));
+        }
         let a = r.number()?;
         let b = r.number()?;
         ensure!(a > 0, "invalid moderation subject");
@@ -173,6 +189,11 @@ fn decode_plan(reply: &[u8], action: Action) -> Result<Option<Predecessor>> {
     Ok(Some(p))
 }
 impl Remote<'_> {
+    pub async fn approval(&self, data: &[u8]) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::Approval(data), self.trace)
+            .await
+    }
     pub async fn membership(&self, channel: i64, user: i64, change: &[u8]) -> Result<Bytes> {
         self.view
             .moderation_call(Query::Membership(channel, user, change), self.trace)

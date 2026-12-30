@@ -126,6 +126,13 @@ pub async fn barrier() -> Result<()> {
     }
     Ok(())
 }
+/// Keep approval status changes out of a paged read until its final page.
+pub(crate) async fn approval_view() -> Result<RwLockReadGuard<'static, ()>> {
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.read()).await?;
+    barrier().await?;
+    Ok(guard)
+}
+
 /// Batch heads require one quorum vector and one SQL snapshot across groups.
 pub(crate) async fn batch_view(
     ids: &[u64],
