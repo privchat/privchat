@@ -654,3 +654,4 @@ pub mod moderation;
 pub mod projection;
 
 pub mod publish;
+pub mod issuance;

@@ -32,12 +32,15 @@ class UploadProbe:
                               upload_url=bases[15+i].replace("/files", "/api/app/files")))
         issuer = json.loads((tmp/"issuer.json").read_text())
         (tmp/"issuer.json").write_text(json.dumps(dict(directory=issuer, files=files,
-                                                      independent_completion=True)))
+                                                      independent_completion=True, remote_grants=True)))
         (tmp/"file-ports.json").write_text(json.dumps(list(ports.values())))
         sql("""
             CREATE SEQUENCE fixture_grant_attempt;
             CREATE FUNCTION fixture_reject_first_grant() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
+                IF current_setting('application_name') <> 'logic-publication' THEN
+                    RAISE EXCEPTION 'unexpected grant writer';
+                END IF;
                 IF nextval('fixture_grant_attempt')=1 THEN
                     RAISE EXCEPTION 'reject first publication grant';
                 END IF;

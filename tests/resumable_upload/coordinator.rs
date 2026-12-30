@@ -11,8 +11,13 @@ use std::{fs, time::Duration};
 #[tokio::test]
 #[ignore = "requires the Phase 3 coordinator crash fixture"]
 async fn publish_across_coordinator_loss() -> Result<()> {
-    let pool = pool().await.context("missing database")?;
-    let rig = rig(pool.clone()).await;
+    // The issuer cannot fall back to PostgreSQL. A separate audit pool
+    // inspects the persisted identities and never enters the RPC context.
+    let disabled = pool().await.context("missing database")?;
+    disabled.close().await;
+    let rig = rig(disabled).await;
+    let pool = pool().await.context("missing audit database")?;
+    let auditor = privchat_logic::file_upload::FileUploadRepository::new(pool.clone());
     let service = &rig.state.file_service;
     service.configure_proxy_owner(serde_json::from_slice(&fs::read("issuer.json")?)?)?;
     let ports: [u16; 2] = serde_json::from_slice(&fs::read("file-ports.json")?)?;
@@ -61,7 +66,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                         business_type: "message".into(),
                         mime_type: "application/octet-stream".into(),
                         filename: None,
-                        force_upload: true,
+                        force_upload: false,
                         supported_upload_transports: Some(vec!["proxy_offset_v1".into()]),
                     },
                 )
@@ -162,8 +167,8 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                             && result["data"]["storage_source_id"] == 16 + owner
                     );
                 }
-                let meta = service
-                    .get_file_metadata(*id)
+                let meta = auditor
+                    .get_by_file_id(*id)
                     .await?
                     .context("missing publication")?;
                 ensure!(
@@ -180,6 +185,25 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 )
                     .bind(*uid as i64).bind(*id as i64).bind(digest).fetch_one(pool.as_ref()).await?;
                 ensure!(rows == 1);
+                let hit = issue_chunked_upload_token(
+                    &services,
+                    *uid,
+                    FileRequestChunkedUploadTokenRequest {
+                        plaintext_size: meta.object.plaintext_size as i64,
+                        plaintext_sha256: digest.clone(),
+                        file_type: "file".into(),
+                        business_type: "message".into(),
+                        mime_type: "application/octet-stream".into(),
+                        filename: None,
+                        force_upload: false,
+                        supported_upload_transports: Some(vec!["proxy_offset_v1".into()]),
+                    },
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("remote dedup lookup failed"))?;
+                ensure!(
+                    hit.already_exists && hit.claim_token.is_some() && hit.upload_token.is_none()
+                );
             }
         }
         fs::write(format!("upload-done-{stage}"), [])?;

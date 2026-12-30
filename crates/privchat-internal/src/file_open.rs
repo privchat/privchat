@@ -198,6 +198,8 @@ pub struct Config {
     #[serde(default)]
     pub independent_completion: bool,
     #[serde(default)]
+    pub remote_grants: bool,
+    #[serde(default)]
     pub remote_read_sources: Vec<u32>,
 }
 
@@ -287,6 +289,7 @@ fn owners(
         .collect()
 }
 pub struct Opened {
+    target: Target,
     pub token: String,
     pub expiry: i64,
     pub node: String,
@@ -294,6 +297,7 @@ pub struct Opened {
     pub source: Option<u32>,
 }
 pub struct Opener {
+    issuer: Option<crate::directory_agent::PublicationClient>,
     pub completion_cluster: Option<String>,
     reads: Vec<u32>,
     agent: Agent,
@@ -315,8 +319,17 @@ impl Opener {
                 .all(|f| f.storage_source_id.is_some() == cfg.independent_completion),
             "missing or unexpected owner source"
         );
+        ensure!(
+            !cfg.remote_grants || cfg.independent_completion,
+            "remote grants require private volumes"
+        );
         let c = cfg.directory;
+        let issuer = cfg
+            .remote_grants
+            .then(|| crate::directory_agent::PublicationClient::new(&c))
+            .transpose()?;
         Ok(Self {
+            issuer,
             completion_cluster: cfg.independent_completion.then(|| c.cluster.clone()),
             reads: cfg.remote_read_sources,
             owners: owners(cfg.file_node, cfg.file_server_name, cfg.files)?,
@@ -324,8 +337,52 @@ impl Opener {
             ca: std::fs::read_to_string(&c.ca)?,
             cert: std::fs::read_to_string(&c.certificate)?,
             key: private_key(&c.key)?,
-            agent: Agent::start(c, Role::Logic, None)?,
+            agent: if cfg.remote_grants {
+                Agent::start_issuer(c)?
+            } else {
+                Agent::start(c, Role::Logic, None)?
+            },
         })
+    }
+    pub fn remote_grants(&self) -> bool {
+        self.issuer.is_some()
+    }
+    pub async fn issue_file(
+        &self,
+        request: crate::directory_link::issuance::Request<'_>,
+        trace: Uuid,
+    ) -> Result<i64> {
+        self.issuer
+            .as_ref()
+            .context("remote issuance disabled")?
+            .issue_file(&self.agent.view(), request, trace)
+            .await
+    }
+    pub async fn grant(
+        &self,
+        opened: &Opened,
+        reservation: &crate::directory_link::publish::Reservation,
+        trace: Uuid,
+    ) -> Result<()> {
+        ensure!(
+            self.agent.view().permits(&opened.target),
+            "File owner expired"
+        );
+        self.issue_file(
+            crate::directory_link::issuance::Request::Grant {
+                node: &opened.node,
+                generation: opened.target.generation,
+                expiry: opened.expiry,
+                reservation,
+            },
+            trace,
+        )
+        .await?;
+        ensure!(
+            self.agent.view().permits(&opened.target),
+            "File owner changed"
+        );
+        Ok(())
     }
     fn candidates(&self) -> Vec<(&Owner, Target)> {
         let mut live: std::collections::HashMap<_, _> = self
@@ -510,6 +567,7 @@ impl Opener {
                 let expires = i64::from_be_bytes(reply[16..].try_into()?);
                 ensure!(expires > 0, "invalid upload expiry");
                 return Ok(Opened {
+                    target,
                     token,
                     expiry: expires,
                     node: owner.node.clone(),

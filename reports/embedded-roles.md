@@ -895,8 +895,9 @@ below. File requires no PostgreSQL credentials.
 1. Apply migration 014 on the application database. Configure every Logic
    publication seed as below and add `PRIVCHAT_PUBLICATION_WRITE_DATABASE_URL`
    for a writer on that same database. Grant publication and placement
-   transaction permissions and grant-table read/update access. The issuing
-   application needs insert and expired-grant cleanup permissions.
+   transaction permissions and grant-table read/update access. The process
+   issuing grants needs insert and expired-grant cleanup permissions,
+   attachment digest lookup and sequence access.
 2. Set the File peer capabilities to `6` on every Logic seed. On each
    enable `publication_lookup` and add the following `completion` section.
    The session root must resolve to `storage_root/tmp/uploads`. Supply
@@ -940,6 +941,42 @@ in `PRIVCHAT_FILE_OPENER`.
   ]
 }
 ```
+
+### Remote issuance on private volumes
+
+To move private proxy digest lookup, ID allocation and grant inserts to
+the independent Logic process, add `"remote_grants": true` alongside
+`independent_completion` in the opener JSON. The default is false for
+existing deployments. Shared staging cannot enable this option.
+
+1. Upgrade every Logic seed and configure a publication writer on the same
+   application primary as completion. Grant it SELECT on attachment objects,
+   USAGE on `privchat_file_uploads_id_seq`, and SELECT, INSERT and DELETE
+   on publication grants in addition to its completion permissions.
+2. Register the trusted opener with a dedicated pinned Logic certificate
+   and capability mask 8 on every seed. Preserve File mask 6. Never grant
+   issuer capability to an ordinary discovery client. The opener advertises
+   bit 8 only, so it cannot attract ordinary business traffic.
+3. Enable remote issuance on the opener. Drain or replace an old registration
+   before changing the peer mask. For rollback, restore the previous issuer
+   database permissions and peer configuration before disabling remote
+   issuance. Keep completion running for already issued grants.
+
+The issuer uses a separate cached mTLS msgtrans connection to the seeds.
+Selector `PC/logic/file-issue/1` and trace ID travel in metadata. The
+payload starts with the live directory token. Operation 1 checks a 32-byte
+digest, 2 reserves a positive sequence value, and 3 binds the selected
+File node and generation, expiry and immutable reservation. No upload
+bearer or attachment key goes to the grant writer. Logic validates the
+caller lease and checks the target generation before insertion. The
+opener rechecks its view before releasing the token. If a response is
+lost, a retry can leave an unused file ID. A matching unsealed grant
+may be replayed without changing the owner, identity or expiry.
+
+Explicit refusal terminates the request. Unavailability returns a retryable
+error without a local database fallback. S3 multipart, whole-file uploads
+and subsequent claim redemption retain their existing paths. This option
+alone does not remove the application's other database dependencies.
 
 On each application instance keep the default source for embedded uploads
 and add a URL mapping for each private volume. For example,
@@ -1537,9 +1574,11 @@ The remote projection crash stage registers two private File workers
 with the same Logic process used by both Gates and three Msg voters.
 Each worker has its own volume, HTTPS read origin and source ID. The
 Rust harness calls the application token issuer with a separate Logic
-client identity. The issuer runs embedded Logic code with application
-database access. It exercises the real msgtrans session open and grant
-path but does not establish client RPC availability through a failed Msg.
+identity and a closed application pool. It uses a separate audit pool
+for assertions. Both grant insertion and sealing must go through the
+independent Logic writer. Each published attachment is requested again
+to check the remote digest hit without allocating another grant. This
+probe does not establish client RPC availability through a failed Msg.
 
 The fixture rejects the first grant insert after File opens the session.
 Issuance must fail without returning a bearer. Two subsequent requests with distinct
@@ -1727,3 +1766,19 @@ File regression cases passed in 106.29 s.
 The issuer in this probe is the production application function inside
 the test executable. It still accesses PostgreSQL through embedded Logic.
 This result does not certify a database-free Msg or a full frozen release.
+
+### Remote grant writer validation
+
+With the application issuer pool closed, the rebuilt Logic process
+handled digest misses, file ID allocation, grant insertion and sealing.
+The fixture's first insert was rejected. Subsequent uploads reached
+publication counts 0, 1 and 3. All three repeat lookups returned claim
+tokens without issuing new grants. The separate audit pool observed
+the expected rows. Coordinator 1 was replaced by 2 with message recovery
+in 22.764 s and matching applied prefixes [33, 15]. The five independent
+File cases also passed in 104.06 s.
+
+This diagnostic build used the new Logic and application harness,
+existing Gate, Msg and File binaries from fe7ea20 and SDK a237044.
+It covers private proxy issuance only. The full release still requires
+a single frozen build and both long-running acceptance paths.

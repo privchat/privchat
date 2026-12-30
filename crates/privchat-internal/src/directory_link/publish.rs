@@ -44,7 +44,7 @@ impl Reservation {
         ensure!(b.len() <= 8192, "oversized grant");
         Ok(b.freeze())
     }
-    fn decode(data: &[u8]) -> Result<Self> {
+    pub(super) fn decode(data: &[u8]) -> Result<Self> {
         let mut r = Reader(data);
         let upload = r.take(16)?.try_into()?;
         let source = u32::from_be_bytes(r.take(4)?.try_into()?);

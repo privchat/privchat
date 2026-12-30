@@ -43,6 +43,39 @@ impl PublicationService {
         self.writer = Some(pool);
         Ok(self)
     }
+    async fn issue(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+        use privchat_internal::directory_link::issuance::{decode, Command};
+        let _permit = self.permits.try_acquire()?;
+        let pool = self
+            .writer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("issuance disabled"))?;
+        let (token, request) = decode(wire)?;
+        d.require_issuer(who, token).await?;
+        let value: i64 = match request {
+            Command::Exists(hash) => {
+                let hit:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)")
+                    .bind(hex::encode(hash)).fetch_one(pool).await?;
+                i64::from(hit)
+            }
+            Command::Allocate => {
+                sqlx::query_scalar("SELECT nextval('public.privchat_file_uploads_id_seq')")
+                    .fetch_one(pool)
+                    .await?
+            }
+            Command::Grant {
+                node,
+                generation,
+                expiry,
+                reservation,
+            } => {
+                d.require_private_target(token, node, generation).await?;
+                crate::file_grant::issue(pool, d.cluster(), node, &reservation, expiry).await?;
+                reservation.input.reserved_file_id as i64
+            }
+        };
+        Ok(value.to_be_bytes().to_vec())
+    }
     async fn publish(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
         let _permit = self.permits.try_acquire()?;
         let pool = self
@@ -459,20 +492,31 @@ impl SessionHandler for Handler {
             });
             return;
         }
+        use privchat_internal::directory_link::issuance::HEADER as ISSUE;
         use privchat_internal::directory_link::publish::HEADER as PUBLISH;
-        if let Ok(trace) = trace_header::decode(PUBLISH, packet.metadata()) {
+        let request = [ISSUE, PUBLISH].into_iter().find_map(|selector| {
+            trace_header::decode(selector, packet.metadata())
+                .ok()
+                .map(|t| (selector, t))
+        });
+        if let Some((selector, trace)) = request {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let response = match (&self.publication, who) {
-                (Some(service), Some(who)) => tokio::time::timeout(
-                    DEADLINE / 2,
-                    service.publish(&self.directory, &who, packet.payload()),
-                )
+                (Some(service), Some(who)) => tokio::time::timeout(DEADLINE / 2, async {
+                    if selector == ISSUE {
+                        service.issue(&self.directory, &who, packet.payload()).await
+                    } else {
+                        service
+                            .publish(&self.directory, &who, packet.payload())
+                            .await
+                    }
+                })
                 .await
                 .ok()
                 .and_then(Result::ok),
                 _ => None,
             };
-            if let Ok(h) = trace_header::encode(PUBLISH, trace) {
+            if let Ok(h) = trace_header::encode(selector, trace) {
                 let _ = tokio::time::timeout(
                     DEADLINE / 2,
                     reply.respond_with_options(

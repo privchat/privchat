@@ -195,6 +195,16 @@ impl Agent {
         };
         Self::start_mask(config, Role::File, Some(address), mask)
     }
+    pub(crate) fn start_issuer(config: Settings) -> Result<Self> {
+        let agent = Self::start_mask(
+            config,
+            Role::Logic,
+            None,
+            crate::directory_link::issuance::ISSUER,
+        )?;
+        agent.view().set_ready(true);
+        Ok(agent)
+    }
     fn start_mask(
         config: Settings,
         role: Role,
@@ -547,6 +557,19 @@ impl PublicationClient {
             cert: std::fs::read_to_string(&cfg.certificate)?,
             key: private_key(&cfg.key)?,
         })
+    }
+    pub(crate) async fn issue_file(
+        &self,
+        view: &View,
+        request: crate::directory_link::issuance::Request<'_>,
+        trace: Uuid,
+    ) -> Result<i64> {
+        // A definitive application refusal must not be retried on another seed.
+        self.call(view, |client, grant| async move {
+            client.issue_file(request, grant, trace).await
+        })
+        .await?
+        .context("issuance denied")
     }
     pub async fn publish(
         &self,

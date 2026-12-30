@@ -277,13 +277,13 @@ impl FileService {
         &self,
         root: &std::path::Path,
         input: privchat_file::chunked_upload::NewSession,
+        trace: uuid::Uuid,
     ) -> Result<(String, String, i64, Option<String>)> {
         use privchat_file::chunked_upload::{ChunkedSession, new_session_ids};
         let Some(owner) = self.proxy_opener.get() else {
             let (session, token, expiry) = ChunkedSession::create(root, input)?;
             return Ok((session.upload_id().to_owned(), token, expiry, None));
         };
-        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
         let reservation = input.reserved_file_id;
         let ids = new_session_ids();
         let upload_id = ids.upload_id.clone();
@@ -1097,6 +1097,10 @@ impl FileService {
         self.file_upload_repo
             .find_claimed(uploader_id, claim_key_hash)
             .await
+    }
+
+    pub(crate) fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
+        self.proxy_opener.get().filter(|owner| owner.remote_grants())
     }
 
     /// 预分配一个 `file_id`（在接收字节之前）。

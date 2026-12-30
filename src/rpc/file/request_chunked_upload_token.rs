@@ -142,13 +142,35 @@ pub async fn issue_chunked_upload_token(
     let sealed_size = Some(frozen.sealed_size);
 
     // ---- 2.1 秒传预检：命中就回 claim_token，不建任何目录（协商校验已在它之前）----
+    use privchat_internal::directory_link::issuance::Request as Issue;
+    let issuer = services
+        .file_service
+        .remote_file_issuer()
+        .filter(|_| transport != TRANSPORT_S3_MULTIPART_V1);
+    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+    let unavailable = |_| {
+        RpcError::from(crate::error::ServerError::ServiceUnavailable(
+            "File issuance unavailable".into(),
+        ))
+    };
     if !request.force_upload {
-        let hit = services
-            .file_service
-            .find_object_by_plaintext_sha256(&sha256)
-            .await
-            .map_err(|e| RpcError::internal(e.to_string()))?
-            .is_some();
+        let hit = if let Some(owner) = issuer {
+            let mut digest = [0; 32];
+            hex::decode_to_slice(&sha256, &mut digest)
+                .map_err(|_| RpcError::validation("Invalid plaintext digest"))?;
+            owner
+                .issue_file(Issue::Exists(digest), trace)
+                .await
+                .map_err(unavailable)?
+                == 1
+        } else {
+            services
+                .file_service
+                .find_object_by_plaintext_sha256(&sha256)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?
+                .is_some()
+        };
         if hit {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -197,11 +219,18 @@ pub async fn issue_chunked_upload_token(
             RpcError::internal("缺少配置: file_api_base_url，拒绝签发上传 token".to_string())
         })?;
 
-    let reserved_file_id = services
-        .file_service
-        .reserve_file_id()
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let reserved_file_id = if let Some(owner) = issuer {
+        owner
+            .issue_file(Issue::Allocate, trace)
+            .await
+            .map_err(unavailable)? as u64
+    } else {
+        services
+            .file_service
+            .reserve_file_id()
+            .await
+            .map_err(RpcError::from)?
+    };
     let session_root = services
         .file_service
         .upload_session_root()
@@ -364,6 +393,7 @@ pub async fn issue_chunked_upload_token(
                 transport: transport.clone(),
                 s3: None,
             },
+            trace,
         )
         .await?
     };

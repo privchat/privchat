@@ -30,11 +30,15 @@ pub async fn open_private(
         source: opened.source.context("missing private File source")?,
         input,
     };
-    issue(pool, cluster, &opened.node, &grant, opened.expiry).await?;
+    if owner.remote_grants() {
+        owner.grant(&opened, &grant, trace).await?;
+    } else {
+        issue(pool, cluster, &opened.node, &grant, opened.expiry).await?;
+    }
     Ok(opened)
 }
 
-async fn issue(
+pub(crate) async fn issue(
     pool: &PgPool,
     cluster: &str,
     node: &str,
@@ -54,7 +58,8 @@ async fn issue(
         "INSERT INTO public.privchat_file_publication_grants
         (file_id,cluster,node,identity,expires_at)
         SELECT $1,$2,$3,$4,to_timestamp($5) WHERE to_timestamp($5)>now()
-        AND to_timestamp($5)<=now()+interval '24 hours 1 minute'",
+        AND to_timestamp($5)<=now()+interval '24 hours 1 minute'
+        ON CONFLICT(file_id) DO NOTHING",
     )
     .bind(q.input.reserved_file_id as i64)
     .bind(cluster)
@@ -63,7 +68,24 @@ async fn issue(
     .bind(expiry as f64)
     .execute(&mut *tx)
     .await?;
-    ensure!(inserted.rows_affected() == 1, "invalid grant lifetime");
+    if inserted.rows_affected() == 0 {
+        // Another Logic seed may have committed before a lost response.
+        // A replay must never extend expiry or change any frozen field.
+        let same: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1
+            FROM public.privchat_file_publication_grants WHERE file_id=$1 AND cluster=$2
+            AND node=$3 AND identity=$4 AND expires_at=to_timestamp($5)
+            AND expires_at>clock_timestamp() AND sealed IS NULL)",
+        )
+        .bind(q.input.reserved_file_id as i64)
+        .bind(cluster)
+        .bind(node)
+        .bind(bytes.as_ref())
+        .bind(expiry as f64)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(same, "conflicting or expired grant");
+    }
     tx.commit().await?;
     Ok(())
 }

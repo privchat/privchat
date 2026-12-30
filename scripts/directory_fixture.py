@@ -34,7 +34,7 @@ def configure(tmp, bind, voters, gates, projection=None, files=None):
             server = dict(settings, bind=bind, peers=peers, max_inflight=32)
             continue
         der = ssl.PEM_cert_to_DER_cert(cert.read_text())
-        peers.append(dict(role=role, node=node, address=addr, capabilities=6 if role == "file" else 1,
+        peers.append(dict(role=role, node=node, address=addr, capabilities=6 if role == "file" else 8 if node == "issuer" else 1,
                           fingerprint=hashlib.sha256(der).hexdigest()))
         file = tmp / (node + ".json")
         file.write_text(json.dumps(dict(settings, node=node, seeds=[bind], server_name="localhost")))

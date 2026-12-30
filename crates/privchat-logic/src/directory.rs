@@ -457,6 +457,41 @@ impl Directory {
 
 impl Directory {
     #[cfg(feature = "directory-link")]
+    pub(crate) async fn require_issuer(&self, who: &Principal, t: Token) -> Result<()> {
+        use privchat_internal::directory_link::issuance::ISSUER;
+        ensure!(
+            who.role == Role::Logic && who.capabilities & ISSUER == ISSUER,
+            "unauthorized issuer"
+        );
+        self.require_grant(who, t, ISSUER).await
+    }
+    #[cfg(feature = "directory-link")]
+    pub(crate) async fn require_private_target(
+        &self,
+        t: Token,
+        node: &str,
+        generation: i64,
+    ) -> Result<()> {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+            SELECT 1 FROM public.privchat_service_directory d
+            JOIN public.privchat_service_slots s USING(cluster)
+            WHERE d.cluster=$1 AND d.epoch=$2 AND s.role=$3 AND s.node=$4 AND s.generation=$5
+            AND (s.ready & $6)=$6 AND NOT s.draining AND NOT s.retired
+            AND s.expires_at>statement_timestamp())",
+        )
+        .bind(&self.cluster)
+        .bind(t.epoch)
+        .bind(Role::File as i16)
+        .bind(node)
+        .bind(generation)
+        .bind(privchat_internal::directory_agent::FILE_PRIVATE_OWNER)
+        .fetch_one(&self.pool)
+        .await?;
+        ensure!(live, "inactive private File target");
+        Ok(())
+    }
+    #[cfg(feature = "directory-link")]
     pub(crate) async fn require_live_owner(&self, who: &Principal, t: Token) -> Result<()> {
         ensure!(who.role == Role::File, "wrong owner role");
         self.require_grant(
