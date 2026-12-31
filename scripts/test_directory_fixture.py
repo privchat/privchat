@@ -111,6 +111,16 @@ class ProjectionEvidence(unittest.TestCase):
         writers = "\n".join(["directory-a|1|gate-0", "directory-a|2|1", "directory-a|2|2",
                              "directory-a|2|3", "directory-a|3|file-1", "directory-b|1|gate-1",
                              "directory-b|3|file-2"])
+        for replacement, reason in [
+                ("!expired|3|file-2", "live=6/7.*inactive=.*!expired"),
+                ("directory-a|3|file-2", "live=7/7.*unexpected=.*directory-a"),
+                ("!stale-writer|3|file-2", "live=6/7.*!stale-writer"),
+                ("", "live=6/7.*missing=.*file-2"),
+                ("directory-b|3|file-2\ndirectory-b|3|file-2", "live=8/7.*unexpected=.*file-2")]:
+            primary = Mock(side_effect=["", writers.replace("directory-b|3|file-2", replacement)])
+            with self.assertRaisesRegex(ValueError, reason):
+                SoakHA(primary, Mock()).sample()
+            self.assertEqual(primary.call_count, 2)
         rows = "\n".join(map(str, range(6)))
         for owners, mode, replay, copy in [
                 (writers.replace("directory-b", "directory-a"), "sync", "12", rows),

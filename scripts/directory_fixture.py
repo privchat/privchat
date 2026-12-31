@@ -620,17 +620,36 @@ class SoakHA:
 
     def sample(self):
         from gate_msg_acceptance import until
-        writers = self.sql("""
-            SELECT w.writer,s.role,s.node FROM fixture_directory_writers w
-            JOIN privchat_service_slots s USING(role,node)
-            WHERE s.cluster='fixture' AND s.role IN (1,2,3) AND s.expires_at=w.expiry
-              AND s.expires_at>clock_timestamp() AND NOT s.retired AND NOT s.draining
-            ORDER BY w.writer,s.role,s.node""")
-        if writers.splitlines() != [
-                "directory-a|1|gate-0", "directory-a|2|1", "directory-a|2|2", "directory-a|2|3",
-                "directory-a|3|file-1", "directory-b|1|gate-1", "directory-b|3|file-2"]:
-
-            raise ValueError("missing two active Logic writers or seven live service leases")
+        # Keep the lease diagnosis and verdict in the same observation.
+        # A second query can race a renewal or a directory handoff.
+        sample = self.sql("""
+            SELECT CASE
+                     WHEN w.node IS NULL THEN '!untracked'
+                     WHEN s.retired THEN '!retired'
+                     WHEN s.draining THEN '!draining'
+                     WHEN s.expires_at IS DISTINCT FROM w.expiry THEN '!stale-writer'
+                     WHEN s.expires_at <= clock_timestamp() THEN '!expired'
+                     WHEN s.expires_at IS NULL OR s.retired IS NULL OR s.draining IS NULL
+                       THEN '!unknown'
+                     WHEN w.writer LIKE '!%' THEN 'unexpected:' || w.writer
+                     ELSE w.writer
+                   END, s.role, s.node
+            FROM privchat_service_slots s LEFT JOIN fixture_directory_writers w USING(role,node)
+            WHERE s.cluster='fixture' AND s.role IN (1,2,3)
+            ORDER BY w.writer,s.role,s.node""").splitlines()
+        active = [row for row in sample if not row.startswith("!")]
+        expected = [
+            "directory-a|1|gate-0", "directory-a|2|1", "directory-a|2|2", "directory-a|2|3",
+            "directory-a|3|file-1", "directory-b|1|gate-1", "directory-b|3|file-2"]
+        if active != expected:
+            from collections import Counter
+            missing = list((Counter(expected) - Counter(active)).elements())
+            extra = list((Counter(active) - Counter(expected)).elements())
+            inactive = [row for row in sample if row.startswith("!")]
+            owners = sorted({row.split("|")[0] for row in active})
+            raise ValueError(f"directory lease mismatch: live={len(active)}/7 owners={owners} "
+                             f"missing={missing} unexpected={extra} inactive={inactive}")
+        writers = "\n".join(active)
         if self.sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'") != "sync":
             raise ValueError("PostgreSQL synchronous standby unavailable")
         target = int(self.sql("SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(),'0/0')::bigint"))
