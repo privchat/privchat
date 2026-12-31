@@ -809,6 +809,10 @@ def verify_routed_handoff(lines, owners):
 
 # Used by both standalone SDK acceptance and the live call delivery fixture.
 CHANNEL_WRITER_GRANTS = """
+GRANT SELECT(channel_id,current_pts) ON privchat_channel_pts TO channel_writer;
+GRANT SELECT(server_latest_message_pts,server_latest_message_id) ON privchat_channels TO channel_writer;
+GRANT SELECT(message_id,channel_id,sender_id,pts,message_type,content,metadata,reply_to_message_id,
+             created_at,deleted,revoked,revoked_at,revoked_by) ON privchat_messages TO channel_writer;
 GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
 GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at,kicked_at,kicked_by_device_id,kicked_reason),
       INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),

@@ -125,26 +125,10 @@ async fn visible_heads(
     ids: &[i64],
     user_id: u64,
 ) -> RpcResult<std::collections::HashMap<i64, i64>> {
-    let user = i64::try_from(user_id).map_err(|e| view_unavailable("subject", e))?;
-    if let Some(view) = services.channel_service.moderation.get() {
-        let remote = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        let mut keys: Vec<_> = ids.iter().copied().filter(|id| *id > 0).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        // Caller retains the membership guard across every page. Never return
-        // a partial authorization result if a later page fails.
-        let mut heads = std::collections::HashMap::new();
-        for page in keys.chunks(privchat_internal::directory_link::moderation::MAX_HEADS) {
-            heads.extend(remote.visible_heads(user, page).await.map_err(|e| view_unavailable("heads", e))?);
-        }
-        return Ok(heads);
-    }
-    privchat_logic::channel::heads::visible(services.channel_service.pool(), ids, user)
+    services.channel_service.entity_reads()
+        .visible_heads(user_id, ids)
         .await
-        .map_err(|e| view_unavailable("embedded", e))
+        .map_err(|e| view_unavailable("heads", e))
 }
 
 fn view_unavailable(stage: &'static str, e: impl std::fmt::Display) -> RpcError {
@@ -214,39 +198,15 @@ async fn handle_get_channel_pts_rpc(
     // 成员鉴权：pts 水位也是会话内信息，非成员不得查（与 get_difference 一致，
     // 非成员/频道不存在统一 not_found）。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
-    if crate::regional::enabled() {
-        // Release the bounded journal reader before the Logic round trip.
-        // Keep the membership guard until the response is materialized.
-        let channel = request.channel_id;
-        let (_guard, pending) = crate::regional::batch_view(&[channel])
-            .await
-            .map_err(|e| view_unavailable("head", e))?;
-        let heads = visible_heads(&services, &[channel as i64], user_id).await?;
-        let current_pts = authorized_pts(channel, &heads, &pending)
-            .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", channel)))?;
-        return serde_json::to_value(privchat_protocol::rpc::sync::GetChannelPtsResponse {
-            current_pts,
-        }).map_err(|e| RpcError::internal(e.to_string()));
-    }
-
-    crate::rpc::ensure_channel_visible(
-        services.channel_service.as_ref(),
-        request.channel_id,
-        user_id,
-    )
-    .await?;
-
-    let response = services
-        .sync_service
-        .handle_get_channel_pts(request)
+    let channel = request.channel_id;
+    let (_guard, pending) = crate::regional::batch_view(&[channel])
         .await
-        .map_err(|e| {
-            error!("SyncService.handle_get_channel_pts 失败: {}", e);
-            RpcError::from(e)
-        })?;
-
-    serde_json::to_value(&response)
-        .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
+        .map_err(|e| view_unavailable("head", e))?;
+    let heads = visible_heads(&services, &[channel as i64], user_id).await?;
+    let current_pts = authorized_pts(channel, &heads, &pending)
+        .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", channel)))?;
+    serde_json::to_value(privchat_protocol::rpc::sync::GetChannelPtsResponse { current_pts })
+        .map_err(|e| RpcError::internal(e.to_string()))
 }
 
 /// RPC 处理函数：获取差异
@@ -461,60 +421,36 @@ async fn handle_batch_get_channel_pts_rpc(
 ) -> RpcResult<Value> {
     use privchat_protocol::rpc::sync::BatchGetChannelPtsRequest;
 
-    let mut request: BatchGetChannelPtsRequest = serde_json::from_value(body)
+    let request: BatchGetChannelPtsRequest = serde_json::from_value(body)
         .map_err(|e| RpcError::validation(format!("请求参数错误: {}", e)))?;
-
-    // 成员鉴权：批量语义下逐个过滤（只返回用户有权访问的频道的 pts），而非整体拒绝——
-    // 混合成员/非成员时成员频道正常返回，非成员/不存在的频道静默剔除，不泄露 pts 水位。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
-    if crate::regional::enabled() {
-        use privchat_protocol::rpc::sync::{BatchGetChannelPtsResponse, ChannelPtsInfo};
-        let keys: Vec<_> = request.channels.iter().map(|ch| ch.channel_id).collect();
-        let (_guard, pending) = crate::regional::batch_view(&keys).await.map_err(|e| view_unavailable("batch", e))?;
-        let ids: Vec<_> = keys.into_iter().map(|id| id as i64).collect();
-        let heads = visible_heads(&services, &ids, user_id).await?;
-        let channel_pts_map = request.channels.into_iter().filter_map(|ch| {
-            Some(ChannelPtsInfo {
-                channel_id: ch.channel_id,
-                channel_type: ch.channel_type,
-                current_pts: authorized_pts(ch.channel_id, &heads, &pending)?,
-            })
-        }).collect();
-        return serde_json::to_value(BatchGetChannelPtsResponse { channel_pts_map })
-            .map_err(|e| RpcError::internal(e.to_string()));
-    }
-    let mut allowed = Vec::with_capacity(request.channels.len());
-    for ch in request.channels.drain(..) {
-        if crate::rpc::ensure_channel_visible(
-            services.channel_service.as_ref(),
-            ch.channel_id,
-            user_id,
-        )
+    let mut keys: Vec<_> = request.channels.iter().map(|ch| ch.channel_id)
+        .filter(|id| (1..=i64::MAX as u64).contains(id)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let (_guard, pending) = crate::regional::batch_view(&keys)
         .await
-        .is_ok()
-        {
-            allowed.push(ch);
-        }
-    }
-    request.channels = allowed;
+        .map_err(|e| view_unavailable("batch", e))?;
+    let ids: Vec<_> = keys.into_iter().map(|id| id as i64).collect();
+    let heads = visible_heads(&services, &ids, user_id).await?;
+    serde_json::to_value(batch_response(request, &heads, &pending))
+        .map_err(|e| RpcError::internal(e.to_string()))
+}
 
-    // 使用 SyncService 处理批量获取 pts
-    let response = services
-        .sync_service
-        .handle_batch_get_channel_pts(request)
-        .await
-        .map_err(|e| {
-            error!("SyncService.handle_batch_get_channel_pts 失败: {}", e);
-            RpcError::internal(format!("批量获取 pts 失败: {}", e))
-        })?;
-
-    tracing::debug!(
-        "✅ sync/batch_get_channel_pts 成功: 返回 {} 个频道的 pts",
-        response.channel_pts_map.len()
-    );
-
-    serde_json::to_value(&response)
-        .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
+fn batch_response(
+    request: privchat_protocol::rpc::sync::BatchGetChannelPtsRequest,
+    heads: &std::collections::HashMap<i64, i64>,
+    pending: &std::collections::HashMap<u64, u64>,
+) -> privchat_protocol::rpc::sync::BatchGetChannelPtsResponse {
+    use privchat_protocol::rpc::sync::{BatchGetChannelPtsResponse, ChannelPtsInfo};
+    let channel_pts_map = request.channels.into_iter().filter_map(|ch| {
+        Some(ChannelPtsInfo {
+            channel_id: ch.channel_id,
+            channel_type: ch.channel_type,
+            current_pts: authorized_pts(ch.channel_id, heads, pending)?,
+        })
+    }).collect();
+    BatchGetChannelPtsResponse { channel_pts_map }
 }
 
 /// RPC 处理函数：会话 READY（幂等）
@@ -577,6 +513,20 @@ fn parse_session_id(session_id_str: &str) -> RpcResult<SessionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_preserves_authorized_input_order_and_duplicate_types() {
+        use privchat_protocol::rpc::sync::{BatchGetChannelPtsRequest, ChannelIdentifier};
+        let request = BatchGetChannelPtsRequest {
+            channels: [(3,1),(1,2),(u64::MAX,1),(3,2),(5,1)].into_iter()
+                .map(|(channel_id,channel_type)| ChannelIdentifier { channel_id, channel_type })
+                .collect(),
+        };
+        let response = batch_response(request, &[(1,0),(3,7)].into(), &[(3,9),(5,88)].into());
+        assert_eq!(response.channel_pts_map.into_iter()
+            .map(|r|(r.channel_id,r.channel_type,r.current_pts)).collect::<Vec<_>>(),
+            vec![(3,1,9),(1,2,0),(3,2,9)]);
+    }
 
     #[test]
     fn pts_requires_visibility_and_never_regresses_to_an_older_snapshot() {

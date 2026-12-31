@@ -95,21 +95,9 @@ impl ChannelPtsDao {
 
     /// 批量获取多个频道的 pts
     pub async fn batch_get_current_pts(&self, channels: Vec<u64>) -> Result<Vec<(u64, u64)>> {
-        if channels.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // 构建查询条件：使用 ANY 子句
-        let mut results = Vec::new();
-
-        // 由于 PostgreSQL 的 UNNEST 对复合类型支持有限，我们使用循环查询
-        // 对于大量频道，可以考虑使用临时表或数组参数
-        for channel_id in channels {
-            let pts = self.get_current_pts(channel_id).await?;
-            results.push((channel_id, pts));
-        }
-
-        Ok(results)
+        privchat_logic::channel::heads::current(self.db.pool(), &channels)
+            .await
+            .map_err(|e| crate::error::ServerError::Database(format!("Failed to get channel heads: {e}")))
     }
 
     /// 设置 pts（用于初始化或恢复）

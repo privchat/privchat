@@ -110,19 +110,23 @@ impl Request {
                         SELECT 1 FROM privchat_channel_participants p
                         WHERE p.channel_id=$2 AND p.user_id=$1 AND p.left_at IS NULL)))
                 AND ($3=0 OR (a.message_id IS NOT NULL AND (NOT $4 OR (NOT a.revoked AND NOT a.deleted))))
+            ), history AS NOT MATERIALIZED (
+                SELECT message_id,channel_id,sender_id,pts,message_type,content,metadata,
+                       reply_to_message_id,created_at,deleted,revoked,revoked_at,revoked_by
+                FROM privchat_messages WHERE channel_id=$2
             )
             SELECT a.server_latest_message_pts,a.server_latest_message_id,m.message_id,m.channel_id,m.sender_id,m.pts,m.message_type,
                 CASE WHEN m.revoked THEN '' ELSE m.content END AS content,
                 CASE WHEN m.revoked THEN '{}' ELSE COALESCE(m.metadata::text,'{}') END AS metadata,
                 m.reply_to_message_id,m.created_at,m.revoked,m.revoked_at,m.revoked_by
             FROM pivot a LEFT JOIN LATERAL (
-                (SELECT * FROM privchat_messages WHERE channel_id=$2 AND NOT deleted
+                (SELECT * FROM history WHERE NOT deleted
                     AND (created_at,message_id)<(a.ts,a.id)
                     ORDER BY created_at DESC,message_id DESC LIMIT $5)
                 UNION ALL
-                (SELECT * FROM privchat_messages WHERE $4 AND channel_id=$2 AND message_id=a.id AND created_at=a.ts)
+                (SELECT * FROM history WHERE $4 AND message_id=a.id AND created_at=a.ts)
                 UNION ALL
-                (SELECT * FROM privchat_messages WHERE channel_id=$2 AND NOT deleted
+                (SELECT * FROM history WHERE NOT deleted
                     AND (created_at,message_id)>(a.ts,a.id)
                     ORDER BY created_at,message_id LIMIT $6)
             ) m ON true ORDER BY m.created_at,m.message_id

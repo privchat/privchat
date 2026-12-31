@@ -4513,3 +4513,37 @@ check generated 100,000 IDs with timestamps grouped by integer division
 by 37. All 1,000 descending pages matched the expected IDs and lookahead
 at page size 100. This check bypassed SDK and transport. The earlier
 release soak does not cover this revision.
+
+### Single and batched channel PTS
+
+Standalone Msg and the monolith use the same visible head set query as
+regional Msg. The application sorts and deduplicates valid keys once and
+reconstructs visible results in request order. Only regional Msg merges
+WAL heads under the membership guard. Room has no durable PTS. Standalone
+Logic now checks column access at startup. Apply the following read grants
+to the configured channel role before upgrading Logic and then Msg.
+
+```sql
+GRANT SELECT(channel_id,current_pts) ON privchat_channel_pts TO channel_writer;
+GRANT SELECT(server_latest_message_pts,server_latest_message_id) ON privchat_channels TO channel_writer;
+GRANT SELECT(message_id,channel_id,sender_id,pts,message_type,content,metadata,reply_to_message_id,
+             created_at,deleted,revoked,revoked_at,revoked_by) ON privchat_messages TO channel_writer;
+```
+
+The local PostgreSQL check used one psql session, one warmup and ten paired
+samples alternating order, with a direct-channel fixture and prepared
+statements. The old baseline reads counters only, one statement per ID.
+The new statement also filters membership. Median elapsed milliseconds
+include local psql round trips and exclude SDK, Gate, Msg and Raft.
+
+| Channels | Individual counter reads | Visible set |
+| ---: | ---: | ---: |
+| 1 | 0.086 | 0.176 |
+| 32 | 0.970 | 0.144 |
+| 256 | 16.198 | 0.942 |
+
+The internal suite passed 51 tests, the sync and visibility subset passed
+8, and the remote directory fixture passed with over 2048 keys, withdrawal
+and role rejection. A separate restricted-role SQL check executed both
+heads and history without message INSERT or local_message_id SELECT.
+Full standalone SDK acceptance with these grants is pending.

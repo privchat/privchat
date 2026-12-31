@@ -877,6 +877,19 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         let heads = remote.visible_heads(member, &channels).await?;
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[&group_id], 0);
+        let mut many = (1..=2048).filter(|&id| id != group_id && id != g).collect::<Vec<_>>();
+        many.extend([group_id, i64::MAX-1, i64::MAX]);
+        many.sort_unstable();
+        assert!(many.len() > 2048);
+        assert_eq!(pages.visible_heads(searcher, &many).await?, heads);
+        assert_eq!(local_pages.visible_heads(searcher, &many).await?, heads);
+        assert!(pages.visible_heads(searcher, &[]).await?.is_empty());
+        assert!(pages.visible_heads(searcher, &[group_id, group_id]).await.is_err());
+        sqlx::query("UPDATE privchat_group_members SET left_at=now_millis() WHERE group_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        assert!(pages.visible_heads(searcher, &channels).await?.is_empty());
+        sqlx::query("UPDATE privchat_group_members SET left_at=NULL WHERE group_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
         assert!(remote.visible_heads(i64::MAX, &channels).await?.is_empty());
         let full = snapshot::remote(&remote, group_id, None).await?.unwrap();
         let policy = full.policy.unwrap();
@@ -1113,6 +1126,8 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         sqlx::query("INSERT INTO privchat_channel_pts(channel_id,current_pts) VALUES ($1,20) ON CONFLICT(channel_id) DO UPDATE SET current_pts=20")
             .bind(group_id).execute(&pool).await?;
         assert_eq!(remote.visible_heads(owner, &channels).await?[&group_id], 20);
+        assert_eq!(privchat_logic::channel::heads::current(&pool, &[gid,i64::MAX as u64,gid]).await?,
+            vec![(gid,20),(i64::MAX as u64,0),(gid,20)]);
         assert!(matches!(
             work::remote(&remote, preview(21, 10)).await?,
             Reply::BeyondHead(20)
@@ -1755,6 +1770,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         };
         let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
         assert!(gate_search.history_page(first_page).await.is_err());
+        assert!(gate_search.visible_heads(searcher, &many).await.is_err());
         assert!(gate_search.history_search(uid, None, "needle", None, 5).await.is_err());
         let gate_notices = EventReads {
             pool: &pool,

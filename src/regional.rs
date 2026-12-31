@@ -145,11 +145,14 @@ pub(crate) async fn approval_view() -> Result<RwLockReadGuard<'static, ()>> {
 /// Batch heads require one quorum vector and one SQL snapshot across groups.
 pub(crate) async fn batch_view(
     ids: &[u64],
-) -> Result<(RwLockReadGuard<'static, ()>, std::collections::HashMap<u64, u64>)> {
+) -> Result<(Option<RwLockReadGuard<'static, ()>>, std::collections::HashMap<u64, u64>)> {
+    // Standalone committed heads are already visible in the authorization snapshot.
+    let Some(authority) = ACTIVE.get() else {
+        return Ok((None, Default::default()));
+    };
     let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.read()).await?;
-    let authority = ACTIVE.get().context("missing regional authority")?;
     let pending = authority.pending_heads(ids).await?;
-    Ok((guard, pending))
+    Ok((Some(guard), pending))
 }
 // Keep membership and complex operations stable through authorization and page construction.
 pub(crate) async fn difference_view(

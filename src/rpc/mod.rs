@@ -436,6 +436,12 @@ mod channel_visibility_tests {
             .expect("insert participant");
         }
 
+        let reads = service.entity_reads();
+        let ids = [CH as i64, MISSING_CH as i64];
+        assert_eq!(reads.visible_heads(USER_A, &ids).await.unwrap(),
+            std::collections::HashMap::from([(CH as i64, 0)]));
+        assert!(reads.visible_heads(USER_C, &ids).await.unwrap().is_empty());
+
         // 成员可见
         super::ensure_channel_visible(&service, CH, USER_A)
             .await

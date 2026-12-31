@@ -18,3 +18,59 @@ pub async fn visible(
     .await?;
     Ok(rows.into_iter().collect())
 }
+
+impl super::entities::Reads<'_> {
+    /// Read all pages under the caller's membership guard. Never expose a
+    /// partial map after a failed remote page, even if the first page succeeded.
+    pub async fn visible_heads(
+        &self,
+        viewer: u64,
+        ids: &[i64],
+    ) -> anyhow::Result<std::collections::HashMap<i64, i64>> {
+        let viewer = i64::try_from(viewer)?;
+        anyhow::ensure!(viewer > 0, "invalid heads viewer");
+        #[cfg(feature = "directory-link")]
+        const PAGE: usize = privchat_internal::directory_link::moderation::MAX_HEADS;
+        #[cfg(not(feature = "directory-link"))]
+        const PAGE: usize = 2048;
+        anyhow::ensure!(
+            ids.first().is_none_or(|&id| id > 0) && ids.windows(2).all(|w| w[0] < w[1]),
+            "invalid heads sequence"
+        );
+        let mut heads = std::collections::HashMap::new();
+        for page in ids.chunks(PAGE) {
+            #[cfg(feature = "directory-link")]
+            if let Some(remote) = &self.remote {
+                heads.extend(remote.visible_heads(viewer, page).await?);
+                continue;
+            }
+            heads.extend(visible(self.pool, page, viewer).await?);
+        }
+        Ok(heads)
+    }
+}
+
+/// For internal callers that have already selected the authorized channels.
+/// Keep duplicates, input order and zero for a channel without a counter.
+pub async fn current(pool: &sqlx::PgPool, channels: &[u64]) -> anyhow::Result<Vec<(u64, u64)>> {
+    let mut result = Vec::with_capacity(channels.len());
+    for page in channels.chunks(2048) {
+        let ids = page
+            .iter()
+            .copied()
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let rows = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT c.channel_id, COALESCE(p.current_pts,0)
+             FROM unnest($1::bigint[]) WITH ORDINALITY c(channel_id,ord)
+             LEFT JOIN privchat_channel_pts p USING(channel_id) ORDER BY c.ord",
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?;
+        for (id, pts) in rows {
+            result.push((u64::try_from(id)?, u64::try_from(pts)?));
+        }
+    }
+    Ok(result)
+}
