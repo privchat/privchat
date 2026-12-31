@@ -821,17 +821,8 @@ impl MessageRepository for PgMessageRepository {
 // 这里的一切查询都以"当前用户可见范围"为边界，禁止复用 admin 路径给客户端。
 // ============================================================================
 
-/// search 命中投影（spec §4：只回 snippet 所需字段，不是完整消息——
-/// 命中结果不允许回填本地 message 表，完整消息走 get/around）。
-#[derive(Debug, sqlx::FromRow)]
-pub struct MessageSearchHit {
-    pub message_id: i64,
-    pub channel_id: i64,
-    pub sender_id: i64,
-    pub message_type: i16,
-    pub content: String,
-    pub created_at: i64,
-}
+pub use privchat_logic::message_search::MessageSearchHit;
+use privchat_logic::message_search::SearchInput;
 
 impl PgMessageRepository {
     /// 把原始 query 交给库内 `privchat_search_tokens`（011）分词并拼成 AND tsquery 串。
@@ -848,91 +839,32 @@ impl PgMessageRepository {
         Ok(row.0.unwrap_or_default())
     }
 
-    /// 用户可见范围内的消息搜索（spec §4）：
-    /// - GLOBAL（scope_channel=None）：成员过滤压在 SQL 内的 EXISTS semi-join
-    ///   （privchat_channel_participants + left_at IS NULL），禁止应用层拼 IN 列表；
-    /// - CHANNEL：调用方已过 ensure_channel_visible，这里只加 channel_id 等值；
-    /// - 可见性：revoked=false AND deleted=false——撤回正文库内并未物理清除，
-    ///   不过滤会经 snippet 泄露（spec §0.1-3）；
-    /// - keyset：created_at DESC, message_id DESC（cursor 同方向解释）；
-    /// - 语义：GIN bigram tsquery 先缩候选集，content ILIKE recheck 保证精确子串；
-    /// - 兜底：事务内 SET LOCAL statement_timeout 防慢查询拖死连接。
     pub async fn search_visible(
         &self,
         user_id: u64,
         scope_channel: Option<u64>,
-        tsquery: &str,
+        text: &str,
         ilike_pattern: &str,
         cursor: Option<(i64, i64)>,
         limit: i64,
     ) -> Result<Vec<MessageSearchHit>, DatabaseError> {
-        let mut sql = String::from(
-            r#"
-            SELECT message_id, channel_id, sender_id, message_type, content, created_at
-            FROM privchat_messages m
-            WHERE privchat_search_tokens(m.content) @@ to_tsquery('simple', $1)
-              AND m.content ILIKE $2 ESCAPE '\'
-              -- 只搜文本消息：系统/媒体消息的 content 是结构化 JSON（模板引用、
-              -- file_id 等），把它们放进全文命中就是把协议内部结构当聊天记录端
-              -- 给用户看（生产实拍：搜 "Test" 命中一条 system.friend_request 的
-              -- 原始 JSON）。
-              AND m.message_type = 0
-              AND m.revoked = false
-              AND m.deleted = false
-            "#,
-        );
-        // $1=tsquery $2=ilike；$3=scope（channel_id 或 user_id）；cursor 追加 $4/$5
-        if scope_channel.is_some() {
-            sql.push_str(" AND m.channel_id = $3");
-        } else {
-            // GLOBAL 成员可见严格按 channel_type：Direct 只认 direct_user1/2（权威源，
-            // 冗余 participant 不作旁路）；群/房间只认 participants(left_at IS NULL)。
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM privchat_channels c \
-                   WHERE c.channel_id = m.channel_id AND ( \
-                     (c.channel_type = 0 AND (c.direct_user1_id = $3 OR c.direct_user2_id = $3)) \
-                     OR (c.channel_type <> 0 AND EXISTS ( \
-                         SELECT 1 FROM privchat_channel_participants p \
-                         WHERE p.channel_id = m.channel_id AND p.user_id = $3 AND p.left_at IS NULL)) \
-                   ))",
-            );
-        }
-        if cursor.is_some() {
-            sql.push_str(" AND (m.created_at < $4 OR (m.created_at = $4 AND m.message_id < $5))");
-        }
-        sql.push_str(&format!(
-            " ORDER BY m.created_at DESC, m.message_id DESC LIMIT {}",
-            limit.clamp(1, 50)
-        ));
+        privchat_logic::message_search::search_visible(
+            self.pool(), user_id, scope_channel, SearchInput::Tokens(text), ilike_pattern, cursor, limit,
+        ).await.map_err(|e| DatabaseError::Database(format!("search query failed: {e}")))
+    }
 
-        let mut query = sqlx::query_as::<_, MessageSearchHit>(&sql)
-            .bind(tsquery)
-            .bind(ilike_pattern);
-        query = match scope_channel {
-            Some(cid) => query.bind(cid as i64),
-            None => query.bind(user_id as i64),
-        };
-        if let Some((ts, id)) = cursor {
-            query = query.bind(ts).bind(id);
-        }
-
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("search begin tx failed: {}", e)))?;
-        sqlx::query("SET LOCAL statement_timeout = 4000")
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DatabaseError::Database(format!("search set timeout failed: {}", e)))?;
-        let rows = query
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| DatabaseError::Database(format!("search query failed: {}", e)))?;
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("search commit failed: {}", e)))?;
-        Ok(rows)
+    pub async fn search_visible_raw(
+        &self,
+        user_id: u64,
+        scope_channel: Option<u64>,
+        text: &str,
+        ilike_pattern: &str,
+        cursor: Option<(i64, i64)>,
+        limit: i64,
+    ) -> Result<Vec<MessageSearchHit>, DatabaseError> {
+        privchat_logic::message_search::search_visible(
+            self.pool(), user_id, scope_channel, SearchInput::Raw(text), ilike_pattern, cursor, limit,
+        ).await.map_err(|e| DatabaseError::Database(format!("search query failed: {e}")))
     }
 
     /// around：anchor 之前（更旧）的一页。严格 (created_at, message_id) 元组 keyset，
@@ -2135,7 +2067,7 @@ mod client_search_tests {
             .max_connections(2)
             .connect(&url)
             .await
-            .ok()?;
+            .expect("connect configured history search database");
         Some(PgMessageRepository::new(Arc::new(pool)))
     }
 
@@ -2225,6 +2157,7 @@ mod client_search_tests {
             .bind(CH_DIRECT as i64).bind(DU1 as i64).bind(DU2 as i64)
             .execute(repo.pool.as_ref()).await.expect("insert channel");
         let kw = "directauthfix测试标记";
+        ensure_user(&repo, USER_B).await; // insert_msg uses this sender even in an isolated run.
         insert_msg(
             &repo,
             MSG_BASE + 51,
@@ -2264,6 +2197,8 @@ mod client_search_tests {
         sqlx::query("INSERT INTO privchat_channel_participants (channel_id, user_id, role) VALUES ($1, $2, 2)")
             .bind(CH_DIRECT as i64).bind(DSTRAY as i64)
             .execute(repo.pool.as_ref()).await.expect("insert stray participant");
+        assert!(repo.search_visible_raw(DSTRAY, Some(CH_DIRECT), kw, &format!("%{}%", kw), None, 10)
+            .await.unwrap().is_empty());
         let stray = repo
             .search_visible(DSTRAY, None, &tq, &format!("%{}%", kw), None, 10)
             .await
@@ -2412,6 +2347,11 @@ mod client_search_tests {
             .await
             .expect("channel search");
         assert_eq!(scoped.len(), 2);
+        let next = repo
+            .search_visible_raw(USER_A, Some(CH_MINE), KW, &pattern, Some(cursor), 1)
+            .await
+            .expect("raw scoped page");
+        assert_eq!(next[0].message_id, scoped[1].message_id);
 
         // 退群成员不可见（群语义：left_at 使 EXISTS participants 不认可）。
         // 注意：必须用群会话验证——Direct 会话权威是 direct_user1/2，left_at 对其无效，
@@ -2437,8 +2377,6 @@ mod client_search_tests {
         sqlx::query("INSERT INTO privchat_channel_participants (channel_id, user_id, role) VALUES ($1, $2, 2)")
             .bind(CH_GROUP as i64).bind(USER_A as i64)
             .execute(repo.pool.as_ref()).await.expect("insert group participant");
-        // 群退群不可见只在 GLOBAL(EXISTS participants left_at) 生效——CHANNEL scope 不做
-        // 成员过滤(信任调用方已过 ensure_channel_visible)。用独立 marker 避免撞 CH_MINE 的 KW。
         let gkw = "groupleavemark测试标记";
         insert_msg(
             &repo,
@@ -2469,6 +2407,8 @@ mod client_search_tests {
         sqlx::query("UPDATE privchat_channel_participants SET left_at = 1 WHERE channel_id = $1 AND user_id = $2")
             .bind(CH_GROUP as i64).bind(USER_A as i64)
             .execute(repo.pool.as_ref()).await.expect("mark left");
+        assert!(repo.search_visible_raw(USER_A, Some(CH_GROUP), gkw, &gpat, None, 10)
+            .await.unwrap().is_empty());
         let after_leave = repo
             .search_visible(USER_A, None, &gtq, &gpat, None, 10)
             .await

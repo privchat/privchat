@@ -232,25 +232,16 @@ pub async fn handle(
         .map(parse_cursor)
         .transpose()?;
 
-    // ---- 分词（单一真源：库内 privchat_search_tokens，与 011 索引共用）----
     let repo = services.message_repository.as_ref();
-    let tsquery = repo
-        .search_tokens_tsquery(query)
-        .await
-        .map_err(|e| RpcError::internal(format!("search tokenize failed: {}", e)))?;
-    if tsquery.is_empty() {
-        // query 全是分不出 token 的字符（如纯标点）：语义上无可命中
-        return Ok(json!({ "hits": [], "next_cursor": null }));
-    }
     let ilike_pattern = escape_ilike(query);
 
     // ---- 查询（statement_timeout=4s + tokio 6s 双兜底）----
     let hits = tokio::time::timeout(
         SEARCH_TIMEOUT,
-        repo.search_visible(
+        repo.search_visible_raw(
             user_id,
             scope_channel,
-            &tsquery,
+            query,
             &ilike_pattern,
             cursor,
             limit,

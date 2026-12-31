@@ -16,6 +16,7 @@ pub mod membership;
 pub mod message;
 pub mod message_commit;
 pub mod message_read;
+pub mod message_search;
 pub mod message_retention;
 pub mod migrate;
 pub mod prefix;
