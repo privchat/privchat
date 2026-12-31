@@ -626,7 +626,8 @@ def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
 
 class Acceptance:
     def __init__(self, tmp, db, args, sdk, env, children, targets, hits,
-                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None, replace_logic=None, admin=None, preference_probe=None):
+                 start, start_msg, port, up, balance, promote=None, standby=None, blackout=None, uploads=None, replace_logic=None, admin=None, preference_probe=None, routed_recovery=None):
+        self.routed_recovery = routed_recovery
         self.preference_probe = preference_probe
         self.admin = admin
         self.uploads = uploads
@@ -936,7 +937,9 @@ class Acceptance:
             self.children.remove(victim)
         else:
             self.children[0] = self.start_msg()
-            if self.args.mode == "multi":
+            if self.routed_recovery:
+                until(lambda: self.routed_recovery(False))
+            elif self.args.mode == "multi":
                 for i in range(2):
                     until(lambda: (d/f"gate-{i}.log").read_text().count("registered at") >= 2)
             else:

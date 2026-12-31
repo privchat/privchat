@@ -597,3 +597,119 @@ class SoakHA:
             raise ValueError("login notices missing, pending or inconsistent on standby")
         print("PASS drained login notices match synchronous standby", flush=True)
         print("PASS two active Logic writers and synchronous standby with six file rows", flush=True)
+
+
+def gate_routes(root, gate):
+    """Pair registration terms with endpoints without retaining gate secrets."""
+    lines = (root/f"gate-{gate}.log").read_text().splitlines()
+    terms = [int(line.split("=")[1]) for line in lines
+             if re.fullmatch(r"Msg topology term=[1-9][0-9]*", line)]
+    prefix = f"Gate gate-{gate} registered at "
+    addresses = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    return list(zip(terms, addresses)), [line for line in lines if line.startswith("Gate link ended ")]
+
+
+def withdraw_follower(root, sql, endpoints, leader, registered):
+    """Suppress only one readiness bit on real renewals in the disposable cluster."""
+    from gate_msg_acceptance import until
+    followers = [i for i in range(1, 4) if i != leader]
+    removed = followers[0]
+    selected = endpoints[removed - 1]
+    expected = {endpoints[i - 1] for i in followers}
+    terms = set()
+    for gate in range(2):
+        routes, ended = gate_routes(root, gate)
+        if ended or len(routes) != 2 or {addr for _, addr in routes} != expected:
+            raise ValueError("missing initial follower pool")
+        terms.update(term for term, _ in routes)
+    if len(terms) != 1:
+        raise ValueError("initial Gate terms disagree")
+    term, = terms
+    # Let the real renewal assign the next sequence, expiry and directory
+    # revision. Do not touch a coordinator lease or the persisted voter state.
+    sql(f"""CREATE FUNCTION fixture_hold_ingress() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN NEW.ready := 0; RETURN NEW; END $$;
+            CREATE TRIGGER hold_ingress BEFORE UPDATE OF ready ON privchat_service_slots
+            FOR EACH ROW WHEN (NEW.cluster='fixture' AND NEW.role=2 AND NEW.node='{removed}'
+              AND NEW.ready=16) EXECUTE FUNCTION fixture_hold_ingress()""")
+    try:
+        until(lambda: sql(f"""SELECT count(*) FROM privchat_service_slots
+              WHERE cluster='fixture' AND role=2 AND node='{removed}' AND ready=0
+              AND NOT draining AND NOT retired AND expires_at>clock_timestamp()""") == "1")
+        def withdrawn():
+            for gate in range(2):
+                routes, ended = gate_routes(root, gate)
+                if len(routes) != 2 or len(ended) > 1:
+                    raise ValueError("unexpected reconnection while follower withdrawn")
+                if not ended:
+                    return False
+                slot = sorted(expected).index(selected)
+                if ended != [f"Gate link ended slot={slot} reason=directory_withdrawal"]:
+                    raise ValueError("wrong slot withdrawn or unrelated transport failure")
+            return True
+        until(withdrawn)
+    finally:
+        sql("DROP TRIGGER hold_ingress ON privchat_service_slots; DROP FUNCTION fixture_hold_ingress()")
+    until(registered)
+    def restored():
+        for gate in range(2):
+            routes, ended = gate_routes(root, gate)
+            if len(ended) != 1 or len(routes) > 3:
+                raise ValueError("surviving Gate slot replaced")
+            if len(routes) < 3:
+                return False
+            if routes[-1] != (term, selected):
+                raise ValueError("wrong restored follower or term")
+        return True
+    until(restored)
+    print("directory follower restored", leader, removed, term, flush=True)
+    return term
+
+
+def replacement_routes(root, endpoints, leader, previous_term, *, complete):
+    expected = {addr for i, addr in enumerate(endpoints, 1) if i != leader}
+    terms = set()
+    for gate in range(2):
+        live = {}
+        term = addr = None
+        prefix = f"Gate gate-{gate} registered at "
+        for line in (root/f"gate-{gate}.log").read_text().splitlines():
+            if re.fullmatch(r"Msg topology term=[1-9][0-9]*", line):
+                term, addr = int(line.split("=")[1]), None
+            elif line.startswith(prefix):
+                addr = line[len(prefix):]
+            elif match := re.fullmatch(r"Gate pool active=([12]) slot=([01])", line):
+                if not term or not addr:
+                    return False
+                if term > previous_term and addr not in expected:
+                    raise ValueError("direct or stale endpoint after routed handoff")
+                live[match[2]] = (term, addr)
+                count = int(match[1])
+                addr = None
+            elif match := re.match(r"Gate link ended slot=([01]) ", line):
+                live.pop(match[1], None)
+        if not live:
+            return False
+        latest = max(t for t, _ in live.values())
+        if latest <= previous_term:
+            return False
+        terms.add(latest)
+        if complete and (count != 2 or {a for t, a in live.values() if t == latest} != expected):
+            return False
+    return terms.pop() if len(terms) == 1 else False
+
+
+def verify_routed_handoff(lines):
+    """Require the same leader sequence as the independent projection audit."""
+    leaders = [int(line.split()[-1]) for line in lines if line.startswith("Raft leader ")]
+    evidence = [line for line in lines if line.startswith(("Raft leader ", "directory follower ",
+                "directory replacement ", "remote projection verified "))]
+    if len(leaders) != 2 or len(evidence) != 5 or leaders[0] == leaders[1] or not set(leaders) <= {1,2,3}:
+        raise ValueError("invalid routed leader sequence")
+    initial = re.fullmatch(r"directory follower restored ([123]) ([123]) ([1-9][0-9]*)", evidence[1])
+    final = re.fullmatch(r"directory replacement pools ([123]) ([1-9][0-9]*)", evidence[3])
+    if (not initial or not final or not evidence[4].startswith("remote projection verified ")
+            or [int(initial[1]), int(final[1])] != leaders or initial[1] == initial[2]
+            or int(final[2]) <= int(initial[3])):
+        raise ValueError("wrong routed endpoints, sequence or term")
+    return dict(withdrawn=int(initial[2]), terms=[int(initial[3]), int(final[2])])

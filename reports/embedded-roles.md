@@ -3150,3 +3150,15 @@ concurrent capacity stage ended, the routed repeat passed at P99
 378.858 ms with both followers handling writes and all service checks
 complete. Each run checked 200 messages. These shared-host observations
 do not establish causality or 24-hour stability.
+
+### Directory withdrawal and joint failover
+
+Development fixture phase3-20261231080033 passed 79 selected Rust and
+108 Python tests. With a frozen SDK, two Gates each kept one live link
+while follower 2 lost readiness and reconnected to it in term 1. After
+Logic replacement, coordinator loss and synchronous PostgreSQL standby
+promotion, both Gates registered both follower slots under leader 3
+in term 2. The recovery probe recorded 22.287 seconds. Three files
+were claimed across two File processes. All three voters agreed through
+[52, 17]. This local fault sequence does not establish cross-host
+behavior or 24-hour stability.

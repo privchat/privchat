@@ -128,7 +128,7 @@ class Phase3Runner(unittest.TestCase):
         for repo in (self.repo, self.repo.parent/"privchat-sdk"):
             self.assertFalse((repo/"target"/self.profile/"release/intermediate").exists())
         self.assertEqual((self.out/"acceptance.status").read_text().splitlines(),
-                         "directory file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split())
+                         "directory file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-routed remote-burst capacity pool smoke routed-smoke passed".split())
         self.assertEqual(self.invoke("verify-inputs").returncode, 0)
         (self.repo.parent/"privchat-sdk/target"/self.profile/"release/examples/accounts").write_text("edit")
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)

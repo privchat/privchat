@@ -12,7 +12,7 @@ from raft_capacity_release import burst, short
 from raft_routed_soak import pins, route_series
 from raft_soak_release import fingerprints, verify, verify_services
 
-STAGES = "directory file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-burst capacity pool smoke routed-smoke passed".split()
+STAGES = "directory file download standalone frozen timeout native faults recovery archive migrate remote-projection remote-pg remote-routed remote-burst capacity pool smoke routed-smoke passed".split()
 
 
 def read(path):
@@ -149,6 +149,8 @@ def check_preflight(root):
                  "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
     }
     evidence["remote-pg"] = evidence["remote-projection"]
+    evidence["remote-routed"] = evidence["remote-projection"] + [
+        "directory follower restored ", "directory replacement pools "]
     from phase3_file import verify as verify_file, verify_download, verify_directory
     timings = {"file_cases": verify_file((root/"file.log").read_text().splitlines(), root.name)}
     timings["standalone"] = verify_standalone((root/"standalone.log").read_text().splitlines(), root.name)
@@ -161,9 +163,12 @@ def check_preflight(root):
                 or not recovery.positions(lines, 2)
                 or any(sum(line.startswith(m) for line in lines) != 1 for m in markers)):
             raise ValueError(f"incomplete {step}")
-        if step in ("remote-projection", "remote-pg"):
+        if step in ("remote-projection", "remote-pg", "remote-routed"):
             from directory_fixture import verify_projection_log
-            timings[step.replace("-", "_")] = verify_projection_log(lines, promotion=step == "remote-pg")
+            timings[step.replace("-", "_")] = verify_projection_log(lines, promotion=step != "remote-projection")
+            if step == "remote-routed":
+                from directory_fixture import verify_routed_handoff
+                timings["remote_routed"].update(verify_routed_handoff(lines))
         if step == "pool":
             timings["reconnect"] = reconnect(lines)
         if step in ("timeout", "native"):

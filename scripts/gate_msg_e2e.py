@@ -61,7 +61,9 @@ parser.add_argument("--remote-projection", action="store_true",
                     help="exercise remote Logic projection under coordinator loss")
 args = parser.parse_args()
 split_soak = args.remote_projection and args.capacity == "soak" and not args.acceptance
-routed_split = split_soak and args.pool and args.routed_ingress and args.raft_groups == 2
+routed_crash = (args.remote_projection and args.acceptance == "crash" and args.pg_failover
+                and args.pool and args.routed_ingress and args.raft_groups == 2)
+routed_split = routed_crash or (split_soak and args.pool and args.routed_ingress and args.raft_groups == 2)
 if args.remote_projection:
     if (args.raft_voters != 3 or not (
             split_soak or (args.acceptance == "crash" and args.raft_groups == 2)
@@ -74,7 +76,7 @@ if single_directory and (not __debug__ or args.mode != "multi" or args.transport
 if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate")
                        or ((args.follower_ingress or args.routed_ingress or args.pool) and not routed_split)
                        or args.single_seed or args.archive_restore):
-    parser.error("--directory requires --raft-release with direct ingress or a two-group routed split soak")
+    parser.error("--directory requires --raft-release with direct ingress or a two-group routed split soak or PG failover")
 args.burst_trace_nonce = (os.urandom(16).hex() if args.acceptance in ("burst","migrate")
                           and os.getenv("PRIVCHAT_BURST_TRACE")=="1" else None)
 if args.verify_gate_traces and (not args.burst_trace_nonce or not (args.raft or args.raft_release)):
@@ -185,7 +187,7 @@ if args.pool_cut and not args.reconnect_gates:
 if args.follower_ingress and not args.reconnect_gates:
     migration = (args.routed_ingress and args.acceptance=="migrate"
                  and not args.pool and not args.archive_restore)
-    if not migration and not (args.raft_release and args.capacity in ("group", "soak")):
+    if not migration and not routed_crash and not (args.raft_release and args.capacity in ("group", "soak")):
         parser.error("follower ingress requires reconnect, routed migration or isolated Raft group/soak capacity")
     if args.live_topology and not args.pool:
         parser.error("capacity with dynamic topology requires --pool")
@@ -913,6 +915,11 @@ with ExitStack() as stack:
                 wait(gate,node+".log",lambda: "Gate pool active=2" in (tmp/(node+".log")).read_text())
             targets.append(w if args.transport=="websocket" else t)
             children.append(gate)
+        if routed_crash:
+            from directory_fixture import withdraw_follower, replacement_routes
+            previous_term = withdraw_follower(tmp, sql, endpoints, args.leader, registered_routes)
+            def routed_recovery(complete):
+                return replacement_routes(tmp, endpoints, args.leader, previous_term, complete=complete)
         if args.restart:
             server.terminate()
             server.wait(timeout=15)
@@ -1130,7 +1137,12 @@ with ExitStack() as stack:
                    promote if pending_promotion or joint_promotion else None,
                    direct if args.lost_commit_receipt else None,
                    blackout if args.pg_outage else None, uploads=uploads, replace_logic=replace_logic, admin=admin,
-                   preference_probe=binary/"examples/raft_native_probe").run()
+                   preference_probe=binary/"examples/raft_native_probe",
+                   routed_recovery=routed_recovery if routed_crash else None).run()
+        if routed_crash:
+            until(registered_routes, 45)
+            term = until(lambda: routed_recovery(True), 30)
+            print("directory replacement pools", args.leader, term, flush=True)
         if args.single_seed:
             replacement = seeds[args.leader-1]
             assert replacement != original_seed

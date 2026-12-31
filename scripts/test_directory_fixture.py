@@ -377,3 +377,44 @@ class ProjectionEvidence(unittest.TestCase):
                          ("2,9", "true,9"), ("4,10", "11")]:
             with self.assertRaises(ValueError):
                 verify_projection_log([s.replace(old, new) for s in lines])
+
+
+class RoutedHandoff(unittest.TestCase):
+    def test_sequence(self):
+        from directory_fixture import verify_routed_handoff
+        lines = ["Raft leader 1", "directory follower restored 1 2 5", "Raft leader 3",
+                 "directory replacement pools 3 6", "remote projection verified ..."]
+        self.assertEqual(verify_routed_handoff(lines), dict(withdrawn=2, terms=[5, 6]))
+        for bad in (lines[::-1], lines + lines[-1:], lines[1:],
+                    lines[:3] + ["directory replacement pools 3 5", lines[-1]],
+                    [lines[0], "directory follower restored 1 1 5", *lines[2:]]):
+            with self.assertRaises(ValueError):
+                verify_routed_handoff(bad)
+
+    def test_live_follower_slots(self):
+        from directory_fixture import replacement_routes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def check(complete=True):
+                return replacement_routes(root, ["a", "b", "c"], 3, 5, complete=complete)
+            def register(gate, term, addr, slot):
+                with (root/f"gate-{gate}.log").open("a") as f:
+                    print(f"Msg topology term={term}\nGate gate-{gate} registered at {addr}\n"
+                          f"Gate pool active={slot+1} slot={slot}", file=f)
+            for gate in range(2):
+                register(gate, 5, "b", 0)
+            self.assertFalse(check(False))
+            for gate in range(2):
+                register(gate, 6, "a", 0)
+                register(gate, 6, "a", 1)
+            self.assertEqual(check(False), 6)
+            self.assertFalse(check())
+            for gate in range(2):
+                register(gate, 6, "b", 1)
+            self.assertEqual(check(), 6)
+            with (root/"gate-1.log").open("a") as f:
+                print("Gate link ended slot=0 reason=eof", file=f)
+            self.assertFalse(check())
+            register(1, 6, "c", 0)
+            with self.assertRaises(ValueError):
+                check()
