@@ -56,7 +56,10 @@ pub async fn busy(tx: &mut Tx<'_>, user: u64, except: Option<u64>) -> Result<boo
         .bind(except.map(|id|id as i64)).bind(json!([{"user_id":user,"state":"joined"}]))
         .bind(json!([{"user_id":user,"state":"invited"}])).fetch_one(&mut **tx).await
 }
-pub async fn active(pool: &PgPool, actor: u64) -> Result<Vec<i64>> {
+pub async fn active<'e>(
+    pool: impl sqlx::Executor<'e, Database = Postgres>,
+    actor: u64,
+) -> Result<Vec<i64>> {
     sqlx::query_scalar("SELECT call_id FROM privchat_calls WHERE state <> 'ended' AND document->'call'->'participants' @> $1::jsonb ORDER BY call_id")
         .bind(json!([{"user_id":actor}])).fetch_all(pool).await
 }
@@ -361,9 +364,20 @@ pub async fn expire(
     if stored.call.state == CallState::Ended {
         return Ok(false);
     }
+    let (_, members) = crate::call_push::members(tx, stored.call.channel_id).await?;
+    expire_with_members(tx, stored, &members).await
+}
+
+async fn expire_with_members(
+    tx: &mut Tx<'_>,
+    stored: &mut StoredCall,
+    members: &std::collections::BTreeMap<u64, (i16, bool)>,
+) -> std::result::Result<bool, crate::call_push::MembershipError> {
+    if stored.call.state == CallState::Ended {
+        return Ok(false);
+    }
     let mut changed = false;
     let current = now();
-    let (_, members) = crate::call_push::members(tx, stored.call.channel_id).await?;
     for p in &mut stored.call.participants {
         let expired = !members.contains_key(&p.user_id)
             || (stored.call.state == CallState::Active
@@ -428,3 +442,5 @@ pub async fn expire(
     }
     Ok(changed)
 }
+
+pub mod reads;

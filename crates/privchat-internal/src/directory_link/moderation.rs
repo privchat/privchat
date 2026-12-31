@@ -63,6 +63,7 @@ pub enum Query<'a> {
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
     CallSweep(bool),
+    CallRead(bool, i64, Option<i64>),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -170,6 +171,12 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::CallRead(regional, actor, call) => {
+                ensure!(actor > 0 && call.is_none_or(|id| id > 0), "invalid call subject");
+                b.put_u8(if regional { 55 } else { 56 });
+                b.put_i64(actor);
+                b.put_i64(call.unwrap_or(0));
             }
             Self::CallSweep(regional) => b.put_u8(if regional { 53 } else { 54 }),
             Self::CallDelivery(regional, attempts) => {
@@ -408,6 +415,12 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 55 | 56) {
+            let actor = r.number()?;
+            let call = r.number()?;
+            ensure!(actor > 0 && call >= 0 && r.0.is_empty(), "invalid call read");
+            return Ok((token, Self::CallRead(kind == 55, actor, (call != 0).then_some(call))));
         }
         if matches!(kind, 53 | 54) {
             ensure!(r.0.is_empty(), "invalid call sweep request");
@@ -893,14 +906,17 @@ impl Remote<'_> {
         };
         self.view.moderation_call(request, self.trace).await
     }
-    /// Zero queries supported platforms. A positive limit dispatches one
-    /// pending notification, with no automatic retry on an uncertain reply.
+    pub async fn call_read(&self, regional: bool, actor: i64, call: Option<i64>) -> Result<Bytes> {
+        self.view.moderation_call(Query::CallRead(regional, actor, call), self.trace).await
+    }
     pub async fn call_sweep(&self, regional: bool) -> Result<u8> {
         let data = self.view.moderation_call(Query::CallSweep(regional), self.trace).await?;
         ensure!(data.len() == 4 && data[..3] == [1, regional as u8, 53] && data[3] <= 100,
             "invalid call sweep reply");
         Ok(data[3])
     }
+    /// Zero queries supported platforms. A positive limit dispatches one
+    /// pending notification, with no automatic retry on an uncertain reply.
     pub async fn call_delivery(&self, regional: bool, attempts: u8) -> Result<u8> {
         let data = self.view.moderation_call(Query::CallDelivery(regional, attempts), self.trace).await?;
         ensure!(data.len()==4 && data[..3]==[1, regional as u8, attempts]
@@ -1336,6 +1352,15 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     for mode in [true, false] {
+        for call in [None, Some(7)] {
+            let mut wire = Query::CallRead(mode, 1, call).encode(t)?.to_vec();
+            assert!(matches!(Query::decode(&wire)?.1, Query::CallRead(m, 1, id) if m == mode && id == call));
+            assert!(Query::decode(&wire[..wire.len()-1]).is_err());
+            wire.push(0);
+            assert!(Query::decode(&wire).is_err());
+        }
+        assert!(Query::CallRead(mode, 0, None).encode(t).is_err());
+        assert!(Query::CallRead(mode, 1, Some(0)).encode(t).is_err());
         let mut sweep = Query::CallSweep(mode).encode(t)?.to_vec();
         assert!(matches!(Query::decode(&sweep)?.1, Query::CallSweep(m) if m == mode));
         assert!(Query::decode(&sweep[..sweep.len()-1]).is_err());

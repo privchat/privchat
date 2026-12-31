@@ -159,6 +159,82 @@ pub(super) async fn exercise(
             .fetch_one(pool)
             .await?;
     assert_eq!(row, ("sent".into(), 1));
+    use privchat_logic::call_store::reads::{remote as read, Lookup};
+    let user = member as u64;
+    let id = channel as u64;
+    assert!(
+        matches!(read(&link, false, user, Some(id)).await?, Lookup::Found(c) if c.call_id == id)
+    );
+    assert!(
+        matches!(read(&link, false, user, None).await?, Lookup::Active(c) if c.len() == 1 && c[0].call_id == id)
+    );
+    assert!(matches!(
+        read(&link, false, owner as u64, Some(id)).await?,
+        Lookup::Denied
+    ));
+    assert!(matches!(
+        read(&link, false, user, Some(id + 1)).await?,
+        Lookup::Missing
+    ));
+    assert!(read(&link, true, user, None).await.is_err());
+    sqlx::query("UPDATE privchat_group_members SET left_at=1 WHERE group_id=$1 AND user_id=$2")
+        .bind(channel)
+        .bind(member)
+        .execute(pool)
+        .await?;
+    assert!(matches!(
+        read(&link, false, user, Some(id)).await?,
+        Lookup::Denied
+    ));
+    assert!(matches!(read(&link, false, user, None).await?, Lookup::Active(c) if c.is_empty()));
+    sqlx::query("UPDATE privchat_group_members SET left_at=NULL WHERE group_id=$1 AND user_id=$2")
+        .bind(channel)
+        .bind(member)
+        .execute(pool)
+        .await?;
+    // A lookup can be the first observer of a timeout. An unauthorized
+    // reader must not expire it, and retrying must not add another effect.
+    let late = channel + 1;
+    sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at)
+        SELECT $2,channel_id,state,jsonb_set(jsonb_set(document,'{call,call_id}',to_jsonb($2::bigint)),
+            '{call,expires_at_ms}','1'),updated_at FROM privchat_calls WHERE call_id=$1")
+        .bind(channel).bind(late).execute(pool).await?;
+    assert!(matches!(
+        read(&link, false, owner as u64, Some(late as u64)).await?,
+        Lookup::Denied
+    ));
+    let state: String = sqlx::query_scalar("SELECT state FROM privchat_calls WHERE call_id=$1")
+        .bind(late)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(state, "ringing");
+    for _ in 0..2 {
+        assert!(
+            matches!(read(&link,false,user,Some(late as u64)).await?,Lookup::Found(c)
+            if c.state==privchat_protocol::rpc::call::CallState::Ended && c.version==2)
+        );
+    }
+    let history: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history'",
+    )
+    .bind(late)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(history, 1);
+    sqlx::query("DELETE FROM privchat_call_effects WHERE call_id=$1")
+        .bind(late)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_calls WHERE call_id=$1")
+        .bind(late)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO privchat_component_config(component,revision,settings) VALUES('rtc','disabled','{\"enabled\":false}')")
+        .execute(pool).await?;
+    assert!(read(&link, false, user, Some(id)).await.is_err());
+    sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc'")
+        .execute(pool)
+        .await?;
     assert!(link.call_sweep(true).await.is_err());
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','1') WHERE call_id=$1")
         .bind(channel).execute(pool).await?;
@@ -180,6 +256,10 @@ pub(super) async fn exercise(
     .fetch_one(pool)
     .await?;
     assert_eq!(ended, ("ended".into(), 2, 1));
+    assert!(matches!(read(&link, false, user, None).await?, Lookup::Active(c) if c.is_empty()));
+    assert!(
+        matches!(read(&link, false, user, Some(id)).await?, Lookup::Found(c) if c.version == 2)
+    );
     let cancel: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM privchat_call_push_outbox WHERE call_id=$1 AND kind='cancel'",
     )

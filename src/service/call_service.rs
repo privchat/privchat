@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
-use privchat_logic::call_store as store;
+use privchat_logic::call_store::{self as store, reads::Lookup};
 use std::collections::{BTreeMap, BTreeSet};
 pub mod components;
 mod peer;
@@ -612,40 +612,61 @@ impl CallService {
         tx.commit().await.map_err(db)?;
         Ok(response)
     }
-    pub async fn get(&self, actor: u64, id: u64) -> RpcResult<CallSnapshot> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let runtime = self.runtime_in(&mut tx).await?;
-        let service = &runtime;
-        service.enabled()?;
-        let mut stored = Self::load(&mut tx, id).await?;
-        let (_, members) = Self::members(&mut tx, stored.call.channel_id).await?;
-        if !members.contains_key(&actor)
-            || !stored.call.participants.iter().any(|p| p.user_id == actor)
-        {
-            return Err(RpcError::forbidden("Call unavailable to this user"));
+    async fn remote_read(&self, actor: u64, call: Option<u64>) -> RpcResult<Option<Lookup>> {
+        let unavailable = || RpcError::from_code(
+            privchat_protocol::ErrorCode::ServiceUnavailable,
+            "Call lookup unavailable".into(),
+        );
+        match std::env::var("PRIVCHAT_REMOTE_CALL_READS") {
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Ok(v) if v == "0" => return Ok(None),
+            Ok(v) if v == "1" => (),
+            _ => return Err(unavailable()),
         }
-        service.expire(&mut tx, &mut stored).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(stored.call)
+        self.runtime().await?.enabled()?;
+        let view = self.push_directory.as_ref()
+            .and_then(|manager| manager.session_reader.get())
+            .ok_or_else(unavailable)?;
+        let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+        let link = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        store::reads::remote(&link, crate::regional::enabled(), actor, call)
+            .await.map(Some).map_err(|_| unavailable())
     }
+
+    pub async fn get(&self, actor: u64, id: u64) -> RpcResult<CallSnapshot> {
+        let result = if let Some(answer) = self.remote_read(actor, Some(id)).await? {
+            answer
+        } else {
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            self.runtime_in(&mut tx).await?.enabled()?;
+            let answer = store::reads::one(&mut tx, actor, id).await.map_err(Self::membership_error)?;
+            tx.commit().await.map_err(db)?;
+            answer
+        };
+        match result {
+            Lookup::Found(call) => Ok(call),
+            Lookup::Missing => Err(RpcError::not_found("Call unavailable")),
+            Lookup::Denied => Err(RpcError::forbidden("Call unavailable to this user")),
+            Lookup::Active(_) => Err(RpcError::internal("Unexpected call list")),
+        }
+    }
+
     pub async fn active(&self, actor: u64) -> RpcResult<CallActiveResponse> {
         self.enabled()?;
+        if let Some(answer) = self.remote_read(actor, None).await? {
+            let Lookup::Active(calls) = answer else {
+                return Err(RpcError::internal("Unexpected call snapshot"));
+            };
+            return Ok(CallActiveResponse { calls });
+        }
         let ids = store::active(&self.pool, actor).await.map_err(db)?;
         let mut calls = Vec::new();
         for id in ids {
             match self.get(actor, id as u64).await {
-                Ok(call)
-                    if call.state != CallState::Ended
-                        && call.participants.iter().any(|p| {
-                            p.user_id == actor
-                                && matches!(
-                                    p.state,
-                                    CallParticipantState::Invited | CallParticipantState::Joined
-                                )
-                        }) =>
-                {
-                    calls.push(call)
-                }
+                Ok(call) if store::reads::active_for(&call, actor) => calls.push(call),
                 Ok(_) => (),
                 Err(e) if e.code == privchat_protocol::ErrorCode::PermissionDenied => (),
                 Err(e) => return Err(e),

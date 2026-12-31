@@ -3869,3 +3869,31 @@ next pass reloads current state and excludes terminal calls.
 
 This path runs independently of HTTP provider configuration. The
 compatibility process still dispatches chat history and media effects.
+
+## Remote call snapshots and active calls
+
+Enable PRIVCHAT_REMOTE_CALL_READS=1 on Msg with standalone channel
+writes or regional moderation planning. Leave it unset or set it to
+zero for embedded lookups. The remote path requires Logic --reads
+with PRIVCHAT_CALL_SWEEP_DATABASE_URL on every endpoint. Grant the
+sweep role SELECT(component,revision,settings) on
+privchat_component_config as well as the expiry grants. This operation
+can expire a call and cannot use a read-only replica.
+
+Msg checks the configured runtime and waits for projected permission
+changes. It sends the authenticated user ID and either a positive call
+ID or zero for the active list via msgtrans operation 55 (regional)
+or 56 (standalone). The trace remains in metadata. Logic checks the
+current writer, RTC enablement under the configuration lock, membership
+and participation. An unauthorized caller cannot trigger expiry.
+A single transaction produces the snapshot and reconciles any resulting
+effects. Active calls are locked in ID order and filtered after expiry.
+The reply binds the mode, user and lookup to public CallSnapshot values.
+Device claims, credentials and signalling payloads stay out of the
+response. An unavailable Logic endpoint, invalid response or stale
+writer fails the request without falling back to embedded reads.
+
+The compatibility runtime still resolves deployment credentials and
+loads managed RTC settings on Msg. This option covers call state lookups,
+including recipient checks for state notifications. It does not relocate
+invite, mutation or signalling commands.

@@ -809,6 +809,7 @@ GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
 # Expiry can update existing calls and queue effects, but cannot create a
 # call, register devices, read provider tokens or dispatch an effect.
 CALL_SWEEP_GRANTS = """
+GRANT SELECT(component,revision,settings) ON privchat_component_config TO call_sweeper;
 GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO call_sweeper;
 GRANT UPDATE(revision) ON privchat_service_directory TO call_sweeper;
 GRANT UPDATE(ready) ON privchat_service_slots TO call_sweeper;

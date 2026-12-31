@@ -493,6 +493,11 @@ impl ModerationService {
                 if channel.is_some() { data.pop(); }
                 data
             }
+            Query::CallRead(regional, actor, call) => {
+                let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call writer disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::CallRead(regional, actor, call)).await?
+            }
             Query::CallSweep(regional) => {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call sweep disabled"))?;
                 let _permit = self.sweep_permit.try_acquire()?;

@@ -2687,6 +2687,8 @@ async fn check_push_handoff(
     owner: i64,
     member: i64,
 ) -> Result<()> {
+    use privchat_logic::call_store::reads::{remote as read, Lookup};
+    assert!(matches!(read(push_link, true, member as u64, None).await?, Lookup::Active(c) if c.is_empty()));
     assert_eq!(push_link.call_sweep(true).await?, 0);
     assert_eq!(push_link.call_delivery(true, 0).await?, 1);
     Box::pin(check_expired_delivery(pool, push_link, g, owner, member)).await?;
@@ -2700,6 +2702,7 @@ async fn check_push_handoff(
         .bind(Uuid::new_v4())
         .execute(pool)
         .await?;
+    assert!(read(push_link, true, member as u64, None).await.is_err());
     assert!(push_link.call_sweep(true).await.is_err());
     assert!(push_link.call_delivery(true, 3).await.is_err());
     let stale = privchat_logic::call_push::Binding {

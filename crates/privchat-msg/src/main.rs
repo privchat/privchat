@@ -99,6 +99,15 @@ async fn main() -> Result<()> {
         Err(std::env::VarError::NotPresent) => (),
         _ => anyhow::bail!("PRIVCHAT_REMOTE_CALL_SWEEP must be 0 or 1"),
     }
+    match std::env::var("PRIVCHAT_REMOTE_CALL_READS") {
+        Ok(v) if v == "1" => ensure!(
+            channels || plans,
+            "remote call reads require a standalone channel writer or regional planner"
+        ),
+        Ok(v) if v == "0" => (),
+        Err(std::env::VarError::NotPresent) => (),
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_CALL_READS must be 0 or 1"),
+    }
     let mut channel_view = None;
     let mut admin_view = None;
     let mut history_view = None;

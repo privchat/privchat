@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     Sweep(bool, Option<i64>),
+    CallRead(bool, i64, Option<i64>),
     CallBinding(&'a [u8], bool),
     CallDelivery(&'a dyn crate::call_push::CallPushProvider, bool, u8),
     Device(&'a [u8]),
@@ -63,7 +64,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
+    let regional = matches!(&command, Command::CallRead(true, ..) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -85,6 +86,9 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::CallRead(mode, actor, call) => {
+            crate::call_store::reads::serve(&mut tx, mode, actor, call).await?
+        }
         Command::Sweep(_, call) => {
             let changed = if let Some(id) = call {
                 crate::call_store::sweep_one(&mut tx, id).await?
