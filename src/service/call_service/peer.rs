@@ -50,37 +50,6 @@ impl CallService {
         })
     }
 
-    pub(super) async fn clear_peer(tx: &mut Transaction<'_, Postgres>, call: u64) -> RpcResult<()> {
-        for table in [
-            "privchat_call_peer_events",
-            "privchat_call_peer_commands",
-            "privchat_call_peer_rates",
-        ] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE call_id=$1"))
-                .bind(call as i64)
-                .execute(&mut **tx)
-                .await
-                .map_err(db)?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn sweep_peer(&self) -> RpcResult<()> {
-        for table in ["privchat_call_peer_events", "privchat_call_peer_commands"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE expires_at <= $1"))
-                .bind(now())
-                .execute(&self.pool)
-                .await
-                .map_err(db)?;
-        }
-        sqlx::query("DELETE FROM privchat_call_peer_rates WHERE bucket < $1")
-            .bind(now() / 10000 - 2)
-            .execute(&self.pool)
-            .await
-            .map_err(db)?;
-        Ok(())
-    }
-
     async fn authorize_peer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -132,8 +101,7 @@ impl CallService {
         op: &str,
         limit: i32,
     ) -> RpcResult<()> {
-        let count: i32 = sqlx::query_scalar("INSERT INTO privchat_call_peer_rates(call_id,user_id,operation,bucket,count) VALUES($1,$2,$3,$4,1) ON CONFLICT(call_id,user_id,operation) DO UPDATE SET bucket=EXCLUDED.bucket,count=CASE WHEN privchat_call_peer_rates.bucket=EXCLUDED.bucket THEN privchat_call_peer_rates.count+1 ELSE 1 END RETURNING count")
-            .bind(call as i64).bind(actor as i64).bind(op).bind(now()/10000).fetch_one(&mut **tx).await.map_err(db)?;
+        let count = store::peer_count(tx, call, actor, op).await.map_err(db)?;
         if count > limit {
             return Err(RpcError::validation(
                 "Peer signalling rate limit; retry later",
@@ -142,18 +110,18 @@ impl CallService {
         Ok(())
     }
 
-    fn peer_event(row: &sqlx::postgres::PgRow) -> RpcResult<CallPeerEvent> {
+    fn peer_event(row: &store::PeerEvent) -> RpcResult<CallPeerEvent> {
         Ok(CallPeerEvent {
-            seq: row.get::<i64, _>("seq") as u64,
-            revision: row.get::<i64, _>("revision") as u32,
-            kind: match row.get::<String, _>("kind").as_str() {
+            seq: row.seq as u64,
+            revision: row.revision as u32,
+            kind: match row.kind.as_str() {
                 "offer" => CallPeerSignalKind::Offer,
                 "answer" => CallPeerSignalKind::Answer,
                 "ice" => CallPeerSignalKind::Ice,
                 _ => return Err(RpcError::internal("Invalid peer event")),
             },
-            payload: row.get("payload"),
-            from_user_id: row.get::<i64, _>("from_user_id") as u64,
+            payload: row.payload.clone(),
+            from_user_id: row.from_user_id as u64,
         })
     }
 
@@ -200,11 +168,7 @@ impl CallService {
             }
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(format!("call-command:{actor}:{device}:{}", req.command_id))
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
+        store::lock_command(&mut tx, actor, device, &req.command_id).await.map_err(db)?;
         let mut stored = self
             .authorize_peer(&mut tx, actor, device, req.call_id)
             .await?;
@@ -212,34 +176,31 @@ impl CallService {
         let fingerprint = hex::encode(Sha256::digest(
             serde_json::to_vec(&req).map_err(|_| RpcError::validation("Invalid peer command"))?,
         ));
-        let existing = sqlx::query("SELECT call_id,fingerprint,seq,expires_at FROM privchat_call_peer_commands WHERE user_id=$1 AND device_id=$2 AND command_id=$3")
-            .bind(actor as i64).bind(device).bind(&req.command_id).fetch_optional(&mut *tx).await.map_err(db)?;
+        let existing = store::peer_command(&mut tx, actor, device, &req.command_id).await.map_err(db)?;
         if let Some(row) = existing {
-            if row.get::<String, _>("fingerprint") != fingerprint
-                || row.get::<i64, _>("call_id") != req.call_id as i64
+            if row.fingerprint != fingerprint
+                || row.call_id != req.call_id as i64
             {
                 return Err(RpcError::validation(
                     "command_id reused with a different peer request",
                 ));
             }
-            if row.get::<i64, _>("expires_at") <= now() || req.revision != stored.peer_revision {
+            if row.expires_at <= now() || req.revision != stored.peer_revision {
                 return Err(RpcError::validation(
                     "Peer replay expired or revision superseded",
                 ));
             }
-            let event = sqlx::query("SELECT * FROM privchat_call_peer_events WHERE call_id=$1 AND seq=$2 AND expires_at>$3")
-                .bind(req.call_id as i64).bind(row.get::<i64,_>("seq")).bind(now()).fetch_optional(&mut *tx).await.map_err(db)?
+            let event = store::peer_event(&mut tx, req.call_id, row.seq).await.map_err(db)?
                 .ok_or_else(||RpcError::validation("Peer replay expired"))?;
             let response = CallPeerEventsResponse {
                 events: vec![Self::peer_event(&event)?],
-                next_seq: row.get::<i64, _>("seq") as u64,
+                next_seq: row.seq as u64,
             };
             tx.commit().await.map_err(db)?;
             return Ok(response);
         }
         // Prevent a peer command from reusing a control-plane command's identity.
-        let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_call_commands WHERE user_id=$1 AND device_id=$2 AND command_id=$3)")
-            .bind(actor as i64).bind(device).bind(&req.command_id).fetch_one(&mut *tx).await.map_err(db)?;
+        let used = store::control_exists(&mut tx, actor, device, &req.command_id).await.map_err(db)?;
         if used {
             return Err(RpcError::validation(
                 "command_id already used by call control",
@@ -274,34 +235,15 @@ impl CallService {
                 }
             }
         }
-        sqlx::query("DELETE FROM privchat_call_peer_events WHERE call_id=$1 AND expires_at<=$2")
-            .bind(req.call_id as i64)
-            .bind(now())
-            .execute(&mut *tx)
-            .await
-            .map_err(db)?;
-        let count: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM privchat_call_peer_events WHERE call_id=$1")
-                .bind(req.call_id as i64)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db)?;
-        if count >= 512 {
+        if !store::peer_capacity(&mut tx, req.call_id).await.map_err(db)? {
             return Err(RpcError::validation(
                 "Peer journal full; retry after expiry",
             ));
         }
         stored.peer_seq += 1;
         let expires = now() + i64::from(self.config.peer.journal_ttl_seconds) * 1000;
-        let kind = match req.kind {
-            CallPeerSignalKind::Offer => "offer",
-            CallPeerSignalKind::Answer => "answer",
-            CallPeerSignalKind::Ice => "ice",
-        };
-        sqlx::query("INSERT INTO privchat_call_peer_events(call_id,seq,revision,kind,payload,from_user_id,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)")
-            .bind(req.call_id as i64).bind(stored.peer_seq as i64).bind(i64::from(req.revision)).bind(kind).bind(&req.payload).bind(actor as i64).bind(expires).execute(&mut *tx).await.map_err(db)?;
-        sqlx::query("INSERT INTO privchat_call_peer_commands(call_id,user_id,device_id,command_id,fingerprint,seq,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)")
-            .bind(req.call_id as i64).bind(actor as i64).bind(device).bind(&req.command_id).bind(fingerprint).bind(stored.peer_seq as i64).bind(expires).execute(&mut *tx).await.map_err(db)?;
+        store::append_peer(&mut tx, actor, device, &req, stored.peer_seq, &fingerprint, expires)
+            .await.map_err(db)?;
         Self::save(&mut tx, &stored, false).await?;
         let response = CallPeerEventsResponse {
             events: vec![CallPeerEvent {
@@ -331,11 +273,10 @@ impl CallService {
         if req.after_seq > stored.peer_seq {
             return Err(RpcError::validation("Peer cursor exceeds current sequence"));
         }
-        let rows = sqlx::query("SELECT * FROM privchat_call_peer_events WHERE call_id=$1 AND expires_at>$2 ORDER BY seq LIMIT 512")
-            .bind(req.call_id as i64).bind(now()).fetch_all(&mut *tx).await.map_err(db)?;
+        let rows = store::peer_events(&mut tx, req.call_id).await.map_err(db)?;
         let first = rows
             .first()
-            .map(|r| r.get::<i64, _>("seq") as u64)
+            .map(|r| r.seq as u64)
             .unwrap_or(stored.peer_seq + 1);
         if req.after_seq != 0 && req.after_seq + 1 < first {
             return Err(RpcError::validation(
@@ -345,8 +286,8 @@ impl CallService {
         if req.after_seq == 0
             && stored.peer_revision > 0
             && !rows.iter().any(|r| {
-                r.get::<i64, _>("revision") == i64::from(stored.peer_revision)
-                    && r.get::<String, _>("kind") == "offer"
+                r.revision == i64::from(stored.peer_revision)
+                    && r.kind == "offer"
             })
         {
             return Err(RpcError::validation(
@@ -356,9 +297,9 @@ impl CallService {
         let events = rows
             .iter()
             .filter(|r| {
-                r.get::<i64, _>("seq") as u64 > req.after_seq
-                    && r.get::<i64, _>("from_user_id") != actor as i64
-                    && r.get::<i64, _>("revision") == i64::from(stored.peer_revision)
+                r.seq as u64 > req.after_seq
+                    && r.from_user_id != actor as i64
+                    && r.revision == i64::from(stored.peer_revision)
             })
             .map(Self::peer_event)
             .collect::<RpcResult<Vec<_>>>()?;

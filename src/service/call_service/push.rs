@@ -110,18 +110,6 @@ impl CallService {
     }
 }
 
-pub(super) async fn reconcile(
-    tx: &mut Transaction<'_, Postgres>,
-    stored: &StoredCall,
-) -> RpcResult<()> {
-    call_push::reconcile(tx, stored).await.map_err(|_| {
-        RpcError::from_code(
-            privchat_protocol::ErrorCode::ServiceUnavailable,
-            "Call storage unavailable".into(),
-        )
-    })
-}
-
 pub struct CallPushWorker {
     service: CallService,
     provider: Option<Arc<dyn CallPushProvider>>,

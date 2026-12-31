@@ -3,7 +3,7 @@ use super::*;
 use crate::error::ServerError;
 
 // Shared by every call creator and service update, across processes using this database.
-pub const CONFIG_LOCK: i64 = 0x7076_6368_7274_6301;
+pub use store::CONFIG_LOCK;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -97,16 +97,9 @@ impl CallService {
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(String, RtcSettings, bool), ServerError> {
-        let row = sqlx::query(
-            "SELECT revision,settings FROM privchat_component_config WHERE component='rtc'",
-        )
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| unavailable())?;
-        if let Some(row) = row {
-            let settings =
-                serde_json::from_value(row.get("settings")).map_err(|_| unavailable())?;
-            Ok((row.get("revision"), settings, true))
+        if let Some((revision, value)) = store::rtc_settings(tx).await.map_err(|_| unavailable())? {
+            let settings = serde_json::from_value(value).map_err(|_| unavailable())?;
+            Ok((revision, settings, true))
         } else {
             let settings = RtcSettings::local(&self.config);
             // Local revisions also change when local policy changes. No credential material is hashed.
@@ -119,11 +112,7 @@ impl CallService {
         }
     }
     pub async fn runtime_in(&self, tx: &mut Transaction<'_, Postgres>) -> RpcResult<Self> {
-        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
-            .bind(CONFIG_LOCK)
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
+        store::lock_runtime(tx).await.map_err(db)?;
         let (_, settings, managed) = self.settings_in(tx).await.map_err(RpcError::from)?;
         if !managed {
             return Ok(self.clone());
@@ -187,11 +176,7 @@ impl CallService {
     }
     pub async fn update_rtc(&self, request: UpdateRtcSettings) -> Result<Value, ServerError> {
         let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-            .bind(CONFIG_LOCK)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| unavailable())?;
+        let locked = store::try_lock_config(&mut tx).await.map_err(|_| unavailable())?;
         if !locked {
             return Err(conflict(
                 "RTC configuration busy; retry after reading current revision",
@@ -207,20 +192,17 @@ impl CallService {
         Self::from_environment(self.pool.clone(), config)
             .map_err(|_| ServerError::Validation("RTC runtime configuration unavailable".into()))?;
         // Cluster changes wait for media cleanup; disabling also drains terminal notifications/history.
-        let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_calls WHERE state <> 'ended') OR EXISTS(SELECT 1 FROM privchat_call_effects e JOIN privchat_calls c USING(call_id) WHERE NOT e.completed AND (NOT $1 OR (e.kind IN ('delete_room','remove_participant') AND c.document->'call'->>'transport' = 'livekit')))")
-            .bind(request.settings.enabled)
-            .fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
+        let active = store::rtc_busy(&mut tx, request.settings.enabled).await.map_err(|_| unavailable())?;
         if active {
             return Err(conflict(
                 "RTC configuration cannot change while calls or required call effects are active",
             ));
         }
         let revision = uuid::Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO privchat_component_config(component,revision,settings) VALUES('rtc',$1,$2) ON CONFLICT(component) DO UPDATE SET revision=EXCLUDED.revision,settings=EXCLUDED.settings")
-            .bind(&revision).bind(serde_json::to_value(&request.settings).map_err(|_| unavailable())?)
-            .execute(&mut *tx).await.map_err(|_| unavailable())?;
+        let settings = serde_json::to_value(&request.settings).map_err(|_| unavailable())?;
+        store::save_rtc(&mut tx, &revision, settings.clone()).await.map_err(|_| unavailable())?;
         let mut view = self.public_view(&revision, &request.settings);
-        view["settings"] = serde_json::to_value(request.settings).map_err(|_| unavailable())?;
+        view["settings"] = settings;
         view["runtimeAvailable"] = json!(true);
         tx.commit().await.map_err(|_| unavailable())?;
         Ok(view)

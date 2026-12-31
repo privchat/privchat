@@ -5,7 +5,8 @@ use privchat_protocol::rpc::call::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
+use privchat_logic::call_store as store;
 use std::collections::{BTreeMap, BTreeSet};
 pub mod components;
 mod peer;
@@ -142,36 +143,22 @@ impl CallService {
                 "A nonempty device and command_id (max 128 bytes) are required",
             ));
         }
-        // An xact advisory lock also covers a command whose row does not yet exist.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("call-command:{actor}:{device}:{id}"))
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
+        store::lock_command(tx, actor, device, id).await.map_err(db)?;
         // Preserve fingerprints of pre-peer commands when the additive flag is absent/false.
         let mut body = body.clone();
         if body.get("supports_peer").and_then(Value::as_bool) == Some(false) {
             body.as_object_mut().unwrap().remove("supports_peer");
         }
         let fingerprint = hex::encode(Sha256::digest(format!("{route}:{body}")));
-        let peer_used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_call_peer_commands WHERE user_id=$1 AND device_id=$2 AND command_id=$3)")
-            .bind(actor as i64).bind(device).bind(id).fetch_one(&mut **tx).await.map_err(db)?;
-        if peer_used {
-            return Err(RpcError::validation(
-                "command_id already used by peer signalling",
-            ));
+        use store::Replay;
+        match store::replay(tx, actor, device, id).await.map_err(db)? {
+            Replay::Peer => Err(RpcError::validation("command_id already used by peer signalling")),
+            Replay::Control(old, _) if old != fingerprint => Err(RpcError::validation(
+                "command_id reused with a different request",
+            )),
+            Replay::Control(_, response) => Ok((fingerprint, Some(response))),
+            Replay::New => Ok((fingerprint, None)),
         }
-        let row = sqlx::query("SELECT fingerprint, response FROM privchat_call_commands WHERE user_id=$1 AND device_id=$2 AND command_id=$3")
-            .bind(actor as i64).bind(device).bind(id).fetch_optional(&mut **tx).await.map_err(db)?;
-        if let Some(row) = row {
-            if row.get::<String, _>("fingerprint") != fingerprint {
-                return Err(RpcError::validation(
-                    "command_id reused with a different request",
-                ));
-            }
-            return Ok((fingerprint, Some(row.get("response"))));
-        }
-        Ok((fingerprint, None))
     }
     async fn record(
         tx: &mut Transaction<'_, Postgres>,
@@ -181,9 +168,7 @@ impl CallService {
         fingerprint: &str,
         response: &Value,
     ) -> RpcResult<()> {
-        sqlx::query("INSERT INTO privchat_call_commands(user_id,device_id,command_id,fingerprint,response,created_at) VALUES($1,$2,$3,$4,$5,$6)")
-            .bind(actor as i64).bind(device).bind(id).bind(fingerprint).bind(response).bind(now()).execute(&mut **tx).await.map_err(db)?;
-        Ok(())
+        store::record(tx, actor, device, id, fingerprint, response).await.map_err(db)
     }
     // Read authoritative membership, not the in-memory channel cache. DB channel types are 0/1.
     async fn members(tx:&mut Transaction<'_,Postgres>,channel:u64)->RpcResult<(i16,BTreeMap<u64,(i16,bool)>)>{
@@ -201,12 +186,7 @@ impl CallService {
         Ok(())
     }
     async fn load(tx: &mut Transaction<'_, Postgres>, id: u64) -> RpcResult<StoredCall> {
-        let value: Value =
-            sqlx::query_scalar("SELECT document FROM privchat_calls WHERE call_id=$1 FOR UPDATE")
-                .bind(id as i64)
-                .fetch_optional(&mut **tx)
-                .await
-                .map_err(db)?
+        let value = store::load(tx, id).await.map_err(db)?
                 .ok_or_else(|| RpcError::not_found("Call unavailable"))?;
         serde_json::from_value(value).map_err(|_| RpcError::internal("Invalid stored call"))
     }
@@ -216,35 +196,14 @@ impl CallService {
         kind: &str,
         payload: Value,
     ) -> RpcResult<()> {
-        sqlx::query("INSERT INTO privchat_call_effects(call_id,version,kind,payload) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-            .bind(call.call_id as i64).bind(call.version as i64).bind(kind).bind(payload).execute(&mut **tx).await.map_err(db)?;
-        Ok(())
+        store::effect(tx, call, kind, payload).await.map_err(db)
     }
     async fn save(
         tx: &mut Transaction<'_, Postgres>,
         stored: &StoredCall,
         notify: bool,
     ) -> RpcResult<()> {
-        let state = match stored.call.state {
-            CallState::Ringing => "ringing",
-            CallState::Active => "active",
-            CallState::Ended => "ended",
-        };
-        sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(call_id) DO UPDATE SET state=EXCLUDED.state,document=EXCLUDED.document,updated_at=EXCLUDED.updated_at")
-            .bind(stored.call.call_id as i64).bind(stored.call.channel_id as i64).bind(state).bind(encode(stored)?).bind(now()).execute(&mut **tx).await.map_err(db)?;
-        push::reconcile(tx, stored).await?;
-        if notify {
-            Self::effect(tx, &stored.call, "state", json!({})).await?;
-        }
-        if stored.call.state == CallState::Ended {
-            Self::effect(tx, &stored.call, "history", json!({})).await?;
-            if stored.call.transport == CallTransport::Livekit {
-                Self::effect(tx, &stored.call, "delete_room", json!({})).await?;
-            } else {
-                Self::clear_peer(tx, stored.call.call_id).await?;
-            }
-        }
-        Ok(())
+        store::save(tx, stored, notify).await.map_err(db)
     }
     fn finish(stored: &mut StoredCall, reason: CallEndReason) {
         stored.call.state = CallState::Ended;
@@ -384,13 +343,7 @@ impl CallService {
         // Cross-call busy arbitration uses a deterministic per-user lock order.
         let all: BTreeSet<_> = targets.iter().copied().chain([actor]).collect();
         for user in &all {
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-                .bind(format!("call-user:{user}"))
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
-            let busy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_calls WHERE state <> 'ended' AND (document->'call'->'participants' @> $1::jsonb OR document->'call'->'participants' @> $2::jsonb))")
-                .bind(json!([{"user_id":user,"state":"joined"}])).bind(json!([{"user_id":user,"state":"invited"}])).fetch_one(&mut *tx).await.map_err(db)?;
+            let busy = store::busy(&mut tx, *user, None).await.map_err(db)?;
             if busy {
                 return Err(RpcError::validation("User is busy in another call"));
             }
@@ -560,13 +513,7 @@ impl CallService {
                     tx.commit().await.map_err(db)?;
                     return Err(RpcError::forbidden("Participant already left or rejected"));
                 }
-                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-                    .bind(format!("call-user:{actor}"))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?;
-                let busy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_calls WHERE call_id <> $1 AND state <> 'ended' AND (document->'call'->'participants' @> $2::jsonb OR document->'call'->'participants' @> $3::jsonb))")
-                    .bind(req.call_id as i64).bind(json!([{"user_id":actor,"state":"joined"}])).bind(json!([{"user_id":actor,"state":"invited"}])).fetch_one(&mut *tx).await.map_err(db)?;
+                let busy = store::busy(&mut tx, actor, Some(req.call_id)).await.map_err(db)?;
                 if busy {
                     return Err(RpcError::validation("User is busy in another call"));
                 }
@@ -742,8 +689,7 @@ impl CallService {
     }
     pub async fn active(&self, actor: u64) -> RpcResult<CallActiveResponse> {
         self.enabled()?;
-        let ids: Vec<i64> = sqlx::query_scalar("SELECT call_id FROM privchat_calls WHERE state <> 'ended' AND document->'call'->'participants' @> $1::jsonb ORDER BY call_id")
-            .bind(json!([{"user_id":actor}])).fetch_all(&self.pool).await.map_err(db)?;
+        let ids = store::active(&self.pool, actor).await.map_err(db)?;
         let mut calls = Vec::new();
         for id in ids {
             match self.get(actor, id as u64).await {
@@ -767,20 +713,14 @@ impl CallService {
         Ok(CallActiveResponse { calls })
     }
     pub async fn sweep(&self) -> RpcResult<()> {
-        self.sweep_peer().await?;
-        let ids: Vec<i64> = sqlx::query_scalar("SELECT call_id FROM privchat_calls WHERE state <> 'ended' ORDER BY updated_at LIMIT 100")
-            .fetch_all(&self.pool).await.map_err(db)?;
+        store::sweep_peer(&self.pool).await.map_err(db)?;
+        let ids = store::sweep_candidates(&self.pool).await.map_err(db)?;
         for id in ids {
             let mut tx = self.pool.begin().await.map_err(db)?;
             let mut stored = Self::load(&mut tx, id as u64).await?;
             self.expire(&mut tx, &mut stored).await?;
             // Rotate even healthy calls so a large active population cannot starve expiry.
-            sqlx::query("UPDATE privchat_calls SET updated_at=$2 WHERE call_id=$1")
-                .bind(id)
-                .bind(now())
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?;
+            store::touch(&mut tx, id).await.map_err(db)?;
             tx.commit().await.map_err(db)?;
         }
         Ok(())

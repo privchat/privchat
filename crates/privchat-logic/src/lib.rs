@@ -4,6 +4,7 @@ pub mod application;
 pub mod approval;
 pub mod batch;
 pub mod call_push;
+pub mod call_store;
 pub mod channel;
 pub mod database;
 pub mod directory;

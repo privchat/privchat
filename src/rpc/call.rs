@@ -14,7 +14,7 @@ use privchat_protocol::{
     rpc::{call::*, routes::call as routes},
 };
 use serde_json::{json, Value};
-use sqlx::Row;
+use privchat_logic::call_store;
 use std::sync::Arc;
 
 pub async fn register_routes(services: RpcServiceContext) {
@@ -231,24 +231,14 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
     let mut tx = service.pool.begin().await?;
     let runtime = service.runtime_in(&mut tx).await?;
     let service = &runtime;
-    let row = sqlx::query("SELECT id,call_id,kind,payload FROM privchat_call_effects WHERE NOT completed AND next_attempt_at <= $1 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1")
-        .bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await?;
-    let Some(row) = row else {
+    let Some(effect) = call_store::next_effect(&mut tx).await? else {
         return Ok(false);
     };
-    let id: i64 = row.get("id");
-    let call_id: i64 = row.get("call_id");
-    let kind: String = row.get("kind");
-    let payload: Value = row.get("payload");
-    let stored =
-        sqlx::query("SELECT document,history_message_id FROM privchat_calls WHERE call_id=$1")
-            .bind(call_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let document: Value = stored.get("document");
+    let document = &effect.document;
+    let payload = &effect.payload;
     let call: CallSnapshot = serde_json::from_value(document["call"].clone())?;
     let result: anyhow::Result<()> = async {
-        match kind.as_str() {
+        match effect.kind.as_str() {
             "state" => {
                 for participant in &call.participants {
                     // The authority read can expire a lease or advance the call while this
@@ -263,7 +253,7 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
                 }
             }
             "history" => {
-                if stored.get::<Option<i64>,_>("history_message_id").is_none() {
+                if effect.history_message_id.is_none() {
                     let content = json!({"event":"call.ended","call_id":call.call_id,"media_kind":call.media_kind,
                         "duration_ms":call.answered_at_ms.zip(call.ended_at_ms).map(|(a,b)|(b-a).max(0)).unwrap_or(0),"end_reason":call.end_reason});
                     let result = services.message_service.send_message(ServerSendMessageRequest {
@@ -273,7 +263,7 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
                         recipient_user_ids:call.participants.iter().map(|p|p.user_id).collect(),
                         dedup_key:Some(format!("call-summary:{}",call.call_id)),attachment_refs_override:None,
                     }).await?;
-                    sqlx::query("UPDATE privchat_calls SET history_message_id=$2 WHERE call_id=$1").bind(call_id).bind(result.message_id as i64).execute(&mut *tx).await?;
+                    effect.link_history(&mut tx, result.message_id as u64).await?;
                 }
             }
             "delete_room" => service.media_cleanup(&call,None).await?,
@@ -282,12 +272,7 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
         }
         Ok(())
     }.await;
-    sqlx::query("UPDATE privchat_call_effects SET completed=$2,next_attempt_at=$3 WHERE id=$1")
-        .bind(id)
-        .bind(result.is_ok())
-        .bind(chrono::Utc::now().timestamp_millis() + 5000)
-        .execute(&mut *tx)
-        .await?;
+    effect.finish(&mut tx, result.is_ok()).await?;
     tx.commit().await?;
     result?;
     Ok(true)

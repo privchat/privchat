@@ -154,7 +154,7 @@ pub fn eligible(call: &CallSnapshot, user: u64, timestamp: i64) -> bool {
             .any(|p| p.user_id == user && p.state == CallParticipantState::Invited)
 }
 
-pub async fn reconcile(tx: &mut Transaction<'_, Postgres>, stored: &StoredCall) -> Result<()> {
+pub async fn reconcile(tx: &mut Transaction<'_, Postgres>, stored: &StoredCall) -> sqlx::Result<()> {
     let call = &stored.call;
     let timestamp = now();
     for p in &call.participants {

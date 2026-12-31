@@ -3818,3 +3818,24 @@ It checks each numbered response on one connection for 64 requests with
 four-slot queues and 20,000 requests with default queues. This isolates
 a transport stall. Attribution of a previous soak timeout still requires
 evidence from the corresponding projection path.
+
+## Call persistence in Logic
+
+The call_store module in privchat-logic owns PostgreSQL operations for
+control command replay, user occupancy, call documents, signalling, RTC
+settings and effect delivery. Both signalling and control commands take
+the same transaction-scoped command lock before checking either journal.
+Saving a call also reconciles device notifications, queues state and
+terminal effects, and removes terminal peer signalling state as applicable.
+
+The compatibility service still starts transactions, checks policy and
+executes external effects. It holds the selected effect row across
+dispatch. Other workers skip that row. Linking the history message and
+marking the effect complete commit together. A rollback releases the
+claim and discards the history link, so retries must retain the existing
+call-summary deduplication key.
+
+This moves SQL ownership into the embedded Logic crate. Remote call
+control, signalling and RTC administration still need service contracts
+that keep the complete transaction inside the independent Logic process.
+The separate remote device binding and push delivery options are unchanged.

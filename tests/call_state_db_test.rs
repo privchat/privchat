@@ -1189,3 +1189,41 @@ async fn reject_cancel_group_leave_and_heartbeat_capability() {
     let ended = s.mutate("end", 1, "a", command("end", id)).await.unwrap();
     assert_eq!(ended["call"]["state"], "ended");
 }
+
+#[tokio::test]
+async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyhow::Result<()> {
+    use privchat_logic::call_store::next_effect;
+    let (_db, service) = setup("call_effect_claim").await;
+    let result = service.invite(1, "host", CallInviteRequest {
+        invitee_ids: vec![2],
+        ..invite("start", 200)
+    }).await.unwrap();
+    let id = call_id(&result);
+    service.mutate("cancel", 1, "host", command("stop", id)).await.unwrap();
+    sqlx::query("UPDATE privchat_call_effects SET completed=true WHERE kind <> 'history'")
+        .execute(&service.pool).await?;
+
+    let mut first = service.pool.begin().await?;
+    let effect = next_effect(&mut first).await?.unwrap();
+    assert_eq!(effect.kind, "history");
+    assert_eq!(effect.document["call"]["call_id"], id);
+    let mut other = service.pool.begin().await?;
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(2), next_effect(&mut other))
+        .await??.is_none());
+    effect.link_history(&mut first, 123).await?;
+    effect.finish(&mut first, true).await?;
+    first.rollback().await?;
+
+    let retry = next_effect(&mut other).await?.unwrap();
+    assert_eq!(retry.history_message_id, None);
+    retry.link_history(&mut other, 456).await?;
+    retry.finish(&mut other, true).await?;
+    other.commit().await?;
+    let mut verify = service.pool.begin().await?;
+    assert!(next_effect(&mut verify).await?.is_none());
+    let linked: i64 = sqlx::query_scalar("SELECT history_message_id FROM privchat_calls WHERE call_id=$1")
+        .bind(id as i64).fetch_one(&mut *verify).await?;
+    assert_eq!(linked, 456);
+    verify.rollback().await?;
+    Ok(())
+}
