@@ -4724,3 +4724,25 @@ The standalone suite passed 86 cases with one ignored. The executable
 passed 106 with five ignored. The directory correction test moved from
 the executable to the standalone suite. The dev executable linked before
 the final test-only import cleanup.
+
+### Reading the applied WAL before projection
+
+The standalone Msg library now serves pending channel heads, difference
+pages and sender claim checks. The executable passes its quorum readers,
+per-group caches, WAL paths, route locks and timing hook. Fault tests use
+the same source against the instrumented WAL. Reservation limits, retry
+deadlines and fallback to a continuous projected prefix remain unchanged.
+
+A write check that needs a blocking read now takes ownership of paths and
+cache handles for lagging groups only, after acquiring the reader permit.
+It still checks every group's read position and permission floor. A new
+two-group contention test exhausts reader permits and advances the second
+projection first. The sender check remains pending until both catch up.
+
+The standalone library passed 87 tests and the executable passed 107,
+including the same contention case against both WAL builds. Three more
+executable cases ran explicitly on disposable PostgreSQL and passed:
+lost projection receipt, retired device sequence rollback and fencing,
+and projection ahead of all three local apply markers. The wire benchmark,
+full-volume fixture and membership subprocess were outside this run.
+The dev executable linked before restricting the BTreeMap import to tests.

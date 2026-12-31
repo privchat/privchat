@@ -10,6 +10,7 @@ pub(super) use privchat_msg::routing::Plan;
 pub(super) use privchat_msg::series::Routes;
 #[cfg(test)]
 pub(super) use privchat_msg::series::series_outcome;
+#[cfg(test)]
 use privchat_msg::series::{route_guard, Route, ROUTE_WAIT};
 #[cfg(test)]
 use tokio::sync::RwLock;
@@ -41,6 +42,7 @@ pub(super) fn message_scope(image: &regional::Image) -> Option<(u64, u64)> {
 }
 
 impl Client {
+    #[cfg(test)]
     pub(super) async fn read_route(
         &self,
         partition: usize,

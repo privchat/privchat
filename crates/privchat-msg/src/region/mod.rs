@@ -63,8 +63,10 @@ use prost::Message as _;
 use raft::{prelude::*, StateRole, Storage};
 #[cfg(test)]
 use raft::RawNode;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -92,6 +94,7 @@ fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> 
 
 
 use privchat_msg::admission::{byte_budget, Budget};
+#[cfg(test)]
 use privchat_msg::routing::ReadPosition;
 
 #[cfg(test)]
@@ -259,6 +262,7 @@ impl Client {
     async fn read_group(&self, group: usize) -> Result<ReadPosition> {
         self.reads().read_group(group).await
     }
+    #[cfg(test)]
     async fn read_positions(&self) -> Result<Vec<ReadPosition>> {
         self.reads().read_positions().await
     }
@@ -266,6 +270,7 @@ impl Client {
     async fn read_indexes(&self) -> Result<Vec<u64>> {
         self.reads().read_indexes().await
     }
+    #[cfg(test)]
     async fn wait_projection(&self, indexes: Vec<u64>) -> Result<()> {
         self.reads().wait_projection(indexes).await
     }

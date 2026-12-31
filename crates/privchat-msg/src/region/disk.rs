@@ -1,6 +1,7 @@
 //! Decode the legacy business image for both live apply and cold WAL replay.
 use super::{regional, storage};
 use anyhow::Result;
+#[cfg(test)]
 pub(super) use storage::view;
 
 pub(super) struct BusinessImage;

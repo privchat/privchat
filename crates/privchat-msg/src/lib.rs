@@ -15,6 +15,7 @@ pub mod log_context;
 pub mod storage;
 use crate as kernel;
 pub mod runtime;
+pub mod window;
 pub mod projector;
 #[path = "region/pressure.rs"]
 pub mod pressure;
