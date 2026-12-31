@@ -60,6 +60,19 @@ def _tail_records(path):
                 yield line
 
 
+def driver_events(path):
+    from raft_link_watch import classify
+    counts = {}
+    try:
+        for line in _tail_records(path):
+            event = classify("driver-0", line.rstrip(b"\r\n"))
+            if event:
+                counts[event] = counts.get(event, 0) + 1
+    except OSError:
+        return None
+    return counts
+
+
 def order_failures(path):
     counts = {}
     try:
@@ -595,7 +608,7 @@ class Capacity:
                     marker = d/f"round-{i}"
                     def done():
                         if not marker.exists() and driver.poll() is not None:
-                            raise RuntimeError(log.read_text()[-900:])
+                            raise RuntimeError(f"group {worker} driver exit {driver.returncode} before batch {i+1}")
                         return marker.exists()
                     try:
                         until(done,180)
@@ -608,7 +621,7 @@ class Capacity:
                                 rb"^soak batch=%d (?:stage=submit|sender=(?:alice|bob|charlie|member3) acks=\d+|reader=\d+ stage=verify)$" % i,
                                 f.read(), re.MULTILINE)
                         report_line("capacity timeout or exit", worker, i+1, "load", os.getloadavg(),
-                              "exit", driver.poll(), "progress", [p.decode() for p in progress[-29:]], flush=True)
+                              "exit", driver.poll(), "driver_events", driver_events(log), "progress", [p.decode() for p in progress[-29:]], flush=True)
                         raise
                     channel,submit_ms,verify_ms,rows = json.loads(marker.read_text())
                     if i==0:

@@ -96,11 +96,37 @@ impl<I: PersistImage> ProjectionTarget<I> for ProjectionStore {
                 !batch.entries.is_empty() && batch.last_term > 0,
                 "invalid projection batch"
             );
+            // No check can span a handoff. Keep those batches and the
+            // single-entry fast path on the original ordered lock protocol.
+            let mut checks = Vec::new();
+            let mut stationary = batch.entries.len() > 1;
+            if stationary {
+                for (ctx, image) in &batch.entries {
+                    match source.route(ctx, image)? {
+                        RouteWrite::Check { partition, epoch } => {
+                            ensure!(partition < 4096 && epoch >= 0, "invalid projection route");
+                            checks.push((partition as i32, epoch));
+                        }
+                        RouteWrite::Move { .. } => {
+                            stationary = false;
+                            break;
+                        }
+                        RouteWrite::None => (),
+                    }
+                }
+                if stationary {
+                    route_projection::check_batch(&mut tx, group, checks).await?;
+                }
+            }
             let mut next = durable.0;
             for (ctx, image) in batch.entries {
                 next = next
                     .checked_add(1)
                     .ok_or_else(|| anyhow::anyhow!("projection index overflow"))?;
+                if stationary {
+                    image.persist_image(&mut tx, slot).await?;
+                    continue;
+                }
                 match source.route(&ctx, &image)? {
                     RouteWrite::None => {}
                     RouteWrite::Check { partition, epoch } => {

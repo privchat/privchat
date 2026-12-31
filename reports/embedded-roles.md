@@ -4106,3 +4106,37 @@ with a different boot ID, link the same message and clear the lease.
 The audit requires exactly one summary and an unchanged message ID and
 PTS in the timeline and commit log. This tests the history worker, not
 media negotiation. Full release acceptance remains pending.
+
+## Batched partition ownership checks
+
+In the four-group burst on 67d7f56, round two exceeded the 12-second
+budget. The two slowest workers took 12.178 and 12.120 seconds. The run
+reported one group 3 apply failure and one corresponding write RPC failure.
+All three voters agreed on their applied prefixes and the durable check
+found 400 messages. This evidence does not identify the cause of the delay.
+
+For a multi-entry prefix with no partition transfer, Logic now checks
+the distinct partition and epoch pairs under one ordered PostgreSQL
+`FOR SHARE` query. A missing row, wrong owner or conflicting epoch rejects
+the transaction. The cursor lock is acquired first. The route locks cover
+all image writes and the cursor advance through commit. Entries still apply
+in WAL order. Single-entry prefixes and batches containing a transfer keep
+the ordered per-entry protocol so a check cannot reuse pre-transfer authority.
+
+Local SQL microbenchmark, milliseconds per transaction including BEGIN
+and COMMIT, two runs per cell in serial/batch/batch/serial order. One
+pgbench client ran 300 prepared transactions per run on a Unix socket,
+4096 routes, four owners, distinct partitions with owner zero, no competing
+route updates. The statements used constant partition IDs. This omits
+Rust decoding, parameter binding, business writes, network and Raft.
+
+| Partitions | Individual queries | Batched query |
+|---|---|---|
+| 2 | 0.222, 0.174 | 0.147, 0.117 |
+| 8 | 0.306, 0.269 | 0.119, 0.135 |
+| 32 | 1.852, 2.166 | 0.243, 0.665 |
+
+The burst and 24-hour gates still apply. Acceptance diagnostics distinguish
+deadline, connection, missing row, cancellation, serialization, unique and
+foreign key violations from other database errors without retaining SQL,
+parameters or raw error text.

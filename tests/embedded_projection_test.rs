@@ -177,6 +177,43 @@ async fn prepared_prefix_rechecks_the_locked_cursor() -> anyhow::Result<()> {
     assert_eq!(apply(7, Some(handoff((4, 2)))).await?, (5, 3));
     assert!(matches!(apply(7, Some(handoff((4, 2)))).await, Err(e) if e.is::<FenceLost>()));
     assert_eq!(apply(7, None).await?, (5, 3));
+
+    // Two distinct group-zero partitions plus a repeated image. A conflicting
+    // epoch must survive deduplication, even if a matching check comes last.
+    let check = |channel, epoch| {
+        let image = Image::SendDenied { channel, sender: 2, membership_version: 0 };
+        let partition = image.partition().unwrap();
+        (RouteWrite::Check { partition, epoch }, image)
+    };
+    let mut owned = std::collections::BTreeMap::new();
+    for channel in 1..4096 {
+        let partition = check(channel, 0).1.partition()?;
+        if partition % 2 == 0 && partition != 2 {
+            owned.insert(partition, channel);
+            if owned.len() == 2 { break; }
+        }
+    }
+    let mut keys = owned.into_iter();
+    let (partition, a) = keys.next().unwrap();
+    let (_, b) = keys.next().unwrap();
+    let batch = |entries| PreparedPrefix { previous: (5, 3), last_term: 3, entries };
+    let stale = batch(vec![check(b, 0), check(a, 1), check(a, 0)]);
+    assert!(apply(7, Some(stale)).await.unwrap_err().to_string().contains("stale partition"));
+    let move_a = || (RouteWrite::Move { partition, epoch: 0, to: 1 }, Image::Rejected);
+    let crossed = batch(vec![check(a, 0), move_a(), check(a, 0)]);
+    assert!(apply(7, Some(crossed)).await.unwrap_err().to_string().contains("stale partition"));
+    assert_eq!(apply(7, None).await?, (5, 3));
+    let valid = batch(vec![check(b, 0), check(a, 0), check(b, 0)]);
+    assert_eq!(apply(7, Some(valid)).await?, (8, 3));
+    let moved = PreparedPrefix {
+        previous: (8, 3), last_term: 3, entries: vec![check(a, 0), move_a()],
+    };
+    assert_eq!(apply(7, Some(moved)).await?, (10, 3));
+    let wrong_owner = PreparedPrefix {
+        previous: (10, 3), last_term: 3, entries: vec![check(a, 1), check(b, 0)],
+    };
+    assert!(apply(7, Some(wrong_owner)).await.unwrap_err().to_string().contains("stale partition"));
+    assert_eq!(apply(7, None).await?, (10, 3));
     pool.close().await;
     Ok(())
 }

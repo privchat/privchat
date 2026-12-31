@@ -54,3 +54,31 @@ pub async fn check_owner(
     ensure!(route == (group as i32, epoch), "stale partition write");
     Ok(())
 }
+
+/// Lock a stationary batch in partition order. Every distinct (partition,
+/// epoch) must match one row, including when the same partition occurs twice
+/// with conflicting epochs. The locks live until the cursor transaction ends.
+pub(crate) async fn check_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    group: usize,
+    mut expected: Vec<(i32, i64)>,
+) -> Result<()> {
+    expected.sort_unstable();
+    expected.dedup();
+    match expected.as_slice() {
+        [] => return Ok(()),
+        [(partition, epoch)] => return check_owner(tx, *partition as usize, group, *epoch).await,
+        _ => (),
+    }
+    let ids: Vec<_> = expected.iter().map(|&(id, _)| id).collect();
+    let actual: Vec<(i32, i64)> = sqlx::query_as(
+        "SELECT partition_id,epoch FROM public.privchat_raft_routes
+         WHERE partition_id=ANY($1) AND owner_group=$2 ORDER BY partition_id FOR SHARE",
+    )
+    .bind(ids)
+    .bind(group as i32)
+    .fetch_all(&mut **tx)
+    .await?;
+    ensure!(actual == expected, "stale partition write");
+    Ok(())
+}

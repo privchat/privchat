@@ -41,7 +41,17 @@ async fn observe<T>(
         let reason = match err.downcast_ref::<sqlx::Error>() {
             Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("55P03") => "lock",
             Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("40P01") => "deadlock",
+            Some(sqlx::Error::Database(db)) => match db.code().as_deref() {
+                Some("40001") => "serialization",
+                Some("57014") => "cancelled",
+                Some("23505") => "unique",
+                Some("23503") => "foreign_key",
+                _ => "database",
+            },
             Some(sqlx::Error::PoolTimedOut) => "pool",
+            Some(sqlx::Error::Io(_)) => "connection",
+            Some(sqlx::Error::RowNotFound) => "missing_row",
+            _ if err.is::<tokio::time::error::Elapsed>() => "deadline",
             _ if err.is::<FenceLost>() => "fenced",
             _ => "failed",
         };

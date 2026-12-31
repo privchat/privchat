@@ -166,6 +166,17 @@ class CapacityOutcomes(unittest.TestCase):
                 "writer_lock_query_timeout": 1, "writer_lock_ownership_lost": 1,
                 "writer_lock_unconfirmed": 1, "ingress_stopped": 1})
 
+    def test_driver_exit_reports_only_complete_allowlisted_events(self):
+        from gate_capacity import driver_events
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"driver-0.log"
+            self.assertIsNone(driver_events(path))
+            path.write_bytes(b"fixture renewed expired access for sensitive\n" + b"x"*1048576 +
+                b"\nauto_reconnect: recoverable auth error code=10002; private\n"
+                b"fixture refresh RPC failed for private\nError: SessionNotReady secret\n"
+                b"fixture renewed expired access for partial")
+            self.assertEqual(driver_events(path), {"expired": 1, "refresh_failed": 1, "not_ready": 1})
+
     def test_order_failure_tail_excludes_payloads_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/"raft-2.log"
@@ -245,7 +256,8 @@ class CapacityOutcomes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root/"logic.log").write_text("projection_stage 1 apply lock\n"
-                "projection_stage 1 apply lock private\nprojection_stage 16 grant pending\n")
+                "projection_stage 3 apply deadline\nprojection_stage 0 cursor missing_row\n"
+                "projection_stage 3 apply unique secret\nprojection_stage 1 apply lock private\nprojection_stage 16 grant pending\n")
             (root/"backup.log").write_text("projection_stage 15 cursor pool\n")
             (root/"raft-1.log").write_text("projection_stage 0 journal pending\n"
                 "projection_stage 0 hidden failed\nprojection_stage 0 journal pending")
@@ -256,7 +268,7 @@ class CapacityOutcomes(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 report_lookup_failures(root, "soak")
             self.assertEqual(out.getvalue().splitlines(), [
-                "soak Logic projection stages {'1 apply lock': 1}",
+                "soak Logic projection stages {'1 apply lock': 1, '3 apply deadline': 1, '0 cursor missing_row': 1}",
                 "soak backup Logic projection stages {'15 cursor pool': 1}",
                 "soak Msg projection stages {'0 journal pending': 2, '1 probe_connect pending': 1, '1 probe_cursor fenced': 1}",
             ])
