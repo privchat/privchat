@@ -30,6 +30,7 @@ pub enum Query<'a> {
     Delivery(DeliveryCheck),
     Read(ReadWork),
     AccountSearch(i64, &'a str),
+    DeviceList(i64),
     AccountDetail(AccountDetailQuery),
     Entities(EntityQuery),
     Detail(DetailQuery),
@@ -172,6 +173,10 @@ impl<'a> Query<'a> {
                 b.put_u8(38);
                 b.put_i64(viewer);
                 b.put_slice(query.as_bytes());
+            }
+            Self::DeviceList(user) => {
+                b.put_u8(43);
+                b.put_i64(user);
             }
             Self::AccountDetail(q) => {
                 q.check()?;
@@ -413,6 +418,10 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 43 {
+            ensure!(a > 0 && r.0.is_empty(), "invalid device owner");
+            return Ok((token, Self::DeviceList(a)));
+        }
         if kind == 41 {
             let b = r.number()?;
             let mode = r.byte()?;
@@ -819,6 +828,14 @@ impl Remote<'_> {
     pub async fn account_search(&self, viewer: i64, query: &str) -> Result<Bytes> {
         self.view.moderation_call(Query::AccountSearch(viewer, query), self.trace).await
     }
+    pub async fn device_list(&self, user: i64) -> Result<Bytes> {
+        let data = self.view.moderation_call(Query::DeviceList(user), self.trace).await?;
+        // Fixed-width owner plus row count. Refusals have no device frame.
+        ensure!((16..=1024*1024).contains(&data.len()) && data.starts_with(&user.to_be_bytes()),
+                "device lookup refused");
+        Ok(data)
+    }
+
     pub async fn account_detail(&self, query: AccountDetailQuery) -> Result<Bytes> {
         self.view.moderation_call(Query::AccountDetail(query), self.trace).await
     }
@@ -1221,6 +1238,12 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     for invalid in ["", " bad", "bad\0", &"a".repeat(1025)] {
         assert!(Query::AccountSearch(1, invalid).encode(t).is_err());
     }
+    let mut devices = Query::DeviceList(8).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&devices)?.1, Query::DeviceList(8)));
+    devices.push(0);
+    assert!(Query::decode(&devices).is_err());
+    assert!(Query::DeviceList(0).encode(t).is_err());
+    assert!(Query::DeviceList(-1).encode(t).is_err());
     let detail = AccountDetailQuery { viewer: 1, target: 2, origin: -1, mode: 0 };
     let mut wire = Query::AccountDetail(detail).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&wire)?.1, Query::AccountDetail(x) if x == detail));

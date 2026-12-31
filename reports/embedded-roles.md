@@ -3453,3 +3453,43 @@ and the last unaffected sender observed at 9.016 s. A separate
 two-group routed crash test with Logic and PostgreSQL failover recovered
 in 13.665 s. The unit tests force reader exhaustion. The burst does
 not establish how often that condition occurred or prove a speedup.
+
+### Device list ownership and rollout
+
+`device/list` takes the user and current device from the authenticated
+RPC context. The body cannot select another account or override
+`is_current`. Msg waits for the regional read barrier, calls the Logic
+entity reader and combines those rows with live connection state.
+Single-process deployments execute the same query in embedded Logic.
+
+Deploy Logic before Msg. The authenticated msgtrans directory link
+uses operation 43 with a positive owner ID and the existing trace
+metadata. The reply echoes that ID. An unavailable remote reader, invalid
+reply or expired lease fails the lookup without switching to Msg's pool.
+The bounded reply rejects oversize lists instead of truncating them.
+
+Before enabling the new Msg, grant the following reads to the configured
+standalone channel role and regional planner role. Replace
+`channel_writer` with the deployed role name.
+
+```sql
+GRANT SELECT (user_id, device_id, device_type, device_name, device_model,
+              os_version, app_version, session_version, session_state,
+              last_active_at, last_ip, created_at)
+    ON privchat_devices TO channel_writer;
+GRANT SELECT (user_id, device_id, app_id, status, token_first_used_at, log_id)
+    ON privchat_login_logs TO channel_writer;
+```
+
+The baseline device table has no `app_id`. Use the latest non-blocked
+login for the same user and UUID, breaking time ties by log ID. Without
+such a record, return the empty string and derive the display name from
+the device type. No login token or login IP is needed for this read.
+
+The directory integration test used PostgreSQL and authenticated
+msgtrans to compare embedded and remote rows, including a shared UUID
+with different app IDs, a blocked login, missing history, Gate refusal
+and an inactive Msg. The documented column grants were also checked
+with a temporary PostgreSQL role. The ten SDK phases passed for both
+layouts and the routed two-group Logic and PostgreSQL failover fixture
+recovered in 13.482 s. Those SDK phases do not invoke device/list.

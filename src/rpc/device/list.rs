@@ -19,22 +19,6 @@ use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
 use serde_json::{json, Value};
 
-#[derive(Debug, sqlx::FromRow)]
-struct DeviceRow {
-    device_id: uuid::Uuid,
-    device_type: String,
-    device_name: Option<String>,
-    device_model: Option<String>,
-    os_version: Option<String>,
-    app_id: String,
-    app_version: Option<String>,
-    session_version: i64,
-    session_state: i16,
-    last_active_at: Option<i64>,
-    last_ip: Option<String>,
-    created_at: i64,
-}
-
 fn device_type_label(raw: &str) -> &'static str {
     match raw.to_lowercase().as_str() {
         "ios" => "iOS",
@@ -98,40 +82,32 @@ fn location_label(last_ip: Option<&str>) -> String {
     }
 }
 
-/// RPC: device/list - 查询用户设备列表（含显性+隐性字段）
-pub async fn handle(ctx: &RpcServiceContext, params: Value) -> RpcResult<Value> {
-    tracing::debug!("RPC device/list 请求: {:?}", params);
+fn owner(session: &crate::rpc::RpcContext) -> RpcResult<i64> {
+    let user_id = crate::rpc::get_current_user_id(session)?;
+    i64::try_from(user_id)
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| RpcError::validation("Invalid device owner".to_string()))
+}
 
-    let user_id = params
-        .get("user_id")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| RpcError::validation("缺少 user_id 参数".to_string()))?;
-    let current_device_id = params.get("device_id").and_then(|v| v.as_str());
-
-    let rows = sqlx::query_as::<_, DeviceRow>(
-        r#"
-        SELECT
-            device_id,
-            device_type,
-            device_name,
-            device_model,
-            os_version,
-            app_id,
-            app_version,
-            session_version,
-            session_state,
-            last_active_at,
-            last_ip,
-            created_at
-        FROM privchat_devices
-        WHERE user_id = $1
-        ORDER BY last_active_at DESC NULLS LAST, created_at DESC
-        "#,
-    )
-    .bind(user_id as i64)
-    .fetch_all(ctx.device_manager_db.pool())
-    .await
-    .map_err(|e| RpcError::internal(format!("查询设备列表失败: {}", e)))?;
+/// device/list is always scoped to the authenticated RPC session.
+pub async fn handle(ctx: &RpcServiceContext, session: &crate::rpc::RpcContext) -> RpcResult<Value> {
+    let owner = owner(session)?;
+    let user_id = owner as u64;
+    let current_device_id = session
+        .device_id
+        .as_deref()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok());
+    let unavailable = || RpcError::internal("查询设备列表失败".to_string());
+    crate::regional::barrier()
+        .await
+        .map_err(|_| unavailable())?;
+    let rows = ctx
+        .channel_service
+        .entity_reads()
+        .device_list(owner)
+        .await
+        .map_err(|_| unavailable())?;
 
     let mut devices = Vec::with_capacity(rows.len());
     for row in rows {
@@ -161,7 +137,7 @@ pub async fn handle(ctx: &RpcServiceContext, params: Value) -> RpcResult<Value> 
             "location": location,
             "online_status": if online { "Online" } else { "Offline" },
             "last_active_at": last_active_at,
-            "is_current": current_device_id.map(|id| id == row.device_id.to_string()).unwrap_or(false),
+            "is_current": current_device_id == Some(row.device_id),
 
             // 隐性字段（用于后续策略和管理）
             "meta": {
@@ -185,4 +161,17 @@ pub async fn handle(ctx: &RpcServiceContext, params: Value) -> RpcResult<Value> 
         "devices": devices,
         "total": devices.len()
     }))
+}
+
+#[test]
+fn device_list_requires_a_valid_session_owner() {
+    use crate::rpc::RpcContext;
+    assert!(owner(&RpcContext::new()).is_err());
+    for id in ["", "0", "-1", "9223372036854775808"] {
+        assert!(owner(&RpcContext::new().with_user_id(id.into())).is_err());
+    }
+    assert_eq!(
+        owner(&RpcContext::new().with_user_id("71".into())).unwrap(),
+        71
+    );
 }

@@ -1449,6 +1449,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .bind(member)
         .execute(&pool)
         .await?;
+        Box::pin(check_device_list(&pool, &pages, &local_pages, device, member, owner)).await?;
         assert!(remote.receipt_session(member, 1, device).await?);
         assert!(!remote.receipt_session(owner, 1, device).await?);
         sqlx::query("UPDATE privchat_devices SET session_version=2 WHERE device_id=$1")
@@ -1657,6 +1658,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         let history = privchat_logic::identity::login::history::Request::Detail(1).encode()?;
+        assert!(wrong.device_list(member).await.is_err());
         assert!(wrong.login_history(&history).await.is_err());
         assert!(wrong.login_plan(&login_request).await.is_err());
         assert!(wrong.wire_receipt(member, receipt_device, 1).await.is_err());
@@ -1677,6 +1679,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(pages.device_list(member).await.is_err());
         assert!(remote.login_history(&history).await.is_err());
         assert!(remote.login_plan(&login_request).await.is_err());
         assert!(remote.wire_receipt(member, receipt_device, 1).await.is_err());
@@ -2372,5 +2375,44 @@ async fn standalone_login_race(
     first.device_id = Uuid::new_v4();
     let err = create_standalone(pool, first).await.unwrap_err();
     assert!(err.to_string().contains("audit identity mismatch"));
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_device_list(
+    pool: &PgPool,
+    pages: &privchat_logic::channel::entities::Reads<'_>,
+    local_pages: &privchat_logic::channel::entities::Reads<'_>,
+    device: Uuid,
+    member: i64,
+    owner: i64,
+) -> Result<()> {
+    let initial = pages.device_list(member).await?;
+    assert!(initial == local_pages.device_list(member).await?);
+    assert!(initial.iter().any(|d| d.device_id == device && d.app_id.is_empty()));
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'second')")
+        .bind(device).bind(owner).execute(pool).await?;
+    for (user, app, status, used) in [
+        (member, "old", 0_i16, 10_i64),
+        (member, "ios", 0, 11),
+        (member, "blocked", 2, 12),
+        (owner, "other-account", 0, 13),
+    ] {
+        sqlx::query("INSERT INTO privchat_login_logs
+            (user_id,device_id,token_jti,token_created_at,token_first_used_at,device_type,
+             app_id,ip_address,login_method,status)
+            VALUES($1,$2,$3,1,$4,'test',$5,'127.0.0.1','test',$6)")
+            .bind(user).bind(device).bind(Uuid::new_v4().to_string())
+            .bind(used).bind(app).bind(status).execute(pool).await?;
+    }
+    let observed = pages.device_list(member).await?;
+    assert!(observed == local_pages.device_list(member).await?);
+    assert!(observed.iter().any(|d| d.device_id == device && d.app_id == "ios"));
+    assert!(pages.device_list(owner).await?.iter().any(|d|
+        d.device_id == device && d.app_id == "other-account" && d.device_type == "second"));
+    sqlx::query("DELETE FROM privchat_login_logs WHERE device_id=$1")
+        .bind(device).execute(pool).await?;
+    sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1 AND user_id=$2")
+        .bind(device).bind(owner).execute(pool).await?;
     Ok(())
 }

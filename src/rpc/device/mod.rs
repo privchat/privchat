@@ -36,9 +36,9 @@ pub async fn register_routes(services: RpcServiceContext) {
     GLOBAL_RPC_ROUTER
         .register("device/list", {
             let services = services.clone();
-            move |body: serde_json::Value, _ctx: crate::rpc::RpcContext| {
+            move |_body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
-                async move { list::handle(&services, body).await }
+                async move { list::handle(&services, &ctx).await }
             }
         })
         .await;

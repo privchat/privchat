@@ -628,6 +628,8 @@ with ExitStack() as stack:
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
+                       GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at) ON privchat_devices TO channel_writer;
+                       GRANT SELECT(user_id,device_id,app_id,status,token_first_used_at,log_id) ON privchat_login_logs TO channel_writer;
                        GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
                        GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
                        GRANT INSERT(user_id,friend_id,status,source,source_id,request_message,created_at,updated_at), UPDATE(status,source,source_id,request_message,updated_at,alias) ON privchat_friendships TO channel_writer;

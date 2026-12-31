@@ -470,6 +470,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("account search disabled"))?;
                 crate::channel::account_search::serve(pool, viewer, query).await?
             }
+            Query::DeviceList(user) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("device reads disabled"))?;
+                crate::channel::device_list::serve(pool, user).await?
+            }
             Query::AccountDetail(query) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("account detail reads disabled"))?;
