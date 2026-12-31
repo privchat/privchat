@@ -76,6 +76,12 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
     }
     assert_eq!(rows(&source).await?, rows(&restore).await?);
     assert_eq!(rows(&restore).await?.len(), 10);
+    for db in [&source, &restore] {
+        let peers: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL ORDER BY user_id",
+        ).bind(a.0 as i64).fetch_all(db).await?;
+        assert_eq!(peers, [71001, 71002]);
+    }
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT is_hidden FROM privchat_user_channels WHERE user_id=71001 AND channel_id=980"
@@ -93,6 +99,13 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
         assistant_direct::owner_channel(&restore, 71001, 71002).await?,
         Some(a.0)
     );
+    use privchat_logic::identity::system_sender::{EventTarget, Reads};
+    let events = Reads { pool: &restore, remote: None };
+    assert_eq!(events.event_target(a.0, 71001).await?, Some(EventTarget::Assistant(71002)));
+    for sender in [71002, 71003] {
+        assert_eq!(events.event_target(a.0, sender).await?, None);
+    }
+    assert_eq!(events.event_target(a.0 + 1, 71001).await?, None);
     let channel = a.0 as i64;
     for (sender, peer) in [(71001, 71002), (71002, 71001)] {
         let bound = load(&restore, sender, peer, Some(channel)).await?;
@@ -145,6 +158,7 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
     sqlx::query("UPDATE privchat_users SET status=1 WHERE user_id=71002")
         .execute(&restore)
         .await?;
+    assert_eq!(events.event_target(a.0, 71001).await?, None);
     let denied = load(&restore, 71001, 71002, Some(channel)).await?;
     assert!(denied.assistant && !denied.authorized);
     assert!(reads.authorized_detail(detail, access, true).await?.is_none());
@@ -205,6 +219,13 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
         .execute(&restore).await?;
     assert!(reads.search(71001,"5550123").await.is_err());
     assert!(reads.authorized_detail(bot,peer,false).await.is_err());
+
+    sqlx::query("UPDATE privchat_users SET user_type=1,status=0 WHERE user_id=71002")
+        .execute(&restore).await?;
+    assert_eq!(events.event_target(a.0, 71001).await?, Some(EventTarget::System(71002)));
+    sqlx::query("UPDATE privchat_users SET user_type=1 WHERE user_id=71001")
+        .execute(&restore).await?;
+    assert_eq!(events.event_target(a.0, 71001).await?, None);
 
     Ok(())
 }

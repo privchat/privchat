@@ -48,7 +48,9 @@ pub async fn lock_assistant(
     assistant: u64,
     channel: u64,
 ) -> Result<bool> {
-    let sql = format!("{OWNER_SQL} FOR SHARE OF c, o, a NOWAIT");
+    // Serialize competing welcomes before either claims the dedup key.
+    // Two SHARE locks on c would deadlock when the winner advances its head.
+    let sql = format!("{OWNER_SQL} FOR NO KEY UPDATE OF c FOR SHARE OF o, a NOWAIT");
     let id: Option<i64> = sqlx::query_scalar(&sql)
         .bind(i64::try_from(owner)?)
         .bind(i64::try_from(assistant)?)
@@ -97,6 +99,12 @@ async fn pair(pool: &PgPool, left: i64, right: i64) -> Result<Pair> {
     Ok(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventTarget {
+    System(i64),
+    Assistant(i64),
+}
+
 const PAGE: usize = 128;
 const MAX_BYTES: u64 = 512 * 1024;
 
@@ -114,6 +122,7 @@ enum Request {
     Page(i64),
     Check(i64),
     Pair(i64, i64),
+    EventTarget(i64, i64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +130,7 @@ enum Reply {
     Page(Vec<Sender>),
     Check(Option<i16>),
     Pair(Pair),
+    EventTarget(Option<EventTarget>),
 }
 
 fn codec() -> impl Options {
@@ -133,6 +143,7 @@ impl Request {
     fn validate(self) -> Result<()> {
         ensure!(
             match self {
+                Self::EventTarget(channel, sender) => channel > 0 && sender > 0,
                 Self::Page(n) => n >= 0,
                 Self::Check(n) => n > 0,
                 Self::Pair(a, b) => a > 0 && b > 0 && a != b,
@@ -145,6 +156,27 @@ impl Request {
     async fn read(self, pool: &PgPool) -> Result<Reply> {
         self.validate()?;
         Ok(match self {
+            Self::EventTarget(channel, sender) => {
+                // Derive the peer and check the owner in one database snapshot.
+                let row = sqlx::query_as::<_,(i64,i16)>(
+                    "SELECT /* direct event target */ p.user_id,p.user_type FROM privchat_channels c
+                     JOIN privchat_users s ON s.user_id=$2
+                     JOIN privchat_users p ON p.user_id=CASE
+                       WHEN c.direct_user1_id=$2 THEN c.direct_user2_id
+                       WHEN c.direct_user2_id=$2 THEN c.direct_user1_id END
+                     WHERE c.channel_id=$1 AND c.channel_type=0 AND p.user_id<>s.user_id
+                       AND s.user_type<>1 AND (p.user_type=1 OR
+                         (p.user_type=3 AND s.user_type=0 AND p.status=0 AND s.status=0
+                          AND c.create_source=$3 AND c.create_source_id=s.user_id::text))"
+                ).bind(channel).bind(sender).bind(crate::relationship::SOURCE).fetch_optional(pool).await?;
+                Reply::EventTarget(row.map(|(id, kind)| {
+                    if kind == 1 {
+                        EventTarget::System(id)
+                    } else {
+                        EventTarget::Assistant(id)
+                    }
+                }))
+            }
             Self::Pair(a, b) => Reply::Pair(pair(pool, a, b).await?),
             Self::Check(id) => Reply::Check(
                 sqlx::query_scalar("SELECT user_type FROM privchat_users WHERE user_id=$1")
@@ -167,6 +199,12 @@ impl Request {
 
     fn verify(self, reply: &Reply) -> Result<()> {
         match (self, reply) {
+            (Self::EventTarget(_, sender), Reply::EventTarget(target)) => {
+                if let Some(EventTarget::System(peer) | EventTarget::Assistant(peer)) = target {
+                    ensure!(*peer > 0 && *peer != sender, "invalid direct event peer");
+                }
+                Ok(())
+            }
             (Self::Pair(a, b), Reply::Pair(value)) => {
                 if let Pair::Provisioned { owner, channel } = value {
                     ensure!(
@@ -230,6 +268,14 @@ impl Reads<'_> {
         let reply = request.read(self.pool).await?;
         request.verify(&reply)?;
         Ok(reply)
+    }
+
+    pub async fn event_target(&self, channel: u64, sender: u64) -> Result<Option<EventTarget>> {
+        let request = Request::EventTarget(channel.try_into()?, sender.try_into()?);
+        let Reply::EventTarget(target) = self.query(request).await? else {
+            anyhow::bail!("missing event target")
+        };
+        Ok(target)
     }
 
     pub async fn pair(&self, left: u64, right: u64) -> Result<Pair> {
@@ -302,4 +348,15 @@ fn pair_reply_is_bound_to_the_requested_accounts() {
         }))
         .is_err());
     assert!(q.verify(&Reply::Check(None)).is_err());
+}
+
+#[test]
+fn event_target_requires_valid_distinct_peer() {
+    assert!(Request::EventTarget(0, 1).validate().is_err());
+    assert!(Request::EventTarget(3, -1).validate().is_err());
+    let request = Request::EventTarget(3, 1);
+    for target in [EventTarget::Assistant(1), EventTarget::System(-2)] {
+        assert!(request.verify(&Reply::EventTarget(Some(target))).is_err());
+    }
+    assert!(request.verify(&Reply::Check(Some(1))).is_err());
 }

@@ -348,7 +348,7 @@ async fn handle_submit_rpc(
     // 群 `allow_member_post`、**拉黑**、好友与隐私。也就是说被拉黑的人从 wire
     // 发不出去，换 `sync/submit` 就发得出去——两条主路径对同一个问题给不同答案时，
     // 攻击者只会走松的那条。策略只能有一份。
-    {
+    let direct = {
         let channel = services
             .channel_service
             .channel_for_submit(channel_id, sender_id)
@@ -370,7 +370,8 @@ async fn handle_submit_rpc(
             // 压成一个 forbidden 会让这些提示全变成同一句话。
             return Err(RpcError::from_code(refusal.error_code(), refusal.message()));
         }
-    }
+        channel.channel_type == crate::model::channel::ChannelType::Direct
+    };
 
     crate::regional::submit_timing::mark(crate::regional::submit_timing::Stage::Policy);
     let response = services
@@ -392,18 +393,18 @@ async fn handle_submit_rpc(
         crate::regional::submit_timing::acknowledged(response.server_msg_id);
         // Message views are already part of the replicated event. Only the
         // optional external event needs a post-projection lookup.
-        if services.server_event_client.is_some() {
+        if direct && services.server_event_client.is_some() {
             let receipt = response.clone();
-            tokio::spawn(async move {
+            crate::context::spawn_traced(async move {
                 if crate::regional::barrier().await.is_ok() {
-                    if let Err(e) = project_submit_to_message_views(&services, &request_for_projection, sender_id, &receipt).await {
+                    if let Err(e) = project_submit_to_message_views(&services, &request_for_projection, sender_id, &receipt, direct).await {
                         warn!("async view update failed: {e}");
                     }
                 }
             });
         }
     } else if let Err(e) =
-        project_submit_to_message_views(&services, &request_for_projection, sender_id, &response)
+        project_submit_to_message_views(&services, &request_for_projection, sender_id, &response, direct)
             .await
     {
         warn!(
@@ -598,6 +599,7 @@ async fn project_submit_to_message_views(
     request: &privchat_protocol::rpc::sync::ClientSubmitRequest,
     sender_id: u64,
     response: &privchat_protocol::rpc::sync::ClientSubmitResponse,
+    direct: bool,
 ) -> Result<(), String> {
     if !matches!(
         response.decision,
@@ -662,91 +664,21 @@ async fn project_submit_to_message_views(
         .await;
     // channel last preview is derived on client from local message table.
 
-    // ServerEvent emit: `system_user.message_received`
-    // (spec SERVER_EVENT_DISPATCH_SPEC §11.1 + SYSTEM_USER_SPEC §3)
-    //
-    // 与 wire SendMessageHandler 的逻辑同形：direct channel + 对端 user_type=1
-    // + 发送方 user_type!=1 才 emit。fire-and-forget，失败 warn-log，不阻塞
-    // 投影主流程。
-    if let Some(event_client) = services.server_event_client.clone() {
-        let channel_id = request.channel_id;
-        let pts_val = pts;
-        let mtype_str = msg.message_type.as_str().to_string();
-        let server_ts_ms = response.server_timestamp;
-        let user_repo = services.user_repository.clone();
-        let cache = services.cache_manager.clone();
-        let channel_service = services.channel_service.clone();
-        tokio::spawn(async move {
-            let channel = match channel_service.get_channel_opt(channel_id).await {
-                Some(c) => c,
-                None => return,
-            };
-            if channel.channel_type != crate::model::channel::ChannelType::Direct {
-                return;
-            }
-            // 权威对端识别（direct_user1/2，不依赖 participants）。
-            let Some(peer_id) = channel.direct_peer(sender_id) else {
-                return;
-            };
-            let sender_t =
-                match crate::rpc::helpers::lookup_user_type(sender_id, &user_repo, &cache).await {
-                    Ok(t) => t,
-                    Err(_) => return,
-                };
-            if sender_t == Some(1) {
-                return;
-            }
-            let peer_t =
-                match crate::rpc::helpers::lookup_user_type(peer_id, &user_repo, &cache).await {
-                    Ok(t) => t,
-                    Err(_) => return,
-                };
-            if peer_t == Some(3) && sender_t == Some(0) {
-                match crate::service::assistant_direct::received_event(
-                    channel_service.pool(),
-                    channel_id,
-                    server_msg_id,
-                    sender_id,
-                    peer_id,
-                    server_ts_ms,
-                )
-                .await
-                {
-                    Ok(Some(event)) => {
-                        if let Err(e) = event_client.send(&event).await {
-                            tracing::warn!("assistant event failed: {e}");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("assistant event authorization failed: {e}"),
-                }
-                return;
-            }
-            if peer_t != Some(1) {
-                return;
-            }
-            let event = match crate::server_event::ServerEvent::system_user_message_received(
-                peer_id,
-                sender_id,
-                channel_id,
-                server_msg_id,
-                pts_val as u64,
-                mtype_str,
-                server_ts_ms,
-            ) {
-                Ok(ev) => ev,
-                Err(_) => return,
-            };
-            if let Err(e) = event_client.send(&event).await {
-                tracing::warn!(
-                    target: "system_user_event",
-                    "system_user.message_received emit 失败 system_user_id={} channel_id={}: {}",
-                    peer_id,
-                    channel_id,
-                    e
-                );
-            }
-        });
+    if !direct {
+        return Ok(());
+    }
+    if let Some(client) = services.server_event_client.clone() {
+        if msg.channel_id != request.channel_id || msg.sender_id != sender_id {
+            return Err("event message does not match submit".into());
+        }
+        crate::service::assistant_direct::DirectNotice {
+            channel: request.channel_id,
+            sender: sender_id,
+            message: server_msg_id,
+            pts: pts as u64,
+            kind: msg.message_type.as_str().to_string(),
+            timestamp: response.server_timestamp,
+        }.spawn(services.channel_service.clone(), client);
     }
 
     Ok(())

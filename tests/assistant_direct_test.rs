@@ -727,10 +727,19 @@ async fn ordinary_owner_send_bypasses_nonfriend_privacy_but_not_blacklist_or_unt
         authorize_send_to_channel(&deps, &channel, 71001).await,
         Err(SendRefusal::BlockedByPeer)
     );
+    assert!(channels.get_or_create_direct_channel(71003, 71002, None, None).await.is_err());
+    assert!(channels.get_or_create_direct_channel(
+        71003, 71002, Some("system_login_notice"), None,
+    ).await.is_err());
+    // Model a legacy Direct that predates the peer becoming an assistant.
+    sqlx::query("UPDATE privchat_users SET user_type=0 WHERE user_id=71002")
+        .execute(pool.as_ref()).await.unwrap();
     let (untrusted, _) = channels
         .get_or_create_direct_channel(71003, 71002, None, None)
         .await
         .unwrap();
+    sqlx::query("UPDATE privchat_users SET user_type=3 WHERE user_id=71002")
+        .execute(pool.as_ref()).await.unwrap();
     let untrusted = channels.get_channel_opt(untrusted).await.unwrap();
     assert_eq!(
         authorize_send_to_channel(&deps, &untrusted, 71003).await,

@@ -128,6 +128,10 @@ pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, b
     sqlx::query("DELETE FROM privchat_blacklist WHERE (user_id=$1 AND blocked_user_id=$2)
         OR (user_id=$2 AND blocked_user_id=$1)")
         .bind(owner as i64).bind(assistant as i64).execute(&mut **tx).await.map_err(db)?;
+    if !crate::regional::enabled() {
+        privchat_logic::relationship::ensure_assistant_participants(tx, id)
+            .await.map_err(db)?;
+    }
     write.commit_assistant(owner, id).await?;
     Ok((id as u64, created))
 }
@@ -143,12 +147,68 @@ pub async fn received_event(
     if owner_channel(pool, from_user_id, assistant_uid).await? != Some(channel_id) {
         return Ok(None);
     }
-    Ok(Some(crate::server_event::ServerEvent::new(
+    assistant_event(channel_id, server_message_id, from_user_id, assistant_uid, now).map(Some)
+}
+
+fn assistant_event(
+    channel_id: u64,
+    server_message_id: u64,
+    from_user_id: u64,
+    assistant_uid: u64,
+    now: i64,
+) -> anyhow::Result<crate::server_event::ServerEvent> {
+    Ok(crate::server_event::ServerEvent::new(
         "assistant.message_received",
         &serde_json::json!({
             "channel_id":channel_id,"server_message_id":server_message_id,
             "from_user_id":from_user_id,"assistant_uid":assistant_uid
         }),
         now,
-    )?))
+    )?)
+}
+
+pub(crate) struct DirectNotice {
+    pub channel: u64,
+    pub sender: u64,
+    pub message: u64,
+    pub pts: u64,
+    pub kind: String,
+    pub timestamp: i64,
+}
+
+impl DirectNotice {
+    pub fn spawn(
+        self,
+        channels: std::sync::Arc<crate::service::ChannelService>,
+        client: std::sync::Arc<crate::server_event::ServerEventClient>,
+    ) {
+        crate::context::spawn_traced(async move {
+            match self.build(&channels.sender_reads()).await {
+                Ok(Some(event)) => {
+                    if let Err(e) = client.send(&event).await {
+                        tracing::warn!("direct event delivery failed: {e}");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("direct event lookup or encoding failed: {e}"),
+            }
+        });
+    }
+
+    async fn build(
+        self,
+        reads: &privchat_logic::identity::system_sender::Reads<'_>,
+    ) -> anyhow::Result<Option<crate::server_event::ServerEvent>> {
+        use privchat_logic::identity::system_sender::EventTarget;
+        let event = match reads.event_target(self.channel, self.sender).await? {
+            None => return Ok(None),
+            Some(EventTarget::Assistant(id)) => assistant_event(
+                self.channel, self.message, self.sender, id as u64, self.timestamp,
+            )?,
+            Some(EventTarget::System(id)) => crate::server_event::ServerEvent::system_user_message_received(
+                id as u64, self.sender, self.channel, self.message, self.pts, self.kind, self.timestamp,
+            )?,
+        };
+        Ok(Some(event))
+    }
 }

@@ -1177,6 +1177,19 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(
             matches!(DirectPlan::remote(&remote,owner,member,None,None).await?,DirectPlan::Existing(id) if id==direct as u64)
         );
+        use privchat_logic::identity::system_sender::{EventTarget, Reads as EventReads};
+        let notices = EventReads {
+            pool: &pool,
+            remote: Some(Remote { view: &lease, trace }),
+        };
+        let target = || notices.event_target(direct as u64, owner as u64);
+        assert_eq!(target().await?, None);
+        for (kind, expected) in [(1i16, Some(EventTarget::System(member))), (3, None), (0, None)] {
+            sqlx::query("UPDATE privchat_users SET user_type=$1 WHERE user_id=$2")
+                .bind(kind).bind(member).execute(&pool).await?;
+            assert_eq!(target().await?, expected);
+            assert_eq!(notices.event_target(group_id as u64, owner as u64).await?, None);
+        }
         use privchat_logic::channel::preference;
         let pin = preference::remote(&remote, direct, owner, 4).await?.unwrap();
         assert!(preference::remote(&remote, direct, owner, 3).await?.is_none());
@@ -1594,6 +1607,11 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        let gate_notices = EventReads {
+            pool: &pool,
+            remote: Some(Remote { view: &gate_lease, trace }),
+        };
+        assert!(gate_notices.event_target(direct as u64, owner as u64).await.is_err());
         assert!(queue(&wrong, Claim).await.is_err());
         assert!(delivery::remote(&wrong, ack).await.is_err());
         assert!(delivery::remote(&wrong, won).await.is_err());

@@ -19,6 +19,26 @@ pub(super) struct Binding {
     inserted: [Option<i64>; 2],
     timestamp: i64,
 }
+/// Rebuild missing membership mirrors only from a trusted binding. Never
+/// reopen a participant marked as having left or rewrite user preferences.
+pub async fn ensure_assistant_participants(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO privchat_channel_participants(channel_id,user_id,role,joined_at)
+         SELECT c.channel_id,p.uid,2,c.created_at FROM privchat_channels c
+         CROSS JOIN LATERAL (VALUES (c.direct_user1_id),(c.direct_user2_id)) p(uid)
+         WHERE c.channel_id=$1 AND c.channel_type=0 AND c.create_source=$2
+         ON CONFLICT(channel_id,user_id) DO NOTHING",
+    )
+    .bind(channel)
+    .bind(SOURCE)
+    .execute(&mut **tx)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 impl Direct {
     pub(super) async fn load(
         tx: &mut Transaction<'_, Postgres>,
@@ -96,6 +116,7 @@ impl Binding {
                 "assistant Direct projection mismatch"
             );
         }
+        ensure_assistant_participants(tx, d.channel_id).await?;
         for (user, version) in pair.into_iter().zip(self.inserted) {
             if let Some(version) = version {
                 sqlx::query(
@@ -142,7 +163,8 @@ impl Pending {
             .fetch_optional(&mut **tx)
             .await?;
         }
-        if self.previous.as_ref() == Some(&direct) && inserted == [None; 2] {
+        let repaired = ensure_assistant_participants(tx, channel).await?;
+        if !repaired && self.previous.as_ref() == Some(&direct) && inserted == [None; 2] {
             return Ok(None);
         }
         Ok(Some(Binding {

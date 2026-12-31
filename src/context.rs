@@ -225,6 +225,13 @@ mod request_trace_tests {
                     tokio::spawn(async { current_trace_id() }).await.unwrap(),
                     None
                 );
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                spawn_traced(async move {
+                    spawn_traced(async move {
+                        tx.send(current_trace_id()).unwrap();
+                    });
+                });
+                assert_eq!(rx.await.unwrap(), Some(id));
                 assert_eq!(current_trace_id(), Some(id));
             })
         };
@@ -249,5 +256,14 @@ mod request_trace_tests {
         })
         .await;
         assert_eq!(current_trace_id(), None);
+    }
+}
+
+/// Tokio task locals do not propagate across spawn, including nested projection jobs.
+pub(crate) fn spawn_traced(task: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Some(id) = current_trace_id() {
+        tokio::spawn(REQUEST_TRACE.scope(id, task));
+    } else {
+        tokio::spawn(task);
     }
 }

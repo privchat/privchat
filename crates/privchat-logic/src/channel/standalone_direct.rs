@@ -38,15 +38,35 @@ impl DirectRow {
             .bind(key)
             .execute(&mut **tx)
             .await?;
-        let allowed: bool = sqlx::query_scalar(
-            "SELECT count(*)=2 FROM privchat_users
-            WHERE user_id IN ($1,$2) AND user_type<>3",
+        // Keep account access read-only for the standalone channel writer.
+        let users: Vec<(i64, i16)> = sqlx::query_as(
+            "SELECT user_id,user_type FROM privchat_users
+             WHERE user_id IN ($1,$2) ORDER BY user_id",
         )
         .bind(left)
         .bind(right)
-        .fetch_one(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        ensure!(allowed, "Direct requires two ordinary or system accounts");
+        ensure!(users.len() == 2, "missing Direct account");
+        if users.iter().any(|u| u.1 == 3) {
+            let (assistant, peer) = if users[0].1 == 3 {
+                (left, users[1])
+            } else {
+                (right, users[0])
+            };
+            let notice = peer.1 == 1 && source == Some("system_login_notice") && source_id.is_none();
+            if !notice {
+                let channel: Option<i64> = sqlx::query_scalar(
+                    crate::identity::system_sender::OWNER_SQL,
+                )
+                .bind(peer.0)
+                .bind(assistant)
+                .bind(crate::relationship::SOURCE)
+                .fetch_optional(&mut **tx)
+                .await?;
+                ensure!(channel.is_some(), "assistant Direct requires an active owner");
+            }
+        }
         let (id, created) = match CreateDirect::plan(tx, left, right, source, source_id).await? {
             DirectPlan::Existing(id) => (i64::try_from(id)?, false),
             DirectPlan::Repair(cmd) => {

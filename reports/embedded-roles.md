@@ -3264,3 +3264,47 @@ A separate repeat delaying the 200th projection by four seconds passed
 at P99 812.075 ms, maximum 1026.607 ms. The first and second pre-audit
 samples saw 100 and 200 committed rows. Only the controlled PostgreSQL
 test above forced the partial visibility window at comparison time.
+
+## Direct message event routing
+
+Wire sends and accepted `sync/submit` requests use the same Logic lookup
+for `system_user.message_received` and `assistant.message_received`.
+The lookup receives only the channel and sender IDs. Logic derives the
+peer from the Direct endpoints and reads both user types in one statement.
+System senders cannot trigger another system event. An assistant event
+requires an active owner and assistant plus matching provisioning source
+and owner ID. A configured remote reader uses the administrative read
+link or the moderation link. Lookup failure suppresses the notification
+without falling back to a local permission decision.
+
+The request trace follows both the regional projection wait and the
+notification task via msgtrans metadata. Outbound application events keep
+their independent event IDs and existing payloads. Group sends skip the
+lookup. Regional submit retries served from a confirmed receipt return
+before dispatch. Delivery remains best effort. A process exit or failed
+projection barrier can lose an external notification. The submit path
+still reads the message projection on Msg to obtain the stored type.
+
+The standalone Direct writer accepts an existing active owner binding
+and a login notice paired with a system account. Other assistant opens
+are denied, including a normal account supplying the login notice source.
+The trusted provisioning transaction and regional projection fill missing
+participant rows using the channel creation time. This preserves existing
+visibility preferences and keeps participant checks in force.
+
+The concurrent welcome regression reproduced a PostgreSQL deadlock
+between the unique deduplication key and the channel head. Both senders
+held a shared channel lock. Assistant sends now acquire a NO KEY UPDATE
+lock on that channel before competing for the key, retaining the shared
+account locks during authorization. This covers assistant sends only.
+
+Local verification passed all nine assistant integration tests with
+isolated PostgreSQL and Redis. The concurrent welcome and restricted
+agent routing case passed five additional runs. The replay test applied
+each command twice, compared both databases and checked the two active
+participants. It also covered disabled assistants, unrelated senders,
+system recipients and system-to-system suppression. The independent
+Logic test exercised recipient lookup over msgtrans and rejected calls
+from a Gate lease. Two request trace tests, ten monolith SDK phases and
+117 Python harness tests passed. These checks do not certify external
+webhook delivery or the 24-hour Raft soak.

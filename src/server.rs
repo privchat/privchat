@@ -909,11 +909,7 @@ impl ChatServer {
         // Inject ServerEvent emit deps（spec SERVER_EVENT_DISPATCH_SPEC §11.1：
         // system_user.message_received）。`server_event_client` 可能为 None
         // （未配 [server_event]），此时 emit 整体跳过。
-        send_handler_inner.set_system_user_event_deps(
-            server_event_client.clone(),
-            user_repository.clone(),
-            cache_manager.clone(),
-        );
+        send_handler_inner.set_server_event_client(server_event_client.clone());
         let send_message_handler = Arc::new(send_handler_inner);
 
         // 创建通用服务端发消息服务（供登录通知、Admin API 等复用）
