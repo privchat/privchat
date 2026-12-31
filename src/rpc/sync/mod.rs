@@ -160,7 +160,6 @@ fn view_unavailable(stage: &'static str, e: impl std::fmt::Display) -> RpcError 
 struct AuthorizedView {
     _guard: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
     tail: Option<crate::regional::DifferenceTail>,
-    head: Option<u64>,
 }
 
 // Keep the guard through response construction, including any tail merge.
@@ -173,12 +172,11 @@ async fn authorized_view(
     let (guard, tail) = crate::regional::difference_view(channel_id, after)
         .await
         .map_err(|e| view_unavailable("tail", e))?;
-    let head = if guard.is_some() {
+    if guard.is_some() {
         let id = channel_id as i64;
         let heads = visible_heads(services, &[id], user_id).await?;
-        let pts = heads.get(&id)
+        heads.get(&id)
             .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", channel_id)))?;
-        Some(tail.as_ref().map_or(*pts as u64, |page| page.target))
     } else {
         crate::rpc::ensure_channel_visible(
             services.channel_service.as_ref(),
@@ -186,9 +184,20 @@ async fn authorized_view(
             user_id,
         )
         .await?;
-        None
-    };
-    Ok(AuthorizedView { _guard: guard, tail, head })
+    }
+    Ok(AuthorizedView { _guard: guard, tail })
+}
+
+// A pending WAL position is never evidence of membership. The database
+// may have overtaken the original ReadIndex while Logic checked visibility.
+fn authorized_pts(
+    channel: u64,
+    visible: &std::collections::HashMap<i64, i64>,
+    pending: &std::collections::HashMap<u64, u64>,
+) -> Option<u64> {
+    let id = i64::try_from(channel).ok()?;
+    let durable = u64::try_from(*visible.get(&id)?).ok()?;
+    Some(durable.max(pending.get(&channel).copied().unwrap_or_default()))
 }
 
 /// RPC 处理函数：获取频道 pts
@@ -205,13 +214,27 @@ async fn handle_get_channel_pts_rpc(
     // 成员鉴权：pts 水位也是会话内信息，非成员不得查（与 get_difference 一致，
     // 非成员/频道不存在统一 not_found）。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
-    // A cursor beyond the head requests only the quorum-visible high watermark.
-    let view = authorized_view(&services, request.channel_id, user_id, u64::MAX).await?;
-    if let Some(current_pts) = view.head {
+    if crate::regional::enabled() {
+        // Release the bounded journal reader before the Logic round trip.
+        // Keep the membership guard until the response is materialized.
+        let channel = request.channel_id;
+        let (_guard, pending) = crate::regional::batch_view(&[channel])
+            .await
+            .map_err(|e| view_unavailable("head", e))?;
+        let heads = visible_heads(&services, &[channel as i64], user_id).await?;
+        let current_pts = authorized_pts(channel, &heads, &pending)
+            .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", channel)))?;
         return serde_json::to_value(privchat_protocol::rpc::sync::GetChannelPtsResponse {
             current_pts,
         }).map_err(|e| RpcError::internal(e.to_string()));
     }
+
+    crate::rpc::ensure_channel_visible(
+        services.channel_service.as_ref(),
+        request.channel_id,
+        user_id,
+    )
+    .await?;
 
     let response = services
         .sync_service
@@ -453,13 +476,10 @@ async fn handle_batch_get_channel_pts_rpc(
         let ids: Vec<_> = keys.into_iter().map(|id| id as i64).collect();
         let heads = visible_heads(&services, &ids, user_id).await?;
         let channel_pts_map = request.channels.into_iter().filter_map(|ch| {
-            // A journal row never grants visibility. PG may have advanced
-            // further since ReadIndex, but must not regress the observed PTS.
-            let visible = *heads.get(&(ch.channel_id as i64))? as u64;
             Some(ChannelPtsInfo {
                 channel_id: ch.channel_id,
                 channel_type: ch.channel_type,
-                current_pts: visible.max(pending.get(&ch.channel_id).copied().unwrap_or(0)),
+                current_pts: authorized_pts(ch.channel_id, &heads, &pending)?,
             })
         }).collect();
         return serde_json::to_value(BatchGetChannelPtsResponse { channel_pts_map })
@@ -559,6 +579,20 @@ fn parse_session_id(session_id_str: &str) -> RpcResult<SessionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pts_requires_visibility_and_never_regresses_to_an_older_snapshot() {
+        use std::collections::HashMap;
+        let visible = HashMap::from([(1, 0), (2, 11), (3, 7), (4, -1), (-1, 70)]);
+        let pending = HashMap::from([(2, 10), (3, 8), (4, 1), (5, 99), (u64::MAX, 72)]);
+        let read = |id| authorized_pts(id, &visible, &pending);
+        assert_eq!(read(1), Some(0));
+        assert_eq!(read(2), Some(11));
+        assert_eq!(read(3), Some(8));
+        assert_eq!(read(4), None);
+        assert_eq!(read(5), None);
+        assert_eq!(read(u64::MAX), None);
+    }
 
     #[test]
     fn missing_session_ready_user_requires_full_rebuild() {

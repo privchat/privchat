@@ -231,7 +231,7 @@ def report_lookup_failures(directory, scenario="burst"):
         for kind, reason in re.findall(
                 rb"(?m)^msg_(snapshot|heads|position)_failure (deadline|timeout|transport|refused)\n", data):
             counters[kind.decode("ascii")][reason.decode("ascii")] += 1
-        stages = re.findall(rb"(?m)^msg_difference_failure (subject|heads|embedded|tail|batch)\n", data)
+        stages = re.findall(rb"(?m)^msg_difference_failure (subject|head|heads|embedded|tail|batch)\n", data)
         counters["difference"].update(stage.decode("ascii") for stage in stages)
         for kind, group in re.findall(
                 rb"(?m)^msg_(quorum|projection)_timeout ([0-9]|1[0-5])\n", data):

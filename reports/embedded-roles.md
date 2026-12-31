@@ -3391,3 +3391,24 @@ at P99 1114.721 ms. The largest observed SDK head queue wait was
 verified 200 messages and 1,600 receiver rows each, with P99 259.851
 and 263.292 ms respectively. These smoke results do not certify the
 latest server code or explain the earlier latency failure.
+
+### Regional single-channel PTS reads
+
+`sync/get_channel_pts` now asks for one head through the same ReadIndex
+path as the batch RPC. The WAL reader slot is released before the Logic
+visibility lookup. The regional read guard remains held through response
+construction so membership changes cannot race the authorization check.
+An unapplied PostgreSQL projection can leave the WAL ahead, and Logic may
+also observe a newer projected head while the lookup is in flight. Return
+the higher PTS only for a visible channel. A pending head alone never
+grants access. Difference pages still need their payload and use the
+separate tail reader.
+
+Local dev builds passed the ten SDK phases in both monolith and
+two-Gate / one-Msg / one-Logic / two-File mode. The latter verified four
+Logic file lookups and checked committed heads and counts for 12 channels.
+The routed two-group crash fixture with Logic and PostgreSQL failover
+observed identical applied prefixes through [52, 17] on three voters.
+Its measured recovery was 22.978 s in this run. These checks establish
+functional behavior only. They do not certify production latency or
+24-hour stability.

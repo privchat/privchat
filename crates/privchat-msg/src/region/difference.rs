@@ -1117,19 +1117,22 @@ pub(super) mod tests {
             persisted: vec![rx],
         };
         let position = ReadPosition::new(2, 2, 0);
-        let drive = async {
-            let Some((0, Call::Read(reply))) = queue.recv().await else {
-                panic!("expected read")
+        for ids in [&[7, 8, 7][..], &[7][..]] {
+            let drive = async {
+                let Some((0, Call::Read(reply))) = queue.recv().await else {
+                    panic!("expected read")
+                };
+                reply.send(position).unwrap();
             };
-            reply.send(position).unwrap();
-        };
-        let (result, ()) = timeout(Duration::from_secs(2), async {
-            tokio::join!(client.batch_heads(&[7, 8, 7]), drive)
-        })
-        .await?;
-        assert_eq!(result?, HashMap::from([(7, 100)]));
-        assert!(queue.try_recv().is_err());
-        assert_eq!(client.readers.available_permits(), 1);
+            let (result, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(client.batch_heads(ids), drive)
+            })
+            .await?;
+            let pending = result?;
+            assert_eq!(pending, HashMap::from([(7, 100)]));
+            assert!(queue.try_recv().is_err());
+            assert_eq!(client.readers.available_permits(), 1);
+        }
         let cache = &client.hot_pages[0];
         cache.set_pressure(true);
         let held = cache.reserve()?;
