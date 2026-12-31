@@ -286,6 +286,10 @@ impl SubmitImage for Image {
             .await
     }
     async fn submit(&self) -> Result<()> {
+        if let Image::V1(event) = self {
+            let proposal = MessageProposal::from_event(event)?;
+            return ACTIVE.get().context("no authority")?.replicate_message(proposal).await;
+        }
         self.validate()?;
         ACTIVE
             .get()

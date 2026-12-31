@@ -546,6 +546,9 @@ impl Authority for Client {
     async fn replicate(&self, bytes: Vec<u8>) -> Result<()> {
         self.route(bytes).await.map(|_| ())
     }
+    async fn replicate_message(&self, proposal: authority::MessageProposal) -> Result<()> {
+        self.route_message(proposal).await.map(|_| ())
+    }
     async fn replicate_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
         self.route_series(entries).await
     }

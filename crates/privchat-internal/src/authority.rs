@@ -47,6 +47,39 @@ pub enum SubmitRead {
     },
 }
 
+/// In-process only. The channel, optional claim scope and encoded bytes
+/// cannot be supplied separately or changed between validation and routing.
+pub struct MessageProposal {
+    channel: u64,
+    sender: Option<u64>,
+    bytes: Vec<u8>,
+}
+
+impl MessageProposal {
+    pub fn from_event(event: &crate::timeline::Event) -> Result<Self> {
+        #[derive(serde::Serialize)]
+        enum Record<'a> {
+            V1(&'a crate::timeline::Event),
+        }
+        let sender = event.message_scope().map(|(_, sender)| sender);
+        if sender.is_none() {
+            event.validate()?;
+        }
+        let channel = event.commit["channel_id"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("missing proposal channel"))?;
+        Ok(Self {
+            channel,
+            sender,
+            bytes: serde_json::to_vec(&Record::V1(event))?,
+        })
+    }
+
+    pub fn into_parts(self) -> (u64, Option<u64>, Vec<u8>) {
+        (self.channel, self.sender, self.bytes)
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Authority: Send + Sync {
     fn ingress_route(&self, _channel: u64) -> Option<ingress::Route> {
@@ -56,6 +89,9 @@ pub trait Authority: Send + Sync {
         self.ingress_route(channel)
     }
     async fn replicate(&self, data: Vec<u8>) -> Result<()>;
+    async fn replicate_message(&self, proposal: MessageProposal) -> Result<()> {
+        self.replicate(proposal.bytes).await
+    }
     // Optional all-or-none admission of consecutive ordinary messages.
     // Never emulate it by sending individual requests after a partial error.
     async fn replicate_series(&self, _entries: Vec<Vec<u8>>) -> Result<()> {

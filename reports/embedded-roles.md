@@ -4465,3 +4465,21 @@ receipts. The release wire comparison and an opt-in PG projection case
 were skipped. Channel batching remains opt-in via PRIVCHAT_RAFT_CHANNEL_BATCH.
 The default release workload disables it, so these tests establish no
 default throughput gain.
+
+### Default V1 submission to the Msg coordinator
+
+The non-batched in-process submit path builds one MessageProposal from a
+validated event. Its private fields bind channel, optional sender scope
+and serialized V1. Multi-group routing no longer parses its own outbound
+JSON to rediscover the partition. Single-group typed sends can now mark
+the same scoped generations without looking up a directory. Opaque bytes
+and non-V1 operations retain their previous paths. The shard receiver,
+WAL replay and projection still validate records independently.
+
+The actual queue test compared both topologies against the previous V1
+bytes and checked route locking, generation invalidation, the size limit
+and a malformed event. Local runs passed 57 Msg library, 34 Msg binary
+and 6 application cases. An isolated PostgreSQL rerun passed the series
+prefix retry, missing projection receipt and old-term sequence tests.
+The release wire comparison was not run. This removes one multi-group
+decode and does not establish an end-to-end latency or throughput ratio.

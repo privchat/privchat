@@ -205,6 +205,20 @@ impl Client {
         drop(guard);
         result
     }
+    pub(super) async fn route_message(
+        &self,
+        proposal: authority::MessageProposal,
+    ) -> Result<(usize, u64)> {
+        let (channel, sender, bytes) = proposal.into_parts();
+        ensure!(bytes.len() <= FRAME_LIMIT / 2, "event exceeds regional entry budget");
+        let keys = sender.map(|sender| (channel, sender));
+        if self.persisted.len() == 1 {
+            let index = self.enqueue_scoped(0, bytes, vec![], false, keys).await?;
+            return Ok((0, index));
+        }
+        self.route_partition(channel_partition(channel), bytes, false, keys).await
+    }
+
     pub(super) async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
         ensure!(
             bytes.len() <= FRAME_LIMIT / 2,
@@ -218,6 +232,16 @@ impl Client {
         let delivery = matches!(image, regional::Image::Delivered(_));
         let keys = message_scope(&image);
         drop(image);
+        self.route_partition(p, bytes, delivery, keys).await
+    }
+
+    async fn route_partition(
+        &self,
+        p: usize,
+        bytes: Vec<u8>,
+        delivery: bool,
+        keys: Option<(u64, u64)>,
+    ) -> Result<(usize, u64)> {
         let lock = self.read_route(p).await?;
         let (group, version) = lock.context("directory not ready")?;
         let index = self
@@ -818,5 +842,69 @@ async fn ingress_generation_invalidated_at_queue_handoff_even_if_caller_drops() 
     drop(queue.try_recv()?);
     assert!(client.quiet_generation().is_none());
     assert!(!client.reuse_generation(generation));
+    Ok(())
+}
+
+#[tokio::test]
+async fn typed_message_proposal_preserves_v1_and_fences_both_topologies() -> Result<()> {
+    let bytes = series_item(1, 1, 7)?;
+    let regional::Image::V1(mut event) = serde_json::from_slice(&bytes)? else {
+        unreachable!()
+    };
+    for groups in [1, 2] {
+        let (calls, mut queue) = mpsc::channel(8);
+        let (_tx, pos) = watch::channel(1);
+        let client = Client {
+            leaders: Default::default(),
+            waits: (0..groups).map(|_| metrics::Waits::default()).collect(),
+            paths: vec![],
+            readers: byte_budget(),
+            hot_pages: vec![],
+            routes: if groups == 1 {
+                vec![]
+            } else {
+                (0..4096).map(|_| RwLock::new(Some((1, 17)))).collect()
+            },
+            budget: pressure::Admission::new(groups),
+            calls,
+            persisted: vec![pos; groups],
+        };
+        let before = client.submit_generation().unwrap();
+        let proposal = authority::MessageProposal::from_event(&event)?;
+        let mut pending = Box::pin(client.replicate_message(proposal));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let (group, Call::Write(encoded, ctx, tx, _)) = queue.try_recv()? else {
+            panic!("missing ordinary proposal")
+        };
+        assert_eq!(encoded, bytes);
+        assert_eq!(group, groups - 1);
+        if groups == 1 {
+            assert!(ctx.is_empty());
+        } else {
+            assert_eq!(epoch(&ctx)?, 17);
+            assert!(client.routes[channel_partition(7)].try_write().is_err());
+        }
+        assert!(!client.reuse_message_generation(before, 7, 2));
+        assert!(!client.reuse_message_generation(before, 8, 1));
+        assert!(client.reuse_message_generation(before, 8, 2));
+        tx.send(Ok(1)).unwrap();
+        pending.await?;
+        assert!(client.quiet_generation().is_some());
+
+        let mut large: regional::Image = serde_json::from_slice(&bytes)?;
+        let regional::Image::V1(ref mut big) = large else { unreachable!() };
+        big.commit["canonical_event"] = serde_json::json!("x".repeat(FRAME_LIMIT / 2));
+        let oversized = authority::MessageProposal::from_event(big)?;
+        assert!(client.replicate_message(oversized).await.is_err());
+        assert!(queue.try_recv().is_err());
+    }
+
+    event.registry = None;
+    let (channel, sender, encoded) = authority::MessageProposal::from_event(&event)?.into_parts();
+    assert_eq!((channel, sender), (7, None));
+    event.commit["channel_id"] = serde_json::json!(8);
+    assert!(authority::MessageProposal::from_event(&event).is_err());
+    let snapshot: regional::Image = serde_json::from_slice(&encoded)?;
+    assert_eq!(snapshot.position(), Some((7, 1)));
     Ok(())
 }
