@@ -558,6 +558,32 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertIn("'locks': 200003",output.getvalue())
             self.assertIn("'queued': 1234",output.getvalue())
 
+    def test_receipt_drain_requires_distinct_exports_and_no_interruptions(self):
+        fixture = Mock()
+        fixture.args.raft_groups = 1
+        fixture.tmp = Path("/fixture")
+
+        def snapshot(active=0, completed=3, failed=0):
+            return {("0", "receipt_admission"): dict(active=active, completed_total=completed,
+                                                       incomplete_total=failed)}
+
+        def poll(check, seconds):
+            for tick in (1, 2, 3, 3):
+                stamp.return_value.st_mtime_ns = tick
+                self.assertFalse(check())
+            stamp.return_value.st_mtime_ns = 4
+            return check()
+
+        fixture.wait_samples.side_effect = [snapshot(1), snapshot(completed=2),
+                                            snapshot(), snapshot(), snapshot()]
+        with patch.object(Path, "stat") as stamp, patch("gate_msg_acceptance.until", poll), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            Acceptance.verify_receipt_drain(fixture, snapshot(completed=0), 3)
+            self.assertIn("receipt admission drained 3 durable 3", output.getvalue())
+            fixture.wait_samples.side_effect = [snapshot(failed=1)]
+            with self.assertRaisesRegex(AssertionError, "interrupted receipt"):
+                Acceptance.verify_receipt_drain(fixture, snapshot(completed=0), 3)
+
     def test_direct_acks_require_unique_valid_peer_records(self):
         fixture = Mock()
         for summary in ("0|0|0","401|401|401","3|2|3","3|3|2"):

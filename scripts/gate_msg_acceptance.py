@@ -1295,7 +1295,7 @@ class Acceptance:
             return {}
         result={}
         for stage, key, group, value in re.findall(
-                r'^privchat_raft_(read_index|projection_wait|receipt_admission|proposal|proposal_regular|proposal_delivery)_(completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)\{[^}]*group="(\d+)"\} (\d+)$',
+                r'^privchat_raft_(read_index|projection_wait|receipt_admission|proposal|proposal_regular|proposal_delivery)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)\{[^}]*group="(\d+)"\} (\d+)$',
                 path.read_text(), re.M):
             result.setdefault((group,stage),{})[key]=int(value)
         return result
@@ -1339,6 +1339,40 @@ class Acceptance:
         if not (0<count<=400 and count==unique==valid):
             raise AssertionError(f"first peer receipt count/unique/valid {summary}")
         print("verified first direct peer receipts",count,flush=True)
+        return count
+
+    def verify_receipt_drain(self, baseline, durable):
+        # Require two different coordinator exports. A stale zero or a
+        # follower's idle queue is not evidence that the burst has drained.
+        path = self.tmp/"metrics"/f"privchat_raft.fixture.local.{self.args.leader}.prom"
+        keys = [(str(i), "receipt_admission") for i in range(self.args.raft_groups)]
+        previous = None
+
+        def drained():
+            nonlocal previous
+            stamp = path.stat().st_mtime_ns
+            current = self.wait_samples()
+            if path.stat().st_mtime_ns != stamp:
+                return False
+            completed = 0
+            active = 0
+            for key in keys:
+                before, after = baseline[key], current[key]
+                count = after["completed_total"] - before["completed_total"]
+                if count < 0 or after["incomplete_total"] != before["incomplete_total"]:
+                    raise AssertionError(f"interrupted receipt admission group {key[0]}")
+                completed += count
+                active += after["active"]
+            if active or completed < durable:
+                previous = None
+                return False
+            if previous is not None and stamp > previous[0] and completed == previous[1]:
+                return completed
+            previous = stamp, completed
+            return False
+
+        completed = until(drained, 15)
+        print("receipt admission drained", completed, "durable", durable, flush=True)
 
     def report_barriers(self, baseline):
         required = {"completed_total", "microseconds_total", "slow_total",
@@ -1549,7 +1583,9 @@ class Acceptance:
             assert set(persisted) == {f"{mid}|{pts}" for mid, pts, _ in rows}
             print("verified 400 durable IDs, PTS and dispatch rows",flush=True)
             if self.args.raft:
-                self.verify_direct_acks()
+                durable = self.verify_direct_acks()
+                if self.args.acceptance == "burst":
+                    self.verify_receipt_drain(initial_waits, durable)
                 report_submit_waits(self.tmp)
                 if self.args.burst_trace_nonce:
                     if len(timed_workers)!=len(worker_rows):

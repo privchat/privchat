@@ -89,12 +89,20 @@ class Capacity(unittest.TestCase):
                               "unaffected senders finished within 12s 3 actual_hold_s 12",
                               "400 submits incl. PTS fetch, p50/p95/p99/max ms 1 2 3 4",
                               "verified 400 durable IDs, PTS and dispatch rows",
+                              "verified first direct peer receipts 351",
+                              "receipt admission drained 352 durable 351",
                               f"verified WAL phases before voter groups {3*g}",
                               f"verified WAL phases after voter groups {3*g}",
                               "two consecutive idle samples on 3 processes",
                               PREFIX + json.dumps([2]*g), "PASS"])
         lines.append("Raft burst failures 0/6")
         self.assertEqual(len(burst(lines, "test")), 6)
+        for replacement in ([], ["receipt admission drained 350 durable 351"],
+                            ["receipt admission drained 352 durable 350"],
+                            ["receipt admission drained 352 durable 351"] * 2):
+            at = lines.index("receipt admission drained 352 durable 351")
+            with self.assertRaisesRegex(ValueError, "receipt drain"):
+                burst(lines[:at] + replacement + lines[at+1:], "test")
         self.assertEqual(burst(lines, "test")[0]["ack_observed_us"][1], 12_000_000)
         for value in ("12000001", "null", "false", "-1", "0, 1"):
             with self.subTest(value=value), self.assertRaises(ValueError):

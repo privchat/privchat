@@ -22,7 +22,7 @@ class ReleaseTest(unittest.TestCase):
                                         journal_wal_file_bytes=12, committed_index=1,
                                         applied_index=1, persisted_index=1)})
         sample["groups"]["0"].update({
-            prefix + field: 0 for prefix in ("proposal_", "proposal_regular_", "proposal_delivery_")
+            prefix + field: 0 for prefix in ("proposal_", "proposal_regular_", "proposal_delivery_", "receipt_admission_")
             for field in PROPOSAL_FIELDS})
         audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
         self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v5"]
@@ -40,6 +40,23 @@ class ReleaseTest(unittest.TestCase):
     def run_check(self, profile="build", groups=1, seconds=60, elapsed=65):
         self.path.write_text("\n".join(self.lines))
         return verify(self.path, profile, groups, seconds, elapsed)
+
+    def test_receipt_waiters_require_progress(self):
+        for i in (3, 4):
+            row = json.loads(self.lines[i])
+            group = row["projection_sample"]["groups"]["0"]
+            group["receipt_admission_active"] = 2
+            self.lines[i] = json.dumps(row)
+        with self.assertRaisesRegex(ValueError, "stalled receipt"):
+            self.run_check()
+        group["receipt_admission_completed_total"] = 5
+        self.lines[4] = json.dumps(row)
+        self.assertEqual(self.run_check()["peak_receipt_waiters_per_group"], 2)
+        for failure in (1, None, False):
+            group["receipt_admission_incomplete_total"] = failure
+            self.lines[4] = json.dumps(row)
+            with self.assertRaisesRegex(ValueError, "receipt admission"):
+                self.run_check()
 
     def test_release_requires_exact_sql_batch_evidence(self):
         row = json.loads(self.lines[3])

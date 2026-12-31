@@ -81,6 +81,8 @@ def verify(path, profile, groups, seconds, elapsed):
     rows = [json.loads(line) for line in lines if line.startswith("{")]
     previous = None
     last_ms = max_gap_ms = 0
+    admissions = {}
+    peak_waiters = 0
     for index, row in enumerate(rows):
         # SDK schedules round i at epoch + i minutes, after process startup.
         # Check every gap even when a stalled driver subsequently catches up.
@@ -93,6 +95,17 @@ def verify(path, profile, groups, seconds, elapsed):
         if len(row["raft_audit"]["target"]) != groups:
             raise ValueError("unexpected group count")
         check_hot_pages(row["projection_sample"], groups)
+        for group in range(groups):
+            metrics = row["projection_sample"]["groups"][str(group)]
+            active, done, failed = (metrics.get("receipt_admission_" + field)
+                                    for field in ("active", "completed_total", "incomplete_total"))
+            if any(type(n) is not int or not 0 <= n < 2**64 for n in (active, done, failed)):
+                raise ValueError(f"invalid receipt admission metrics at batch {index+1} group {group}")
+            last_active, last_done = admissions.get(group, (0, 0))
+            if failed or done < last_done or (active and last_active and done == last_done):
+                raise ValueError(f"interrupted or stalled receipt admission at batch {index+1} group {group}")
+            peak_waiters = max(peak_waiters, active)
+            admissions[group] = active, done
         stamp = row["ts"]
         if not math.isfinite(stamp) or (previous is not None and stamp <= previous):
             raise ValueError("invalid batch timestamp")
@@ -122,6 +135,7 @@ def verify(path, profile, groups, seconds, elapsed):
         if growth != recorded:
             raise ValueError("inconsistent RSS growth")
     return dict(driver_elapsed_ms=last_ms, max_gap_ms=max_gap_ms,
+                peak_receipt_waiters_per_group=peak_waiters,
                 rss_growth_kib=growth, tail=tail, paired_p99=paired_quantile(rows), batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
                 result="passed-24h" if seconds == 86400 else "smoke-only")
 

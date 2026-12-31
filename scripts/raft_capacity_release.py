@@ -36,6 +36,14 @@ def burst(lines, profile, *, remote=False):
                 and "two consecutive idle samples on 3 processes" in run
                 and len(windows) == 1 and windows[0].startswith("unaffected senders finished within 12s 3 "),
                 f"incomplete burst round {r}, groups={groups}")
+        drains = [s for s in run if s.startswith("receipt admission drained")]
+        peers = [s for s in run if s.startswith("verified first direct peer receipts")]
+        match = len(drains) == 1 and re.fullmatch(
+            r"receipt admission drained ([1-9][0-9]*) durable ([1-9][0-9]*)", drains[0])
+        require(match and int(match[2]) <= min(400, int(match[1]))
+                and peers == [f"verified first direct peer receipts {match[2]}"]
+                and run.index(peers[0]) < run.index(drains[0]),
+                f"missing or inconsistent receipt drain round {r}, groups={groups}")
         proof = [s for s in run if s.startswith("remote projection verified")]
         require(proof == (["remote projection verified durable burst 400"] if remote else []),
                 f"wrong projection path in burst round {r}, groups={groups}")
@@ -55,7 +63,8 @@ def burst(lines, profile, *, remote=False):
             require(f"verified WAL phases {stage} voter groups {3*groups}" in run, "missing WAL phases")
         samples = [float(s.split()[-2]) for s in run if s.startswith("400 submits incl. PTS fetch, p50/p95/p99/max ms ")]
         require(len(samples) == 1 and 0 <= samples[0] < 1000, "burst P99 missing or over budget")
-        result.append(dict(round=r, groups=groups, p99_ms=samples[0], ack_observed_us=markers[0]))
+        result.append(dict(round=r, groups=groups, p99_ms=samples[0], ack_observed_us=markers[0],
+                           receipt_admissions=int(match[1]), durable_receipts=int(match[2])))
         if remote:
             result[-1]["notice_handoffs"] = int(notices[0].split()[-1])
             result[-1]["first_delivery_receipts"] = int(receipts[0].split()[-1])
