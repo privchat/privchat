@@ -213,6 +213,7 @@ class Capacity:
     def __init__(self, tmp, binary, sdk, env, children, targets, link, url, voters=None, leader=None, audit=None):
         self.tmp, self.sdk, self.env, self.children = tmp, sdk, env, children
         self.targets, self.link, self.url = targets, link, url
+        self.expiry_probe = None
         self.raft=bool(voters)
         self.voter_ids = sorted(voters or {})
         self.audit=audit
@@ -602,7 +603,8 @@ class Capacity:
         log_offset = 0
         started = time.monotonic()
         with log.open("w") as stream, subprocess.Popen([self.sdk], cwd=self.tmp,env=env,
-                stdout=stream,stderr=stream) as driver:
+                stdout=stream if self.expiry_probe is None else subprocess.DEVNULL,
+                stderr=stream) as driver:
             try:
                 for i in range(rounds):
                     marker = d/f"round-{i}"
@@ -680,6 +682,16 @@ class Capacity:
                     if shutil.disk_usage(d).free < 20<<30 or sum(rss)>8*1024*1024:
                         raise RuntimeError("local resource safety stop")
                     marker.unlink()
+                    if self.expiry_probe is not None and i == 0:
+                        # First batch proves all accounts authenticated. Wait beyond
+                        # TTL and verifier leeway, then break only client connections.
+                        time.sleep(30)
+                        clients, audit_login = self.expiry_probe
+                        audit_login(1)
+                        assert len(clients) == 12
+                        for client in clients:
+                            client.shutdown(socket.SHUT_RDWR)
+                        report_line("expired client connections cut", 12, flush=True)
                 delay.sort()
                 p50,p95,p99 = [delay[len(delay)*p//100-1] for p in (50,95,99)]
                 if pairs is not None and len(pairs) == len(delay):
@@ -687,6 +699,16 @@ class Capacity:
                 report_line("group",len(delay),"verified receiver rows",len(delay)*8,
                       "p50/p95/p99_ms",p50,p95,p99,"worker",worker,flush=True)
                 status = driver.wait(timeout=60)
+                if self.expiry_probe is not None:
+                    self.expiry_probe[1](2)
+                    keys = ["alice", "bob", "charlie"] + [f"member{j}" for j in range(3, 12)]
+                    with log.open("rb") as records:
+                        renewed = [key for line in records for key in re.findall(
+                            rb"fixture renewed expired access for ([a-zA-Z0-9_]+)\b", line)]
+                    counts = {key: renewed.count(key.encode()) for key in keys}
+                    if len(renewed) != len(keys) or any(n != 1 for n in counts.values()):
+                        raise RuntimeError(f"expected one renewal per account, total={len(renewed)} counts={counts}")
+                    report_line("PASS expired soak renewals", len(renewed), flush=True)
                 if status:
                     report_line("group driver exit",worker,status,flush=True)
                     raise RuntimeError(f"group {worker} driver exit {status}")

@@ -10,7 +10,22 @@ import unittest
 from unittest.mock import Mock, patch
 
 from gate_capacity import Capacity, order_failures, voter_events, pair_admission_error, report_line
-from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
+from gate_msg_acceptance import burst_failure, report_lookup_failures, logic_failures, burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
+
+
+class BurstAdmission(unittest.TestCase):
+    def test_only_known_refusals_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)/"burst-0"
+            for reason, expected in [
+                ("receipt backlog", "admission-receipt-backlog-3"),
+                ("channel batch queue budget", "admission-channel-batch-queue-budget-3"),
+                ("unknown private detail", "admission-3"),
+            ]:
+                directory.with_suffix(".log").write_text(
+                    'Error: Server { code: 3, message: "proposal rejected before Raft: '
+                    + reason + '" }\n')
+                self.assertEqual(burst_failure(directory), expected)
 
 
 class BatchProjection(unittest.TestCase):

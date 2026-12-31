@@ -2653,3 +2653,9 @@ overhead. Worker 0 is deliberately stalled. Missing observations remain null.
 The release audit requires all three observations within 12 seconds and one
 matching completion count. It rejects older count-only logs. The sum of SDK
 submit durations and the separate P99 limit cannot establish this deadline.
+
+### 群聊压测中断链与访问令牌过期
+
+在隔离的本机测试环境执行 `bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2 --capacity soak --seconds 60 --expire-soak`。去掉两个 Raft 选项可复测单 Msg。此专项将 Msg 签发的访问令牌有效期设置为 20 秒。第一批验证完成后等 30 秒，核对 PostgreSQL 中 12 个账号各有一个令牌，切断全部 12 条客户端 TCP 连接。第二批必须延续第一批 PTS，每个账号的 SDK 必须恰好报告一次续期，数据库必须记录同一设备使用两个不同令牌。SDK 刷新记录从 stderr 单独读取，避免混入 stdout。专项不替代正常长测。
+
+本地服务端 Release `phase3-20261231154336` 搭配 SDK `8dbf0e7` Debug，经两个 Gate、三票、两个 Raft 组验证 200 条消息、1,600 条接收记录，断链前后分别为 12、24 个令牌，三票应用前缀均为 [64, 238]。之前合并输出的试跑未能逐账号匹配刷新日志，无法仅凭那些日志确定原因。另一次独立的路由切主测试中，6 个账号各续期一次，两个 Gate 最迟 4.338 秒恢复写入，三票前缀均为 [59, 30]。以上测试没有保证切断时刻与提交重叠，也不证明 24 小时容量或跨主机稳定性。

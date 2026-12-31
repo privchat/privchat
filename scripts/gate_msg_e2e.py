@@ -59,7 +59,14 @@ parser.add_argument("--verify-gate-traces", action="store_true",
 parser.add_argument("--directory", action="store_true", help="discover Msg via Logic in standalone split or direct Raft tests")
 parser.add_argument("--remote-projection", action="store_true",
                     help="exercise remote Logic projection under coordinator loss")
+parser.add_argument("--expire-soak", action="store_true",
+                    help="expire all twelve SDK credentials and cut client TCP between two batches")
 args = parser.parse_args()
+if args.expire_soak and (not __debug__ or args.mode != "multi" or args.capacity != "soak"
+                         or args.seconds != 60 or args.groups != 1 or args.transport != "tcp"
+                         or args.proxy or args.acceptance or args.reconnect_gates):
+    parser.error("--expire-soak requires multi --capacity soak --seconds 60 on plain TCP ingress")
+expiry_clients = []
 split_soak = args.remote_projection and args.capacity == "soak" and not args.acceptance
 routed_crash = (args.remote_projection and args.acceptance == "crash" and args.pg_failover
                 and args.pool and args.routed_ingress and args.raft_groups == 2)
@@ -293,6 +300,8 @@ def balance(listener,targets,hits, hold=None):
                 if not chunk: break
                 first+=chunk
             dst.sendall(first.replace(b"\r\n",b"\r\nX-Forwarded-For: 192.0.2.1, 203.0.113.10\r\n",1))
+        if args.expire_soak and len(expiry_clients) < 12:
+            expiry_clients.append(src)
         hits.append(target)
         for pair in [(src,dst),(dst,src,hold if len(hits)==2 else None)]:
             threading.Thread(target=copy,args=pair,daemon=True).start()
@@ -302,6 +311,8 @@ with ExitStack() as stack:
     replace_logic = None
     tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pc-gate-",dir="/tmp")))
     def start(name,cmd,extra):
+        if args.expire_soak and Path(cmd[0]).name == "privchat-msg":
+            extra = dict(extra, PRIVCHAT_JWT_ACCESS_TTL_SECS="20")
         log = stack.enter_context((tmp/name).open("w"))
         # Only the restart driver spawns its own SDK processes. Reap them on
         # failure as well, before deleting their local stores.
@@ -410,7 +421,7 @@ with ExitStack() as stack:
         if local != "t":
             raise RuntimeError("capacity audit did not reach the fixture over its Unix socket")
         print("capacity PostgreSQL audit via Unix socket", flush=True)
-    if args.raft or single_directory:
+    if args.raft or single_directory or args.expire_soak:
         def sql(statement, *, timeout=10):
             url=audit_url if args.capacity else db["DATABASE_URL"]
             return subprocess.check_output(["psql",url,"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
@@ -1113,10 +1124,23 @@ with ExitStack() as stack:
         if split_soak:
             from gate_msg_acceptance import until
             until(uploads.ready, 30)
-        Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
+        capacity = Capacity(tmp, binary, sdk, {**env, **sdk_env, "TMPDIR":str(tmp)}, children,
                  targets, link, audit_url, voters if args.raft else None,
-                 args.leader if args.raft else None,audit_batch).run(
-                     args.capacity, args.seconds, args.groups, args.group_rounds or 10,
+                 args.leader if args.raft else None,audit_batch)
+        if args.expire_soak:
+            from gate_msg_acceptance import until
+
+            def audit_login(expected):
+                # Verify first use on the same device, independently of SDK logs.
+                query = f"""SELECT count(*)=12 AND bool_and(entries={expected} AND tokens={expected} AND devices=1)
+                    FROM (SELECT user_id, count(*) entries, count(DISTINCT token_jti) tokens,
+                                 count(DISTINCT device_id) devices
+                          FROM privchat_login_logs WHERE user_id>=100000000 GROUP BY user_id) logins"""
+                until(lambda: sql(query) == "t", 20)
+                print("PASS expired soak login audit 12 accounts", 12 * expected, "tokens", flush=True)
+
+            capacity.expiry_probe = expiry_clients, audit_login
+        capacity.run(args.capacity, args.seconds, args.groups, args.group_rounds or 10,
                      verify=verify_voters if args.raft else None)
         if split_soak:
             uploads.issue()

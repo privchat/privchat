@@ -116,6 +116,15 @@ def burst_failure(directory):
         (b"server {", "server"), (b"elapsed", "deadline"),
     ]:
         if pattern in error:
+            if label == "admission":
+                # Only publish static AdmissionRejected reasons, never arbitrary text.
+                reason = re.search(
+                    rb"proposal rejected before raft: (channel batch budget|channel batch queue budget|"
+                    rb"channel batch queue unavailable|entire channel batch refused|partition frozen|"
+                    rb"projection budget|proposal budget|proposal queue unavailable|receipt backlog|"
+                    rb"shard pressure|shard send queue|write limit)\b", error)
+                if reason:
+                    label += "-" + reason[1].decode("ascii").replace(" ", "-")
             code = re.search(rb"server \{ code: ([0-9]{1,10}),", error)
             return f"{label}-{int(code[1])}" if code else label
     return "other"
