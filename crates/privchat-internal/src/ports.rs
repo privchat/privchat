@@ -47,6 +47,12 @@ pub struct ProjectionBatch<I> {
     pub last_term: i64,
 }
 
+/// Consume one projection image in the existing WAL JSON format.
+/// A WAL reader can transfer its buffer directly to the msgtrans request.
+pub trait ProjectionWire: Send {
+    fn into_wire(self) -> anyhow::Result<Vec<u8>>;
+}
+
 /// Invoked under a fenced cursor. No SQL handles cross this interface.
 pub trait ProjectionSource: Send {
     type Image: Send;

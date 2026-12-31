@@ -348,7 +348,7 @@ impl Remote {
     }
 }
 
-impl<I: serde::Serialize + Send> ProjectionTarget<I> for Remote {
+impl<I: crate::ports::ProjectionWire> ProjectionTarget<I> for Remote {
     async fn project<S: ProjectionSource<Image = I>>(
         &self,
         identity: String,
@@ -376,7 +376,7 @@ impl<I: serde::Serialize + Send> ProjectionTarget<I> for Remote {
             };
             let mut entries = Vec::with_capacity(batch.entries.len());
             for (ctx, image) in batch.entries {
-                entries.push((source.route(&ctx, &image)?, serde_json::to_vec(&image)?));
+                entries.push((source.route(&ctx, &image)?, image.into_wire()?));
             }
             let index = previous
                 .0

@@ -4746,3 +4746,28 @@ lost projection receipt, retired device sequence rollback and fencing,
 and projection ahead of all three local apply markers. The wire benchmark,
 full-volume fixture and membership subprocess were outside this run.
 The dev executable linked before restricting the BTreeMap import to tests.
+
+### Remote projection of applied WAL records
+
+The Msg reader takes ownership of the decoded Raft entry payload. For
+canonical V1 events and delivery receipts the standalone library validates
+the shared timeline types and derives the partition. Other spellings and
+domain records go through the compatibility decoder. Logic still decodes
+and validates each record before applying the transaction. Local projection
+continues to use typed images. No WAL, route context or msgtrans frame
+format changed.
+
+The remote request builder consumes the validated payload instead of
+serializing the whole image back to JSON. A test checks allocation identity,
+byte equality including whitespace, malformed inputs and the no-op marker.
+This saves one JSON serialization on the Msg side. Raft entry decoding,
+request framing, network I/O and Logic decoding still have a cost.
+
+The Msg library passed 88 cases and the executable passed 109. The new
+reader fixtures verified partition and epoch selection for V1 and a domain
+refusal, then read a native WAL with an account boundary between two
+messages. Both batches preserved the original payloads. The dev executable
+linked successfully. Three ignored PostgreSQL recovery cases were explicitly
+run and passed. The two-Logic directory integration passed with its typed
+projection source. A complete release run with the new remote reader is
+still required to measure end-to-end impact.

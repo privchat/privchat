@@ -20,12 +20,28 @@ impl Decode for BusinessImage {
     type Journal = storage::Reader;
     type Image = Image;
     fn noop() -> Image { Image::Rejected }
-    fn decode(bytes: &[u8]) -> Result<Image> { Ok(serde_json::from_slice(bytes)?) }
+    fn decode(bytes: Vec<u8>) -> Result<Image> { Ok(serde_json::from_slice(&bytes)?) }
     fn boundary(image:&Image) -> bool { matches!(image, Image::Account(_)) }
     fn route(config:&Config,ctx:&[u8],image:&Image) -> Result<RouteWrite> {
         routes::projection_write(config,ctx,image)
     }
 }
+
+impl privchat_msg::image::Business for BusinessImage {
+    fn classify(bytes: &[u8]) -> Result<privchat_msg::image::Metadata> {
+        let image: Image = serde_json::from_slice(bytes)?;
+        image.validate()?;
+        Ok(privchat_msg::image::Metadata {
+            partition: match image {
+                Image::Rejected => None,
+                _ => Some(image.partition()?),
+            },
+            boundary: matches!(image, Image::Account(_)),
+        })
+    }
+}
+
+type RemoteDecoder = privchat_msg::image::RemoteDecoder<storage::Reader, BusinessImage>;
 
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
@@ -37,7 +53,7 @@ pub(super) async fn start_remote(
 ) -> Result<Workers> {
     let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
     let (_, workers) = bootstrap::start::<privchat_internal::remote_projection::RemoteStartup, storage::Reader, _>(
-        projects, &(remote, term), Bound::run::<BusinessImage>,
+        projects, &(remote, term), Bound::run::<RemoteDecoder>,
     ).await?;
     Ok(workers)
 }
@@ -76,6 +92,62 @@ mod scratch;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_wire_matches_local_timeline_and_domain_routing() -> Result<()> {
+        use privchat_internal::ports::ProjectionWire;
+        let mut config = super::super::tests::fixture();
+        config.groups = 2;
+        let ctx = [privchat_msg::log_context::DATA, &7i64.to_be_bytes()].concat();
+        for bytes in [
+            super::super::difference::tests::entry(1, 1).data,
+            serde_json::to_vec(&Image::SendDenied { channel: 7, sender: 1, membership_version: 5 })?,
+        ] {
+            let local = BusinessImage::decode(bytes.clone())?;
+            let remote = RemoteDecoder::decode(bytes.clone())?;
+            let RouteWrite::Check { partition, epoch } = RemoteDecoder::route(&config, &ctx, &remote)? else {
+                anyhow::bail!("missing partition check")
+            };
+            assert_eq!((partition, epoch), (local.partition()?, 7));
+            assert_eq!(remote.into_wire()?, bytes);
+        }
+        assert!(RemoteDecoder::decode(b"invalid".to_vec()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_reader_stops_at_account_and_preserves_wal_bytes() -> Result<()> {
+        use privchat_internal::ports::ProjectionWire;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("raft.wal");
+        let mut disk = Disk::open(&path, "g/1", vec![1, 2, 3])?;
+        let entries = [
+            super::super::difference::tests::entry(1, 1),
+            Entry {
+                index: 2,
+                term: 1,
+                data: br#"{"Account":{"user":1,"previous":1,"fields":{"sync_version":2}}}"#.to_vec(),
+                ..Default::default()
+            },
+            super::super::difference::tests::entry(3, 2),
+        ];
+        disk.save(
+            &entries,
+            Some(HardState { term: 1, vote: 1, commit: 3 }),
+            &entries,
+            &BTreeMap::new(),
+        )?;
+        let reader = privchat_msg::projector::Reader::<RemoteDecoder>::new(path);
+        for (start, count) in [(0, 2), (2, 1)] {
+            let batch = reader.read(None, start, 3).await?;
+            assert_eq!(batch.last_term, 1);
+            assert_eq!(batch.entries.len(), count);
+            for ((_, record), original) in batch.entries.into_iter().zip(&entries[start as usize..]) {
+                assert_eq!(record.into_wire()?, original.data);
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reader_requires_contiguous_applied_prefix() -> Result<()> {

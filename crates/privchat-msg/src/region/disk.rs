@@ -9,6 +9,12 @@ pub(super) type Disk = storage::Disk<BusinessImage>;
 
 impl storage::Inspect for BusinessImage {
     fn inspect(bytes: &[u8]) -> Result<storage::Effects> {
+        if let Some((effects, _)) = privchat_msg::image::timeline(bytes)? {
+            return Ok(storage::Effects {
+                position: effects.position,
+                requires_projection: effects.requires_projection,
+            });
+        }
         let image: regional::Image = serde_json::from_slice(bytes)?;
         image.validate()?;
         let ordinary = matches!(&image, regional::Image::Delivered(_))

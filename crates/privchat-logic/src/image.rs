@@ -13,6 +13,12 @@ use sqlx::{Postgres, Transaction};
 /// Persisted protocol discriminator, checked against the protocol in privchat.
 pub const SYSTEM_MESSAGE_TYPE: u32 = 5;
 
+impl privchat_internal::ports::ProjectionWire for Image {
+    fn into_wire(self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&self)?)
+    }
+}
+
 impl crate::batch::PersistImage for Image {
     async fn persist_image(self, tx: &mut Transaction<'_, Postgres>, slot: i16) -> Result<()> {
         self.record_retired_ids(tx, slot).await?;

@@ -28,7 +28,7 @@ pub trait Decode: 'static {
     type Journal: Journal;
     type Image: Send + 'static;
     fn noop() -> Self::Image;
-    fn decode(bytes: &[u8]) -> Result<Self::Image>;
+    fn decode(bytes: Vec<u8>) -> Result<Self::Image>;
     fn boundary(image: &Self::Image) -> bool;
     fn route(config: &Config, ctx: &[u8], image: &Self::Image) -> Result<RouteWrite>;
 }
@@ -162,7 +162,7 @@ fn batch<D: Decode>(
             if e.data.is_empty() || e.get_entry_type() == EntryType::EntryConfChangeV2 {
                 D::noop()
             } else {
-                D::decode(&e.data)?
+                D::decode(e.data)?
             },
         ));
         bytes += data.len();
@@ -408,8 +408,8 @@ mod tests {
         fn noop() -> Self::Image {
             vec![]
         }
-        fn decode(bytes: &[u8]) -> Result<Self::Image> {
-            Ok(bytes.to_vec())
+        fn decode(bytes: Vec<u8>) -> Result<Self::Image> {
+            Ok(bytes)
         }
         fn boundary(_: &Self::Image) -> bool {
             false
