@@ -3493,3 +3493,44 @@ and an inactive Msg. The documented column grants were also checked
 with a temporary PostgreSQL role. The ten SDK phases passed for both
 layouts and the routed two-group Logic and PostgreSQL failover fixture
 recovered in 13.482 s. Those SDK phases do not invoke device/list.
+
+### Slow remote projection acknowledgements
+
+After two seconds without a reply on an established projection connection,
+Msg may open one independent msgtrans connection to the next configured
+Logic endpoint and request the durable cursor. A single-endpoint deployment
+uses a second connection to that same service. The probe uses the original
+trace, Msg grant, writer term, group and identity. It carries no entries.
+The original RPC remains live and the existing total projection deadline
+covers both paths. A stalled initial TLS handshake still uses the ordinary
+connection timeout.
+
+A cursor probe can resolve a pending write only at the exact attempted
+index and log term. The previous cursor is inconclusive and leaves the
+original request in flight. Another prefix, a term mismatch or a writer
+fence fails closed. A transport error on the probe leaves the original
+RPC in charge. If the original request was a cursor lookup, the usual
+Msg WAL proof checks still apply to the returned cursor. A successful
+probe replaces only the same stalled connection in that group's slot.
+No business write is replayed by this probe.
+
+The PostgreSQL integration fixture holds a group member update until it
+has crossed a TLS relay, then commits the lock holder and stops forwarding
+without closing either socket. A second seed confirmed the committed
+prefix and served the following cursor lookup under a one-second deadline.
+This simulates a missing reply after commit. It cannot establish the cause
+of the earlier batch 73 failures or certify a full-day soak.
+
+With development service binaries, both 200-message smoke runs passed
+(direct P99 446.033 ms, routed 328.725 ms). The two-group routed crash
+fixture recovered in 22.373 s with Logic and PostgreSQL failover and
+matching applied prefixes [52, 17]. The ten standalone split SDK phases
+also passed. The SDK and auxiliary tools were reused from an earlier build.
+
+For historical comparison, revision `f2bdb9f` passed its direct 24-hour
+gate over 1,441 batches and 144,100 messages in 86,429.483 seconds.
+All voters agreed through [58, 144409]. Aggregate P99 was 728.557 ms,
+with 629 messages at or above one second and worst batch P99 4313.417 ms.
+Maximum positive process RSS growth after warmup was 112 KiB. Its routed
+run stopped after 507 batches with an unknown send outcome. This earlier
+direct result does not certify the current four-service deployment.

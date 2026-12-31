@@ -462,12 +462,32 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             startup.finish().await?;
             let mut source = Source(false, g, member);
             let timeout = Duration::from_secs(5);
-            assert_eq!(
-                remote
-                    .project("a".into(), 0, 7, timeout, &mut source)
-                    .await?,
-                1
-            );
+            // Stall only the write reply. The first cursor request must
+            // traverse the relay before the write reaches our table lock.
+            // Keep both sockets open while the second seed proves commit.
+            Box::pin(async {
+                let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let recovering = Projector::new(
+                    lease.clone(), &settings("msg"), vec![relay.local_addr()?, addr],
+                )?;
+                let mut barrier = pool.begin().await?;
+                sqlx::query("LOCK TABLE privchat_group_members IN SHARE MODE")
+                    .execute(&mut *barrier).await?;
+                let project = recovering.project("a".into(), 0, 7, timeout, &mut source);
+                tokio::pin!(project);
+                let _held = tokio::select! {
+                    result = &mut project => anyhow::bail!("write escaped barrier: {result:?}"),
+                    pair = cut_reply(&relay, addr, barrier, "privchat_group_members", None) => pair?,
+                };
+                assert_eq!(project.await?, 1);
+                // A separate short deadline cannot fit another probe. The
+                // confirmed connection must replace the wedged one.
+                let mut verify = Source(false, g, member);
+                assert_eq!(recovering.project("a".into(), 0, 7,
+                    Duration::from_secs(1), &mut verify).await?, 1);
+                assert!(!verify.0);
+                Ok::<_, anyhow::Error>(())
+            }).await?;
             assert!(source.0);
             let until: Option<i64> = sqlx::query_scalar(
                 "SELECT mute_until FROM privchat_group_members WHERE group_id=$1 AND user_id=$2",

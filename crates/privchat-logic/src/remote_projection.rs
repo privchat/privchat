@@ -210,6 +210,32 @@ impl Service {
     }
 }
 
+// A cursor read can race ahead of a submitted write. Only the unchanged
+// starting cursor is inconclusive. A different prefix or log term fences us.
+fn confirms_cursor(
+    write: Option<((u64, i64), (u64, i64))>,
+    observed: (u64, i64),
+) -> Result<bool> {
+    match write {
+        None => Ok(true),
+        Some((_, expected)) if observed == expected => Ok(true),
+        Some((previous, _)) if observed == previous => Ok(false),
+        _ => Err(FenceLost("unexpected remote projection prefix").into()),
+    }
+}
+
+#[test]
+fn remote_projection_probe_requires_exact_prefix_and_term() -> Result<()> {
+    let batch = Some(((20, 5), (23, 6)));
+    assert!(confirms_cursor(None, (0, 0))?);
+    assert!(!confirms_cursor(batch, (20, 5))?);
+    assert!(confirms_cursor(batch, (23, 6))?);
+    for invalid in [(19, 5), (20, 6), (21, 5), (23, 5), (24, 6)] {
+        assert!(confirms_cursor(batch, invalid).unwrap_err().is::<FenceLost>());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Connection {
     next_seed: usize,
@@ -329,15 +355,60 @@ impl Remote {
             .await
             .context("remote recovery timeout")?
     }
-    async fn request(&self, q: &Query, trace: Uuid, deadline: Duration) -> Result<(u64, i64)> {
+    // A lost reply must not stall a healthy projector until the full
+    // transaction timeout. Probe once on an independent connection without
+    // resending the batch. The outer project deadline covers both futures.
+    async fn request(
+        &self,
+        q: &Query,
+        trace: Uuid,
+        deadline: Duration,
+        expected: Option<(u64, i64)>,
+    ) -> Result<(u64, i64)> {
+        ensure!(expected.is_some() == q.write.is_some(), "missing projection expectation");
         let token = self.view.projection_grant()?;
         let client = observe(q.group, "connect", self.client(q.group)).await?;
-        let stage = if q.write.is_some() {
-            "write_rpc"
-        } else {
-            "cursor_rpc"
+        let stage = if q.write.is_some() { "write_rpc" } else { "cursor_rpc" };
+        let primary = observe(q.group, stage, client.projection(q, token, trace, deadline));
+        tokio::pin!(primary);
+        let result = match tokio::time::timeout(Duration::from_secs(2), &mut primary).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                let probe = async {
+                    let c = &self.channel;
+                    let seed = c.slots[q.group].lock().await.next_seed;
+                    let fresh = Client::connect(c.seeds[seed], &c.name, &c.ca, &c.cert, &c.key).await?;
+                    let read = Query {
+                        identity: q.identity.clone(),
+                        group: q.group,
+                        term: q.term,
+                        write: None,
+                    };
+                    let pos = fresh.projection(&read, token, trace, deadline).await?;
+                    let write = q.write.as_ref().map(|w| w.previous).zip(expected);
+                    let confirmed = confirms_cursor(write, pos)?;
+                    Ok::<_, anyhow::Error>((confirmed, pos, Arc::new(fresh)))
+                };
+                tokio::select! {
+                    biased;
+                    answer = &mut primary => answer,
+                    checked = probe => match checked {
+                        Ok((true, pos, fresh)) => {
+                            let mut slot = self.channel.slots[q.group].lock().await;
+                            if slot.client.as_ref().is_some_and(|old| Arc::ptr_eq(old, &client)) {
+                                slot.client = Some(fresh);
+                                slot.next_seed = (slot.next_seed + 1) % self.channel.seeds.len();
+                            }
+                            Ok(pos)
+                        }
+                        Err(e) if e.is::<FenceLost>() => Err(e),
+                        // The read may have arrived before the write. Only
+                        // the original RPC can then confirm this transaction.
+                        _ => primary.await,
+                    }
+                }
+            }
         };
-        let result = observe(q.group, stage, client.projection(q, token, trace, deadline)).await;
         if result.is_err() {
             self.invalidate(q.group, &client).await;
         }
@@ -367,7 +438,7 @@ impl ProjectionTarget<Image> for Remote {
                 term,
                 write: None,
             };
-            let previous = self.request(&query, trace, deadline).await?;
+            let previous = self.request(&query, trace, deadline, None).await?;
             let Some(batch) = observe(group, "journal", source.read_prefix(previous)).await? else {
                 return Ok(previous.0);
             };
@@ -386,7 +457,7 @@ impl ProjectionTarget<Image> for Remote {
                 entries,
             });
             source.attempting(expected)?;
-            let receipt = self.request(&query, trace, deadline).await?;
+            let receipt = self.request(&query, trace, deadline, Some(expected)).await?;
             ensure!(receipt == expected, FenceLost("unexpected remote receipt"));
             Ok(index)
         };
