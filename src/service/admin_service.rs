@@ -20,6 +20,8 @@
 //! 负责跨多个 service/repository 的管理操作编排。
 //! Route handler 只做请求解析 + 调用 AdminService + 构建响应。
 
+pub(crate) mod group_join;
+
 use std::sync::Arc;
 use tracing::info;
 
@@ -241,27 +243,23 @@ impl AdminService {
             .or(user.username.as_deref())
             .unwrap_or(&id_fallback);
 
-        // 2. 添加用户到群组
-        self.channel_service
-            .add_member_admin(group_id, user_id)
-            .await?;
-
-        // 3. 查找群组对应的 channel_id（group_id 就是 channel_id）
-        let channel_id = group_id;
-
-        // 4. 发送系统公告
-        let announcement = format!("{}加入了本群", display_name);
-        let metadata = serde_json::json!({
-            "type": "member_joined",
-            "user_id": user_id,
-            "display_name": display_name,
-        });
-
-        let (message_id, _created_at) = self
-            .message_repository
-            .send_system_message_admin(channel_id, &announcement, 10, &metadata)
-            .await
-            .map_err(|e| ServerError::Database(format!("发送入群公告失败: {}", e)))?;
+        let message_id = group_join::commit(
+            &self.message_repository,
+            self.channel_service.moderation.get(),
+            group_id,
+            user_id,
+            display_name,
+        )
+        .await
+        .map_err(|error| {
+            if crate::regional::enabled() {
+                crate::regional::proposal_failure(error)
+            } else {
+                ServerError::Database(format!("提交入群和公告失败: {error}"))
+            }
+        })?
+        .ok_or_else(|| ServerError::Validation("already a group member".into()))?;
+        self.channel_service.cache_admin_join(group_id, user_id).await;
 
         info!(
             "✅ 用户已加入群组: group_id={}, user_id={}, announcement_msg={}",

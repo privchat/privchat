@@ -1460,6 +1460,18 @@ with ExitStack() as stack:
         old = next(i for i in voters if i!=args.leader)
         voters[old].kill()
         voters[old].wait(timeout=10)
+    def verify_join_record():
+        from gate_msg_acceptance import verify_admin_join
+        join_query = verify_admin_join(db, admin, sql)
+        verify_voters()
+        for voter in voters:
+            joins = [data for file in (tmp/f"node-{voter}").rglob("raft.wal")
+                     for _, data in Journal(file).applied_rows()
+                     if wal_fields(data).get(4,b"").startswith(b'{"GroupJoinNotice":')]
+            if len(joins) != 1:
+                raise ValueError("expected one combined join per voter")
+        return join_query
+
     if args.membership_client:
         from gate_msg_acceptance import until
         def verify_snapshot_pressure():
@@ -1754,6 +1766,7 @@ with ExitStack() as stack:
         existing=versions(group)
         assert group_call(group)==group
         group_call(group,404)
+        join_query = verify_join_record()
         # Neither the backup nor any surviving row carries this group's ID.
         # A repair based solely on max(channel_id) would reuse it.
         transient=group_call()
@@ -1815,6 +1828,9 @@ with ExitStack() as stack:
         assert len(after_restart)==len(before_restart)==args.raft_groups
         assert all(a>=b for a,b in zip(after_restart,before_restart))
         check_dissolved()
+        if sql(join_query) != "t":
+            raise ValueError("lost admin join after PostgreSQL restore")
+        print("PASS three voters replayed admin membership and notice from one record", flush=True)
         recovered=durable_state()
         assert recovered==expected_state,[i for i,pair in enumerate(zip(recovered,expected_state)) if pair[0]!=pair[1]]
         check_retired()
@@ -2107,6 +2123,9 @@ with ExitStack() as stack:
     if args.pg_failover or args.restart_all or args.projector_exit or args.cursor_fence:
         from gate_msg_acceptance import until
         verify_refresh=prepare_refresh()
+        join_probe = None
+        if args.restart_all and not args.replace_voter and args.raft_groups == 2 and not media_restart:
+            join_probe = verify_join_record()
         verify_voters()
         if media_restart:
             media_before = verify_media_projection(1)
@@ -2228,6 +2247,8 @@ with ExitStack() as stack:
                     if i>wal.floor:
                         assert hashlib.sha256(wal.entries[i]).digest()==digest
             print("verified recovered WAL prefixes",len(retained),flush=True)
+            if join_probe and sql(join_probe) != "t":
+                raise ValueError("lost admin join on cold restart")
             if not args.replace_voter:
                 for line in sql(cursor_ids).splitlines():
                     slot,_,index,entry_term=map(int,line.split("|"))
@@ -2503,6 +2524,8 @@ with ExitStack() as stack:
         print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
+        from gate_msg_acceptance import verify_admin_join
+        verify_admin_join(db, admin, sql)
         # Compare both heads in one snapshot after real SDK traffic, including
         # the login retry. A duplicate callback must not inflate message_count.
         heads = sql("""WITH latest AS (

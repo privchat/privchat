@@ -55,13 +55,15 @@ class FileEvidence(unittest.TestCase):
             "PASS standalone Logic call effect poll with dedicated role",
             "PASS standalone Logic call sweep with dedicated role",
             "PASS Logic executed four SDK existence checks",
+            "PASS admin join committed notice, PTS and post-join recipients",
             "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
             "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
         ]
         with self.assertRaises(ValueError):
             audit.verify_standalone(rows[:1] + ["PASS standalone Logic call effect poll with dedicated role"] + rows[1:], "phase3-123")
-        for marker in ("PASS system notice retry preserves one committed message and rejects conflicts",
+        for marker in ("PASS admin join committed notice, PTS and post-join recipients",
+                       "PASS system notice retry preserves one committed message and rejects conflicts",
                        "PASS call summary retained ID and PTS across Msg restart",
                        "PASS File owner resumed original session after SIGKILL",
                        "PASS SDK upload excluded expired File owner and pair recovered"):
@@ -76,7 +78,7 @@ class FileEvidence(unittest.TestCase):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
         self.assertTrue(checked["remote_call_sweep"])
-        for index in (8, -3, -5):
+        for index in (8, *range(-13, 0)):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])

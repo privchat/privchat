@@ -163,10 +163,11 @@ def verify_standalone(lines, profile):
             or lines.count("PASS SDK upload excluded expired File owner and pair recovered") != 1
             or lines.count("PASS call summary retained ID and PTS across Msg restart") != 1
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
+            or any(lines.count(marker) != 1 for marker in lines[-13:])
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
-            or lines[-12:] != ["PASS File owner resumed original session after SIGKILL",
+            or lines[-13:] != ["PASS File owner resumed original session after SIGKILL",
                               "PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS SDK upload excluded expired File owner and pair recovered",
@@ -175,6 +176,7 @@ def verify_standalone(lines, profile):
                               "PASS standalone Logic call effect poll with dedicated role",
                               "PASS standalone Logic call sweep with dedicated role",
                               "PASS Logic executed four SDK existence checks",
+                              "PASS admin join committed notice, PTS and post-join recipients",
                               heads[0],
                               "PASS standalone discovery and two File publications",
                               "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):

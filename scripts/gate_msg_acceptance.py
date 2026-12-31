@@ -478,6 +478,38 @@ def admin_reader(db, admin, route):
     return get
 
 
+def verify_admin_join(db, admin, sql):
+    groups = admin_reader(db, admin, "groups")
+    owner, peer, joined = map(int, sql("""SELECT user_id FROM privchat_users
+        WHERE user_type=0 AND user_id>1 ORDER BY user_id LIMIT 3""").splitlines())
+    created = groups("", payload=dict(owner_id=owner, name="join probe", member_ids=[peer]))
+    channel = int(created["group_id"])
+    result = groups(f"/{channel}/members", payload=dict(user_id=joined))
+    message = int(result["announcement_message_id"])
+    if not result["success"] or int(result["user_id"]) != joined or message <= 0:
+        raise ValueError("missing admin join confirmation")
+    query = f"""SELECT count(*)=1 FROM privchat_messages m
+        JOIN privchat_commit_log c ON c.channel_id=m.channel_id AND c.pts=m.pts
+          AND c.server_msg_id=m.message_id
+        JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
+        JOIN privchat_channels h ON h.channel_id=c.channel_id
+        WHERE m.message_id={message} AND m.channel_id={channel} AND m.pts>0
+          AND h.server_latest_message_pts=m.pts AND h.server_latest_message_id=m.message_id
+          AND h.membership_version=o.membership_version AND m.sender_id=1
+          AND m.content::jsonb->>'template'='system.member_joined'
+          AND m.content::jsonb#>>'{{refs,0,target_id}}'='{joined}'
+          AND ARRAY(SELECT user_id FROM privchat_message_dispatch_recipient
+                    WHERE event_id=o.event_id ORDER BY user_id)
+              =ARRAY(SELECT user_id FROM privchat_group_members
+                     WHERE group_id={channel} AND left_at IS NULL ORDER BY user_id)
+          AND EXISTS (SELECT FROM privchat_message_dispatch_recipient
+                      WHERE event_id=o.event_id AND user_id={joined})"""
+    if sql(query) != "t":
+        raise ValueError("admin join announcement failed timeline or recipient audit")
+    print("PASS admin join committed notice, PTS and post-join recipients", flush=True)
+    return query
+
+
 def notice_failure_counts(directory):
     counts = Counter()
     for name in ("msg.log", "raft-1.log", "raft-2.log", "raft-3.log"):

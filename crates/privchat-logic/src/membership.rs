@@ -1047,3 +1047,5 @@ mod moderation_codec {
         Ok(())
     }
 }
+
+pub mod join_notice;

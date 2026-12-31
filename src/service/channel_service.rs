@@ -169,6 +169,15 @@ fn db_role_to_wire(
 }
 
 impl ChannelService {
+    pub(crate) async fn cache_admin_join(&self, group: u64, user: u64) {
+        self.channels.write().await.remove(&group);
+        let mut index = self.user_channels.write().await;
+        let channels = index.entry(user).or_default();
+        if !channels.contains(&group) {
+            channels.push(group);
+        }
+    }
+
     /// 创建新的会话服务
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
         Self {

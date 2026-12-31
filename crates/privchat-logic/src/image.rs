@@ -51,6 +51,7 @@ pub enum Image {
     Rejected,
     RepairDirect(channel::RepairDirect),
     Preference(channel::preference::Change),
+    GroupJoinNotice(Box<membership::join_notice::GroupJoinNotice>),
 }
 pub use privchat_internal::timeline::Event;
 
@@ -63,6 +64,7 @@ impl Image {
             Self::SendDenied { channel, .. } | Self::Mute { channel, .. } => {
                 u64::try_from(*channel)?
             }
+            Self::GroupJoinNotice(j) => u64::try_from(j.membership.channel)?,
             Self::GroupProfile(p) => u64::try_from(p.channel)?,
             Self::Push(p) => u64::try_from(p.user())?,
             Self::Refresh(r) => u64::try_from(r.user())?,
@@ -111,12 +113,16 @@ impl Image {
 
     pub fn position(&self) -> Option<(i64, i64)> {
         match self {
+            Self::GroupJoinNotice(j) => j.notice.position(),
             Self::GroupProfile(p) => p.position(),
             Self::V1(e) => e.position(),
             _ => None,
         }
     }
     pub fn validate(&self) -> Result<()> {
+        if let Self::GroupJoinNotice(j) = self {
+            return j.validate();
+        }
         if let Self::GroupProfile(p) = self {
             return p.validate();
         }
@@ -178,6 +184,11 @@ impl Image {
         match self {
             Self::SendDenied { .. } | Self::Rejected => Ok(()),
             Self::Membership(change) => change.persist(tx).await,
+            Self::GroupJoinNotice(j) => {
+                j.membership.persist(tx).await?;
+                j.check_audience(tx).await?;
+                persist_event(&j.notice, tx).await
+            }
             Self::GroupProfile(p) => p.persist(tx).await,
             Self::Push(p) => p.persist(tx).await,
             Self::Account(a) => a.persist(tx).await,

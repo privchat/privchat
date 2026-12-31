@@ -541,3 +541,6 @@ async fn one_connection_registry_duplicate_rolls_back_only_message_savepoint() {
         .unwrap();
     cleanup(&pool, group).await;
 }
+
+#[path = "admin_join_tests.rs"]
+mod admin_join;
