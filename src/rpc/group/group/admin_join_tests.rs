@@ -1,8 +1,5 @@
 use super::{cleanup, seed, timeline_counts};
-use crate::regional::{
-    membership::{Change, Membership},
-    Image,
-};
+use crate::regional::Image;
 use crate::repository::PgMessageRepository;
 use crate::service::admin_service::group_join;
 use std::sync::Arc;
@@ -24,7 +21,7 @@ async fn setup(group: i64) -> (sqlx::PgPool, PgMessageRepository) {
 async fn admin_join_outbox_failure_and_concurrent_retries() {
     let group = 9_948_100;
     let (pool, repo) = setup(group).await;
-    let send = || group_join::commit(&repo, None, group as u64, (group + 3) as u64, "New member");
+    let send = || group_join::commit(&repo, None, group as u64, (group + 3) as u64);
     sqlx::raw_sql(
         "CREATE FUNCTION join_test_fail() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'join outbox blocked'; END $$;
@@ -74,24 +71,18 @@ async fn admin_join_outbox_failure_and_concurrent_retries() {
 async fn admin_join_wal_round_trip_and_invalid_notice() {
     let group = 9_948_200;
     let (pool, repo) = setup(group).await;
-    let mut tx = pool.begin().await.unwrap();
-    let m = Membership::plan(
-        &mut tx,
-        group,
-        group + 3,
-        Change::Join {
-            role: 2,
-            inviter: None,
-        },
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let (image, id) = group_join::stage(&repo, &mut tx, m, (group + 3) as u64, "Original")
+    let id = crate::infra::next_message_id();
+    let ids = [group, group + 3, id as i64];
+    let reply = privchat_logic::membership::join_notice::plan_reply(repo.pool(), ids)
         .await
         .unwrap();
+    let image = group_join::decode_plan(&reply, ids).unwrap().unwrap();
+    for field in 0..3 {
+        let mut wrong = ids;
+        wrong[field] += 1;
+        assert!(group_join::decode_plan(&reply, wrong).is_err());
+    }
     let bytes = serde_json::to_vec(&image).unwrap();
-    tx.rollback().await.unwrap();
     assert_eq!(timeline_counts(&pool, group).await, (0, 0, 0, 0));
     for bad in 0..4 {
         let mut image: Image = serde_json::from_slice(&bytes).unwrap();

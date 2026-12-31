@@ -33,6 +33,7 @@ pub(super) async fn commit(
 pub(super) enum Command<'a> {
     Sweep(bool, Option<i64>),
     MessageCommit(&'a [u8]),
+    GroupJoin([i64; 3]),
     CallEffect(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
     CallRtc(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
     CallPeer(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
@@ -92,6 +93,14 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::GroupJoin(ids) => {
+            let Some(reply) = crate::membership::join_notice::commit_reply(&mut tx, ids).await? else {
+                // Discard even the provisional zero PTS row on a duplicate.
+                tx.rollback().await?;
+                return Ok(vec![1, 0]);
+            };
+            reply
+        }
         Command::MessageCommit(data) => {
             let (success, reply) = crate::message_commit::wire::serve(&mut tx, data).await?;
             if !success {

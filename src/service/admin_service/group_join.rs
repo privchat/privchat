@@ -1,94 +1,113 @@
 use crate::regional::{self, Image, SubmitImage};
 use crate::repository::PgMessageRepository;
-use crate::service::message_service::MessageService;
-use anyhow::{Context, Result};
-use privchat_logic::membership::{join_notice::GroupJoinNotice, Change, Membership};
-use sqlx::Acquire;
+use anyhow::{ensure, Result};
+use privchat_internal::directory_link::moderation::{Remote, MAX_COMMIT};
+use privchat_logic::membership::join_notice;
 
-fn change() -> Change {
-    Change::Join {
-        role: 2,
-        inviter: None,
+fn check_subject(data: &[u8]) -> Result<()> {
+    match data {
+        [1, 2] => Err(join_notice::SubjectError::Missing.into()),
+        [1, 3] => Err(join_notice::SubjectError::System.into()),
+        _ => Ok(()),
     }
 }
 
-/// The order guard covers planning, preflight, proposal and projection.
+pub(crate) fn decode_plan(data: &[u8], ids: [i64; 3]) -> Result<Option<Image>> {
+    check_subject(data)?;
+    if data == [1, 0] {
+        return Ok(None);
+    }
+    ensure!(
+        data.len() <= MAX_COMMIT && data.starts_with(&[1, 1]),
+        "invalid join plan reply"
+    );
+    let image: Image = serde_json::from_slice(&data[2..])?;
+    join_notice::verify_ids(&image, ids)?;
+    Ok(Some(image))
+}
+
+fn decode_commit(data: &[u8], id: i64) -> Result<bool> {
+    check_subject(data)?;
+    if data == [1, 0] {
+        return Ok(false);
+    }
+    ensure!(
+        data.starts_with(&[1, 1]) && data[2..] == id.to_be_bytes(),
+        "unconfirmed join commit"
+    );
+    Ok(true)
+}
+
+/// Hold order through rollback-only planning, proposal and projection. Never
+/// retry an ambiguous remote commit against an embedded writer.
 pub(crate) async fn commit(
     repo: &PgMessageRepository,
     view: Option<&privchat_internal::directory_agent::View>,
     group: u64,
     user: u64,
-    name: &str,
 ) -> Result<Option<u64>> {
     let _order = regional::order().await?;
-    let pool = repo.pool();
-    let (ch, uid) = (i64::try_from(group)?, i64::try_from(user)?);
-    if regional::enabled() {
-        let Some(m) = regional::membership::preflight(view, pool, ch, uid, change()).await? else {
-            return Ok(None);
+    let id = crate::infra::next_message_id();
+    let ids = [
+        i64::try_from(group)?,
+        i64::try_from(user)?,
+        i64::try_from(id)?,
+    ];
+    let regional = regional::enabled();
+    let remote = if regional {
+        view
+    } else {
+        repo.commit_view.get()
+    }
+    .map(|view| Remote {
+        view,
+        trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+    });
+    if regional {
+        let image = match remote {
+            Some(client) => decode_plan(&client.group_join(ids, true).await?, ids)?,
+            None => join_notice::plan(repo.pool(), ids).await?,
         };
-        let mut tx = pool.begin().await?;
-        let mut preview = tx.begin().await?;
-        let (image, id) = stage(repo, &mut preview, m, user, name).await?;
-        preview.rollback().await?;
-        image.persist(&mut tx).await?;
-        tx.rollback().await?;
+        let Some(image) = image else { return Ok(None) };
         image.submit_projected().await?;
         Ok(Some(id))
     } else {
-        let mut tx = pool.begin().await?;
-        // Match send lock order (PTS then channel). Use a new snapshot for
-        // the membership check after a concurrent first join has committed.
-        sqlx::query(
-            "INSERT INTO privchat_channel_pts(channel_id,current_pts,created_at,updated_at)
-            VALUES ($1,0,now_millis(),now_millis()) ON CONFLICT(channel_id) DO NOTHING",
-        )
-        .bind(ch)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1 FOR UPDATE")
-            .bind(ch)
-            .fetch_one(&mut *tx)
-            .await?;
-        let Some(m) = Membership::plan(&mut tx, ch, uid, change()).await? else {
-            tx.rollback().await?;
-            return Ok(None);
+        let inserted = match remote {
+            Some(client) => decode_commit(&client.group_join(ids, false).await?, ids[2])?,
+            None => join_notice::standalone(repo.pool(), ids).await?,
         };
-        let (_, id) = stage(repo, &mut tx, m, user, name).await?;
-        tx.commit().await?;
-        Ok(Some(id))
+        Ok(inserted.then_some(id))
     }
 }
 
-pub(crate) async fn stage(
-    repo: &PgMessageRepository,
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    membership: Membership,
-    user: u64,
-    name: &str,
-) -> Result<(Image, u64)> {
-    membership.persist(tx).await?;
-    let content = serde_json::json!({"message_type":"system","template":"system.member_joined",
-        "refs":[{"type":"user","target_id":user.to_string(),"text":name}]})
-    .to_string();
-    let event = MessageService::persist_group_system_message_in_transaction(
-        repo,
-        tx,
-        membership.channel as u64,
-        content,
-    )
-    .await?;
-    let Image::V1(notice) = Image::capture(tx, event as i64, None, None).await? else {
-        anyhow::bail!("missing join notice")
-    };
-    let id = notice.commit["server_msg_id"]
-        .as_u64()
-        .context("missing announcement message ID")?;
-    let joined = GroupJoinNotice {
-        membership,
-        notice: *notice,
-    };
-    joined.validate()?;
-    joined.check_audience(tx).await?;
-    Ok((Image::GroupJoinNotice(Box::new(joined)), id))
+#[test]
+fn refusal_and_wrong_id_are_not_confirmations() {
+    for (code, error) in [
+        (2, join_notice::SubjectError::Missing),
+        (3, join_notice::SubjectError::System),
+    ] {
+        let data = [1, code];
+        assert_eq!(
+            decode_commit(&data, 3)
+                .unwrap_err()
+                .downcast_ref::<join_notice::SubjectError>(),
+            Some(&error)
+        );
+        assert_eq!(
+            decode_plan(&data, [1, 2, 3])
+                .err()
+                .unwrap()
+                .downcast_ref::<join_notice::SubjectError>(),
+            Some(&error)
+        );
+    }
+    assert!(!decode_commit(&[1, 0], 3).unwrap());
+    let mut ok = vec![1, 1];
+    ok.extend_from_slice(&3i64.to_be_bytes());
+    assert!(decode_commit(&ok, 3).unwrap());
+    assert!(decode_commit(&ok, 4).is_err());
+    for data in [&[][..], &[0], &[1], &[1, 0, 1], &[1, 1]] {
+        assert!(decode_commit(data, 3).is_err());
+        assert!(decode_plan(data, [1, 2, 3]).is_err());
+    }
 }

@@ -181,8 +181,21 @@ class ProjectionAudit:
                 FOR EACH ROW EXECUTE FUNCTION require_logic_repair();
                 CREATE TABLE fixture_projection_evidence(
                     id bigint PRIMARY KEY, node int, term bigint, boot uuid);
+                CREATE TABLE fixture_join_target(channel_id bigint PRIMARY KEY);
+                CREATE SEQUENCE fixture_join_previews;
+                CREATE TABLE fixture_join_writer(channel_id bigint PRIMARY KEY, writer text);
                 CREATE FUNCTION require_logic_projection() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN
+                    IF EXISTS(SELECT 1 FROM fixture_join_target WHERE channel_id=NEW.channel_id) THEN
+                        -- Sequence advances survive rollback, ordinary evidence rows do not.
+                        IF current_setting('application_name')='logic-planner' THEN
+                            PERFORM nextval('fixture_join_previews');
+                        ELSIF current_setting('application_name')<>'logic-projector' THEN
+                            RAISE EXCEPTION 'unexpected join writer';
+                        END IF;
+                        INSERT INTO fixture_join_writer VALUES (NEW.channel_id,current_setting('application_name'));
+                        RETURN NEW;
+                    END IF;
                     IF current_setting('application_name') <> 'logic-projector' THEN
                         RAISE EXCEPTION 'unexpected embedded commit';
                     END IF;
@@ -1019,7 +1032,19 @@ GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_servi
 GRANT UPDATE(revision) ON privchat_service_directory TO message_writer;
 GRANT UPDATE(ready) ON privchat_service_slots TO message_writer;
 GRANT SELECT(user_id,device_id,session_version,session_state),UPDATE(updated_at) ON privchat_devices TO message_writer;
-GRANT SELECT(user_id,user_type,status),UPDATE(updated_at) ON privchat_users TO message_writer;
+GRANT SELECT(user_id,user_type,status,display_name,username),UPDATE(updated_at) ON privchat_users TO message_writer;
+GRANT UPDATE(membership_version) ON privchat_channels TO message_writer;
+GRANT SELECT,UPDATE(member_count,updated_at,sync_version) ON privchat_groups TO message_writer;
+GRANT INSERT(group_id,user_id,role,joined_at,nickname,left_at,updated_at),
+      UPDATE(role,joined_at,left_at,updated_at) ON privchat_group_members TO message_writer;
+GRANT INSERT(channel_id,user_id,role,joined_at),UPDATE(role,joined_at,left_at)
+      ON privchat_channel_participants TO message_writer;
+GRANT SELECT(channel_id,user_id,left_pts),INSERT(channel_id,user_id,joined_pts)
+      ON privchat_channel_membership_interval TO message_writer;
+GRANT SELECT(user_id,channel_id),INSERT(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
+      ON privchat_user_channels TO message_writer;
+GRANT USAGE ON SEQUENCE privchat_group_sync_version_seq,privchat_group_member_sync_version_seq,
+      privchat_channel_membership_interval_id_seq TO message_writer;
 GRANT SELECT,UPDATE(server_latest_message_pts,server_latest_message_id,last_message_id,last_message_at,message_count,updated_at)
     ON privchat_channels TO message_writer;
 GRANT SELECT ON privchat_group_members,privchat_channel_participants TO message_writer;

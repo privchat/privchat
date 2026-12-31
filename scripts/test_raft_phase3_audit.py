@@ -55,6 +55,7 @@ class FileEvidence(unittest.TestCase):
             "PASS standalone Logic call effect poll with dedicated role",
             "PASS standalone Logic call sweep with dedicated role",
             "PASS Logic executed four SDK existence checks",
+            "PASS Logic admin join rolled back membership and announcement on outbox failure",
             "PASS admin join committed notice, PTS and post-join recipients",
             "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
@@ -78,7 +79,7 @@ class FileEvidence(unittest.TestCase):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
         self.assertTrue(checked["remote_call_sweep"])
-        for index in (8, *range(-13, 0)):
+        for index in (8, *range(-14, 0)):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])

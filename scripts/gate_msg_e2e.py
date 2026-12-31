@@ -679,6 +679,8 @@ with ExitStack() as stack:
                 discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
                 from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS, MESSAGE_COMMIT_GRANTS
                 sql(MESSAGE_COMMIT_GRANTS)
+                # The fixture audits participant and user-channel inserts for group joins too.
+                sql("GRANT INSERT ON direct_changes TO message_writer")
                 logic_env["PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL"] = (
                     role_url("message_writer") + "?application_name=logic-messages")
                 discovery_env["1"]["PRIVCHAT_REMOTE_MESSAGE_COMMIT"] = "1"
@@ -1234,6 +1236,10 @@ with ExitStack() as stack:
         if args.raft: verify_voters()
         if args.remote_projection:
             projection_audit.verify(args.acceptance)
+            if args.acceptance == "crash":
+                from gate_msg_acceptance import verify_admin_join
+                verify_admin_join(db, admin, sql, remote_plan=True)
+                verify_voters()
         if args.acceptance=="migrate":
             from gate_msg_acceptance import until
             routes="SELECT partition_id,owner_group,epoch,previous_group,source_index FROM privchat_raft_routes WHERE epoch>0"
@@ -2525,7 +2531,7 @@ with ExitStack() as stack:
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
         from gate_msg_acceptance import verify_admin_join
-        verify_admin_join(db, admin, sql)
+        verify_admin_join(db, admin, sql, remote_commit=True, pg_log=pg_log)
         # Compare both heads in one snapshot after real SDK traffic, including
         # the login retry. A duplicate callback must not inflate message_count.
         heads = sql("""WITH latest AS (

@@ -68,6 +68,7 @@ pub enum Query<'a> {
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
     MessageCommit(&'a [u8]),
+    GroupJoin([i64; 3], bool),
     CallEffect(&'a [u8], bool),
     CallRtc(&'a [u8], bool),
     CallPeer(&'a [u8], bool),
@@ -182,6 +183,13 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::GroupJoin(ids, plan) => {
+                b.put_u8(if plan { 69 } else { 68 });
+                for id in ids {
+                    ensure!(id > 0, "invalid join ID");
+                    b.put_i64(id);
+                }
             }
             Self::MessageCommit(data) => {
                 ensure!((1..=MAX_COMMIT).contains(&data.len()), "invalid message commit");
@@ -456,6 +464,11 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 68 | 69) {
+            let ids = [r.number()?, r.number()?, r.number()?];
+            ensure!(r.0.is_empty() && ids.iter().all(|id| *id > 0), "invalid join request");
+            return Ok((token, Self::GroupJoin(ids, kind == 69)));
         }
         if kind == 67 {
             ensure!((1..=MAX_COMMIT).contains(&r.0.len()), "invalid message commit");
@@ -970,6 +983,9 @@ impl Remote<'_> {
             None => Query::PairPolicy(a, b, regional, None),
         };
         self.view.moderation_call(request, self.trace).await
+    }
+    pub async fn group_join(&self, ids: [i64; 3], plan: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::GroupJoin(ids, plan), self.trace).await
     }
     pub async fn message_commit(&self, data: &[u8]) -> Result<Bytes> {
         self.view.moderation_call(Query::MessageCommit(data), self.trace).await
@@ -2037,6 +2053,26 @@ fn device_session_binds_owner_device_and_presence() -> Result<()> {
         }
         data.push(0);
         assert!(decode_device_session(&data, 7, device).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn join_commands_have_distinct_fixed_width_frames() -> Result<()> {
+    let token = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    for plan in [false, true] {
+        let data = Query::GroupJoin([3, 4, 5], plan).encode(token)?;
+        assert_eq!(data[data.len()-25], if plan { 69 } else { 68 });
+        assert_eq!(&data[data.len()-8..], &5i64.to_be_bytes());
+        assert!(matches!(Query::decode(&data)?, (_, Query::GroupJoin([3,4,5], mode)) if mode==plan));
+        assert!(Query::decode(&data[..data.len()-1]).is_err());
+        let mut malformed = data.to_vec();
+        malformed.push(0);
+        assert!(Query::decode(&malformed).is_err());
+        malformed.pop();
+        malformed[data.len()-8..].fill(0);
+        assert!(Query::decode(&malformed).is_err());
+        assert!(Query::GroupJoin([-1, 4, 5], plan).encode(token).is_err());
     }
     Ok(())
 }

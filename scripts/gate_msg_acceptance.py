@@ -480,12 +480,47 @@ def admin_reader(db, admin, route):
     return get
 
 
-def verify_admin_join(db, admin, sql):
+def verify_admin_join(db, admin, sql, *, remote_commit=False, remote_plan=False, pg_log=None):
     groups = admin_reader(db, admin, "groups")
     owner, peer, joined = map(int, sql("""SELECT user_id FROM privchat_users
         WHERE user_type=0 AND user_id>1 ORDER BY user_id LIMIT 3""").splitlines())
     created = groups("", payload=dict(owner_id=owner, name="join probe", member_ids=[peer]))
     channel = int(created["group_id"])
+    if remote_plan or remote_commit:
+        groups(f"/{channel}/members", 404, payload=dict(user_id=2**63 - 1))
+        # A DB-defined system user, not a reserved built-in ID.
+        system = int(sql("SELECT min(user_id) FROM privchat_users WHERE user_type=1 AND user_id>=9000000000000000000"))
+        groups(f"/{channel}/members", 403, payload=dict(user_id=system))
+    if remote_plan:
+        sql(f"INSERT INTO fixture_join_target VALUES ({channel})")
+    if remote_commit:
+        # The same dedicated Logic writer must own both the join and its notice.
+        sql(f"""CREATE TRIGGER require_join_writer BEFORE INSERT ON privchat_group_members
+            FOR EACH ROW WHEN (NEW.group_id={channel} AND NEW.user_id={joined})
+            EXECUTE FUNCTION require_message_writer();
+            CREATE TRIGGER require_notice_writer BEFORE INSERT ON privchat_messages
+            FOR EACH ROW WHEN (NEW.channel_id={channel}) EXECUTE FUNCTION require_message_writer()""")
+        state = f"""SELECT g.member_count,c.membership_version,c.message_count,c.server_latest_message_pts,
+            (SELECT current_pts FROM privchat_channel_pts WHERE channel_id=c.channel_id),
+            (SELECT count(*) FROM privchat_group_members WHERE group_id=g.group_id AND user_id={joined}),
+            (SELECT count(*) FROM privchat_messages WHERE channel_id=c.channel_id),
+            (SELECT count(*) FROM privchat_commit_log WHERE channel_id=c.channel_id)
+            FROM privchat_groups g JOIN privchat_channels c ON c.channel_id=g.group_id WHERE g.group_id={channel}"""
+        before = sql(state)
+        assert before and pg_log is not None
+        offset = pg_log.stat().st_size
+        sql("REVOKE INSERT ON privchat_message_dispatch_outbox FROM message_writer")
+        try:
+            groups(f"/{channel}/members", 500, payload=dict(user_id=joined))
+            assert sql(state) == before
+            with pg_log.open("rb") as stream:
+                stream.seek(offset)
+                if not any(b"logic-messages" in line and b"permission denied for table privchat_message_dispatch_outbox" in line
+                           for line in stream):
+                    raise ValueError("join failed without the injected Logic outbox denial")
+        finally:
+            sql("GRANT INSERT ON privchat_message_dispatch_outbox TO message_writer")
+        print("PASS Logic admin join rolled back membership and announcement on outbox failure", flush=True)
     result = groups(f"/{channel}/members", payload=dict(user_id=joined))
     message = int(result["announcement_message_id"])
     if not result["success"] or int(result["user_id"]) != joined or message <= 0:
@@ -508,6 +543,13 @@ def verify_admin_join(db, admin, sql):
                       WHERE event_id=o.event_id AND user_id={joined})"""
     if sql(query) != "t":
         raise ValueError("admin join announcement failed timeline or recipient audit")
+    if remote_plan:
+        evidence = sql(f"""SELECT is_called AND last_value=2 AND
+            (SELECT writer FROM fixture_join_writer WHERE channel_id={channel})='logic-projector'
+            FROM fixture_join_previews""")
+        if evidence != "t":
+            raise ValueError("expected rolled-back planner and independent projection")
+        print("PASS remote join planning rolled back before Logic projection", flush=True)
     print("PASS admin join committed notice, PTS and post-join recipients", flush=True)
     return query
 

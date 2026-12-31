@@ -241,7 +241,17 @@ impl ModerationService {
              AND has_table_privilege('privchat_client_msg_registry','INSERT')
              AND has_table_privilege('privchat_message_dispatch_outbox','INSERT')
              AND has_table_privilege('privchat_message_dispatch_recipient','INSERT')
-             AND has_table_privilege('privchat_channel_pts','UPDATE')",
+             AND has_table_privilege('privchat_channel_pts','UPDATE')
+             AND has_column_privilege('privchat_groups','member_count','UPDATE')
+             AND has_column_privilege('privchat_group_members','joined_at','INSERT')
+             AND has_column_privilege('privchat_group_members','left_at','UPDATE')
+             AND has_column_privilege('privchat_channels','membership_version','UPDATE')
+             AND has_column_privilege('privchat_channel_participants','joined_at','INSERT')
+             AND has_column_privilege('privchat_user_channels','user_id','INSERT')
+             AND has_column_privilege('privchat_channel_membership_interval','joined_pts','INSERT')
+             AND has_sequence_privilege('privchat_group_sync_version_seq','USAGE')
+             AND has_sequence_privilege('privchat_group_member_sync_version_seq','USAGE')
+             AND has_sequence_privilege('privchat_channel_membership_interval_id_seq','USAGE')",
         ).fetch_one(&pool).await?;
         ensure!(ready, "missing message commit privileges");
         self.commits = Some(pool);
@@ -475,7 +485,7 @@ impl ModerationService {
         let (token, q) = Query::decode(wire)?;
         *phase = (
             match &q {
-                Query::MessageCommit(_) => "message_commit",
+                Query::MessageCommit(_) | Query::GroupJoin(..) => "message_commit",
                 Query::Position(..) => "position",
                 Query::Delivery(_) => "delivery",
                 Query::Notices(_) => "notice",
@@ -560,6 +570,18 @@ impl ModerationService {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
                 crate::channel::detail::serve(pool, request).await?
+            }
+            Query::GroupJoin(ids, true) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                crate::membership::join_notice::subject_reply(
+                    crate::membership::join_notice::plan_reply(pool, ids).await
+                )?
+            }
+            Query::GroupJoin(ids, false) => {
+                let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
+                crate::membership::join_notice::subject_reply(
+                    login_writer::commit_command(pool, d, who, token, login_writer::Command::GroupJoin(ids)).await
+                )?
             }
             Query::MessageCommit(data) => {
                 let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
@@ -993,7 +1015,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

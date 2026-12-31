@@ -163,11 +163,11 @@ def verify_standalone(lines, profile):
             or lines.count("PASS SDK upload excluded expired File owner and pair recovered") != 1
             or lines.count("PASS call summary retained ID and PTS across Msg restart") != 1
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
-            or any(lines.count(marker) != 1 for marker in lines[-13:])
+            or any(lines.count(marker) != 1 for marker in lines[-14:])
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
-            or lines[-13:] != ["PASS File owner resumed original session after SIGKILL",
+            or lines[-14:] != ["PASS File owner resumed original session after SIGKILL",
                               "PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
                               "PASS SDK upload excluded expired File owner and pair recovered",
@@ -176,6 +176,7 @@ def verify_standalone(lines, profile):
                               "PASS standalone Logic call effect poll with dedicated role",
                               "PASS standalone Logic call sweep with dedicated role",
                               "PASS Logic executed four SDK existence checks",
+                              "PASS Logic admin join rolled back membership and announcement on outbox failure",
                               "PASS admin join committed notice, PTS and post-join recipients",
                               heads[0],
                               "PASS standalone discovery and two File publications",
@@ -197,7 +198,8 @@ def check_preflight(root):
         "migrate": ["['Msg ingress refreshed partition="],
         "remote-projection": ["quorum applied, PostgreSQL projection pending",
                               "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled ",
-                              "remote projection verified "],
+                              "remote projection verified ",
+                              "PASS remote join planning rolled back before Logic projection"],
         "pool": ["routed ingress classified writes on followers", "pre-cut SDK differences verified before projection 16",
                  "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
     }

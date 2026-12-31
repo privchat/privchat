@@ -222,36 +222,20 @@ impl AdminService {
             return Err(Self::system_user_not_group_invitable(user_id));
         }
 
-        // 1. 查找用户（获取用户名用于公告）
-        let user = self
-            .user_repository
-            .find_by_id(user_id)
-            .await
-            .map_err(|e| ServerError::Database(format!("查询用户失败: {}", e)))?
-            .ok_or_else(|| ServerError::NotFound(format!("用户 {} 不存在", user_id)))?;
-
-        if user.user_type == crate::rpc::helpers::USER_TYPE_SYSTEM {
-            return Err(Self::system_user_not_group_invitable(user_id));
-        }
-
-        // 群公告里需要一个可读名字；display_name → username → "用户{uid}"。
-        // 这里只用于**公告文案**（不是 wire username 字段），所以保留兜底是 OK 的。
-        let id_fallback = format!("用户{}", user.id);
-        let display_name: &str = user
-            .display_name
-            .as_deref()
-            .or(user.username.as_deref())
-            .unwrap_or(&id_fallback);
-
         let message_id = group_join::commit(
             &self.message_repository,
             self.channel_service.moderation.get(),
             group_id,
             user_id,
-            display_name,
         )
         .await
         .map_err(|error| {
+            use privchat_logic::membership::join_notice::SubjectError;
+            match error.downcast_ref::<SubjectError>() {
+                Some(SubjectError::Missing) => return ServerError::NotFound(format!("用户 {} 不存在",user_id)),
+                Some(SubjectError::System) => return Self::system_user_not_group_invitable(user_id),
+                None => {}
+            }
             if crate::regional::enabled() {
                 crate::regional::proposal_failure(error)
             } else {
