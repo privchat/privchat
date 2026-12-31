@@ -153,6 +153,7 @@ pub async fn verify_application_pools(
             ("planner", service.planner.as_ref()),
             ("call sweep", service.sweep.as_ref()),
             ("call mutations", service.mutations.as_ref().map(|(pool, _)| pool)),
+            ("message commits", service.commits.as_ref()),
             ("call effects", service.effects.as_ref()),
             ("RTC settings", service.rtc.as_ref()),
             ("call peer", service.peer.as_ref()),
@@ -186,6 +187,7 @@ pub struct ModerationService {
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
     sweep: Option<sqlx::PgPool>,
+    commits: Option<sqlx::PgPool>,
     effects: Option<sqlx::PgPool>,
     rtc: Option<sqlx::PgPool>,
     peer: Option<sqlx::PgPool>,
@@ -213,6 +215,7 @@ impl ModerationService {
         Ok(Self {
             call_provider: None,
             sweep: None,
+            commits: None,
             effects: None,
             rtc: None,
             peer: None,
@@ -228,6 +231,21 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub async fn with_message_commits(mut self, url: &str) -> Result<Self> {
+        ensure!(self.channels.is_some(), "message commits require standalone channels");
+        let pool = primary::connect(url, primary::Access::Write, 8).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege('privchat_messages','INSERT')
+             AND has_table_privilege('privchat_commit_log','INSERT')
+             AND has_table_privilege('privchat_client_msg_registry','INSERT')
+             AND has_table_privilege('privchat_message_dispatch_outbox','INSERT')
+             AND has_table_privilege('privchat_message_dispatch_recipient','INSERT')
+             AND has_table_privilege('privchat_channel_pts','UPDATE')",
+        ).fetch_one(&pool).await?;
+        ensure!(ready, "missing message commit privileges");
+        self.commits = Some(pool);
+        Ok(self)
     }
     pub async fn with_call_effects(mut self, url: &str) -> Result<Self> {
         ensure!(self.mutations.is_some(), "call effects require call mutation configuration");
@@ -457,6 +475,7 @@ impl ModerationService {
         let (token, q) = Query::decode(wire)?;
         *phase = (
             match &q {
+                Query::MessageCommit(_) => "message_commit",
                 Query::Position(..) => "position",
                 Query::Delivery(_) => "delivery",
                 Query::Notices(_) => "notice",
@@ -541,6 +560,11 @@ impl ModerationService {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
                 crate::channel::detail::serve(pool, request).await?
+            }
+            Query::MessageCommit(data) => {
+                let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::MessageCommit(data)).await?
             }
             Query::OpenDirect(left, right, source, source_id) => {
                 let pool = self.channels.as_ref()
@@ -969,7 +993,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {
@@ -1213,6 +1237,8 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
+                } else if moderation.as_ref().is_some_and(|m| m.commits.is_some()) {
+                    privchat_internal::directory_link::moderation::MAX_COMMIT + 73
                 } else if moderation.as_ref().is_some_and(|m| m.peer.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_PEER + 73
                 } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some() || m.mutations.is_some()) {

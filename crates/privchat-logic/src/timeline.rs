@@ -49,7 +49,7 @@ pub const PROJECT_CHANNEL_MESSAGE_HEAD_SQL: &str = project_head!();
 
 /// The standalone writer can refresh an existing cache entry directly from
 /// the guarded UPDATE. Raft followers only need the write.
-#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+#[derive(Debug, Clone, Copy, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
 pub struct CommittedHead {
     pub last_message_id: i64,
     pub last_message_at: i64,

@@ -80,6 +80,8 @@ async fn main() -> Result<()> {
     let dir = Directory::connect(&std::env::var("DATABASE_URL")?, cfg.cluster).await?;
     dir.version().await?;
     let channels = std::env::var_os("PRIVCHAT_CHANNEL_DATABASE_URL");
+    let commits = std::env::var_os("PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL");
+    ensure!(commits.is_none() || channels.is_some(), "message commits require standalone channels");
     ensure!(channels.is_none() || args[0] == "--reads", "standalone channels require --reads");
     let admin_reads = std::env::var_os("PRIVCHAT_ADMIN_READ_DATABASE_URL");
     ensure!(admin_reads.is_none() || args[0] == "--reads", "administrative reads require --reads");
@@ -113,6 +115,9 @@ async fn main() -> Result<()> {
         }
         if channels.is_some() {
             service = service.with_channels(&std::env::var("PRIVCHAT_CHANNEL_DATABASE_URL")?).await?;
+        }
+        if commits.is_some() {
+            service = service.with_message_commits(&std::env::var("PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL")?).await?;
         }
         if admin_reads.is_some() {
             service = service.with_admin_reads(&std::env::var("PRIVCHAT_ADMIN_READ_DATABASE_URL")?).await?;

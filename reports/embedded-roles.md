@@ -4216,3 +4216,11 @@ and legacy writes remain in the root repository.
 认证后的 `sync/submit` 和传统发送路径都从服务端会话取得设备版本。单 Msg 在 PostgreSQL 消息事务内以 `FOR SHARE` 锁定发送者的设备行，核对有效状态、版本和登记设备，持锁到事务结束。幂等快路径也检查会话。登记冲突回滚保存点失败时直接返回错误，跨频道或频道类型不匹配的登记不能复用。内部无设备调用及系统、助手发送保留各自的授权路径。消息事务仍由 Msg 内嵌的 Logic 库执行。
 
 本机隔离 PostgreSQL 与 Redis 下 74 项常规测试通过，另行执行设备策略和缺失撤回缓存恢复两项，均通过。原子写入测试覆盖失效版本、错误设备、停用后重试、相同登记重放和频道类型冲突。新编译的 Debug 单体和 Msg 配合已有 Release Gate、Logic、File 和 SDK，在单体和双 Gate、单 Msg、单 Logic、双 File 下各通过 10 个 SDK 阶段。这轮没有覆盖跨主机环境或持续负载下的会话撤销竞争。
+
+### 独立 Logic 消息写入（单 Msg 灰度）
+
+在已注册的单 Msg 上配置 `PRIVCHAT_REMOTE_CHANNELS=1` 后，可显式启用 `PRIVCHAT_REMOTE_MESSAGE_COMMIT=1`。独立 Logic 以 `--reads` 启动，在已有频道写入配置之外为消息事务提供 `PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL`，必须指向同一个应用数据库。该开关默认关闭，禁止对 Raft 集群启用。
+
+Msg 使用 msgtrans 命令 67，traceId 由 metadata 传输。请求与回复各限 1 MiB，标准事件采用 FlatBuffers。Logic 在原有写入租约保护下执行设备或发送者检查、消息与 PTS、附件、幂等登记、投递快照和 outbox 事务，提交前再次核实写者与租约。超时或丢回复时结果未知，禁止自动切回本地写库。调用方重试必须保留原有幂等键。外层事务中的群操作、其他业务读写和 Raft 提案路径仍保留原有实现。
+
+初次提交已通过编解码测试。独立数据库角色、实际请求、故障恢复和长稳验收仍待核实。

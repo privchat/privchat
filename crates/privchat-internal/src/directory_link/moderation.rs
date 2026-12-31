@@ -2,6 +2,7 @@
 use super::*;
 use crate::moderation::{Action, Audience, Moderation, Predecessor, Target};
 pub const HEADER: &[u8] = b"PC/logic/moderation/1";
+pub const MAX_COMMIT: usize = 1024 * 1024;
 pub const MAX_CHANGE: usize = 64 * 1024;
 // Full-size SDP plus subject, command, device and correlation fields.
 pub const MAX_PEER: usize = MAX_CHANGE + 1024;
@@ -64,6 +65,7 @@ pub enum Query<'a> {
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
+    MessageCommit(&'a [u8]),
     CallEffect(&'a [u8], bool),
     CallRtc(&'a [u8], bool),
     CallPeer(&'a [u8], bool),
@@ -178,6 +180,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::MessageCommit(data) => {
+                ensure!((1..=MAX_COMMIT).contains(&data.len()), "invalid message commit");
+                b.put_u8(67);
+                b.put_slice(data);
             }
             Self::CallEffect(data, regional) => {
                 ensure!((1..=256).contains(&data.len()), "invalid call effect");
@@ -447,6 +454,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if kind == 67 {
+            ensure!((1..=MAX_COMMIT).contains(&r.0.len()), "invalid message commit");
+            return Ok((token, Self::MessageCommit(r.0)));
         }
         if matches!(kind, 65 | 66) {
             ensure!((1..=256).contains(&r.0.len()), "invalid call effect");
@@ -957,6 +968,9 @@ impl Remote<'_> {
             None => Query::PairPolicy(a, b, regional, None),
         };
         self.view.moderation_call(request, self.trace).await
+    }
+    pub async fn message_commit(&self, data: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::MessageCommit(data), self.trace).await
     }
     pub async fn call_effect(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::CallEffect(data, regional), self.trace).await

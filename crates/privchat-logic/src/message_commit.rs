@@ -55,7 +55,7 @@ pub struct AtomicMessageCommitRequest {
     pub sender_username: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ClientRegistryClaim {
     pub device_id: String,
     pub decision: String,
@@ -334,7 +334,7 @@ pub async fn find_message_by_client_registry(
     Ok(row.map(message_from_row))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum SenderGuard {
     Device(uuid::Uuid, i64),
     System,
@@ -388,6 +388,21 @@ pub async fn standalone(
         .begin()
         .await
         .map_err(|e| CommitError::Database(format!("Failed to begin message tx: {e}")))?;
+    let result = guarded_commit(&mut tx, request, guard).await?;
+    tx.commit()
+        .await
+        .map_err(|e| CommitError::Database(format!("Failed to commit message tx: {e}")))?;
+    Ok(result)
+}
+
+#[cfg(feature = "directory-link")]
+pub mod wire;
+
+async fn guarded_commit(
+    tx: &mut Transaction<'_, Postgres>,
+    request: AtomicMessageCommitRequest,
+    guard: Option<SenderGuard>,
+) -> Result<AtomicMessageCommitResult, CommitError> {
     if let Some(guard) = guard {
         if let (SenderGuard::Device(device, _), Some(claim)) =
             (guard, &request.client_registry_claim)
@@ -399,17 +414,13 @@ pub async fn standalone(
         // FOR SHARE lasts through commit, including duplicate resolution inside the savepoint.
         guard
             .lock(
-                &mut tx,
+                tx,
                 request.message.sender_id,
                 request.message.channel_id,
             )
             .await?;
     }
-    let result = create_message_in_transaction(&mut tx, request).await?;
-    tx.commit()
-        .await
-        .map_err(|e| CommitError::Database(format!("Failed to commit message tx: {e}")))?;
-    Ok(result)
+    create_message_in_transaction(tx, request).await
 }
 
 /// Writes the canonical message and dispatch snapshot under the caller's transaction.

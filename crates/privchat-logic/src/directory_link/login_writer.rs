@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     Sweep(bool, Option<i64>),
+    MessageCommit(&'a [u8]),
     CallEffect(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
     CallRtc(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
     CallPeer(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
@@ -91,6 +92,14 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::MessageCommit(data) => {
+            let (success, reply) = crate::message_commit::wire::serve(&mut tx, data).await?;
+            if !success {
+                tx.rollback().await?;
+                return Ok(reply);
+            }
+            reply
+        }
         Command::CallEffect(data, mode, config) => {
             crate::call_store::effects::serve(&mut tx, data, mode, config, token.boot).await?
         }

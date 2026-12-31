@@ -351,6 +351,18 @@ impl ChatServer {
     }
 
     #[cfg(feature = "projection-link")]
+    pub fn with_standalone_message_writer(
+        self,
+        view: Option<privchat_internal::directory_agent::View>,
+    ) -> anyhow::Result<Self> {
+        if let Some(view) = view {
+            anyhow::ensure!(!crate::regional::enabled() && view.remote_moderation(), "invalid message writer");
+            anyhow::ensure!(self.message_repository.commit_view.set(view).is_ok(), "duplicate message writer");
+        }
+        Ok(self)
+    }
+
+    #[cfg(feature = "projection-link")]
     pub async fn with_standalone_channels(
         self,
         channels: Option<(privchat_internal::directory_agent::View, String, String)>,

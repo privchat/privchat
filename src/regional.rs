@@ -441,7 +441,7 @@ impl PgMessageRepository {
                 DeviceCommit::Replay(_) => Err(failure("unexpected admin device receipt")),
             };
         }
-        Ok(privchat_logic::message_commit::standalone(self.pool(), r, Some(guard)).await?)
+        self.standalone_commit(r, Some(guard)).await
     }
 
     async fn propose_checked(

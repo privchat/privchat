@@ -101,6 +101,13 @@ async fn main() -> Result<()> {
             _ => anyhow::bail!("{key} must be 0 or 1"),
         }
     }
+    let remote_commits = match std::env::var("PRIVCHAT_REMOTE_MESSAGE_COMMIT") {
+        Ok(v) if v == "1" => true,
+        Ok(v) if v == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("PRIVCHAT_REMOTE_MESSAGE_COMMIT must be 0 or 1"),
+    };
+    ensure!(!remote_commits || channels, "remote message commits require registered standalone channels");
     let mut channel_view = None;
     let mut admin_view = None;
     let mut history_view = None;
@@ -174,6 +181,9 @@ async fn main() -> Result<()> {
         ChatServer::new(cfg)
             .await?
             .with_standalone_login(history_view, writer).await?
+            .with_standalone_message_writer(if remote_commits {
+                Some(channel_view.as_ref().ok_or_else(|| anyhow::anyhow!("missing message writer"))?.0.clone())
+            } else { None })?
             .with_standalone_channels(channel_view).await?
             .with_standalone_admin_reads(admin_view)?
             .with_msg_directory(directory)

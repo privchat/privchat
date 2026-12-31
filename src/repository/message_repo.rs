@@ -94,6 +94,7 @@ pub trait MessageRepository: Send + Sync {
 /// 消息仓库 (PostgreSQL 实现)
 #[derive(Clone)]
 pub struct PgMessageRepository {
+    pub(crate) commit_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) receipt_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pool: Arc<PgPool>,
     pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
@@ -133,7 +134,7 @@ use privchat_logic::timeline::PROJECT_CHANNEL_MESSAGE_HEAD_SQL;
 impl PgMessageRepository {
     /// 创建新的消息仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool, receipt_view: Default::default(), waiting: Default::default() }
+        Self { pool, commit_view: Default::default(), receipt_view: Default::default(), waiting: Default::default() }
     }
 
     /// 获取数据库连接池（用于管理 API）
@@ -224,8 +225,24 @@ impl PgMessageRepository {
             }
             None => None,
         };
-        let result = message_commit::standalone(&self.pool, request, guard).await?;
+        let result = self.standalone_commit(request, guard).await?;
         Ok(DeviceCommit::Full(result))
+    }
+
+    pub(crate) async fn standalone_commit(
+        &self,
+        request: AtomicMessageCommitRequest,
+        guard: Option<message_commit::SenderGuard>,
+    ) -> Result<AtomicMessageCommitResult, DatabaseError> {
+        if let Some(view) = self.commit_view.get() {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            // A transport failure can follow COMMIT. Never reissue locally.
+            return Ok(message_commit::wire::commit(remote, request, guard).await?);
+        }
+        Ok(message_commit::standalone(&self.pool, request, guard).await?)
     }
 
     /// Logic owns the full write set. The caller retains the outer transaction
