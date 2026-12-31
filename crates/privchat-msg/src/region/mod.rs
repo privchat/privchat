@@ -820,7 +820,7 @@ impl Client {
             indexes.len() == self.persisted.len(),
             "incomplete read vector"
         );
-        let positions = self.persisted.iter().cloned().zip(indexes).enumerate().map(
+        let positions = self.persisted.iter().cloned().zip(indexes.iter().copied()).enumerate().map(
             |(group, (mut pos, idx))| {
                 self.waits[group].projection.measure(async move {
                     pos.wait_for(|n| *n >= idx).await?;
@@ -828,12 +828,19 @@ impl Client {
                 })
             },
         );
-        timeout(
+        let result = timeout(
             Duration::from_secs(6),
             futures::future::try_join_all(positions),
         )
-        .await
-        .context("read barrier timed out")??;
+        .await;
+        if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
+            for (group, (pos, target)) in self.persisted.iter().zip(&indexes).enumerate() {
+                if *pos.borrow() < *target {
+                    eprintln!("msg_projection_timeout {group}");
+                }
+            }
+        }
+        result.context("read barrier timed out")??;
         Ok(())
     }
 }

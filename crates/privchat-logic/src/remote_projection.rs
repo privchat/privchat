@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use privchat_internal::{
     directory_agent::{private_key, Settings, View},
     directory_link::{
-        projection::{Query, RecoveredRoutes, Recovery, Write},
+        projection::{Query, RecoveredRoutes, Recovery, Write, MAX_GROUPS},
         Client,
     },
     ports::{FenceLost, ProjectionSource, ProjectionTarget},
@@ -210,6 +210,12 @@ impl Service {
     }
 }
 
+#[derive(Default)]
+struct Connection {
+    next_seed: usize,
+    client: Option<Arc<Client>>,
+}
+
 struct Channel {
     cluster: String,
     node: String,
@@ -218,7 +224,9 @@ struct Channel {
     ca: String,
     cert: String,
     key: String,
-    slot: tokio::sync::Mutex<(usize, Option<Arc<Client>>)>,
+    // Connect lazily. A stalled TLS handshake or saturated msgtrans socket
+    // must not hold up another group's cursor check. Bootstrap uses group 0.
+    slots: [tokio::sync::Mutex<Connection>; MAX_GROUPS],
 }
 #[derive(Clone)]
 pub struct Remote {
@@ -244,29 +252,43 @@ impl Remote {
                 ca: std::fs::read_to_string(&settings.ca)?,
                 cert: std::fs::read_to_string(&settings.certificate)?,
                 key: private_key(&settings.key)?,
-                slot: tokio::sync::Mutex::new((0, None)),
+                slots: Default::default(),
             }),
         })
     }
-    async fn client(&self) -> Result<Arc<Client>> {
+    // Called after fencing, before workers start. If bootstrap failed over
+    // to a backup, other groups must not all probe the dead primary first.
+    async fn seed_workers(&self, groups: usize) {
+        let c = &self.channel;
+        let next = c.slots[0].lock().await.next_seed;
+        let selected = if next == 0 { c.seeds.len() - 1 } else { next - 1 };
+        for slot in c.slots.iter().take(groups).skip(1) {
+            let mut state = slot.lock().await;
+            if state.client.is_none() {
+                state.next_seed = selected;
+            }
+        }
+    }
+
+    async fn client(&self, group: usize) -> Result<Arc<Client>> {
         let c = &self.channel;
         let client = {
-            let mut slot = c.slot.lock().await;
-            if slot.1.is_none() {
-                let addr = c.seeds[slot.0];
-                slot.0 = (slot.0 + 1) % c.seeds.len();
-                slot.1 = Some(Arc::new(
+            let mut slot = c.slots[group].lock().await;
+            if slot.client.is_none() {
+                let addr = c.seeds[slot.next_seed];
+                slot.next_seed = (slot.next_seed + 1) % c.seeds.len();
+                slot.client = Some(Arc::new(
                     Client::connect(addr, &c.name, &c.ca, &c.cert, &c.key).await?,
                 ));
             }
-            slot.1.clone().context("missing projection connection")?
+            slot.client.clone().context("missing projection connection")?
         };
         Ok(client)
     }
-    async fn invalidate(&self, client: &Arc<Client>) {
-        let mut slot = self.channel.slot.lock().await;
-        if slot.1.as_ref().is_some_and(|old| Arc::ptr_eq(old, client)) {
-            slot.1 = None;
+    async fn invalidate(&self, group: usize, client: &Arc<Client>) {
+        let mut slot = self.channel.slots[group].lock().await;
+        if slot.client.as_ref().is_some_and(|old| Arc::ptr_eq(old, client)) {
+            slot.client = None;
         }
     }
     pub async fn recover(&self, term: u64, positions: Vec<u64>) -> Result<RecoveredRoutes> {
@@ -278,10 +300,10 @@ impl Remote {
         let budget = Duration::from_secs(60);
         let attempt = || async {
             let token = self.view.projection_grant()?;
-            let client = self.client().await?;
+            let client = self.client(0).await?;
             let result = client.recover_projection(&q, token, trace, budget).await;
             if result.is_err() {
-                self.invalidate(&client).await;
+                self.invalidate(0, &client).await;
             }
             ensure!(
                 self.view.projection_grant()? == token,
@@ -309,7 +331,7 @@ impl Remote {
     }
     async fn request(&self, q: &Query, trace: Uuid, deadline: Duration) -> Result<(u64, i64)> {
         let token = self.view.projection_grant()?;
-        let client = observe(q.group, "connect", self.client()).await?;
+        let client = observe(q.group, "connect", self.client(q.group)).await?;
         let stage = if q.write.is_some() {
             "write_rpc"
         } else {
@@ -317,7 +339,7 @@ impl Remote {
         };
         let result = observe(q.group, stage, client.projection(q, token, trace, deadline)).await;
         if result.is_err() {
-            self.invalidate(&client).await;
+            self.invalidate(q.group, &client).await;
         }
         ensure!(
             self.view.projection_grant()? == token,
@@ -336,6 +358,7 @@ impl ProjectionTarget<Image> for Remote {
         deadline: Duration,
         source: &mut S,
     ) -> Result<u64> {
+        let connection = self.channel.slots.get(group).context("invalid projection group")?;
         let work = async {
             let trace = Uuid::new_v4();
             let mut query = Query {
@@ -370,8 +393,8 @@ impl ProjectionTarget<Image> for Remote {
         match tokio::time::timeout(deadline, work).await {
             Ok(result) => result,
             Err(_) => {
-                if let Ok(mut slot) = self.channel.slot.try_lock() {
-                    slot.1 = None;
+                if let Ok(mut slot) = connection.try_lock() {
+                    slot.client = None;
                 }
                 anyhow::bail!("projection deadline exceeded, rechecking durable cursor")
             }

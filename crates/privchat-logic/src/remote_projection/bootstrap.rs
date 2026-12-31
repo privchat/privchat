@@ -182,12 +182,12 @@ impl Remote {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                let result = match self.client().await {
+                let result = match self.client(0).await {
                     Err(e) => Err(e),
                     Ok(c) => {
                         let result = c.bootstrap(q, token, trace).await;
                         if result.is_err() {
-                            self.invalidate(&c).await;
+                            self.invalidate(0, &c).await;
                         }
                         result
                     }
@@ -277,6 +277,7 @@ impl ProjectionBootstrap for RemoteStartup {
     async fn finish(self) -> Result<Remote> {
         ensure!(self.q.proofs.len() == self.q.groups, "incomplete bootstrap");
         self.remote.handshake(&self.q, self.trace).await?;
+        self.remote.seed_workers(self.q.groups).await;
         Ok(self.remote)
     }
 }

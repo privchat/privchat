@@ -18,7 +18,7 @@ pub struct Request {
 impl Request {
     fn validate(&self) -> Result<()> {
         ensure!(
-            self.term > 0 && self.groups.is_power_of_two() && self.groups <= 16,
+            self.term > 0 && self.groups.is_power_of_two() && self.groups <= super::projection::MAX_GROUPS,
             "invalid bootstrap layout"
         );
         ensure!(

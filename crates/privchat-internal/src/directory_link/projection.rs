@@ -3,6 +3,7 @@
 use super::*;
 use crate::ports::{FenceLost, RouteWrite};
 pub const HEADER: &[u8] = b"PC/logic/projection/1";
+pub const MAX_GROUPS: usize = 16;
 pub const MAX: usize = 5 * 1024 * 1024;
 
 pub struct Write {
@@ -19,7 +20,7 @@ pub struct Query {
 impl Query {
     pub fn encode(&self, token: Token) -> Result<Bytes> {
         ensure!(
-            (1..=16384).contains(&self.identity.len()) && self.group < 16 && self.term > 0,
+            (1..=16384).contains(&self.identity.len()) && self.group < MAX_GROUPS && self.term > 0,
             "invalid writer"
         );
         let mut b = BytesMut::new();
@@ -78,7 +79,7 @@ impl Query {
         let term = r.number()?;
         let count = r.byte()? as usize;
         ensure!(
-            group < 16 && term > 0 && count <= 32,
+            group < MAX_GROUPS && term > 0 && count <= 32,
             "invalid projection header"
         );
         let write = if count == 0 {
@@ -222,7 +223,7 @@ impl Recovery {
         ensure!(
             self.term > 0
                 && self.positions.len().is_power_of_two()
-                && self.positions.len() <= 16
+                && self.positions.len() <= MAX_GROUPS
                 && self.positions.iter().all(|n| *n <= i64::MAX as u64),
             "invalid recovery prefix"
         );
@@ -245,7 +246,7 @@ impl Recovery {
         let term = r.number()?;
         let count = r.byte()? as usize;
         ensure!(
-            count <= 16 && r.0.len() == count * 8,
+            count <= MAX_GROUPS && r.0.len() == count * 8,
             "invalid recovery length"
         );
         let mut positions = Vec::with_capacity(count);

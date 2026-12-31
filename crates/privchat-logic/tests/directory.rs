@@ -271,14 +271,14 @@ async fn mtls_principals_register_and_discover_over_msgtrans() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and real lease expiry"]
 async fn failover_and_expiry() -> Result<()> {
-    exercise_agents(false).await
+    Box::pin(exercise_agents(false)).await
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL with application migrations"]
 async fn remote_moderation_checks_claim_role_and_lease() -> Result<()> {
-    exercise_agents(true).await
+    Box::pin(exercise_agents(true)).await
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
@@ -479,6 +479,41 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             assert_eq!(until, Some(123));
             sqlx::query("UPDATE privchat_group_members SET mute_until=NULL WHERE group_id=$1 AND user_id=$2").bind(g).bind(member).execute(&pool).await?;
             source.0 = false;
+            // Stall group 1 in TLS. Group 0 must connect and read the real
+            // cursor before that deadline, then reuse its socket afterwards.
+            Box::pin(async {
+                let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let isolated = Projector::new(lease.clone(), &settings("msg"), vec![relay.local_addr()?])?;
+                let mut stalled = Source(false, g, member);
+                let mut blocked = Box::pin(isolated.project("b".into(), 1, 7, timeout, &mut stalled));
+                let (_silent, _) = tokio::select! {
+                    accepted = relay.accept() => accepted?,
+                    result = &mut blocked => anyhow::bail!("expected stalled handshake: {result:?}"),
+                };
+                let exercise = async {
+                    let (mut incoming, _) = relay.accept().await?;
+                    let mut upstream = tokio::net::TcpStream::connect(addr).await?;
+                    tokio::io::copy_bidirectional(&mut incoming, &mut upstream).await
+                };
+                let checks = Box::pin(async {
+                    let first = isolated.project("a".into(), 0, 7, timeout, &mut source);
+                    tokio::select! {
+                        biased;
+                        result = &mut blocked => anyhow::bail!("healthy group blocked: {result:?}"),
+                        cursor = first => assert_eq!(cursor?, 1),
+                    }
+                    assert!(blocked.await.is_err());
+                    // No second accept: an unrelated invalidation would time out.
+                    assert_eq!(isolated.project("a".into(), 0, 7, timeout, &mut source).await?, 1);
+                    assert!(!source.0);
+                    assert!(isolated.project("a".into(), 16, 7, timeout, &mut source).await.is_err());
+                    Ok::<_, anyhow::Error>(())
+                });
+                tokio::select! {
+                    result = exercise => anyhow::bail!("projection relay closed: {result:?}"),
+                    result = checks => result,
+                }
+            }).await?;
             // A failed first seed must rotate without retrying the write.
             let closed = bind()?.local_addr()?;
             let rotating = Projector::new(lease.clone(), &settings("msg"), vec![closed, addr])?;

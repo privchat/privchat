@@ -3337,3 +3337,38 @@ dispatch and SDK traffic. Both heads and counts agreed with the ordered
 message rows. The routed two-group crash run replaced Logic and
 PostgreSQL, recovered in 22.564 seconds and matched voter prefixes
 through [52, 17]. These runs do not establish sustained capacity.
+
+## Independent projection connections per Raft group
+
+A prior two-group soak at `6e41048` stopped during batch 73 with a
+six-second head read failure. The last sample showed 16 unprojected
+entries in group 1, five active projection waits and a maximum projection
+wait of 6013.408 ms. The maximum ReadIndex wait was 424.252 ms in that
+group. The log showed a pending group 1 write and group 0 cursor RPC.
+This does not establish whether the original stall started in transport,
+Logic or PostgreSQL.
+
+Each projection group now connects lazily to Logic over its own mTLS
+msgtrans connection. Bootstrap and recovery use slot zero. Other groups
+start with the seed selected by bootstrap, then rotate independently.
+Allow up to one projection connection per configured group on the active
+coordinator, at most 16. The connection lock, error invalidation and
+deadline cleanup are scoped to that group. A timeout still requires a
+fresh durable cursor check before resuming writes. Cross-group visibility
+requirements and the six-second read deadline are unchanged.
+
+The directory integration test holds a group 1 TLS handshake open while
+group 0 reads a real cursor through a relay. After group 1 times out,
+group 0 must return the same cursor without a new connection. All four
+directory tests passed with the default thread stack. With
+`PRIVCHAT_LOOKUP_FAILURES` enabled, the acceptance report separates
+groups still behind the requested projection at timeout from groups
+missing quorum confirmation. Only bounded group numbers are reported.
+
+The local four-group burst persisted all 400 sends and all three voters
+matched through [152, 238, 224, 226]. Per-worker submit P99 ranged from
+114.080 to 138.615 ms. The two-group routed crash scenario switched
+Logic and PostgreSQL, recovered in 14.812 seconds and matched through
+[52, 17]. The split single-Msg fixture passed ten SDK phases and checked
+12 populated channels. These short runs used local development binaries
+and do not qualify the release soak.
