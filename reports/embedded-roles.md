@@ -3228,3 +3228,39 @@ of 42. The routed two-group failover reconciled in 18.362 seconds with
 both coordinator startup sequences verified and matching prefixes
 [52, 17]. These local tests cover specific admission stalls. They cannot
 identify the cause of the earlier listener timeout or prove 24-hour HA.
+
+### SQL visibility during a capacity batch
+
+The direct run at d3a87e7 failed after 72 completed batches. The last
+sample (1.81 seconds old) showed group 1 at applied 7351 and persisted
+7307, after the previous target of 7251. SQL was checked before the
+existing durability audit. The missing row count was not captured.
+The failure is consistent with a projection race but cannot establish
+the reason for that particular mismatch. The failed run stays failed.
+
+The soak now captures applied positions after SDK verification, waits
+for the same 20-second projection and voter checks, then compares the
+SQL join exactly once. Short Raft runs can wait on a strict prefix
+only. Other mismatches and all standalone discrepancies fail immediately.
+Run `python3 scripts/test_batch_projection.py` with PostgreSQL tools on
+PATH to test the visibility boundary. An isolated backend held 44 of
+100 rows uncommitted. The comparison saw all 100 after commit and
+rejected a missing outbox row. This test controls the SQL transaction
+directly without running consensus.
+
+The revised capacity driver ran with copied scripts and unchanged
+6e41048 release binaries (phase3-20261231075857). Direct and routed
+60-second tests each verified 200 messages, P99 436.917 and 653.613 ms.
+While a separate four-group run overlapped a four-second projection
+delay experiment, both exceeded the one-second limit. Group P99 ranged
+from 1118.357 to 1259.852 ms and the delay run measured 1242.753 ms.
+The latter saw all rows already visible at both pre-audit samples.
+A separate ten-batch run verified 4,000 messages and 32,000 received
+rows across four groups, with P99 754.379 to 877.392 ms. All votes
+agreed through [1200, 3155]. These diagnostics do not qualify as a
+24-hour release run.
+
+A separate repeat delaying the 200th projection by four seconds passed
+at P99 812.075 ms, maximum 1026.607 ms. The first and second pre-audit
+samples saw 100 and 200 committed rows. Only the controlled PostgreSQL
+test above forced the partial visibility window at comparison time.

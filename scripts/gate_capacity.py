@@ -497,6 +497,37 @@ class Capacity:
         if latency_errors:
             raise AssertionError(", ".join(latency_errors))
 
+    def verify_group_batch(self, directory, channel, rows, soak):
+        """SDK reads may include the applied WAL suffix before SQL can see it."""
+        first, last = rows[0][1], rows[-1][1]
+        expected = [f"{mid}|{pts}" for mid, pts, *_ in rows]
+        query = f"""SELECT c.server_msg_id,c.pts FROM privchat_commit_log c
+            JOIN privchat_messages m ON m.message_id=c.server_msg_id AND m.pts=c.pts
+            JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
+            WHERE c.channel_id={int(channel)} AND c.pts BETWEEN {int(first)} AND {int(last)}
+            ORDER BY c.pts"""
+
+        def read():
+            return subprocess.check_output(
+                ["psql", "-XAt", self.url, "-v", "ON_ERROR_STOP=1", "-c", query],
+                env=self.env, cwd=directory, text=True, timeout=15).splitlines()
+
+        # The soak already requires a bounded three-voter and SQL cursor
+        # barrier per batch. Reuse that same observation before the SQL join.
+        audit = self.audit(self.raft_sample) if self.raft and soak else None
+        got = read()
+        if self.raft and not soak and len(got) < len(expected) and got == expected[:len(got)]:
+            # Keep the short capacity fast path. Only a strict prefix can be
+            # explained by asynchronous projection within one ordered channel.
+            audit = self.audit(self.raft_sample)
+            got = read()
+        if got != expected:
+            mismatch = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b),
+                            min(len(got), len(expected)))
+            raise AssertionError(f"SQL batch mismatch expected={len(expected)} got={len(got)} "
+                                 f"first_offset={mismatch} fenced={audit is not None}")
+        return audit
+
     def groups(self, seconds, worker, group_rounds):
         rounds = (seconds+59)//60+1 if seconds else group_rounds
         d = self.tmp/f"group-{worker}"
@@ -545,14 +576,7 @@ class Capacity:
                         assert rows[0][1]==last+1, "PTS discontinuity across batches"
                     last = rows[-1][1]
                     assert last-rows[0][1]==99 and len(set(r[1] for r in rows))==100
-                    query = f"""SELECT c.server_msg_id,c.pts FROM privchat_commit_log c
-                        JOIN privchat_messages m ON m.message_id=c.server_msg_id AND m.pts=c.pts
-                        JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
-                        WHERE c.channel_id={int(channel)} AND c.pts BETWEEN {last-99} AND {last}
-                        ORDER BY c.pts"""
-                    got = subprocess.check_output(["psql","-XAt",self.url,"-c",query],env=self.env,
-                                                  cwd=d,text=True,timeout=15).splitlines()
-                    assert got == [f"{mid}|{pts}" for mid,pts,*_ in rows]
+                    audit = self.verify_group_batch(d, channel, rows, bool(seconds))
                     lat = sorted(r[2]/1000 for r in rows)
                     delay.extend(lat)
                     rss = self.rss()
@@ -580,7 +604,7 @@ class Capacity:
                         # quantiles in short, sustained and day-long runs.
                         extra["latency_us"] = sorted(row[2] for row in rows)
                         if seconds:
-                            extra["raft_audit"],extra["projection_sample"]=self.audit(self.raft_sample)
+                            extra["raft_audit"],extra["projection_sample"]=audit
                             group_count = len(extra["raft_audit"]["target"])
                             check_native_wal(extra["projection_sample"], group_count)
                             check_hot_pages(extra["projection_sample"], group_count)

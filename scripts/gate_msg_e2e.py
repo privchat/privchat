@@ -942,7 +942,7 @@ with ExitStack() as stack:
         return voter_wal(i, group).applied
 
     def audit_batch(sample):
-        # Freeze a finite target after the message SQL checks. Checkpoints
+        # Freeze a finite target after SDK verification, before the final SQL join. Checkpoints
         # may advance independently while the other voters catch up.
         from gate_msg_acceptance import until
         start=time.monotonic()

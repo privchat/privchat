@@ -13,6 +13,73 @@ from gate_capacity import Capacity, order_failures, voter_events, pair_admission
 from gate_msg_acceptance import report_lookup_failures, logic_failures, burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
 
 
+class BatchProjection(unittest.TestCase):
+    def setUp(self):
+        self.fixture = object.__new__(Capacity)
+        self.fixture.raft = True
+        self.fixture.env = {}
+        self.fixture.url = "fixture"
+        self.rows = [(9000+i, 7000+i, 50) for i in range(100)]
+        self.expected = [f"{mid}|{pts}" for mid, pts, _ in self.rows]
+        self.visible = self.expected[:56]
+        self.events = []
+        self.proof = ({"target": [64, 7351]}, {"groups": {}})
+        self.fixture.audit = self.fence
+
+    def fence(self, sample):
+        self.events.append("barrier")
+        self.visible = self.expected
+        return self.proof
+
+    def read(self, cmd, **kwargs):
+        self.events.append("sql")
+        self.assertIn("BETWEEN 7000 AND 7099", cmd[-1])
+        self.assertIn("JOIN privchat_messages", cmd[-1])
+        self.assertIn("JOIN privchat_message_dispatch_outbox", cmd[-1])
+        return "\n".join(self.visible)
+
+    def check(self, soak):
+        with patch("gate_capacity.subprocess.check_output", side_effect=self.read):
+            return self.fixture.verify_group_batch(Path("."), 42, self.rows, soak)
+
+    def test_soak_waits_for_projection_before_sql_and_reuses_evidence(self):
+        self.assertIs(self.check(True), self.proof)
+        self.assertEqual(self.events, ["barrier", "sql"])
+
+    def test_short_lagging_prefix_waits_once(self):
+        self.assertIs(self.check(False), self.proof)
+        self.assertEqual(self.events, ["sql", "barrier", "sql"])
+        self.events.clear()
+        self.assertIsNone(self.check(False))
+        self.assertEqual(self.events, ["sql"])
+
+    def test_standalone_never_tolerates_a_short_batch(self):
+        self.fixture.raft = False
+        with self.assertRaisesRegex(AssertionError, "got=56"):
+            self.check(True)
+        self.assertEqual(self.events, ["sql"])
+
+    def test_holes_duplicates_wrong_ids_and_permanent_lag_fail(self):
+        for bad in (self.expected[1:], self.expected[:1] * 2 + self.expected[2:],
+                    ["1|7000"] + self.expected[1:], self.expected + self.expected[:1]):
+            self.visible = bad
+            with self.assertRaisesRegex(AssertionError, "SQL batch mismatch"):
+                self.check(False)
+        self.assertNotIn("barrier", self.events)
+        self.fixture.audit = Mock(return_value=self.proof)
+        self.visible = self.expected[:56]
+        for soak in (True, False):
+            with self.assertRaisesRegex(AssertionError, "first_offset=56 fenced=True"):
+                self.check(soak)
+        self.assertEqual(self.fixture.audit.call_count, 2)
+
+    def test_audit_timeout_stops_before_sql(self):
+        self.fixture.audit = Mock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            self.check(True)
+        self.assertFalse(self.events)
+
+
 class CapacityOutcomes(unittest.TestCase):
     def test_failed_burst_reports_incomplete_waits_without_masking_exit(self):
         fixture = object.__new__(Acceptance)
