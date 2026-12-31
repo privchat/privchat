@@ -137,7 +137,10 @@ impl CallService {
         })?;
         let mut config = self.config.clone();
         settings.apply(&mut config);
-        Self::from_environment(self.pool.clone(), config).map_err(|_| {
+        Self::from_environment(self.pool.clone(), config).map(|mut runtime| {
+            runtime.push_directory = self.push_directory.clone();
+            runtime
+        }).map_err(|_| {
             RpcError::from_code(
                 privchat_protocol::ErrorCode::ServiceUnavailable,
                 "RTC runtime credentials unavailable".into(),

@@ -466,6 +466,12 @@ impl ModerationService {
                 if channel.is_some() { data.pop(); }
                 data
             }
+            Query::CallBinding(data, regional) => {
+                let pool = if regional { self.planner.as_ref() } else { self.channels.as_ref() }
+                    .ok_or_else(|| anyhow::anyhow!("call push binding disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::CallBinding(data,regional)).await?
+            }
             Query::DeviceCommand(data, true) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("device planner disabled"))?;
                 crate::identity::device::command::plan(pool, data).await?

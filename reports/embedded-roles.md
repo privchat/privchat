@@ -3693,3 +3693,37 @@ passed, including SQL attribution for registration. The initial cause
 remains unresolved. The probe now emits per-invocation diagnostic counts
 on failure without including command arguments or database log contents.
 These runs do not establish 24-hour stability.
+
+## Call push registration and cancellation
+
+Logic owns the token binding transaction. It locks the active device
+session, validates its version and platform, serializes physical-token
+transfers across accounts, and reconciles active call notifications before
+commit. RPC unregister requires the authenticated session version too.
+A stale unregister cannot cancel deliveries for a later login. The
+in-process administrative helper retains its unversioned cleanup behavior.
+Delivery tokens remain in PostgreSQL and on the authenticated msgtrans
+request. Replies contain a request nonce, deployment mode and status.
+
+Upgrade Logic before switching Msg. Operation 50 uses the standalone
+channel writer and rejects databases containing Raft state. Operation 49
+uses the regional planner, verifies the recovered slot-one coordinator
+term, node and boot, and holds the projector binding through commit. Both
+paths require the live directory lease and check the PostgreSQL writer
+lock before and after the business change. There is no automatic RPC
+retry on uncertain commit. The call data, projection tables and directory
+must be accessible to the selected Logic writer in the same database.
+The regional writer needs access to the writer-drain advisory lock,
+the directory lease check and a shared row lock on the projector.
+
+For call push, grant the Logic writer SELECT, INSERT, UPDATE and DELETE
+on privchat_call_push_devices, SELECT, INSERT and UPDATE on
+privchat_call_push_outbox, USAGE on its id sequence, and SELECT on
+call_id, state and document plus UPDATE on updated_at for the call row
+lock. Device session checks use the existing device grants. See the
+standalone fixture for the exact statements.
+
+The call state machine still invokes Logic reconciliation inside its
+existing transaction. Provider HTTP requests, outbox dispatch and managed
+RTC settings still use the root runtime. This prevents revoking all Msg
+database access at this point.

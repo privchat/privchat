@@ -26,27 +26,12 @@ fn now() -> i64 {
 fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(|_| RpcError::internal("Call encoding failed"))
 }
-#[derive(Clone, Serialize, Deserialize)]
-struct DeviceClaim {
-    device: String,
-    lease_until: i64,
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct StoredCall {
-    #[serde(default)]
-    peer_revision: u32,
-    #[serde(default)]
-    peer_answered: bool,
-    #[serde(default)]
-    peer_seq: u64,
-    call: CallSnapshot,
-    channel_type: i16,
-    claims: BTreeMap<u64, DeviceClaim>,
-}
+use privchat_logic::call_push::{DeviceClaim, StoredCall};
 
 #[derive(Clone)]
 pub struct CallService {
     pub pool: PgPool,
+    pub(crate) push_directory: Option<std::sync::Arc<crate::auth::DeviceManagerDb>>,
     pub config: CallConfig,
     credentials: Option<(String, String)>,
     turn_secret: Option<String>,
@@ -58,7 +43,7 @@ impl CallService {
             tracing::error!("Local call configuration unavailable; calls disabled until a valid managed apply");
             let mut config = config;
             config.enabled = false;
-            Self { pool, config, credentials: None, turn_secret: None }
+            Self { pool, config, push_directory: None, credentials: None, turn_secret: None }
         })
     }
     pub fn new(
@@ -97,6 +82,7 @@ impl CallService {
             );
         }
         Ok(Self {
+            push_directory: None,
             pool,
             config,
             credentials,

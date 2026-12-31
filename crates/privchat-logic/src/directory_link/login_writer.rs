@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    CallBinding(&'a [u8], bool),
     Device(&'a [u8]),
     Relationship(&'a [u8]),
     Login(&'a [u8]),
@@ -58,15 +59,30 @@ pub(super) async fn commit_command(
         .bind(WRITER_DRAIN)
         .execute(&mut *tx)
         .await?;
-    let marker = audit_marker(d.cluster(), &who.node, token.boot);
+    // Push tokens are delivery state, never Raft log payloads. Authorize the
+    // active coordinator and prevent projector rebinding until commit.
+    let regional = matches!(&command, Command::CallBinding(_, true));
+    let marker = if regional {
+        let term: i64 = sqlx::query_scalar(
+            "SELECT p.term FROM public.privchat_raft_projector p
+             JOIN public.privchat_raft_cursor c USING(slot,term)
+             WHERE p.slot=1 AND p.cluster=$1 AND p.node=$2 AND p.boot=$3 AND p.recovered_term=p.term FOR SHARE OF p",
+        )
+        .bind(d.cluster()).bind(&who.node).bind(token.boot).fetch_one(&mut *tx).await?;
+        ensure!(term > 0, "invalid push writer term");
+        crate::remote_projection::bootstrap::marker(d.cluster(), &who.node, token.boot, term)
+    } else {
+        ensure!(
+            !sqlx::query_scalar::<_, bool>(HAS_RAFT_METADATA)
+                .fetch_one(&mut *tx)
+                .await?,
+            "standalone writes disabled on Raft database"
+        );
+        audit_marker(d.cluster(), &who.node, token.boot)
+    };
     check_writer(&mut tx, marker).await?;
-    ensure!(
-        !sqlx::query_scalar::<_, bool>(HAS_RAFT_METADATA)
-            .fetch_one(&mut *tx)
-            .await?,
-        "standalone writes disabled on Raft database"
-    );
     let reply = match command {
+        Command::CallBinding(data, mode) => crate::call_push::serve(&mut tx, data, mode).await?,
         Command::Device(data) => crate::identity::device::command::standalone(&mut tx, data).await?,
         Command::Relationship(data) => crate::relationship::command::standalone(&mut tx, data).await?,
         Command::Login(data) => planning::write(&mut tx, data).await?,
@@ -112,7 +128,7 @@ pub(super) async fn commit_command(
     .fetch_optional(&mut *tx)
     .await?
     .unwrap_or(false);
-    ensure!(live, "expired standalone writer");
+    ensure!(live, "expired business writer");
     check_writer(&mut tx, marker).await?;
     tx.commit().await?;
     Ok(reply)
@@ -211,11 +227,29 @@ mod tests {
         };
         sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES(45678912,'other','otherqr')")
             .execute(&pool).await?;
+        use bincode::Options;
+        use privchat_protocol::rpc::call::{CallPushPlatform, CallPushRegisterRequest};
+        let push_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'android')")
+            .bind(push_id).bind(user).execute(&pool).await?;
+        let push_data = bincode::DefaultOptions::new().with_fixint_encoding().with_big_endian()
+            .serialize(&(Uuid::new_v4(), crate::call_push::Binding {
+                actor: user, device: push_id, version: 1,
+                registration: Some(CallPushRegisterRequest {
+                    platform: CallPushPlatform::Fcm, token: Uuid::new_v4().to_string(),
+                }),
+            }))?;
+        let bind = || commit_command(&pool, &d, &who, grant, Command::CallBinding(&push_data, false));
+        assert!(bind().await.is_err());
         let guard = SingleInstanceGuard::acquire(&url).await?;
         assert!(open().await.is_err());
         assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
         assert!(set_pin(4).await.is_err());
         mark_login_writer(&guard, d.cluster(), &who.node, boot).await?;
+        bind().await?;
+        let count:i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2")
+            .bind(user).bind(push_id).fetch_one(&pool).await?;
+        assert_eq!(count, 1);
         for table in ["cursor", "routes", "retired", "projector"] {
             sqlx::query(&format!("CREATE TABLE privchat_raft_{table}(slot int)"))
                 .execute(&pool)
@@ -223,6 +257,7 @@ mod tests {
             assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
             assert!(set_pin(4).await.is_err());
             assert!(open().await.is_err());
+            assert!(bind().await.is_err());
             sqlx::query(&format!("DROP TABLE privchat_raft_{table}"))
                 .execute(&pool)
                 .await?;

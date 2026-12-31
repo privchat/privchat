@@ -632,6 +632,10 @@ with ExitStack() as stack:
                              INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),
                              UPDATE(device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,kicked_at,kicked_by_device_id,kicked_reason,updated_at)
                              ON privchat_devices TO channel_writer;
+                       GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_call_push_devices TO channel_writer;
+                       GRANT SELECT,INSERT,UPDATE ON privchat_call_push_outbox TO channel_writer;
+                       GRANT USAGE ON SEQUENCE privchat_call_push_outbox_id_seq TO channel_writer;
+                       GRANT SELECT(call_id,state,document),UPDATE(updated_at) ON privchat_calls TO channel_writer;
                        GRANT SELECT(user_id,device_id,app_id,status,token_first_used_at,log_id) ON privchat_login_logs TO channel_writer;
                        GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
                        GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;

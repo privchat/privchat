@@ -18,10 +18,11 @@ use sqlx::Row;
 use std::sync::Arc;
 
 pub async fn register_routes(services: RpcServiceContext) {
-    let service = CallService::configured(
+    let mut service = CallService::configured(
         services.message_repository.pool().clone(),
         services.config.call.clone(),
     );
+    service.push_directory = Some(services.device_manager_db.clone());
     let service = Arc::new(service);
     let push_worker = if service.config.push.enabled {
         match CallPushWorker::from_config((*service).clone(), &services.config.push) {
@@ -130,15 +131,7 @@ async fn handle(
     let service = &runtime;
     let invalid = |_| RpcError::validation("Invalid call request");
     match route {
-        CALL_PUSH_REGISTER => {
-            let request: CallPushRegisterRequest =
-                serde_json::from_value(params).map_err(invalid)?;
-            if !push_worker.is_some_and(|w| w.supports(request.platform)) {
-                return Err(RpcError::from_code(
-                    privchat_protocol::ErrorCode::ServiceUnavailable,
-                    "Call push provider unavailable".into(),
-                ));
-            }
+        CALL_PUSH_REGISTER | CALL_PUSH_UNREGISTER => {
             let raw = ctx
                 .session_id
                 .as_deref()
@@ -153,6 +146,22 @@ async fn handle(
                 .await
                 .filter(|s| s.user_id == actor.to_string() && s.device_id == device)
                 .ok_or_else(|| RpcError::unauthorized("Authenticated session required"))?;
+            if route == CALL_PUSH_UNREGISTER {
+                if params != json!({}) {
+                    return Err(RpcError::validation("Empty call push unregister body required"));
+                }
+                return Ok(json!(service.unregister_push_session(
+                    actor, device, session.jwt_claims.session_version
+                ).await?));
+            }
+            let request: CallPushRegisterRequest =
+                serde_json::from_value(params).map_err(invalid)?;
+            if !push_worker.is_some_and(|w| w.supports(request.platform)) {
+                return Err(RpcError::from_code(
+                    privchat_protocol::ErrorCode::ServiceUnavailable,
+                    "Call push provider unavailable".into(),
+                ));
+            }
             Ok(json!(
                 service
                     .register_push_device(
@@ -163,14 +172,6 @@ async fn handle(
                     )
                     .await?
             ))
-        }
-        CALL_PUSH_UNREGISTER => {
-            if params != json!({}) {
-                return Err(RpcError::validation(
-                    "Empty call push unregister body required",
-                ));
-            }
-            Ok(json!(service.unregister_push_device(actor, device).await?))
         }
         routes::PEER_SIGNAL => Ok(json!(
             service

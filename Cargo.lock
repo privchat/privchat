@@ -2661,6 +2661,7 @@ dependencies = [
  "hex",
  "msgtrans",
  "privchat-internal",
+ "privchat-protocol",
  "rcgen",
  "serde",
  "serde_json",

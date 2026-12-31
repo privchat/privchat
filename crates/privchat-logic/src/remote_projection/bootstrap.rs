@@ -12,7 +12,7 @@ use privchat_internal::{
 use sha2::{Digest, Sha256};
 use std::future::Future;
 
-fn marker(cluster: &str, node: &str, boot: Uuid, term: i64) -> i64 {
+pub(crate) fn marker(cluster: &str, node: &str, boot: Uuid, term: i64) -> i64 {
     let mut h = Sha256::new();
     h.update(b"privchat-projection-writer-v1");
     for v in [cluster, node] {

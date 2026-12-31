@@ -613,6 +613,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .fetch_one(&pool)
                     .await?;
             assert_eq!(repaired, high + 100);
+            lease.set_ready(true);
+            wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
+            let push_link = Remote { view: &lease, trace: Uuid::new_v4() };
+            Box::pin(check_call_bindings(&pool, &push_link, member)).await?;
             sqlx::query("UPDATE privchat_raft_cursor SET term=term+1")
                 .execute(&pool)
                 .await?;
@@ -620,6 +624,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                 .bind(Uuid::new_v4())
                 .execute(&pool)
                 .await?;
+            let stale = privchat_logic::call_push::Binding {
+                actor: member, device: Uuid::new_v4(), version: 1, registration: None,
+            };
+            assert!(privchat_logic::call_push::remote(&push_link, stale, true).await.is_err());
             assert!(
                 matches!(remote.project("a".into(),0,9,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
             );
@@ -2580,5 +2588,46 @@ async fn check_device_commands(
     }
     sqlx::query("DELETE FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
         .bind(user).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_call_bindings(
+    pool: &PgPool,
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    actor: i64,
+) -> Result<()> {
+    use privchat_logic::call_push::{remote, Binding, Status};
+    use privchat_protocol::rpc::call::{CallPushPlatform, CallPushRegisterRequest};
+    let device = Uuid::new_v4();
+    let request = |version, register: bool| Binding {
+        actor, device, version,
+        registration: register.then(|| CallPushRegisterRequest {
+            platform: CallPushPlatform::ApnsVoip,
+            token: "AB".repeat(32),
+        }),
+    };
+    assert!(remote(link, request(1, true), false).await.is_err());
+    assert!(remote(link, request(1, true), true).await? == Status::Inactive);
+    sqlx::query("INSERT INTO privchat_devices(user_id,device_id,device_type) VALUES($1,$2,'ios')")
+        .bind(actor).bind(device).execute(pool).await?;
+    assert!(remote(link, request(1, true), true).await? == Status::Registered);
+    sqlx::query("UPDATE privchat_devices SET session_version=2 WHERE user_id=$1 AND device_id=$2")
+        .bind(actor).bind(device).execute(pool).await?;
+    assert!(remote(link, request(2, true), true).await? == Status::Registered);
+    for register in [false, true] {
+        assert!(remote(link, request(1, register), true).await? == Status::Stale);
+    }
+    let row: (String, i64) = sqlx::query_as(
+        "SELECT token,session_version FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(actor).bind(device).fetch_one(pool).await?;
+    assert!(row == ("ab".repeat(32), 2));
+    assert!(remote(link, request(2, false), true).await? == Status::Removed);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(actor).bind(device).fetch_one(pool).await?;
+    assert_eq!(count, 0);
+    sqlx::query("DELETE FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(actor).bind(device).execute(pool).await?;
     Ok(())
 }
