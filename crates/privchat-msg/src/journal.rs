@@ -19,13 +19,25 @@ pub fn check_read_prefix(tx: &View, from: u64, end: u64) -> Result<()> {
     );
     Ok(())
 }
-pub fn pending_range(
+/// Read only the channel head. No page pin, payload I/O or search for
+/// the first unprojected PTS is needed for a watermark query.
+pub fn pending_head(
     tx: &View,
     channel: u64,
     epoch: i64,
     from: u64,
     end: u64,
-) -> Result<Option<(u64, u64)>> {
+) -> Result<Option<u64>> {
+    Ok(pending_channel(tx, channel, epoch, from, end)?.map(|(_, last)| last))
+}
+
+fn pending_channel(
+    tx: &View,
+    channel: u64,
+    epoch: i64,
+    from: u64,
+    end: u64,
+) -> Result<Option<(&super::Channel, u64)>> {
     let Some(ch) = tx.timeline.get(&channel) else {
         return Ok(None);
     };
@@ -38,6 +50,49 @@ pub fn pending_range(
         return Ok(None);
     }
     ensure!(ch.epoch == epoch, "journal route changed");
+    let first = *ch.positions.first_key_value().unwrap().0;
+    ensure!(
+        last - first == (ch.positions.len() - 1) as u64,
+        "incomplete timeline"
+    );
+    Ok(Some((ch, last)))
+}
+
+/// A busy index is distinct from a channel with no pending work. Neither
+/// registry contention nor a WAL rebuild may block an async executor.
+pub enum HeadProbe {
+    Busy,
+    Ready(Option<u64>),
+}
+
+pub fn try_head(path: &Path, channel: u64, epoch: i64, from: u64, end: u64) -> Result<HeadProbe> {
+    let handle = {
+        let Ok(open) = super::OPEN.try_lock() else {
+            return Ok(HeadProbe::Busy);
+        };
+        open.get(path)
+            .and_then(std::sync::Weak::upgrade)
+            .context("Raft journal not open")?
+    };
+    let Ok(tx) = handle.try_read() else {
+        return Ok(HeadProbe::Busy);
+    };
+    check_read_prefix(&tx, from, end)?;
+    Ok(HeadProbe::Ready(pending_head(
+        &tx, channel, epoch, from, end,
+    )?))
+}
+
+pub fn pending_range(
+    tx: &View,
+    channel: u64,
+    epoch: i64,
+    from: u64,
+    end: u64,
+) -> Result<Option<(u64, u64)>> {
+    let Some((ch, last)) = pending_channel(tx, channel, epoch, from, end)? else {
+        return Ok(None);
+    };
     let mut lo = *ch.positions.first_key_value().unwrap().0;
     let mut hi = last;
     while lo < hi {

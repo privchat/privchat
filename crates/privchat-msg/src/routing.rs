@@ -6,6 +6,69 @@ use crate::{
 use anyhow::{ensure, Result};
 use privchat_internal::ports::{RouteDirectory, RouteWrite};
 use serde::Deserialize;
+use std::collections::BTreeMap;
+
+// A quorum index may be ahead of local apply on a remote shard.
+// Only an applied prefix can certify that a lagging SQL suffix contains
+// ordinary timeline entries and no pending authorization changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadPosition {
+    pub index: u64,
+    pub required: u64,
+}
+impl ReadPosition {
+    pub fn new(index: u64, applied: u64, floor: u64) -> Self {
+        let required = if applied < index {
+            index
+        } else {
+            floor.min(index)
+        };
+        Self { index, required }
+    }
+}
+
+pub fn batch_targets(
+    routes: &crate::series::Routes,
+    ids: &[u64],
+    positions: &[ReadPosition],
+) -> Vec<u64> {
+    // Pin every requested route while computing the fallback. A route
+    // change drains the old owner before publication. Never guess when
+    // the partition is frozen or a migration owns its lock.
+    let mut guards = BTreeMap::new();
+    let mut targets = vec![false; positions.len()];
+    let known = ids.len() <= 256
+        && ids.iter().all(|&id| {
+            if positions.len() == 1 {
+                targets[0] = true;
+                return true;
+            }
+            let partition = crate::config::channel_partition(id);
+            let guard = guards
+                .entry(partition)
+                .or_insert_with(|| routes.get(partition)?.try_read().ok());
+            let Some((group, _)) = guard.as_deref().copied().flatten() else {
+                return false;
+            };
+            let Some(target) = targets.get_mut(group) else {
+                return false;
+            };
+            *target = true;
+            true
+        });
+    drop(guards);
+    head_targets(positions, |g| !known || targets[g])
+}
+
+// A failed journal read changes where we obtain the requested PTS,
+// not which unrelated policy changes must be visible to PostgreSQL.
+pub fn head_targets(positions: &[ReadPosition], target: impl Fn(usize) -> bool) -> Vec<u64> {
+    positions
+        .iter()
+        .enumerate()
+        .map(|(g, p)| if target(g) { p.index } else { p.required })
+        .collect()
+}
 
 pub async fn load(source: &impl RouteDirectory, groups: usize) -> Result<Vec<(usize, i64)>> {
     ensure!(
@@ -114,6 +177,30 @@ mod tests {
             assert!(load(&source, 2).await.is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn head_fallback_never_skips_unapplied_or_unroutable_groups() {
+        let positions = [
+            ReadPosition::new(9, 9, 4),
+            ReadPosition::new(17, 17, 3),
+            ReadPosition::new(8, 7, 1),
+            ReadPosition::new(10, 12, 11),
+        ];
+        let routes: crate::series::Routes = (0..4096)
+            .map(|_| tokio::sync::RwLock::new(Some((1, 2))))
+            .collect();
+        let all = vec![9, 17, 8, 10];
+        assert_eq!(
+            batch_targets(&routes, &[17, 17], &positions),
+            vec![4, 17, 8, 10]
+        );
+        assert_eq!(batch_targets(&vec![], &[17], &positions), all);
+        assert_eq!(batch_targets(&routes, &[17; 257], &positions), all);
+        let _moving = routes[crate::config::channel_partition(17)]
+            .try_write()
+            .unwrap();
+        assert_eq!(batch_targets(&routes, &[17], &positions), all);
     }
 
     #[test]
