@@ -201,7 +201,7 @@ def crash_progress(directory):
 
 def logic_failures(path):
     rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|position|receipt|wire_receipt|heads|other) "
-                      rb"(?:decode|admission|grant|lookup) (?:refused|timeout))\n", failure_tail(path))
+                      rb"(?:decode|admission|grant|grant_pool|grant_query|lookup) (?:refused|timeout))\n", failure_tail(path))
     return dict(Counter(row.decode("ascii") for row in rows))
 
 

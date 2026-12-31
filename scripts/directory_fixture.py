@@ -906,3 +906,13 @@ GRANT SELECT,INSERT ON privchat_call_peer_commands,privchat_call_peer_events TO 
 GRANT SELECT,INSERT,UPDATE(bucket,count) ON privchat_call_peer_rates TO call_signaller;
 GRANT SELECT(user_id,blocked_user_id) ON privchat_blacklist TO call_signaller;
 """
+
+RTC_WRITER_GRANTS = """
+GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO rtc_writer;
+GRANT UPDATE(revision) ON privchat_service_directory TO rtc_writer;
+GRANT UPDATE(ready) ON privchat_service_slots TO rtc_writer;
+GRANT SELECT(component,revision,settings),INSERT(component,revision,settings),UPDATE(revision,settings)
+    ON privchat_component_config TO rtc_writer;
+GRANT SELECT(call_id,state,document) ON privchat_calls TO rtc_writer;
+GRANT SELECT(call_id,kind,completed) ON privchat_call_effects TO rtc_writer;
+"""

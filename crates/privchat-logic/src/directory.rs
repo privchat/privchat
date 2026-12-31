@@ -508,13 +508,14 @@ impl Directory {
     }
     #[cfg(feature = "directory-link")]
     pub(crate) async fn require_live_file(&self, who: &Principal, t: Token) -> Result<()> {
-        self.require_live_reader(who, t, Role::File).await
+        self.require_live_reader(who, t, Role::File, &mut "grant").await
     }
     pub(crate) async fn require_live_reader(
         &self,
         who: &Principal,
         t: Token,
         role: Role,
+        phase: &mut &'static str,
     ) -> Result<()> {
         ensure!(who.role == role, "wrong reader role");
         let mask = match role {
@@ -522,7 +523,7 @@ impl Directory {
             Role::Msg => 1,
             _ => anyhow::bail!("invalid reader role"),
         };
-        self.require_grant(who, t, mask).await
+        self.check_grant(who, t, mask, phase).await
     }
     #[cfg(feature = "directory-link")]
     pub(crate) async fn require_projector(&self, who: &Principal, t: Token) -> Result<()> {
@@ -531,6 +532,16 @@ impl Directory {
         self.require_grant(who, t, 0).await
     }
     async fn require_grant(&self, who: &Principal, t: Token, mask: i64) -> Result<()> {
+        self.check_grant(who, t, mask, &mut "grant").await
+    }
+    async fn check_grant(
+        &self, who: &Principal, t: Token, mask: i64, phase: &mut &'static str,
+    ) -> Result<()> {
+        // Report time spent acquiring a connection separately from the
+        // authoritative lease check. Both share the caller's deadline.
+        *phase = "grant_pool";
+        let mut connection = self.pool.acquire().await?;
+        *phase = "grant_query";
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(
           SELECT 1 FROM public.privchat_service_directory d
@@ -551,7 +562,7 @@ impl Directory {
         .bind(who.address.to_string())
         .bind(who.capabilities)
         .bind(mask)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *connection)
         .await?;
         ensure!(live, "inactive reader grant");
         Ok(())

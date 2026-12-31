@@ -3836,8 +3836,8 @@ claim and discards the history link, so retries must retain the existing
 call-summary deduplication key.
 
 Independent Logic can handle expiry, reads, invitations and transitions
-using the options below. Signalling can use the same writer. RTC
-administration still uses the embedded adapter.
+using the options below. Signalling and RTC administration can use the
+same writer with dedicated database roles.
 The separate remote device binding and push delivery options are unchanged.
 
 ## Independent Logic call expiry
@@ -4011,3 +4011,43 @@ first local integration execution returned "Logic deadline elapsed"
 without identifying the operation. A rerun with additional test error
 context passed without changing the RPC deadline. The original timeout
 remains unattributed and is not evidence of a passed soak.
+
+## Independent RTC configuration
+
+Enable the call mutation configuration first. Supply
+`PRIVCHAT_RTC_DATABASE_URL` to every Logic read listener. The dedicated
+role needs the permissions in `RTC_WRITER_GRANTS` in
+`scripts/directory_fixture.py`. It must point to the same database as
+the business and directory writers. After provisioning Logic, enable
+`PRIVCHAT_REMOTE_RTC=1` on registered standalone Msg or regional planners.
+Keep call policy, credential references and environment provisioning
+consistent across hosts. The compatibility media worker still resolves
+its own runtime and credentials.
+
+Authenticated discovery and the existing service-key-only HTTP routes
+use msgtrans operations 63 (regional) and 64 (standalone). The HTTP
+adapter verifies the service key before decoding a change. The key never
+travels to Logic. Logic authenticates the Msg principal and verifies the
+active writer and lease. A public reply includes only the revision, cache
+lifetime and allowlisted capabilities. It cannot carry administrative
+settings. Credential values never enter the reply or settings row.
+Only deployment-approved environment names can be applied. When managed
+credentials cannot be resolved, public discovery fails closed while
+administrators can retrieve the revision and repair the configuration.
+
+An update takes the exclusive RTC configuration lock without waiting,
+checks the expected revision and validates the proposed configuration.
+Active calls or outstanding required effects block the change. A successful
+update writes a fresh revision and the settings atomically. Read the
+current revision after a conflict or transport failure. No local write
+fallback occurs. The default embedded path uses the same transaction code.
+
+## Directory grant timeout diagnostics
+
+The direct soak of 20987a5 failed during batch 146 with channel snapshot
+unavailable. The retained counters included a snapshot grant timeout and
+the voters were still running. The old grant stage did not distinguish
+pool acquisition from SQL execution. Subsequent runs record `grant_pool`
+and `grant_query` separately under the original deadline. The summary
+parser also accepts the earlier `grant` label. A timeout still rejects
+the operation. These diagnostics do not establish the cause of that failure.

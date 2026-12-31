@@ -2,9 +2,8 @@
 use super::call_config::CallConfig;
 use crate::rpc::error::{RpcError, RpcResult};
 use privchat_protocol::rpc::call::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use privchat_logic::call_store::{self as store, reads::Lookup};
 pub mod components;

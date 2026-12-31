@@ -439,3 +439,4 @@ pub mod invite;
 pub mod config;
 pub mod mutation;
 pub mod peer;
+pub mod rtc;

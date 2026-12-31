@@ -153,6 +153,7 @@ pub async fn verify_application_pools(
             ("planner", service.planner.as_ref()),
             ("call sweep", service.sweep.as_ref()),
             ("call mutations", service.mutations.as_ref().map(|(pool, _)| pool)),
+            ("RTC settings", service.rtc.as_ref()),
             ("call peer", service.peer.as_ref()),
             ("call invites", service.invites.as_ref()),
             ("history", service.history.as_ref()),
@@ -164,7 +165,7 @@ pub async fn verify_application_pools(
                 pools.push((role, pool));
             }
         }
-        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() || service.mutations.is_some() || service.peer.is_some() {
+        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() || service.mutations.is_some() || service.peer.is_some() || service.rtc.is_some() {
             pools.push(("directory", directory.database()));
         }
     }
@@ -184,6 +185,7 @@ pub struct ModerationService {
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
     sweep: Option<sqlx::PgPool>,
+    rtc: Option<sqlx::PgPool>,
     peer: Option<sqlx::PgPool>,
     mutations: Option<(sqlx::PgPool, crate::call_store::config::CallConfig)>,
     invites: Option<sqlx::PgPool>,
@@ -209,6 +211,7 @@ impl ModerationService {
         Ok(Self {
             call_provider: None,
             sweep: None,
+            rtc: None,
             peer: None,
             mutations: None,
             invites: None,
@@ -222,6 +225,19 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub async fn with_rtc_settings(mut self, url: &str) -> Result<Self> {
+        ensure!(self.mutations.is_some(), "RTC settings require call mutation configuration");
+        let pool = primary::connect(url, primary::Access::Write, 2).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('privchat_component_config','settings','UPDATE')
+             AND has_column_privilege('privchat_component_config','settings','INSERT')
+             AND has_column_privilege('privchat_calls','document','SELECT')
+             AND has_column_privilege('privchat_call_effects','completed','SELECT')",
+        ).fetch_one(&pool).await?;
+        ensure!(ready, "missing RTC settings privileges");
+        self.rtc = Some(pool);
+        Ok(self)
     }
     pub async fn with_call_peers(mut self, url: &str) -> Result<Self> {
         ensure!(self.mutations.is_some(), "peer signalling requires call mutation configuration");
@@ -438,7 +454,7 @@ impl ModerationService {
         );
         let _admission = self.admission.enter(&q).await?;
         phase.1 = "grant";
-        d.require_live_reader(who, token, Role::Msg).await?;
+        d.require_live_reader(who, token, Role::Msg, &mut phase.1).await?;
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
@@ -539,6 +555,12 @@ impl ModerationService {
                 // Older Msg versions perform a separate privacy read.
                 if channel.is_some() { data.pop(); }
                 data
+            }
+            Query::CallRtc(data, regional) => {
+                let pool = self.rtc.as_ref().ok_or_else(|| anyhow::anyhow!("RTC settings disabled"))?;
+                let (_, config) = self.mutations.as_ref().ok_or_else(|| anyhow::anyhow!("call configuration missing"))?;
+                login_writer::commit_command(pool,d,who,token,
+                    login_writer::Command::CallRtc(data,regional,config)).await?
             }
             Query::CallPeer(data, regional) => {
                 let pool = self.peer.as_ref().ok_or_else(|| anyhow::anyhow!("call peer disabled"))?;

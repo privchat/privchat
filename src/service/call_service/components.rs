@@ -5,73 +5,17 @@ use crate::error::ServerError;
 // Shared by every call creator and service update, across processes using this database.
 pub use store::CONFIG_LOCK;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RtcSettings {
-    pub enabled: bool,
-    pub livekit_url: String,
-    pub api_key_env: String,
-    pub api_secret_env: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UpdateRtcSettings {
-    pub expected_revision: String,
-    pub settings: RtcSettings,
-}
+use store::rtc::{self, Failure, Request};
+pub use store::rtc::{RtcSettings, UpdateRtcSettings};
 
 fn unavailable() -> ServerError {
     ServerError::ServiceUnavailable("Component configuration unavailable".into())
 }
-fn conflict(message: &str) -> ServerError {
-    ServerError::Duplicate(message.into())
-}
-impl RtcSettings {
-    fn local(config: &CallConfig) -> Self {
-        Self {
-            enabled: config.enabled,
-            livekit_url: config.livekit_url.clone(),
-            api_key_env: config.api_key_env.clone(),
-            api_secret_env: config.api_secret_env.clone(),
-        }
-    }
-    fn apply(&self, config: &mut CallConfig) {
-        config.enabled = self.enabled;
-        config.livekit_url = self.livekit_url.clone();
-        config.api_key_env = self.api_key_env.clone();
-        config.api_secret_env = self.api_secret_env.clone();
-    }
-    fn validate(&self, local: &CallConfig) -> Result<(), ServerError> {
-        let invalid = || ServerError::Validation("Invalid RTC URL or environment reference".into());
-        if !self.livekit_url.is_empty() && !valid_managed_url(&self.livekit_url) {
-            return Err(invalid());
-        }
-        self.validate_references(local)
-    }
-    fn validate_references(&self, local: &CallConfig) -> Result<(), ServerError> {
-        let invalid = || {
-            ServerError::Validation("RTC environment reference is not allowed for this role".into())
-        };
-        // These role-specific names come only from deploy-owned config, never from settings.
-        // Peer-only calls need no SFU. Full transport/TURN validation remains in CallConfig.
-        let needs_livekit = self.enabled && !self.livekit_url.is_empty();
-        for (name, allowed) in [
-            (&self.api_key_env, &local.api_key_env),
-            (&self.api_secret_env, &local.api_secret_env),
-        ] {
-            if name.is_empty() && !needs_livekit {
-                continue;
-            }
-            if !valid_env_name(name) || name != allowed {
-                return Err(invalid());
-            }
-            if needs_livekit && !std::env::var(name).is_ok_and(|v| !v.trim().is_empty()) {
-                return Err(ServerError::Validation(
-                    "RTC credential environment unavailable".into(),
-                ));
-            }
-        }
-        Ok(())
+fn error(failure: Failure) -> ServerError {
+    match failure {
+        Failure::Conflict(message) => ServerError::Duplicate(message),
+        Failure::Invalid(message) => ServerError::Validation(message),
+        Failure::Unavailable => unavailable(),
     }
 }
 
@@ -93,33 +37,21 @@ impl CallService {
         }
     }
 
-    async fn settings_in(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-    ) -> Result<(String, RtcSettings, bool), ServerError> {
-        if let Some((revision, value)) = store::rtc_settings(tx).await.map_err(|_| unavailable())? {
-            let settings = serde_json::from_value(value).map_err(|_| unavailable())?;
-            Ok((revision, settings, true))
-        } else {
-            let settings = RtcSettings::local(&self.config);
-            // Local revisions also change when local policy changes. No credential material is hashed.
-            let bytes = serde_json::to_vec(&self.config).map_err(|_| unavailable())?;
-            Ok((
-                format!("local-{}", hex::encode(Sha256::digest(bytes))),
-                settings,
-                false,
-            ))
-        }
-    }
     pub async fn runtime_in(&self, tx: &mut Transaction<'_, Postgres>) -> RpcResult<Self> {
-        self.runtime_revision_in(tx).await.map(|(runtime, _)| runtime)
+        self.runtime_revision_in(tx)
+            .await
+            .map(|(runtime, _)| runtime)
     }
 
     pub(super) async fn runtime_revision_in(
-        &self, tx: &mut Transaction<'_, Postgres>,
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
     ) -> RpcResult<(Self, Option<String>)> {
         store::lock_runtime(tx).await.map_err(db)?;
-        let (revision, settings, managed) = self.settings_in(tx).await.map_err(RpcError::from)?;
+        let (revision, settings, managed) = rtc::current(tx, &self.config)
+            .await
+            .map_err(error)
+            .map_err(RpcError::from)?;
         if !managed {
             return Ok((self.clone(), None));
         }
@@ -132,15 +64,17 @@ impl CallService {
         })?;
         let mut config = self.config.clone();
         settings.apply(&mut config);
-        Self::from_environment(self.pool.clone(), config).map(|mut runtime| {
-            runtime.push_directory = self.push_directory.clone();
-            (runtime, Some(revision))
-        }).map_err(|_| {
-            RpcError::from_code(
-                privchat_protocol::ErrorCode::ServiceUnavailable,
-                "RTC runtime credentials unavailable".into(),
-            )
-        })
+        Self::from_environment(self.pool.clone(), config)
+            .map(|mut runtime| {
+                runtime.push_directory = self.push_directory.clone();
+                (runtime, Some(revision))
+            })
+            .map_err(|_| {
+                RpcError::from_code(
+                    privchat_protocol::ErrorCode::ServiceUnavailable,
+                    "RTC runtime credentials unavailable".into(),
+                )
+            })
     }
     pub async fn runtime(&self) -> RpcResult<Self> {
         let mut tx = self.pool.begin().await.map_err(db)?;
@@ -148,89 +82,53 @@ impl CallService {
         tx.commit().await.map_err(db)?;
         Ok(runtime)
     }
-    fn public_view(&self, revision: &str, settings: &RtcSettings) -> Value {
-        // Never serialize CallConfig/RtcSettings on a public route.
-        json!({"schemaVersion":1,"revision":revision,"maxAgeSeconds":300,"components":{"rtc":{
-            "schemaVersion":1,"enabled":settings.enabled,"livekitUrl":safe_url(&settings.livekit_url),
-            "peerEnabled":settings.enabled && self.config.peer.enabled,
-            "allowTurn":self.config.peer.allow_turn
-        }}})
+    async fn rtc_command(&self, request: Request) -> Result<Value, ServerError> {
+        let result = match std::env::var("PRIVCHAT_REMOTE_RTC") {
+            Ok(v) if v == "1" => {
+                let view = self
+                    .push_directory
+                    .as_ref()
+                    .and_then(|manager| manager.session_reader.get())
+                    .ok_or_else(unavailable)?;
+                let _guard = crate::regional::device_session_view()
+                    .await
+                    .map_err(|_| unavailable())?;
+                let link = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                };
+                rtc::remote(&link, crate::regional::enabled(), &request)
+                    .await
+                    .map_err(|_| unavailable())?
+            }
+            Ok(v) if v != "0" => return Err(unavailable()),
+            Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
+            _ => {
+                let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
+                let answer = rtc::execute(&mut tx, &self.config, request, true)
+                    .await
+                    .map_err(error)?;
+                tx.commit().await.map_err(|_| unavailable())?;
+                Ok(answer)
+            }
+        };
+        Ok(result.map_err(error)?.into_json())
     }
     pub async fn component_view(&self, privileged: bool) -> Result<Value, ServerError> {
-        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-        // Public discovery fails closed; service-key callers still need the stored CAS revision
-        // to repair unavailable credentials. Storage errors continue to fail settings_in below.
-        let runtime_available = self.runtime_in(&mut tx).await.is_ok();
-        if !runtime_available && !privileged {
-            return Err(unavailable());
-        }
-        let (revision, settings, _) = self.settings_in(&mut tx).await?;
-        let mut view = self.public_view(&revision, &settings);
-        if privileged {
-            let mut settings = settings;
-            settings.livekit_url = safe_url(&settings.livekit_url);
-            for name in [&mut settings.api_key_env, &mut settings.api_secret_env] {
-                if !valid_env_name(name) {
-                    name.clear();
-                }
-            }
-            view["settings"] = serde_json::to_value(settings).map_err(|_| unavailable())?;
-            view["runtimeAvailable"] = json!(runtime_available);
-        }
-        tx.commit().await.map_err(|_| unavailable())?;
-        Ok(view)
+        self.rtc_command(if privileged {
+            Request::Admin
+        } else {
+            Request::Public
+        })
+        .await
     }
     pub async fn update_rtc(&self, request: UpdateRtcSettings) -> Result<Value, ServerError> {
-        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-        let locked = store::try_lock_config(&mut tx).await.map_err(|_| unavailable())?;
-        if !locked {
-            return Err(conflict(
-                "RTC configuration busy; retry after reading current revision",
-            ));
-        }
-        let (revision, _, _) = self.settings_in(&mut tx).await?;
-        if request.expected_revision != revision {
-            return Err(conflict("RTC configuration revision conflict"));
-        }
-        request.settings.validate(&self.config)?;
-        let mut config = self.config.clone();
-        request.settings.apply(&mut config);
-        Self::from_environment(self.pool.clone(), config)
-            .map_err(|_| ServerError::Validation("RTC runtime configuration unavailable".into()))?;
-        // Cluster changes wait for media cleanup; disabling also drains terminal notifications/history.
-        let active = store::rtc_busy(&mut tx, request.settings.enabled).await.map_err(|_| unavailable())?;
-        if active {
-            return Err(conflict(
-                "RTC configuration cannot change while calls or required call effects are active",
-            ));
-        }
-        let revision = uuid::Uuid::new_v4().to_string();
-        let settings = serde_json::to_value(&request.settings).map_err(|_| unavailable())?;
-        store::save_rtc(&mut tx, &revision, settings.clone()).await.map_err(|_| unavailable())?;
-        let mut view = self.public_view(&revision, &request.settings);
-        view["settings"] = settings;
-        view["runtimeAvailable"] = json!(true);
-        tx.commit().await.map_err(|_| unavailable())?;
-        Ok(view)
+        self.rtc_command(Request::Update(request)).await
     }
 }
 
-fn safe_url(raw: &str) -> String {
-    url::Url::parse(raw)
-        .ok()
-        .filter(|u| {
-            matches!(u.scheme(), "ws" | "wss")
-                && u.host_str().is_some()
-                && u.username().is_empty()
-                && u.password().is_none()
-                && u.query().is_none()
-                && u.fragment().is_none()
-        })
-        .map(|_| raw.to_owned())
-        .unwrap_or_default()
-}
-
-use store::config::{valid_env_name, valid_managed_url};
+#[cfg(test)]
+use store::config::valid_managed_url;
 
 #[cfg(test)]
 mod tests {

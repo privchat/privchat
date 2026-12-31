@@ -222,10 +222,14 @@ class CapacityOutcomes(unittest.TestCase):
             path.write_bytes(b"logic_read_failure other lookup refused\n" + b"x"*1048576 +
                 b"\nlogic_read_failure snapshot admission refused\n"*2 +
                 b"logic_read_failure notice grant timeout\n"
+                b"logic_read_failure snapshot grant_pool timeout\n"
+                b"logic_read_failure heads grant_query refused\n"
+                b"logic_read_failure snapshot grant_query timeout sensitive\n"
                 b"logic_read_failure snapshot lookup timeout raw\n"
                 b"logic_read_failure secret lookup timeout\n"
                 b"logic_read_failure delivery lookup refused")
-            self.assertEqual(logic_failures(path), {"snapshot admission refused": 2, "notice grant timeout": 1})
+            self.assertEqual(logic_failures(path), {"snapshot admission refused": 2, "notice grant timeout": 1,
+                "snapshot grant_pool timeout": 1, "heads grant_query refused": 1})
 
     def test_snapshot_failure_diagnostics_sum_voters_and_ignore_unknowns(self):
         with tempfile.TemporaryDirectory() as directory:

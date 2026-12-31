@@ -80,11 +80,18 @@ pub(super) async fn exercise(
     } else {
         db.to_owned()
     };
+    let rtc_writer = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
+        std::env::var("PRIVCHAT_TEST_RTC_URL")?
+    } else {
+        db.to_owned()
+    };
     let service = ModerationService::connect(db)
         .await?
         .with_channels(&writer)
         .await?
         .with_call_mutations(&mutator, config)
+        .await?
+        .with_rtc_settings(&rtc_writer)
         .await?
         .with_call_peers(&signaller)
         .await?
@@ -394,6 +401,11 @@ pub(super) async fn check_invites(
         _ => anyhow::bail!("concurrent invitations must admit exactly one caller"),
     };
     assert_eq!(winner.id, id);
+    let current = rtc::remote(link, regional, &Rtc::Admin).await?.unwrap();
+    assert!(matches!(
+        rtc::remote(link, regional, &disable(&current.revision)).await?,
+        Err(Failure::Conflict(_))
+    ));
     winner.id += 2;
     assert!(
         matches!(send_invite(link,regional,&winner).await?,Outcome::Accepted(r) if r.call.call_id==id)
@@ -455,7 +467,8 @@ pub(super) async fn check_invites(
         ))
         .await,
         "remote peer round trip",
-    )
+    )?;
+    Box::pin(check_rtc(pool, link, regional)).await
 }
 
 async fn cleanup_ended(pool: &PgPool, id: u64) -> Result<()> {
@@ -661,6 +674,83 @@ async fn check_peer(
     cleanup_ended(pool, id).await?;
     sqlx::query("DELETE FROM privchat_channels WHERE channel_id=$1")
         .bind(channel)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+use privchat_logic::call_store::rtc::{
+    self, Failure, Request as Rtc, RtcSettings, UpdateRtcSettings,
+};
+pub(super) fn disable(revision: &str) -> Rtc {
+    Rtc::Update(UpdateRtcSettings {
+        expected_revision: revision.into(),
+        settings: RtcSettings {
+            enabled: false,
+            livekit_url: String::new(),
+            api_key_env: String::new(),
+            api_secret_env: String::new(),
+        },
+    })
+}
+async fn check_rtc(pool: &PgPool, link: &Remote<'_>, regional: bool) -> Result<()> {
+    let view = rtc::remote(link, regional, &Rtc::Public)
+        .await?
+        .unwrap()
+        .into_json();
+    assert!(view.get("settings").is_none() && view.get("runtimeAvailable").is_none());
+    assert!(!view.to_string().contains("Env") && !view.to_string().contains("local-fixture"));
+    assert_eq!(view["components"]["rtc"]["enabled"], true);
+    let old = view["revision"].as_str().unwrap();
+    let mut invalid = disable(old);
+    if let Rtc::Update(ref mut request) = invalid {
+        request.settings.api_key_env = "DATABASE_URL".into();
+    }
+    assert!(matches!(
+        rtc::remote(link, regional, &invalid).await?,
+        Err(Failure::Invalid(_))
+    ));
+    let update = disable(old);
+    let (a, b) = tokio::join!(
+        rtc::remote(link, regional, &update),
+        rtc::remote(link, regional, &update)
+    );
+    let applied = match (a?, b?) {
+        (Ok(v), Err(Failure::Conflict(_))) | (Err(Failure::Conflict(_)), Ok(v)) => v,
+        _ => anyhow::bail!("RTC update must have a single winner"),
+    };
+    assert_ne!(applied.revision, old);
+    assert!(matches!(
+        rtc::remote(link, regional, &update).await?,
+        Err(Failure::Conflict(_))
+    ));
+    let public = rtc::remote(link, regional, &Rtc::Public)
+        .await?
+        .unwrap()
+        .into_json();
+    assert_eq!(public["components"]["rtc"]["enabled"], false);
+    assert_eq!(public["revision"], applied.revision);
+    let admin = rtc::remote(link, regional, &Rtc::Admin)
+        .await?
+        .unwrap()
+        .into_json();
+    assert_eq!(admin, applied.into_json());
+    sqlx::query("UPDATE privchat_component_config SET settings=jsonb_set(settings,'{apiSecretEnv}',to_jsonb('DATABASE_URL'::text)) WHERE component='rtc'").execute(pool).await?;
+    assert!(rtc::remote(link, regional, &Rtc::Public).await.is_err());
+    let repair = rtc::remote(link, regional, &Rtc::Admin)
+        .await?
+        .unwrap()
+        .into_json();
+    assert_eq!(repair["runtimeAvailable"], false);
+    assert_eq!(repair["settings"]["apiSecretEnv"], "");
+    assert!(rtc::remote(
+        link,
+        regional,
+        &disable(repair["revision"].as_str().unwrap())
+    )
+    .await?
+    .is_ok());
+    sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc'")
         .execute(pool)
         .await?;
     Ok(())
