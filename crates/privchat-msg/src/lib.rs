@@ -5,6 +5,7 @@ pub mod admission;
 pub mod archive;
 pub mod bootstrap;
 pub mod config;
+pub mod forward;
 pub mod log_context;
 pub mod storage;
 pub mod projector;

@@ -56,10 +56,8 @@ impl Headroom {
         };
         // Until applied locally a forwarded command may be absent from
         // this log, or present but uncommitted. Charge it conservatively.
-        for (_, bytes) in forwarded.pending.values() {
-            room.entries = room.entries.saturating_sub(1);
-            room.bytes = room.bytes.saturating_sub(*bytes);
-        }
+        room.entries = room.entries.saturating_sub(forwarded.len() as u64);
+        room.bytes = room.bytes.saturating_sub(forwarded.pending_bytes());
         Ok(room)
     }
 

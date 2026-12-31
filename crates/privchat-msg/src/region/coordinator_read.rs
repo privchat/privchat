@@ -70,7 +70,7 @@ mod tests {
         pump(&mut nodes, &mut wire, false)?;
         let path = nodes[0].config.path();
         let applied = nodes[0].raw.store().applied;
-        let nonce = nodes[0].nonce;
+        let nonce = nodes[0].forward.nonce();
         let (client, mut queue) = fixture();
         let (result, run) = tokio::join!(client.read_positions(), async {
             // Deliver the probe to both followers but discard all replies to
@@ -80,7 +80,7 @@ mod tests {
             assert_eq!(nodes[0].reads.len(), 1);
             let retry = timeout(Duration::from_secs(3), next(&mut queue)).await?;
             nodes[0].calls(vec![Call::Read(retry)], &path, applied)?;
-            assert_eq!(nodes[0].nonce, nonce + 2);
+            assert_eq!(nodes[0].forward.nonce(), nonce + 2);
             assert_eq!(nodes[0].reads.len(), 2);
             pump(&mut nodes, &mut wire, false)?;
             Ok::<_, anyhow::Error>(())

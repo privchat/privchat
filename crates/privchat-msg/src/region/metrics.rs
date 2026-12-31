@@ -441,7 +441,7 @@ impl Snapshot {
         gauge("checkpoint_index", disk.floor());
         gauge(
             "inflight_writes",
-            (node.writes.len() + node.forward.pending.len()) as u64,
+            (node.writes.len() + node.forward.len()) as u64,
         );
         gauge(
             "inflight_reads",

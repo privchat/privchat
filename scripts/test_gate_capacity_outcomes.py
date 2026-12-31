@@ -335,6 +335,7 @@ class CapacityOutcomes(unittest.TestCase):
             root = Path(directory)
             (root/"logic.log").write_text("projection_stage 1 apply lock\n"
                 "projection_stage 3 apply deadline\nprojection_stage 0 cursor missing_row\n"
+                "projection_stage 0 apply cardinality\nprojection_stage 1 apply privilege secret\n"
                 "projection_stage 3 apply unique secret\nprojection_stage 1 apply lock private\nprojection_stage 16 grant pending\n")
             (root/"backup.log").write_text("projection_stage 15 cursor pool\n")
             (root/"raft-1.log").write_text("projection_stage 0 journal pending\n"
@@ -346,7 +347,7 @@ class CapacityOutcomes(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 report_lookup_failures(root, "soak")
             self.assertEqual(out.getvalue().splitlines(), [
-                "soak Logic projection stages {'1 apply lock': 1, '3 apply deadline': 1, '0 cursor missing_row': 1}",
+                "soak Logic projection stages {'1 apply lock': 1, '3 apply deadline': 1, '0 cursor missing_row': 1, '0 apply cardinality': 1}",
                 "soak backup Logic projection stages {'15 cursor pool': 1}",
                 "soak Msg projection stages {'0 journal pending': 2, '1 probe_connect pending': 1, '1 probe_cursor fenced': 1}",
             ])

@@ -4,28 +4,12 @@
 //! completes a waiting client proposal.
 use super::*;
 
-pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, TICKET_SIZE, encode, proposal_bytes};
-const REFUSED: &[u8] = b"shard-refused-v1";
-
-#[derive(Default)]
-pub(super) struct Forward {
-    pub pending: BTreeMap<Ticket, (WriteAnswer, u64)>,
-    last: Option<Ticket>,
-    pub progress: Option<(Binding, u64)>,
-    pub leader_term: u64,
-    pub announced: u64,
-    pub refusals: u64,
-    pub queue_refusals: u64,
-}
+pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, encode, proposal_bytes};
+pub(super) use privchat_msg::forward::Forward;
 
 impl Node {
     pub(super) fn ticket(&mut self) -> Ticket {
-        self.nonce += 1;
-        Ticket {
-            owner: self.raw.store().owner,
-            term: self.raw.raft.term,
-            nonce: self.nonce,
-        }
+        self.forward.ticket(self.raw.store().owner, self.raw.raft.term)
     }
     pub(super) fn bind_owner(&mut self, owner: Binding) -> Result<()> {
         let disk = self.raw.store();
@@ -57,45 +41,10 @@ impl Node {
     // A refusal is narrowly scoped to the authenticated leader and the
     // exact outstanding tickets. It never advances a cursor or returns ACK.
     fn receive_refusal(&mut self, m: &Message, owner: Binding) -> Result<()> {
-        let Some(body) = m.context.strip_prefix(REFUSED) else {
-            return Ok(());
-        };
-        if self.config.group == 0
-            || m.get_msg_type() != MessageType::MsgPropose
-            || m.from == 0
-            || m.from != self.raw.raft.leader_id
-            || m.to != self.config.node_id
-            || m.to != owner.1
-            || owner != self.raw.store().owner
-            || m.term != 0
-            || !m.entries.is_empty()
-            || body.is_empty()
-            || body.len() > 32 * TICKET_SIZE
-            || body.len() % TICKET_SIZE != 0
-        {
+        if self.config.group == 0 || m.to != self.config.node_id || owner != self.raw.store().owner {
             return Ok(());
         }
-        let mut tickets = Vec::with_capacity(body.len() / TICKET_SIZE);
-        for chunk in body.chunks_exact(TICKET_SIZE) {
-            let (Some(ticket), []) = Ticket::unpack(chunk)? else {
-                return Ok(());
-            };
-            if ticket.owner != owner
-                || ticket.term != self.raw.raft.term
-                || tickets.last().is_some_and(|last| *last >= ticket)
-                || !self.forward.pending.contains_key(&ticket)
-            {
-                return Ok(());
-            }
-            tickets.push(ticket);
-        }
-        for ticket in tickets {
-            if let Some((tx, _)) = self.forward.pending.remove(&ticket) {
-                self.forward.refusals = self.forward.refusals.saturating_add(1);
-                let _ = tx.send(Err(authority::AdmissionRejected("shard pressure").into()));
-            }
-        }
-        Ok(())
+        self.forward.receive_refusal(m, owner, self.raw.raft.leader_id, self.raw.raft.term)
     }
 
     // TTL is unnecessary for admission. Both elections are encoded and
@@ -166,19 +115,7 @@ impl Node {
             // never enter Raft after capacity recovers. Restart requires a
             // new election, so the previous term's tickets remain invalid.
             self.forward.last = latest;
-            let mut context = REFUSED.to_vec();
-            for e in &m.entries {
-                // The entire batch passed Ticket::unpack above.
-                context.extend_from_slice(&e.context[..TICKET_SIZE]);
-            }
-            let mut refusal = Message {
-                from: self.config.node_id,
-                to: from,
-                context,
-                reject: true,
-                ..Default::default()
-            };
-            refusal.set_msg_type(MessageType::MsgPropose);
+            let refusal = Forward::refusal(self.config.node_id, from, &m.entries)?;
             return if from == self.config.node_id {
                 self.receive_refusal(&refusal, owner)
             } else {
@@ -209,27 +146,11 @@ impl Node {
             return Ok(());
         }
         msg.to = to;
-        ensure!(msg.entries.len() == replies.len(), "invalid proposal batch");
-        let mut pending = Vec::with_capacity(replies.len());
-        for (entry, tx) in msg.entries.iter_mut().zip(replies) {
-            let ticket = self.ticket();
-            let bytes = proposal_bytes(entry, true);
-            entry.context = ticket.pack(&entry.context);
-            pending.push((ticket, (tx, bytes)));
-        }
-        if to != self.config.node_id && !self.enqueue(&msg)? {
-            self.forward.queue_refusals = self
-                .forward
-                .queue_refusals
-                .saturating_add(pending.len() as u64);
-            for (_, (tx, _)) in pending {
-                let _ = tx.send(Err(authority::AdmissionRejected("shard send queue").into()));
-            }
-            return Ok(());
-        }
-        // No response can be processed until this event-loop turn ends.
-        self.forward.pending.extend(pending);
-        if to == self.config.node_id {
+        let local = to == self.config.node_id;
+        self.forward.submit(&mut msg, replies, self.raw.store().owner, self.raw.raft.term, |frame| {
+            if local { Ok(true) } else { self.send_budget.enqueue(self.config.group, &self.outbound, frame) }
+        })?;
+        if local {
             self.receive_shard(msg, self.raw.store().owner)?;
         }
         Ok(())

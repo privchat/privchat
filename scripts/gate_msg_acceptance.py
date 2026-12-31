@@ -218,7 +218,8 @@ def projection_stages(data):
     rows = re.findall(
         rb"(?m)^projection_stage ((?:[0-9]|1[0-5]) "
         rb"(?:connect|probe_connect|probe_cursor|cursor_rpc|journal|write_rpc|grant|binding|cursor|apply) "
-        rb"(?:pending|lock|deadlock|pool|fenced|failed|serialization|cancelled|unique|foreign_key|database|connection|missing_row|deadline))\n", data)
+        rb"(?:pending|lock|deadlock|pool|fenced|failed|serialization|cancelled|unique|foreign_key|database|connection|missing_row|deadline|"
+        rb"not_null|check_constraint|cardinality|privilege|aborted|connections|disk_full|memory|shutdown|data_exception))\n", data)
     return Counter(row.decode("ascii") for row in rows)
 
 

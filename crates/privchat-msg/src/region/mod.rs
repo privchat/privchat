@@ -97,7 +97,7 @@ impl ReadPosition {
 type Answer = oneshot::Sender<ReadPosition>;
 // Err is reserved for admission failures before handoff to Raft. Losing
 // the sender after handoff must remain an unknown outcome.
-type WriteAnswer = oneshot::Sender<Result<u64>>;
+use privchat_msg::forward::WriteAnswer;
 enum Call {
     Read(Answer),
     Write(Vec<u8>, Vec<u8>, WriteAnswer, pressure::Reservation),
@@ -923,7 +923,6 @@ struct Node {
     send_budget: Arc<net::Limits>,
     reads: HashMap<Vec<u8>, Vec<Answer>>,
     writes: BTreeMap<u64, WriteAnswer>,
-    nonce: u64,
     applied: watch::Sender<u64>,
 }
 // A worker owns its entire RawNode, including its WAL writer.
@@ -1462,7 +1461,7 @@ impl Node {
         self.journal.flush_micros = self.journal.flush_micros.saturating_add(us);
         for e in committed {
             if let (Some(ticket), _) = shard::Ticket::unpack(&e.context)? {
-                if let Some((tx, _)) = self.forward.pending.remove(&ticket) {
+                if let Some(tx) = self.forward.take_applied(ticket) {
                     // Exercise an ambiguous outcome after apply, before the RPC response.
                     #[cfg(test)]
                     if std::env::var("PRIVCHAT_PARTITION_FIXTURE").as_deref() == Ok("1")
@@ -1596,7 +1595,7 @@ impl Node {
         for c in calls {
             match c {
                 Call::Read(tx) => {
-                    if self.forward.pending.values().any(|(p, _)| p.is_closed())
+                    if self.forward.unresolved()
                         || self.writes.values().any(|p| p.is_closed())
                         || replies.iter().any(|p| p.is_closed())
                         || tx.is_closed()
@@ -1613,7 +1612,7 @@ impl Node {
                     let mut next = room.clone();
                     let bytes: usize = rows.iter().map(|(e, _, _)| e.data.len()).sum();
                     if rows.iter().any(|(_, tx, _)| tx.is_closed())
-                        || self.forward.pending.len()
+                        || self.forward.len()
                             + self.writes.len()
                             + entries.len()
                             + rows.len()
@@ -1649,7 +1648,7 @@ impl Node {
                     if tx.is_closed() {
                         continue;
                     }
-                    if self.forward.pending.len() + self.writes.len() + entries.len() >= write_limit
+                    if self.forward.len() + self.writes.len() + entries.len() >= write_limit
                         || size + data.len() > FRAME_LIMIT / 2
                     {
                         let _ = tx.send(Err(authority::AdmissionRejected("write limit").into()));
@@ -1861,7 +1860,6 @@ pub async fn run(
             send_budget: send_budget.clone(),
             reads: HashMap::new(),
             writes: BTreeMap::new(),
-            nonce: 0,
         });
     }
     let client = Arc::new(Client {
@@ -1921,9 +1919,9 @@ pub async fn run(
                 // tickets can no longer commit. Release their waiters.
                 let disk = n.raw.store();
                 if disk.applied > 0 && disk.term(disk.applied)? == n.raw.raft.term {
-                    n.forward.pending.retain(|t, _| t.term >= n.raw.raft.term);
+                    n.forward.applied_prefix(n.raw.raft.term);
                 }
-                if serving.is_some() && n.forward.pending.values().any(|(tx, _)| tx.is_closed()) {
+                if serving.is_some() && n.forward.unresolved() {
                     eprintln!("unresolved shard proposal, fencing coordinator");
                     retire();
                 }
@@ -2380,7 +2378,6 @@ mod tests {
                 send_budget: net::Limits::new(groups, Some(1..=3)),
                 reads: HashMap::new(),
                 writes: BTreeMap::new(),
-                nonce: 0,
                 applied: watch::channel(applied).0,
             });
         }
@@ -3488,7 +3485,7 @@ mod tests {
             available,
             nodes[0].send_budget.total[net::LOG].available_permits()
         );
-        assert_eq!(nodes[0].forward.pending.len(), 1);
+        assert_eq!(nodes[0].forward.len(), 1);
         let (payload, _permit) = held.try_recv()?;
         nodes[0].outbound.get_mut(&2).unwrap()[net::LOG] = original;
         let _exhausted = nodes[0].send_budget.total[net::LOG]
@@ -3501,7 +3498,7 @@ mod tests {
             .unwrap_err()
             .is::<authority::AdmissionRejected>());
         assert_eq!(nodes[0].forward.queue_refusals, 2);
-        assert_eq!(nodes[0].forward.pending.len(), 1);
+        assert_eq!(nodes[0].forward.len(), 1);
         // Queue acceptance and a subsequent connectivity error are both
         // insufficient evidence of the original proposal's outcome.
         nodes[0].raw.report_unreachable(2);
@@ -3512,7 +3509,7 @@ mod tests {
         nodes[1].receive_shard(wire::decode(&payload[1..])?, owner)?;
         pump(&mut nodes, &mut queue, false)?;
         assert_eq!(first.try_recv()??, before + 1);
-        assert!(nodes[0].forward.pending.is_empty());
+        assert!(nodes[0].forward.is_empty());
         Ok(())
     }
 
@@ -3912,14 +3909,14 @@ mod tests {
             .to_string()
             .contains("rejected before Raft"));
         assert_eq!(nodes[0].raw.store().last_index()?, base);
-        assert_eq!(nodes[0].forward.pending.len(), 1);
+        assert_eq!(nodes[0].forward.len(), 1);
         let (buf, _) = queue.try_recv()?;
         let msg = wire::decode(&buf[1..])?;
         assert_eq!(msg.entries.len(), 1);
         nodes[1].receive_shard(msg, owner)?;
         pump(&mut nodes, &mut queue, false)?;
         assert_eq!(ack.try_recv()??, base + 1);
-        assert!(nodes[0].forward.pending.is_empty());
+        assert!(nodes[0].forward.is_empty());
         assert!(nodes[0].raw.store().pending_bytes(base)? <= bytes);
         let (next, mut next_ack) = proposal()?;
         nodes[0].calls(vec![next], root.path(), base + 1)?;
@@ -3969,9 +3966,9 @@ mod tests {
         let mut unknown = refusal.clone();
         *unknown.context.last_mut().unwrap() ^= 64;
         nodes[0].receive_shard(unknown, owner)?;
-        assert_eq!(nodes[0].forward.pending.len(), 2);
+        assert_eq!(nodes[0].forward.len(), 2);
         nodes[0].receive_shard(refusal.clone(), owner)?;
-        assert!(nodes[0].forward.pending.is_empty());
+        assert!(nodes[0].forward.is_empty());
         for rx in [&mut first, &mut second] {
             assert!(rx
                 .try_recv()?
@@ -3986,7 +3983,7 @@ mod tests {
         let (b, mut second) = oneshot::channel();
         nodes[0].forward_batch(proposal, vec![a, b])?;
         nodes[0].receive_shard(refusal, owner)?;
-        assert_eq!(nodes[0].forward.pending.len(), 2);
+        assert_eq!(nodes[0].forward.len(), 2);
         assert_eq!(nodes[0].forward.refusals, 2);
         let (buf, _) = queue.try_recv()?;
         let retry = wire::decode(&buf[1..])?;
