@@ -368,14 +368,7 @@ impl Preflight {
         };
         if !current
             || binding != self.origin.binding
-            || !self
-                .routes
-                .sessions
-                .get(&(self.link, self.origin.session))
-                .is_some_and(|v| *v == id)
-            || !self.routes.nodes.get(&self.link).is_some_and(|n| {
-                n.generation == self.origin.generation && n.last.elapsed().as_secs() < LEASE_SECS
-            })
+            || !self.routes.delivery_live(id, self.link, &self.origin, false)
         {
             return Err(Bytes::new());
         }
@@ -486,6 +479,8 @@ struct RegisterFrame {
 }
 
 struct Node {
+    // Link loss removes this entire namespace before any callbacks run.
+    sessions: HashMap<u64, SessionId>,
     routed: bool,
     id: String,
     generation: u64,
@@ -496,7 +491,6 @@ struct Node {
 pub(super) struct Routes {
     nodes: DashMap<SessionId, Node>,
     owners: DashMap<String, GateOwner>,
-    sessions: DashMap<(SessionId, u64), SessionId>,
     reverse: DashMap<SessionId, (SessionId, Origin, CancellationToken)>,
     next: AtomicU64,
 }
@@ -531,18 +525,26 @@ impl Routes {
     // A reverse map entry may outlive its registration until the link
     // actor drains callbacks. Never hold a map guard across transport I/O.
     fn delivery_live(&self, id: SessionId, link: SessionId, origin: &Origin, closing_ack: bool) -> bool {
-        let registered = self.nodes.get(&link).is_some_and(|node| {
-            node.id == origin.gate && node.generation == origin.generation
-                && node.last.elapsed().as_secs() < LEASE_SECS
-        });
-        if !registered {
+        let Some(node) = self.nodes.get(&link) else { return false };
+        if node.id != origin.gate || node.generation != origin.generation
+            || node.last.elapsed().as_secs() >= LEASE_SECS
+        {
             return false;
         }
-        match self.sessions.get(&(link, origin.session)) {
+        match node.sessions.get(&origin.session) {
             Some(current) => *current == id,
             // CLOSE may be received before the response to DROP_SESSION.
             None => closing_ack,
         }
+    }
+
+    fn unlink(&self, link: SessionId) -> Option<Node> {
+        let (_, node) = self.nodes.remove(&link)?;
+        self.detach(&node.id, link);
+        for &id in node.sessions.values() {
+            self.retire(id);
+        }
+        Some(node)
     }
 
     fn retire(&self, id: SessionId) {
@@ -706,7 +708,9 @@ impl Ingress {
         });
     }
     async fn disconnect(&self, link: SessionId, session: u64) {
-        if let Some((_, id)) = self.routes.sessions.remove(&(link, session)) {
+        let id = self.routes.nodes.get_mut(&link)
+            .and_then(|mut node| node.sessions.remove(&session));
+        if let Some(id) = id {
             self.routes.retire(id);
             if let Some(node) = self.routes.nodes.get(&link) {
                 node.retirements.retire(id, self.backend.clone());
@@ -763,6 +767,7 @@ impl Ingress {
             self.routes.nodes.insert(
                 link,
                 Node {
+                    sessions: HashMap::new(),
                     id: reg.gate,
                     routed: via.is_some(),
                     generation,
@@ -781,15 +786,12 @@ impl Ingress {
             .await?;
             return Ok(());
         }
-        let (gate, generation, routed) = {
-            let mut node = self.routes.nodes.get_mut(&link).context("not registered")?;
-            ensure!(node.last.elapsed().as_secs() < LEASE_SECS, "lease expired");
-            if ext == HEARTBEAT {
+        if ext == HEARTBEAT {
+            {
+                let mut node = self.routes.nodes.get_mut(&link).context("not registered")?;
+                ensure!(node.last.elapsed().as_secs() < LEASE_SECS, "lease expired");
                 node.last = Instant::now();
             }
-            (node.id.clone(), node.generation, node.routed)
-        };
-        if ext == HEARTBEAT {
             let mut response = Bytes::from_static(b"ok");
             if !p.payload().is_empty() {
                 let revision = u64::from_be_bytes(p.payload().as_ref().try_into()?);
@@ -804,13 +806,15 @@ impl Ingress {
         }
         if ext == CLOSE {
             let sid = u64::from_be_bytes(p.payload().as_ref().try_into()?);
+            ensure!(self.routes.nodes.get(&link).is_some_and(|n| n.last.elapsed().as_secs() < LEASE_SECS),
+                "unregistered or expired link");
             self.disconnect(link, sid).await;
             return Ok(());
         }
         use crate::regional::ingress::{ingress_channel, Route, FROZEN};
         let (hint, ext) = match Route::parse(ext)? {
             Some((hint, origin)) => {
-                ensure!(routed && reply.is_some(), "unexpected routed frame");
+                ensure!(reply.is_some(), "unexpected routed frame");
                 (Some(hint), origin)
             }
             None => (None, ext),
@@ -820,37 +824,40 @@ impl Ingress {
             ensure!(self.directory.as_ref().is_none_or(|v| v.live()), "Msg directory lease expired");
         }
         ensure!(!open || hint.is_none(), "routed open");
-        let (o, trace, budget) = Origin::decode_link(if open { p.payload() } else { ext }, routed)?;
-        ensure!(
-            o.gate == gate && o.generation == generation,
-            "gate identity mismatch"
-        );
-        let key = (link, o.session);
+        let (o, trace, budget, existing) = {
+            let node = self.routes.nodes.get(&link).context("not registered")?;
+            ensure!(node.last.elapsed().as_secs() < LEASE_SECS, "lease expired");
+            ensure!(hint.is_none() || node.routed, "unexpected routed frame");
+            let (o, trace, budget) = Origin::decode_link(if open { p.payload() } else { ext }, node.routed)?;
+            ensure!(o.gate == node.id && o.generation == node.generation, "gate identity mismatch");
+            let existing = node.sessions.get(&o.session).copied();
+            (o, trace, budget, existing)
+        };
         if open {
             let r = reply.context("open requires request")?;
-            ensure!(
-                o.binding.is_none() && !self.routes.sessions.contains_key(&key),
-                "duplicate open"
-            );
-            if self
-                .routes
-                .nodes
-                .get(&link)
-                .is_none_or(|node| node.retirements.overloaded())
-            {
+            ensure!(o.binding.is_none() && existing.is_none(), "duplicate open");
+            let source =
+                privchat_internal::link::decode_source(o.source).context("unknown address source")?;
+            let opened = {
+                let mut node = self.routes.nodes.get_mut(&link).context("not registered")?;
+                ensure!(node.generation == o.generation && !node.sessions.contains_key(&o.session),
+                    "stale or duplicate open");
+                if node.retirements.overloaded() {
+                    None
+                } else {
+                    let id = SessionId::new(self.routes.next.fetch_add(1, Ordering::Relaxed) + 1);
+                    node.sessions.insert(o.session, id);
+                    Some(id)
+                }
+            };
+            let Some(id) = opened else {
                 r.respond(Bytes::new()).await?;
                 return Ok(());
-            }
-            let id = SessionId::new(self.routes.next.fetch_add(1, Ordering::Relaxed) + 1);
-            self.routes.sessions.insert(key, id);
-            self.routes
-                .reverse
-                .insert(id, (link, o.clone(), CancellationToken::new()));
+            };
+            self.routes.reverse.insert(id, (link, o.clone(), CancellationToken::new()));
             let mut info = ConnectionInfo::default();
             info.peer_addr = o.peer;
             info.session_id = id;
-            let source =
-                privchat_internal::link::decode_source(o.source).context("unknown address source")?;
             if source != IngressSource::Direct {
                 info = info.with_ingress(IngressAddr {
                     addr: o.client,
@@ -867,7 +874,7 @@ impl Ingress {
             r.respond(Bytes::from_static(b"ok")).await?;
             return Ok(());
         }
-        let Some(id) = self.routes.sessions.get(&key).map(|v| *v) else {
+        let Some(id) = existing else {
             if let Some(r) = reply {
                 r.respond(Bytes::new()).await?;
             }
@@ -898,7 +905,7 @@ impl Ingress {
             if let Some(r) = reply {
                 r.respond(Bytes::new()).await?;
             }
-            self.disconnect(link, key.1).await;
+            self.disconnect(link, o.session).await;
             return Ok(());
         }
         if let Some(hint) = hint {
@@ -1005,26 +1012,8 @@ impl SessionHandler for Ingress {
     }
     async fn on_disconnected(&self, link: SessionId, _: CloseReason) {
         self.pending.remove(&link);
-        if let Some((_, n)) = self.routes.nodes.remove(&link) {
-            self.routes.detach(&n.id, link);
-            let ids: Vec<_> = self
-                .routes
-                .sessions
-                .iter()
-                .filter(|s| s.key().0 == link)
-                .map(|s| s.key().1)
-                .collect();
-            // Remove all targets before draining callbacks. A dead Gate must not
-            // serialize N client disconnects behind one slow presence update.
-            let retired: Vec<_> = ids
-                .into_iter()
-                .filter_map(|sid| {
-                    let (_, id) = self.routes.sessions.remove(&(link, sid))?;
-                    self.routes.retire(id);
-                    Some(id)
-                })
-                .collect();
-            for id in retired {
+        if let Some(n) = self.routes.unlink(link) {
+            for id in n.sessions.into_values() {
                 n.retirements.retire(id, self.backend.clone());
             }
             n.retirements.finish().await;
@@ -1102,22 +1091,36 @@ mod retirement_tests {
             client: "127.0.0.1:1".parse().unwrap(), peer: "127.0.0.1:1".parse().unwrap(),
             transport: 1, source: 1, binding: None,
         };
-        let key = (link, origin.session);
-        routes.sessions.insert(key, id);
+        let key = origin.session;
         let live = |closing| routes.delivery_live(id, link, &origin, closing);
         assert!(!live(false));
         routes.nodes.insert(link, Node {
+            sessions: HashMap::from([(key, id)]),
             id: origin.gate.clone(), generation: 3, last: Instant::now(),
             routed: true, retirements: Default::default(),
         });
+        let other = SessionId::new(7);
+        let previous = SessionId::new(8);
+        let retired = CancellationToken::new();
+        routes.nodes.insert(other, Node {
+            sessions: HashMap::from([(key, previous)]),
+            id: origin.gate.clone(), generation: 2, last: Instant::now(),
+            routed: true, retirements: Default::default(),
+        });
+        routes.reverse.insert(previous, (other, Origin { generation: 2, ..origin.clone() }, retired.clone()));
+        routes.reverse.insert(id, (link, origin.clone(), CancellationToken::new()));
+        assert_eq!(routes.unlink(other).unwrap().sessions.len(), 1);
+        assert!(routes.unlink(other).is_none());
+        assert!(retired.is_cancelled());
+        assert!(!routes.reverse.get(&id).unwrap().2.is_cancelled());
         assert!(live(false));
-        routes.sessions.remove(&key);
+        routes.nodes.get_mut(&link).unwrap().sessions.remove(&key);
         assert!(!live(false));
         assert!(live(true));
-        routes.sessions.insert(key, SessionId::new(5));
+        routes.nodes.get_mut(&link).unwrap().sessions.insert(key, SessionId::new(5));
         assert!(!live(true));
         assert!(!live(false));
-        routes.sessions.insert(key, id);
+        routes.nodes.get_mut(&link).unwrap().sessions.insert(key, id);
         routes.nodes.get_mut(&link).unwrap().generation = 6;
         assert!(!live(false));
         routes.nodes.get_mut(&link).unwrap().generation = 3;

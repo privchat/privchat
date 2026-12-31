@@ -4837,3 +4837,18 @@ intermittent timeout is still open and no deadline was increased.
 The third suite attempt passed 96 standalone tests, 104 executable tests,
 three explicit PostgreSQL recovery cases and the two-Logic directory case.
 The dev Msg executable linked. Release cluster validation remains separate.
+
+### Gate link teardown under concurrent delivery
+
+Msg keeps virtual sessions in the owning link's map. Unregistering a
+link detaches that map before cancelling deliveries or draining callbacks.
+Cleanup visits only that link's map capacity, with no global session scan
+or temporary ID vectors. Ordinary frames take a shared registration guard
+and no longer clone the Gate name. Preflight and return delivery check the
+same registration, lease and session mapping.
+
+All seven server link tests passed, including removal of an older link
+with the same public session number and preservation of the replacement
+delivery token. The server dependency check passed. This checks isolation,
+not a throughput or tail latency improvement. The running soak uses an
+earlier revision.
