@@ -2329,6 +2329,8 @@ with ExitStack() as stack:
                         WHERE original.message_id={first_message}""") == "1"
         print("login notice retry intervals ms", claims[1][0]-claims[0][0], claims[2][0]-claims[1][0], flush=True)
         print("PASS login notice retried with original message ID", flush=True)
+        from gate_msg_acceptance import verify_owner_devices
+        verify_owner_devices(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
         verify_login_history(db, admin, sql, subject, tmp/"postgres.log", revoke=True)
         print("PASS standalone Logic login history with SELECT-only role", flush=True)
         from gate_msg_acceptance import verify_direct_lookup, verify_system_senders

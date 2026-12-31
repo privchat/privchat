@@ -3610,3 +3610,21 @@ the latter. The routed two-group crash fixture replaced Logic, promoted
 PostgreSQL and confirmed matching applied prefixes [52, 17] on three
 voters. Recovery took 22.613 seconds in this run. These functional tests
 do not establish release capacity or 24-hour stability.
+
+## User-scoped administrative device reads
+
+The authenticated management routes `GET /api/service/users/{user_id}/devices`
+and `GET /api/service/devices?user_id=...` share the Logic owner list used
+by device/list. Security reset, unban and per-user security inspection use
+the same source for device enumeration. The admin response keeps its
+existing app_id mapping from app_version. Devices without activity follow
+active devices, with creation time and UUID breaking ties. The remote
+response is subject to the same 1 MiB bound as device/list. A failed read
+aborts the operation before any security changes.
+
+The directory fixture checks both HTTP responses against the owner's UUIDs,
+checks authentication and attributes both SELECTs to Logic. It revokes
+last_ip access from channel_writer and requires both requests to fail,
+then restores the grant. The regional crash fixture repeats the positive
+checks on both sides of failover. Unfiltered fleet listing, total counts
+and UUID-only detail still use Msg SQL.

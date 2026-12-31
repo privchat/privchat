@@ -614,27 +614,22 @@ impl DeviceManagerDb {
 
     /// 获取用户的所有设备
     pub async fn get_user_devices(&self, user_id: u64) -> Result<Vec<DeviceItem>> {
-        let devices = sqlx::query!(
-            r#"
-            SELECT 
-                device_id,
-                device_name,
-                device_model,
-                device_type,
-                app_version,
-                session_state as "session_state: i16",
-                last_active_at,
-                last_ip as ip_address,
-                created_at
-            FROM privchat_devices
-            WHERE user_id = $1
-            ORDER BY last_active_at DESC
-            "#,
-            user_id as i64,
-        )
-        .fetch_all(&*self.db_pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询设备列表失败: {}", e)))?;
+        let owner = i64::try_from(user_id).ok().filter(|id| *id > 0)
+            .ok_or_else(|| ServerError::BadRequest("invalid device owner".into()))?;
+        let unavailable = || ServerError::ServiceUnavailable("device list unavailable".into());
+        let devices = {
+            let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+            let reads = privchat_logic::channel::entities::Reads {
+                pool: self.pool(),
+                remote: self.session_reader.get().map(|view| {
+                    privchat_internal::directory_link::moderation::Remote {
+                        view,
+                        trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
+                    }
+                }),
+            };
+            reads.device_list(owner).await.map_err(|_| unavailable())?
+        };
 
         let items: Vec<DeviceItem> = devices
             .into_iter()
@@ -652,7 +647,7 @@ impl DeviceManagerDb {
                     .unwrap_or_else(|| Utc::now()),
                     created_at: chrono::DateTime::from_timestamp_millis(d.created_at)
                         .unwrap_or_else(|| Utc::now()),
-                    ip_address: d.ip_address.unwrap_or_default(),
+                    ip_address: d.last_ip.unwrap_or_default(),
                     is_current: false,
                 }
             })

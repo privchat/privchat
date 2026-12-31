@@ -638,6 +638,37 @@ def verify_direct_lookup(db, admin, sql, pg_log, *, revoke=False):
         assert lookup(left, right)["channel_id"] == channel
 
 
+def verify_owner_devices(db, admin, sql, subject, pg_log, *, revoke=False):
+    owner = admin_reader(db, admin, f"users/{subject}/devices")
+    listing = admin_reader(db, admin, "devices")
+    query = f"?user_id={subject}"
+    owner("", 401, False)
+    listing(query, 401, False)
+    expected = sql(f"SELECT device_id FROM privchat_devices WHERE user_id={subject} ORDER BY device_id").splitlines()
+    if not expected:
+        raise ValueError("no devices for admin fixture")
+    offset = pg_log.stat().st_size
+    data = owner("")
+    assert data["user_id"] == subject
+    for page in (data, listing(query)):
+        assert page["total"] == len(expected)
+        assert sorted(row["device_id"] for row in page["devices"]) == expected
+    with pg_log.open("rb") as log:
+        log.seek(offset)
+        readers = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* owner device list \*/", log.read())
+    role = b"logic-channels" if revoke else b"logic-planner"
+    if len(readers) < 2 or set(readers) != {role}:
+        raise ValueError("admin device reads outside Logic or missing")
+    if revoke:
+        sql("REVOKE SELECT(last_ip) ON privchat_devices FROM channel_writer")
+        try:
+            owner("", 500)
+            listing(query, 500)
+        finally:
+            sql("GRANT SELECT(last_ip) ON privchat_devices TO channel_writer")
+        assert owner("")["total"] == len(expected)
+
+
 def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
     from directory_fixture import verify_history_session
 
@@ -902,6 +933,7 @@ class Acceptance:
                 return set(rows.splitlines())
             initial_logins = login_rows()
             print(LOGIN_VERIFIED, flush=True)
+            verify_owner_devices(self.db, self.admin, self.sql, subject, d/"postgres.log")
             verify_login_history(self.db, self.admin, self.sql, subject, d/"postgres.log")
             verify_direct_lookup(self.db, self.admin, self.sql, d/"postgres.log")
             verify_system_senders(self.db, self.admin, self.sql, d/"postgres.log", stall=False)
@@ -1048,6 +1080,7 @@ class Acceptance:
             print("remote login audit preserved", flush=True)
             assert self.preference_snapshot(pref_user, pref_channel) == pref_before
             print("remote preferences recovered", flush=True)
+            verify_owner_devices(self.db, self.admin, self.sql, subject, planner_log)
             verify_login_history(self.db, self.admin, self.sql, subject, planner_log)
             verify_direct_lookup(self.db, self.admin, self.sql, planner_log)
             verify_system_senders(self.db, self.admin, self.sql, planner_log, stall=True, repair_dir=d)
