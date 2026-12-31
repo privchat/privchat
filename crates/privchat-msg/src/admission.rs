@@ -60,25 +60,25 @@ pub struct Generation(std::sync::Mutex<History>);
 /// Only a definitive outcome can release this fence. Dropping an ambiguous
 /// proposal intentionally keeps its stripes busy until the coordinator retires.
 #[must_use]
-pub struct Pending<'a> {
+pub struct Pending<'a, S = [usize; 2]> {
     generation: &'a Generation,
-    slots: Option<[usize; 2]>,
+    slots: Option<S>,
 }
-impl Pending<'_> {
+impl<S: AsRef<[usize]>> Pending<'_, S> {
     pub fn resolve(self) {
-        self.generation.update(self.slots, false);
+        self.generation
+            .update(self.slots.as_ref().map(AsRef::as_ref), false);
     }
 }
 impl Generation {
-    fn slots((channel, sender): (u64, u64)) -> [usize; 2] {
-        // Mix Snowflake IDs before masking. A collision only forces a fresh read.
+    fn slot(id: u64) -> usize {
         use std::hash::{DefaultHasher, Hasher};
-        let slot = |id| {
-            let mut h = DefaultHasher::new();
-            h.write_u64(id);
-            h.finish() as usize % STRIPES
-        };
-        [slot(channel), STRIPES + slot(sender)]
+        let mut h = DefaultHasher::new();
+        h.write_u64(id);
+        h.finish() as usize % STRIPES
+    }
+    fn slots((channel, sender): (u64, u64)) -> [usize; 2] {
+        [Self::slot(channel), STRIPES + Self::slot(sender)]
     }
     pub fn quiet(&self) -> Option<u64> {
         let h = self.0.lock().unwrap();
@@ -98,18 +98,40 @@ impl Generation {
     }
     pub fn begin(&self, keys: Option<(u64, u64)>) -> Pending<'_> {
         let slots = keys.map(Self::slots);
-        self.update(slots, true);
+        self.update(slots.as_ref().map(AsRef::as_ref), true);
         Pending {
             generation: self,
             slots,
         }
     }
-    fn update(&self, slots: Option<[usize; 2]>, start: bool) {
+    /// Mark the entire batch under one lock before handing it to Raft.
+    /// Duplicated senders and stripe collisions share one mark per batch.
+    pub(crate) fn begin_series(&self, channel: u64, senders: &[u64]) -> Pending<'_, Vec<usize>> {
+        let slots = if channel == 0 || senders.is_empty() || senders.contains(&0) {
+            None
+        } else {
+            let mut slots = Vec::with_capacity(senders.len() + 1);
+            slots.push(Self::slot(channel));
+            for &sender in senders {
+                let slot = STRIPES + Self::slot(sender);
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+            Some(slots)
+        };
+        self.update(slots.as_deref(), true);
+        Pending {
+            generation: self,
+            slots,
+        }
+    }
+    fn update(&self, slots: Option<&[usize]>, start: bool) {
         let mut h = self.0.lock().unwrap();
         let now = h.all.changed.saturating_add(1);
         h.all.update(now, start);
         if let Some(slots) = slots {
-            for slot in slots {
+            for &slot in slots {
                 h.keys[slot].update(now, start);
             }
         } else {
@@ -278,4 +300,43 @@ fn concurrent_channels_keep_sender_fenced_through_last_completion() {
     let after = generation.quiet().unwrap();
     assert_eq!(after - before, 16);
     assert!(generation.valid(after, (99, 11)));
+}
+
+#[test]
+fn batch_fences_all_senders_and_survives_overlapping_stripes() {
+    let g = Generation::default();
+    let before = g.snapshot().unwrap();
+    let collision = (100..)
+        .find(|&n| Generation::slot(n) == Generation::slot(11))
+        .unwrap();
+    let first = g.begin_series(41, &[11, 12, 11, collision]);
+    let during = g.snapshot().unwrap();
+    assert!(g.quiet().is_none());
+    assert!(g.valid(before, (42, 13)));
+    for key in [(41, 13), (42, 11), (42, 12), (42, collision)] {
+        assert!(!g.valid(before, key));
+        assert!(!g.valid(during, key));
+    }
+    let second = g.begin(Some((43, collision)));
+    first.resolve();
+    let after = g.snapshot().unwrap();
+    assert!(!g.valid(after, (42, 11)));
+    assert!(!g.valid(during, (42, 12)));
+    assert!(g.valid(after, (42, 12)));
+    assert!(g.valid(after, (41, 13)));
+    second.resolve();
+    assert!(g.valid(g.quiet().unwrap(), (42, 11)));
+    let _ = g.begin_series(41, &[11, 12]); // lost receipt
+    g.begin_series(41, &[11, 12]).resolve();
+    let now = g.snapshot().unwrap();
+    assert!(g.quiet().is_none());
+    assert!(!g.valid(now, (42, 11)));
+    assert!(!g.valid(now, (42, 12)));
+    assert!(!g.valid(now, (41, 13)));
+    assert!(g.valid(now, (42, 13)));
+    let global = g.begin(None);
+    assert!(g.snapshot().is_none());
+    assert!(!g.valid(now, (42, 13)));
+    global.resolve();
+    assert!(!g.valid(now, (42, 13)));
 }

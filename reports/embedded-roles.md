@@ -4448,3 +4448,20 @@ receipts. Local runs passed 55 standalone library cases, 50 binary cases
 and 8 additional receipt and batch cases. The release wire benchmark,
 disk-full and two PostgreSQL-specific cases were excluded from this run.
 No end-to-end throughput gain is asserted.
+
+### Channel series validation and scoped ingress generations
+
+The standalone Msg library now validates the serialized series, retaining
+decoded device strings for duplicate checks. A verified series marks its
+channel and all sender stripes in one generation update. A system sender
+or unproven claim keeps the global fence. Only a successful contiguous
+receipt sequence or a definitive refusal of every item resolves the marks.
+Unrelated messages remain eligible for the existing one-shot read check.
+Global quiet checks, policy changes and projection barriers still apply.
+
+Local checks passed 57 library and 30 binary cases, including hash
+collisions, overlapping proposals, cancellation after handoff and partial
+receipts. The release wire comparison and an opt-in PG projection case
+were skipped. Channel batching remains opt-in via PRIVCHAT_RAFT_CHANNEL_BATCH.
+The default release workload disables it, so these tests establish no
+default throughput gain.

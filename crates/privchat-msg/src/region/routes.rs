@@ -141,55 +141,8 @@ impl Client {
         result
     }
     pub(super) async fn route_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
-        ensure!(
-            (2..=8).contains(&entries.len()),
-            "invalid message batch size"
-        );
-        ensure!(
-            entries.iter().map(Vec::len).sum::<usize>() <= FRAME_LIMIT / 2,
-            "message batch too large"
-        );
-        let mut last = None;
-        let mut claims = std::collections::HashSet::with_capacity(entries.len());
-        let mut ids = std::collections::HashSet::with_capacity(entries.len());
-        for bytes in &entries {
-            let image: regional::Image = serde_json::from_slice(bytes)?;
-            image.validate()?;
-            let (channel, pts) = image.position().context("missing batch position")?;
-            if let Some((previous, n)) = last {
-                ensure!(
-                    channel == previous && pts.checked_sub(1) == Some(n),
-                    "nonconsecutive message batch"
-                );
-            }
-            let regional::Image::V1(e) = image else {
-                bail!("invalid batch image")
-            };
-            ensure!(
-                e.message.is_some()
-                    && e.files.is_empty()
-                    && e.revoke.is_none()
-                    && e.rename.is_none()
-                    && e.dedup.is_none(),
-                "invalid batch event"
-            );
-            let r = e.registry.as_ref().context("missing batch claim")?;
-            let local = r["local_message_id"].as_i64().context("claim")?;
-            ensure!(
-                local != 0 && ids.insert(e.commit["server_msg_id"].as_i64().context("message id")?),
-                "missing claim or duplicate server message id"
-            );
-            ensure!(
-                claims.insert((
-                    r["sender_id"].as_i64().context("sender")?,
-                    r["device_id"].as_str().context("device")?.to_owned(),
-                    local
-                )),
-                "duplicate batch claim"
-            );
-            last = Some((channel, pts));
-        }
-        let channel = u64::try_from(last.context("empty batch")?.0)?;
+        let batch = privchat_msg::series::validate(&entries)?;
+        let channel = batch.channel();
         let guard = if self.persisted.len() == 1 {
             None
         } else {
@@ -227,7 +180,7 @@ impl Client {
             .calls
             .try_reserve()
             .map_err(|_| authority::AdmissionRejected("channel batch queue unavailable"))?;
-        let pending = self.budget.generation.begin(None);
+        let pending = batch.begin(&self.budget.generation);
         let queued_at = tokio::time::Instant::now();
         for (_, _, permit) in &mut rows {
             permit.queued_at = Some(queued_at);
@@ -613,6 +566,10 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
     let (1, Call::Series(rows)) = queue.try_recv()? else {
         panic!()
     };
+    let in_flight = client.submit_generation().expect("scoped batch");
+    assert!(!client.reuse_message_generation(original, 7, 2));
+    assert!(!client.reuse_message_generation(in_flight, 8, 1));
+    assert!(client.reuse_message_generation(original, 8, 2));
     let mut rows = rows.into_iter();
     let reject = || Err(authority::AdmissionRejected("fixture pressure").into());
     rows.next().unwrap().1.send(reject()).unwrap();
@@ -627,6 +584,10 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
     assert!(client.routes[partition].try_write().is_ok());
     assert!(client.quiet_generation().is_some());
     assert!(!client.reuse_generation(original));
+
+    assert!(!client.reuse_message_generation(in_flight, 7, 2));
+    assert!(!client.reuse_message_generation(in_flight, 8, 1));
+    assert!(client.reuse_message_generation(original, 8, 2));
 
     for final_index in [Some(11), Some(13), None] {
         let future = client.route_series(vec![item(1, 1, 7)?, item(2, 2, 8)?]);
@@ -661,6 +622,34 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
         }
         assert!(client.routes[partition].try_write().is_ok());
     }
+    // Ambiguous batches retain every affected fence, but an unrelated
+    // channel and sender can still validate their own quorum view.
+    let now = client.submit_generation().unwrap();
+    assert!(client.quiet_generation().is_none());
+    assert!(!client.reuse_message_generation(now, 7, 2));
+    assert!(!client.reuse_message_generation(now, 8, 1));
+    assert!(client.reuse_message_generation(original, 8, 2));
+
+    assert!(client.reuse_message_generation(original, 8, 3));
+    let mut other: serde_json::Value = serde_json::from_slice(&item(2, 2, 8)?)?;
+    for field in ["commit", "registry", "message", "outbox"] {
+        other["V1"][field]["sender_id"] = serde_json::json!(3);
+    }
+    let mut cancelled = Box::pin(client.route_series(vec![
+        item(1, 1, 7)?,
+        serde_json::to_vec(&other)?,
+    ]));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    let (1, Call::Series(rows)) = queue.try_recv()? else {
+        panic!("expected a second sender in the same batch")
+    };
+    assert!(!client.reuse_message_generation(original, 8, 3));
+    drop(cancelled);
+    drop(rows);
+    let current = client.submit_generation().unwrap();
+    assert!(!client.reuse_message_generation(current, 8, 3));
+    assert!(client.reuse_message_generation(original, 8, 2));
+    assert!(client.routes[partition].try_write().is_ok());
     Ok(())
 }
 

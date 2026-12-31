@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(serde::Deserialize)]
-enum Timeline {
+pub(crate) enum Timeline {
     V1(Box<Event>),
     Delivered(MessageDeliveryReceiptRecord),
 }
