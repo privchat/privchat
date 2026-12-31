@@ -43,7 +43,7 @@ fn submit(nodes: &mut [Node], wire: &mut TestQueue, leader: usize, pts: i64) -> 
 async fn bind(
     pair: [&Node; 2],
     url: &str,
-) -> Result<(PgPool, projection::Workers, Vec<watch::Receiver<u64>>)> {
+) -> Result<(PgPool, privchat_msg::bootstrap::Workers, Vec<watch::Receiver<u64>>)> {
     let mut receivers = Vec::new();
     let term = pair[0].raw.raft.term;
     let projects = pair

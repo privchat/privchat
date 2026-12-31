@@ -7,7 +7,7 @@ use privchat_msg::projector::Decode;
 #[cfg(test)]
 use privchat_msg::projector::{run_projector, verify_initial_prefix, log_term};
 pub(super) use privchat_msg::projector::Stats;
-use tokio::task::JoinSet;
+use privchat_msg::bootstrap::{self, Bound, Projector, Workers};
 #[cfg(test)]
 use privchat_internal::ports::FenceLost;
 #[cfg(test)]
@@ -26,44 +26,19 @@ impl Decode for BusinessImage {
     }
 }
 
-pub(super) struct Workers(JoinSet<usize>);
-
-impl Workers {
-    // The Raft loop keeps every applied-index sender alive for the
-    // coordinator's lifetime. Even a clean worker return is unexpected.
-    pub(super) async fn stopped(&mut self) -> anyhow::Error {
-        match self.0.join_next().await {
-            Some(Ok(group)) => anyhow::anyhow!("projector stopped for group={group}"),
-            Some(Err(error)) => anyhow::anyhow!("projector task failed: {error}"),
-            None => anyhow::anyhow!("no projection workers"),
-        }
-    }
-}
-
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
 }
-
-use privchat_msg::bootstrap::{prepare, Projector};
 
 pub(super) async fn start_remote(
     projects: Vec<Projector>,
     remote: privchat::regional::RemoteProjection,
 ) -> Result<Workers> {
     let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
-    let (target, ready) = prepare::<privchat::regional::RemoteStartup, storage::Reader>(
-        projects, &(remote, term),
+    let (_, workers) = bootstrap::start::<privchat::regional::RemoteStartup, storage::Reader, _>(
+        projects, &(remote, term), Bound::run::<BusinessImage>,
     ).await?;
-    let mut workers = JoinSet::new();
-    for worker in ready {
-        let remote = target.clone();
-        workers.spawn(async move {
-            let group = worker.config().group;
-            worker.run::<BusinessImage>(remote).await;
-            group
-        });
-    }
-    Ok(Workers(workers))
+    Ok(workers)
 }
 
 // Fence every group in one transaction before allowing any replay.
@@ -71,30 +46,26 @@ pub(super) async fn start(
     projects: Vec<Projector>,
     source: &privchat::infra::database::ProjectionSource,
 ) -> Result<(ProjectionStore, Workers)> {
-    let (pool, ready) = prepare::<privchat::regional::ProjectionStartup, storage::Reader>(projects, source).await?;
-    let mut workers = JoinSet::new();
-    for worker in ready {
-        let db = pool.clone();
-        workers.spawn(async move {
-            let group = worker.config().group;
-            #[cfg(test)]
-            if group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
-                let marker = worker.config().dir.join("stop-projector");
-                tokio::select! {
-                    _=worker.run::<BusinessImage>(db)=>{},
-                    _=async {
-                        while std::fs::remove_file(&marker).is_err() {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                    }=>{},
+    bootstrap::start::<privchat::regional::ProjectionStartup, storage::Reader, _>(
+        projects, source, run_local,
+    ).await
+}
+
+async fn run_local(worker: Bound, db: ProjectionStore) {
+    #[cfg(test)]
+    if worker.config().group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
+        let marker = worker.config().dir.join("stop-projector");
+        tokio::select! {
+            _=worker.run::<BusinessImage>(db)=>{},
+            _=async {
+                while std::fs::remove_file(&marker).is_err() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                return group;
-            }
-            worker.run::<BusinessImage>(db).await;
-            group
-        });
+            }=>{},
+        }
+        return;
     }
-    Ok((pool, Workers(workers)))
+    worker.run::<BusinessImage>(db).await;
 }
 
 #[cfg(test)]
@@ -245,18 +216,6 @@ mod tests {
         store(&entry)?;
         assert!(verify_initial_prefix::<storage::Reader>(path, 1, 2).is_err());
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn worker_failure_interrupts_supervision_while_other_groups_are_active() {
-        let mut workers = Workers(JoinSet::new());
-        workers.0.spawn(std::future::pending::<usize>());
-        workers.0.spawn(async { panic!("test worker failure") });
-        let err = timeout(Duration::from_secs(2), workers.stopped())
-            .await
-            .unwrap();
-        assert!(err.to_string().contains("projector task failed"));
-        assert_eq!(workers.0.len(), 1);
     }
 
     #[tokio::test]

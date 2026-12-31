@@ -9,7 +9,7 @@ use privchat_internal::ports::{ProjectionBootstrap, ProjectionTarget};
 use prost::Message as _;
 use raft::prelude::Entry;
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinSet};
 
 pub type Projector = (
     Config,
@@ -182,6 +182,44 @@ pub async fn prepare<B: ProjectionBootstrap, J: Journal>(
     Ok((store, workers))
 }
 
+pub struct Workers(JoinSet<usize>);
+
+impl Workers {
+    // The Raft loop keeps every applied-index sender alive for the
+    // coordinator's lifetime. Even a clean worker return is unexpected.
+    pub async fn stopped(&mut self) -> anyhow::Error {
+        match self.0.join_next().await {
+            Some(Ok(group)) => anyhow::anyhow!("projector stopped for group={group}"),
+            Some(Err(error)) => anyhow::anyhow!("projector task failed: {error}"),
+            None => anyhow::anyhow!("no projection workers"),
+        }
+    }
+}
+
+/// Launch every group only after the entire recovery and fencing transaction
+/// succeeds. Dropping the supervisor aborts outstanding group tasks.
+pub async fn start<B: ProjectionBootstrap, J: Journal, F>(
+    projects: Vec<Projector>,
+    source: &B::Source,
+    mut run: impl FnMut(Bound, B::Store) -> F,
+) -> Result<(B::Store, Workers)>
+where
+    B::Store: Clone,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (store, ready) = prepare::<B, J>(projects, source).await?;
+    let mut workers = JoinSet::new();
+    for worker in ready {
+        let group = worker.config().group;
+        let task = run(worker, store.clone());
+        workers.spawn(async move {
+            task.await;
+            group
+        });
+    }
+    Ok((store, Workers(workers)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +278,48 @@ mod tests {
             config.group=group;
             (config,7,watch::channel(0).1,watch::channel(0).0,0,Arc::default())
         }).collect()
+    }
+
+    #[tokio::test]
+    async fn worker_failure_interrupts_supervision_while_other_groups_are_active() {
+        let mut workers = Workers(JoinSet::new());
+        workers.0.spawn(std::future::pending::<usize>());
+        workers.0.spawn(async { panic!("test worker failure") });
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), workers.stopped())
+            .await
+            .unwrap();
+        assert!(err.to_string().contains("projector task failed"));
+        assert_eq!(workers.0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_bootstrap_starts_nothing_and_clean_exit_identifies_group() {
+        let mut groups = vec![];
+        for fault in [Fault::Second, Fault::Commit, Fault::None] {
+            let result =
+                start::<Session, crate::storage::Reader, _>(pair(), &fault, |worker, ()| {
+                    let group = worker.config().group;
+                    groups.push(group);
+                    async move {
+                        if group == 0 {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                })
+                .await;
+            if matches!(fault, Fault::None) {
+                let (_, mut workers) = result.unwrap();
+                assert_eq!(groups, [0, 1]);
+                let error =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), workers.stopped())
+                        .await
+                        .unwrap();
+                assert_eq!(error.to_string(), "projector stopped for group=1");
+            } else {
+                assert!(result.is_err());
+                assert!(groups.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
