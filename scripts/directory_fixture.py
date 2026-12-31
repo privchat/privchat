@@ -444,6 +444,30 @@ def verify_claim_session(log, offset):
 
 
 HEADS_VERIFIED = "remote channel heads verified"
+HISTORY_VERIFIED = "remote SDK history recovered via Logic"
+
+
+def verify_sdk_history(log, offset, output):
+    # Match executions from this SDK invocation only. Never include SQL or
+    # untrusted SDK output in a failure message.
+    if output.splitlines().count("PASS SDK authorized PTS and committed history window") != 1:
+        raise ValueError("missing or duplicate SDK history check")
+    verify_history_queries(log, offset, b"logic-channels")
+
+
+def verify_history_queries(log, offset, role):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    prefix = rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+:\s+"
+    for name, minimum, statement in (
+        ("heads", 1, rb"SELECT c\.channel_id, COALESCE\(p\.current_pts, 0\)\s+FROM privchat_channels c LEFT JOIN privchat_channel_pts p"),
+        ("window", 2, rb"WITH pivot AS MATERIALIZED \(\s+SELECT c\.server_latest_message_pts,c\.server_latest_message_id,"),
+        ("search", 1, rb"SELECT message_id, channel_id, sender_id, message_type, content, created_at\s+FROM privchat_messages m\s+WHERE privchat_search_tokens\(m\.content\)"),
+    ):
+        readers = re.findall(prefix + statement, data)
+        if len(readers) < minimum or set(readers) != {role}:
+            raise ValueError(f"missing or unexpected {name} reader")
 
 
 def verify_heads_session(log, offset):
@@ -492,7 +516,7 @@ def verify_projection_log(lines, *, promotion=False):
     expected = [f"Raft leader {leaders[0]}", "remote File owners 2 bytes each 65536 published 0 claimed 0",
                 "remote Logic replaced and leases renewed", LOGIN_VERIFIED, "remote system senders verified", "remote direct lookup verified", "remote login history verified", "remote channel entity sync verified", "remote preferences replicated", "remote login notice pending before crash", "remote privacy plan applied", "remote notice held", "remote timeline position verified", "quorum applied, PostgreSQL projection pending",
                 "remote File owners 2 bytes each 131072 published 1 claimed 1",
-                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
+                f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, HISTORY_VERIFIED, "remote notice delivered by ",
                 "remote receipt session verified", "remote login audit preserved", "remote preferences recovered", "PASS system notice retry preserves one committed message and rejects conflicts", "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
                 "identical applied prefixes across all voters through ", marker,
@@ -534,7 +558,7 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("invalid login evidence")
     if lines.count(CLAIM_VERIFIED) != 1:
         raise ValueError("invalid claim evidence")
-    if lines.count(HEADS_VERIFIED) != 1:
+    if lines.count(HEADS_VERIFIED) != 1 or lines.count(HISTORY_VERIFIED) != 1:
         raise ValueError("invalid channel head evidence")
     if lines.count("remote receipt session verified") != 1:
         raise ValueError("invalid receipt evidence")

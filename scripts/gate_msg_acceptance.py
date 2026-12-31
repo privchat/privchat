@@ -195,7 +195,7 @@ def coordinator_progress(directory, voters):
 
 def crash_progress(directory):
     completed = [name for name in ("sender-ready", "sender-pending", "restart-server",
-                 "committed-pts", "server-restarted", "cross-gate-retry", "notice-received",
+                 "committed-pts", "server-restarted", "verify-recovered-history", "verified-recovered-history", "cross-gate-retry", "notice-received",
                  "sender-recovered", "passed") if (directory/name).is_file()]
     data = failure_tail(directory/"driver.log")
     # The child shares stderr with its waiting parent. Only emit fixed categories.
@@ -1301,6 +1301,7 @@ class Acceptance:
             self.uploads.advance(2)
             planner_log = d/("standby.log" if self.promote else "postgres.log")
             planner_offset = planner_log.stat().st_size
+            (d/"verify-recovered-history").touch()
         (d/"ready.tmp").write_text(mid)
         (d/"ready.tmp").rename(d/"server-restarted")
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
@@ -1311,6 +1312,11 @@ class Acceptance:
             print(CLAIM_VERIFIED, flush=True)
             verify_heads_session(planner_log, planner_offset)
             print(HEADS_VERIFIED, flush=True)
+            from directory_fixture import HISTORY_VERIFIED, verify_history_queries
+            if (d/"verified-recovered-history").read_text().strip() != (d/"cross-gate-retry").read_text().strip():
+                raise ValueError("recovered SDK history does not match retry")
+            verify_history_queries(planner_log, planner_offset, b"logic-planner")
+            print(HISTORY_VERIFIED, flush=True)
             notice.release()
             wait_recovery("notice-received", 20)
             until(lambda: notice.completed(self.args.leader), 5)

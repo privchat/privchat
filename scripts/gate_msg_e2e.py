@@ -156,8 +156,9 @@ if args.group_rounds is not None and (args.capacity!="group" or args.group_round
     parser.error("--group-rounds requires --capacity group and a positive batch count")
 if args.native_sender and (args.capacity != "group" or args.accounts_binary or args.groups < 2):
     parser.error("--native-sender requires --capacity group and at least two senders")
-if args.accounts_binary and args.capacity not in ("group","soak"):
-    parser.error("--accounts-binary requires --capacity group or soak")
+if args.accounts_binary and args.capacity not in ("group","soak") and not (
+        single_directory and not os.environ.get("PRIVCHAT_CAPACITY_BUILD")):
+    parser.error("--accounts-binary requires group, soak or a local unfrozen directory run")
 if args.groups > 1 and args.capacity != "group":
     parser.error("--groups requires --capacity group")
 if args.capacity:
@@ -1856,14 +1857,34 @@ with ExitStack() as stack:
         print("verified PostgreSQL restore from pending approval through revocation and dissolution")
         print("verified new channel ID and sync versions above retired rows",floors,"->",actual)
         raise SystemExit(0)
+    check_history = single_directory and "phase3" in args.phases.split(",")
+    if check_history:
+        sdk_env["PRIVCHAT_VERIFY_HISTORY"] = "1"
+        history_offset = (tmp/"postgres.log").stat().st_size
     result=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
     output=result.stdout.decode(errors="replace")
     count = len(args.phases.split(","))
     expected = {f"total phases : {count}", f"passed       : {count}", "failed       : 0"}
     if result.returncode or not expected.issubset(output.splitlines()) or any(c.poll() is not None for c in children):
+        if check_history:
+            labels = ("batch PTS visibility or order mismatch", "history snapshot mismatch",
+                      "history anchor mismatch", "history snippet mismatch",
+                      "committed message missing from history", "missing history id",
+                      "missing history PTS", "history unavailable", "history search unavailable",
+                      "timed out", "PASS SDK authorized PTS and committed history window")
+            summary = {label: output.count(label) for label in labels if label in output}
+            with (tmp/"postgres.log").open("rb") as stream:
+                stream.seek(history_offset)
+                summary["permission_denials"] = stream.read().count(b"permission denied")
+            raise RuntimeError(f"standalone SDK failed, exit={result.returncode}, diagnostics={summary}")
         for log in tmp.glob("*.log"):
             print(log.name,log.read_text()[-700:])
         raise RuntimeError(output[-1600:])
+    if check_history:
+        from directory_fixture import verify_sdk_history
+        verify_sdk_history(tmp/"postgres.log", history_offset, output)
+        print("PASS standalone SDK history and PTS via Logic", flush=True)
+        sdk_env.pop("PRIVCHAT_VERIFY_HISTORY")
     if args.mode=="multi" and args.transport!="quic":
         assert len(set(hits))==2, "both gates must accept clients"
     if args.fail_two:

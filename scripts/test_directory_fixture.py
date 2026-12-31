@@ -288,6 +288,33 @@ class ProjectionEvidence(unittest.TestCase):
             log.write_bytes(entry + entry)
             verify_privacy_session(log, len(entry))
 
+    def test_sdk_history_requires_fresh_authorized_reads_and_one_sdk_result(self):
+        from directory_fixture import verify_sdk_history
+        marker = "PASS SDK authorized PTS and committed history window\n"
+        prefix = b"logic-channels LOG:  execute sqlx_s_3: "
+        head = prefix + b"SELECT c.channel_id, COALESCE(p.current_pts, 0)\n FROM privchat_channels c LEFT JOIN privchat_channel_pts p\n"
+        page = prefix + b"\n\tWITH pivot AS MATERIALIZED (\n SELECT c.server_latest_message_pts,c.server_latest_message_id,\n"
+        search = prefix + b"SELECT message_id, channel_id, sender_id, message_type, content, created_at\n FROM privchat_messages m\n WHERE privchat_search_tokens(m.content)\n"
+        good = head + page + page + search
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "postgres.log"
+            for invalid in (b"", head + page + search, page + page + search,
+                            head + page + page, good + search.replace(b"logic-channels", b"msg")):
+                log.write_bytes(good + invalid)
+                with self.assertRaises(ValueError):
+                    verify_sdk_history(log, len(good), marker)
+            log.write_bytes(good)
+            verify_sdk_history(log, 0, marker)
+            from directory_fixture import verify_history_queries
+            with self.assertRaises(ValueError):
+                verify_history_queries(log, 0, b"logic-planner")
+            log.write_bytes(good.replace(b"logic-channels", b"logic-planner"))
+            verify_history_queries(log, 0, b"logic-planner")
+            log.write_bytes(good)
+            for output in ("", marker * 2):
+                with self.assertRaises(ValueError):
+                    verify_sdk_history(log, 0, output)
+
     def test_heads_require_fresh_authorized_logic_query(self):
         from directory_fixture import verify_heads_session
         entry = (b"logic-planner LOG:  execute sqlx_s_9: SELECT c.channel_id, COALESCE(p.current_pts, 0)\n"
@@ -376,6 +403,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 196608 published 3 claimed 3",
             "remote claim rechecked across device fence",
             "remote channel heads verified",
+            "remote SDK history recovered via Logic",
             "remote notice delivered by 3",
             "remote receipt session verified",
             "remote login audit preserved", "remote preferences recovered",

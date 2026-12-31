@@ -32,6 +32,7 @@ class FileEvidence(unittest.TestCase):
         rows = [
             "isolated phase3-123 release",
             "PASS prepared login clock advanced across transactions",
+            "PASS standalone SDK history and PTS via Logic",
             "PASS standalone Msg issuer lease before test issuer startup",
             "PASS standalone Logic login writes with dedicated role",
             "PASS replacement Msg retried outstanding login notice",
@@ -85,7 +86,7 @@ class FileEvidence(unittest.TestCase):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
         self.assertTrue(checked["remote_call_sweep"])
-        for index in (8, *range(-17, 0)):
+        for index in (2, 9, *range(-17, 0)):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])

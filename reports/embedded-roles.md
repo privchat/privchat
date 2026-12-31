@@ -4547,3 +4547,21 @@ The internal suite passed 51 tests, the sync and visibility subset passed
 and role rejection. A separate restricted-role SQL check executed both
 heads and history without message INSERT or local_message_id SELECT.
 Full standalone SDK acceptance with these grants is pending.
+
+### SDK history evidence across Gate and Logic
+
+Use privchat-sdk ac24627 or later with this runner. The accounts example
+checks the sender's accepted ID and PTS against a mixed-visibility batch,
+a history page with a paired head, a zero-width anchor and a matching
+search snippet. The harness also requires fresh PostgreSQL executions
+under logic-channels. SDK output alone cannot establish which service
+performed the reads.
+
+A local debug run of two Gates, one standalone Msg, one Logic and two File
+nodes passed all ten SDK phases and verified thirteen channel heads and
+counts. It also completed the File owner kill and resume scenario. The
+Python fixture, audit, runner and capacity outcome suites passed 113 tests.
+The three remote Raft recovery variants additionally require that the SDK
+repeat the window and search checks after a lost ACK and coordinator
+replacement, with fresh logic-planner reads. Those variants and the full
+release soak still require verification on this revision.

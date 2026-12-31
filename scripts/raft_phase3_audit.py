@@ -154,7 +154,8 @@ def verify_standalone(lines, profile):
     if not match or min(int(match[1]), int(match[2])) < 30_000:
         raise ValueError("missing or premature login notice retry")
     rollback = "PASS Logic outbox failure rolled back message and PTS"
-    checkpoints = [clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels] + [
+    sdk_history = "PASS standalone SDK history and PTS via Logic"
+    checkpoints = [clock, sdk_history, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
@@ -182,11 +183,11 @@ def verify_standalone(lines, profile):
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
             or any(lines.count(marker) != 1 for marker in suffix)
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
-            or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
+            or [line for line in lines if line in (clock, sdk_history, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
             or lines[-len(suffix):] != suffix):
         raise ValueError("incomplete standalone discovery or publication evidence")
-    return dict(gates=2, msg=1, logic=1, files=2, remote_direct=True, remote_channels=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
+    return dict(gates=2, msg=1, logic=1, files=2, remote_direct=True, remote_channels=True, remote_history=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
                 remote_call_sweep=True, delegated_assistant=True, checked_channels=int(heads[0].split()[-1]),
                 login_retry_ms=[int(match[1]), int(match[2])])
 
