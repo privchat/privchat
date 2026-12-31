@@ -3,76 +3,8 @@
 use super::*;
 use std::{fmt::Write as _, io::Write as _, path::Path, time::SystemTime};
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-/// Fixed per group, independent of the number of channels and sessions.
-/// Dropping a future must release the gauge, even on a parent deadline.
-#[derive(Default)]
-pub(super) struct Wait {
-    active: AtomicU64,
-    finished: AtomicU64,
-    micros: AtomicU64,
-    slow: AtomicU64,
-    incomplete: AtomicU64,
-    longest: AtomicU64,
-}
-
-impl Wait {
-    pub(super) async fn measure<T>(
-        &self,
-        work: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        self.active.fetch_add(1, Relaxed);
-        let mut guard = Observation {
-            wait: self,
-            start: std::time::Instant::now(),
-            success: false,
-        };
-        let result = work.await;
-        guard.success = result.is_ok();
-        result
-    }
-
-    fn publish(&self, name: &str, gauge: &mut impl FnMut(&str, u64)) {
-        for (key, value) in self.values() {
-            gauge(&format!("{name}_{key}"), value);
-        }
-    }
-
-    fn values(&self) -> [(&'static str, u64); 6] {
-        [
-            ("active", &self.active),
-            ("completed_total", &self.finished),
-            ("microseconds_total", &self.micros),
-            ("slow_total", &self.slow),
-            ("incomplete_total", &self.incomplete),
-            ("max_microseconds", &self.longest),
-        ]
-        .map(|(key, value)| (key, value.load(Relaxed)))
-    }
-}
-struct Observation<'a> {
-    wait: &'a Wait,
-    start: std::time::Instant,
-    success: bool,
-}
-impl Drop for Observation<'_> {
-    fn drop(&mut self) {
-        let us = self.start.elapsed().as_micros() as u64;
-        self.wait.active.fetch_sub(1, Relaxed);
-        self.wait.finished.fetch_add(1, Relaxed);
-        self.wait.micros.fetch_add(us, Relaxed);
-        self.wait.longest.fetch_max(us, Relaxed);
-        if us >= 100_000 {
-            self.wait.slow.fetch_add(1, Relaxed);
-        }
-        if !self.success {
-            self.wait.incomplete.fetch_add(1, Relaxed);
-        }
-    }
-}
-
-pub(super) use privchat_msg::metrics::Flush;
+use std::sync::atomic::Ordering::Relaxed;
+pub(super) use privchat_msg::metrics::{Flush, Waits};
 
 // Break down successful FULL saves by the entries actually appended on
 // this voter. This is independent of coordinator admission batches. Read
@@ -180,61 +112,6 @@ fn journal_flush_threshold_and_max_are_per_class() {
     assert_eq!(values["journal_full_microseconds_total"], 1_205_009);
     assert_eq!(values["journal_apply_slow_total"], 0);
     assert_eq!(values["journal_apply_max_microseconds"], 5);
-}
-
-#[derive(Default)]
-pub(super) struct Waits {
-    pub(super) read: Wait,
-    pub(super) projection: Wait,
-    pub(super) proposal: Wait,
-    pub(super) delivery: Wait,
-    pub(super) receipt_admission: Wait,
-    pub(super) retries: AtomicU64,
-    pub(super) late_reads: AtomicU64,
-    pub(super) reused: AtomicU64,
-    pub(super) caught_up: AtomicU64,
-}
-
-impl Waits {
-    // Split by admission lane, not payload. Single-group receipts use
-    // the regular lane. Preserve the old total without a second timer.
-    fn publish_proposals(&self, gauge: &mut impl FnMut(&str, u64)) {
-        for ((key, regular), (_, delivery)) in self
-            .proposal
-            .values()
-            .into_iter()
-            .zip(self.delivery.values())
-        {
-            let total = if key == "max_microseconds" {
-                regular.max(delivery)
-            } else {
-                regular.saturating_add(delivery)
-            };
-            gauge(&format!("proposal_{key}"), total);
-            gauge(&format!("proposal_regular_{key}"), regular);
-            gauge(&format!("proposal_delivery_{key}"), delivery);
-        }
-    }
-}
-
-#[test]
-fn proposal_lanes_preserve_totals_and_peak() {
-    let waits = Waits::default();
-    waits.proposal.finished.store(100, Relaxed);
-    waits.delivery.finished.store(95, Relaxed);
-    waits.proposal.longest.store(70, Relaxed);
-    waits.delivery.longest.store(90, Relaxed);
-    waits.delivery.incomplete.store(3, Relaxed);
-    let mut values = BTreeMap::new();
-    waits.publish_proposals(&mut |key, n| {
-        assert!(values.insert(key.to_owned(), n).is_none());
-    });
-    assert_eq!(values.len(), 18);
-    assert_eq!(values["proposal_completed_total"], 195);
-    assert_eq!(values["proposal_regular_completed_total"], 100);
-    assert_eq!(values["proposal_delivery_completed_total"], 95);
-    assert_eq!(values["proposal_max_microseconds"], 90);
-    assert_eq!(values["proposal_incomplete_total"], 3);
 }
 
 // One observation per delivered tick, including a late tick only once
@@ -532,24 +409,4 @@ fn textfile_replacement_drops_previous_groups() -> Result<()> {
     );
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
     Ok(())
-}
-
-#[tokio::test]
-async fn canceled_and_failed_waits_release_the_gauge() {
-    let wait = Wait::default();
-    assert!(timeout(
-        Duration::from_millis(5),
-        wait.measure(std::future::pending::<Result<()>>())
-    )
-    .await
-    .is_err());
-    assert!(wait
-        .measure(async { Err::<(), _>(anyhow::anyhow!("unavailable")) })
-        .await
-        .is_err());
-    wait.measure(async { Ok(()) }).await.unwrap();
-    assert_eq!(wait.active.load(Relaxed), 0);
-    assert_eq!(wait.finished.load(Relaxed), 3);
-    assert_eq!(wait.incomplete.load(Relaxed), 2);
-    assert!(wait.micros.load(Relaxed) >= wait.longest.load(Relaxed));
 }

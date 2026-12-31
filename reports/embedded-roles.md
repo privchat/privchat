@@ -4595,3 +4595,23 @@ The local debug run with SDK 162e366, two Gates, one standalone Msg,
 one Logic and two File processes passed ten SDK phases and checked
 13 channel heads and message counts. Signed range reads and upload
 session recovery after SIGKILL also passed.
+
+### Single-region Msg batching and read barriers
+
+The standalone Msg library owns admission windows for foreground and
+delivery batches, coordinator and shard ReadIndex retries, projection
+waits and their measurements. A single group can await its own quorum
+without allocating a join set. Projection waits check the current
+watermark before cloning a watch receiver. An unmet target still requires
+the exact group's progress and fails if the projector stops.
+
+The dependency check and its six fixture tests passed. With default
+features disabled, 73 library tests passed and the release-only wire
+benchmark was skipped. This covers the batch deadlines and a fresh
+quorum round for each consecutive read. The default Msg executable still
+uses the server compatibility assembly for ChatServer and local startup.
+These checks do not establish release throughput or 24-hour stability.
+
+The Msg binary suite passed 112 tests with five fixture-specific skips.
+Comparing passing test names against c5b474c retained all 184 cases
+across the two suites and added the single-group quorum and projection test.

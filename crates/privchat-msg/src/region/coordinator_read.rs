@@ -1,43 +1,7 @@
-//! A silent coordinator quorum round can outlive its network response.
-//! The caller owns the deadline. Never retry an explicitly refused read.
-use super::*;
-use std::sync::atomic::Ordering::Relaxed;
-
-impl Client {
-    pub(super) async fn coordinator_read(
-        &self,
-        mut first: oneshot::Receiver<ReadPosition>,
-    ) -> Result<ReadPosition> {
-        if let Ok(result) = timeout(Duration::from_millis(750), &mut first).await {
-            return Ok(result?);
-        }
-        // Do not queue behind a full reactor. The existing round remains
-        // valid until cancellation, explicit refusal or the parent deadline.
-        let (tx, second) = oneshot::channel();
-        match self.calls.try_send((0, Call::Read(tx))) {
-            Err(mpsc::error::TrySendError::Full(_)) => return Ok(first.await?),
-            Err(mpsc::error::TrySendError::Closed(_)) => bail!("coordinator stopped"),
-            Ok(()) => {}
-        }
-        let waits = &self.waits[0];
-        waits.retries.fetch_add(1, Relaxed);
-        // Each receiver belongs to an independent ReadIndex nonce issued
-        // during this call. A closed channel must not spin or restart a read.
-        tokio::select! {
-            biased;
-            original = first => {
-                let position = original?;
-                waits.late_reads.fetch_add(1, Relaxed);
-                Ok(position)
-            }
-            repeated = second => Ok(repeated?),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::*;
+    use std::sync::atomic::Ordering::Relaxed;
 
     fn fixture() -> (Client, mpsc::Receiver<(usize, Call)>) {
         let (calls, queue) = mpsc::channel(2);

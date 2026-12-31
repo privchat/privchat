@@ -242,7 +242,7 @@ fn slow_projection_progress_does_not_mask_age() {
         .is_err());
 }
 
-pub(super) use privchat_msg::admission::{Admission, Reservation};
+pub(super) use privchat_msg::admission::Admission;
 
 #[test]
 fn pressure_recovery_requires_all_dimensions_and_keeps_a_warning_sample() {

@@ -3,6 +3,8 @@
 pub const FRAME_LIMIT: usize = 2 * 1024 * 1024;
 pub mod admission;
 pub mod archive;
+pub mod batching;
+pub mod quorum;
 pub mod bootstrap;
 pub mod config;
 pub mod forward;

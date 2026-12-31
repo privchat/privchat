@@ -5,6 +5,7 @@ mod difference;
 mod disk;
 mod membership;
 mod metrics;
+#[cfg(test)]
 mod coordinator_read;
 
 // Compile the same WAL with test-only fault hooks for binary recovery fixtures.
@@ -25,6 +26,7 @@ use privchat_msg::wire;
 use privchat_msg::config::{channel_partition, Config};
 #[cfg(test)]
 use privchat_msg::config::Peer;
+#[cfg(test)]
 use privchat_msg::archive::CHECKPOINT;
 mod ingress;
 mod router;
@@ -77,375 +79,32 @@ fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> 
 use privchat_msg::admission::{byte_budget, Budget};
 use privchat_msg::routing::ReadPosition;
 
-type Answer = oneshot::Sender<ReadPosition>;
-// Err is reserved for admission failures before handoff to Raft. Losing
-// the sender after handoff must remain an unknown outcome.
-use privchat_msg::forward::WriteAnswer;
-enum Call {
-    Read(Answer),
-    Write(Vec<u8>, Vec<u8>, WriteAnswer, pressure::Reservation),
-    Delivery(Vec<u8>, Vec<u8>, WriteAnswer, pressure::Reservation),
-    Series(Vec<(Entry, WriteAnswer, pressure::Reservation)>),
-}
-impl Call {
-    fn queued_at(&self) -> Option<tokio::time::Instant> {
-        match self {
-            Self::Write(_, _, _, p) | Self::Delivery(_, _, _, p) => p.queued_at,
-            Self::Series(rows) => rows.first().and_then(|(_, _, p)| p.queued_at),
-            Self::Read(_) => None,
-        }
-    }
-}
-// A single bounded window across groups. The deadline belongs to the
-// first write and cannot be extended by new arrivals or read traffic.
-struct Batches {
-    writes: Vec<(usize, Call)>,
-    deadline: tokio::time::Instant,
-    shared: [Option<tokio::time::Instant>; 16],
-    receipts: [Option<tokio::time::Instant>; 16],
-    foreground: u16,
-    paired_dispatch: Option<usize>,
-    cadence: [Option<(tokio::time::Instant, Duration)>; 16],
-}
-impl Batches {
-    fn new() -> Self {
-        Self {
-            writes: Vec::with_capacity(32),
-            deadline: tokio::time::Instant::now(),
-            shared: [None; 16],
-            receipts: [None; 16],
-            foreground: 0,
-            paired_dispatch: None,
-            cadence: [None; 16],
-        }
-    }
-    fn push(&mut self, group: usize, call: Call, now: tokio::time::Instant, flush_us: u64) {
-        debug_assert!(self.writes.len() < 32 && !matches!(call, Call::Read(..)));
-        let bit = 1u16 << group;
-        let empty = self.writes.is_empty();
-        // Worker joins can keep the receiver busy past an entire window.
-        // Charge time since admission, never queue-reservation wait or
-        // preflight work. A late arrival cannot move an expired cutoff back.
-        let admitted = call.queued_at().unwrap_or(now).min(now);
-        let cutoff = |window: Duration| (admitted + window).max(now);
-        if matches!(call, Call::Delivery(..)) {
-            // Only multi-group background receipts may wait for a matching
-            // foreground write. Never extend an existing deadline.
-            // A background ACK often arrives between two sequential submits.
-            // Allow up to two recent foreground intervals, but never move an
-            // existing deadline or borrow cadence from another group.
-            let window = self.cadence[group]
-                .filter(|(last, _)| {
-                    now.saturating_duration_since(*last) < Duration::from_millis(500)
-                })
-                .map_or(Duration::from_millis(60), |(_, window)| window);
-            let until = *self.receipts[group].get_or_insert(cutoff(window));
-            self.deadline = if empty {
-                until
-            } else {
-                self.deadline.min(until)
-            };
-        } else {
-            if self.foreground == 0 {
-                let busy = self.shared[group].is_some_and(|at| {
-                    now.saturating_duration_since(at) < Duration::from_millis(500)
-                });
-                // A sequential sender has already found a delivery to share
-                // this append. Drain commands already queued, but don't sleep
-                // for another foreground partner unless this group recently
-                // had competing writers. Cold groups keep their first window.
-                let paired = self.receipts[group].is_some()
-                    && self.cadence[group].is_some_and(|(last, _)| {
-                        now.saturating_duration_since(last) < Duration::from_millis(500)
-                    });
-                let window = if busy {
-                    flush_us.clamp(5000, 16000)
-                } else if paired {
-                    if now < self.deadline && cutoff(Duration::from_millis(5)) > now {
-                        self.paired_dispatch = Some(group);
-                    }
-                    0
-                } else {
-                    5000
-                };
-                let until = cutoff(Duration::from_micros(window));
-                self.deadline = if empty {
-                    until
-                } else {
-                    self.deadline.min(until)
-                };
-            } else if self.foreground & bit != 0 {
-                self.shared[group] = Some(now);
-            }
-            if self.foreground & bit == 0 {
-                let floor = Duration::from_millis(60);
-                let window = self.cadence[group].map_or(floor, |(last, _)| {
-                    let gap = now.saturating_duration_since(last);
-                    if gap >= Duration::from_millis(500) {
-                        floor
-                    } else {
-                        (gap * 2).clamp(floor, Duration::from_millis(240))
-                    }
-                });
-                self.cadence[group] = Some((now, window));
-            }
-            self.foreground |= bit;
-            // Four active groups already fill the journal worker pool.
-            // No cross-group durability dependency or extra waiting window.
-            if self.foreground.count_ones() >= 4 {
-                self.deadline = self.deadline.min(now);
+use privchat_msg::{batching::{Answer, Call, Batches}, forward::WriteAnswer, quorum::{Reads, wait_committed_projection}};
+
+fn admit_ready(
+    batches: &mut Batches,
+    first: Option<(usize, Call)>,
+    commands: &mut mpsc::Receiver<(usize, Call)>,
+    now: tokio::time::Instant,
+    nodes: &mut [Node],
+    client: &Client,
+) -> Result<()> {
+    let readers = batches.collect_ready(first, commands, now, |g, call| {
+        let journal = &mut nodes[g].journal;
+        if !matches!(call, Call::Delivery(..)) {
+            if let Some(at) = call.queued_at() {
+                journal
+                    .queue
+                    .record(now.saturating_duration_since(at).as_micros() as u64);
             }
         }
-        self.writes.push((group, call));
+        journal.recent_flush_us
+    });
+    for (g, batch) in readers {
+        let path = nodes[g].config.path();
+        nodes[g].calls(batch, &path, *client.persisted[g].borrow())?;
     }
-    // Count expired standalone receipts before collecting queued work.
-    fn expired_background(&self, now: tokio::time::Instant) -> u16 {
-        if self.writes.len() == 32 {
-            return 0;
-        }
-        let mut mask = 0;
-        for (g, deadline) in self.receipts.iter().enumerate() {
-            if deadline.is_some_and(|t| t <= now) {
-                mask |= 1 << g;
-            }
-        }
-        mask & !self.foreground
-    }
-
-    fn collect_ready(
-        &mut self,
-        first: Option<(usize, Call)>,
-        commands: &mut mpsc::Receiver<(usize, Call)>,
-        now: tokio::time::Instant,
-        mut recent_flush: impl FnMut(usize, &Call) -> u64,
-    ) -> BTreeMap<usize, Vec<Call>> {
-        let mut readers = BTreeMap::new();
-        let available = 32 - self.writes.len();
-        for (g, call) in first
-            .into_iter()
-            .chain(std::iter::from_fn(|| commands.try_recv().ok()))
-            .take(available)
-        {
-            match call {
-                Call::Read(_) => readers.entry(g).or_insert_with(Vec::new).push(call),
-                _ => {
-                    let us = recent_flush(g, &call);
-                    self.push(g, call, now, us);
-                }
-            }
-        }
-        readers
-    }
-
-    fn admit_ready(
-        &mut self,
-        first: Option<(usize, Call)>,
-        commands: &mut mpsc::Receiver<(usize, Call)>,
-        now: tokio::time::Instant,
-        nodes: &mut [Node],
-        client: &Client,
-    ) -> Result<()> {
-        let readers = self.collect_ready(first, commands, now, |g, call| {
-            let journal = &mut nodes[g].journal;
-            if !matches!(call, Call::Delivery(..)) {
-                if let Some(at) = call.queued_at() {
-                    journal
-                        .queue
-                        .record(now.saturating_duration_since(at).as_micros() as u64);
-                }
-            }
-            journal.recent_flush_us
-        });
-        for (g, batch) in readers {
-            let path = nodes[g].config.path();
-            nodes[g].calls(batch, &path, *client.persisted[g].borrow())?;
-        }
-        Ok(())
-    }
-
-    fn due(&self, now: tokio::time::Instant) -> bool {
-        self.writes.len() == 32 || (!self.writes.is_empty() && now >= self.deadline)
-    }
-    #[cfg(test)]
-    fn take(&mut self) -> BTreeMap<usize, Vec<Call>> {
-        self.take_due(self.deadline)
-    }
-
-    // A disk round can outlast several staggered receipt deadlines. Dispatch
-    // every group due at the same admission snapshot, preserving future slots.
-    fn take_due(&mut self, now: tokio::time::Instant) -> BTreeMap<usize, Vec<Call>> {
-        let mut batches = BTreeMap::new();
-        self.paired_dispatch = None;
-        let mut ready = std::mem::take(&mut self.foreground);
-        for (g, limit) in self.receipts.iter_mut().enumerate() {
-            if self.writes.len() == 32
-                || ready & (1 << g) != 0
-                || limit.is_some_and(|t| t <= now)
-            {
-                ready |= 1 << g;
-                *limit = None;
-            }
-        }
-        let mut held = Vec::new();
-        for (group, call) in self.writes.drain(..) {
-            if ready & (1 << group) != 0 {
-                batches.entry(group).or_insert_with(Vec::new).push(call);
-            } else {
-                held.push((group, call));
-            }
-        }
-        self.writes.extend(held);
-        if let Some(next) = self.receipts.iter().flatten().min() {
-            self.deadline = *next;
-        }
-        batches
-    }
-}
-
-#[test]
-fn stalled_round_dispatches_all_due_receipts_without_flushing_future_groups() {
-    let start = tokio::time::Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    let budget = pressure::Admission::new(4);
-    let mut b = Batches::new();
-    for (group, ms) in [(0, 0), (1, 5), (2, 6), (1, 7), (3, 8)] {
-        let call = Call::Delivery(
-            vec![], vec![], oneshot::channel().0, budget.reserve(group, 1).unwrap(),
-        );
-        b.push(group, call, at(ms), 0);
-    }
-    assert_eq!(b.deadline, at(60));
-    assert_eq!(b.expired_background(at(65)), 0b0011);
-    let ready = b.take_due(at(65));
-    assert_eq!(ready.len(), 2);
-    assert_eq!(ready[&0].len(), 1);
-    assert_eq!(ready[&1].len(), 2);
-    assert_eq!(b.deadline, at(66));
-    assert!(!b.due(at(65)));
-    let next = b.take_due(at(80));
-    assert_eq!(next.len(), 2);
-    assert_eq!(next[&2].len(), 1);
-    assert_eq!(next[&3].len(), 1);
-    assert!(b.writes.is_empty());
-    assert!(b.receipts.iter().all(Option::is_none));
-}
-
-#[test]
-fn time_already_queued_counts_toward_the_batch_window() {
-    let start = tokio::time::Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    let budget = pressure::Admission::new(2);
-    let call = |g, ms, delivery| {
-        let mut permit = budget.reserve(g, 1).unwrap();
-        permit.queued_at = Some(at(ms));
-        let tx = oneshot::channel().0;
-        if delivery {
-            Call::Delivery(vec![], vec![], tx, permit)
-        } else {
-            Call::Write(vec![], vec![], tx, permit)
-        }
-    };
-    let mut b = Batches::new();
-    b.push(1, call(1, 0, true), at(20), 0);
-    assert_eq!(b.deadline, at(60));
-    b.push(0, call(0, 19, false), at(22), 0);
-    assert_eq!(b.deadline, at(24));
-    assert!(!b.due(at(23)));
-    assert!(b.due(at(24)));
-    assert_eq!(b.take()[&0].len(), 1);
-    assert_eq!(b.deadline, at(60));
-    b.push(1, call(1, 35, false), at(58), 0);
-    assert!(b.due(at(58)));
-    assert_eq!(b.take()[&1].len(), 2);
-    let mut permit = budget.reserve(0, 1).unwrap();
-    permit.queued_at = Some(at(60));
-    b.push(
-        0,
-        Call::Series(vec![(Entry::default(), oneshot::channel().0, permit)]),
-        at(70),
-        0,
-    );
-    assert!(b.due(at(70)));
-}
-
-#[test]
-fn foreground_saturates_workers_and_collects_only_remaining_slots() {
-    let mut b = Batches::new();
-    let start = tokio::time::Instant::now();
-    let budget = pressure::Admission::new(4);
-    let write = |g| {
-        Call::Write(
-            vec![],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(g, 1).unwrap(),
-        )
-    };
-    for g in 0..3 {
-        b.push(g, write(g), start, 0);
-        assert!(!b.due(start));
-    }
-    b.push(3, write(3), start, 0);
-    assert!(b.due(start));
-    let (tx, mut rx) = mpsc::channel(64);
-    for i in 0..32 {
-        tx.try_send((i % 4, write(i % 4))).ok().unwrap();
-    }
-    assert!(b.collect_ready(None, &mut rx, start, |_, _| 0).is_empty());
-    assert_eq!(rx.len(), 4);
-    assert_eq!(b.deadline, start);
-    let round = b.take();
-    assert_eq!(round.len(), 4);
-    assert!(round.values().all(|group| group.len() == 8));
-    let next = start + Duration::from_secs(1);
-    b.push(0, write(0), next, 0);
-    assert_eq!(b.deadline, next + Duration::from_millis(5));
-}
-
-#[test]
-fn batch_deadline_is_bounded_and_preserves_shard_order() {
-    let mut b = Batches::new();
-    let start = tokio::time::Instant::now();
-    let budget = pressure::Admission::new(2);
-    let write = |n| {
-        Call::Write(
-            vec![n],
-            Vec::new(),
-            oneshot::channel().0,
-            budget.reserve(0, 1).unwrap(),
-        )
-    };
-    b.push(1, write(1), start, 90000);
-    let late = start + Duration::from_millis(4);
-    b.push(0, write(2), late, 90000);
-    b.push(1, write(3), late, 90000);
-    assert!(!b.due(late));
-    assert!(b.due(start + Duration::from_millis(5)));
-    let batches = b.take();
-    assert_eq!(batches[&0].len(), 1);
-    let values: Vec<_> = batches[&1]
-        .iter()
-        .map(|c| match c {
-            Call::Write(v, ..) => v[0],
-            _ => unreachable!(),
-        })
-        .collect();
-    assert_eq!(values, [1, 3]);
-    assert!(!b.due(start + Duration::from_secs(1)));
-    let next = start + Duration::from_millis(100);
-    for (group, us, expected) in [(1, 90000, 16), (1, 8000, 8), (1, 100, 5), (0, 90000, 5)] {
-        b.push(group, write(4), next, us);
-        assert_eq!(b.deadline, next + Duration::from_millis(expected));
-        b.take();
-    }
-    let idle = next + Duration::from_secs(1);
-    b.push(1, write(5), idle, 90000);
-    assert_eq!(b.deadline, idle + Duration::from_millis(5));
-    b.take();
-    for n in 0..32 {
-        b.push(0, write(n), idle, 0);
-    }
-    assert!(b.due(idle));
+    Ok(())
 }
 
 struct Client {
@@ -659,174 +318,21 @@ impl Authority for Client {
         self.tail(channel, after).await
     }
 }
-async fn wait_committed_projection(
-    positions: &[watch::Receiver<u64>],
-    group: usize,
-    index: u64,
-) -> Result<()> {
-    ensure!(index > 0, "missing committed index");
-    let mut pos = positions
-        .get(group)
-        .context("unknown projection group")?
-        .clone();
-    timeout(Duration::from_secs(6), pos.wait_for(|n| *n >= index))
-        .await
-        .context("committed projection timed out")?
-        .context("projector stopped")?;
-    Ok(())
-}
-#[tokio::test]
-async fn committed_projection_uses_only_original_group_and_exact_index() -> Result<()> {
-    let (_other, rx0) = watch::channel(999);
-    let (tx, rx1) = watch::channel(4);
-    let slots = [rx0, rx1];
-    let pending = wait_committed_projection(&slots, 1, 6);
-    tokio::pin!(pending);
-    assert!(timeout(Duration::from_millis(5), &mut pending)
-        .await
-        .is_err());
-    tx.send_replace(5);
-    assert!(timeout(Duration::from_millis(5), &mut pending)
-        .await
-        .is_err());
-    tx.send_replace(6);
-    pending.await?;
-    drop(tx);
-    assert!(wait_committed_projection(&slots, 1, 7).await.is_err());
-    assert!(wait_committed_projection(&slots, 2, 7).await.is_err());
-    assert!(wait_committed_projection(&slots, 0, 0).await.is_err());
-    Ok(())
-}
 impl Client {
+    fn reads(&self) -> Reads<'_> {
+        Reads { calls: &self.calls, waits: &self.waits, persisted: &self.persisted }
+    }
     async fn read_group(&self, group: usize) -> Result<ReadPosition> {
-        let mut previous: Option<oneshot::Receiver<ReadPosition>> = None;
-        let mut retry = false;
-        loop {
-            let (tx, rx) = oneshot::channel();
-            if let Err(error) = self.calls.try_send((group, Call::Read(tx))) {
-                // Full admission is not a reason to invalidate a quorum round
-                // already admitted for this read. Never queue another attempt
-                // under pressure, and fail closed if the authority stopped.
-                if let (mpsc::error::TrySendError::Full(_), Some(old)) = (error, previous.take()) {
-                    if let Ok(Ok(position)) = timeout(Duration::from_millis(300), old).await {
-                        self.waits[group].late_reads.fetch_add(
-                            1, std::sync::atomic::Ordering::Relaxed);
-                        return Ok(position);
-                    }
-                }
-                anyhow::bail!("read queue unavailable");
-            }
-            if retry {
-                self.waits[group]
-                    .retries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if group == 0 {
-                return self.coordinator_read(rx).await;
-            }
-            // Both nonces belong to this invocation and were issued after
-            // its barrier began. A retry does not invalidate an earlier
-            // quorum confirmation. Bound overlap to one prior window and
-            // prefer the newer response when both are already available.
-            let mut current = rx;
-            let mut refused = false;
-            let read = async {
-                if let Some(mut old) = previous.take() {
-                    // A refused retry does not cancel the prior quorum round.
-                    // Keep its receiver alive only until this window expires.
-                    let late = tokio::select! {
-                        biased;
-                        result = &mut current => match result {
-                            Ok(position) => return Ok(position),
-                            Err(_) => {
-                                refused = true;
-                                old.await
-                            }
-                        },
-                        result = &mut old => match result {
-                            Ok(position) => Ok(position),
-                            Err(_) => return (&mut current).await,
-                        }
-                    };
-                    if late.is_ok() {
-                        self.waits[group].late_reads.fetch_add(
-                            1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    return late;
-                }
-                (&mut current).await
-            };
-            match timeout(Duration::from_millis(300), read).await {
-                Ok(Ok(index)) => return Ok(index),
-                Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
-                Err(_) if refused => (),
-                Err(_) => previous = Some(current),
-            }
-            retry = true;
-        }
+        self.reads().read_group(group).await
     }
-
-    async fn read_indexes(&self) -> Result<Vec<u64>> {
-        Ok(self
-            .read_positions()
-            .await?
-            .into_iter()
-            .map(|p| p.index)
-            .collect())
-    }
-
     async fn read_positions(&self) -> Result<Vec<ReadPosition>> {
-        // One future per group (at most 16). No detached retries on timeout.
-        // try_join_all preserves group order even when replies arrive reversed.
-        use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
-        let confirmed = AtomicU16::new(0);
-        let reads = self.waits.iter().enumerate().map(|(group, waits)| {
-            let confirmed = &confirmed;
-            async move {
-                let position = waits.read.measure(self.read_group(group)).await?;
-                confirmed.fetch_or(1 << group, Relaxed);
-                Ok(position)
-            }
-        });
-        let result = timeout(Duration::from_secs(6), futures::future::try_join_all(reads)).await;
-        if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
-            let mask = confirmed.load(Relaxed);
-            for group in 0..self.waits.len() {
-                if mask & (1 << group) == 0 {
-                    eprintln!("msg_quorum_timeout {group}");
-                }
-            }
-        }
-        result.context("quorum read timed out")?
+        self.reads().read_positions().await
     }
-
+    async fn read_indexes(&self) -> Result<Vec<u64>> {
+        self.reads().read_indexes().await
+    }
     async fn wait_projection(&self, indexes: Vec<u64>) -> Result<()> {
-        ensure!(
-            indexes.len() == self.persisted.len(),
-            "incomplete read vector"
-        );
-        let positions = self.persisted.iter().cloned().zip(indexes.iter().copied()).enumerate().map(
-            |(group, (mut pos, idx))| {
-                self.waits[group].projection.measure(async move {
-                    pos.wait_for(|n| *n >= idx).await?;
-                    Ok(())
-                })
-            },
-        );
-        let result = timeout(
-            Duration::from_secs(6),
-            futures::future::try_join_all(positions),
-        )
-        .await;
-        if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
-            for (group, (pos, target)) in self.persisted.iter().zip(&indexes).enumerate() {
-                if *pos.borrow() < *target {
-                    eprintln!("msg_projection_timeout {group}");
-                }
-            }
-        }
-        result.context("read barrier timed out")??;
-        Ok(())
+        self.reads().wait_projection(indexes).await
     }
 }
 
@@ -1997,10 +1503,10 @@ pub async fn run(
             // A previous Ready can consume the whole batching window.
             // Take one nonblocking pass over commands already present, bounded
             // by the remaining slots. Read traffic cannot extend the deadline.
-            if batches.writes.len() < 32 && !commands.is_empty() {
-                batches.admit_ready(None, &mut commands, now, &mut nodes, &client)?;
+            if !batches.is_full() && !commands.is_empty() {
+                admit_ready(&mut batches, None, &mut commands, now, &mut nodes, &client)?;
             }
-            if let Some(group) = batches.paired_dispatch {
+            if let Some(group) = batches.paired_dispatch() {
                 let count = &mut nodes[group].journal.paired_dispatches;
                 *count = count.saturating_add(1);
             }
@@ -2105,9 +1611,9 @@ pub async fn run(
                     }else if let Err(e)=nodes[group].raw.step(m){eprintln!("raft step: {e}");}
                 }
             },
-            _=tokio::time::sleep_until(batches.deadline), if !batches.writes.is_empty()=>{},
+            _=tokio::time::sleep_until(batches.deadline()), if !batches.is_empty()=>{},
             Some((group,call))=commands.recv()=>{
-                batches.admit_ready(Some((group,call)), &mut commands, tokio::time::Instant::now(), &mut nodes, &client)?;
+                admit_ready(&mut batches, Some((group,call)), &mut commands, tokio::time::Instant::now(), &mut nodes, &client)?;
             },
             _=tokio::signal::ctrl_c()=>return Ok(()),
             else=>bail!("voter stopped"),
@@ -4200,111 +3706,6 @@ fn fixture_partition(node: u64, from: u64) -> bool {
     true
 }
 
-#[test]
-fn expired_receipts_merge_queued_writes_without_waiting_or_draining_unbounded_reads() {
-    let mut b = Batches::new();
-    let start = tokio::time::Instant::now();
-    let budget = pressure::Admission::new(2);
-    let receipt = |g| {
-        Call::Delivery(
-            vec![1],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(g, 1).unwrap(),
-        )
-    };
-    let write = || {
-        Call::Write(
-            vec![2],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(0, 1).unwrap(),
-        )
-    };
-    b.push(0, receipt(0), start, 0);
-    let deadline = b.deadline;
-    b.push(1, receipt(1), start + Duration::from_millis(20), 0);
-    assert_eq!(b.expired_background(start), 0);
-    let now = deadline + Duration::from_millis(5);
-    assert_eq!(b.expired_background(now), 1);
-    let (tx, mut rx) = mpsc::channel(64);
-    tx.try_send((0, write())).ok().unwrap();
-    for _ in 0..30 {
-        tx.try_send((1, Call::Read(oneshot::channel().0)))
-            .ok()
-            .unwrap();
-    }
-    let readers = b.collect_ready(None, &mut rx, now, |_, _| 0);
-    assert_eq!(readers[&1].len(), 29);
-    assert_eq!(rx.len(), 1);
-    assert_eq!(b.deadline, deadline);
-    assert_eq!(b.expired_background(now), 0);
-    assert!(b.due(now));
-    let batch = b.take();
-    assert_eq!(batch.len(), 1);
-    assert!(matches!(
-        batch[&0][..],
-        [Call::Delivery(..), Call::Write(..)]
-    ));
-    assert_eq!(b.deadline, start + Duration::from_millis(80));
-    assert!(!b.due(now));
-    assert_eq!(b.expired_background(b.deadline), 2);
-    assert_eq!(
-        b.collect_ready(None, &mut rx, b.deadline, |_, _| 0)[&1].len(),
-        1
-    );
-    assert_eq!(b.take()[&1].len(), 1);
-}
-
-#[test]
-fn receipt_deadlines_are_bounded_and_do_not_delay_foreground() {
-    let mut b = Batches::new();
-    let start = tokio::time::Instant::now();
-    let budget = pressure::Admission::new(2);
-    let at = |ms| start + Duration::from_millis(ms);
-    let receipt = |g| {
-        Call::Delivery(
-            vec![1],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(g, 1).unwrap(),
-        )
-    };
-    b.push(0, receipt(0), start, 90000);
-    b.push(1, receipt(1), at(1), 90000);
-    b.push(0, receipt(0), at(20), 90000);
-    assert_eq!(b.deadline, at(60));
-    b.push(
-        1,
-        Call::Write(
-            vec![2],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(1, 1).unwrap(),
-        ),
-        at(22),
-        90000,
-    );
-    assert_eq!(b.deadline, at(27));
-    let first = b.take();
-    assert_eq!(first.len(), 1);
-    assert!(matches!(
-        &first[&1][..],
-        [Call::Delivery(..), Call::Write(..)]
-    ));
-    assert!(!b.due(at(59)));
-    assert!(b.due(at(60)));
-    assert_eq!(b.take()[&0].len(), 2);
-    assert!(b.writes.is_empty());
-    drop(first);
-    for i in 0..32 {
-        b.push(i % 2, receipt(i % 2), at(100 + i as u64), 0);
-    }
-    assert!(b.due(at(131)));
-    assert_eq!(b.take().len(), 2);
-    assert!(b.writes.is_empty());
-}
-
 #[tokio::test]
 async fn shard_read_accepts_only_one_previous_quorum_window() -> Result<()> {
     let (calls, mut queue) = mpsc::channel(8);
@@ -4456,105 +3857,4 @@ async fn delivery_read_pins_route_waits_for_owner_and_coordinator() -> Result<()
     assert!(client.delivery_barrier(ch).await.is_err());
     assert!(queue.try_recv().is_err());
     Ok(())
-}
-
-#[test]
-fn adaptive_receipt_wait_is_local_capped_and_expires() {
-    let mut b = Batches::new();
-    let start = tokio::time::Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    let budget = pressure::Admission::new(2);
-    let write = || {
-        Call::Write(
-            vec![2],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(0, 1).unwrap(),
-        )
-    };
-    let receipt = |g| {
-        Call::Delivery(
-            vec![1],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(g, 1).unwrap(),
-        )
-    };
-    for t in [0, 140] {
-        b.push(0, write(), at(t), 0);
-        b.take();
-    }
-    b.push(0, receipt(0), at(150), 0);
-    assert_eq!(b.deadline, at(390));
-    b.push(1, receipt(1), at(155), 0);
-    assert_eq!(b.deadline, at(215));
-    assert_eq!(b.take()[&1].len(), 1);
-    b.push(0, receipt(0), at(220), 0);
-    assert_eq!(b.deadline, at(390));
-    b.push(0, write(), at(230), 0);
-    assert_eq!(b.deadline, at(230));
-    assert_eq!(b.take()[&0].len(), 3);
-    b.push(0, receipt(0), at(250), 0);
-    assert_eq!(b.deadline, at(430));
-    b.take();
-    b.push(0, receipt(0), at(730), 0);
-    assert_eq!(b.deadline, at(790));
-}
-
-#[test]
-fn paired_receipt_skips_only_the_uncontended_warm_group_wait() {
-    let start = tokio::time::Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    let budget = pressure::Admission::new(2);
-    let write = |g| {
-        Call::Write(
-            vec![],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(g, 1).unwrap(),
-        )
-    };
-    let receipt = |g| {
-        Call::Delivery(
-            vec![],
-            vec![],
-            oneshot::channel().0,
-            budget.reserve(g, 1).unwrap(),
-        )
-    };
-    let mut b = Batches::new();
-    b.push(0, write(0), start, 90000);
-    b.take();
-    // An unrelated receipt does not shorten the next foreground window.
-    b.push(1, receipt(1), at(10), 90000);
-    b.push(0, write(0), at(20), 90000);
-    assert_eq!(b.deadline, at(25));
-    assert_eq!(b.take().len(), 1);
-    b.push(0, receipt(0), at(30), 90000);
-    b.push(0, write(0), at(40), 90000);
-    assert!(b.due(at(40)));
-    assert_eq!(b.paired_dispatch, Some(0));
-    // Still merge an already queued write and remember the contention.
-    let (tx, mut rx) = mpsc::channel(1);
-    tx.try_send((0, write(0))).ok().unwrap();
-    assert!(b
-        .collect_ready(None, &mut rx, at(40), |_, _| 90000)
-        .is_empty());
-    let round = b.take();
-    assert_eq!(round.len(), 1);
-    assert!(matches!(
-        &round[&0][..],
-        [Call::Delivery(..), Call::Write(..), Call::Write(..)]
-    ));
-    assert_eq!(b.deadline, at(70));
-    b.push(0, receipt(0), at(45), 90000);
-    b.push(0, write(0), at(50), 90000);
-    assert_eq!(b.deadline, at(66));
-    assert_eq!(b.paired_dispatch, None);
-    b.take();
-    assert_eq!(b.take()[&1].len(), 1);
-    b.push(0, receipt(0), at(560), 90000);
-    b.push(0, write(0), at(570), 90000);
-    assert_eq!(b.deadline, at(575));
-    assert_eq!(b.paired_dispatch, None);
 }
