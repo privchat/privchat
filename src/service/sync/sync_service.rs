@@ -491,8 +491,20 @@ impl SyncService {
             return Ok(None);
         }
         if !crate::regional::enabled() {
-            return Ok(self.registry_dao.lookup_claim(sender_id, device_id, req.local_message_id)
-                .await?.map(|(_, _, receipt)| receipt));
+            let Some((channel, kind, receipt)) = self.registry_dao
+                .lookup_claim(sender_id, device_id, req.local_message_id).await? else {
+                return Ok(None);
+            };
+            if let Some(version) = version {
+                crate::regional::DeviceFence { device: device_id, version }
+                    .check_receipt(&self.message_repository, sender_id).await?;
+            }
+            if channel as u64 != req.channel_id || kind != i16::from(req.channel_type) {
+                return Err(crate::error::ServerError::Validation(
+                    "client claim belongs to another timeline".into(),
+                ));
+            }
+            return Ok(Some(receipt));
         }
 
         let read = || self.message_repository.projected_claim(sender_id, device_id, req.local_message_id);

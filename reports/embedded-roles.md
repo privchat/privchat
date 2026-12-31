@@ -4210,3 +4210,9 @@ one implementation. This extraction moves code into the Logic crate.
 It does not yet move every transaction into the standalone Logic process.
 The compatibility Msg still holds the application pool, and history reads
 and legacy writes remain in the root repository.
+
+### 单 Msg 的设备会话校验
+
+认证后的 `sync/submit` 和传统发送路径都从服务端会话取得设备版本。单 Msg 在 PostgreSQL 消息事务内以 `FOR SHARE` 锁定发送者的设备行，核对有效状态、版本和登记设备，持锁到事务结束。幂等快路径也检查会话。登记冲突回滚保存点失败时直接返回错误，跨频道或频道类型不匹配的登记不能复用。内部无设备调用及系统、助手发送保留各自的授权路径。消息事务仍由 Msg 内嵌的 Logic 库执行。
+
+本机隔离 PostgreSQL 与 Redis 下 74 项常规测试通过，另行执行设备策略和缺失撤回缓存恢复两项，均通过。原子写入测试覆盖失效版本、错误设备、停用后重试、相同登记重放和频道类型冲突。新编译的 Debug 单体和 Msg 配合已有 Release Gate、Logic、File 和 SDK，在单体和双 Gate、单 Msg、单 Logic、双 File 下各通过 10 个 SDK 阶段。这轮没有覆盖跨主机环境或持续负载下的会话撤销竞争。

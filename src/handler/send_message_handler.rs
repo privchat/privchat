@@ -340,7 +340,11 @@ impl MessageHandler for SendMessageHandler {
                 .map_err(|e| ServerError::Database(format!("查询消息幂等键失败: {}", e)))?,
             None => None,
         } {
-            if crate::regional::enabled() && (existing_message.channel_id != channel_id || existing_message.sender_id != from_uid) {
+            crate::regional::DeviceFence {
+                device: &sender_device_id,
+                version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
+            }.check_receipt(&self.message_repository, from_uid).await?;
+            if existing_message.channel_id != channel_id || existing_message.sender_id != from_uid {
                 return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
                     "幂等键已用于其他频道").await;
             }

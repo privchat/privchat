@@ -112,6 +112,7 @@ impl From<message_commit::CommitError> for DatabaseError {
             NotFound(reason) => Self::NotFound(reason),
             Validation(reason) => Self::Validation(reason),
             Authorization(reason) => Self::Authorization(reason),
+            SessionChanged => Self::Unauthorized("Device session changed".into()),
         }
     }
 }
@@ -215,7 +216,15 @@ impl PgMessageRepository {
             return self.propose_message(request, fence).await;
         }
         let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
-        let result = message_commit::standalone(&self.pool, request, None).await?;
+        let guard = match fence {
+            Some(fence) => {
+                let device = crate::auth::parse_device_id(fence.device)
+                    .map_err(|_| DatabaseError::Unauthorized("Device session changed".into()))?;
+                Some(message_commit::SenderGuard::Device(device, fence.version))
+            }
+            None => None,
+        };
+        let result = message_commit::standalone(&self.pool, request, guard).await?;
         Ok(DeviceCommit::Full(result))
     }
 
@@ -2543,24 +2552,64 @@ mod atomic_dispatch_tests {
             revoked_by: None,
             read_detail_expires_at: None,
         };
-        let result = repo
-            .create_message_and_commit_atomic(AtomicMessageCommitRequest {
-                message,
-                dedup_key: Some("test:p2:group-snapshot".to_string()),
-                client_registry_claim: None,
-                attachment_refs: Vec::new(),
-                channel_type: 2,
-                event: CanonicalTimelineEvent::NewMessage(privchat_protocol::NewMessageEvent {
-                    message_type: privchat_protocol::ContentMessageType::Text,
-                    payload: privchat_protocol::MessagePayloadEnvelope::from_legacy(
-                        &legacy,
-                        privchat_protocol::ContentMessageType::Text,
-                    ),
-                }),
-                sender_username: None,
-            })
-            .await
-            .expect("atomic message commit");
+        let device = crate::auth::generate_device_id();
+        let request = AtomicMessageCommitRequest {
+            message,
+            dedup_key: None,
+            client_registry_claim: Some(ClientRegistryClaim {
+                device_id: device.clone(),
+                decision: "accepted".into(),
+            }),
+            attachment_refs: Vec::new(),
+            channel_type: 2,
+            event: CanonicalTimelineEvent::NewMessage(privchat_protocol::NewMessageEvent {
+                message_type: privchat_protocol::ContentMessageType::Text,
+                payload: privchat_protocol::MessagePayloadEnvelope::from_legacy(
+                    &legacy,
+                    privchat_protocol::ContentMessageType::Text,
+                ),
+            }),
+            sender_username: None,
+        };
+        let uuid = crate::auth::parse_device_id(&device).unwrap();
+        sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type,session_version)
+                     VALUES ($1,$2,'test',2)")
+            .bind(uuid).bind(OWNER_ID).execute(repo.pool()).await.unwrap();
+        let fence = |version| Some(crate::regional::DeviceFence { device: &device, version });
+        let mut wrong_device = request.clone();
+        wrong_device.dedup_key = None;
+        wrong_device.client_registry_claim = Some(ClientRegistryClaim {
+            device_id: crate::auth::generate_device_id(),
+            decision: "accepted".into(),
+        });
+        assert!(matches!(repo.commit_with_device(wrong_device, fence(2)).await,
+            Err(DatabaseError::Unauthorized(_))));
+        assert!(matches!(repo.commit_with_device(request.clone(), fence(1)).await,
+            Err(DatabaseError::Unauthorized(_))));
+        let DeviceCommit::Full(result) = repo.commit_with_device(request.clone(), fence(2))
+            .await.expect("atomic message commit") else { panic!("unexpected replay") };
+        assert!(result.inserted);
+        // Force a registry conflict after message, head and outbox writes.
+        // Only a matching timeline may reuse the original commit.
+        let mut retry = request.clone();
+        retry.message.message_id += 1;
+        let DeviceCommit::Full(replayed) = repo.commit_with_device(retry.clone(), fence(2))
+            .await.unwrap() else { panic!("unexpected compact receipt") };
+        assert!(!replayed.inserted);
+        assert_eq!(replayed.message.message_id, MESSAGE_ID);
+        sqlx::query("UPDATE privchat_client_msg_registry SET channel_type=1 WHERE sender_id=$1 AND device_id=$2")
+            .bind(OWNER_ID).bind(&device).execute(repo.pool()).await.unwrap();
+        assert!(matches!(repo.commit_with_device(retry, fence(2)).await,
+            Err(DatabaseError::Validation(_))));
+        sqlx::query("DELETE FROM privchat_client_msg_registry WHERE sender_id=$1 AND device_id=$2")
+            .bind(OWNER_ID).bind(&device).execute(repo.pool()).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_messages WHERE channel_id=$1")
+            .bind(GROUP_ID).fetch_one(repo.pool()).await.unwrap();
+        assert_eq!(count, 1);
+        sqlx::query("UPDATE privchat_devices SET session_state=1 WHERE user_id=$1 AND device_id=$2")
+            .bind(OWNER_ID).bind(uuid).execute(repo.pool()).await.unwrap();
+        assert!(matches!(repo.commit_with_device(request, fence(2)).await,
+            Err(DatabaseError::Unauthorized(_))));
         let head = result.head.expect("standalone committed head");
         assert_eq!(head.last_message_id, result.message.message_id as i64);
         assert_eq!(head.last_message_at, result.message.created_at.timestamp_millis());

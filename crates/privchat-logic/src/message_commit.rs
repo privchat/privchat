@@ -26,6 +26,8 @@ use sqlx::{Acquire, PgPool, Postgres, Row, Transaction};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
+    #[error("Device session changed")]
+    SessionChanged,
     #[error("{0}")]
     Database(String),
     #[error("{0}")]
@@ -97,8 +99,15 @@ pub struct MessageRow {
     pub sender_avatar_url: Option<String>,
 }
 
+#[derive(sqlx::FromRow)]
+struct RegistryMessage {
+    registry_kind: i16,
+    #[sqlx(flatten)]
+    row: MessageRow,
+}
+
 const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
-            SELECT
+            SELECT r.channel_type AS registry_kind,
                 m.message_id, m.channel_id, m.sender_id, m.pts, m.local_message_id,
                 m.content, m.message_type, m.metadata, m.reply_to_message_id,
                 m.created_at, m.updated_at, m.deleted, m.deleted_at,
@@ -327,6 +336,7 @@ pub async fn find_message_by_client_registry(
 
 #[derive(Clone, Copy)]
 pub enum SenderGuard {
+    Device(uuid::Uuid, i64),
     System,
     Assistant(u64),
 }
@@ -340,6 +350,18 @@ impl SenderGuard {
     ) -> Result<(), CommitError> {
         use crate::identity::system_sender;
         let allowed = match self {
+            Self::Device(device, version) => {
+                if version <= 0
+                    || !crate::proposal::session_active(tx, sender as i64, device, version)
+                        .await
+                        .map_err(|e| {
+                            CommitError::Database(format!("device admission failed: {e}"))
+                        })?
+                {
+                    return Err(CommitError::SessionChanged);
+                }
+                return Ok(());
+            }
             Self::System => system_sender::lock_authorized(tx, sender).await,
             Self::Assistant(owner) => {
                 system_sender::lock_assistant(tx, owner, sender, channel).await
@@ -367,6 +389,14 @@ pub async fn standalone(
         .await
         .map_err(|e| CommitError::Database(format!("Failed to begin message tx: {e}")))?;
     if let Some(guard) = guard {
+        if let (SenderGuard::Device(device, _), Some(claim)) =
+            (guard, &request.client_registry_claim)
+        {
+            if crate::identity::device_id::parse_canonical(&claim.device_id) != Some(device) {
+                return Err(CommitError::SessionChanged);
+            }
+        }
+        // FOR SHARE lasts through commit, including duplicate resolution inside the savepoint.
         guard
             .lock(
                 &mut tx,
@@ -460,13 +490,22 @@ pub async fn create_message_in_transaction(
                 CommitError::Database(format!("Failed to fetch duplicate message: {}", e))
             })?;
 
-            tx.rollback().await.ok();
+            tx.rollback().await.map_err(|e| {
+                CommitError::Database(format!("Failed to roll back duplicate send: {e}"))
+            })?;
             let message = existing.ok_or_else(|| {
                 CommitError::Database(format!(
                     "dedup_key exists but message is missing: {}",
                     dedup_key
                 ))
             })?;
+            if message.channel_id != request.message.channel_id as i64
+                || message.sender_id != request.message.sender_id as i64
+            {
+                return Err(CommitError::Validation(
+                    "dedup key belongs to another timeline".into(),
+                ));
+            }
             return Ok(AtomicMessageCommitResult {
                 head: None,
                 message: message_from_row(message),
@@ -701,24 +740,36 @@ pub async fn create_message_in_transaction(
             .map_err(|e| CommitError::Database(format!("Failed to claim client registry: {e}")))?;
 
             if registered.rows_affected() == 0 {
-                tx.rollback().await.ok();
-                let existing = sqlx::query_as::<_, MessageRow>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
-                    .bind(message.sender_id as i64)
-                    .bind(&claim.device_id)
-                    .bind(local_message_id as i64)
-                    .fetch_optional(&mut **parent)
-                    .await
-                    .map_err(|e| {
-                        CommitError::Database(format!(
-                            "Failed to query client registry message: {e}"
-                        ))
-                    })?
-                    .map(message_from_row)
-                    .ok_or_else(|| {
-                        CommitError::Database(
-                            "client registry conflict without message projection".to_string(),
-                        )
-                    })?;
+                tx.rollback().await.map_err(|e| {
+                    CommitError::Database(format!("Failed to roll back duplicate submit: {e}"))
+                })?;
+                let existing =
+                    sqlx::query_as::<_, RegistryMessage>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
+                        .bind(message.sender_id as i64)
+                        .bind(&claim.device_id)
+                        .bind(local_message_id as i64)
+                        .fetch_optional(&mut **parent)
+                        .await
+                        .map_err(|e| {
+                            CommitError::Database(format!(
+                                "Failed to query client registry message: {e}"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            CommitError::Database(
+                                "client registry conflict without message projection".to_string(),
+                            )
+                        })?;
+                let kind = existing.registry_kind;
+                let existing = message_from_row(existing.row);
+                if kind != request.channel_type
+                    || existing.channel_id != message.channel_id
+                    || existing.sender_id != message.sender_id
+                {
+                    return Err(CommitError::Validation(
+                        "client claim belongs to another timeline".into(),
+                    ));
+                }
                 return Ok(AtomicMessageCommitResult {
                     head: None,
                     message: existing,
