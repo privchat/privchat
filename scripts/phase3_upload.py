@@ -19,6 +19,10 @@ def issuer_failure(path):
             tail = log.read(65536)
     except OSError:
         return "missing_log"
+    stage = re.search(rb"(owner|shared|claimant) download failed stage=(authorization|key|denied|missing|signing|unknown)(?=\s|$)", tail)
+    if stage:
+        role = {b"owner":"owner", b"shared":"shared", b"claimant":"claim"}[stage[1]]
+        return role + "_download_" + stage[2].decode("ascii")
     for marker, name in (
         (b"private upload callback failed", "callback"),
         (b"owner download failed", "owner_download"),

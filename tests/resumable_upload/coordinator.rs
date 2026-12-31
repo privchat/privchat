@@ -10,6 +10,19 @@ use privchat::rpc::file::upload_callback::verify_published_callback;
 use privchat_protocol::rpc::FileRequestChunkedUploadTokenRequest;
 use std::{fs, time::Duration};
 
+// Never propagate raw storage errors, keys, or signed URLs into the report.
+fn download_stage(error: privchat::rpc::RpcError) -> &'static str {
+    use privchat::rpc::RpcError;
+    match error.message() {
+        "ATTACHMENT_AUTHORIZATION_UNAVAILABLE" => "authorization",
+        "ATTACHMENT_KEY_UNAVAILABLE" => "key",
+        _ if error.code_value() == RpcError::forbidden("").code_value() => "denied",
+        _ if error.code_value() == RpcError::validation("").code_value() => "missing",
+        reason if reason.starts_with("获取文件 URL 失败:") => "signing",
+        _ => "unknown",
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the Phase 3 coordinator crash fixture"]
 async fn publish_across_coordinator_loss() -> Result<()> {
@@ -221,7 +234,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 ensure!(rows == 1);
                 ensure!(service.attachment_exists(digest).await?);
                 let response = authorized_download(service, &config, *uid, *id)
-                    .await.map_err(|_| anyhow::anyhow!("owner download failed"))?;
+                    .await.map_err(|e| anyhow::anyhow!("owner download failed stage={}", download_stage(e)))?;
                 let origin = ["https://one.invalid/files/", "https://two.invalid/files/"][*owner];
                 ensure!(response.file_url.starts_with(origin));
                 let signed = reqwest::Url::parse(&response.file_url)?;
@@ -291,7 +304,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                     ).bind(mid).bind(*id as i64).execute(pool.as_ref()).await?;
                     ensure!(inserted.rows_affected() == 1);
                     let shared = authorized_download(service, &config, member as u64, *id)
-                        .await.map_err(|_| anyhow::anyhow!("shared download failed"))?;
+                        .await.map_err(|e| anyhow::anyhow!("shared download failed stage={}", download_stage(e)))?;
                     ensure!(shared.file_url.split_once('?').map(|(path, _)| path) == Some(object_url) && shared.attachment_key.is_some());
                     ensure!(denied(*uid).await);
                     let removed = sqlx::query(
@@ -358,7 +371,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 );
                 ensure!(claimed.object.object_id == meta.object.object_id);
                 let received = authorized_download(service, &config, claimant, claimed.file_id)
-                    .await.map_err(|_| anyhow::anyhow!("claimant download failed"))?;
+                    .await.map_err(|e| anyhow::anyhow!("claimant download failed stage={}", download_stage(e)))?;
                 ensure!(received.file_url.split_once('?').map(|(path, _)| path) == Some(object_url) && received.attachment_key.is_some());
                 ensure!(received.original_filename == claimed.original_filename);
                 ensure!(authorized_download(service, &config, *uid, claimed.file_id).await.is_err());

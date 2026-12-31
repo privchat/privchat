@@ -603,6 +603,10 @@ class FileRecovery(unittest.TestCase):
             self.assertEqual(issuer_failure(path), "missing_log")
             for text, expected in [
                 ("owner download failed", "owner_download"),
+                ("owner download failed stage=authorization", "owner_download_authorization"),
+                ("claimant download failed stage=key", "claim_download_key"),
+                ("shared download failed stage=signing", "shared_download_signing"),
+                ("owner download failed stage=key-secret", "owner_download"),
                 ("HTTP status server error (503 Service Unavailable)", "http_503"),
                 ("panic at coordinator.rs:312:8", "coordinator_line_312"),
                 ("unknown failure", "unknown"),

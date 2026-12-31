@@ -4311,3 +4311,13 @@ SQL 将 UTC 边界物化为一行，避免在每条记录上重复计算。隔�
 按 S2 将按消息 ID、频道 PTS、去重键、消息所属频道、时间分页和管理端游标分页的 SQL 收到 privchat_logic::message_read。兼容仓库仍调用进程内 Logic，权限及 Raft 读取屏障由上层负责。尚未迁移到独立 Logic 的 RPC。Rust MessageRepository 的 find_by_pts(&Uuid, pts) 改为 find_by_channel_pts(channel_id: u64, pts)。原查询把 UUID 绑定到 bigint 发送者字段，且同一发送者的不同频道可能有相同 PTS。仓内无旧调用方，外部 Rust 实现及调用需同步调整，客户端协议不变。
 
 管理端按消息 ID 找锚点、检测已提交内容缺口和读取结果共用一条 SQL 的快照。只在候选页范围内核验提交记录，投影的消息 ID 和 PTS 必须同时匹配。缺锚点仍报错，空页和缺口前的有效前缀仍可返回。隔离 PostgreSQL 的简化索引表插入十万条消息，删除 PTS 17，从 10 后取 10 条，返回 6 条。首版反连接顺扫 99,999 行，改用候选页匹配后普通及强制通用计划均按索引读取 1 行锚点、10 行候选及 11 行提交。该实验不代表生产分区表耗时。真实迁移库的 assistant_direct_test 9 项和消息仓库及服务测试 16 项通过。
+
+### Phase 3 single-region publication recovery checkpoint
+
+File publication now evicts a timed-out or transport-failed connection only
+when it still owns the cached slot. The upload driver distinguishes authorization,
+key and signing failures without printing download URLs or keys. Local checks
+passed (47 internal, 8 upload with 6 ignored, 112 Python checks). The mixed
+debug Msg/File/issuer and release Gate/Logic/SDK restart drill failed at
+checkpoint 2 with `owner_download_signing`. This does not establish the cause
+of the signing failure or qualify the release for a 24-hour run.

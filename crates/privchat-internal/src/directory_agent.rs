@@ -598,7 +598,7 @@ impl Worker {
 
 struct LogicSeed {
     address: SocketAddr,
-    publication: tokio::sync::Mutex<Option<Arc<Client>>>,
+    publication: LookupSeed<Client>,
 }
 
 /// Keep publication traffic off the registration connection.
@@ -618,7 +618,7 @@ impl PublicationClient {
                 .iter()
                 .map(|addr| LogicSeed {
                     address: *addr,
-                    publication: tokio::sync::Mutex::new(None),
+                    publication: LookupSeed::new(),
                 })
                 .collect(),
             name: cfg.server_name.clone(),
@@ -719,44 +719,33 @@ impl PublicationClient {
             } else {
                 now + (end - now) / 2
             };
-            let check = async {
-                // Single-flight the TLS handshake per seed. Concurrent requests
-                // share msgtrans correlation, never the registration socket.
-                let mut cached = seed.publication.lock().await;
-                if let Some(link) = cached.as_ref() {
+            let current = || {
+                ensure!(view.locally_ready() && view.projection_grant()? == grant, "File lease changed");
+                Ok(())
+            };
+            current()?;
+            let open = async {
+                if let Some(link) = seed.publication.current() {
                     if !link.connected().await {
-                        *cached = None;
+                        seed.publication.invalidate(&link, || {});
                     }
                 }
-                let client = match cached.as_ref() {
-                    Some(link) => Arc::clone(link),
-                    None => {
-                        let link = Arc::new(
-                            Client::connect(
-                                seed.address,
-                                &self.name,
-                                &self.ca,
-                                &self.cert,
-                                &self.key,
-                            )
-                            .await?,
-                        );
-                        *cached = Some(Arc::clone(&link));
-                        link
-                    }
-                };
-                drop(cached);
-                ensure!(
-                    view.locally_ready() && view.owns(grant.epoch, grant.generation),
-                    "File lease changed"
-                );
-                request(client, grant).await
+                seed.publication.acquire(current, || {
+                    Client::connect(seed.address, &self.name, &self.ca, &self.cert, &self.key)
+                }).await
             };
-            if let Ok(Ok(done)) = tokio::time::timeout_at(until, check).await {
-                ensure!(
-                    view.locally_ready() && view.owns(grant.epoch, grant.generation),
-                    "File lease changed"
-                );
+            // Timing out behind another caller's handshake does not implicate
+            // its connection. Only a dispatched call can evict its own link.
+            let Ok(Ok(client)) = tokio::time::timeout_at(until, open).await else {
+                continue;
+            };
+            current()?;
+            if tokio::time::Instant::now() >= until {
+                continue;
+            }
+            let response = request(client.clone(), grant);
+            if let Ok(done) = seed.publication.response_until(&client, until, response).await {
+                current()?;
                 return Ok(done);
             }
         }
@@ -800,6 +789,23 @@ impl<T> LookupSeed<T> {
         let client = Arc::new(connect().await?);
         *self.cached.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
         Ok(client)
+    }
+
+    async fn response_until<R>(
+        &self,
+        client: &Arc<T>,
+        deadline: tokio::time::Instant,
+        response: impl std::future::Future<Output = Result<R>>,
+    ) -> Result<R> {
+        let result = tokio::time::timeout_at(deadline, response).await;
+        if match &result {
+            Err(_) => true,
+            Ok(Err(error)) => error.is::<msgtrans::TransportError>(),
+            Ok(Ok(_)) => false,
+        } {
+            self.invalidate(client, || {});
+        }
+        result?
     }
 
     fn invalidate(&self, failed: &Arc<T>, rotate: impl FnOnce()) {
@@ -1301,6 +1307,28 @@ async fn blocked_seed_does_not_serialize_heads_retry() -> Result<()> {
     slots.failed(0);
     assert_eq!(slots.attempts()(), 1);
     assert_eq!(LookupSlots::new(1).attempts()(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_timeout_evicts_only_the_dispatched_session() -> Result<()> {
+    let seed = LookupSeed::new();
+    let open = || seed.acquire(|| Ok(()), || async { Ok(1u8) });
+    let old = open().await?;
+    let deadline = || tokio::time::Instant::now() + Duration::from_millis(30);
+    let stalled = || std::future::pending::<Result<bool>>();
+    assert!(seed.response_until(&old, deadline(), stalled()).await.is_err());
+    assert!(seed.current().is_none());
+    let next = open().await?;
+    assert!(!Arc::ptr_eq(&old, &next));
+    assert!(seed.response_until(&old, deadline(), stalled()).await.is_err());
+    assert!(Arc::ptr_eq(&next, &seed.current().unwrap()));
+    assert!(!seed.response_until(&next, deadline(), async { Ok(false) }).await?);
+    assert!(Arc::ptr_eq(&next, &seed.current().unwrap()));
+    let error = msgtrans::TransportError::timeout_error("publication", Duration::from_millis(1));
+    let response = std::future::ready(Err::<bool, _>(error.into()));
+    assert!(seed.response_until(&next, deadline(), response).await.is_err());
+    assert!(seed.current().is_none());
     Ok(())
 }
 
