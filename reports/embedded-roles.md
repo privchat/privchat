@@ -3568,3 +3568,20 @@ phases. The two-group crash fixture lost an ACK, killed the coordinator,
 and recovered the same message ID and one commit in 14.424 seconds.
 That retry exercises end-to-end idempotency. The focused tests exercise
 operation 44 directly.
+
+### Standalone preflight evidence
+
+The final verifier now requires the delegated assistant recovery check
+and a single positive channel reconciliation count in their original
+sequence. The service fixture compares the last message, time, count
+and server head fields against all message-bearing channels. A missing,
+duplicate, zero or malformed count is insufficient evidence.
+
+For profile `phase3-20261231104654` (server `c896af6`), the original
+verifier expected five final lines and rejected the added channel check.
+A separate copy of the corrected verifier rechecked the unmodified build,
+scripts, logs and recorded summaries twice before starting long tests.
+Both reports agreed on 12 reconciled channels, the assistant check and
+the two 200-message smoke runs (direct P99 226.185 ms, routed 217.737 ms).
+The original verifier failure remains part of that run's history.
+The separate preflight report is not a release or 24-hour certification.

@@ -36,6 +36,7 @@ class FileEvidence(unittest.TestCase):
             "PASS login notice retried with original message ID",
             "PASS standalone Logic login history with SELECT-only role",
             "remote system sender demotion fenced",
+            "PASS delegated assistant send uses Logic and deduplicates after recovery",
             "PASS standalone Logic admin column grants and revocation",
             "PASS standalone Logic Direct atomic creation and retry",
             "PASS standalone Logic channel sync and fenced preference writes",
@@ -46,11 +47,20 @@ class FileEvidence(unittest.TestCase):
             "PASS whole upload preflight miss and hit",
             "PASS SDK chunked upload resume metadata and dedup through Msg",
             "PASS Logic executed four SDK existence checks",
+            "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
             "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
         ]
         checked = audit.verify_standalone(rows, "phase3-123")
         self.assertEqual(checked["claimed"], 3)
+        self.assertEqual(checked["checked_channels"], 12)
+        self.assertTrue(checked["delegated_assistant"])
+        for count in ("0", "-2", "01", "12.0", "12 extra", ""):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
+        for index in (8, -3):
+            with self.assertRaises(ValueError):
+                audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])
         for bad in ("29999 31000", "31000 29999", "31000", "30000 nan"):
             with self.subTest(timing=bad), self.assertRaises(ValueError):
