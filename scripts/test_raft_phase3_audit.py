@@ -35,6 +35,7 @@ class FileEvidence(unittest.TestCase):
             "login notice retry intervals ms 30000 30751",
             "PASS login notice retried with original message ID",
             "PASS standalone Logic login history with SELECT-only role",
+            "PASS system notice retry preserves one committed message and rejects conflicts",
             "remote system sender demotion fenced",
             "PASS delegated assistant send uses Logic and deduplicates after recovery",
             "PASS standalone Logic admin column grants and revocation",
@@ -58,7 +59,8 @@ class FileEvidence(unittest.TestCase):
         ]
         with self.assertRaises(ValueError):
             audit.verify_standalone(rows[:1] + ["PASS standalone Logic call effect poll with dedicated role"] + rows[1:], "phase3-123")
-        for marker in ("PASS call summary retained ID and PTS across Msg restart",
+        for marker in ("PASS system notice retry preserves one committed message and rejects conflicts",
+                       "PASS call summary retained ID and PTS across Msg restart",
                        "PASS File owner resumed original session after SIGKILL",
                        "PASS SDK upload excluded expired File owner and pair recovered"):
             for invalid in (rows[:1] + [marker] + rows[1:], [row for row in rows if row != marker]):

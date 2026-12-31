@@ -10,6 +10,36 @@ import re
 import subprocess
 
 
+def issuer_failure(path):
+    # HTTP errors and panics can include bearer URLs. Return fixed categories
+    # and source line numbers only, including when the child failed to flush.
+    try:
+        with path.open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 65536))
+            tail = log.read(65536)
+    except OSError:
+        return "missing_log"
+    for marker, name in (
+        (b"private upload callback failed", "callback"),
+        (b"owner download failed", "owner_download"),
+        (b"shared download failed", "shared_download"),
+        (b"remote dedup lookup failed", "dedup"),
+        (b"claimant download failed", "claim_download"),
+        (b"claim callback failed", "claim_callback"),
+        (b"operation timed out", "timeout"),
+        (b"Connection refused", "connect"),
+    ):
+        if marker in tail:
+            return name
+    location = re.search(rb"coordinator[.]rs:([0-9]{1,5}):", tail)
+    if location:
+        return "coordinator_line_" + location[1].decode("ascii")
+    status = re.search(rb"HTTP status [a-z ]+ [(]([45][0-9]{2}) ", tail)
+    if status:
+        return "http_" + status[1].decode("ascii")
+    return "assertion" if b"Condition failed" in tail else "unknown"
+
+
 def verify_issuer_queries(lines):
     # Two APIs, each probed before and after publication. Only count completed
     # SDK windows on the independent Logic writer, never the local Msg pool.
@@ -193,7 +223,8 @@ class UploadProbe:
         deadline = time.monotonic() + (30 if part == 0 else 15)
         while not (self.tmp/f"upload-done-{part}").exists():
             if self.issuer.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError(f"upload checkpoint {part} failed (issuer exit {self.issuer.poll()})")
+                reason = issuer_failure(self.tmp/"file-issuer.log")
+                raise RuntimeError(f"upload checkpoint {part} failed (issuer exit {self.issuer.poll()}, {reason})")
             time.sleep(.025)
         if part == 2 and self.issuer.wait(timeout=5) != 0:
             raise RuntimeError("upload issuer failed")

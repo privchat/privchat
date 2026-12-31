@@ -103,6 +103,7 @@ def reconnect(lines):
 def verify_standalone(lines, profile):
     lease = "PASS standalone Msg issuer lease before test issuer startup"
     history = "PASS standalone Logic login history with SELECT-only role"
+    notice = "PASS system notice retry preserves one committed message and rejects conflicts"
     demotion = "remote system sender demotion fenced"
     assistant = "PASS delegated assistant send uses Logic and deduplicates after recovery"
     head_prefix = "PASS standalone committed heads and message counts"
@@ -121,7 +122,7 @@ def verify_standalone(lines, profile):
     match = re.fullmatch(prefix + r" ([0-9]+) ([0-9]+)", timing[0]) if len(timing) == 1 else None
     if not match or min(int(match[1]), int(match[2])) < 30_000:
         raise ValueError("missing or premature login notice retry")
-    checkpoints = [clock, lease, writes, replacement, timing[0], retry, history, demotion, assistant, admin, direct, channels] + [
+    checkpoints = [clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, assistant, admin, direct, channels] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
@@ -131,7 +132,7 @@ def verify_standalone(lines, profile):
             or lines.count("PASS call summary retained ID and PTS across Msg restart") != 1
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
-            or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, demotion, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
+            or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
             or lines[-11:] != ["PASS File owner resumed original session after SIGKILL",
                               "PASS whole upload preflight miss and hit",

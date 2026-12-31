@@ -369,7 +369,7 @@ class ProjectionEvidence(unittest.TestCase):
             "remote notice delivered by 3",
             "remote receipt session verified",
             "remote login audit preserved", "remote preferences recovered",
-            "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash",
+            "PASS system notice retry preserves one committed message and rejects conflicts", "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash",
             "remote privacy recovered",
             "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled 4.5",
             "two consecutive idle samples on 3 processes",
@@ -578,6 +578,21 @@ class HistoryEvidence(unittest.TestCase):
                 history.pending()
 
 class FileRecovery(unittest.TestCase):
+    def test_issuer_failure_never_returns_raw_urls_or_panic_text(self):
+        from phase3_upload import issuer_failure
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)/"issuer.log"
+            self.assertEqual(issuer_failure(path), "missing_log")
+            for text, expected in [
+                ("owner download failed", "owner_download"),
+                ("HTTP status server error (503 Service Unavailable)", "http_503"),
+                ("panic at coordinator.rs:312:8", "coordinator_line_312"),
+                ("unknown failure", "unknown"),
+            ]:
+                path.write_text(text + " https://one.invalid/?secret=private")
+                self.assertEqual(issuer_failure(path), expected)
+
+
     def setUp(self):
         from phase3_upload import UploadProbe
         self.probe = UploadProbe.__new__(UploadProbe)

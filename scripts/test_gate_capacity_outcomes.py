@@ -95,6 +95,16 @@ class BatchProjection(unittest.TestCase):
 
 
 class CapacityOutcomes(unittest.TestCase):
+    def test_notice_failure_diagnostics_reject_untrusted_fields(self):
+        from gate_msg_acceptance import notice_failure_counts
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"raft-1.log").write_bytes(b"system_notice_failure sender\nsystem_notice_failure other\n")
+            (root/"msg.log").write_bytes(b"system_notice_failure commit private\n"
+                b"system_notice_failure direct\nsystem_notice_failure commit\nsystem_notice_failure sender")
+            self.assertEqual(notice_failure_counts(root), {"sender": 1, "direct": 1, "commit": 1})
+
+
     def test_failed_burst_reports_incomplete_waits_without_masking_exit(self):
         fixture = object.__new__(Acceptance)
         key = ("2", "projection_wait")

@@ -4155,3 +4155,32 @@ The burst and 24-hour gates still apply. Acceptance diagnostics distinguish
 deadline, connection, missing row, cancellation, serialization, unique and
 foreign key violations from other database errors without retaining SQL,
 parameters or raw error text.
+
+## Direct system notice retries
+
+For `POST /api/service/system-messages/send-to-user`, use a stable
+`dedup_key` for retries after a lost response. The key is scoped to the
+effective sender and target user. The endpoint checks the key and parses
+the message type before creating a Direct. The existing per-request
+sender authorization and write-time admission checks still apply.
+
+A matching retry returns the original message ID and creation time.
+Reusing the key with different content, parsed message type or JSON
+metadata returns HTTP 409. Comparison uses the stored message, so a
+subsequent edit can also cause a conflict. A new intentional notification
+needs its own key. Requests without a key have no retry guarantee.
+Login notices and call summaries keep their independent retry policies.
+
+The single-Msg and regional recovery fixtures check that no Direct exists
+after invalid input, then require one persisted message, one deduplication
+binding and a matching commit with the same PTS after replay and conflicts.
+With `PRIVCHAT_LOOKUP_FAILURES` set, the failure report counts only the
+sender, Direct and commit stages. It omits payloads, keys and raw errors.
+
+A local run with the updated debug Msg and the afa7a9f release peers
+passed the notice checks twice. The first run stopped later at File
+publication checkpoint 2 with issuer exit 101. The repeat passed all
+ten SDK phases, including the call history and File restart checks.
+This mixed build is diagnostic evidence only. The original HTTP 500
+and first File failure remain unexplained. Future File failures report
+a bounded category or source line, without signed URLs.

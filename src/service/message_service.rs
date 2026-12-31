@@ -95,6 +95,22 @@ pub struct ServerSendMessageRequest {
     pub attachment_refs_override: Option<Vec<privchat_protocol::MediaRef>>,
 }
 
+impl ServerSendMessageRequest {
+    fn verify_replay(&self, stored: &Message) -> Result<(), ServerError> {
+        if stored.channel_id != self.channel_id
+            || stored.sender_id != self.sender_id
+            || stored.content != self.content
+            || stored.message_type != self.message_type
+            || stored.metadata != self.metadata
+        {
+            return Err(ServerError::Duplicate(
+                "dedup_key conflicts with an existing message".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 服务端发消息的结果
 pub struct ServerSendMessageResult {
     /// 分配的消息 ID
@@ -288,8 +304,7 @@ impl MessageService {
         &self,
         req: ServerSendMessageRequest,
     ) -> anyhow::Result<ServerSendMessageResult> {
-        let require_role = req.sender_id != crate::config::SYSTEM_USER_ID;
-        self.send_server_message(req, require_role, None).await
+        self.send_server_message(req, true, None).await
     }
 
     pub(crate) async fn send_as_admin(
@@ -303,9 +318,10 @@ impl MessageService {
     async fn send_server_message(
         &self,
         req: ServerSendMessageRequest,
-        require_role: bool,
+        system_admin: bool,
         delegated: Option<u64>,
     ) -> anyhow::Result<ServerSendMessageResult> {
+        let require_role = system_admin && req.sender_id != crate::config::SYSTEM_USER_ID;
         let sender_type = if require_role {
             // The admin handler checked the role. Recheck under the write lock below.
             None
@@ -346,12 +362,8 @@ impl MessageService {
         let message_id = message.message_id;
         let pts = message.pts.unwrap_or(0).max(0) as u64;
         if !tx_result.inserted {
-            if sender_type == Some(3) {
-                if message.channel_id != req.channel_id || message.sender_id != req.sender_id
-                    || message.content != req.content || message.message_type != req.message_type
-                    || message.metadata != req.metadata {
-                    return Err(ServerError::Duplicate("assistant dedup_key conflicts with an existing message".into()).into());
-                }
+            if sender_type == Some(3) || (system_admin && req.dedup_key.is_some()) {
+                req.verify_replay(&message)?;
             }
 
             return Ok(ServerSendMessageResult {
@@ -851,6 +863,35 @@ mod recall_time_tests {
 mod page_link_tests {
     use super::{MessageService, ServerSendMessageRequest};
     use privchat_protocol::{CanonicalTimelineEvent, ContentMessageType};
+
+    #[test]
+    fn system_notice_retries_require_the_same_message() {
+        let mut request = ServerSendMessageRequest {
+            channel_id: 8,
+            sender_id: 2,
+            content: "notice".into(),
+            message_type: ContentMessageType::Text,
+            metadata: serde_json::json!({"a": 1, "b": true}),
+            channel_type: 1,
+            recipient_user_ids: vec![3],
+            dedup_key: Some("service-notice:2:3:key".into()),
+            attachment_refs_override: None,
+        };
+        let stored = MessageService::prepare_server_message(&request).unwrap().0.message;
+        request.metadata = serde_json::json!({"b": true, "a": 1});
+        request.verify_replay(&stored).unwrap();
+        for change in 0..5 {
+            let mut different = stored.clone();
+            match change {
+                0 => different.channel_id += 1,
+                1 => different.sender_id += 1,
+                2 => different.content.push('!'),
+                3 => different.message_type = ContentMessageType::System,
+                _ => different.metadata = serde_json::json!({}),
+            }
+            assert!(matches!(request.verify_replay(&different), Err(super::ServerError::Duplicate(_))));
+        }
+    }
 
     fn links_of(metadata: serde_json::Value) -> Vec<privchat_protocol::MessageLink> {
         let req = ServerSendMessageRequest {

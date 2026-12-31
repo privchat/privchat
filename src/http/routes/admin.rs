@@ -2108,6 +2108,12 @@ struct SendSystemMessageToUserRequest {
     sender_id: Option<u64>,
 }
 
+fn notice_failure(stage: &'static str) {
+    if std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
+        eprintln!("system_notice_failure {stage}");
+    }
+}
+
 async fn send_system_message_to_user(
     State(state): State<AdminServerState>,
     headers: HeaderMap,
@@ -2118,14 +2124,9 @@ async fn send_system_message_to_user(
     // sender_id 缺省 SYSTEM_USER_ID；非缺省时强校验 user_type ∈ {System, Bot}。
     let sender_id = request.sender_id.unwrap_or(crate::config::SYSTEM_USER_ID);
     if sender_id != crate::config::SYSTEM_USER_ID {
-        ensure_system_sender(&state, sender_id).await?;
+        ensure_system_sender(&state, sender_id).await
+            .inspect_err(|_| notice_failure("sender"))?;
     }
-
-    // ChannelService.ensure_direct_channel_for_admin 内部已校验 sender_id != target_user_id。
-    let channel_id = state
-        .channel_service
-        .ensure_direct_channel_for_admin(sender_id, request.user_id)
-        .await?;
 
     let dedup_key = request.dedup_key.as_ref().map(|key| {
         if key.is_empty() || key.len() > 128 || !key.bytes().all(|c| c.is_ascii_alphanumeric() || b":-_".contains(&c)) {
@@ -2137,6 +2138,12 @@ async fn send_system_message_to_user(
     let metadata = request
         .metadata
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+
+    // ChannelService.ensure_direct_channel_for_admin 内部已校验 sender_id != target_user_id。
+    let channel_id = state
+        .channel_service
+        .ensure_direct_channel_for_admin(sender_id, request.user_id)
+        .await.inspect_err(|_| notice_failure("direct"))?;
 
     let result = state
         .message_service
@@ -2152,7 +2159,13 @@ async fn send_system_message_to_user(
             attachment_refs_override: None,
         })
         .await
-        .map_err(|e| ServerError::Internal(format!("发送系统消息失败: {}", e)))?;
+        .map_err(|error| match error.downcast::<ServerError>() {
+            Ok(conflict @ ServerError::Duplicate(_)) => conflict,
+            _ => {
+                notice_failure("commit");
+                ServerError::Internal("发送系统消息失败".into())
+            }
+        })?;
 
     // Service messages bypass SendMessageHandler. Publish only after the first durable
     // insert, leaving mute, device presence and privacy decisions to PushPlanner.

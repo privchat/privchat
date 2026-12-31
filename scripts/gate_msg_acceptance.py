@@ -469,6 +469,47 @@ def admin_reader(db, admin, route):
     return get
 
 
+def notice_failure_counts(directory):
+    counts = Counter()
+    for name in ("msg.log", "raft-1.log", "raft-2.log", "raft-3.log"):
+        stages = re.findall(rb"(?m)^system_notice_failure (sender|direct|commit)\n",
+                            failure_tail(directory/name))
+        counts.update(stage.decode("ascii") for stage in stages)
+    return dict(counts)
+
+
+def verify_notice_retry(create, sql, directory, bot, peer):
+    request = dict(sender_id=bot, user_id=peer, content="sender-fixture-start",
+                   dedup_key="notice-fixture", metadata={"kind": "probe"})
+    try:
+        create("", 400, payload=dict(request, dedup_key="bad key"))
+        create("", 400, payload=dict(request, message_type="forward"))
+        if sql(f"""SELECT count(*) FROM privchat_channels WHERE channel_type=0
+                   AND direct_user1_id={bot} AND direct_user2_id={peer}""") != "0":
+            raise ValueError("invalid notice created a Direct")
+        initial = create("", payload=request)
+        replay = create("", payload=request)
+        if replay != initial or not initial["success"] or initial["sender_id"] != bot:
+            raise ValueError("notice retry changed original receipt")
+        for conflict in (dict(content="changed"), dict(metadata={}), dict(message_type="system")):
+            create("", 409, payload=dict(request, **conflict))
+        channel = int(initial["channel_id"])
+        mid = int(initial["message_id"])
+        def durable():
+            return sql(f"""SELECT count(*), count(*) FILTER (WHERE m.message_id={mid}
+                AND d.dedup_key='service-notice:{bot}:{peer}:notice-fixture'
+                AND l.pts=m.pts AND m.content='sender-fixture-start')
+                FROM privchat_messages m LEFT JOIN privchat_message_dedup d USING(message_id)
+                LEFT JOIN privchat_commit_log l ON l.server_msg_id=m.message_id AND l.channel_id=m.channel_id
+                WHERE m.channel_id={channel} AND m.sender_id={bot}""") == "1|1"
+        until(durable)
+    except Exception:
+        print("system notice failure stages", notice_failure_counts(directory), flush=True)
+        raise
+    print("PASS system notice retry preserves one committed message and rejects conflicts", flush=True)
+    return channel
+
+
 def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, repair_dir=None):
     listing = admin_reader(db, admin, "system-messages/senders")
     send = admin_reader(db, admin, "messages/send-system")
@@ -540,9 +581,7 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
                 VALUES({peer},'sender_test_peer',0,'sender_peer',
                        jsonb_build_object('allow_receive_message_from_non_friend',true))""")
         create = admin_reader(db, admin, "system-messages/send-to-user")
-        initial = create("", payload=dict(sender_id=bot, user_id=peer, content="sender-fixture-start"))
-        channel = int(initial["channel_id"])
-        assert initial["success"] and initial["sender_id"] == bot
+        channel = verify_notice_retry(create, sql, pg_log.parent, bot, peer)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
             change = workers.submit(sql, f"""BEGIN; SET LOCAL application_name='fixture-demotion';
                 UPDATE privchat_users SET user_type=0 WHERE user_id={bot};
