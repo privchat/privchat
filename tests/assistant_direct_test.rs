@@ -238,6 +238,13 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
         assert_eq!(committed.message.pts, Some(pts));
         assert!(committed.inserted);
     }
+    use privchat::repository::MessageRepository;
+    assert_eq!(repo.get_channel_id(800).await.unwrap(), Some(channel));
+    assert_eq!(repo.find_by_id(800).await.unwrap().unwrap().pts, Some(2));
+    assert_eq!(repo.find_by_channel_pts(channel, 2).await.unwrap().unwrap().message_id, 800);
+    assert!(repo.find_by_channel_pts(channel + 1, 2).await.unwrap().is_none());
+    assert_eq!(repo.list_by_channel(channel, 2, None).await.unwrap().len(), 2);
+    assert!(repo.list_by_channel(channel, 3, Some(0)).await.unwrap().is_empty());
     let first = repo.list_messages_after(channel, 0, 1).await.unwrap();
     assert_eq!(first[0]["message_id"], 900);
     assert_eq!(first[0]["pts"], 1);
@@ -264,6 +271,15 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
         .unwrap();
     assert_eq!(old.len(), 3);
     assert!(old[0]["message_type"].is_string());
+    sqlx::query("UPDATE privchat_messages SET pts=4 WHERE channel_id=$1 AND message_id=800")
+        .bind(channel as i64)
+        .execute(pool.as_ref())
+        .await
+        .unwrap();
+    assert!(
+        repo.list_messages_after(channel, 900, 50).await.unwrap().is_empty(),
+        "an existing message at the wrong PTS cannot fill a gap"
+    );
     sqlx::query("DELETE FROM privchat_messages WHERE channel_id=$1 AND message_id=800")
         .bind(channel as i64)
         .execute(pool.as_ref())
@@ -276,6 +292,10 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
             .is_empty(),
         "must not silently advance past a missing committed projection"
     );
+    let prefix = repo.list_messages_after(channel, 0, 100).await.unwrap();
+    assert_eq!(prefix.len(), 1);
+    assert_eq!(prefix[0]["message_id"], 900);
+    assert!(repo.list_messages_after(channel, 800, 1).await.is_err());
     pool.close().await;
 }
 

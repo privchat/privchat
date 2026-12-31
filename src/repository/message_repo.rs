@@ -24,7 +24,7 @@ use privchat_protocol::rpc::sync::ServerCommit;
 use privchat_protocol::CanonicalTimelineEvent;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
-use uuid::Uuid;
+use privchat_logic::message_read;
 
 pub use privchat_logic::message_retention::MESSAGE_DEDUP_RETENTION_SQL;
 
@@ -46,10 +46,10 @@ pub trait MessageRepository: Send + Sync {
         before_created_at: Option<i64>,
     ) -> Result<Vec<Message>, DatabaseError>;
 
-    /// 根据 pts 获取消息
-    async fn find_by_pts(
+    /// PTS 只在频道内有序。
+    async fn find_by_channel_pts(
         &self,
-        sender_id: &Uuid,
+        channel_id: u64,
         pts: i64,
     ) -> Result<Option<Message>, DatabaseError>;
 
@@ -404,13 +404,8 @@ impl PgMessageRepository {
     }
 
     pub async fn get_channel_id(&self, message_id: u64) -> Result<Option<u64>, DatabaseError> {
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT channel_id FROM privchat_messages WHERE message_id = $1")
-                .bind(message_id as i64)
-                .fetch_optional(self.pool())
-                .await
-                .map_err(|e| DatabaseError::Database(format!("查询消息 channel_id 失败: {}", e)))?;
-        Ok(row.map(|r| r.0 as u64))
+        message_read::channel_of(self.pool(), message_id).await
+            .map_err(|e| DatabaseError::Database(format!("查询消息 channel_id 失败: {e}")))
     }
 
     // =====================================================
@@ -564,34 +559,9 @@ impl PgMessageRepository {
         if channel_id == 0 || channel_id > i64::MAX as u64 || after > i64::MAX as u64 {
             return Err(ServerError::Validation("invalid cursor IDs".into()));
         }
-        let db = |e| ServerError::Database(format!("message cursor: {e}"));
-        let anchor = if after == 0 {
-            0
-        } else {
-            sqlx::query_scalar::<_,i64>("SELECT pts FROM privchat_messages WHERE channel_id=$1 AND message_id=$2 AND pts IS NOT NULL")
-                .bind(channel_id as i64).bind(after as i64).fetch_optional(self.pool.as_ref()).await.map_err(db)?
-                .ok_or_else(|| ServerError::Validation("cursor anchor missing or in another channel".into()))?
-        };
-        // Modern writes atomically commit projection + log. During a rolling upgrade,
-        // never advance across a committed content event whose projection is missing.
-        let gap: Option<i64> = sqlx::query_scalar("SELECT MIN(c.pts) FROM privchat_commit_log c
-            WHERE c.channel_id=$1 AND c.pts>$2 AND c.message_type IN
-            ('text','voice','image','video','file','system','sticker','contact_card','contact','location','link','forward','red_packet','money_transfer')
-            AND NOT EXISTS (SELECT 1 FROM privchat_messages m WHERE m.channel_id=c.channel_id AND m.message_id=c.server_msg_id)")
-            .bind(channel_id as i64).bind(anchor).fetch_one(self.pool.as_ref()).await.map_err(db)?;
-        let rows = sqlx::query_as::<_, MessageRow>(
-            "SELECT m.*, u.username AS sender_username,
-            u.display_name AS sender_display_name,u.avatar_url AS sender_avatar_url
-            FROM privchat_messages m LEFT JOIN privchat_users u ON u.user_id=m.sender_id
-            WHERE m.channel_id=$1 AND m.pts>$2 AND m.pts<$3 ORDER BY m.pts ASC LIMIT $4",
-        )
-        .bind(channel_id as i64)
-        .bind(anchor)
-        .bind(gap.unwrap_or(i64::MAX))
-        .bind(limit.clamp(1, 100) as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(db)?;
+        let rows = message_read::after(self.pool(), channel_id as i64, after as i64, limit)
+            .await.map_err(|e| ServerError::Database(format!("message cursor: {e}")))?
+            .ok_or_else(|| ServerError::Validation("cursor anchor missing or in another channel".into()))?;
         Ok(rows.into_iter().map(Self::admin_message_json).collect())
     }
 
@@ -652,96 +622,16 @@ impl PgMessageRepository {
 impl MessageRepository for PgMessageRepository {
     /// 根据ID查找消息
     async fn find_by_id(&self, message_id: u64) -> Result<Option<Message>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct MessageRow {
-            message_id: i64,
-            channel_id: i64,
-            sender_id: i64,
-            pts: i64,
-            local_message_id: Option<i64>,
-            content: String,
-            message_type: i16,
-            metadata: Option<serde_json::Value>,
-            reply_to_message_id: Option<i64>,
-            created_at: i64,
-            updated_at: i64,
-            deleted: bool,
-            deleted_at: Option<i64>,
-            revoked: bool,
-            revoked_at: Option<i64>,
-            revoked_by: Option<i64>,
-            read_detail_expires_at: Option<i64>,
-        }
-
-        let row = sqlx::query_as::<_, MessageRow>(
-            r#"
-            SELECT 
-                message_id,
-                channel_id,
-                sender_id,
-                pts,
-                local_message_id,
-                content,
-                message_type,
-                metadata,
-                reply_to_message_id,
-                created_at,
-                updated_at,
-                deleted,
-                deleted_at,
-                revoked,
-                revoked_at,
-                revoked_by,
-                read_detail_expires_at
-            FROM privchat_messages
-            WHERE message_id = $1
-            ORDER BY created_at DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(message_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query message: {}", e)))?;
-
-        match row {
-            Some(r) => Ok(Some(Message::from_db_row(
-                r.message_id,
-                r.channel_id,
-                r.sender_id,
-                r.pts,
-                r.local_message_id.map(|n| n as u64),
-                r.content,
-                r.message_type,
-                r.metadata
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                r.reply_to_message_id,
-                r.created_at,
-                r.updated_at,
-                r.deleted,
-                r.deleted_at,
-                r.revoked,
-                r.revoked_at,
-                r.revoked_by,
-                r.read_detail_expires_at,
-            ))),
-            None => Ok(None),
-        }
+        message_read::by_id(self.pool(), message_id).await
+            .map_err(|e| DatabaseError::Database(format!("Failed to query message: {e}")))
     }
 
     async fn find_message_id_by_dedup_key(
         &self,
         dedup_key: &str,
     ) -> Result<Option<(u64, i64)>, DatabaseError> {
-        let row: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT message_id, created_at FROM privchat_message_dedup WHERE dedup_key = $1 LIMIT 1",
-        )
-        .bind(dedup_key)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query dedup_key: {}", e)))?;
-
-        Ok(row.map(|(id, created)| (id as u64, created)))
+        message_read::dedup(self.pool(), dedup_key).await
+            .map_err(|e| DatabaseError::Database(format!("Failed to query dedup_key: {e}")))
     }
 
     /// 获取会话的消息列表（分页）
@@ -751,201 +641,18 @@ impl MessageRepository for PgMessageRepository {
         limit: i64,
         before_created_at: Option<i64>,
     ) -> Result<Vec<Message>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct MessageRow {
-            message_id: i64,
-            channel_id: i64,
-            sender_id: i64,
-            pts: i64,
-            local_message_id: Option<i64>,
-            content: String,
-            message_type: i16,
-            metadata: Option<serde_json::Value>,
-            reply_to_message_id: Option<i64>,
-            created_at: i64,
-            updated_at: i64,
-            deleted: bool,
-            deleted_at: Option<i64>,
-            revoked: bool,
-            revoked_at: Option<i64>,
-            revoked_by: Option<i64>,
-            read_detail_expires_at: Option<i64>,
-        }
-
-        let query = if let Some(before_ts) = before_created_at {
-            sqlx::query_as::<_, MessageRow>(
-                r#"
-                SELECT 
-                    message_id,
-                    channel_id,
-                    sender_id,
-                    pts,
-                    local_message_id,
-                    content,
-                    message_type,
-                    metadata,
-                    reply_to_message_id,
-                    created_at,
-                    updated_at,
-                    deleted,
-                    deleted_at,
-                    revoked,
-                    revoked_at,
-                    revoked_by,
-                    read_detail_expires_at
-                FROM privchat_messages
-                WHERE channel_id = $1 AND created_at < $2 AND deleted = false
-                ORDER BY created_at DESC
-                LIMIT $3
-                "#,
-            )
-            .bind(channel_id as i64)
-            .bind(before_ts)
-            .bind(limit)
-        } else {
-            sqlx::query_as::<_, MessageRow>(
-                r#"
-                SELECT 
-                    message_id,
-                    channel_id,
-                    sender_id,
-                    pts,
-                    local_message_id,
-                    content,
-                    message_type,
-                    metadata,
-                    reply_to_message_id,
-                    created_at,
-                    updated_at,
-                    deleted,
-                    deleted_at,
-                    revoked,
-                    revoked_at,
-                    revoked_by,
-                    read_detail_expires_at
-                FROM privchat_messages
-                WHERE channel_id = $1 AND deleted = false
-                ORDER BY created_at DESC
-                LIMIT $2
-                "#,
-            )
-            .bind(channel_id as i64)
-            .bind(limit)
-        };
-
-        let rows = query
-            .fetch_all(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to list messages: {}", e)))?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                Message::from_db_row(
-                    r.message_id,
-                    r.channel_id,
-                    r.sender_id,
-                    r.pts,
-                    r.local_message_id.map(|n| n as u64),
-                    r.content,
-                    r.message_type,
-                    r.metadata
-                        .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                    r.reply_to_message_id,
-                    r.created_at,
-                    r.updated_at,
-                    r.deleted,
-                    r.deleted_at,
-                    r.revoked,
-                    r.revoked_at,
-                    r.revoked_by,
-                    r.read_detail_expires_at,
-                )
-            })
-            .collect())
+        message_read::list(self.pool(), channel_id, limit, before_created_at).await
+            .map_err(|e| DatabaseError::Database(format!("Failed to list messages: {e}")))
     }
 
-    /// 根据 pts 获取消息
-    async fn find_by_pts(
+    /// PTS 只在频道内有序。
+    async fn find_by_channel_pts(
         &self,
-        sender_id: &Uuid,
+        channel_id: u64,
         pts: i64,
     ) -> Result<Option<Message>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct MessageRow {
-            message_id: i64,
-            channel_id: i64,
-            sender_id: i64,
-            pts: i64,
-            local_message_id: Option<i64>,
-            content: String,
-            message_type: i16,
-            metadata: Option<serde_json::Value>,
-            reply_to_message_id: Option<i64>,
-            created_at: i64,
-            updated_at: i64,
-            deleted: bool,
-            deleted_at: Option<i64>,
-            revoked: bool,
-            revoked_at: Option<i64>,
-            revoked_by: Option<i64>,
-            read_detail_expires_at: Option<i64>,
-        }
-
-        let row = sqlx::query_as::<_, MessageRow>(
-            r#"
-            SELECT 
-                message_id,
-                channel_id,
-                sender_id,
-                pts,
-                local_message_id,
-                content,
-                message_type,
-                metadata,
-                reply_to_message_id,
-                created_at,
-                updated_at,
-                deleted,
-                deleted_at,
-                revoked,
-                revoked_at,
-                revoked_by,
-                read_detail_expires_at
-            FROM privchat_messages
-            WHERE sender_id = $1 AND pts = $2
-            LIMIT 1
-            "#,
-        )
-        .bind(sender_id)
-        .bind(pts)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query message by pts: {}", e)))?;
-
-        match row {
-            Some(r) => Ok(Some(Message::from_db_row(
-                r.message_id,
-                r.channel_id,
-                r.sender_id,
-                r.pts,
-                r.local_message_id.map(|n| n as u64),
-                r.content,
-                r.message_type,
-                r.metadata
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                r.reply_to_message_id,
-                r.created_at,
-                r.updated_at,
-                r.deleted,
-                r.deleted_at,
-                r.revoked,
-                r.revoked_at,
-                r.revoked_by,
-                r.read_detail_expires_at,
-            ))),
-            None => Ok(None),
-        }
+        message_read::by_channel_pts(self.pool(), channel_id, pts).await
+            .map_err(|e| DatabaseError::Database(format!("Failed to query message by pts: {e}")))
     }
 
     async fn search_messages(

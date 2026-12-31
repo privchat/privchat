@@ -246,7 +246,7 @@ async fn create_dispatch_snapshot_in_tx(
     Ok(())
 }
 
-fn message_from_row(row: MessageRow) -> Message {
+pub(crate) fn message_from_row(row: MessageRow) -> Message {
     Message::from_db_row(
         row.message_id,
         row.channel_id,
