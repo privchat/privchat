@@ -381,8 +381,8 @@ async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
         assert_eq!(State::load(&mut tx, pair).await?, after);
         tx.commit().await?;
         use privchat_logic::relationship::policy::load;
-        let forward = load(&pool, actor, peer).await?;
-        let reverse = load(&pool, peer, actor).await?;
+        let forward = load(&pool, actor, peer, None).await?;
+        let reverse = load(&pool, peer, actor, None).await?;
         assert_eq!(forward.friends, reverse.friends);
         assert_eq!(forward.removed, reverse.removed);
         assert_eq!(forward.incoming, reverse.outgoing);

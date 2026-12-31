@@ -44,6 +44,11 @@ async fn rows(pool: &PgPool) -> Result<Vec<String>> {
 async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
     let (_source, source) = fixture("source").await?;
     let (_restore, restore) = fixture("restore").await?;
+    use privchat_logic::relationship::policy::load;
+    let blocked = load(&source, 71001, 71002, Some(980)).await?;
+    assert!(blocked.assistant && blocked.incoming && blocked.outgoing);
+    let plain = load(&source, 71001, 71003, Some(980)).await?;
+    assert!(!plain.assistant && !plain.authorized);
     let recorder = Arc::new(Recorder {
         pool: source.clone(),
         log: Mutex::new(vec![]),
@@ -88,6 +93,13 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
         assistant_direct::owner_channel(&restore, 71001, 71002).await?,
         Some(a.0)
     );
+    let channel = a.0 as i64;
+    for (sender, peer) in [(71001, 71002), (71002, 71001)] {
+        let bound = load(&restore, sender, peer, Some(channel)).await?;
+        assert!(bound.assistant && bound.authorized && !bound.incoming && !bound.outgoing);
+        let wrong = load(&restore, sender, peer, Some(channel + 1)).await?;
+        assert!(wrong.assistant && !wrong.authorized && wrong.friends);
+    }
     let mut tx = restore.begin().await?;
     assert!(
         assistant_direct::guard_relationship_removal(&mut tx, 71001, 71002)
@@ -133,6 +145,8 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
     sqlx::query("UPDATE privchat_users SET status=1 WHERE user_id=71002")
         .execute(&restore)
         .await?;
+    let denied = load(&restore, 71001, 71002, Some(channel)).await?;
+    assert!(denied.assistant && !denied.authorized);
     assert!(reads.authorized_detail(detail, access, true).await?.is_none());
     let (disabled, _) = reads.users(71001, 0, Some(71002), 2).await?;
     assert_eq!(disabled.iter().filter(|r| r.profile.is_none()).count(), 1);

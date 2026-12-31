@@ -444,10 +444,10 @@ impl ModerationService {
                 let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
                 crate::relationship::read::serve(pool, data).await?
             }
-            Query::PairPolicy(a, b, regional) => {
+            Query::PairPolicy(a, b, regional, channel) => {
                 let pool = if regional { &self.planner } else { &self.channels };
                 let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
-                crate::relationship::policy::load(pool, a, b).await?.encode(a, b)
+                crate::relationship::policy::load(pool, a, b, channel).await?.encode(a, b, channel)
             }
             Query::Relationship(data, true) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("relationship planner disabled"))?;

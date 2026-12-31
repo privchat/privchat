@@ -53,7 +53,7 @@ pub enum Query<'a> {
     LoginClaim,
     SystemSender(&'a [u8]),
     RelationshipRead(&'a [u8], bool),
-    PairPolicy(i64, i64, bool),
+    PairPolicy(i64, i64, bool, Option<i64>),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -147,11 +147,12 @@ impl<'a> Query<'a> {
                 b.put_u8(regional as u8);
                 b.put_slice(data);
             }
-            Self::PairPolicy(a, peer, regional) => {
+            Self::PairPolicy(a, peer, regional, channel) => {
                 b.put_u8(41);
                 b.put_i64(a);
                 b.put_i64(peer);
-                b.put_u8(regional as u8);
+                b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
+                if let Some(id) = channel { b.put_i64(id); }
             }
             Self::Relationship(data, plan) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid relationship command");
@@ -406,8 +407,10 @@ impl<'a> Query<'a> {
         if kind == 41 {
             let b = r.number()?;
             let mode = r.byte()?;
-            ensure!(a > 0 && b > 0 && mode <= 1 && r.0.is_empty(), "invalid pair policy request");
-            return Ok((token, Self::PairPolicy(a, b, mode == 1)));
+            let channel = if mode & 2 != 0 { Some(r.number()?) } else { None };
+            ensure!(a > 0 && b > 0 && mode <= 3 && channel.is_none_or(|id| id > 0)
+                && r.0.is_empty(), "invalid pair policy request");
+            return Ok((token, Self::PairPolicy(a, b, mode & 1 != 0, channel)));
         }
         if kind == 38 {
             ensure!(a > 0 && (1..=1024).contains(&r.0.len()) && !r.0.contains(&0), "invalid account search");
@@ -789,8 +792,8 @@ impl Remote<'_> {
     pub async fn relationship_read(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::RelationshipRead(data, regional), self.trace).await
     }
-    pub async fn pair_policy(&self, a: i64, b: i64, regional: bool) -> Result<Bytes> {
-        self.view.moderation_call(Query::PairPolicy(a, b, regional), self.trace).await
+    pub async fn pair_policy(&self, a: i64, b: i64, regional: bool, channel: Option<i64>) -> Result<Bytes> {
+        self.view.moderation_call(Query::PairPolicy(a, b, regional, channel), self.trace).await
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
@@ -1179,12 +1182,16 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         let wire = Query::RelationshipRead(&key, regional).encode(t)?;
         assert!(matches!(Query::decode(&wire)?.1, Query::RelationshipRead(k, mode) if k == key && mode == regional));
         assert!(Query::RelationshipRead(&key[..19], regional).encode(t).is_err());
-        let wire = Query::PairPolicy(1, 2, regional).encode(t)?;
-        assert!(matches!(Query::decode(&wire)?.1, Query::PairPolicy(1, 2, mode) if mode == regional));
+        let direct = Query::PairPolicy(1, 2, regional, Some(7)).encode(t)?;
+        assert!(matches!(Query::decode(&direct)?.1, Query::PairPolicy(1, 2, mode, Some(7)) if mode == regional));
+        assert!(Query::decode(&direct[..direct.len()-1]).is_err());
+        assert!(Query::PairPolicy(1, 2, regional, Some(0)).encode(t).is_err());
+        let wire = Query::PairPolicy(1, 2, regional, None).encode(t)?;
+        assert!(matches!(Query::decode(&wire)?.1, Query::PairPolicy(1, 2, mode, None) if mode == regional));
         let mut bad = wire.to_vec();
         *bad.last_mut().unwrap() = 2;
         assert!(Query::decode(&bad).is_err());
-        assert!(Query::PairPolicy(0, 2, regional).encode(t).is_err());
+        assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     let search = Query::AccountSearch(1, "Alice").encode(t)?;
     assert!(matches!(Query::decode(&search)?.1, Query::AccountSearch(1, "Alice")));

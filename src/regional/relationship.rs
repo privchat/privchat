@@ -46,21 +46,28 @@ impl Writer {
         a: u64,
         b: u64,
     ) -> ServiceResult<storage::policy::Policy> {
+        self.channel_policy(pool, a, b, None).await
+    }
+
+    pub(crate) async fn channel_policy(
+        &self, pool: &PgPool, a: u64, b: u64, channel: Option<u64>,
+    ) -> ServiceResult<storage::policy::Policy> {
+        let channel = channel.map(i64::try_from).transpose().map_err(failure)?;
         let a = i64::try_from(a).map_err(failure)?;
         let b = i64::try_from(b).map_err(failure)?;
         let Some((view, regional)) = self.0.get() else {
-            return storage::policy::load(pool, a, b).await.map_err(failure);
+            return storage::policy::load(pool, a, b, channel).await.map_err(failure);
         };
         let link = privchat_internal::directory_link::moderation::Remote {
             view,
             trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
         };
         let grant = view.projection_grant().map_err(failure)?;
-        let data = link.pair_policy(a, b, *regional).await.map_err(failure)?;
+        let data = link.pair_policy(a, b, *regional, channel).await.map_err(failure)?;
         if !view.locally_ready() || view.projection_grant().ok() != Some(grant) {
             return Err(failure("relationship read lease changed"));
         }
-        storage::policy::Policy::decode(&data, a, b).map_err(failure)
+        storage::policy::Policy::decode(&data, a, b, channel).map_err(failure)
     }
 
     pub(crate) async fn change(

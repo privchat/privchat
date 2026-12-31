@@ -235,40 +235,21 @@ async fn evaluate_send_policy(
             .find(|id| *id != sender_id);
 
         if let Some(peer_id) = peer_id {
-            let types: Vec<i16> = sqlx::query_scalar(
-                "SELECT user_type FROM privchat_users WHERE user_id IN ($1,$2)",
-            )
-            .bind(sender_id as i64)
-            .bind(peer_id as i64)
-            .fetch_all(deps.channel_service.pool())
-            .await
-            .map_err(|_| SendRefusal::PolicyUnavailable)?;
-            let assistant_pair = if types.contains(&3) {
-                if !crate::service::assistant_direct::authorized_pair(
-                    deps.channel_service.pool(), channel.id, sender_id, peer_id,
-                )
-                .await
-                .map_err(|_| SendRefusal::PolicyUnavailable)?
-                {
-                    return Err(SendRefusal::NotAMember);
-                }
-                true
-            } else {
-                false
-            };
-
-            // 双向黑名单、好友和删除状态共享一个快照。拉黑优先于好友和助理豁免。
-            let pair = deps.blacklist_service.policy(sender_id, peer_id).await.map_err(|e| {
+            // 助理归属、双向黑名单与好友关系由 Logic 在同一个快照中检查。
+            let pair = deps.blacklist_service.direct_policy(sender_id, peer_id, channel.id).await.map_err(|e| {
                 tracing::error!("查询 {sender_id}↔{peer_id} 关系失败: {e}");
                 SendRefusal::PolicyUnavailable
             })?;
+            if pair.assistant && !pair.authorized {
+                return Err(SendRefusal::NotAMember);
+            }
             if pair.incoming {
                 return Err(SendRefusal::BlockedByPeer);
             }
             if pair.outgoing {
                 return Err(SendRefusal::PeerInMyBlacklist);
             }
-            if assistant_pair || pair.friends {
+            if pair.authorized || pair.friends {
                 return Ok(());
             }
             if pair.removed {

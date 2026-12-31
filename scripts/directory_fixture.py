@@ -305,6 +305,17 @@ def verify_preference_session(log, offset):
         raise ValueError("invalid preference planning or projection sequence")
 
 
+def verify_direct_policy_session(log, role):
+    queries = log.read_bytes()
+    readers = re.findall(
+        rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship direct policy \*/",
+        queries)
+    if not readers or set(readers) != {role}:
+        raise ValueError("direct send policy missing or read outside Logic")
+    if b"SELECT user_type FROM privchat_users WHERE user_id IN ($1,$2)" in queries:
+        raise ValueError("separate direct send user type lookup")
+
+
 def verify_channel_sync_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)

@@ -166,6 +166,12 @@ impl BlacklistService {
         Ok((pair.outgoing, pair.incoming))
     }
 
+    pub(crate) async fn direct_policy(
+        &self, sender: u64, peer: u64, channel: u64,
+    ) -> Result<privchat_logic::relationship::policy::Policy> {
+        self.writer.channel_policy(&self.pool, sender, peer, Some(channel)).await
+    }
+
     pub(crate) async fn policy(&self, a: u64, b: u64) -> Result<privchat_logic::relationship::policy::Policy> {
         self.writer.policy(&self.pool, a, b).await
     }

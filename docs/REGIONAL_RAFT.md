@@ -264,6 +264,12 @@ bash scripts/gate-msg-e2e.sh multi --raft-groups 2 --reconnect-gates 16
 SELECT identity, term, persisted FROM public.privchat_raft_cursor;
 ```
 
+### 私聊发送权限
+
+单体和内嵌服务调用 Logic 的同一查询。拆分模式中 Msg 通过 msgtrans 请求 Logic，单 Msg 使用频道库连接，Raft 模式使用规划器连接。发送方、对端和频道 ID 都必须与响应一致。查询在一个 PostgreSQL 语句快照中判定双方的助理身份、有效归属、双向黑名单、好友和删除状态。存在助理账号时必须匹配已启用的所有者、助理及对应的专属频道，即使仍是好友也不能绕过归属校验。拉黑优先于已授权助理和好友的发送豁免。陌生人隐私设置仍单独读取。
+
+先升级所有 Logic 再升级 Msg。内部关系查询 41 的模式位 1 表示携带频道 ID，普通关系查询保留原有格式。旧版 Logic 会拒绝带频道的请求，Msg 遇到查询失败、响应不匹配或租约变化时返回可重试的策略不可用错误。不得用普通关系查询结果替代发送权限检查。
+
 ## PostgreSQL 投影落后时的差异补拉
 
 差异补拉、单频道与批量频道 PTS 查询在 RPC 内取得独立的 ReadIndex 视图。成员和策略变更与该读取互斥，直聊核对两端身份，群聊查询仍在群内的成员。读请求总时限 6 秒。PostgreSQL 仍须可读，投影暂停时可以补拉已 ACK 的普通消息。

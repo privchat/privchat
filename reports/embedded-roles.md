@@ -3162,3 +3162,24 @@ in term 2. The recovery probe recorded 22.287 seconds. Three files
 were claimed across two File processes. All three voters agreed through
 [52, 17]. This local fault sequence does not establish cross-host
 behavior or 24-hour stability.
+
+### Channel-bound direct send policy
+
+Development fixture phase3-20261231081634 passed 95 selected Rust tests
+including 15 database authorization cases, plus 109 Python tests. The
+assistant replay case checks both directions, a wrong channel despite
+friendship, and a disabled assistant. The remote response must match
+both participants and the channel. Ordinary pair reads retain their
+17-byte reply. Direct send checks require a 25-byte reply.
+
+With frozen SDK clients, two Gates, one Msg, one Logic and two File
+workers passed ten SDK phases. SQL logs attributed the combined
+authorization read only to logic-channels in standalone and only to
+logic-planner in the two-group fault test. Neither log showed the
+previous separate user type query. Following follower withdrawal,
+Logic replacement, coordinator loss and PostgreSQL standby promotion,
+the recovery probe recorded 22.608 seconds. Both Gate pools tracked
+the primary writer from node 1 term 1 to node 3 term 2. Voters agreed
+through [52, 17]. This local run does not measure throughput or certify
+24-hour availability. Non-friend privacy settings still use a separate
+read.

@@ -379,6 +379,22 @@ class ProjectionEvidence(unittest.TestCase):
                 verify_projection_log([s.replace(old, new) for s in lines])
 
 
+class DirectSendPolicy(unittest.TestCase):
+    def test_logic_only(self):
+        from directory_fixture import verify_direct_policy_session
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"postgres.log"
+            role = b"logic-planner"
+            row = role + b" LOG: execute s1: SELECT /* relationship direct policy */\n"
+            log.write_bytes(row)
+            verify_direct_policy_session(log, role)
+            for data in (b"", row + row.replace(role, b"msg"),
+                         row + b"SELECT user_type FROM privchat_users WHERE user_id IN ($1,$2)"):
+                log.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    verify_direct_policy_session(log, role)
+
+
 class RoutedHandoff(unittest.TestCase):
     def test_sequence(self):
         from directory_fixture import verify_routed_handoff
