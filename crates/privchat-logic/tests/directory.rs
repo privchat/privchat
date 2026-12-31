@@ -1474,6 +1474,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await?;
         Box::pin(check_device_list(&pool, &pages, &local_pages, device, member, owner)).await?;
         Box::pin(check_session_fences(&pool, &remote, device, member, owner)).await?;
+        Box::pin(check_device_commands(&pool, &remote, member)).await?;
         let plan = remote.plan(g, member, action).await?.unwrap();
         let command = Membership::from_moderation(g, member, action, plan)?;
         assert_eq!(remote.ordinary_until(g, member).await?, Some(0));
@@ -2502,5 +2503,82 @@ async fn check_session_fences(
         .execute(pool)
         .await?;
     assert!(!remote.receipt_session(member, 2, device).await?);
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_device_commands(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    user: i64,
+) -> Result<()> {
+    use privchat_logic::identity::device::{command::{self, Action, Command, Outcome}, session};
+    let id = Uuid::new_v4();
+    let register = |kind: &str| Action::Register {
+        id, kind: kind.into(), name: "test".into(), model: "test".into(),
+        os: "test".into(), app: "1".into(), ip: "127.0.0.1".into(),
+    };
+    let request = |action| Command { user, now: 100, action };
+    let first = request(register("ios"));
+    assert!(command::remote(remote, &first, false).await.is_err());
+    let (result, image) = command::remote(remote, &first, true).await?;
+    assert!(matches!(result, Outcome::Registered(true, 1)));
+    assert_eq!(session(pool, user, id).await?, None);
+    let image = image.unwrap();
+    let mut tx = pool.begin().await?;
+    image.persist(&mut tx).await?;
+    image.persist(&mut tx).await?;
+    tx.commit().await?;
+    assert_eq!(session(pool, user, id).await?, Some((1, 0)));
+    let (result, image) = command::remote(remote, &request(register("ohos")), true).await?;
+    assert!(matches!(result, Outcome::Registered(false, 2)));
+    assert_eq!(session(pool, user, id).await?, Some((1, 0)));
+    let mut tx = pool.begin().await?;
+    image.unwrap().persist(&mut tx).await?;
+    tx.commit().await?;
+    for (version, now, ip) in [(2, 200, "127.0.0.2"), (1, 300, "127.0.0.3"), (2, 150, "127.0.0.4")] {
+        let q = Command { user, now, action: Action::Observe(id, version, ip.into()) };
+        let (result, image) = command::remote(remote, &q, true).await?;
+        assert!(matches!(result, Outcome::Done) && image.is_none());
+    }
+    let row: (String, String, i64) = sqlx::query_as(
+        "SELECT device_type,last_ip,last_active_at FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(user).bind(id).fetch_one(pool).await?;
+    assert_eq!(row, ("ohos".into(), "127.0.0.2".into(), 200));
+    for (version, rejected) in [(1, false), (3, true)] {
+        let (result, image) = command::remote(remote, &request(Action::Logout(id, version)), true).await?;
+        assert_eq!(matches!(result, Outcome::InvalidVersion), rejected);
+        assert!(image.is_none());
+    }
+    for (action, expected) in [
+        (Action::Logout(id, 2), (3, 0)),
+        (Action::Kick(id, None, "kick".into()), (4, 1)),
+        (register("ios"), (5, 0)),
+        (Action::Revoke("test".into()), (6, 3)),
+        (Action::Reactivate(id), (6, 0)),
+        (Action::Increment(id, "test".into()), (7, 0)),
+        (Action::Bump, (8, 0)),
+        (Action::KickOthers(Uuid::new_v4(), "test".into()), (9, 1)),
+    ] {
+        let (_, image) = command::remote(remote, &request(action), true).await?;
+        let mut tx = pool.begin().await?;
+        image.unwrap().persist(&mut tx).await?;
+        tx.commit().await?;
+        assert_eq!(session(pool, user, id).await?, Some(expected));
+    }
+    // Login restores kicked/revoked devices, never frozen or pending verification.
+    for state in [3_i16, 2, 4] {
+        sqlx::query("UPDATE privchat_devices SET session_state=$3 WHERE user_id=$1 AND device_id=$2")
+            .bind(user).bind(id).bind(state).execute(pool).await?;
+        let (result, image) = command::remote(remote, &request(register("ios")), true).await?;
+        let Outcome::Registered(false, version) = result else { anyhow::bail!("expected re-login") };
+        let mut tx = pool.begin().await?;
+        image.unwrap().persist(&mut tx).await?;
+        tx.commit().await?;
+        let expected = if state == 3 { 0 } else { state };
+        assert_eq!(session(pool, user, id).await?, Some((version, expected)));
+    }
+    sqlx::query("DELETE FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(user).bind(id).execute(pool).await?;
     Ok(())
 }

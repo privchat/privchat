@@ -1,39 +1,42 @@
-use super::*;
-use privchat_logic::identity::device::Pending;
-use sqlx::PgPool;
-pub(crate) struct Edit {
-    pub tx: Transaction<'static, Postgres>,
-    _guard: Option<super::OrderGuard>,
-    before: Option<Pending>,
-}
-impl Edit {
-    pub async fn begin(pool: &PgPool, user: u64) -> crate::error::Result<Self> {
-        let user = i64::try_from(user).map_err(failure)?;
-        let guard = order().await.map_err(failure)?;
-        let mut tx = pool.begin().await.map_err(failure)?;
-        let before = if guard.is_some() {
-            Some(Pending::begin(&mut tx, user).await.map_err(failure)?)
-        } else {
+use super::{failure, order, Image, SubmitImage};
+use crate::error::Result;
+use privchat_logic::identity::device::command::{self, Action, Command, Outcome};
+
+impl crate::auth::DeviceManagerDb {
+    pub(crate) async fn device_command(
+        &self,
+        user: u64,
+        action: Action,
+        now: i64,
+    ) -> Result<Outcome> {
+        let observation = matches!(action, Action::Observe(..));
+        let _guard = if observation {
             None
+        } else {
+            order().await.map_err(failure)?
         };
-        Ok(Self {
-            tx,
-            before,
-            _guard: guard,
-        })
-    }
-    pub async fn finish(mut self) -> crate::error::Result<()> {
-        let Some(pending) = self.before else {
-            return self.tx.commit().await.map_err(failure);
+        let regional = super::enabled();
+        let request = Command {
+            user: i64::try_from(user).map_err(failure)?,
+            action,
+            now,
         };
-        let change = pending.prepare(&mut self.tx).await.map_err(failure)?;
-        self.tx.rollback().await.map_err(failure)?;
+        let (result, change) = if let Some(view) = self.session_reader.get() {
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            command::remote(&link, &request, regional).await
+        } else {
+            command::execute(self.pool(), &request, regional).await
+        }
+        .map_err(failure)?;
         if let Some(change) = change {
             Image::Device(Box::new(change))
                 .submit_projected()
                 .await
                 .map_err(failure)?;
         }
-        Ok(())
+        Ok(result)
     }
 }

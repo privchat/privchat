@@ -628,7 +628,10 @@ with ExitStack() as stack:
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
-                       GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at) ON privchat_devices TO channel_writer;
+                       GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at,kicked_at,kicked_by_device_id,kicked_reason),
+                             INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),
+                             UPDATE(device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,kicked_at,kicked_by_device_id,kicked_reason,updated_at)
+                             ON privchat_devices TO channel_writer;
                        GRANT SELECT(user_id,device_id,app_id,status,token_first_used_at,log_id) ON privchat_login_logs TO channel_writer;
                        GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
                        GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
@@ -2341,7 +2344,23 @@ with ExitStack() as stack:
             command = [binary/"examples/raft_native_probe", str(targets[0]), pin, str(subject)]
             if denied:
                 command.append("expect-restore-denied" if restore else "expect-denied")
-            out = subprocess.check_output(command, env=env, cwd=tmp, timeout=35, text=True)
+            # These logs contain credentials and IP addresses. Emit only bounded
+            # counters for this invocation, never the subprocess argv or log text.
+            logs = [tmp/name for name in ("postgres.log", "msg.log", "logic.log")]
+            offsets = {log: log.stat().st_size for log in logs if log.is_file()}
+            try:
+                out = subprocess.check_output(command, env=env, cwd=tmp, timeout=35, text=True)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                summary = {}
+                for log, start in offsets.items():
+                    with log.open("rb") as stream:
+                        stream.seek(start)
+                        chunk = stream.read(2**20).lower()
+                    summary[log.name] = {term.decode(): chunk.count(term) for term in (
+                        b"permission denied", b"timeout", b"deadline", b"unavailable",
+                        b"device registration", b"insert into privchat_channels", b"restore")}
+                mode = "restore-denied" if restore else "denied" if denied else "normal"
+                raise RuntimeError(f"channel probe {mode} {type(exc).__name__} {summary}") from None
             match = re.fullmatch(("denied" if denied else "preferences") + r" ([1-9][0-9]*) ([1-9][0-9]*)", out.strip())
             if not match:
                 raise ValueError("missing standalone channel probe result")
@@ -2426,8 +2445,9 @@ with ExitStack() as stack:
             verify_issuer_queries(log.read().decode(errors="replace").splitlines())
         from directory_fixture import verify_direct_policy_session
         verify_direct_policy_session(pg_log, b"logic-channels")
-        from directory_fixture import verify_device_session_reader
+        from directory_fixture import verify_device_session_reader, verify_device_writer
         verify_device_session_reader(pg_log, b"logic-channels")
+        verify_device_writer(pg_log, b"logic-channels")
         print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")

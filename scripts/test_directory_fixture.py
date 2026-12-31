@@ -380,6 +380,21 @@ class ProjectionEvidence(unittest.TestCase):
 
 
 class DeviceSessionReader(unittest.TestCase):
+    def test_device_mutation_attribution(self):
+        from directory_fixture import verify_device_writer
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"postgres.log"
+            insert = b"logic-planner LOG: execute s1: INSERT /* device registration */ INTO privchat_devices (\n"
+            update = b"logic-planner LOG: execute s2: UPDATE /* device activity */ privchat_devices SET last_active_at=$1\n"
+            log.write_bytes(insert + update)
+            verify_device_writer(log, b"logic-planner")
+            for invalid in [insert, update, insert + update + insert.replace(b"logic-planner", b"msg")]:
+                log.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    verify_device_writer(log, b"logic-planner")
+            log.write_bytes(insert.replace(b"logic-planner", b"logic-channels"))
+            verify_device_writer(log, b"logic-channels")
+
     def test_device_read_attribution(self):
         from directory_fixture import verify_device_session_reader
         with tempfile.TemporaryDirectory() as tmp:

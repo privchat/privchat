@@ -59,6 +59,7 @@ pub enum Query<'a> {
     RelationshipRead(&'a [u8], bool),
     PairPolicy(i64, i64, bool, Option<i64>),
     DirectPolicy(i64, i64, bool, i64),
+    DeviceCommand(&'a [u8], bool),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -166,6 +167,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::DeviceCommand(data, plan) => {
+                ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid device command");
+                b.put_u8(if plan { 47 } else { 48 });
+                b.put_slice(data);
             }
             Self::Relationship(data, plan) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid relationship command");
@@ -388,6 +394,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 47 | 48) {
+            ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid device command");
+            return Ok((token, Self::DeviceCommand(r.0, kind == 47)));
         }
         if matches!(kind, 39 | 40) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
@@ -855,6 +865,9 @@ impl Remote<'_> {
             None => Query::PairPolicy(a, b, regional, None),
         };
         self.view.moderation_call(request, self.trace).await
+    }
+    pub async fn device_command(&self, data: &[u8], plan: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::DeviceCommand(data, plan), self.trace).await
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await

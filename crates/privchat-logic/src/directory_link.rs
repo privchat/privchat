@@ -466,6 +466,14 @@ impl ModerationService {
                 if channel.is_some() { data.pop(); }
                 data
             }
+            Query::DeviceCommand(data, true) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("device planner disabled"))?;
+                crate::identity::device::command::plan(pool, data).await?
+            }
+            Query::DeviceCommand(data, false) => {
+                let pool = self.channels.as_ref().ok_or_else(|| anyhow::anyhow!("device writes disabled"))?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::Device(data)).await?
+            }
             Query::Relationship(data, true) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("relationship planner disabled"))?;
                 crate::relationship::command::plan(pool, data).await?

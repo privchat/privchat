@@ -1,6 +1,7 @@
 //! Durable device identity and session fences. Activity timestamps and client IP
 //! are observations, never inputs to replay or reasons to reject a projection.
 
+pub mod command;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
@@ -88,7 +89,7 @@ impl DeviceChange {
                 os_version,app_version,created_at,session_version,session_state,kicked_at,kicked_by_device_id,kicked_reason)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                 ON CONFLICT(user_id,device_id) DO UPDATE SET
-                    device_name=excluded.device_name,device_model=excluded.device_model,os_version=excluded.os_version,
+                    device_type=excluded.device_type,device_name=excluded.device_name,device_model=excluded.device_model,os_version=excluded.os_version,
                     app_version=excluded.app_version,session_version=excluded.session_version,session_state=excluded.session_state,
                     kicked_at=excluded.kicked_at,kicked_by_device_id=excluded.kicked_by_device_id,kicked_reason=excluded.kicked_reason")
                 .bind(self.user).bind(row.device_id).bind(&row.device_type).bind(&row.device_name).bind(&row.device_model)

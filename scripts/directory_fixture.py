@@ -305,6 +305,17 @@ def verify_preference_session(log, offset):
         raise ValueError("invalid preference planning or projection sequence")
 
 
+def verify_device_writer(log, role):
+    queries = log.read_bytes()
+    operations = [rb"INSERT /\* device registration \*/ INTO privchat_devices"]
+    if role == b"logic-planner":
+        operations.append(rb"UPDATE /\* device activity \*/ privchat_devices")
+    for operation in operations:
+        writers = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: " + operation, queries)
+        if not writers or set(writers) != {role}:
+            raise ValueError(f"missing or unexpected device writer for {operation!r}")
+
+
 def verify_device_session_reader(log, role):
     readers = re.findall(
         rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* device session fence \*/ session_version,session_state"

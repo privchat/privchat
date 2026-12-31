@@ -3650,3 +3650,46 @@ present details, and SQL attribution for page, count and detail before
 and after failover. Standalone revocation of last_ip must prevent both
 global and owner queries until the grant is restored. This migration
 does not move device mutations or activity updates.
+
+## Device state commands
+
+Upgrade Logic before Msg. DeviceManagerDb now sends registration, logout,
+session increments, per-user bumps, kicks, revocation, reactivation,
+OHOS correction and activity updates over the existing authenticated
+msgtrans link. The monolith runs the same Logic command in process.
+A configured remote writer never falls back to the embedded pool. A lost
+reply from a standalone write can leave its outcome unknown. The transport
+does not automatically retry a version increment.
+
+* Operation 48 uses the standalone channel writer, its advisory drain lock,
+  the Raft metadata exclusion check and the final Msg lease check inside
+  the business transaction. Grant the channel writer INSERT and UPDATE
+  only on the device columns in scripts/gate_msg_e2e.py and add SELECT on
+  kicked_at, kicked_by_device_id and kicked_reason. DELETE is unnecessary.
+* Operation 47 uses the regional planner. With Msg's ordering guard held,
+  Logic locks the user's device rows, executes the command, computes a
+  DeviceChange and rolls back. Msg checks the echoed command, result,
+  owner and image, then submits the change to Raft and waits for projection
+  before returning the version. A no-op logout produces no new image.
+  The planner needs SELECT, INSERT and UPDATE on the relevant device columns.
+* Activity observations use the same path but update only last_active_at
+  and last_ip. They skip Raft. Logic requires an active matching session
+  version and rejects older timestamps. Regional registration sends this
+  best-effort update only after projection. Replay never restores an old IP.
+* An OHOS metadata correction is a version-checked state change. Deploy
+  matching projection code across Logic replicas so existing rows also
+  receive device_type on replay. Re-login restores kicked and revoked
+  devices, while frozen and pending-verification states are retained.
+
+Call push still reads device sessions in separate transactions. This
+change alone does not permit removing the root server database pool.
+
+Local debug validation passed monolith SDK traffic and the routed two-group
+crash exercise with Logic and PostgreSQL replacement. Recovery took
+13.876 seconds and three voters agreed through [52, 17]. The first
+standalone directory run returned internal error 4 while creating a Direct
+during the restore-denial probe. Two complete repeats on the same binaries
+passed, including SQL attribution for registration. The initial cause
+remains unresolved. The probe now emits per-invocation diagnostic counts
+on failure without including command arguments or database log contents.
+These runs do not establish 24-hour stability.

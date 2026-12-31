@@ -19,15 +19,19 @@
 // 设备管理服务（数据库版本，支持会话管理）
 // =====================================================
 
-use crate::auth::models::{Device, DeviceItem, DeviceType};
 use crate::auth::device_id::parse_device_id;
+use crate::auth::models::{Device, DeviceItem, DeviceType};
 use crate::auth::{KickedDevice, SessionState, SessionVerifyResult};
 use crate::error::{Result, ServerError};
 use chrono::Utc;
-use privchat_logic::channel::{device_list::{AdminDevice, AdminQuery}, entities::Reads};
+use privchat_logic::channel::{
+    device_list::{AdminDevice, AdminQuery},
+    entities::Reads,
+};
+use privchat_logic::identity::device::command::{Action, Outcome};
 use sqlx::PgPool;
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// 设备管理服务（数据库版本）
@@ -39,14 +43,21 @@ pub struct DeviceManagerDb {
 impl DeviceManagerDb {
     /// 创建新的设备管理器
     pub fn new(db_pool: Arc<PgPool>) -> Self {
-        Self { db_pool, session_reader: Default::default() }
+        Self {
+            db_pool,
+            session_reader: Default::default(),
+        }
     }
 
     async fn session(&self, user_id: u64, device: Uuid) -> Result<Option<(i64, i16)>> {
-        let user = i64::try_from(user_id).ok().filter(|id| *id > 0)
+        let user = i64::try_from(user_id)
+            .ok()
+            .filter(|id| *id > 0)
             .ok_or_else(|| ServerError::BadRequest("invalid session owner".into()))?;
         let unavailable = || ServerError::ServiceUnavailable("device session unavailable".into());
-        let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+        let _guard = crate::regional::device_session_view()
+            .await
+            .map_err(|_| unavailable())?;
         let result = if let Some(view) = self.session_reader.get() {
             let remote = privchat_internal::directory_link::moderation::Remote {
                 view,
@@ -152,93 +163,25 @@ impl DeviceManagerDb {
         current_device_id: &str,
         reason: &str,
     ) -> Result<Vec<KickedDevice>> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let current_device_uuid = parse_device_id(current_device_id)?;
-
-        info!(
-            "准备踢出其他设备: user={}, current_device={}",
-            user_id, current_device_id
-        );
-
-        // 1. 查询要踢出的设备
-        let devices_to_kick = sqlx::query!(
-            r#"
-            SELECT 
-                device_id,
-                device_name,
-                device_type,
-                session_version
-            FROM privchat_devices
-            WHERE user_id = $1 
-              AND device_id != $2
-              AND session_state = 0
-            "#,
-            user_id as i64,
-            current_device_uuid,
-        )
-        .fetch_all(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询设备失败: {}", e)))?;
-
-        if devices_to_kick.is_empty() {
-            info!("没有其他活跃设备需要踢出: user={}", user_id);
-            return Ok(Vec::new());
+        let action = Action::KickOthers(parse_device_id(current_device_id)?, reason.into());
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Kicked(rows) => Ok(rows
+                .into_iter()
+                .map(|(id, device_name, device_type, version)| KickedDevice {
+                    device_id: id.to_string(),
+                    device_name,
+                    device_type,
+                    old_version: version - 1,
+                    new_version: version,
+                })
+                .collect()),
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
         }
-
-        info!(
-            "找到 {} 个设备需要踢出: user={}",
-            devices_to_kick.len(),
-            user_id
-        );
-
-        // 2. 批量更新设备状态
-        let now = chrono::Utc::now().timestamp_millis();
-        let kicked_device_ids: Vec<Uuid> = devices_to_kick.iter().map(|d| d.device_id).collect();
-
-        let updated = sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET 
-                session_version = session_version + 1,
-                session_state = 1,
-                kicked_at = $1,
-                kicked_by_device_id = $2,
-                kicked_reason = $3,
-                updated_at = $1
-            WHERE user_id = $4
-              AND device_id = ANY($5)
-              AND session_state = 0
-            "#,
-            now,
-            current_device_uuid,
-            reason,
-            user_id as i64,
-            &kicked_device_ids,
-        )
-        .execute(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("更新设备状态失败: {}", e)))?;
-        edit.finish().await?;
-
-        info!(
-            "✅ 已更新 {} 个设备状态: user={}",
-            updated.rows_affected(),
-            user_id
-        );
-
-        // 3. 构造返回列表
-        let kicked_list: Vec<KickedDevice> = devices_to_kick
-            .into_iter()
-            .map(|d| KickedDevice {
-                device_id: d.device_id.to_string(),
-                device_name: d.device_name,
-                device_type: d.device_type,
-                old_version: d.session_version,
-                new_version: d.session_version + 1,
-            })
-            .collect();
-
-        Ok(kicked_list)
     }
 
     /// 踢出指定设备
@@ -249,48 +192,20 @@ impl DeviceManagerDb {
         kicked_by_device_id: Option<&str>,
         reason: &str,
     ) -> Result<()> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let target_uuid = parse_device_id(target_device_id)?;
-
-        let kicked_by_uuid = kicked_by_device_id.map(parse_device_id).transpose()?;
-
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let result = sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET 
-                session_version = session_version + 1,
-                session_state = 1,
-                kicked_at = $1,
-                kicked_by_device_id = $2,
-                kicked_reason = $3,
-                updated_at = $1
-            WHERE user_id = $4
-              AND device_id = $5
-              AND session_state = 0
-            RETURNING device_id
-            "#,
-            now,
-            kicked_by_uuid,
-            reason,
-            user_id as i64,
-            target_uuid,
-        )
-        .fetch_optional(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("踢出设备失败: {}", e)))?;
-        edit.finish().await?;
-
-        match result {
-            Some(_) => {
-                info!(
-                    "✅ 设备已踢出: user={}, device={}, reason={}",
-                    user_id, target_device_id, reason
-                );
-                Ok(())
-            }
-            None => Err(ServerError::NotFound("设备不存在或已被踢出".to_string())),
+        let action = Action::Kick(
+            parse_device_id(target_device_id)?,
+            kicked_by_device_id.map(parse_device_id).transpose()?,
+            reason.into(),
+        );
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Count(1) => Ok(()),
+            Outcome::Count(0) => Err(ServerError::NotFound("设备不存在或已被踢出".into())),
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
         }
     }
 
@@ -301,72 +216,33 @@ impl DeviceManagerDb {
         device_id: &str,
         reason: &str,
     ) -> Result<i64> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let device_uuid = parse_device_id(device_id)?;
-
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let result = sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET 
-                session_version = session_version + 1,
-                kicked_reason = $1,
-                updated_at = $2
-            WHERE user_id = $3 AND device_id = $4
-            RETURNING session_version
-            "#,
-            reason,
-            now,
-            user_id as i64,
-            device_uuid,
-        )
-        .fetch_one(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("递增版本失败: {}", e)))?;
-        edit.finish().await?;
-
-        info!(
-            "✅ 会话版本已递增: user={}, device={}, new_version={}, reason={}",
-            user_id, device_id, result.session_version, reason
-        );
-
-        Ok(result.session_version)
+        let action = Action::Increment(parse_device_id(device_id)?, reason.into());
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Version(v) => Ok(v),
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
+        }
     }
 
     /// A delayed logout must not invalidate a newer login on the same device.
-    pub async fn logout_session(
-        &self,
-        user_id: u64,
-        device_id: &str,
-        version: i64,
-    ) -> Result<()> {
-        let id = parse_device_id(device_id)?;
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let current: i64 = sqlx::query_scalar(
-            "SELECT session_version FROM privchat_devices
-             WHERE user_id=$1 AND device_id=$2 FOR UPDATE",
-        )
-        .bind(user_id as i64)
-        .bind(id)
-        .fetch_one(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("logout version lookup: {e}")))?;
-        if version <= 0 || current < version {
-            return Err(ServerError::Unauthorized("invalid session version".into()));
+    pub async fn logout_session(&self, user_id: u64, device_id: &str, version: i64) -> Result<()> {
+        let action = Action::Logout(parse_device_id(device_id)?, version);
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Done => Ok(()),
+            Outcome::InvalidVersion => {
+                Err(ServerError::Unauthorized("invalid session version".into()))
+            }
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
         }
-        if current == version {
-            sqlx::query(
-                "UPDATE privchat_devices SET session_version=session_version+1,
-                 kicked_reason='user_logout' WHERE user_id=$1 AND device_id=$2",
-            )
-            .bind(user_id as i64)
-            .bind(id)
-            .execute(&mut *edit.tx)
-            .await
-            .map_err(|e| ServerError::Database(format!("logout version update: {e}")))?;
-        }
-        edit.finish().await
     }
 
     /// v1.2 新增：bump 用户全部设备的 session_version（不改 session_state）。
@@ -377,67 +253,30 @@ impl DeviceManagerDb {
     ///
     /// 仅 bump `session_state = 0 (Active)` 的设备；已被 Kicked / Revoked 的设备不受影响。
     pub async fn bump_user_sessions(&self, user_id: u64) -> Result<usize> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let result = sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET
-                session_version = session_version + 1,
-                updated_at = $1
-            WHERE user_id = $2 AND session_state = 0
-            "#,
-            now,
-            user_id as i64,
-        )
-        .execute(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("bump session 失败: {}", e)))?;
-        edit.finish().await?;
-
-        let count = result.rows_affected() as usize;
-        info!(
-            "✅ user 全设备 session_version bumped: user_id={}, devices_affected={}",
-            user_id, count
-        );
-
-        Ok(count)
+        let action = Action::Bump;
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Count(n) => Ok(n as usize),
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
+        }
     }
 
     /// 撤销所有设备（用于密码修改、账号注销等）
     pub async fn revoke_all_devices(&self, user_id: u64, reason: &str) -> Result<usize> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let result = sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET 
-                session_version = session_version + 1,
-                session_state = 3,
-                kicked_at = $1,
-                kicked_reason = $2,
-                updated_at = $1
-            WHERE user_id = $3 AND session_state = 0
-            "#,
-            now,
-            reason,
-            user_id as i64,
-        )
-        .execute(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("撤销设备失败: {}", e)))?;
-        edit.finish().await?;
-
-        let count = result.rows_affected() as usize;
-
-        info!(
-            "✅ 所有设备已撤销: user={}, count={}, reason={}",
-            user_id, count, reason
-        );
-
-        Ok(count)
+        let action = Action::Revoke(reason.into());
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Count(n) => Ok(n as usize),
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
+        }
     }
 
     /// 显式恢复一台设备（后台「解除封禁」用）。
@@ -454,34 +293,16 @@ impl DeviceManagerDb {
     /// 被踢或被撤销的设备就此永久报废。要再加恢复入口时，从这里接。
     #[allow(dead_code)]
     pub async fn reactivate_device(&self, user_id: u64, device_id: &str) -> Result<()> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, user_id).await?;
-        let device_uuid = parse_device_id(device_id)?;
-
-        let now = chrono::Utc::now().timestamp_millis();
-
-        sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET 
-                session_state = 0,
-                kicked_at = NULL,
-                kicked_by_device_id = NULL,
-                kicked_reason = NULL,
-                updated_at = $1
-            WHERE user_id = $2 AND device_id = $3
-            "#,
-            now,
-            user_id as i64,
-            device_uuid,
-        )
-        .execute(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("重新激活设备失败: {}", e)))?;
-        edit.finish().await?;
-
-        info!("✅ 设备已重新激活: user={}, device={}", user_id, device_id);
-
-        Ok(())
+        let action = Action::Reactivate(parse_device_id(device_id)?);
+        match self
+            .device_command(user_id, action, Utc::now().timestamp_millis())
+            .await?
+        {
+            Outcome::Done => Ok(()),
+            _ => Err(ServerError::ServiceUnavailable(
+                "unexpected device result".into(),
+            )),
+        }
     }
 
     // =====================================================
@@ -497,108 +318,35 @@ impl DeviceManagerDb {
     ///
     /// `(xmax = 0)` 是 PostgreSQL `INSERT ... ON CONFLICT` 中区分新行和更新行的常用技巧。
     pub async fn register_or_update_device(&self, device: &Device) -> Result<(bool, i64)> {
-        let mut edit = crate::regional::device::Edit::begin(&self.db_pool, device.user_id).await?;
-        let device_uuid = parse_device_id(&device.device_id)?;
-
-        let now = chrono::Utc::now();
-
-        let row = sqlx::query!(
-            r#"
-            INSERT INTO privchat_devices (
-                device_id, user_id, device_type, device_name, device_model,
-                os_version, app_version, session_version, session_state,
-                last_active_at, last_ip, created_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 0, $8, $9, $8)
-            ON CONFLICT (user_id, device_id)
-            DO UPDATE SET
-                device_type = CASE WHEN EXCLUDED.device_type = 'ohos' THEN 'ohos'
-                                   ELSE privchat_devices.device_type END,
-                device_name = EXCLUDED.device_name,
-                device_model = EXCLUDED.device_model,
-                os_version = EXCLUDED.os_version,
-                app_version = EXCLUDED.app_version,
-                last_active_at = EXCLUDED.last_active_at,
-                last_ip = EXCLUDED.last_ip,
-                -- 同一用户在同一设备上重新登录 = 之前那次会话作废。
-                --
-                -- 退出登录时客户端会通知服务端 bump 一次（account/auth/logout），但那个通知
-                -- 是尽力而为的：网络断了、进程被杀、应用被划掉，服务端就永远收不到，
-                -- 旧 access/refresh token 一直有效到自然过期。不 bump 的话，重新登录发下来的
-                -- 新 token 与旧 token 带着**同一个** session_version，旧的照样验得过——
-                -- 丢一次登出通知就等于那台设备上的旧凭证永久续命。
-                --
-                -- 这里 +1 让「重新登录」自己把上一次会话收掉，登出通知丢了也能自愈。
-                -- 只在 conflict 分支执行：新建设备走 VALUES 的 1，不受影响。
-                session_version = privchat_devices.session_version + 1,
-                -- 重新登录 = Kicked / Revoked 的解除条件，在这里恢复。
-                --
-                -- 漏了这一句的后果不是「少恢复一次」，而是**设备永久报废**：device_id 来自
-                -- 设备指纹，同一台机器每次登录都是同一个 id，走的都是这个 conflict 分支。
-                -- 状态一旦置为非 0 就再没有任何地方会改回去，用户此后每次都是
-                -- 「HTTP 登录成功、IM 连接被拒」，只能靠换设备。线上真出过：
-                -- 一台设备 session_version 涨到 17（登录十几次）而 state 始终是 3。
-                --
-                -- 只恢复 Kicked(1) / Revoked(3)，因为**重新登录本身就是它们的解除条件**
-                -- （Revoked 的定义就是「密码修改等场景，必须重新登录」）。
-                -- Frozen(2) / PendingVerify(4) 的解除条件是风控放行与二次验证，
-                -- 让重新登录顺手解掉，等于谁被风控冻结都只要退出重进就能绕过。
-                session_state = CASE
-                    WHEN privchat_devices.session_state IN (1, 3) THEN 0
-                    ELSE privchat_devices.session_state
-                END,
-                -- 连同踢出痕迹一起清掉。只改 state 会留下「状态正常，但踢出原因还写着
-                -- admin manual」的记录，后台看着像还被封着，排查时又要多绕一圈。
-                kicked_at = CASE
-                    WHEN privchat_devices.session_state IN (1, 3) THEN NULL
-                    ELSE privchat_devices.kicked_at
-                END,
-                kicked_by_device_id = CASE
-                    WHEN privchat_devices.session_state IN (1, 3) THEN NULL
-                    ELSE privchat_devices.kicked_by_device_id
-                END,
-                kicked_reason = CASE
-                    WHEN privchat_devices.session_state IN (1, 3) THEN NULL
-                    ELSE privchat_devices.kicked_reason
-                END
-            RETURNING (xmax = 0) AS created, session_version
-            "#,
-            device_uuid,
-            device.user_id as i64,
-            device.device_type.as_str(),
-            device.device_info.device_name,
-            device.device_info.device_model,
-            device.device_info.os_version,
-            device.device_info.app_version,
-            now.timestamp_millis(),
-            device.ip_address,
-        )
-        .fetch_one(&mut *edit.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("注册设备失败: {}", e)))?;
-        edit.finish().await?;
+        let id = parse_device_id(&device.device_id)?;
+        let now = Utc::now().timestamp_millis();
+        let action = Action::Register {
+            id,
+            kind: device.device_type.as_str().into(),
+            name: device.device_info.device_name.clone(),
+            model: device.device_info.device_model.clone(),
+            os: device.device_info.os_version.clone(),
+            app: device.device_info.app_version.clone(),
+            ip: device.ip_address.clone(),
+        };
+        let Outcome::Registered(created, version) =
+            self.device_command(device.user_id, action, now).await?
+        else {
+            return Err(ServerError::ServiceUnavailable(
+                "unexpected registration result".into(),
+            ));
+        };
         if crate::regional::enabled() {
-            // Observation only. Never replay an old IP or overwrite a newer login.
-            if let Err(error) = sqlx::query("UPDATE privchat_devices SET last_active_at=$1,last_ip=$2
-                WHERE user_id=$3 AND device_id=$4 AND session_version=$5 AND session_state=0
-                AND (last_active_at IS NULL OR last_active_at <= $1)")
-                .bind(now.timestamp_millis()).bind(&device.ip_address).bind(device.user_id as i64)
-                .bind(device_uuid).bind(row.session_version).execute(&*self.db_pool).await {
-                warn!("device activity update failed: {error}");
+            let observation = Action::Observe(id, version, device.ip_address.clone());
+            if self
+                .device_command(device.user_id, observation, now)
+                .await
+                .is_err()
+            {
+                warn!("device activity update failed");
             }
         }
-
-        let created = row.created.unwrap_or(false);
-        let session_version = row.session_version;
-
-        info!(
-            "✅ 设备已{}: device_id={}, session_version={}",
-            if created { "新建" } else { "更新" },
-            device.device_id,
-            session_version
-        );
-
-        Ok((created, session_version))
+        Ok((created, version))
     }
 
     /// 获取设备信息和会话版本
@@ -609,18 +357,27 @@ impl DeviceManagerDb {
     ) -> Result<Option<(String, i64)>> {
         let device_uuid = parse_device_id(device_id)?;
 
-        Ok(self.session(user_id, device_uuid).await?
+        Ok(self
+            .session(user_id, device_uuid)
+            .await?
             .map(|(version, _)| (device_uuid.to_string(), version)))
     }
 
     /// 获取用户的所有设备
     pub async fn get_user_devices(&self, user_id: u64) -> Result<Vec<DeviceItem>> {
-        let owner = i64::try_from(user_id).ok().filter(|id| *id > 0)
+        let owner = i64::try_from(user_id)
+            .ok()
+            .filter(|id| *id > 0)
             .ok_or_else(|| ServerError::BadRequest("invalid device owner".into()))?;
         let unavailable = || ServerError::ServiceUnavailable("device list unavailable".into());
         let devices = {
-            let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
-            self.device_reads().device_list(owner).await.map_err(|_| unavailable())?
+            let _guard = crate::regional::device_session_view()
+                .await
+                .map_err(|_| unavailable())?;
+            self.device_reads()
+                .device_list(owner)
+                .await
+                .map_err(|_| unavailable())?
         };
 
         let items: Vec<DeviceItem> = devices
@@ -650,27 +407,12 @@ impl DeviceManagerDb {
 
     /// 更新设备最后活跃时间
     pub async fn update_last_active(&self, user_id: u64, device_id: &str, ip: &str) -> Result<()> {
-        let device_uuid = parse_device_id(device_id)?;
-
-        let now = chrono::Utc::now().timestamp_millis();
-
-        sqlx::query!(
-            r#"
-            UPDATE privchat_devices
-            SET last_active_at = $1, last_ip = $2
-            WHERE user_id = $3 AND device_id = $4
-            "#,
-            now,
-            ip,
-            user_id as i64,
-            device_uuid,
-        )
-        .execute(&*self.db_pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("更新活跃时间失败: {}", e)))?;
-
-        debug!("更新设备活跃时间: device_id={}", device_id);
-
+        let id = parse_device_id(device_id)?;
+        let now = Utc::now().timestamp_millis();
+        if let Some((version, 0)) = self.session(user_id, id).await? {
+            self.device_command(user_id, Action::Observe(id, version, ip.into()), now)
+                .await?;
+        }
         Ok(())
     }
 
@@ -691,9 +433,16 @@ impl DeviceManagerDb {
     }
 
     async fn admin_devices(&self, query: AdminQuery) -> Result<(Vec<DeviceItem>, u32)> {
-        let unavailable = || ServerError::ServiceUnavailable("device admin lookup unavailable".into());
-        let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
-        let (rows, total) = self.device_reads().admin_devices(query).await.map_err(|_| unavailable())?;
+        let unavailable =
+            || ServerError::ServiceUnavailable("device admin lookup unavailable".into());
+        let _guard = crate::regional::device_session_view()
+            .await
+            .map_err(|_| unavailable())?;
+        let (rows, total) = self
+            .device_reads()
+            .admin_devices(query)
+            .await
+            .map_err(|_| unavailable())?;
         Ok((rows.into_iter().map(admin_item).collect(), total))
     }
 
@@ -713,7 +462,10 @@ impl DeviceManagerDb {
 
     pub async fn get_device_admin(&self, device_id: &str) -> Result<DeviceItem> {
         let id = parse_device_id(device_id)?;
-        self.admin_devices(AdminQuery::Detail(*id.as_bytes())).await?.0.pop()
+        self.admin_devices(AdminQuery::Detail(*id.as_bytes()))
+            .await?
+            .0
+            .pop()
             .ok_or_else(|| ServerError::NotFound(format!("设备 {} 不存在", device_id)))
     }
 }
@@ -727,7 +479,8 @@ fn admin_item(device: AdminDevice) -> DeviceItem {
         device_type: DeviceType::from_str(&device.device_type),
         last_active_at: chrono::DateTime::from_timestamp_millis(device.last_active_at.unwrap_or(0))
             .unwrap_or_else(Utc::now),
-        created_at: chrono::DateTime::from_timestamp_millis(device.created_at).unwrap_or_else(Utc::now),
+        created_at: chrono::DateTime::from_timestamp_millis(device.created_at)
+            .unwrap_or_else(Utc::now),
         ip_address: device.last_ip.unwrap_or_default(),
         is_current: false,
     }

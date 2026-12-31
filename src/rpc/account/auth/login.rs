@@ -116,12 +116,8 @@ pub async fn handle(
             if device_type_str == "ohos" {
                 let uuid = crate::auth::parse_device_id(device_id)
                     .map_err(|_| RpcError::internal("Invalid device ID".to_string()))?;
-                sqlx::query(
-                    "UPDATE privchat_devices SET device_type='ohos' WHERE user_id=$1 AND device_id=$2 AND device_type IN ('linux', 'unknown')",
-                )
-                .bind(user_id as i64)
-                .bind(uuid)
-                .execute(services.device_manager_db.pool())
+                let action = privchat_logic::identity::device::command::Action::CorrectOhos(uuid, version);
+                services.device_manager_db.device_command(user_id, action, chrono::Utc::now().timestamp_millis())
                 .await
                 .map_err(|e| RpcError::internal(format!("更新设备类型失败: {}", e)))?;
             }
