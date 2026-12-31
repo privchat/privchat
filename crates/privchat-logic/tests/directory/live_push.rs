@@ -75,6 +75,7 @@ pub(super) async fn exercise(
     let mut config = privchat_logic::call_store::config::CallConfig::default();
     config.enabled = true;
     config.peer.enabled = true;
+    config.audio_participant_limit = 13;
     let signaller = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
         std::env::var("PRIVCHAT_TEST_CALL_PEER_URL")?
     } else {
@@ -705,6 +706,10 @@ pub(super) fn disable(revision: &str) -> Rtc {
     })
 }
 async fn check_rtc(pool: &PgPool, link: &Remote<'_>, regional: bool) -> Result<()> {
+    let caps = rtc::remote_capabilities(link, regional).await?;
+    assert!(caps.enabled && caps.peer_enabled);
+    assert_eq!(caps.livekit_enabled, regional);
+    assert_eq!(caps.audio_participant_limit, if regional { 16 } else { 13 });
     let view = rtc::remote(link, regional, &Rtc::Public)
         .await?
         .unwrap()
@@ -741,6 +746,8 @@ async fn check_rtc(pool: &PgPool, link: &Remote<'_>, regional: bool) -> Result<(
         .into_json();
     assert_eq!(public["components"]["rtc"]["enabled"], false);
     assert_eq!(public["revision"], applied.revision);
+    let caps = rtc::remote_capabilities(link, regional).await?;
+    assert!(!caps.enabled && !caps.peer_enabled && !caps.livekit_enabled);
     let admin = rtc::remote(link, regional, &Rtc::Admin)
         .await?
         .unwrap()
@@ -748,6 +755,7 @@ async fn check_rtc(pool: &PgPool, link: &Remote<'_>, regional: bool) -> Result<(
     assert_eq!(admin, applied.into_json());
     sqlx::query("UPDATE privchat_component_config SET settings=jsonb_set(settings,'{apiSecretEnv}',to_jsonb('DATABASE_URL'::text)) WHERE component='rtc'").execute(pool).await?;
     assert!(rtc::remote(link, regional, &Rtc::Public).await.is_err());
+    assert!(rtc::remote_capabilities(link, regional).await.is_err());
     let repair = rtc::remote(link, regional, &Rtc::Admin)
         .await?
         .unwrap()

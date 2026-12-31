@@ -90,6 +90,7 @@ pub enum Request {
     Public,
     Admin,
     Update(UpdateRtcSettings),
+    Capabilities,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Failure {
@@ -174,6 +175,9 @@ pub async fn execute(
     request: Request,
     local_runtime_ready: bool,
 ) -> Outcome {
+    if matches!(request, Request::Capabilities) {
+        return Err(Failure::Unavailable);
+    }
     let privileged = !matches!(request, Request::Public);
     if matches!(request, Request::Update(_)) {
         if !super::try_lock_config(tx).await? {
@@ -237,6 +241,6 @@ pub async fn execute(
 #[cfg(feature = "directory-link")]
 mod wire;
 #[cfg(feature = "directory-link")]
-pub use wire::remote;
+pub use wire::{remote, remote_capabilities};
 #[cfg(feature = "directory-link")]
 pub(crate) use wire::serve;

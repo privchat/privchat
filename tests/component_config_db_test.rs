@@ -656,6 +656,15 @@ async fn managed_component_reload_child() {
         std::env::var("COMPONENT_RELOAD_URL").unwrap()
     );
     assert!(service.runtime().await.unwrap().capabilities().enabled);
+    assert!(service.runtime_capabilities().await.unwrap().livekit_enabled);
+    // This subprocess has a healthy local runtime and no directory. A remote
+    // request must never silently return that local runtime's capabilities.
+    std::env::set_var("PRIVCHAT_REMOTE_RTC", "1");
+    assert!(service.runtime_capabilities().await.is_err());
+    std::env::set_var("PRIVCHAT_REMOTE_RTC", "invalid");
+    assert!(service.runtime_capabilities().await.is_err());
+    std::env::set_var("PRIVCHAT_REMOTE_RTC", "0");
+    assert!(service.runtime_capabilities().await.unwrap().enabled);
     pool.close().await;
 }
 

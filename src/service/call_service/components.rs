@@ -88,6 +88,30 @@ impl CallService {
         tx.commit().await.map_err(db)?;
         Ok(runtime)
     }
+    pub async fn runtime_capabilities(&self) -> RpcResult<CallCapabilitiesResponse> {
+        match std::env::var("PRIVCHAT_REMOTE_RTC") {
+            Ok(v) if v == "1" => (),
+            Ok(v) if v == "0" => return Ok(self.runtime().await?.capabilities()),
+            Err(std::env::VarError::NotPresent) => return Ok(self.runtime().await?.capabilities()),
+            _ => return Err(unavailable().into()),
+        }
+        let view = self
+            .push_directory
+            .as_ref()
+            .and_then(|manager| manager.session_reader.get())
+            .ok_or_else(unavailable)?;
+        let _guard = crate::regional::device_session_view()
+            .await
+            .map_err(|_| unavailable())?;
+        let link = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        rtc::remote_capabilities(&link, crate::regional::enabled())
+            .await
+            .map_err(|_| unavailable().into())
+    }
+
     async fn rtc_command(&self, request: Request) -> Result<Value, ServerError> {
         let result = match std::env::var("PRIVCHAT_REMOTE_RTC") {
             Ok(v) if v == "1" => {

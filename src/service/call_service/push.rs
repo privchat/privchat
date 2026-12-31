@@ -25,6 +25,32 @@ impl CallService {
         request: CallPushRegisterRequest,
     ) -> RpcResult<CallPushRegistrationResponse> {
         self.enabled()?;
+        self.register_enabled_push(actor, device, authenticated_session_version, request).await
+    }
+
+    pub(crate) async fn register_current_push_device(
+        &self,
+        actor: u64,
+        device: &str,
+        version: i64,
+        request: CallPushRegisterRequest,
+    ) -> RpcResult<CallPushRegistrationResponse> {
+        if !self.runtime_capabilities().await?.enabled {
+            return Err(RpcError::from_code(
+                privchat_protocol::ErrorCode::ServiceUnavailable,
+                "Calls disabled".into(),
+            ));
+        }
+        self.register_enabled_push(actor, device, version, request).await
+    }
+
+    async fn register_enabled_push(
+        &self,
+        actor: u64,
+        device: &str,
+        authenticated_session_version: i64,
+        request: CallPushRegisterRequest,
+    ) -> RpcResult<CallPushRegistrationResponse> {
         if !self.config.push.enabled {
             return Err(RpcError::from_code(
                 privchat_protocol::ErrorCode::ServiceUnavailable,

@@ -130,8 +130,6 @@ async fn handle(
     let invalid = |_| RpcError::validation("Invalid call request");
     match route {
         CALL_PUSH_REGISTER | CALL_PUSH_UNREGISTER => {
-            let runtime = service.runtime().await?;
-            let service = &runtime;
             let raw = ctx
                 .session_id
                 .as_deref()
@@ -168,7 +166,7 @@ async fn handle(
             }
             Ok(json!(
                 service
-                    .register_push_device(
+                    .register_current_push_device(
                         actor,
                         device,
                         session.jwt_claims.session_version,
@@ -195,7 +193,7 @@ async fn handle(
                 )
                 .await?
         )),
-        routes::CAPABILITIES => Ok(json!(service.runtime().await?.capabilities())),
+        routes::CAPABILITIES => Ok(json!(service.runtime_capabilities().await?)),
         routes::INVITE => {
             service
                 .invite(

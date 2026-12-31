@@ -242,7 +242,9 @@ impl CallService {
             Ok(v) if v == "1" => (),
             _ => return Err(unavailable()),
         }
-        self.runtime().await?.enabled()?;
+        if !self.runtime_capabilities().await?.enabled {
+            return Err(unavailable());
+        }
         let view = self.push_directory.as_ref()
             .and_then(|manager| manager.session_reader.get())
             .ok_or_else(unavailable)?;

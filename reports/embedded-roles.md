@@ -4034,6 +4034,16 @@ Only deployment-approved environment names can be applied. When managed
 credentials cannot be resolved, public discovery fails closed while
 administrators can retrieve the revision and repair the configuration.
 
+With remote RTC enabled, authenticated `call/capabilities`, the enablement
+check before remote call reads and the push registration check use Logic's
+public runtime through operations 63 and 64. Provision Logic first. A
+listener without the capabilities request or an unavailable directory
+causes a service error without falling back to the Msg database. The
+typed reply contains transport flags, participant limits and timeouts.
+Push provider availability is checked separately. Authenticated session
+owners may still unregister push tokens during an RTC configuration outage.
+Embedded reads and media workers still require the local runtime.
+
 An update takes the exclusive RTC configuration lock without waiting,
 checks the expected revision and validates the proposed configuration.
 Active calls or outstanding required effects block the change. A successful
