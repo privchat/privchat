@@ -3798,3 +3798,23 @@ device, edit the call document, read the outbox error field or delete
 outbox entries. Manual Cargo runs without a frozen binary directory can
 use the disposable database owner. Only the restricted run qualifies for
 the release check.
+
+## Long-lived msgtrans connections
+
+Directory, projection and File owner RPC clients receive matched responses
+through the msgtrans request registry. The TCP adapter also emits a
+MessageSent diagnostic for each write. Leaving the separate event stream
+attached without a consumer can fill both bounded queues and block further
+responses. With msgtrans ba82b70 and a queue capacity of four, the ninth
+sequential echo request timed out on the unmodified client.
+
+RPC-only clients now take and drop that stream before connecting. Outbound
+Raft lanes do the same before HELLO. The receiving peer handles Raft frames
+on its listener. Gate and routed ingress still consume events for inbound
+traffic. No msgtrans wire fields, queue sizes or RPC deadlines change.
+
+Run the rpc_pipe test in privchat-internal with the directory-link feature.
+It checks each numbered response on one connection for 64 requests with
+four-slot queues and 20,000 requests with default queues. This isolates
+a transport stall. Attribution of a previous soak timeout still requires
+evidence from the corresponding projection path.

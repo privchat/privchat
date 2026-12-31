@@ -650,7 +650,10 @@ fn outbound(
                             failed();
                             continue;
                         };
-                        if !matches!(
+                        // This outbound lane only waits for the HELLO reply via
+                        // the request registry. MessageSent events must not
+                        // fill an unread queue and delay disconnect handling.
+                        if client.events().await.map(drop).is_err() || !matches!(
                             tokio::time::timeout(Duration::from_secs(1), client.connect()).await,
                             Ok(Ok(_))
                         ) {

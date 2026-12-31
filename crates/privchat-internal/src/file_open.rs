@@ -447,7 +447,7 @@ impl Opener {
             .client_identity_pem(&self.cert, &self.key)
             .connect_timeout(TIMEOUT);
         let mut c = TransportClientBuilder::new().protocol(tcp).build().await?;
-        c.connect().await?;
+        crate::directory_link::connect_rpc(&mut c).await?;
         let c = Arc::new(c);
         *slot = Some((target.clone(), c.clone()));
         Ok(c)

@@ -390,6 +390,15 @@ impl Request {
     }
 }
 
+// These clients receive replies through msgtrans's request registry. They
+// never consume unsolicited packets or MessageSent events. Leaving the
+// receiver attached fills both bounded queues and eventually blocks replies.
+pub(crate) async fn connect_rpc(client: &mut TransportClient) -> Result<()> {
+    drop(client.events().await?);
+    client.connect().await?;
+    Ok(())
+}
+
 /// The caller retains the original Request across an ambiguous retry.
 pub struct Client(TransportClient);
 impl Client {
@@ -409,7 +418,7 @@ impl Client {
             .client_identity_pem(cert, key)
             .connect_timeout(DEADLINE);
         let mut client = TransportClientBuilder::new().protocol(tcp).build().await?;
-        client.connect().await?;
+        connect_rpc(&mut client).await?;
         Ok(Self(client))
     }
     pub async fn call(&self, request: &Request, trace: Uuid) -> Result<Answer> {
@@ -657,3 +666,59 @@ pub mod publish;
 pub mod issuance;
 pub mod claim;
 pub mod download;
+
+#[cfg(test)]
+mod rpc_pipe {
+    use super::*;
+    use msgtrans::{
+        ClientLimits, Packet, Responder, SessionHandler, SessionId, SessionSender, TcpServerConfig,
+        TransportServerBuilder,
+    };
+    use std::sync::Arc;
+
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl SessionHandler for Echo {
+        async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
+        async fn on_request(&self, _: SessionId, packet: Packet, reply: Responder) {
+            let _ = reply.respond(packet.payload().to_vec()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_pipe_replies_outlive_both_event_queues() -> Result<()> {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .to_string();
+        let server = TransportServerBuilder::new()
+            .protocol(TcpServerConfig::new(&addr)?)
+            .build(Arc::new(Echo))
+            .await?;
+        let listener = server.clone();
+        let task = tokio::spawn(async move { listener.serve().await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        for (limits, requests) in [
+            (ClientLimits::new().pipe_capacity(4), 64u32),
+            (ClientLimits::new(), 20_000),
+        ] {
+            let mut client = TransportClientBuilder::new()
+                .limits(limits)
+                .protocol(TcpClientConfig::new(&addr)?)
+                .build()
+                .await?;
+            connect_rpc(&mut client).await?;
+            for i in 1..=requests {
+                let payload = i.to_be_bytes();
+                let response = tokio::time::timeout(Duration::from_secs(2), client.request(&payload))
+                    .await
+                    .unwrap_or_else(|_| panic!("RPC stalled at request {i}"))?;
+                assert_eq!(response.as_ref(), &payload);
+            }
+            client.shutdown().await?;
+        }
+        server.shutdown().await;
+        task.await??;
+        Ok(())
+    }
+}
