@@ -212,6 +212,20 @@ class CapacityOutcomes(unittest.TestCase):
                 b"fixture renewed expired access for partial")
             self.assertEqual(driver_events(path), {"expired": 1, "refresh_failed": 1, "not_ready": 1})
 
+    def test_group_failure_diagnostics_never_export_error_content(self):
+        from gate_capacity import driver_events, postgres_errors
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"driver.log"
+            path.write_bytes(b'Error: Custom { error: "group submit secret" }\n'
+                             b'Error: Elapsed(())\nError: private\nError: Timeout')
+            self.assertEqual(driver_events(path), {
+                "submit_rejected": 1, "elapsed": 1, "unclassified_error": 1})
+            path.write_bytes(b'ERROR:  canceling statement due to lock timeout\n'
+                             b'STATEMENT: permission denied private\n'
+                             b'ERROR:  permission denied for table private\n'
+                             b'ERROR:  deadlock detected')
+            self.assertEqual(postgres_errors(path), {"lock_timeout": 1, "permission": 1})
+
     def test_order_failure_tail_excludes_payloads_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/"raft-2.log"

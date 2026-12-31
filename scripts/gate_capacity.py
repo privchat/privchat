@@ -66,8 +66,45 @@ def driver_events(path):
     try:
         for line in _tail_records(path):
             event = classify("driver-0", line.rstrip(b"\r\n"))
+            if not event and line.startswith(b"Error: "):
+                # Rust main prints Debug for BoxError, possibly including a
+                # payload. Export only fixed labels, never the error text.
+                event = "unclassified_error"
+                for marker, label in (
+                    (b"group submit ", "submit_rejected"),
+                    (b"duplicate message ID", "duplicate_id"),
+                    (b"Elapsed(())", "elapsed"),
+                    (b"Timeout", "timeout"),
+                    (b"Connection refused", "connection_refused"),
+                    (b"Connection reset", "connection_reset"),
+                ):
+                    if marker in line:
+                        event = label
+                        break
             if event:
                 counts[event] = counts.get(event, 0) + 1
+    except OSError:
+        return None
+    return counts
+
+
+def postgres_errors(path):
+    # Context only. Errors from unrelated sessions may share this log.
+    counts = {}
+    try:
+        for line in _tail_records(path):
+            if b"ERROR:" not in line:
+                continue
+            for marker, label in (
+                (b"canceling statement due to lock timeout", "lock_timeout"),
+                (b"canceling statement due to statement timeout", "statement_timeout"),
+                (b"deadlock detected", "deadlock"),
+                (b"permission denied", "permission"),
+                (b"duplicate key value", "unique_violation"),
+            ):
+                if marker in line:
+                    counts[label] = counts.get(label, 0) + 1
+                    break
     except OSError:
         return None
     return counts
@@ -634,7 +671,8 @@ class Capacity:
                                 rb"^soak batch=%d (?:stage=submit|sender=(?:alice|bob|charlie|member3) acks=\d+|reader=\d+ stage=verify)$" % i,
                                 f.read(), re.MULTILINE)
                         report_line("capacity timeout or exit", worker, i+1, "load", os.getloadavg(),
-                              "exit", driver.poll(), "driver_events", driver_events(log), "progress", [p.decode() for p in progress[-29:]], flush=True)
+                              "exit", driver.poll(), "driver_events", driver_events(log),
+                              "pg_tail", postgres_errors(self.tmp/"postgres.log"), "progress", [p.decode() for p in progress[-29:]], flush=True)
                         raise
                     channel,submit_ms,verify_ms,rows = json.loads(marker.read_text())
                     if i==0:
