@@ -941,7 +941,9 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         };
         sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$1,$2,9,1,'receipt')")
             .bind(group_id).bind(member).execute(&pool).await?;
-        let receipt_device = "test-device";
+        let receipt_uuid = Uuid::new_v4();
+        let receipt_text = receipt_uuid.to_string();
+        let receipt_device = receipt_text.as_str();
         assert!(remote.projected_receipt(member, receipt_device, u64::MAX).await?.is_none());
         use privchat_internal::timeline::{wire_claim_key, LegacyReceipt, WireReceipt};
         let wire = || remote.wire_receipt(member, receipt_device, u64::MAX);
@@ -980,6 +982,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert_eq!((projected.message, projected.channel, projected.pts, projected.timestamp),
             (group_id, group_id, 9, created));
         assert!(projected.live);
+        Box::pin(check_send_confirmation(&pool, &remote, member, receipt_uuid, group_id, created)).await?;
         assert_eq!(wire().await?, Some(WireReceipt::Registry(projected)));
         sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,local_message_id,
             message_type,content,created_at) VALUES ($1,$1,$2,9,-1,1,'ambiguous receipt',$3)")
@@ -2434,5 +2437,36 @@ async fn check_device_list(
         .bind(device).execute(pool).await?;
     sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1 AND user_id=$2")
         .bind(device).bind(owner).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_send_confirmation(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    sender: i64,
+    device: Uuid,
+    channel: i64,
+    timestamp: i64,
+) -> Result<()> {
+    use privchat_internal::moderation::SendProof;
+    sqlx::query("INSERT INTO privchat_devices(user_id,device_id,device_type) VALUES($1,$2,'test')")
+        .bind(sender).bind(device).execute(pool).await?;
+    let event = sqlx::query_scalar("INSERT INTO privchat_commit_log
+        (pts,server_msg_id,local_message_id,channel_id,channel_type,message_type,content,server_timestamp,sender_id)
+        VALUES(9,$1,-1,$1,2,'text','{}',$2,$3) RETURNING id")
+        .bind(channel).bind(timestamp).bind(sender).fetch_one(pool).await?;
+    let proof = SendProof {
+        sender, device, version: 1, local: u64::MAX, channel, message: channel,
+        pts: 9, event, timestamp,
+    };
+    assert!(remote.confirm_send(proof).await?);
+    assert!(!remote.confirm_send(SendProof { event: event+1, ..proof }).await?);
+    assert!(!remote.confirm_send(SendProof { version: 2, ..proof }).await?);
+    sqlx::query("DELETE FROM privchat_commit_log WHERE id=$1")
+        .bind(event).execute(pool).await?;
+    assert!(!remote.confirm_send(proof).await?);
+    sqlx::query("DELETE FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(sender).bind(device).execute(pool).await?;
     Ok(())
 }

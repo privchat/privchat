@@ -356,7 +356,7 @@ impl ModerationService {
                 Query::Notices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
-                Query::Receipt(..) => "receipt",
+                Query::Receipt(..) | Query::ConfirmSend(_) => "receipt",
                 Query::WireReceipt(..) => "wire_receipt",
                 _ => "other",
             },
@@ -372,6 +372,15 @@ impl ModerationService {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
                 let row = crate::projected_receipt::wire(pool, sender, device, local).await?;
                 privchat_internal::directory_link::moderation::wire_reply(sender, device, local, row)
+            }
+            Query::ConfirmSend(proof) => {
+                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
+                let confirmed = crate::projected_receipt::confirm_send(pool, proof).await?;
+                let mut reply = vec![1, u8::from(confirmed)];
+                if confirmed {
+                    reply.extend_from_slice(&proof.frame());
+                }
+                reply
             }
             Query::Receipt(sender, device, local) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;

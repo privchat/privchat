@@ -630,14 +630,27 @@ impl PgMessageRepository {
         }
         let check = async {
             read.await.ok()?;
-            let row = self.projected_claim(m.sender_id, fence.device, local).await.ok()??;
-            if row.message as u64 != m.message_id || row.channel as u64 != m.channel_id
-                || row.pts != pts || !row.live
-                || row.decision != privchat_internal::timeline::ReceiptDecision::Accepted
-            {
-                return None;
-            }
-            fence.check_receipt(self, m.sender_id).await.ok()
+            let proof = privchat_internal::moderation::SendProof {
+                sender: m.sender_id.try_into().ok()?,
+                device: crate::auth::parse_device_id(fence.device).ok()?,
+                version: fence.version,
+                local,
+                channel: m.channel_id.try_into().ok()?,
+                message: m.message_id.try_into().ok()?,
+                pts,
+                event: proposed.event_id?.try_into().ok()?,
+                timestamp: m.created_at.timestamp_millis(),
+            };
+            let confirmed = if let Some(view) = self.receipt_view.get() {
+                let reader = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                };
+                reader.confirm_send(proof).await
+            } else {
+                privchat_logic::projected_receipt::confirm_send(self.pool(), proof).await
+            };
+            confirmed.ok()?.then_some(())
         };
         matches!(tokio::time::timeout(std::time::Duration::from_millis(500), check).await,
             Ok(Some(())))

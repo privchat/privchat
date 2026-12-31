@@ -3534,3 +3534,37 @@ with 629 messages at or above one second and worst batch P99 4313.417 ms.
 Maximum positive process RSS growth after warmup was 112 KiB. Its routed
 run stopped after 507 batches with an unknown send outcome. This earlier
 direct result does not certify the current four-service deployment.
+
+### Confirming an ambiguous single device send
+
+A keyed, accepted ordinary send may lose its Raft apply reply. The
+coordinator keeps the channel and claim guards, drops the preparation
+transaction and requests a new quorum and projection barrier. Within
+the existing 500 ms recovery budget it then calls Logic once. A lost
+reply never authorizes proposing the message again.
+
+Operation 44 carries the attempted sender, device session version,
+local ID, channel, message ID, PTS, commit event ID, creation timestamp
+and device UUID. The first eight fields are big-endian 64-bit values
+followed by the 16 UUID bytes. The trace remains in msgtrans metadata.
+A positive answer echoes all 80 bytes after the success and match flags.
+Upgrade Logic before Msg. A peer that does not support this operation
+cannot confirm an uncertain send. The caller must preserve the original
+idempotency key when retrying.
+
+Both embedded and remote Logic lock the current device session for
+share and verify the registry, commit and live message in the same
+transaction. A missing commit, ambiguous partition match, mismatched
+timestamp, changed session or a deleted, revoked or rejected message
+cannot yield a positive answer. A failed check leaves the result
+unknown. Ordinary retry lookup and batch submission are unchanged.
+
+The isolated PostgreSQL replay test exercised the recovery decision with
+a fresh barrier, a failed barrier, a timeout, changed session, mismatched
+fields and unavailable messages. The msgtrans directory integration
+test checked the remote proof including a deleted commit and an unsigned
+local ID above the signed integer range. Both SDK layouts passed ten
+phases. The two-group crash fixture lost an ACK, killed the coordinator,
+and recovered the same message ID and one commit in 14.424 seconds.
+That retry exercises end-to-end idempotency. The focused tests exercise
+operation 44 directly.

@@ -118,3 +118,43 @@ pub async fn wire(
         .await?
         .map(WireReceipt::Legacy))
 }
+
+/// Resolve only a specific attempt, never authorize a new submission.
+pub async fn confirm_send(
+    pool: &sqlx::PgPool,
+    proof: privchat_internal::moderation::SendProof,
+) -> Result<bool> {
+    proof.check()?;
+    let mut tx = pool.begin().await?;
+    if !crate::proposal::session_active(&mut tx, proof.sender, proof.device, proof.version).await? {
+        return Ok(false);
+    }
+    // Keep the device fence while comparing the registry, commit and all
+    // matching message partitions. A duplicate must not hide behind LIMIT 1.
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT count(*)=1 AND COALESCE(bool_and(
+             c.id=$7 AND c.server_timestamp=$8 AND c.local_message_id=$3
+             AND c.channel_type=r.channel_type AND m.created_at=$8
+             AND NOT m.deleted AND NOT m.revoked),false)
+         FROM privchat_client_msg_registry r
+         JOIN privchat_messages m ON m.channel_id=r.channel_id AND m.pts=r.pts
+           AND m.sender_id=r.sender_id AND m.local_message_id=r.local_message_id
+           AND m.message_id=r.server_msg_id
+         JOIN privchat_commit_log c ON c.channel_id=r.channel_id AND c.pts=r.pts
+           AND c.sender_id=r.sender_id AND c.server_msg_id=r.server_msg_id
+         WHERE r.sender_id=$1 AND r.device_id=$2 AND r.local_message_id=$3
+           AND r.channel_id=$4 AND r.server_msg_id=$5 AND r.pts=$6 AND r.decision='accepted'",
+    )
+    .bind(proof.sender)
+    .bind(proof.device.to_string())
+    .bind(proof.local as i64)
+    .bind(proof.channel)
+    .bind(proof.message)
+    .bind(proof.pts)
+    .bind(proof.event)
+    .bind(proof.timestamp)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    Ok(confirmed)
+}

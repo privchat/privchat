@@ -15,7 +15,7 @@ fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>>
     );
     Ok(Some(text))
 }
-use crate::moderation::{AccountDetailQuery, EntityQuery};
+use crate::moderation::{AccountDetailQuery, EntityQuery, SendProof};
 use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
@@ -31,6 +31,7 @@ pub enum Query<'a> {
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
+    ConfirmSend(SendProof),
     AccountDetail(AccountDetailQuery),
     Entities(EntityQuery),
     Detail(DetailQuery),
@@ -173,6 +174,10 @@ impl<'a> Query<'a> {
                 b.put_u8(38);
                 b.put_i64(viewer);
                 b.put_slice(query.as_bytes());
+            }
+            Self::ConfirmSend(proof) => {
+                b.put_u8(44);
+                b.put_slice(&proof.frame());
             }
             Self::DeviceList(user) => {
                 b.put_u8(43);
@@ -475,6 +480,15 @@ impl<'a> Query<'a> {
         Ok((
             token,
             match kind {
+                44 if r.0.len() == 64 => {
+                    let proof = SendProof {
+                        sender: a, version: b, local: r.number()? as u64, channel: r.number()?,
+                        message: r.number()?, pts: r.number()?, event: r.number()?,
+                        timestamp: r.number()?, device: r.id()?,
+                    };
+                    proof.check()?;
+                    Self::ConfirmSend(proof)
+                }
                 24 | 25 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
                     let device = std::str::from_utf8(r.0)?;
                     if kind == 24 { Self::Receipt(a, device, b as u64) } else { Self::WireReceipt(a, device, b as u64) }
@@ -1589,6 +1603,15 @@ fn decode_receipt(
 }
 
 impl Remote<'_> {
+    pub async fn confirm_send(&self, proof: SendProof) -> Result<bool> {
+        let reply = self.view.moderation_call(Query::ConfirmSend(proof), self.trace).await?;
+        match reply.as_ref() {
+            [1, 0] => Ok(false),
+            [1, 1, echo @ ..] if echo == proof.frame() => Ok(true),
+            _ => bail!("invalid send confirmation"),
+        }
+    }
+
     pub async fn projected_receipt(
         &self,
         sender: i64,
@@ -1611,6 +1634,16 @@ fn receipt_identity_and_framing() -> Result<()> {
         lease: Uuid::new_v4(),
         generation: 1,
     };
+    let proof = SendProof {
+        sender: 7, version: 1, local: u64::MAX, device: Uuid::new_v4(),
+        message: 9, pts: 3, event: 19, channel: 11, timestamp: 61,
+    };
+    let mut data = Query::ConfirmSend(proof).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&data)?.1, Query::ConfirmSend(p) if p == proof));
+    assert!(Query::decode(&data[..data.len()-1]).is_err());
+    data.push(0);
+    assert!(Query::decode(&data).is_err());
+    assert!(Query::ConfirmSend(SendProof { event: 0, ..proof }).encode(t).is_err());
     let q = Query::Receipt(7, "phone", u64::MAX).encode(t)?;
     assert!(matches!(
         Query::decode(&q)?.1,

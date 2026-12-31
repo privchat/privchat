@@ -265,3 +265,39 @@ pub fn decode_predecessor(reply: &[u8]) -> Result<Predecessor> {
         group_version: (group > 0).then_some(group),
     })
 }
+
+/// Identity of an attempted device send. Only used after a quorum barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SendProof {
+    pub sender: i64,
+    pub device: uuid::Uuid,
+    pub version: i64,
+    pub local: u64,
+    pub channel: i64,
+    pub message: i64,
+    pub pts: i64,
+    pub event: i64,
+    pub timestamp: i64,
+}
+
+impl SendProof {
+    pub fn check(self) -> Result<()> {
+        ensure!(
+            self.sender > 0 && self.version > 0 && self.local != 0 && self.channel > 0
+                && self.message > 0 && self.pts > 0 && self.event > 0 && !self.device.is_nil(),
+            "invalid attempted send"
+        );
+        Ok(())
+    }
+
+    pub fn frame(self) -> [u8; 80] {
+        let mut data = [0; 80];
+        let fields = [self.sender, self.version, self.local as i64, self.channel,
+            self.message, self.pts, self.event, self.timestamp];
+        for (chunk, n) in data[..64].chunks_exact_mut(8).zip(fields) {
+            chunk.copy_from_slice(&n.to_be_bytes());
+        }
+        data[64..].copy_from_slice(self.device.as_bytes());
+        data
+    }
+}

@@ -453,16 +453,33 @@ mod tests {
         assert!(!repo.confirm_applied(&expected, DeviceFence {
             device: &wrong_device, version: 1,
         }, fresh()).await);
-        for i in 0..5 {
+        for i in 0..8 {
             let mut mismatch = expected.clone();
             match i {
                 0 => mismatch.message.message_id += 1,
                 1 => mismatch.message.pts = Some(2),
                 2 => mismatch.message.channel_id += 1,
                 3 => mismatch.message.local_message_id = Some(72),
-                _ => mismatch.message.sender_id += 1,
+                4 => mismatch.message.sender_id += 1,
+                5 => mismatch.event_id = None,
+                6 => mismatch.event_id = Some(expected.event_id.unwrap() + 1),
+                _ => mismatch.message.created_at += chrono::Duration::milliseconds(1),
             }
             assert!(!repo.confirm_applied(&mismatch, fence().unwrap(), fresh()).await);
+        }
+        // A matching key alone is not proof of a live accepted event.
+        for (change, restore) in [
+            ("UPDATE pg_temp.privchat_messages SET revoked=true", "UPDATE pg_temp.privchat_messages SET revoked=false"),
+            ("UPDATE pg_temp.privchat_messages SET deleted=true", "UPDATE pg_temp.privchat_messages SET deleted=false"),
+            ("UPDATE pg_temp.privchat_client_msg_registry SET decision='rejected'",
+             "UPDATE pg_temp.privchat_client_msg_registry SET decision='accepted'"),
+            ("UPDATE pg_temp.privchat_commit_log SET channel_type=2",
+             "UPDATE pg_temp.privchat_commit_log SET channel_type=1"),
+        ] {
+            sqlx::query(change).execute(&pool).await?;
+            assert!(!repo.confirm_applied(&expected, fence().unwrap(), fresh()).await);
+            sqlx::query(restore).execute(&pool).await?;
+            assert!(repo.confirm_applied(&expected, fence().unwrap(), fresh()).await);
         }
         let mut conflict = request(104, 71);
         conflict.channel_type = 2;
