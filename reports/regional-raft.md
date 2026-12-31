@@ -2719,3 +2719,11 @@ submit durations and the separate P99 limit cannot establish this deadline.
 按 SERVICE_REGISTRATION_SPEC.md（privchat-docs e11503a），实际就绪状态变化创建新的进程内 UUID。同一租约从 Serving 转到 Offline 再恢复，旧 Serving 回执不能确认新的就绪周期。重试保留原周期。每批远程清理捕获已确认的周期与令牌，排队后、改拨及发送前复查。保留 Logic 写者检查，未改线上帧和持久化格式。
 
 privchat-internal 的 46 项测试通过。双 Logic 测试在三个独立 PostgreSQL 数据库中分别耗时 3.47、2.72、2.69 秒。切换至备用 Logic 后用 SHARE 锁阻塞续租，观察实际锁等待，确认本地恢复 Serving 时仍须等待新回执。释放锁后同一令牌得到确认。此测试覆盖清理准入条件，未证明旧版长稳目录检查的失败原因。
+
+### 群发送授权减少一次 PostgreSQL 往返
+
+在既有频道锁、接收人快照与同一事务内，Logic 的 proposal::send_allowed 对群消息用单条 SQL 锁定发送者并读取群策略。禁用账号不进入策略子查询。拒绝证明继续单独核验原有群策略。策略为空仍作为数据异常返回，不能生成业务拒绝。私聊、系统用户和其他频道路径不变。禁言判断使用语句发出前的时间，若等待账号锁期间恰好解除定时禁言，本次判断可能保守拒绝，重试重新取时。
+
+在两个独立的本机 PostgreSQL 库执行 remote_moderation_checks_claim_role_and_lease。第二连接对账号、群和成员分别尝试 FOR UPDATE NOWAIT，均收到 55P03。对照旧路径验证停用账号、全员禁言、禁止成员发帖、单人禁言、权限覆盖和成员删除，并单测空群状态。两轮通过。
+
+设置 PRIVCHAT_TEST_POLICY_TIMING=1 可复测。Debug 模式在同一个事务中交替执行新旧路径，各 4 批共 1,000 次，数据库走 Unix socket。两轮单次均值从 109.293 降至 91.301 微秒、从 72.915 降至 43.765 微秒，分别降低 16.5% 和 40.0%。同机另有发布构建，未测得端到端性能增益。旧版容量测试出现过数百毫秒排队，仍需继续定位。

@@ -272,6 +272,10 @@ async fn mtls_principals_register_and_discover_over_msgtrans() -> Result<()> {
 mod control_busy;
 
 #[cfg(all(unix, feature = "directory-link"))]
+#[path = "directory/group_send.rs"]
+mod group_send;
+
+#[cfg(all(unix, feature = "directory-link"))]
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and two Logic processes"]
 async fn renewal_busy_reuses_session_then_fails_over() -> Result<()> {
@@ -468,6 +472,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         .bind(member)
         .execute(&pool)
         .await?;
+        group_send::exercise(&pool, g, owner, member).await?;
         Box::pin(live_push::exercise(
             &pool, &db, settings("msg"), &path("server"), &path("server.key"), &msg_pin, g, owner, member,
         )).await?;

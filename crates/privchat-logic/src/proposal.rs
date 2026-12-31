@@ -4,6 +4,29 @@ use privchat_internal::timeline::MessageDeliveryReceiptRecord as Receipt;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 
+// Keep refusal checks and admission on the same policy predicate. Refusal
+// attestation must not treat an inactive account as a group policy denial.
+macro_rules! group_policy {
+    () => {
+        "SELECT g.status=0 AND COALESCE(m.mute_until,0)<=$3
+            AND (m.role IN (0,1) OR (m.role=2 AND NOT g.all_muted AND g.allow_member_post))
+            AND COALESCE(m.permissions->>'can_send_message','true')='true'
+         FROM privchat_groups g JOIN privchat_group_members m ON m.group_id=g.group_id
+         WHERE g.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF g,m"
+    };
+}
+
+// The actor row must be locked before consulting the policy. CASE skips the
+// policy subquery for disabled users. All three locks survive until tx ends.
+const GROUP_SEND: &str = concat!(
+    "WITH actor AS MATERIALIZED (
+       SELECT status=0 AS active FROM privchat_users WHERE user_id=$2 FOR SHARE
+     ) SELECT active, CASE WHEN active THEN (
+         SELECT COALESCE(allowed::int, -1) FROM (",
+    group_policy!(),
+    ") AS policy(allowed)) END FROM actor"
+);
+
 // Recheck after acquiring the ordering guards. The RPC may have passed
 // authorization just before a policy change or member demotion.
 pub async fn group_post_allowed(
@@ -12,19 +35,13 @@ pub async fn group_post_allowed(
     sender: i64,
     now: i64,
 ) -> Result<bool> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT g.status=0 AND COALESCE(m.mute_until,0)<=$3
-            AND (m.role IN (0,1) OR (m.role=2 AND NOT g.all_muted AND g.allow_member_post))
-            AND COALESCE(m.permissions->>'can_send_message','true')='true'
-         FROM privchat_groups g JOIN privchat_group_members m ON m.group_id=g.group_id
-         WHERE g.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL FOR SHARE OF g,m",
-    )
-    .bind(channel)
-    .bind(sender)
-    .bind(now)
-    .fetch_optional(&mut **tx)
-    .await?
-    .unwrap_or(false))
+    Ok(sqlx::query_scalar::<_, bool>(group_policy!())
+        .bind(channel)
+        .bind(sender)
+        .bind(now)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or(false))
 }
 
 pub async fn session_active(
@@ -156,10 +173,22 @@ pub async fn send_allowed(
             .unwrap_or(sender);
         return direct_allowed(tx, channel, sender, peer).await;
     }
-    Ok(active_sender(tx, sender).await?
-        && (ty != 1
-            || group_post_allowed(tx, channel, sender, chrono::Utc::now().timestamp_millis())
-                .await?))
+    if ty != 1 {
+        return active_sender(tx, sender).await;
+    }
+    let decision = sqlx::query_as::<_, (bool, Option<i32>)>(GROUP_SEND)
+        .bind(channel)
+        .bind(sender)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .fetch_optional(&mut **tx)
+        .await?;
+    // No membership row is a denial. A NULL policy on an existing row
+    // is a data error and must never produce a replicated SendDenied.
+    match decision {
+        Some((true, Some(1))) => Ok(true),
+        Some((_, Some(-1))) => anyhow::bail!("invalid null group send policy"),
+        _ => Ok(false),
+    }
 }
 
 async fn direct_allowed(
