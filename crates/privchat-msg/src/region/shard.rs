@@ -4,7 +4,9 @@
 //! completes a waiting client proposal.
 use super::*;
 
-pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, encode, proposal_bytes};
+pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, encode};
+#[cfg(test)]
+pub(super) use privchat_msg::log_context::proposal_bytes;
 pub(super) use privchat_msg::forward::Forward;
 
 impl Node {

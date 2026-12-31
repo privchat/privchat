@@ -1,17 +1,27 @@
-use super::*;
+//! Regional admission limits. ReadIndex remains available under write pressure.
+use crate::{
+    batching::{Answer, Call},
+    forward::{Forward, WriteAnswer},
+    log_context::proposal_bytes,
+    FRAME_LIMIT,
+};
+use anyhow::Result;
+use privchat_internal::authority;
+use raft::prelude::Entry;
+use std::collections::BTreeMap;
 use std::{collections::VecDeque, time::Instant};
 
-pub(super) use privchat_msg::config::{Limits, INDEX_CHARGE};
+pub use crate::config::{Limits, INDEX_CHARGE};
 
 #[derive(Default)]
-pub(super) struct IndexGuard {
-    pub(super) band: Band,
-    pub(super) retained: u64,
-    pub(super) capacity: u64,
+pub struct IndexGuard {
+    pub band: Band,
+    pub retained: u64,
+    pub capacity: u64,
 }
 
 impl IndexGuard {
-    pub(super) fn sample(&mut self, limits: &Limits, groups: usize, retained: u64) -> u64 {
+    pub fn sample(&mut self, limits: &Limits, groups: usize, retained: u64) -> u64 {
         self.retained = retained;
         self.capacity = Limits::admission(limits.index_slots(groups));
         self.band.update(limits, &[(retained, self.capacity)]);
@@ -26,42 +36,37 @@ impl IndexGuard {
 // Recheck space between periodic samples. Every call runs on the same
 // coordinator loop after drive() has flushed the preceding local batch.
 #[derive(Clone, Default)]
-pub(super) struct Headroom {
+struct Headroom {
     entries: u64,
     bytes: u64,
 }
 
 impl Headroom {
-    pub(super) fn new(
+    fn new(
         limits: &Limits,
-        disk: &Disk,
-        persisted: u64,
-        forwarded: &shard::Forward,
+        backlog: Option<(u64, u64)>,
+        forwarded: &Forward,
         index_room: u64,
-    ) -> Result<Self> {
-        let last = disk.last_index()?;
-        // The writer is not ready while archive replay is behind its
-        // checkpoint or the supplied watermark is inconsistent.
-        if persisted < disk.floor() || persisted > disk.applied {
-            return Ok(Self::default());
-        }
-        let mut room = Self {
-            entries: limits
-                .pending_entries
-                .saturating_sub(last - persisted)
-                .min(index_room),
-            bytes: limits
-                .pending_bytes
-                .saturating_sub(disk.pending_bytes(persisted)?),
+    ) -> Self {
+        let Some((entries, bytes)) = backlog else {
+            return Self::default();
         };
         // Until applied locally a forwarded command may be absent from
         // this log, or present but uncommitted. Charge it conservatively.
-        room.entries = room.entries.saturating_sub(forwarded.len() as u64);
-        room.bytes = room.bytes.saturating_sub(forwarded.pending_bytes());
-        Ok(room)
+        Self {
+            entries: limits
+                .pending_entries
+                .saturating_sub(entries)
+                .min(index_room)
+                .saturating_sub(forwarded.len() as u64),
+            bytes: limits
+                .pending_bytes
+                .saturating_sub(bytes)
+                .saturating_sub(forwarded.pending_bytes()),
+        }
     }
 
-    pub(super) fn take(&mut self, bytes: u64) -> bool {
+    fn take(&mut self, bytes: u64) -> bool {
         if self.entries == 0 || bytes > self.bytes {
             return false;
         }
@@ -72,9 +77,9 @@ impl Headroom {
 }
 
 #[derive(Default)]
-pub(super) struct Band {
-    pub(super) warning: bool,
-    pub(super) paused: bool,
+pub struct Band {
+    pub warning: bool,
+    pub paused: bool,
 }
 impl Band {
     fn update(&mut self, limits: &Limits, ratios: &[(u64, u64)]) {
@@ -96,12 +101,12 @@ impl Band {
 }
 
 #[derive(Default)]
-pub(super) struct DiskGuard {
-    pub(super) free: Option<u64>,
-    pub(super) band: Band,
+pub struct DiskGuard {
+    pub free: Option<u64>,
+    pub band: Band,
 }
 impl DiskGuard {
-    pub(super) fn check(&mut self, limits: &Limits, path: &std::path::Path) -> bool {
+    pub fn check(&mut self, limits: &Limits, path: &std::path::Path) -> bool {
         self.observe(limits, fs2::available_space(path).ok())
     }
     fn observe(&mut self, limits: &Limits, free: Option<u64>) -> bool {
@@ -116,15 +121,15 @@ impl DiskGuard {
 // Track observed prefixes, not individual entries. At capacity, combine
 // the newest prefixes using the earlier timestamp (conservative estimate).
 #[derive(Default)]
-pub(super) struct Window {
-    pub(super) rejected: u64,
-    pub(super) band: Band,
+pub struct Window {
+    pub rejected: u64,
+    pub band: Band,
     progress: Option<(u64, Instant)>,
     prefixes: VecDeque<(u64, Instant)>,
 }
 
 impl Window {
-    pub(super) fn sample(
+    pub fn sample(
         &mut self,
         limits: &Limits,
         now: Instant,
@@ -242,7 +247,7 @@ fn slow_projection_progress_does_not_mask_age() {
         .is_err());
 }
 
-pub(super) use privchat_msg::admission::Admission;
+pub use crate::admission::Admission;
 
 #[test]
 fn pressure_recovery_requires_all_dimensions_and_keeps_a_warning_sample() {
@@ -303,4 +308,238 @@ fn retained_index_budget_shares_node_reserve_and_resumes_after_compaction() {
     assert!(guard.band.warning);
     assert_eq!(guard.sample(&limits, 2, 0), 896);
     assert!(!guard.band.warning);
+}
+
+pub struct AdmissionRound<'a> {
+    pub limits: &'a Limits,
+    pub routed: bool,
+    pub disk_guard: &'a mut DiskGuard,
+    pub index_room: u64,
+    pub index_warning: bool,
+    pub lag: &'a mut Window,
+    pub forward: &'a Forward,
+    pub writes: &'a BTreeMap<u64, WriteAnswer>,
+    pub read_rounds: usize,
+}
+
+pub struct Prepared {
+    pub readers: Vec<Answer>,
+    pub entries: Vec<Entry>,
+    pub replies: Vec<WriteAnswer>,
+    pub series: u64,
+    pub series_entries: u64,
+}
+
+impl AdmissionRound<'_> {
+    pub fn prepare(
+        self,
+        calls: Vec<Call>,
+        path: &std::path::Path,
+        backlog: impl FnOnce() -> Result<Option<(u64, u64)>>,
+    ) -> Result<Prepared> {
+        let mut readers = Vec::new();
+        // Include the current disk sample when sizing this batch. Keep the
+        // previous warning for one more batch while recovering from a pause.
+        let was_warning = self.disk_guard.band.warning;
+        let index_room = self.index_room;
+        let writable = index_room > 0
+            && !self.lag.band.paused
+            && calls
+                .iter()
+                .any(|c| matches!(c, Call::Write(..) | Call::Delivery(..) | Call::Series(..)))
+            && self.disk_guard.check(self.limits, path);
+        let mut room = if writable {
+            Headroom::new(self.limits, backlog()?, self.forward, index_room)
+        } else {
+            Headroom::default()
+        };
+        let write_limit = if !writable {
+            0
+        } else if self.index_warning
+            || self.lag.band.warning
+            || was_warning
+            || self.disk_guard.band.warning
+        {
+            8
+        } else {
+            32
+        };
+        let reserve = calls.len().min(write_limit);
+        let mut entries = Vec::with_capacity(reserve);
+        let mut replies: Vec<WriteAnswer> = Vec::with_capacity(reserve);
+        let (mut series, mut series_entries) = (0, 0);
+        let mut size = 0;
+        for c in calls {
+            match c {
+                Call::Read(tx) => {
+                    if self.forward.unresolved()
+                        || self.writes.values().any(|p| p.is_closed())
+                        || replies.iter().any(|p| p.is_closed())
+                        || tx.is_closed()
+                        || self.read_rounds >= 2048
+                    {
+                        continue;
+                    }
+                    readers.push(tx);
+                }
+                Call::Series(rows) => {
+                    // No row may be dropped independently: all later PTS
+                    // depend on the entire prefix. Test a copy of headroom
+                    // before changing this Ready's entries or budget.
+                    let mut next = room.clone();
+                    let bytes: usize = rows.iter().map(|(e, _, _)| e.data.len()).sum();
+                    if rows.iter().any(|(_, tx, _)| tx.is_closed())
+                        || self.forward.len() + self.writes.len() + entries.len() + rows.len()
+                            > write_limit
+                        || size + bytes > FRAME_LIMIT / 2
+                        || !rows
+                            .iter()
+                            .all(|(e, _, _)| next.take(proposal_bytes(e, self.routed)))
+                    {
+                        self.lag.rejected = self.lag.rejected.saturating_add(rows.len() as u64);
+                        for (_, tx, _) in rows {
+                            let _ = tx
+                                .send(Err(
+                                    authority::AdmissionRejected("channel batch budget").into()
+                                ));
+                        }
+                        continue;
+                    }
+                    series += 1;
+                    series_entries += rows.len() as u64;
+                    room = next;
+                    size += bytes;
+                    for (entry, tx, _permit) in rows {
+                        entries.push(entry);
+                        replies.push(tx);
+                    }
+                }
+                Call::Write(data, context, tx, _permit)
+                | Call::Delivery(data, context, tx, _permit) => {
+                    if tx.is_closed() {
+                        continue;
+                    }
+                    if self.forward.len() + self.writes.len() + entries.len() >= write_limit
+                        || size + data.len() > FRAME_LIMIT / 2
+                    {
+                        let _ = tx.send(Err(authority::AdmissionRejected("write limit").into()));
+                        continue;
+                    }
+                    let entry = Entry {
+                        data,
+                        context,
+                        ..Default::default()
+                    };
+                    if !room.take(proposal_bytes(&entry, self.routed)) {
+                        self.lag.rejected = self.lag.rejected.saturating_add(1);
+                        let _ =
+                            tx.send(Err(authority::AdmissionRejected("projection budget").into()));
+                        continue;
+                    }
+                    size += entry.data.len();
+                    entries.push(entry);
+                    replies.push(tx);
+                }
+            }
+        }
+        Ok(Prepared {
+            readers,
+            entries,
+            replies,
+            series,
+            series_entries,
+        })
+    }
+}
+
+#[test]
+fn denied_series_preserves_space_for_the_next_write_and_read() -> Result<()> {
+    use tokio::sync::oneshot;
+    let root = tempfile::tempdir()?;
+    let budget = Admission::new(1);
+    let mut lag = Window::default();
+    let row = || -> Result<_> {
+        let (tx, rx) = oneshot::channel();
+        let entry = Entry {
+            data: vec![1; 16],
+            ..Default::default()
+        };
+        Ok(((entry, tx, budget.reserve(0, 16)?), rx))
+    };
+    let (a, mut first) = row()?;
+    let (b, mut second) = row()?;
+    let ((entry, tx, permit), _reply) = row()?;
+    let (read, _reader) = oneshot::channel();
+    let limits = Limits {
+        pending_entries: 3,
+        min_free_bytes: 1,
+        ..Default::default()
+    };
+    let prepared = AdmissionRound {
+        limits: &limits,
+        routed: false,
+        disk_guard: &mut DiskGuard::default(),
+        index_room: 10,
+        index_warning: false,
+        lag: &mut lag,
+        forward: &Forward::default(),
+        writes: &BTreeMap::new(),
+        read_rounds: 0,
+    }
+    .prepare(
+        vec![
+            Call::Series(vec![a, b]),
+            Call::Write(entry.data, entry.context, tx, permit),
+            Call::Read(read),
+        ],
+        root.path(),
+        || Ok(Some((2, 8))),
+    )?;
+    assert_eq!(lag.rejected, 2);
+    for rx in [&mut first, &mut second] {
+        assert!(rx
+            .try_recv()?
+            .unwrap_err()
+            .is::<authority::AdmissionRejected>());
+    }
+    assert_eq!((prepared.series, prepared.series_entries), (0, 0));
+    assert_eq!(prepared.entries.len(), 1);
+    assert_eq!(prepared.replies.len(), 1);
+    assert_eq!(prepared.readers.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn paused_writes_never_probe_the_journal_or_block_read_index() -> Result<()> {
+    use tokio::sync::oneshot;
+    let mut lag = Window::default();
+    lag.band.paused = true;
+    let (read, _reader) = oneshot::channel();
+    let (write, mut reply) = oneshot::channel();
+    let prepared = AdmissionRound {
+        limits: &Limits::default(),
+        routed: true,
+        disk_guard: &mut DiskGuard::default(),
+        index_room: 10,
+        index_warning: false,
+        lag: &mut lag,
+        forward: &Forward::default(),
+        writes: &BTreeMap::new(),
+        read_rounds: 0,
+    }
+    .prepare(
+        vec![
+            Call::Write(vec![1], vec![], write, Admission::new(1).reserve(0, 1)?),
+            Call::Read(read),
+        ],
+        std::path::Path::new("."),
+        || panic!("unexpected WAL probe"),
+    )?;
+    assert_eq!(prepared.readers.len(), 1);
+    assert!(prepared.entries.is_empty());
+    assert!(reply
+        .try_recv()?
+        .unwrap_err()
+        .is::<authority::AdmissionRejected>());
+    Ok(())
 }

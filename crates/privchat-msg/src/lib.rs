@@ -11,6 +11,8 @@ pub mod forward;
 pub mod log_context;
 pub mod storage;
 pub mod projector;
+#[path = "region/pressure.rs"]
+pub mod pressure;
 pub mod routing;
 pub mod series;
 pub mod hot_pages;
@@ -125,6 +127,11 @@ mod storage_tests {
         let mut disk =
             Disk::<Timeline>::open_bounded(&path, "group/1", vec![1, 2, 3], 1024, false)?;
         let pending = disk.test_view().read().unwrap().log.entry(5)?;
+        let bytes = disk.pending_bytes(4)?;
+        assert!(bytes > 0);
+        assert_eq!(disk.projection_backlog(4)?, Some((1, bytes)));
+        // A committed but unapplied index cannot grant a fresh budget.
+        assert_eq!(disk.projection_backlog(5)?, None);
         let reader = storage::view(&path)?;
         let invalid = Entry {
             index: 6,
@@ -150,6 +157,8 @@ mod storage_tests {
         assert_eq!((disk.applied, disk.hard.commit), (4, 5));
         assert!(!disk.test_writer().due(std::time::Instant::now()));
         disk.save_ready(true, &[], None, &[pending], &configs)?;
+        assert_eq!(disk.projection_backlog(4)?, Some((1, bytes)));
+        assert_eq!(disk.projection_backlog(5)?, Some((0, 0)));
         assert_eq!(
             reader.read().unwrap().timeline[&7].positions,
             BTreeMap::from([(10, 4), (11, 5)])

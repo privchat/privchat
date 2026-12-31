@@ -301,8 +301,26 @@ impl<C: Inspect> Disk<C> {
         }
         Ok(())
     }
+    /// One index read for both admission limits. A projector behind the
+    /// checkpoint or ahead of apply cannot certify any write capacity.
+    pub fn projection_backlog(&self, persisted: u64) -> Result<Option<(u64, u64)>> {
+        if persisted < self.floor() || persisted > self.applied {
+            return Ok(None);
+        }
+        let (last, bytes) = self.pending_tail(persisted)?;
+        let entries = last.checked_sub(persisted).context("projection beyond WAL tail")?;
+        Ok(Some((entries, bytes)))
+    }
+
+    /// Monitoring can observe remote progress outside the local apply window.
+    /// Unlike admission it must report the local tail even during catch-up.
+    pub fn pending_tail(&self, pos: u64) -> Result<(u64, u64)> {
+        let view = self.view.read().unwrap();
+        Ok((view.log.state.last, view.log.pending_bytes(pos)?))
+    }
+
     pub fn pending_bytes(&self, pos: u64) -> Result<u64> {
-        self.view.read().unwrap().log.pending_bytes(pos)
+        Ok(self.pending_tail(pos)?.1)
     }
     pub fn can_archive(&self, pos: u64) -> Result<bool> {
         if pos <= self.floor() || pos > self.applied || self.applied - pos > 64 {

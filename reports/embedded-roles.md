@@ -4615,3 +4615,20 @@ These checks do not establish release throughput or 24-hour stability.
 The Msg binary suite passed 112 tests with five fixture-specific skips.
 Comparing passing test names against c5b474c retained all 184 cases
 across the two suites and added the single-group quorum and projection test.
+
+### Write admission and WAL pressure
+
+The Msg library now checks the projection backlog, retained index budget,
+disk reserve and per-batch byte limits. A rejected channel series leaves
+capacity for the next independent proposal. Pausing writes still permits
+ReadIndex requests. Admission and periodic sampling each obtain the WAL
+tail and byte count under one read lock. Admission grants no capacity to
+a projector behind the checkpoint or ahead of local apply.
+
+The standalone library passed 80 tests including the previous WAL fixture,
+a rejected series followed by a write and a read, and a paused writer
+with a read pending. The server dependency check passed.
+The binary passed 107 tests. Across both suites all 185 passing test
+names from ca95110 were retained, with two new admission tests. Six
+fixture or benchmark tests were skipped. End-to-end performance still
+requires release acceptance.

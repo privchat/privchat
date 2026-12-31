@@ -30,7 +30,7 @@ use privchat_msg::config::Peer;
 use privchat_msg::archive::CHECKPOINT;
 mod ingress;
 mod router;
-mod pressure;
+use privchat_msg::pressure;
 mod projection;
 #[cfg(test)]
 mod recovery_tests;
@@ -1045,121 +1045,21 @@ impl Node {
         {
             return Ok(());
         }
-        let mut readers = Vec::new();
-        // Include the current disk sample when sizing this batch. Keep the
-        // previous warning for one more batch while recovering from a pause.
-        let was_warning = self.disk_guard.band.warning;
         let index_room = self.index_room();
-        let writable = index_room > 0
-            && !self.lag.band.paused
-            && calls
-                .iter()
-                .any(|c| matches!(c, Call::Write(..) | Call::Delivery(..) | Call::Series(..)))
-            && self.disk_guard.check(&self.config.pressure, path);
-        let mut room = if writable {
-            pressure::Headroom::new(
-                &self.config.pressure,
-                self.raw.store(),
-                persisted,
-                &self.forward,
+        let pressure::Prepared { readers, entries, replies, series, series_entries } =
+            pressure::AdmissionRound {
+                limits: &self.config.pressure,
+                routed: self.config.group != 0,
+                disk_guard: &mut self.disk_guard,
                 index_room,
-            )?
-        } else {
-            pressure::Headroom::default()
-        };
-        let write_limit = if !writable {
-            0
-        } else if self.index_guard.band.warning
-            || self.lag.band.warning
-            || was_warning
-            || self.disk_guard.band.warning
-        {
-            8
-        } else {
-            32
-        };
-        let mut entries = Vec::new();
-        let mut replies: Vec<WriteAnswer> = Vec::new();
-        let mut size = 0;
-        for c in calls {
-            match c {
-                Call::Read(tx) => {
-                    if self.forward.unresolved()
-                        || self.writes.values().any(|p| p.is_closed())
-                        || replies.iter().any(|p| p.is_closed())
-                        || tx.is_closed()
-                        || self.reads.len() >= 2048
-                    {
-                        continue;
-                    }
-                    readers.push(tx);
-                }
-                Call::Series(rows) => {
-                    // No row may be dropped independently: all later PTS
-                    // depend on the entire prefix. Test a copy of headroom
-                    // before changing this Ready's entries or budget.
-                    let mut next = room.clone();
-                    let bytes: usize = rows.iter().map(|(e, _, _)| e.data.len()).sum();
-                    if rows.iter().any(|(_, tx, _)| tx.is_closed())
-                        || self.forward.len()
-                            + self.writes.len()
-                            + entries.len()
-                            + rows.len()
-                            > write_limit
-                        || size + bytes > FRAME_LIMIT / 2
-                        || !rows.iter().all(|(e, _, _)| {
-                            next.take(shard::proposal_bytes(e, self.config.group != 0))
-                        })
-                    {
-                        self.lag.rejected = self.lag.rejected.saturating_add(rows.len() as u64);
-                        for (_, tx, _) in rows {
-                            let _ = tx
-                                .send(Err(
-                                    authority::AdmissionRejected("channel batch budget").into()
-                                ));
-                        }
-                        continue;
-                    }
-                    self.journal.channel_batches = self.journal.channel_batches.saturating_add(1);
-                    self.journal.channel_batch_entries = self
-                        .journal
-                        .channel_batch_entries
-                        .saturating_add(rows.len() as u64);
-                    room = next;
-                    size += bytes;
-                    for (entry, tx, _permit) in rows {
-                        entries.push(entry);
-                        replies.push(tx);
-                    }
-                }
-                Call::Write(data, context, tx, _permit)
-                | Call::Delivery(data, context, tx, _permit) => {
-                    if tx.is_closed() {
-                        continue;
-                    }
-                    if self.forward.len() + self.writes.len() + entries.len() >= write_limit
-                        || size + data.len() > FRAME_LIMIT / 2
-                    {
-                        let _ = tx.send(Err(authority::AdmissionRejected("write limit").into()));
-                        continue;
-                    }
-                    let entry = Entry {
-                        data,
-                        context,
-                        ..Default::default()
-                    };
-                    if !room.take(shard::proposal_bytes(&entry, self.config.group != 0)) {
-                        self.lag.rejected = self.lag.rejected.saturating_add(1);
-                        let _ =
-                            tx.send(Err(authority::AdmissionRejected("projection budget").into()));
-                        continue;
-                    }
-                    size += entry.data.len();
-                    entries.push(entry);
-                    replies.push(tx);
-                }
-            }
-        }
+                index_warning: self.index_guard.band.warning,
+                lag: &mut self.lag,
+                forward: &self.forward,
+                writes: &self.writes,
+                read_rounds: self.reads.len(),
+            }.prepare(calls, path, || self.raw.store().projection_backlog(persisted))?;
+        self.journal.channel_batches = self.journal.channel_batches.saturating_add(series);
+        self.journal.channel_batch_entries = self.journal.channel_batch_entries.saturating_add(series_entries);
         // All waiters arrived before this quorum round began.
         if !readers.is_empty() {
             let key = self.ticket().pack(&[]);
@@ -1565,9 +1465,8 @@ pub async fn run(
                             if let Err(e)=node.maintain(&c,persisted).await{eprintln!("raft maintenance: {e:#}");}
                             }
                             let disk=node.raw.store();
-                            let last=disk.last_index()?;
+                            let (last,bytes)=disk.pending_tail(persisted)?;
                             let pending=last.saturating_sub(persisted);
-                            let bytes=disk.pending_bytes(persisted)?;
                             let (stalled,age,pressured)=node.lag.sample(&c.pressure,std::time::Instant::now(),persisted,last,bytes);
                             projection=Some((persisted,pending,bytes,stalled,age));
                             eprintln!("raft pending={pending} bytes={bytes} stalled_s={stalled} oldest_s={age} throttled={} group={i}",pressured);
