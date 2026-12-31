@@ -187,6 +187,19 @@ class Pair(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "standby"):
                 audit.check_pair(self.root, self.profile, 60)
 
+    def test_missing_summaries_report_both_paths_without_raw_logs(self):
+        for folder in ("smoke", "routed-smoke"):
+            (self.root/folder/"result.json").unlink()
+        (self.root/"smoke/raft.log").write_bytes(
+            b'{"round":1}\nsecret SessionNotReady\xff\nrecoverable auth error code=10002')
+        (self.root/"routed-smoke/raft.log").write_bytes(
+            b"voter log events {1: {'writer_lock_query_timeout': 1}}")
+        with self.assertRaises(ValueError) as exc:
+            audit.check_pair(self.root, self.profile, 60)
+        self.assertEqual(str(exc.exception),
+                         "smoke missing result.json: direct (sample lines=1, markers=session_not_ready,token_expired); "
+                         "routed (sample lines=0, markers=writer_lock_query_timeout)")
+
     def test_smoke_cannot_pass_long(self):
         self.assertEqual(set(audit.check_pair(self.root, self.profile, 60)), {"direct", "routed"})
         for folder in ("smoke", "routed-smoke"):

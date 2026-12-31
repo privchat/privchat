@@ -41,6 +41,32 @@ def check_direct(rows):
     return first
 
 
+def missing_summary(directory):
+    """Bound memory and report only known markers, never raw SDK or server output."""
+    markers = {
+        b"writer_lock_unconfirmed": "writer_lock_unconfirmed",
+        b"SessionNotReady": "session_not_ready",
+        b"recoverable auth error code=10002": "token_expired",
+        b"Traceback (most recent call last)": "traceback",
+    }
+    found = set()
+    samples = 0
+    try:
+        with (directory/"raft.log").open("rb") as stream:
+            while chunk := stream.readline(65536):
+                samples += chunk.startswith(b'{"')
+                for key, label in markers.items():
+                    if key in chunk:
+                        found.add(label)
+                for reason in re.findall(
+                        rb"writer_lock_(session_timeout|session_missing|ownership_lost|connection_error|query_error|query_timeout)\b",
+                        chunk):
+                    found.add("writer_lock_" + reason.decode("ascii"))
+    except FileNotFoundError:
+        return "missing raft.log"
+    return f"sample lines={samples}, markers={','.join(sorted(found)) or 'none'}"
+
+
 def check_pair(root, profile, seconds):
     if seconds not in (60, 86400):
         raise ValueError("unexpected duration")
@@ -50,8 +76,13 @@ def check_pair(root, profile, seconds):
         raise ValueError("build changed during verification")
     result = {}
     suffix = "smoke" if seconds == 60 else "long"
+    paths = {"direct": root/suffix, "routed": root/("routed-" + suffix)}
+    missing = [f"{name} ({missing_summary(d)})" for name, d in paths.items()
+               if not (d/"result.json").is_file()]
+    if missing:
+        raise ValueError(f"{suffix} missing result.json: " + "; ".join(missing))
     for name, hashes in (("direct", direct), ("routed", routed)):
-        d = root / (suffix if name == "direct" else "routed-" + suffix)
+        d = paths[name]
         expected = dict(profile=profile, seconds=seconds, groups=2, sha256=hashes)
         if name == "routed":
             expected["path"] = name
