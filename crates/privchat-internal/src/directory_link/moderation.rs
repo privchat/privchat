@@ -75,6 +75,7 @@ pub enum Query<'a> {
     CallPeer(&'a [u8], bool),
     CallMutation(&'a [u8], bool),
     CallInvite(&'a [u8], bool),
+    ExpireClientKeys(bool),
     CallSweep(bool),
     CallRead(bool, i64, Option<i64>),
     Relationship(&'a [u8], bool),
@@ -229,6 +230,7 @@ impl<'a> Query<'a> {
                 b.put_i64(actor);
                 b.put_i64(call.unwrap_or(0));
             }
+            Self::ExpireClientKeys(regional) => b.put_u8(if regional { 72 } else { 71 }),
             Self::CallSweep(regional) => b.put_u8(if regional { 53 } else { 54 }),
             Self::CallDelivery(regional, attempts) => {
                 ensure!(attempts <= 8, "invalid call delivery limit");
@@ -466,6 +468,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 71 | 72) {
+            ensure!(r.0.is_empty(), "unexpected retention parameters");
+            return Ok((token, Self::ExpireClientKeys(kind == 72)));
         }
         if kind == 70 {
             ensure!(r.0.is_empty(), "unexpected message stats parameters");
@@ -1014,6 +1020,10 @@ impl Remote<'_> {
     pub async fn call_read(&self, regional: bool, actor: i64, call: Option<i64>) -> Result<Bytes> {
         self.view.moderation_call(Query::CallRead(regional, actor, call), self.trace).await
     }
+    pub async fn expire_client_keys(&self, regional: bool) -> Result<u32> {
+        let data = self.view.moderation_call(Query::ExpireClientKeys(regional), self.trace).await?;
+        decode_retention(&data, regional)
+    }
     pub async fn call_sweep(&self, regional: bool) -> Result<u8> {
         let data = self.view.moderation_call(Query::CallSweep(regional), self.trace).await?;
         ensure!(data.len() == 4 && data[..3] == [1, regional as u8, 53] && data[3] <= 100,
@@ -1263,6 +1273,32 @@ impl Moderation for Remote<'_> {
             _ => bail!("invalid claim reply"),
         }
     }
+}
+fn decode_retention(data: &[u8], regional: bool) -> Result<u32> {
+    ensure!(data.len() == 6 && data[..2] == [1, if regional { 72 } else { 71 }],
+        "invalid retention acknowledgement");
+    let count = u32::from_be_bytes(data[2..].try_into()?);
+    ensure!(count <= 10_000, "invalid retention count");
+    Ok(count)
+}
+
+#[test]
+fn retention_frames_are_bounded_and_mode_bound() -> Result<()> {
+    let t = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    for mode in [false, true] {
+        let mut frame = Query::ExpireClientKeys(mode).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&frame)?.1, Query::ExpireClientKeys(m) if m == mode));
+        frame.push(1);
+        assert!(Query::decode(&frame).is_err());
+        let mut reply = vec![1, if mode {72} else {71}];
+        reply.extend(10_000u32.to_be_bytes());
+        assert_eq!(decode_retention(&reply, mode)?, 10_000);
+        assert!(decode_retention(&reply, !mode).is_err());
+        assert!(decode_retention(&reply[..5], mode).is_err());
+        reply[5] += 1;
+        assert!(decode_retention(&reply, mode).is_err());
+    }
+    Ok(())
 }
 impl Client {
     pub(crate) async fn moderation_request(&self, data: Bytes, trace: Uuid, budget: Duration) -> Result<Bytes> {

@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    ExpireClientKeys(bool),
     Sweep(bool, Option<i64>),
     MessageCommit(&'a [u8]),
     GroupJoin([i64; 3]),
@@ -71,7 +72,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
+    let regional = matches!(&command, Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -93,6 +94,12 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::ExpireClientKeys(regional) => {
+            let count = crate::message_retention::batch(&mut tx).await?;
+            let mut reply = vec![1, if regional {72} else {71}];
+            reply.extend(count.to_be_bytes());
+            reply
+        }
         Command::GroupJoin(ids) => {
             let Some(reply) = crate::membership::join_notice::commit_reply(&mut tx, ids).await? else {
                 // Discard even the provisional zero PTS row on a duplicate.
@@ -407,7 +414,25 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         assert_eq!(left, 0);
+        // Skip live locks, retain fresh and business claims, then verify a
+        // post-delete lease refusal rolls back the last eligible row.
+        sqlx::query("INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at)
+            VALUES ('client:locked',1,0),('client:expired',2,1),('client:fresh',3,now_millis()),
+                   ('payment:forever',4,0),('call-summary:old',5,0),('assistant-welcome:old',6,0),
+                   ('service-notice:old',7,0)").execute(&pool).await?;
+        let mut locked = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM privchat_message_dedup WHERE dedup_key='client:locked' FOR UPDATE")
+            .execute(&mut *locked).await?;
+        let expire = || commit_command(&pool, &d, &who, grant, Command::ExpireClientKeys(false));
+        assert_eq!(expire().await?, [1, 71, 0, 0, 0, 1]);
+        assert_eq!(expire().await?, [1, 71, 0, 0, 0, 0]);
+        locked.rollback().await?;
         d.drain(&who, grant).await?;
+        assert!(expire().await.is_err());
+        let retained: Vec<i64> = sqlx::query_scalar(
+            "SELECT message_id FROM privchat_message_dedup WHERE message_id BETWEEN 1 AND 7 ORDER BY 1",
+        ).fetch_all(&pool).await?;
+        assert_eq!(retained, [1,3,4,5,6,7]);
         assert!(set_pin(3).await.is_err());
         assert!(open().await.is_err());
         assert_eq!(state().await?, pinned);

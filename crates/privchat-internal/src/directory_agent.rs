@@ -85,6 +85,7 @@ pub fn private_key(path: &std::path::Path) -> Result<String> {
 
 struct State {
     renewed_at: Option<SocketAddr>,
+    confirmed_mask: i64,
     grant: Option<Token>,
     deadline: Instant,
     epoch: Uuid,
@@ -149,6 +150,13 @@ impl View {
     pub fn locally_ready(&self) -> bool {
         *self.readiness.borrow() == Ready::Serving && self.live()
     }
+    pub fn serving_confirmed(&self) -> bool {
+        if *self.readiness.borrow() != Ready::Serving {
+            return false;
+        }
+        let state = self.state.read().unwrap();
+        state.confirmed_mask & 1 != 0 && state.grant.is_some() && Instant::now() < state.deadline
+    }
     pub fn live(&self) -> bool {
         let state = self.state.read().unwrap();
         Instant::now() < state.deadline
@@ -198,6 +206,7 @@ impl View {
         let mut state = self.state.write().unwrap();
         state.grant = None;
         state.renewed_at = None;
+        state.confirmed_mask = 0;
         state.deadline = Instant::now();
         state.endpoints = None;
     }
@@ -274,6 +283,7 @@ impl Agent {
             plan_moderation: false,
             state: Arc::new(RwLock::new(State {
                 renewed_at: None,
+                confirmed_mask: 0,
                 deadline: Instant::now(),
                 epoch: Uuid::nil(),
                 generation: 0,
@@ -460,6 +470,11 @@ impl Worker {
                             let mut state = self.view.state.write().unwrap();
                             state.deadline = deadline;
                             state.renewed_at = Some(addr);
+                            // The application may have changed its local ready
+                            // state while this renewal was awaiting a reply.
+                            if let Call::Renew { ready, .. } = request.call {
+                                state.confirmed_mask = ready;
+                            }
                         }
                         // An idempotent retry can return a nearly expired grant.
                         let delay = (u64::from(RENEW_AFTER_MS) - jitter(1500))
@@ -876,9 +891,9 @@ where
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
     let position = matches!(query, Query::Position(..));
-    let stats = matches!(query, Query::MessageStats);
+    let dial_only = matches!(query, Query::MessageStats | Query::ExpireClientKeys(_));
     let mut retry = seeds > 1
-        && (stats || snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
+        && (dial_only || snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
         ensure!(current(), "Msg lease changed");
         let now = tokio::time::Instant::now();
@@ -917,7 +932,7 @@ where
         }
         ensure!(tokio::time::Instant::now() < deadline, "Logic deadline elapsed");
         if !retry || result.is_ok()
-            || (stats && !result.as_ref().is_err_and(|e| e.is::<BeforeSend>()))
+            || (dial_only && !result.as_ref().is_err_and(|e| e.is::<BeforeSend>()))
         {
             return result;
         }
@@ -972,7 +987,7 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats) {
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats) {
             Duration::from_millis(4500)
         } else {
             Duration::from_millis(500)
@@ -1114,6 +1129,8 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         (&Query::Position(1, 2), 1, true, false, 1),
         (&Query::MessageStats, 2, true, false, 1),
         (&Query::MessageStats, 2, true, true, 1),
+        (&Query::ExpireClientKeys(false), 2, true, false, 1),
+        (&Query::ExpireClientKeys(true), 2, true, false, 1),
         (&Query::LoginPlan(&[1]), 2, true, false, 1),
     ] {
         let count = Cell::new(0);
@@ -1347,11 +1364,17 @@ fn routed_readiness_never_grants_coordinator_reads() {
 async fn message_stats_dials_one_backup_only_before_sending() {
     use crate::directory_link::moderation::Query;
     use std::cell::Cell;
-    for (seeds, current, expected) in [(1, true, 1), (3, true, 2), (2, false, 1)] {
+    for (query, seeds, current, expected) in [
+        (Query::MessageStats, 1, true, 1),
+        (Query::MessageStats, 3, true, 2),
+        (Query::MessageStats, 2, false, 1),
+        (Query::ExpireClientKeys(false), 2, true, 2),
+        (Query::ExpireClientKeys(true), 2, false, 1),
+    ] {
         let calls = Cell::new(0);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let result = moderation_exchange(
-            &Query::MessageStats, seeds, deadline, || current || calls.get() == 0,
+            &query, seeds, deadline, || current || calls.get() == 0,
             |until| {
                 calls.set(calls.get() + 1);
                 assert!(until <= deadline);
@@ -1361,4 +1384,35 @@ async fn message_stats_dials_one_backup_only_before_sending() {
         assert!(result.is_err());
         assert_eq!(calls.get(), expected);
     }
+}
+
+#[test]
+fn retention_requires_confirmed_serving_lease() {
+    let (readiness, _rx) = watch::channel(Ready::Serving);
+    let boot = Uuid::new_v4();
+    let epoch = Uuid::new_v4();
+    let view = View {
+        boot,
+        moderation: None,
+        plan_moderation: false,
+        readiness,
+        state: Arc::new(RwLock::new(State {
+            renewed_at: None,
+            confirmed_mask: MSG_FOLLOWER_INGRESS,
+            deadline: Instant::now() + Duration::from_secs(60),
+            epoch,
+            generation: 1,
+            grant: Some(Token { epoch, boot, lease: Uuid::new_v4(), generation: 1 }),
+            endpoints: None,
+        })),
+    };
+    assert!(view.locally_ready());
+    assert!(!view.serving_confirmed());
+    view.state.write().unwrap().confirmed_mask = 1;
+    assert!(view.serving_confirmed());
+    view.set_ready(false);
+    assert!(!view.serving_confirmed());
+    view.set_ready(true);
+    view.revoke();
+    assert!(!view.serving_confirmed());
 }

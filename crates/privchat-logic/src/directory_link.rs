@@ -194,6 +194,7 @@ pub struct ModerationService {
     peer: Option<sqlx::PgPool>,
     mutations: Option<(sqlx::PgPool, crate::call_store::config::CallConfig)>,
     invites: Option<sqlx::PgPool>,
+    retention_permit: tokio::sync::Semaphore,
     sweep_permit: tokio::sync::Semaphore,
     channels: Option<sqlx::PgPool>,
     login_writer: Option<sqlx::PgPool>,
@@ -223,6 +224,7 @@ impl ModerationService {
             peer: None,
             mutations: None,
             invites: None,
+            retention_permit: tokio::sync::Semaphore::new(1),
             sweep_permit: tokio::sync::Semaphore::new(1),
             call_permit: tokio::sync::Semaphore::new(1),
             channels: None,
@@ -240,6 +242,8 @@ impl ModerationService {
         let pool = primary::connect(url, primary::Access::Write, 8).await?;
         let ready: bool = sqlx::query_scalar(
             "SELECT has_table_privilege('privchat_messages','INSERT')
+             AND has_table_privilege('privchat_message_dedup','DELETE')
+             AND has_any_column_privilege('privchat_message_dedup','UPDATE')
              AND has_table_privilege('privchat_commit_log','INSERT')
              AND has_table_privilege('privchat_client_msg_registry','INSERT')
              AND has_table_privilege('privchat_message_dispatch_outbox','INSERT')
@@ -465,14 +469,16 @@ impl ModerationService {
             .execute(&pool)
             .await?;
         let audit: bool = sqlx::query_scalar(
-            "SELECT has_table_privilege('privchat_login_logs','SELECT')
+            "SELECT has_table_privilege('privchat_message_dedup','DELETE')
+             AND has_any_column_privilege('privchat_message_dedup','UPDATE')
+                AND has_table_privilege('privchat_login_logs','SELECT')
                 AND has_table_privilege('privchat_login_logs','INSERT')
                 AND has_column_privilege('privchat_login_logs','notification_sent','UPDATE')
                 AND has_column_privilege('privchat_login_logs','notification_method','UPDATE')
                 AND has_column_privilege('privchat_login_logs','notification_sent_at','UPDATE')
                 AND has_sequence_privilege('privchat_login_logs_log_id_seq','USAGE')"
         ).fetch_one(&pool).await?;
-        ensure!(audit, "missing login audit planner privileges");
+        ensure!(audit, "missing retention or login audit planner privileges");
         self.stats = Some(primary::message_counts(url).await?);
         self.planner = Some(pool);
         Ok(self)
@@ -656,6 +662,13 @@ impl ModerationService {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call writer disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::CallRead(regional, actor, call)).await?
+            }
+            Query::ExpireClientKeys(regional) => {
+                let _permit = self.retention_permit.try_acquire()?;
+                let pool = if regional { &self.planner } else { &self.commits };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("retention writer disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::ExpireClientKeys(regional)).await?
             }
             Query::CallSweep(regional) => {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call sweep disabled"))?;
@@ -1027,7 +1040,7 @@ impl SessionHandler for Handler {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
             let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats))) || packet.payload().len() <= 329 &&
-                matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..)))) {
+                matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {
                 std::time::Duration::from_millis(400)

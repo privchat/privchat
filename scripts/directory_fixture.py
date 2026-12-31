@@ -495,7 +495,12 @@ def verify_projection_log(lines, *, promotion=False):
                 f"Raft leader {leaders[1]}", "replayed unread ", "remote File owners 2 bytes each 196608 published 3 claimed 3", CLAIM_VERIFIED, HEADS_VERIFIED, "remote notice delivered by ",
                 "remote receipt session verified", "remote login audit preserved", "remote preferences recovered", "PASS system notice retry preserves one committed message and rejects conflicts", "remote system sender demotion fenced", "remote direct repair replicated", "remote system senders recovered", "remote direct lookup recovered", "remote login history recovered", "remote login notice committed after crash", "remote privacy recovered", recovery,
                 "two consecutive idle samples on 3 processes",
-                "identical applied prefixes across all voters through ", marker]
+                "identical applied prefixes across all voters through ", marker,
+                "PASS remote join planning rolled back before Logic projection",
+                "PASS admin join committed notice, PTS and post-join recipients",
+                "PASS message counts match PostgreSQL UTC calendar windows",
+                "PASS Logic retention after writer replacement preserves live and business keys",
+                "identical applied prefixes across all voters through "]
     if promotion:
         expected.insert(expected.index("quorum applied, PostgreSQL projection pending") + 1, PG_PROMOTED)
     if [line for line in lines if line.startswith("promoted PostgreSQL")] != ([PG_PROMOTED] if promotion else []):
@@ -503,8 +508,17 @@ def verify_projection_log(lines, *, promotion=False):
     if ([line for line in lines if line.startswith("remote File ")] !=
             [line for line in expected if line.startswith("remote File ")]):
         raise ValueError("invalid File recovery evidence")
-    order = [i for line in lines for i, value in enumerate(expected) if line.startswith(value)]
-    if order != list(range(len(expected))):
+    from raft_recovery_release import positions, PREFIX
+    vectors = positions(lines, 2)
+    if len(vectors) != 2 or vectors[0] == vectors[1]:
+        raise ValueError("missing voter progress after the administrative join")
+    # One comparison after recovery, one after the new commit. Match each
+    # occurrence in order even though both use the same log prefix.
+    actual = [line for line in lines if line.startswith(tuple(expected))]
+    if len(actual) != len(expected) or any(
+            not (line.startswith(value) if value in (PREFIX, recovery, marker, "replayed unread ",
+                                                      "remote notice delivered by ") else line == value)
+            for line, value in zip(actual, expected)):
         raise ValueError("out-of-order projection evidence")
     if [line for line in lines if line.startswith("remote preferences")] != [
             "remote preferences replicated", "remote preferences recovered"]:
@@ -1028,6 +1042,7 @@ class HistoryHandoff:
 # Dedicated standalone message writer. No directory mutation or account administration.
 MESSAGE_COMMIT_GRANTS = """
 CREATE ROLE message_writer LOGIN;
+GRANT DELETE,UPDATE(created_at) ON privchat_message_dedup TO message_writer;
 GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO message_writer;
 GRANT UPDATE(revision) ON privchat_service_directory TO message_writer;
 GRANT UPDATE(ready) ON privchat_service_slots TO message_writer;

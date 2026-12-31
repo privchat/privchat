@@ -158,29 +158,33 @@ def verify_standalone(lines, profile):
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
+    suffix = ["PASS File owner resumed original session after SIGKILL",
+              "PASS whole upload preflight miss and hit",
+              "PASS SDK chunked upload resume metadata and dedup through Msg",
+              "PASS SDK upload excluded expired File owner and pair recovered",
+              "PASS call summary retained ID and PTS across Msg restart",
+              "PASS independent Logic message writer enforced by PostgreSQL",
+              "PASS standalone Logic call effect poll with dedicated role",
+              "PASS standalone Logic call sweep with dedicated role",
+              "PASS Logic executed four SDK existence checks",
+              "PASS Logic admin join rolled back membership and announcement on outbox failure",
+              "PASS admin join committed notice, PTS and post-join recipients",
+              "PASS stalled stats shed duplicate request and concurrent authorized send committed",
+              "PASS message counts match PostgreSQL UTC calendar windows",
+              "PASS Logic retention after writer replacement preserves live and business keys",
+              heads[0],
+              "PASS standalone discovery and two File publications",
+              "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]
     if (lines[:1] != [f"isolated {profile} release"]
             or lines.count("PASS File owner resumed original session after SIGKILL") != 1
             or lines.count("PASS SDK upload excluded expired File owner and pair recovered") != 1
             or lines.count("PASS call summary retained ID and PTS across Msg restart") != 1
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
-            or any(lines.count(marker) != 1 for marker in lines[-14:])
+            or any(lines.count(marker) != 1 for marker in suffix)
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
-            or lines[-14:] != ["PASS File owner resumed original session after SIGKILL",
-                              "PASS whole upload preflight miss and hit",
-                              "PASS SDK chunked upload resume metadata and dedup through Msg",
-                              "PASS SDK upload excluded expired File owner and pair recovered",
-                              "PASS call summary retained ID and PTS across Msg restart",
-                              "PASS independent Logic message writer enforced by PostgreSQL",
-                              "PASS standalone Logic call effect poll with dedicated role",
-                              "PASS standalone Logic call sweep with dedicated role",
-                              "PASS Logic executed four SDK existence checks",
-                              "PASS Logic admin join rolled back membership and announcement on outbox failure",
-                              "PASS admin join committed notice, PTS and post-join recipients",
-                              heads[0],
-                              "PASS standalone discovery and two File publications",
-                              "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]):
+            or lines[-len(suffix):] != suffix):
         raise ValueError("incomplete standalone discovery or publication evidence")
     return dict(gates=2, msg=1, logic=1, files=2, remote_direct=True, remote_channels=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
                 remote_call_sweep=True, delegated_assistant=True, checked_channels=int(heads[0].split()[-1]),
@@ -199,7 +203,9 @@ def check_preflight(root):
         "remote-projection": ["quorum applied, PostgreSQL projection pending",
                               "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled ",
                               "remote projection verified ",
-                              "PASS remote join planning rolled back before Logic projection"],
+                              "PASS remote join planning rolled back before Logic projection",
+                              "PASS message counts match PostgreSQL UTC calendar windows",
+                              "PASS Logic retention after writer replacement preserves live and business keys"],
         "pool": ["routed ingress classified writes on followers", "pre-cut SDK differences verified before projection 16",
                  "stable read cursors, unread advanced from 0 to 2 16", "PASS follower-only bootstrap and ingress reconnect 16"],
     }

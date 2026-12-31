@@ -375,7 +375,15 @@ class ProjectionEvidence(unittest.TestCase):
             "two consecutive idle samples on 3 processes",
             "identical applied prefixes across all voters through [7, 5]",
             "remote projection verified [[1,[2,9]],[3,[4,10]]]",
+            "PASS remote join planning rolled back before Logic projection",
+            "PASS admin join committed notice, PTS and post-join recipients",
+            "PASS message counts match PostgreSQL UTC calendar windows",
+            "PASS Logic retention after writer replacement preserves live and business keys",
+            "identical applied prefixes across all voters through [9, 5]",
         ]
+        for invalid in ("[7, 5]", "[10, 4]", "[0, 6]", "[9, true]"):
+            with self.assertRaises(ValueError):
+                verify_projection_log(lines[:-1]+[lines[-1].replace("[9, 5]", invalid)])
         self.assertTrue(verify_projection_log(lines)["remote_preferences"])
         with self.assertRaises(ValueError):
             verify_projection_log([line.replace("preferences recovered", "preferences recovered partially")

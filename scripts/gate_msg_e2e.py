@@ -1241,6 +1241,8 @@ with ExitStack() as stack:
                 from gate_msg_acceptance import verify_admin_join, verify_message_stats
                 verify_admin_join(db, admin, sql, remote_plan=True)
                 verify_message_stats(db, admin, sql)
+                from gate_msg_acceptance import verify_retention
+                verify_retention(sql, regional=True)
                 verify_voters()
         if args.acceptance=="migrate":
             from gate_msg_acceptance import until
@@ -2360,6 +2362,8 @@ with ExitStack() as stack:
         call_history = HistoryHandoff(sql)
         until(call_history.pending, 15)
         previous = writer_generation()
+        from gate_msg_acceptance import seed_retention, verify_retention
+        seed_retention(sql, regional=False)
         assert server.poll() is None and server is children[0]
         server.kill()
         assert server.wait(timeout=10) == -signal.SIGKILL
@@ -2536,6 +2540,7 @@ with ExitStack() as stack:
         from gate_msg_acceptance import verify_admin_join, verify_message_stats
         verify_admin_join(db, admin, sql, remote_commit=True, pg_log=pg_log)
         verify_message_stats(db, admin, sql, revoke=True)
+        verify_retention(sql, regional=False)
         # Compare both heads in one snapshot after real SDK traffic, including
         # the login retry. A duplicate callback must not inflate message_count.
         heads = sql("""WITH latest AS (

@@ -57,6 +57,9 @@ class FileEvidence(unittest.TestCase):
             "PASS Logic executed four SDK existence checks",
             "PASS Logic admin join rolled back membership and announcement on outbox failure",
             "PASS admin join committed notice, PTS and post-join recipients",
+            "PASS stalled stats shed duplicate request and concurrent authorized send committed",
+            "PASS message counts match PostgreSQL UTC calendar windows",
+            "PASS Logic retention after writer replacement preserves live and business keys",
             "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
             "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
@@ -79,7 +82,7 @@ class FileEvidence(unittest.TestCase):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
         self.assertTrue(checked["remote_call_sweep"])
-        for index in (8, *range(-14, 0)):
+        for index in (8, *range(-17, 0)):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])

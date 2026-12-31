@@ -480,6 +480,38 @@ def admin_reader(db, admin, route):
     return get
 
 
+def seed_retention(sql, *, regional):
+    grant = "" if regional else "GRANT INSERT ON fixture_expired TO message_writer;"
+    sql(f"""BEGIN;
+        CREATE TABLE fixture_expired (actor text, app text, key text PRIMARY KEY);
+        {grant}
+        CREATE FUNCTION audit_retention() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO fixture_expired VALUES (current_user,current_setting('application_name'),OLD.dedup_key);
+            RETURN OLD;
+        END $$;
+        CREATE TRIGGER audit_retention AFTER DELETE ON privchat_message_dedup
+            FOR EACH ROW WHEN (OLD.dedup_key LIKE '%:retention-probe')
+            EXECUTE FUNCTION audit_retention();
+        INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES
+            ('client:old:retention-probe',-11,1),
+            ('client:fresh:retention-probe',-12,now_millis()),
+            ('payment:retention-probe',-13,1);
+        COMMIT""")
+
+
+def verify_retention(sql, *, regional):
+    expected = "fixture|logic-planner" if regional else "message_writer|logic-messages"
+    rows = sql("SELECT actor,app,key FROM fixture_expired")
+    if rows != expected + "|client:old:retention-probe":
+        stale = sql("SELECT count(*) FROM privchat_message_dedup WHERE dedup_key='client:old:retention-probe'")
+        raise ValueError(f"unexpected Logic retention audit rows={len(rows.splitlines())} expired_remaining={stale}")
+    if sql("""SELECT count(*) FROM privchat_message_dedup
+              WHERE dedup_key IN ('client:fresh:retention-probe','payment:retention-probe')""") != "2":
+        raise ValueError("retention deleted a live client key or durable business key")
+    print("PASS Logic retention after writer replacement preserves live and business keys", flush=True)
+
+
 def verify_stats_isolation(db, admin, sql, get):
     # Only the isolated admin_reader sees the slow policy. A table lock would
     # also block the writer and could not exercise live traffic during a scan.
@@ -1067,6 +1099,8 @@ class Acceptance:
     def crash(self):
         d = self.tmp
         paused = self.args.raft and self.args.acceptance == "crash"
+        if paused and self.args.remote_projection:
+            seed_retention(self.sql, regional=True)
         if paused:
             self.sql("""CREATE SEQUENCE fault_once;
                 CREATE FUNCTION pause_projection() RETURNS trigger LANGUAGE plpgsql AS $$

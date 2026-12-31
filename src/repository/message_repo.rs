@@ -26,41 +26,17 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
 
-// Once-per-relationship effects must outlive the ordinary seven-day retry window.
-pub const MESSAGE_DEDUP_RETENTION_SQL: &str =
-    "DELETE FROM privchat_message_dedup WHERE dedup_key IN (
-         SELECT dedup_key FROM privchat_message_dedup
-         WHERE created_at < $1 AND dedup_key NOT LIKE 'call-summary:%'
-             AND dedup_key NOT LIKE 'service-notice:%' AND dedup_key NOT LIKE 'assistant-welcome:%' LIMIT $2
-     )";
+pub use privchat_logic::message_retention::MESSAGE_DEDUP_RETENTION_SQL;
 
 /// 消息仓库 trait
 pub trait MessageRepository: Send + Sync {
     /// 根据ID查找消息
     async fn find_by_id(&self, message_id: u64) -> Result<Option<Message>, DatabaseError>;
 
-    /// 创建消息
-    async fn create(&self, message: &Message) -> Result<Message, DatabaseError>;
-
-    /// 创建消息并带幂等键（RP-12：资金消息卡片注入 exactly-once）。
-    /// 返回 `true` = 本次真正插入；`false` = dedup_key 已存在（未插入，调用方应跳过推送）。
-    async fn create_with_dedup_key(
-        &self,
-        message: &Message,
-        dedup_key: Option<&str>,
-    ) -> Result<bool, DatabaseError>;
-
-    /// 按 dedup_key 查已存在消息的 (message_id, created_at_ms)；无则 None。
     async fn find_message_id_by_dedup_key(
         &self,
         dedup_key: &str,
     ) -> Result<Option<(u64, i64)>, DatabaseError>;
-
-    /// 更新消息
-    async fn update(&self, message: &Message) -> Result<Message, DatabaseError>;
-
-    /// 删除消息（软删除）
-    async fn delete(&self, message_id: &Uuid) -> Result<(), DatabaseError>;
 
     /// 获取会话的消息列表（分页）
     async fn list_by_channel(
@@ -753,172 +729,6 @@ impl MessageRepository for PgMessageRepository {
         }
     }
 
-    /// 创建消息
-    async fn create(&self, message: &Message) -> Result<Message, DatabaseError> {
-        let (
-            message_id,
-            channel_id,
-            sender_id,
-            pts,
-            local_message_id,
-            content,
-            message_type,
-            metadata,
-            reply_to_message_id,
-            created_at,
-            updated_at,
-            deleted,
-            deleted_at,
-            revoked,
-            revoked_at,
-            revoked_by,
-        ) = message.to_db_values();
-
-        let metadata_json = serde_json::to_value(&metadata)
-            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_messages (
-                message_id, channel_id, sender_id, pts, local_message_id,
-                message_type, content, metadata, reply_to_message_id,
-                created_at, updated_at, deleted, deleted_at, revoked, revoked_at, revoked_by,
-                read_detail_expires_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-            "#,
-        )
-        .bind(message_id)
-        .bind(channel_id)
-        .bind(sender_id)
-        .bind(pts)
-        .bind(local_message_id)
-        .bind(message_type)
-        .bind(content)
-        .bind(&metadata_json)
-        .bind(reply_to_message_id)
-        .bind(created_at)
-        .bind(updated_at)
-        .bind(deleted)
-        .bind(deleted_at)
-        .bind(revoked)
-        .bind(revoked_at)
-        .bind(revoked_by)
-        // 明细截止时间在发送时固定，见 READ_STATUS_SPEC §6.5.4。
-        .bind(message.read_detail_expires_at_for_insert())
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to create message: {}", e)))?;
-
-        Ok(message.clone())
-    }
-
-    async fn create_with_dedup_key(
-        &self,
-        message: &Message,
-        dedup_key: Option<&str>,
-    ) -> Result<bool, DatabaseError> {
-        // 无 dedup_key（普通消息路径）→ 与 create 等价，永远算「已插入」。
-        let dk = match dedup_key {
-            None => {
-                self.create(message).await?;
-                return Ok(true);
-            }
-            Some(k) => k,
-        };
-
-        let (
-            message_id,
-            channel_id,
-            sender_id,
-            pts,
-            local_message_id,
-            content,
-            message_type,
-            metadata,
-            reply_to_message_id,
-            created_at,
-            updated_at,
-            deleted,
-            deleted_at,
-            revoked,
-            revoked_at,
-            revoked_by,
-        ) = message.to_db_values();
-
-        let metadata_json = serde_json::to_value(&metadata)
-            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-        // privchat_messages 按 created_at RANGE 分区，无法在 dedup_key 上建全局唯一索引，
-        // 故用独立非分区表 privchat_message_dedup 承载幂等键：同事务先 claim dedup_key，
-        // ON CONFLICT DO NOTHING → rows_affected==0 表示已被抢占（重复注入），跳过消息插入 +
-        // 让调用方跳过推送；抢占成功才写消息，二者原子（消息失败则 dedup 键回滚，可重试）。
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to begin tx: {}", e)))?;
-
-        let claim = sqlx::query(
-            r#"
-            INSERT INTO privchat_message_dedup (dedup_key, message_id, created_at)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (dedup_key) DO NOTHING
-            "#,
-        )
-        .bind(dk)
-        .bind(message_id)
-        .bind(created_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to claim dedup_key: {}", e)))?;
-
-        if claim.rows_affected() == 0 {
-            // 已存在同 dedup_key → 不重复插入消息，调用方据此跳过推送。
-            tx.rollback().await.ok();
-            return Ok(false);
-        }
-
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_messages (
-                message_id, channel_id, sender_id, pts, local_message_id,
-                message_type, content, metadata, reply_to_message_id,
-                created_at, updated_at, deleted, deleted_at, revoked, revoked_at, revoked_by,
-                read_detail_expires_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-            "#,
-        )
-        .bind(message_id)
-        .bind(channel_id)
-        .bind(sender_id)
-        .bind(pts)
-        .bind(local_message_id)
-        .bind(message_type)
-        .bind(content)
-        .bind(&metadata_json)
-        .bind(reply_to_message_id)
-        .bind(created_at)
-        .bind(updated_at)
-        .bind(deleted)
-        .bind(deleted_at)
-        .bind(revoked)
-        .bind(revoked_at)
-        .bind(revoked_by)
-        // 明细截止时间在发送时固定，见 READ_STATUS_SPEC §6.5.4。
-        .bind(message.read_detail_expires_at_for_insert())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to create message: {}", e)))?;
-
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to commit tx: {}", e)))?;
-
-        Ok(true)
-    }
-
     async fn find_message_id_by_dedup_key(
         &self,
         dedup_key: &str,
@@ -932,91 +742,6 @@ impl MessageRepository for PgMessageRepository {
         .map_err(|e| DatabaseError::Database(format!("Failed to query dedup_key: {}", e)))?;
 
         Ok(row.map(|(id, created)| (id as u64, created)))
-    }
-
-    /// 更新消息
-    async fn update(&self, message: &Message) -> Result<Message, DatabaseError> {
-        let (
-            message_id,
-            _channel_id,
-            _sender_id,
-            _pts,
-            _local_message_id,
-            content,
-            _message_type,
-            metadata,
-            _reply_to_message_id,
-            _created_at,
-            updated_at,
-            deleted,
-            deleted_at,
-            revoked,
-            revoked_at,
-            revoked_by,
-        ) = message.to_db_values();
-
-        let metadata_json = serde_json::to_value(&metadata)
-            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-        // 注意：由于消息表是分区表，需要包含 created_at 在 WHERE 条件中
-        // 但更新时我们只更新非分区键字段
-        let rows_affected = sqlx::query(
-            r#"
-            UPDATE privchat_messages
-            SET 
-                content = $2,
-                metadata = $3,
-                updated_at = $4,
-                deleted = $5,
-                deleted_at = $6,
-                revoked = $7,
-                revoked_at = $8,
-                revoked_by = $9
-            WHERE message_id = $1
-            "#,
-        )
-        .bind(message_id)
-        .bind(content)
-        .bind(&metadata_json)
-        .bind(updated_at)
-        .bind(deleted)
-        .bind(deleted_at)
-        .bind(revoked)
-        .bind(revoked_at)
-        .bind(revoked_by)
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to update message: {}", e)))?;
-
-        if rows_affected.rows_affected() == 0 {
-            return Err(DatabaseError::NotFound("Message not found".to_string()));
-        }
-
-        Ok(message.clone())
-    }
-
-    /// 删除消息（软删除）
-    async fn delete(&self, message_id: &Uuid) -> Result<(), DatabaseError> {
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let rows_affected = sqlx::query(
-            r#"
-            UPDATE privchat_messages
-            SET deleted = true, deleted_at = $2, updated_at = $2
-            WHERE message_id = $1
-            "#,
-        )
-        .bind(message_id)
-        .bind(now)
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to delete message: {}", e)))?;
-
-        if rows_affected.rows_affected() == 0 {
-            return Err(DatabaseError::NotFound("Message not found".to_string()));
-        }
-
-        Ok(())
     }
 
     /// 获取会话的消息列表（分页）
