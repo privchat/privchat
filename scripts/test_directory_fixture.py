@@ -7,6 +7,19 @@ from unittest.mock import Mock, patch
 
 
 class LoginEvidence(unittest.TestCase):
+    def test_call_sweep_requires_only_dedicated_logic_connection(self):
+        from directory_fixture import verify_call_sweep
+        line = (b"logic-sweep LOG: execute sqlx_s_1: SELECT call_id FROM privchat_calls "
+                b"WHERE state <> 'ended' ORDER BY updated_at,call_id LIMIT 100\n")
+        log = Mock()
+        log.read_bytes.return_value = line * 2
+        verify_call_sweep(log)
+        for data in (b"", line[:-3], line + line.replace(b"logic-sweep", b"msg")):
+            log.read_bytes.return_value = data
+            with self.assertRaises(ValueError):
+                verify_call_sweep(log)
+
+
     def test_history_requires_remote_count_page_and_detail_after_offset(self):
         from directory_fixture import verify_history_session
         prefix = b"logic-planner LOG: execute sqlx_s_1: "

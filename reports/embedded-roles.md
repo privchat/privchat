@@ -3839,3 +3839,33 @@ This moves SQL ownership into the embedded Logic crate. Remote call
 control, signalling and RTC administration still need service contracts
 that keep the complete transaction inside the independent Logic process.
 The separate remote device binding and push delivery options are unchanged.
+
+## Independent Logic call expiry
+
+Set PRIVCHAT_CALL_SWEEP_DATABASE_URL on every participating Logic
+process running with --reads. The startup check verifies that the
+sweep pool points at the same application database as the directory.
+The standalone role's grants are listed in CALL_SWEEP_GRANTS in
+scripts/directory_fixture.py. A regional role additionally needs access
+to the projector and cursor for the existing writer fence, including
+permission to take the projector row lock.
+
+Enable PRIVCHAT_REMOTE_CALL_SWEEP=1 on Msg with standalone remote
+channels or regional moderation planning. Zero or unset keeps embedded
+execution. Deploy Logic first. When enabled, an unavailable remote writer
+fails the sweep and the next worker tick retries it. Msg never retries
+the operation against a local database.
+
+Msg schedules the work. Operations 53 (regional) and 54 (standalone)
+carry no business parameters. A single Logic process admits one sweep
+at a time, with a four-second server budget and a 4.5-second client
+budget. A pass removes expired peer records, then considers at most
+100 calls in ascending update time and call ID order. Each call has
+its own transaction with a fresh writer and lease check. Locked calls
+keep their position for the next pass. Expiry commits the document,
+version, push reconciliation, terminal cleanup and effect records
+together. A partial pass can commit a prefix before a timeout. The
+next pass reloads current state and excludes terminal calls.
+
+This path runs independently of HTTP provider configuration. The
+compatibility process still dispatches chat history and media effects.

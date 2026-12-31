@@ -62,6 +62,7 @@ pub enum Query<'a> {
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
+    CallSweep(bool),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -170,6 +171,7 @@ impl<'a> Query<'a> {
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
             }
+            Self::CallSweep(regional) => b.put_u8(if regional { 53 } else { 54 }),
             Self::CallDelivery(regional, attempts) => {
                 ensure!(attempts <= 8, "invalid call delivery limit");
                 b.put_u8(if regional { 51 } else { 52 });
@@ -406,6 +408,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 53 | 54) {
+            ensure!(r.0.is_empty(), "invalid call sweep request");
+            return Ok((token, Self::CallSweep(kind == 53)));
         }
         if matches!(kind, 51 | 52) {
             let attempts = r.byte()?;
@@ -889,6 +895,12 @@ impl Remote<'_> {
     }
     /// Zero queries supported platforms. A positive limit dispatches one
     /// pending notification, with no automatic retry on an uncertain reply.
+    pub async fn call_sweep(&self, regional: bool) -> Result<u8> {
+        let data = self.view.moderation_call(Query::CallSweep(regional), self.trace).await?;
+        ensure!(data.len() == 4 && data[..3] == [1, regional as u8, 53] && data[3] <= 100,
+            "invalid call sweep reply");
+        Ok(data[3])
+    }
     pub async fn call_delivery(&self, regional: bool, attempts: u8) -> Result<u8> {
         let data = self.view.moderation_call(Query::CallDelivery(regional, attempts), self.trace).await?;
         ensure!(data.len()==4 && data[..3]==[1, regional as u8, attempts]
@@ -1324,6 +1336,11 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     for mode in [true, false] {
+        let mut sweep = Query::CallSweep(mode).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&sweep)?.1, Query::CallSweep(m) if m == mode));
+        assert!(Query::decode(&sweep[..sweep.len()-1]).is_err());
+        sweep.push(1);
+        assert!(Query::decode(&sweep).is_err());
         for attempts in [0, 1, 8] {
             let mut wire = Query::CallDelivery(mode, attempts).encode(t)?.to_vec();
             assert!(matches!(Query::decode(&wire)?.1, Query::CallDelivery(m, n) if m == mode && n == attempts));

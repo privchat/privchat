@@ -94,18 +94,25 @@ pub async fn effect(
             .bind(call.call_id as i64).bind(call.version as i64).bind(kind).bind(payload).execute(&mut **tx).await?;
     Ok(())
 }
+fn state_name(state: &CallState) -> &'static str {
+    match state {
+        CallState::Ringing => "ringing",
+        CallState::Active => "active",
+        CallState::Ended => "ended",
+    }
+}
+
 pub async fn save(
     tx: &mut Transaction<'_, Postgres>,
     stored: &StoredCall,
     notify: bool,
 ) -> Result<()> {
-    let state = match stored.call.state {
-        CallState::Ringing => "ringing",
-        CallState::Active => "active",
-        CallState::Ended => "ended",
-    };
+    let state = state_name(&stored.call.state);
     sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(call_id) DO UPDATE SET state=EXCLUDED.state,document=EXCLUDED.document,updated_at=EXCLUDED.updated_at")
             .bind(stored.call.call_id as i64).bind(stored.call.channel_id as i64).bind(state).bind(sqlx::types::Json(stored)).bind(now()).execute(&mut **tx).await?;
+    save_effects(tx, stored, notify).await
+}
+async fn save_effects(tx: &mut Tx<'_>, stored: &StoredCall, notify: bool) -> Result<()> {
     crate::call_push::reconcile(tx, stored).await?;
     if notify {
         effect(tx, &stored.call, "state", json!({})).await?;
@@ -134,16 +141,16 @@ async fn clear_peer(tx: &mut Transaction<'_, Postgres>, call: u64) -> Result<()>
     Ok(())
 }
 
-pub async fn sweep_peer(pool: &PgPool) -> Result<()> {
+pub async fn sweep_peer(tx: &mut Tx<'_>) -> Result<()> {
     for table in ["privchat_call_peer_events", "privchat_call_peer_commands"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE expires_at <= $1"))
             .bind(now())
-            .execute(pool)
+            .execute(&mut **tx)
             .await?;
     }
     sqlx::query("DELETE FROM privchat_call_peer_rates WHERE bucket < $1")
         .bind(now() / 10000 - 2)
-        .execute(pool)
+        .execute(&mut **tx)
         .await?;
     Ok(())
 }
@@ -305,4 +312,119 @@ impl PendingEffect {
             .await?;
         Ok(())
     }
+}
+
+pub fn identity(call: u64, actor: u64, device: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(format!("{call}:{actor}:{device}")))
+}
+
+// Never block the rest of a sweep on a call being answered. A skipped row
+// retains its old timestamp and remains eligible on the next pass.
+pub async fn sweep_one(
+    tx: &mut Tx<'_>,
+    id: i64,
+) -> std::result::Result<bool, crate::call_push::MembershipError> {
+    let row: Option<sqlx::types::Json<StoredCall>> = sqlx::query_scalar(
+        "SELECT document FROM privchat_calls
+         WHERE call_id=$1 AND state <> 'ended' FOR UPDATE SKIP LOCKED",
+    )
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(sqlx::types::Json(mut stored)) = row else {
+        return Ok(false);
+    };
+    if stored.call.call_id as i64 != id {
+        return Err(sqlx::Error::Protocol("call document identity mismatch".into()).into());
+    }
+    let changed = expire(tx, &mut stored).await?;
+    if !changed {
+        touch(tx, id).await?;
+    }
+    Ok(changed)
+}
+pub fn finish(stored: &mut StoredCall, reason: CallEndReason) {
+    stored.call.state = CallState::Ended;
+    stored.call.end_reason = Some(reason);
+    stored.call.ended_at_ms = Some(now());
+    for p in &mut stored.call.participants {
+        if p.state == CallParticipantState::Joined {
+            p.state = CallParticipantState::Left;
+        }
+    }
+}
+pub async fn expire(
+    tx: &mut Transaction<'_, Postgres>,
+    stored: &mut StoredCall,
+) -> std::result::Result<bool, crate::call_push::MembershipError> {
+    if stored.call.state == CallState::Ended {
+        return Ok(false);
+    }
+    let mut changed = false;
+    let current = now();
+    let (_, members) = crate::call_push::members(tx, stored.call.channel_id).await?;
+    for p in &mut stored.call.participants {
+        let expired = !members.contains_key(&p.user_id)
+            || (stored.call.state == CallState::Active
+                && p.state == CallParticipantState::Invited
+                && current >= stored.call.expires_at_ms)
+            || (p.state == CallParticipantState::Joined
+                && stored
+                    .claims
+                    .get(&p.user_id)
+                    .is_none_or(|c| c.lease_until <= current));
+        if expired
+            && matches!(
+                p.state,
+                CallParticipantState::Invited | CallParticipantState::Joined
+            )
+        {
+            p.state = CallParticipantState::Left;
+            changed = true;
+        }
+    }
+    let joined = stored
+        .call
+        .participants
+        .iter()
+        .filter(|p| p.state == CallParticipantState::Joined)
+        .count();
+    if (stored.call.state == CallState::Ringing && current >= stored.call.expires_at_ms)
+        || (stored.call.state == CallState::Active
+            && (joined == 0 || (stored.channel_type == 0 && joined < 2)))
+    {
+        finish(stored, CallEndReason::Timeout);
+        changed = true;
+    }
+    if changed {
+        stored.call.version += 1;
+        for p in &stored.call.participants {
+            if p.state == CallParticipantState::Left
+                && stored.call.transport == CallTransport::Livekit
+            {
+                if let Some(c) = stored.claims.get(&p.user_id) {
+                    effect(
+                        tx,
+                        &stored.call,
+                        "remove_participant",
+                        json!({"identity": identity(stored.call.call_id,p.user_id,&c.device)}),
+                    )
+                    .await?;
+                }
+            }
+        }
+        let state = state_name(&stored.call.state);
+        sqlx::query(
+            "UPDATE privchat_calls SET document=$2,state=$3,updated_at=$4 WHERE call_id=$1",
+        )
+        .bind(stored.call.call_id as i64)
+        .bind(sqlx::types::Json(&*stored))
+        .bind(state)
+        .bind(now())
+        .execute(&mut **tx)
+        .await?;
+        save_effects(tx, stored, true).await?;
+    }
+    Ok(changed)
 }

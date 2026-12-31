@@ -368,6 +368,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_CALL_SWEEP_DATABASE_URL")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_SWEEP_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_PUSH_CONFIG")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_PUSH_CONFIG", path("push.json"))))
                 .env("PRIVCHAT_PROJECTION_DATABASE_URL", &db)
@@ -2685,6 +2687,7 @@ async fn check_push_handoff(
     owner: i64,
     member: i64,
 ) -> Result<()> {
+    assert_eq!(push_link.call_sweep(true).await?, 0);
     assert_eq!(push_link.call_delivery(true, 0).await?, 1);
     Box::pin(check_expired_delivery(pool, push_link, g, owner, member)).await?;
     assert_eq!(push_link.call_delivery(true, 3).await?, 0);
@@ -2697,6 +2700,7 @@ async fn check_push_handoff(
         .bind(Uuid::new_v4())
         .execute(pool)
         .await?;
+    assert!(push_link.call_sweep(true).await.is_err());
     assert!(push_link.call_delivery(true, 3).await.is_err());
     let stale = privchat_logic::call_push::Binding {
         actor: member, device: Uuid::new_v4(), version: 1, registration: None,

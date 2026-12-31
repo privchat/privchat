@@ -597,7 +597,7 @@ with ExitStack() as stack:
             sample_raft = args.shard_failover or args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
             if sample_raft: (tmp/"metrics").mkdir()
         if args.directory:
-            from directory_fixture import CHANNEL_WRITER_GRANTS, configure
+            from directory_fixture import CALL_SWEEP_GRANTS, CHANNEL_WRITER_GRANTS, configure
             gate_ports = {node: port() for node in keys}
             file_ports = {}
             if single_directory or split_soak or (args.remote_projection and args.acceptance == "crash"):
@@ -650,6 +650,11 @@ with ExitStack() as stack:
                        END $$;
                        CREATE TRIGGER record_preference AFTER UPDATE OF is_muted,is_hidden,is_pinned
                        ON privchat_user_channels FOR EACH ROW EXECUTE FUNCTION record_preference()""")
+                sql("CREATE ROLE call_sweeper LOGIN; ALTER ROLE call_sweeper SET log_statement='all'; "
+                    + CALL_SWEEP_GRANTS)
+                logic_env["PRIVCHAT_CALL_SWEEP_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "call_sweeper@") + "?application_name=logic-sweep")
+                discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
                 logic_env["PRIVCHAT_CHANNEL_DATABASE_URL"] = (
                     db["DATABASE_URL"].replace("fixture@", "channel_writer@") + "?application_name=logic-channels")
                 discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"
@@ -2419,6 +2424,9 @@ with ExitStack() as stack:
         from directory_fixture import verify_device_session_reader, verify_device_writer
         verify_device_session_reader(pg_log, b"logic-channels")
         verify_device_writer(pg_log, b"logic-channels")
+        from directory_fixture import verify_call_sweep
+        verify_call_sweep(pg_log)
+        print("PASS standalone Logic call sweep with dedicated role", flush=True)
         print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")

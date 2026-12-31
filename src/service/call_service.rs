@@ -172,12 +172,15 @@ impl CallService {
     }
     // Read authoritative membership, not the in-memory channel cache. DB channel types are 0/1.
     async fn members(tx:&mut Transaction<'_,Postgres>,channel:u64)->RpcResult<(i16,BTreeMap<u64,(i16,bool)>)>{
+        privchat_logic::call_push::members(tx,channel).await.map_err(Self::membership_error)
+    }
+    fn membership_error(e: privchat_logic::call_push::MembershipError) -> RpcError {
         use privchat_logic::call_push::MembershipError;
-        privchat_logic::call_push::members(tx,channel).await.map_err(|e|match e{
+        match e {
             MembershipError::Database(e)=>db(e),
             MembershipError::Missing=>RpcError::not_found("Channel unavailable"),
             MembershipError::Unsupported=>RpcError::validation("Calls require a direct or group channel"),
-        })
+        }
     }
     async fn not_blocked(tx:&mut Transaction<'_,Postgres>,a:u64,b:u64)->RpcResult<()>{
         if privchat_logic::call_push::blocked(tx,a,b).await.map_err(db)? {
@@ -205,74 +208,12 @@ impl CallService {
     ) -> RpcResult<()> {
         store::save(tx, stored, notify).await.map_err(db)
     }
-    fn finish(stored: &mut StoredCall, reason: CallEndReason) {
-        stored.call.state = CallState::Ended;
-        stored.call.end_reason = Some(reason);
-        stored.call.ended_at_ms = Some(now());
-        for p in &mut stored.call.participants {
-            if p.state == CallParticipantState::Joined {
-                p.state = CallParticipantState::Left;
-            }
-        }
-    }
     async fn expire(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         stored: &mut StoredCall,
     ) -> RpcResult<bool> {
-        if stored.call.state == CallState::Ended {
-            return Ok(false);
-        }
-        let mut changed = false;
-        let current = now();
-        let (_, members) = Self::members(tx, stored.call.channel_id).await?;
-        for p in &mut stored.call.participants {
-            let expired = !members.contains_key(&p.user_id)
-                || (stored.call.state == CallState::Active
-                    && p.state == CallParticipantState::Invited
-                    && current >= stored.call.expires_at_ms)
-                || (p.state == CallParticipantState::Joined
-                    && stored
-                        .claims
-                        .get(&p.user_id)
-                        .is_none_or(|c| c.lease_until <= current));
-            if expired
-                && matches!(
-                    p.state,
-                    CallParticipantState::Invited | CallParticipantState::Joined
-                )
-            {
-                p.state = CallParticipantState::Left;
-                changed = true;
-            }
-        }
-        let joined = stored
-            .call
-            .participants
-            .iter()
-            .filter(|p| p.state == CallParticipantState::Joined)
-            .count();
-        if (stored.call.state == CallState::Ringing && current >= stored.call.expires_at_ms)
-            || (stored.call.state == CallState::Active
-                && (joined == 0 || (stored.channel_type == 0 && joined < 2)))
-        {
-            Self::finish(stored, CallEndReason::Timeout);
-            changed = true;
-        }
-        if changed {
-            stored.call.version += 1;
-            for p in &stored.call.participants {
-                if p.state == CallParticipantState::Left
-                    && stored.call.transport == CallTransport::Livekit
-                {
-                    if let Some(c) = stored.claims.get(&p.user_id) {
-                        Self::effect(tx, &stored.call, "remove_participant", json!({"identity": self.identity(stored.call.call_id,p.user_id,&c.device)})).await?;
-                    }
-                }
-            }
-            Self::save(tx, stored, true).await?;
-        }
-        Ok(changed)
+        store::expire(tx, stored).await.map_err(Self::membership_error)
     }
     pub async fn invite(
         &self,
@@ -577,7 +518,7 @@ impl CallService {
                         .any(|p| p.state == CallParticipantState::Invited)
                         && stored.call.state == CallState::Ringing
                 {
-                    Self::finish(&mut stored, CallEndReason::Rejected);
+                    store::finish(&mut stored, CallEndReason::Rejected);
                 }
             }
             "cancel" => {
@@ -589,7 +530,7 @@ impl CallService {
                         "Only the initiating device can cancel ringing",
                     ));
                 }
-                Self::finish(&mut stored, CallEndReason::Cancelled);
+                store::finish(&mut stored, CallEndReason::Cancelled);
             }
             "leave" | "end" => {
                 if !owns || participant.state != CallParticipantState::Joined {
@@ -615,7 +556,7 @@ impl CallService {
                         .iter()
                         .any(|p| p.state == CallParticipantState::Joined)
                 {
-                    Self::finish(&mut stored, CallEndReason::Normal);
+                    store::finish(&mut stored, CallEndReason::Normal);
                 } else {
                     Self::effect(
                         &mut tx,
@@ -713,14 +654,35 @@ impl CallService {
         Ok(CallActiveResponse { calls })
     }
     pub async fn sweep(&self) -> RpcResult<()> {
-        store::sweep_peer(&self.pool).await.map_err(db)?;
-        let ids = store::sweep_candidates(&self.pool).await.map_err(db)?;
-        for id in ids {
+        if let Some(mode) = std::env::var_os("PRIVCHAT_REMOTE_CALL_SWEEP")
+            .filter(|value| value != "0")
+        {
+            let unavailable = || RpcError::from_code(
+                privchat_protocol::ErrorCode::ServiceUnavailable,
+                "Call sweep unavailable".into(),
+            );
+            if mode != "1" {
+                return Err(unavailable());
+            }
+            // Membership and device changes must be visible before expiry
+            // decides who left and reconciles the notification outbox.
+            let _view = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+            let view = self.push_directory.as_ref()
+                .and_then(|manager| manager.session_reader.get())
+                .ok_or_else(unavailable)?;
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            link.call_sweep(crate::regional::enabled()).await.map_err(|_| unavailable())?;
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        store::sweep_peer(&mut tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        for id in store::sweep_candidates(&self.pool).await.map_err(db)? {
             let mut tx = self.pool.begin().await.map_err(db)?;
-            let mut stored = Self::load(&mut tx, id as u64).await?;
-            self.expire(&mut tx, &mut stored).await?;
-            // Rotate even healthy calls so a large active population cannot starve expiry.
-            store::touch(&mut tx, id).await.map_err(db)?;
+            store::sweep_one(&mut tx, id).await.map_err(Self::membership_error)?;
             tx.commit().await.map_err(db)?;
         }
         Ok(())
@@ -729,7 +691,7 @@ impl CallService {
         format!("pc-{}-{}", call.channel_id, call.call_id)
     }
     fn identity(&self, call: u64, actor: u64, device: &str) -> String {
-        hex::encode(Sha256::digest(format!("{call}:{actor}:{device}")))
+        store::identity(call, actor, device)
     }
     fn token(&self, claims: Value) -> RpcResult<String> {
         let (_, secret) = self

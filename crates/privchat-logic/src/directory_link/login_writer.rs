@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    Sweep(bool, Option<i64>),
     CallBinding(&'a [u8], bool),
     CallDelivery(&'a dyn crate::call_push::CallPushProvider, bool, u8),
     Device(&'a [u8]),
@@ -62,7 +63,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
+    let regional = matches!(&command, Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -70,7 +71,7 @@ pub(super) async fn commit_command(
              WHERE p.slot=1 AND p.cluster=$1 AND p.node=$2 AND p.boot=$3 AND p.recovered_term=p.term FOR SHARE OF p",
         )
         .bind(d.cluster()).bind(&who.node).bind(token.boot).fetch_one(&mut *tx).await?;
-        ensure!(term > 0, "invalid push writer term");
+        ensure!(term > 0, "invalid call writer term");
         crate::remote_projection::bootstrap::marker(d.cluster(), &who.node, token.boot, term)
     } else {
         ensure!(
@@ -84,6 +85,15 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::Sweep(_, call) => {
+            let changed = if let Some(id) = call {
+                crate::call_store::sweep_one(&mut tx, id).await?
+            } else {
+                crate::call_store::sweep_peer(&mut tx).await?;
+                false
+            };
+            vec![u8::from(changed)]
+        }
         Command::CallDelivery(provider, mode, attempts) => {
             let (worked, token) = crate::call_push::dispatch_in(&mut tx, provider, attempts.into()).await?;
             invalid = token;

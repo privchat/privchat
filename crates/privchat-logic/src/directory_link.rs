@@ -151,6 +151,7 @@ pub async fn verify_application_pools(
         pools.push(("moderation", &service.pool));
         for (role, pool) in [
             ("planner", service.planner.as_ref()),
+            ("call sweep", service.sweep.as_ref()),
             ("history", service.history.as_ref()),
             ("admin reads", service.admin_reads.as_ref()),
             ("standalone channels", service.channels.as_ref()),
@@ -160,7 +161,7 @@ pub async fn verify_application_pools(
                 pools.push((role, pool));
             }
         }
-        if service.login_writer.is_some() || service.channels.is_some() {
+        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() {
             pools.push(("directory", directory.database()));
         }
     }
@@ -179,6 +180,8 @@ pub async fn verify_application_pools(
 pub struct ModerationService {
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
+    sweep: Option<sqlx::PgPool>,
+    sweep_permit: tokio::sync::Semaphore,
     channels: Option<sqlx::PgPool>,
     login_writer: Option<sqlx::PgPool>,
     admin_reads: Option<sqlx::PgPool>,
@@ -199,6 +202,8 @@ impl ModerationService {
         }
         Ok(Self {
             call_provider: None,
+            sweep: None,
+            sweep_permit: tokio::sync::Semaphore::new(1),
             call_permit: tokio::sync::Semaphore::new(1),
             channels: None,
             login_writer: None,
@@ -208,6 +213,19 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub async fn with_call_sweep(mut self, url: &str) -> Result<Self> {
+        let pool = primary::connect(url, primary::Access::Write, 2).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('privchat_calls','document','UPDATE')
+             AND has_column_privilege('privchat_calls','state','UPDATE')
+             AND has_column_privilege('privchat_calls','updated_at','UPDATE')
+             AND has_table_privilege('privchat_call_effects','INSERT')
+             AND has_sequence_privilege('privchat_call_effects_id_seq','USAGE')",
+        ).fetch_one(&pool).await?;
+        ensure!(ready, "missing call sweep privileges");
+        self.sweep = Some(pool);
+        Ok(self)
     }
     pub fn with_call_provider(mut self, provider: std::sync::Arc<dyn crate::call_push::CallPushProvider>) -> Result<Self> {
         ensure!(self.planner.is_some() || self.channels.is_some(), "call delivery requires a business writer");
@@ -474,6 +492,19 @@ impl ModerationService {
                 // Older Msg versions perform a separate privacy read.
                 if channel.is_some() { data.pop(); }
                 data
+            }
+            Query::CallSweep(regional) => {
+                let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call sweep disabled"))?;
+                let _permit = self.sweep_permit.try_acquire()?;
+                login_writer::commit_command(pool,d,who,token,
+                    login_writer::Command::Sweep(regional,None)).await?;
+                let mut changed = 0u8;
+                for id in crate::call_store::sweep_candidates(pool).await? {
+                    let outcome = login_writer::commit_command(pool,d,who,token,
+                        login_writer::Command::Sweep(regional,Some(id))).await?;
+                    changed += outcome[0];
+                }
+                vec![1,regional as u8,53,changed]
             }
             Query::CallDelivery(regional, attempts) => {
                 use privchat_protocol::rpc::call::CallPushPlatform;
@@ -827,7 +858,7 @@ impl SessionHandler for Handler {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
             let budget = if packet.payload().len() <= 80 &&
-                matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8)))) {
+                matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_)))) {
                 std::time::Duration::from_secs(4)
             } else {
                 std::time::Duration::from_millis(400)

@@ -805,3 +805,34 @@ GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_servi
 GRANT UPDATE(revision) ON privchat_service_directory TO channel_writer;
 GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
 """
+
+# Expiry can update existing calls and queue effects, but cannot create a
+# call, register devices, read provider tokens or dispatch an effect.
+CALL_SWEEP_GRANTS = """
+GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO call_sweeper;
+GRANT UPDATE(revision) ON privchat_service_directory TO call_sweeper;
+GRANT UPDATE(ready) ON privchat_service_slots TO call_sweeper;
+GRANT SELECT(call_id,document,state,updated_at),UPDATE(document,state,updated_at) ON privchat_calls TO call_sweeper;
+GRANT INSERT ON privchat_call_effects TO call_sweeper;
+GRANT USAGE ON SEQUENCE privchat_call_effects_id_seq,privchat_call_push_outbox_id_seq TO call_sweeper;
+GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id),UPDATE(updated_at) ON privchat_channels TO call_sweeper;
+GRANT SELECT(group_id,user_id,role,mute_until,permissions,left_at),UPDATE(updated_at) ON privchat_group_members TO call_sweeper;
+GRANT SELECT(group_id,status,all_muted,allow_member_post),UPDATE(updated_at) ON privchat_groups TO call_sweeper;
+GRANT SELECT(user_id,device_id,session_version,session_state) ON privchat_devices TO call_sweeper;
+GRANT SELECT(user_id,device_id,session_version) ON privchat_call_push_devices TO call_sweeper;
+GRANT SELECT(call_id,user_id,device_id,kind,status,call_version),
+      INSERT(call_id,user_id,device_id,kind,call_version,expires_at),
+      UPDATE(status,last_error,call_version) ON privchat_call_push_outbox TO call_sweeper;
+GRANT SELECT(call_id,expires_at),DELETE ON privchat_call_peer_events,privchat_call_peer_commands TO call_sweeper;
+GRANT SELECT(call_id,bucket),DELETE ON privchat_call_peer_rates TO call_sweeper;
+"""
+
+
+def verify_call_sweep(log):
+    # A candidate lookup happens only after the peer cleanup transaction
+    # commits with the current Msg lease and writer lock.
+    roles = re.findall(
+        rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT call_id FROM privchat_calls "
+        rb"WHERE state <> 'ended' ORDER BY updated_at,call_id LIMIT 100[ \t]*$", log.read_bytes())
+    if not roles or set(roles) != {b"logic-sweep"}:
+        raise ValueError("missing or unexpected call sweep role")

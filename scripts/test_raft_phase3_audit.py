@@ -46,6 +46,7 @@ class FileEvidence(unittest.TestCase):
             "PASS signed HTTPS File downloads and byte ranges on three objects",
             "PASS whole upload preflight miss and hit",
             "PASS SDK chunked upload resume metadata and dedup through Msg",
+            "PASS standalone Logic call sweep with dedicated role",
             "PASS Logic executed four SDK existence checks",
             "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
@@ -58,7 +59,8 @@ class FileEvidence(unittest.TestCase):
         for count in ("0", "-2", "01", "12.0", "12 extra", ""):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
-        for index in (8, -3):
+        self.assertTrue(checked["remote_call_sweep"])
+        for index in (8, -3, -5):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])

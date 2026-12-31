@@ -57,9 +57,16 @@ pub(super) async fn exercise(
         }
         Err(e) => return Err(e.into()),
     };
+    let sweeper = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
+        std::env::var("PRIVCHAT_TEST_CALL_SWEEP_URL")?
+    } else {
+        db.to_owned()
+    };
     let service = ModerationService::connect(db)
         .await?
         .with_channels(&writer)
+        .await?
+        .with_call_sweep(&sweeper)
         .await?
         .with_call_provider(Arc::new(provider))?;
     let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -152,6 +159,38 @@ pub(super) async fn exercise(
             .fetch_one(pool)
             .await?;
     assert_eq!(row, ("sent".into(), 1));
+    assert!(link.call_sweep(true).await.is_err());
+    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','1') WHERE call_id=$1")
+        .bind(channel).execute(pool).await?;
+    let mut answering = pool.begin().await?;
+    sqlx::query("SELECT call_id FROM privchat_calls WHERE call_id=$1 FOR UPDATE")
+        .bind(channel)
+        .execute(&mut *answering)
+        .await?;
+    assert_eq!(link.call_sweep(false).await?, 0);
+    answering.rollback().await?;
+    assert_eq!(link.call_sweep(false).await?, 1);
+    assert_eq!(link.call_sweep(false).await?, 0);
+    let ended: (String, i64, i64) = sqlx::query_as(
+        "SELECT state,(document->'call'->>'version')::bigint,
+            (SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history')
+            FROM privchat_calls WHERE call_id=$1",
+    )
+    .bind(channel)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(ended, ("ended".into(), 2, 1));
+    let cancel: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM privchat_call_push_outbox WHERE call_id=$1 AND kind='cancel'",
+    )
+    .bind(channel)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(cancel, 1);
+    sqlx::query("DELETE FROM privchat_call_effects WHERE call_id=$1")
+        .bind(channel)
+        .execute(pool)
+        .await?;
     assert!(remote(&link, binding(None), false).await? == Status::Removed);
     sqlx::query("DELETE FROM privchat_call_push_outbox WHERE call_id=$1")
         .bind(channel)
