@@ -2707,3 +2707,9 @@ submit durations and the separate P99 limit cannot establish this deadline.
 按 SERVICE_REGISTRATION_SPEC.md（privchat-docs 3b50f65），Gate、Msg、File 的目录代理在续租或发现明确返回 Busy 后，保留首次请求和 traceId，在同一连接退避 50–149 毫秒后最多重试一次。两次合计仍受 5 秒限制，首次发出时刻用于计算剩余租期。拒绝、传输故障及超时不触发此重试。原有跨种子切换、拒绝撤销和业务写入规则保留。一次 Busy 以前就会导致切换种子，这是可能引起写者变化的路径，尚无证据证明它导致了上述两次失败。
 
 本机 privchat-internal 启用 directory-link 后 46 项通过。使用可控应答注入一次繁忙、持续繁忙、拒绝、传输错误、剩余预算不足和重试卡住。102 项验收脚本测试通过。故障日志按节点提取有限类别，忽略含多余字段或未结束的行。以上均未代替真实四服务重跑。
+
+### 双 Logic 续租故障注入
+
+新增 renewal_busy_reuses_session_then_fails_over。真实 Msg 目录代理通过 mTLS msgtrans 连接两个 Logic 进程，主地址的透明代理只接受一次 TCP 会话。隔离 PostgreSQL 触发器在第 1、3、4 次续租更新中抛出 55P03，序列在事务回滚后保留次数。要求第 2 次由 Logic 0 提交 seq=1、ready=0，第 5 次由 Logic 1 提交 seq=2、ready=1，切换前后令牌完全相同。一次 Busy 后断开重连、过早切换或持续重试同一个 Logic 均不能通过。
+
+三个独立数据库的 Debug 测试耗时 2.97、3.76、2.95 秒。再使用 Debug 二进制运行目录验收脚本，业务权限与续租切换两项在同一个隔离数据库中通过，耗时 15.09 秒。脚本测试 112 项通过。后续 Release 验收必须同时提供两项成功记录。该注入只证明明确 Busy 的处理，不能判定此前长稳故障的根因。

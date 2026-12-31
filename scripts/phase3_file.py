@@ -54,17 +54,18 @@ def verify_download(lines, profile):
 
 
 DIRECTORY_CASE = "remote_moderation_checks_claim_role_and_lease"
+DIRECTORY_CASES = (DIRECTORY_CASE, "renewal_busy_reuses_session_then_fails_over")
 
 
 def verify_directory(lines, profile):
     headers = [line for line in lines if line.startswith("isolated ")]
     results = [line for line in lines if line.startswith("test ")]
     if (headers != [f"isolated {profile} Directory release"]
-            or len(results) != 2 or results[0] != f"test {DIRECTORY_CASE} ... ok"
+            or results[:-1] != [f"test {case} ... ok" for case in DIRECTORY_CASES]
             or not re.fullmatch(
-                r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s",
-                results[1])):
-        raise ValueError("missing or invalid Logic snapshot failover evidence")
+                r"test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s",
+                results[-1])):
+        raise ValueError("missing or invalid Logic snapshot or renewal failover evidence")
     return DIRECTORY_CASE
 
 
@@ -128,7 +129,7 @@ def main(profile, download=False, directory=False):
                     "postgres://call_sweeper@" + quote(tmp, safe="") + "/directory_test")
                 env["PRIVCHAT_TEST_CHANNEL_WRITER_URL"] = (
                     "postgres://channel_writer@" + quote(tmp, safe="") + "/directory_test")
-                cmd = [release / "examples/directory", "--exact", DIRECTORY_CASE]
+                cmd = [release / "examples/directory", "--exact", *DIRECTORY_CASES]
             else:
                 cmd = [release / "examples/file_listener_test", "file_listener::"]
             cmd.extend(["--ignored", "--test-threads=1", "--color=never"])

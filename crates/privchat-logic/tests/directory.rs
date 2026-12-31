@@ -268,10 +268,21 @@ async fn mtls_principals_register_and_discover_over_msgtrans() -> Result<()> {
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
+#[path = "directory/control_busy.rs"]
+mod control_busy;
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[tokio::test]
+#[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and two Logic processes"]
+async fn renewal_busy_reuses_session_then_fails_over() -> Result<()> {
+    Box::pin(exercise_agents(false, true)).await
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and real lease expiry"]
 async fn failover_and_expiry() -> Result<()> {
-    Box::pin(exercise_agents(false)).await
+    Box::pin(exercise_agents(false, false)).await
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
@@ -285,14 +296,14 @@ fn remote_moderation_checks_claim_role_and_lease() -> Result<()> {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(Box::pin(exercise_agents(true)))
+                .block_on(Box::pin(exercise_agents(true, false)))
         })?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
-async fn exercise_agents(moderation: bool) -> Result<()> {
+async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
     use privchat_internal::directory_agent::{Agent, Settings};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use serde_json::json;
@@ -362,6 +373,12 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         "api_key_env":"PC_FIXTURE_RTC_KEY", "api_secret_env":"PC_FIXTURE_RTC_SECRET"
     }))?)?;
     let launch = |i: usize| -> Result<Server> {
+        let mut directory_db = db.clone();
+        if inject_busy {
+            let mut endpoint = url::Url::parse(&db)?;
+            endpoint.query_pairs_mut().append_pair("application_name", &format!("logic-{i}"));
+            directory_db = endpoint.to_string();
+        }
         let cfg = json!({"projection_bind":(moderation && i==0).then_some(addr),"cluster":cluster,"bind":seeds[i],"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":peers,"max_inflight":32});
         let file = path(&format!("logic{i}.json"));
         fs::write(&file, serde_json::to_vec(&cfg)?)?;
@@ -371,7 +388,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .map(|dir| std::path::PathBuf::from(dir).join("privchat-logic"))
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
-                .env("DATABASE_URL", &db)
+                .env("DATABASE_URL", &directory_db)
                 .env_remove("PRIVCHAT_CALL_EFFECT_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_EFFECT_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_RTC_DATABASE_URL")
@@ -420,6 +437,12 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
     assert!(view.targets().is_empty());
     let first = launch(0)?;
     wait(|| view.live()).await?;
+    if inject_busy {
+        let _second = launch(1)?;
+        Box::pin(control_busy::exercise(&pool, settings("msg"))).await?;
+        gate.shutdown().await;
+        return Ok(());
+    }
     if moderation {
         use privchat_internal::{directory_link::moderation::Remote, moderation::Moderation};
         let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;

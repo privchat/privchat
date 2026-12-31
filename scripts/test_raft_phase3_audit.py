@@ -10,17 +10,20 @@ import raft_phase3_audit as audit
 
 class FileEvidence(unittest.TestCase):
     def test_directory_requires_exact_frozen_case_and_success(self):
-        from phase3_file import DIRECTORY_CASE, verify_directory
+        from phase3_file import DIRECTORY_CASE, DIRECTORY_CASES, verify_directory
         profile = "phase3-20261230123456"
         header = f"isolated {profile} Directory release"
         case = f"test {DIRECTORY_CASE} ... ok"
-        summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 7.82s"
-        self.assertEqual(verify_directory([header, case, summary], profile), DIRECTORY_CASE)
-        for rows in ([case, summary], [header, case], [header, case, case, summary],
-                     [header, case.replace("ok", "ignored"), summary],
-                     [header, "test unrelated ... ok", summary],
-                     [header, case, summary.replace("1 passed", "0 passed")],
-                     [header + " stale", case, summary]):
+        renewal = f"test {DIRECTORY_CASES[1]} ... ok"
+        summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 7.82s"
+        self.assertEqual(verify_directory([header, case, renewal, summary], profile), DIRECTORY_CASE)
+        for rows in ([case, renewal, summary], [header, case, renewal], [header, case, case, summary],
+                     [header, case, summary], [header, renewal, summary], [header],
+                     [header, case.replace("ok", "ignored"), renewal, summary],
+                     [header, case, renewal.replace("ok", "ignored"), summary],
+                     [header, "test unrelated ... ok", renewal, summary],
+                     [header, case, renewal, summary.replace("2 passed", "1 passed")],
+                     [header + " stale", case, renewal, summary]):
             with self.assertRaises(ValueError):
                 verify_directory(rows, profile)
 
