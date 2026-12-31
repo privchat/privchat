@@ -3372,3 +3372,22 @@ Logic and PostgreSQL, recovered in 14.812 seconds and matched through
 [52, 17]. The split single-Msg fixture passed ten SDK phases and checked
 12 populated channels. These short runs used local development binaries
 and do not qualify the release soak.
+
+## Batch SQL audit v5
+
+The short and sustained group fixtures now compare the channel's commit
+and message ranges in one PostgreSQL snapshot, then check the matching
+dispatch event. The outbox stores Group as database type 1 while the
+commit uses wire type 2. The original join could accept a message in the
+wrong channel or hide an extra message at a committed PTS.
+
+A private PostgreSQL test held back 44 of 100 rows, committed them at
+the barrier, then injected 11 inconsistent states. Both modes rejected
+each state and ignored an unrelated channel with overlapping IDs.
+The Python suite passed 120 tests. With local release binaries from
+`8ad6aa2`, an initial direct run verified 200 messages but failed latency
+at P99 1114.721 ms. The largest observed SDK head queue wait was
+848.529 ms. The pinned routed and direct smoke scripts subsequently
+verified 200 messages and 1,600 receiver rows each, with P99 259.851
+and 263.292 ms respectively. These smoke results do not certify the
+latest server code or explain the earlier latency failure.

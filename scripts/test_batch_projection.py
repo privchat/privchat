@@ -25,13 +25,16 @@ def main():
 
         psql = ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "postgres"]
         run(*psql, "-c", """
-            CREATE TABLE privchat_commit_log(id bigint, channel_id bigint, server_msg_id bigint, pts bigint);
-            CREATE TABLE privchat_messages(message_id bigint, pts bigint);
-            CREATE TABLE privchat_message_dispatch_outbox(event_id bigint, pts bigint);
+            CREATE TABLE privchat_commit_log(id bigint, channel_id bigint, server_msg_id bigint, pts bigint,
+                sender_id bigint, channel_type smallint, server_timestamp bigint);
+            CREATE TABLE privchat_messages(message_id bigint, pts bigint, channel_id bigint,
+                sender_id bigint, created_at bigint);
+            CREATE TABLE privchat_message_dispatch_outbox(event_id bigint, pts bigint,
+                channel_id bigint, sender_id bigint, channel_type smallint, event_kind smallint);
             CREATE FUNCTION project(lo int, hi int) RETURNS void LANGUAGE SQL AS $$
-                INSERT INTO privchat_commit_log SELECT i, 42, i+9000, i+7000 FROM generate_series(lo,hi) i;
-                INSERT INTO privchat_messages SELECT i+9000, i+7000 FROM generate_series(lo,hi) i;
-                INSERT INTO privchat_message_dispatch_outbox SELECT i, i+7000 FROM generate_series(lo,hi) i;
+                INSERT INTO privchat_commit_log SELECT i, 42, i+9000, i+7000, 11, 2, 123 FROM generate_series(lo,hi) i;
+                INSERT INTO privchat_messages SELECT i+9000, i+7000, 42, 11, 123 FROM generate_series(lo,hi) i;
+                INSERT INTO privchat_message_dispatch_outbox SELECT i, i+7000, 42, 11, 1, 1 FROM generate_series(lo,hi) i;
             $$;
             SELECT project(0,55)""")
         batch = [(9000+i, 7000+i, 0) for i in range(100)]
@@ -62,16 +65,36 @@ def main():
             finally:
                 if writer.poll() is None:
                     writer.kill()
-        run(*psql, "-c", "DELETE FROM privchat_message_dispatch_outbox WHERE event_id=56")
+        cases = [
+            ("commit_type", "UPDATE privchat_commit_log SET channel_type=1 WHERE id=56"),
+            ("dispatch_mismatch", "UPDATE privchat_message_dispatch_outbox SET channel_type=2 WHERE event_id=56"),
+            ("missing_dispatch", "DELETE FROM privchat_message_dispatch_outbox WHERE event_id=56"),
+            ("dispatch_mismatch", "UPDATE privchat_message_dispatch_outbox SET channel_id=99 WHERE event_id=56"),
+            ("dispatch_mismatch", "UPDATE privchat_message_dispatch_outbox SET sender_id=99 WHERE event_id=56"),
+            ("dispatch_mismatch", "UPDATE privchat_message_dispatch_outbox SET event_kind=2 WHERE event_id=56"),
+            ("missing_message", "UPDATE privchat_messages SET channel_id=99 WHERE pts=7056"),
+            ("message_mismatch", "UPDATE privchat_messages SET created_at=456 WHERE pts=7056"),
+            ("message_mismatch", "UPDATE privchat_messages SET sender_id=99 WHERE pts=7056"),
+            ("duplicate_pts", "INSERT INTO privchat_messages VALUES (123456,7056,42,11,123)"),
+            ("missing_commit", "DELETE FROM privchat_commit_log WHERE id=56"),
+        ]
         fixture.audit = lambda _: True
-        try:
-            fixture.verify_group_batch(Path(tmp), 42, batch, True)
-        except AssertionError as error:
-            if "got=99 first_offset=56 fenced=True" not in str(error):
-                raise
-        else:
-            raise RuntimeError("missing dispatch row went undetected")
-        print("PASS 56 visible rows before commit, 100 after commit, missing dispatch rejected")
+        for reason, mutation in cases:
+            run(*psql, "-c", mutation)
+            for soak in (True, False):
+                try:
+                    fixture.verify_group_batch(Path(tmp), 42, batch, soak)
+                except AssertionError as error:
+                    if f"first_offset=56 fenced={soak} reason={reason}" not in str(error):
+                        raise
+                else:
+                    raise RuntimeError(f"{reason} went undetected")
+            run(*psql, "-c", """TRUNCATE privchat_commit_log, privchat_messages,
+                privchat_message_dispatch_outbox; SELECT project(0,99)""")
+        run(*psql, "-c", "INSERT INTO privchat_messages VALUES (9056,7056,99,11,123)")
+        fixture.verify_group_batch(Path(tmp), 42, batch, True)
+        print("PASS 56 visible rows before commit, 100 after commit,",
+              len(cases), "corruption cases rejected in both modes, unrelated channel ignored")
 
 
 if __name__ == "__main__":

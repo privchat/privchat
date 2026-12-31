@@ -198,7 +198,12 @@ def status(path):
                                    for i, row in enumerate(rows, 1)):
         return "INVALID batch sequence", 1
     timings = []
-    if raft and ("raft_batch_audit v3" in lines or "raft_batch_audit v4" in lines):
+    if raft and "raft_batch_audit v5" in lines:
+        for i, row in enumerate(rows, 1):
+            checked = row.get("sql_verified_rows")
+            if type(checked) is not int or checked != 100:
+                return f"INVALID SQL evidence batch {i}", 1
+    if raft and any(f"raft_batch_audit v{version}" in lines for version in (3, 4, 5)):
         for i, row in enumerate(rows, 1):
             try:
                 timings.extend(batch_latencies(row))
@@ -231,10 +236,10 @@ def status(path):
                     f"segments {latest['raft_segments']}")
         headers = [line for line in lines if line.startswith("raft_batch_audit")]
         if headers or any("raft_audit" in row for row in rows):
-            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"], ["raft_batch_audit v3"], ["raft_batch_audit v4"]):
+            if headers not in (["raft_batch_audit v1"], ["raft_batch_audit v2"], ["raft_batch_audit v3"], ["raft_batch_audit v4"], ["raft_batch_audit v5"]):
                 return "INVALID Raft audit header", 1
             audit, code = batch_evidence(rows, native=headers != ["raft_batch_audit v1"],
-                                         lanes=headers == ["raft_batch_audit v4"])
+                                         lanes=headers in (["raft_batch_audit v4"], ["raft_batch_audit v5"]))
             if code:
                 return audit, code
             summary += ", "+audit

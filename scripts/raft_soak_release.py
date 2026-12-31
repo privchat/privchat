@@ -52,7 +52,7 @@ def verify(path, profile, groups, seconds, elapsed):
     lines = path.read_text().splitlines()
     for prefix, expected in (("isolated ", f"isolated {profile} release"),
                              ("soak_seconds ", f"soak_seconds {seconds} raft 1"),
-                             ("raft_batch_audit", "raft_batch_audit v4")):
+                             ("raft_batch_audit", "raft_batch_audit v5")):
         if [line for line in lines if line.startswith(prefix)] != [expected]:
             raise ValueError("unexpected " + prefix)
     message, code = status(path)

@@ -25,9 +25,9 @@ class ReleaseTest(unittest.TestCase):
             prefix + field: 0 for prefix in ("proposal_", "proposal_regular_", "proposal_delivery_")
             for field in PROPOSAL_FIELDS})
         audit = dict(target=[1], applied={v: [1] for v in "123"}, elapsed_ms=1, persisted=[1])
-        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v4"]
+        self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v5"]
         for i in (1, 2):
-            self.lines.append(json.dumps(dict(worker=0, round=i, ts=i*60, driver_elapsed_ms=(i-1)*60000+2000, rss_kib=[1],
+            self.lines.append(json.dumps(dict(worker=0, round=i, sql_verified_rows=100, ts=i*60, driver_elapsed_ms=(i-1)*60000+2000, rss_kib=[1],
                                               latency_us=[1000]*50 + [2000]*45 + [3000]*5,
                                               p99_ms=3, raft_journal_bytes=12, raft_segments=0,
                                               projection_sample=sample, raft_audit=audit)))
@@ -39,6 +39,17 @@ class ReleaseTest(unittest.TestCase):
     def run_check(self, profile="build", groups=1, seconds=60, elapsed=65):
         self.path.write_text("\n".join(self.lines))
         return verify(self.path, profile, groups, seconds, elapsed)
+
+    def test_release_requires_exact_sql_batch_evidence(self):
+        row = json.loads(self.lines[3])
+        for value in (None, 99, 101, 100.0, "100"):
+            row["sql_verified_rows"] = value
+            self.lines[3] = json.dumps(row)
+            with self.assertRaisesRegex(ValueError, "INVALID SQL evidence batch 1"):
+                self.run_check()
+        self.lines[2] = "raft_batch_audit v4"
+        with self.assertRaisesRegex(ValueError, "unexpected raft_batch_audit"):
+            self.run_check()
 
     def test_live_status_checks_ha_before_reporting_pass(self):
         from raft_soak_release import verify_services

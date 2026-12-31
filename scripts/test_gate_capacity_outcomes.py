@@ -34,7 +34,7 @@ class BatchProjection(unittest.TestCase):
     def read(self, cmd, **kwargs):
         self.events.append("sql")
         self.assertIn("BETWEEN 7000 AND 7099", cmd[-1])
-        self.assertIn("JOIN privchat_messages", cmd[-1])
+        self.assertIn("FULL JOIN messages", cmd[-1])
         self.assertIn("JOIN privchat_message_dispatch_outbox", cmd[-1])
         return "\n".join(self.visible)
 
@@ -72,6 +72,20 @@ class BatchProjection(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "first_offset=56 fenced=True"):
                 self.check(soak)
         self.assertEqual(self.fixture.audit.call_count, 2)
+
+    def test_duplicate_ack_id_rejected_before_barrier(self):
+        self.rows[1] = (9000, 7001, 50)
+        with self.assertRaisesRegex(AssertionError, "duplicate acknowledged"):
+            self.check(True)
+        self.assertFalse(self.events)
+
+    def test_unknown_sql_values_are_not_logged(self):
+        self.visible = self.expected[:-1] + ["private|7099"]
+        with self.assertRaises(AssertionError) as failure:
+            self.check(False)
+        self.assertIn("reason=unexpected_row", str(failure.exception))
+        self.assertNotIn("private", str(failure.exception))
+        self.assertEqual(self.events, ["sql"])
 
     def test_audit_timeout_stops_before_sql(self):
         self.fixture.audit = Mock(side_effect=TimeoutError)

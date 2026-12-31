@@ -430,7 +430,7 @@ class Capacity:
         if kind=="soak": report_line("soak_seconds", seconds, "raft", int(self.raft), flush=True)
         if kind=="soak" and self.raft:
             assert self.audit is not None
-            report_line("raft_batch_audit v4",flush=True)
+            report_line("raft_batch_audit v5",flush=True)
         report_line(kind, "listeners",len(self.targets),"initial_rss_KiB",self.rss(),flush=True)
         try:
             with concurrent.futures.ThreadPoolExecutor(32) as pool:
@@ -501,11 +501,34 @@ class Capacity:
         """SDK reads may include the applied WAL suffix before SQL can see it."""
         first, last = rows[0][1], rows[-1][1]
         expected = [f"{mid}|{pts}" for mid, pts, *_ in rows]
-        query = f"""SELECT c.server_msg_id,c.pts FROM privchat_commit_log c
-            JOIN privchat_messages m ON m.message_id=c.server_msg_id AND m.pts=c.pts
-            JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id AND o.pts=c.pts
-            WHERE c.channel_id={int(channel)} AND c.pts BETWEEN {int(first)} AND {int(last)}
-            ORDER BY c.pts"""
+        if len(set(mid for mid, *_ in rows)) != len(rows):
+            raise AssertionError("duplicate acknowledged message ID in batch")
+        # Both indexed ranges must agree in one snapshot. A join on message
+        # ID alone can hide another row at the same PTS or borrow a message
+        # from another channel. The outbox has a unique FK to the commit.
+        # Group batches use wire Group=2 in the commit and DB Group=1
+        # in the outbox. Event kind 1 is a new message.
+        bounds = f"channel_id={int(channel)} AND pts BETWEEN {int(first)} AND {int(last)}"
+        query = f"""WITH commits AS (
+                SELECT id,server_msg_id,pts,sender_id,channel_id,channel_type,server_timestamp
+                FROM privchat_commit_log WHERE {bounds}
+            ), messages AS (
+                SELECT message_id,pts,sender_id,created_at FROM privchat_messages WHERE {bounds}
+            )
+            SELECT CASE
+                WHEN count(*) OVER (PARTITION BY coalesce(c.pts,m.pts)) > 1 THEN 'duplicate_pts'
+                WHEN c.id IS NULL THEN 'missing_commit'
+                WHEN m.message_id IS NULL THEN 'missing_message'
+                WHEN (m.message_id,m.sender_id,m.created_at) IS DISTINCT FROM
+                     (c.server_msg_id,c.sender_id,c.server_timestamp) THEN 'message_mismatch'
+                WHEN c.channel_type IS DISTINCT FROM 2 THEN 'commit_type'
+                WHEN o.event_id IS NULL THEN 'missing_dispatch'
+                WHEN (o.pts,o.channel_id,o.channel_type,o.sender_id,o.event_kind) IS DISTINCT FROM
+                     (c.pts,c.channel_id,1,c.sender_id,1) THEN 'dispatch_mismatch'
+                ELSE c.server_msg_id::text END, coalesce(c.pts,m.pts)
+            FROM commits c FULL JOIN messages m ON m.pts=c.pts
+            LEFT JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id
+            ORDER BY coalesce(c.pts,m.pts)"""
 
         def read():
             return subprocess.check_output(
@@ -524,8 +547,14 @@ class Capacity:
         if got != expected:
             mismatch = next((i for i, (a, b) in enumerate(zip(got, expected)) if a != b),
                             min(len(got), len(expected)))
+            reason = "short_prefix" if mismatch == len(got) else "unexpected_row"
+            if mismatch < len(got):
+                tag = got[mismatch].partition("|")[0]
+                if tag in {"duplicate_pts", "missing_commit", "missing_message",
+                           "message_mismatch", "commit_type", "missing_dispatch", "dispatch_mismatch"}:
+                    reason = tag
             raise AssertionError(f"SQL batch mismatch expected={len(expected)} got={len(got)} "
-                                 f"first_offset={mismatch} fenced={audit is not None}")
+                                 f"first_offset={mismatch} fenced={audit is not None} reason={reason}")
         return audit
 
     def groups(self, seconds, worker, group_rounds):
@@ -604,6 +633,7 @@ class Capacity:
                         # quantiles in short, sustained and day-long runs.
                         extra["latency_us"] = sorted(row[2] for row in rows)
                         if seconds:
+                            extra["sql_verified_rows"] = len(rows)
                             extra["raft_audit"],extra["projection_sample"]=audit
                             group_count = len(extra["raft_audit"]["target"])
                             check_native_wal(extra["projection_sample"], group_count)
