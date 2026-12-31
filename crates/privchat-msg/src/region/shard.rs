@@ -133,35 +133,19 @@ impl Node {
             }
             return Ok(());
         }
-        if m.get_msg_type() != MessageType::MsgPropose || m.entries.len() > 32 {
+        if m.get_msg_type() != MessageType::MsgPropose {
             return Ok(());
         }
-        let mut latest = self.forward.last;
-        for e in &m.entries {
-            let (Some(t), inner) = Ticket::unpack(&e.context)? else {
-                return Ok(());
-            };
-            if t.owner != owner
-                || t.term != self.raw.raft.term
-                || latest.is_some_and(|v| t <= v)
-                || e.get_entry_type() != EntryType::EntryNormal
-                || e.index != 0
-                || e.term != 0
-            {
-                return Ok(());
-            }
-            if e.data.is_empty() {
-                let plan: routes::Plan = serde_json::from_slice(
-                    inner
-                        .strip_prefix(routes::MOVE)
-                        .context("invalid handoff")?,
-                )?;
-                plan.validate_source(&self.config)?;
-            } else {
-                routes::epoch(inner)?;
-                serde_json::from_slice::<regional::Image>(&e.data)?.validate()?;
-            }
-            latest = Some(t);
+        let latest = privchat_msg::log_context::forwarded_batch(
+            &self.config,
+            owner,
+            self.raw.raft.term,
+            self.forward.last,
+            &m.entries,
+            |bytes| serde_json::from_slice::<regional::Image>(bytes)?.validate(),
+        )?;
+        if latest.is_none() {
+            return Ok(());
         }
         let from = m.from;
         let path = self.config.path();

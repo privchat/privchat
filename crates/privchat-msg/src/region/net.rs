@@ -54,6 +54,35 @@ impl Limits {
         })
     }
 
+    /// Reserve both byte and queue capacity before allocating a frame.
+    pub fn enqueue(
+        &self,
+        group: usize,
+        outbound: &BTreeMap<u64, Links>,
+        m: &Message,
+    ) -> Result<bool> {
+        let encoded = crate::wire::len(m);
+        let class = classify(m, || encoded);
+        let grouped = self.groups.len() > 1;
+        let len = encoded + usize::from(grouped);
+        ensure!(len <= crate::FRAME_LIMIT, "oversized raft transfer");
+        let links = outbound.get(&m.to).context("invalid voter route")?;
+        let Some(permit) = self.reserve(group, m.to, class, len) else {
+            return Ok(false);
+        };
+        let Ok(slot) = links[class].try_reserve() else {
+            return Ok(false);
+        };
+        let mut data = Vec::with_capacity(len);
+        if grouped {
+            data.push(group as u8);
+        }
+        crate::wire::encode(m, &mut data)?;
+        debug_assert_eq!(len, data.len());
+        slot.send((Bytes::from(data), permit));
+        Ok(true)
+    }
+
     pub fn refused(&self, group: usize) -> u64 {
         self.refusals[group].load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -94,11 +123,15 @@ impl Limits {
 }
 
 pub fn lane(m: &Message) -> usize {
+    classify(m, || super::wire::len(m))
+}
+
+fn classify(m: &Message, encoded_len: impl FnOnce() -> usize) -> usize {
     match m.get_msg_type() {
         MsgSnapshot => SNAPSHOT,
         MsgAppend => LOG,
         MsgPropose if !m.entries.is_empty() => LOG,
-        _ if super::wire::len(m) > 64 * 1024 => LOG,
+        _ if encoded_len() > 64 * 1024 => LOG,
         _ => CONTROL,
     }
 }
@@ -745,6 +778,31 @@ async fn retire(client: TransportClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_lane_skips_encoding_and_releases_capacity() -> Result<()> {
+        let limits = Limits::new(2, Some([2].into_iter()));
+        let (tx, mut rx) = mpsc::channel(1);
+        let links = BTreeMap::from([(2, std::array::from_fn(|_| tx.clone()))]);
+        let mut m = Message { to: 2, ..Default::default() };
+        m.set_msg_type(MsgHeartbeat);
+        let initial = limits.total[CONTROL].available_permits();
+        assert!(limits.enqueue(1, &links, &m)?);
+        let occupied = limits.total[CONTROL].available_permits();
+        assert!(occupied < initial);
+        // A malformed frame would fail encoding if the full queue weren't checked first.
+        m.entries.push(raft::prelude::Entry { entry_type: -1, ..Default::default() });
+        assert!(!limits.enqueue(1, &links, &m)?);
+        assert_eq!(limits.total[CONTROL].available_permits(), occupied);
+        let (frame, permit) = rx.try_recv()?;
+        assert_eq!(frame[0], 1);
+        assert_eq!(crate::wire::decode(&frame[1..])?.to, 2);
+        drop(permit);
+        assert!(limits.enqueue(1, &links, &m).is_err());
+        assert_eq!(limits.total[CONTROL].available_permits(), initial);
+        assert_eq!(tx.capacity(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn refused_voter_recovers_without_replaying_failed_frames() -> Result<()> {

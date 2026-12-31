@@ -19,7 +19,9 @@ use privchat_msg::{config, log_context, projector, archive::validate_snapshot};
 use privchat_msg::storage;
 #[cfg(test)]
 use privchat_msg::local_file;
-use privchat_msg::{net, plan_file, wire, FRAME_LIMIT};
+use privchat_msg::{net, plan_file, FRAME_LIMIT};
+#[cfg(test)]
+use privchat_msg::wire;
 use privchat_msg::config::{channel_partition, Config};
 #[cfg(test)]
 use privchat_msg::config::Peer;
@@ -34,6 +36,7 @@ mod routes;
 mod shard;
 
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(test)]
 use bytes::Bytes;
 use disk::Disk;
 use privchat::{
@@ -1365,23 +1368,7 @@ impl Node {
     // A failed try_send proves the message was never handed to the
     // transport. A subsequent connection failure cannot prove this.
     fn enqueue(&self, m: &Message) -> Result<bool> {
-        let class = net::lane(m);
-        let len = wire::len(m) + usize::from(self.config.groups > 1);
-        ensure!(len <= FRAME_LIMIT, "oversized raft transfer");
-        let links = self.outbound.get(&m.to).context("invalid voter route")?;
-        let Some(permit) = self
-            .send_budget
-            .reserve(self.config.group, m.to, class, len)
-        else {
-            return Ok(false);
-        };
-        let mut data = Vec::with_capacity(len);
-        if self.config.groups > 1 {
-            data.push(self.config.group as u8);
-        }
-        wire::encode(m, &mut data)?;
-        debug_assert_eq!(len, data.len());
-        Ok(links[class].try_send((Bytes::from(data), permit)).is_ok())
+        self.send_budget.enqueue(self.config.group, &self.outbound, m)
     }
 
     // A successful socket write is not proof of installation. Only Raft

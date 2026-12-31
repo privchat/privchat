@@ -4,7 +4,9 @@ use super::*;
 use privchat_internal::ports::RouteDirectory;
 use privchat_internal::ports::RouteWrite;
 pub(super) use privchat_msg::log_context::MOVE;
-pub(super) use privchat_msg::log_context::{epoch, DATA};
+#[cfg(test)]
+use privchat_msg::log_context::epoch;
+pub(super) use privchat_msg::log_context::DATA;
 pub(super) use privchat_msg::routing::Plan;
 pub(super) use privchat_msg::series::{series_outcome, Routes};
 use privchat_msg::series::{route_guard, Route, ROUTE_WAIT};

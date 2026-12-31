@@ -76,3 +76,101 @@ pub fn epoch(ctx: &[u8]) -> Result<i64> {
     ensure!(n >= 0, "invalid epoch");
     Ok(n)
 }
+
+/// Check the entire forwarding envelope before decoding any business image.
+/// The caller consumes the returned ticket only on admission or explicit refusal.
+pub fn forwarded_batch(
+    config: &crate::config::Config,
+    owner: Binding,
+    term: u64,
+    mut latest: Option<Ticket>,
+    entries: &[Entry],
+    mut validate: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Option<Ticket>> {
+    if entries.is_empty() || entries.len() > 32 {
+        return Ok(None);
+    }
+    for e in entries {
+        let (Some(t), inner) = Ticket::unpack(&e.context)? else {
+            return Ok(None);
+        };
+        if t.owner != owner
+            || t.term != term
+            || latest.is_some_and(|v| t <= v)
+            || e.get_entry_type() != raft::prelude::EntryType::EntryNormal
+            || e.index != 0
+            || e.term != 0
+        {
+            return Ok(None);
+        }
+        if e.data.is_empty() {
+            let plan: crate::routing::Plan =
+                serde_json::from_slice(inner.strip_prefix(MOVE).context("invalid handoff")?)?;
+            plan.validate_source(config)?;
+        } else {
+            epoch(inner)?;
+        }
+        latest = Some(t);
+    }
+    for e in entries {
+        if !e.data.is_empty() {
+            validate(&e.data)?;
+        }
+    }
+    Ok(latest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn proposal(nonce: u64) -> Entry {
+        Entry {
+            context: Ticket {
+                owner: (4, 1),
+                term: 6,
+                nonce,
+            }
+            .pack(&[]),
+            data: vec![7],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reject_stale_tail_before_business_decode() -> Result<()> {
+        let mut config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "cluster":"test", "node_id":2, "region":"local", "dir":".", "peers":[], "groups":2
+        }))?;
+        config.group = 1;
+        let mut entries: Vec<_> = (1..=32).map(proposal).collect();
+        let check = |rows: &[Entry]| {
+            forwarded_batch(&config, (4, 1), 6, None, rows, |_| {
+                panic!("premature decode")
+            })
+        };
+        entries.push(proposal(33));
+        assert_eq!(check(&entries)?, None);
+        entries.pop();
+        entries[31] = proposal(31);
+        assert_eq!(check(&entries)?, None);
+        entries[31] = proposal(32);
+        entries[31].context.truncate(TICKET_SIZE - 1);
+        assert!(check(&entries).is_err());
+        entries[31] = proposal(32);
+        let mut count = 0;
+        let last = forwarded_batch(&config, (4, 1), 6, None, &entries, |_| {
+            count += 1;
+            Ok(())
+        })?;
+        assert_eq!(count, 32);
+        assert_eq!(last.unwrap().nonce, 32);
+        assert!(forwarded_batch(&config, (4, 1), 6, last, &entries, |_| panic!())?.is_none());
+        assert!(
+            forwarded_batch(&config, (4, 1), 6, None, &entries, |_| anyhow::bail!(
+                "invalid image"
+            ))
+            .is_err()
+        );
+        Ok(())
+    }
+}
