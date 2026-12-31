@@ -862,6 +862,8 @@ with ExitStack() as stack:
                             for old in dead: launch(old)
                             args.leader = i
                             if args.remote_projection:
+                                from gate_msg_acceptance import verify_remote_startup
+                                verify_remote_startup(tmp/f"raft-{i}.log", i)
                                 projection_audit.elected(i)
                             print("Raft leader",i,flush=True)
                             return v

@@ -423,6 +423,23 @@ class RoutedHandoff(unittest.TestCase):
                         register(gate, "b", 2, 1-gate)
             self.assertEqual(withdraw_follower(root, sql, ["a","b","c"], 1, lambda: True), 1)
 
+    def test_remote_startup_requires_one_complete_current_term(self):
+        from gate_msg_acceptance import verify_remote_startup
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"raft-2.log"
+            leader = "regional leader node=2 terms=[3, 3]\n"
+            rows = [f"coordinator startup {stage}\n" for stage in
+                    ("writer_acquired", "runtime_ready", "writer_marked", "projectors_started",
+                     "prefix_ready", "routes_ready")]
+            good = leader + "".join(rows)
+            path.write_text(good)
+            verify_remote_startup(path, 2)
+            for bad in (good + leader, good + rows[-1], leader + "".join(reversed(rows)),
+                        good.replace(rows[2], ""), good.replace("node=2", "node=1")):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    verify_remote_startup(path, 2)
+
     def test_timeout_reports_positions_without_raw_logs(self):
         from gate_msg_acceptance import coordinator_progress
         with tempfile.TemporaryDirectory() as tmp:

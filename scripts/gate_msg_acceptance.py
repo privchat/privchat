@@ -135,6 +135,20 @@ def failure_tail(path):
         return b""
 
 
+STARTUP_STAGES = ("writer_acquired", "runtime_ready", "writer_marked", "projectors_started",
+                  "prefix_ready", "routes_ready")
+
+
+def verify_remote_startup(path, node):
+    data = failure_tail(path)
+    # On re-election never borrow a successful initialization from a prior term.
+    marker = f"regional leader node={node} terms=".encode()
+    _, elected, current = data.rpartition(marker)
+    sequence = re.findall(rb"(?m)^coordinator startup ([a-z_]+)$", current)
+    if not elected or sequence != [stage.encode() for stage in STARTUP_STAGES]:
+        raise ValueError("incomplete remote coordinator startup")
+
+
 def coordinator_progress(directory, voters):
     """Keep voter progress and failure stages without exposing arbitrary log text."""
     result = {}
@@ -152,6 +166,14 @@ def coordinator_progress(directory, voters):
         ):
             if marker in data:
                 markers[label] = data.count(marker)
+        for stage in STARTUP_STAGES:
+            count = data.count(f"coordinator startup {stage}\n".encode())
+            if count:
+                markers[stage] = count
+        for reason in ("held", "connect", "advisory lock", "writer drain", "database"):
+            count = data.count(f"waiting for previous PostgreSQL writer: {reason}\n".encode())
+            if count:
+                markers["wait_" + reason.replace(" ", "_")] = count
         positions = {}
         for group, term, commit, apply, persist in re.findall(
                 rb"(?m)^raft node=[0-9]+ group=([0-9]+) term=([0-9]+) committed=([0-9]+)"

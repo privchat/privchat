@@ -1974,28 +1974,23 @@ pub async fn run(
             let projection_peer = projection_peer.clone();
             let plan = c.dir.join("partition.toml");
             service = Some(tokio::spawn(async move {
-                let app = loop {
-                    match ChatServer::new(cfg.clone()).await {
-                        Ok(app) => break app.with_msg_directory(registration),
-                        Err(e) if e.to_string().contains("单实例门禁失败") => {
-                            eprintln!("waiting for previous PostgreSQL writer: {e}");
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
+                let app = ChatServer::new_coordinator(cfg).await?.with_msg_directory(registration);
+                eprintln!("coordinator startup runtime_ready");
                 let (pool, mut workers) = if let Some(remote) = &projection_peer {
                     app.mark_projection_writer(remote, terms[0]).await?;
+                    eprintln!("coordinator startup writer_marked");
                     (None, projection::start_remote(projects, remote.clone()).await?)
                 } else {
                     let (pool, workers) = projection::start(projects, app.projection_source()).await?;
                     (Some(pool), workers)
                 };
+                eprintln!("coordinator startup projectors_started");
                 let serve = async move {
                     while let Err(e) = regional::barrier().await {
                         eprintln!("waiting for durable prefix: {e}");
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
+                    eprintln!("coordinator startup prefix_ready");
                     if let Some(remote) = projection_peer {
                         let positions = directory.persisted.iter().map(|rx| *rx.borrow()).collect();
                         let routes = remote.recover(terms[0], positions).await?;
@@ -2005,6 +2000,7 @@ pub async fn run(
                         projection::repair_sequences(&pool, terms[0]).await?;
                         directory.load(&pool).await?;
                     }
+                    eprintln!("coordinator startup routes_ready");
                     tokio::select! {
                         result=app.run_msg_with_routes(bind,keys,endpoints,terms[0],ingress_keys)=>result?,
                         result=directory.monitor(plan)=>result?,

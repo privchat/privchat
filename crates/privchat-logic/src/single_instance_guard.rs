@@ -21,6 +21,8 @@ pub const SINGLE_INSTANCE_ADVISORY_LOCK_KEY: i64 = 0x5052_4956_4348_4154;
 pub enum SingleInstanceGuardError {
     #[error("another PrivChat server instance already owns the PostgreSQL advisory lock")]
     AlreadyHeld,
+    #[error("PostgreSQL writer admission timed out during {0}")]
+    Timeout(&'static str),
     #[error("single-instance advisory lock database operation failed: {0}")]
     Database(#[from] sqlx::Error),
 }
@@ -77,24 +79,64 @@ impl SingleInstanceGuard {
         Self::acquire_with_key(database_url, SINGLE_INSTANCE_ADVISORY_LOCK_KEY).await
     }
 
+    /// Keep the elected Raft task alive while PostgreSQL fails over. No
+    /// application tasks may start until this returns the owning session.
+    pub async fn wait_for_writer(database_url: &str) -> Self {
+        loop {
+            let reason = match Self::acquire(database_url).await {
+                Ok(guard) => return guard,
+                Err(SingleInstanceGuardError::AlreadyHeld) => "held",
+                Err(SingleInstanceGuardError::Timeout(stage)) => stage,
+                Err(SingleInstanceGuardError::Database(sqlx::Error::Database(ref e)))
+                    if e.code().as_deref() == Some("55P03") =>
+                {
+                    "writer drain"
+                }
+                Err(SingleInstanceGuardError::Database(_)) => "database",
+            };
+            eprintln!("waiting for previous PostgreSQL writer: {reason}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     async fn acquire_with_key(
         database_url: &str,
         lock_key: i64,
     ) -> std::result::Result<Self, SingleInstanceGuardError> {
-        let mut connection = PgConnection::connect(database_url).await?;
-        let acquired = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-            .bind(lock_key)
-            .fetch_one(&mut connection)
-            .await?;
+        // No monitor exists until admission succeeds. Use one deadline across
+        // all steps and drop this dedicated session on any failed attempt.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut connection = tokio::time::timeout_at(deadline, PgConnection::connect(database_url))
+            .await
+            .map_err(|_| SingleInstanceGuardError::Timeout("connect"))??;
+        let acquired = tokio::time::timeout_at(
+            deadline,
+            sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(lock_key)
+                .fetch_one(&mut connection),
+        )
+        .await
+        .map_err(|_| SingleInstanceGuardError::Timeout("advisory lock"))??;
         if !acquired {
             return Err(SingleInstanceGuardError::AlreadyHeld);
         }
 
         if lock_key == SINGLE_INSTANCE_ADVISORY_LOCK_KEY {
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(WRITER_DRAIN)
-                .execute(&mut connection)
-                .await?;
+            tokio::time::timeout_at(deadline, async {
+                // Also bound the server-side wait. A disconnected backend
+                // blocked on a lock can otherwise retain its session lock.
+                let mut tx = connection.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '3s'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(WRITER_DRAIN)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await
+            })
+            .await
+            .map_err(|_| SingleInstanceGuardError::Timeout("writer drain"))??;
         }
         let connection = Arc::new(Mutex::new(Some(connection)));
         let monitor_connection = Arc::clone(&connection);
@@ -141,6 +183,79 @@ impl Drop for SingleInstanceGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn silent_postgres_does_not_hang_admission() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "postgres://test@{}/test?sslmode=disable",
+            listener.local_addr().unwrap()
+        );
+        let (attempt, socket) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(8), SingleInstanceGuard::acquire(&url)),
+            tokio::time::timeout(Duration::from_secs(8), listener.accept()),
+        );
+        let _socket = socket.unwrap().unwrap();
+        assert!(matches!(
+            attempt.unwrap(),
+            Err(SingleInstanceGuardError::Timeout("connect"))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PRIVCHAT_TEST_DATABASE_URL with no active writer"]
+    async fn blocked_writer_drain_releases_session_before_retry() -> anyhow::Result<()> {
+        let url = std::env::var("PRIVCHAT_TEST_DATABASE_URL")?;
+        let mut db = PgConnection::connect(&url).await?;
+        let mut blocker = db.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+            .bind(WRITER_DRAIN)
+            .execute(&mut *blocker)
+            .await?;
+        let attempt =
+            tokio::time::timeout(Duration::from_secs(7), SingleInstanceGuard::acquire(&url))
+                .await?;
+        assert!(
+            matches!(attempt, Err(SingleInstanceGuardError::Database(sqlx::Error::Database(ref e)))
+                if e.code().as_deref() == Some("55P03"))
+        );
+        // The failed attempt must release its session even while the old
+        // transaction is still open.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                    .bind(SINGLE_INSTANCE_ADVISORY_LOCK_KEY)
+                    .fetch_one(&mut *blocker)
+                    .await?;
+                if free {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await??;
+        blocker.rollback().await?;
+        let owner = SingleInstanceGuard::acquire(&url).await?;
+        assert!(matches!(
+            SingleInstanceGuard::acquire(&url).await,
+            Err(SingleInstanceGuardError::AlreadyHeld)
+        ));
+        let waiting = SingleInstanceGuard::wait_for_writer(&url);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(owner);
+        let replacement = tokio::time::timeout(Duration::from_secs(3), waiting).await?;
+        assert!(matches!(
+            SingleInstanceGuard::acquire(&url).await,
+            Err(SingleInstanceGuardError::AlreadyHeld)
+        ));
+        drop(replacement);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn advisory_lock_is_exclusive_for_a_database_session() {

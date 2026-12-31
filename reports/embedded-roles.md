@@ -3208,3 +3208,23 @@ Three consecutive reruns with unchanged deadlines reconciled reads in
 over from node 1. All three voters agreed through [52, 17] each time.
 These local runs shared a host with capacity tests. The initial timeout
 remains unexplained and the reruns do not establish 24-hour stability.
+
+### Coordinator admission under a stalled PostgreSQL connection
+
+Development fixture phase3-20261231085615 passed 99 selected Rust tests
+and 112 Python tests. The guard tests include a silent TCP peer, a shared
+drain lock held by a previous transaction, proof of session lock release
+while that transaction remains open, and acquisition by a waiting writer.
+Each admission attempt now has a five-second budget. The three-second
+server lock timeout applies only to its drain transaction. The elected
+coordinator retries admission before starting application components.
+
+With frozen SDK clients, the monolith and the two-Gate split fixture
+each passed ten SDK phases. During PostgreSQL outage the three voters
+compacted through 37 and retained acknowledged entry 38. The old writer
+exited and the successor waited. After database recovery the SDK verified
+the original ACK and contiguous reads and writes through a common prefix
+of 42. The routed two-group failover reconciled in 18.362 seconds with
+both coordinator startup sequences verified and matching prefixes
+[52, 17]. These local tests cover specific admission stalls. They cannot
+identify the cause of the earlier listener timeout or prove 24-hour HA.

@@ -451,6 +451,18 @@ impl ChatServer {
 
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
+        Self::initialize(config, false).await
+    }
+
+    #[cfg(feature = "projection-link")]
+    pub async fn new_coordinator(config: ServerConfig) -> Result<Self, ServerError> {
+        if !crate::regional::enabled() {
+            return Err(ServerError::Internal("missing regional authority".into()));
+        }
+        Self::initialize(config, true).await
+    }
+
+    async fn initialize(config: ServerConfig, coordinator: bool) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
 
         let cluster_mode = match std::env::var("PRIVCHAT_CLUSTER_MODE")
@@ -465,7 +477,14 @@ impl ChatServer {
                 )))
             }
         };
-        let single_instance_guard = if cluster_mode {
+        let single_instance_guard = if coordinator {
+            if cluster_mode {
+                return Err(ServerError::Internal("coordinator requires a dedicated writer".into()));
+            }
+            let guard = crate::infra::SingleInstanceGuard::wait_for_writer(&config.database_url).await;
+            eprintln!("coordinator startup writer_acquired");
+            Some(guard)
+        } else if cluster_mode {
             None
         } else {
             let guard = crate::infra::SingleInstanceGuard::acquire(&config.database_url)
