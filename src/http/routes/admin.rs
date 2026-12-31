@@ -1450,12 +1450,12 @@ async fn list_devices(
     let page = params
         .get("page")
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1);
+        .unwrap_or(1).max(1);
     let page_size = params
         .get("page_size")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(20)
-        .min(100);
+        .clamp(1, 100);
     let user_id_filter = params.get("user_id").and_then(|s| s.parse::<u64>().ok());
 
     let (devices, total) = state

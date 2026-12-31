@@ -31,6 +31,7 @@ pub enum Query<'a> {
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
+    AdminDevices(&'a [u8]),
     DeviceSession(i64, Uuid),
     ConfirmSend(SendProof),
     AccountDetail(AccountDetailQuery),
@@ -184,6 +185,11 @@ impl<'a> Query<'a> {
                 b.put_u8(45);
                 b.put_i64(user);
                 b.extend_from_slice(device.as_bytes());
+            }
+            Self::AdminDevices(data) => {
+                ensure!(matches!(data.len(), 12 | 20), "invalid device admin frame");
+                b.put_u8(46);
+                b.put_slice(data);
             }
             Self::DeviceList(user) => {
                 b.put_u8(43);
@@ -427,6 +433,10 @@ impl<'a> Query<'a> {
                 "invalid approval query"
             );
             return Ok((token, Self::Approval(r.0)));
+        }
+        if kind == 46 {
+            ensure!(matches!(r.0.len(), 12 | 20), "invalid device admin frame");
+            return Ok((token, Self::AdminDevices(r.0)));
         }
         let a = r.number()?;
         if kind == 45 {
@@ -855,6 +865,12 @@ impl Remote<'_> {
     pub async fn device_session(&self, user: i64, device: Uuid) -> Result<Option<(i64, i16)>> {
         let data = self.view.moderation_call(Query::DeviceSession(user, device), self.trace).await?;
         decode_device_session(&data, user, device)
+    }
+
+    pub async fn admin_devices(&self, request: &[u8]) -> Result<Bytes> {
+        let data = self.view.moderation_call(Query::AdminDevices(request), self.trace).await?;
+        ensure!(data.len() <= 1024 * 1024 && data.starts_with(request), "device admin lookup refused");
+        Ok(data)
     }
 
     pub async fn device_list(&self, user: i64) -> Result<Bytes> {

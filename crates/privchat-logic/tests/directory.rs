@@ -2405,6 +2405,21 @@ async fn check_device_list(
     assert!(initial.iter().any(|d| d.device_id == device && d.app_id.is_empty()));
     sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'second')")
         .bind(device).bind(owner).execute(pool).await?;
+    use privchat_logic::channel::device_list::AdminQuery;
+    let detail = AdminQuery::Detail(*device.as_bytes());
+    let end = AdminQuery::Page(u32::MAX, 100);
+    let (empty, count) = pages.admin_devices(end).await?;
+    assert!(empty.is_empty() && count >= 2);
+    assert_eq!(count, local_pages.admin_devices(end).await?.1);
+    for (active, expected) in [(owner, "second"), (member, "test")] {
+        sqlx::query("UPDATE privchat_devices SET last_active_at=CASE WHEN user_id=$2 THEN 20 ELSE 10 END WHERE device_id=$1")
+            .bind(device).bind(active).execute(pool).await?;
+        for source in [pages, local_pages] {
+            let (rows, total) = source.admin_devices(detail).await?;
+            assert_eq!(total, 1);
+            assert_eq!(rows[0].device_type, expected);
+        }
+    }
     for (user, app, status, used) in [
         (member, "old", 0_i16, 10_i64),
         (member, "ios", 0, 11),

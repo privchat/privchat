@@ -24,6 +24,7 @@ use crate::auth::device_id::parse_device_id;
 use crate::auth::{KickedDevice, SessionState, SessionVerifyResult};
 use crate::error::{Result, ServerError};
 use chrono::Utc;
+use privchat_logic::channel::{device_list::{AdminDevice, AdminQuery}, entities::Reads};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
@@ -619,16 +620,7 @@ impl DeviceManagerDb {
         let unavailable = || ServerError::ServiceUnavailable("device list unavailable".into());
         let devices = {
             let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
-            let reads = privchat_logic::channel::entities::Reads {
-                pool: self.pool(),
-                remote: self.session_reader.get().map(|view| {
-                    privchat_internal::directory_link::moderation::Remote {
-                        view,
-                        trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
-                    }
-                }),
-            };
-            reads.device_list(owner).await.map_err(|_| unavailable())?
+            self.device_reads().device_list(owner).await.map_err(|_| unavailable())?
         };
 
         let items: Vec<DeviceItem> = devices
@@ -686,133 +678,58 @@ impl DeviceManagerDb {
     // 管理 API 方法
     // =====================================================
 
-    /// 获取设备列表（管理 API）
+    fn device_reads(&self) -> Reads<'_> {
+        Reads {
+            pool: self.pool(),
+            remote: self.session_reader.get().map(|view| {
+                privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
+                }
+            }),
+        }
+    }
+
+    async fn admin_devices(&self, query: AdminQuery) -> Result<(Vec<DeviceItem>, u32)> {
+        let unavailable = || ServerError::ServiceUnavailable("device admin lookup unavailable".into());
+        let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+        let (rows, total) = self.device_reads().admin_devices(query).await.map_err(|_| unavailable())?;
+        Ok((rows.into_iter().map(admin_item).collect(), total))
+    }
+
     pub async fn list_devices_admin(
         &self,
         page: u32,
         page_size: u32,
         user_id_filter: Option<u64>,
     ) -> Result<(Vec<DeviceItem>, u32)> {
-        let offset = (page - 1) * page_size;
-
-        let devices = if let Some(user_id) = user_id_filter {
-            // 查询指定用户的设备
-            self.get_user_devices(user_id).await?
-        } else {
-            // 查询所有设备（分页）
-            let device_rows = sqlx::query!(
-                r#"
-            SELECT 
-                device_id,
-                user_id,
-                device_name,
-                device_model,
-                device_type,
-                app_version,
-                session_state as "session_state: i16",
-                last_active_at,
-                last_ip as ip_address,
-                created_at
-            FROM privchat_devices
-            ORDER BY last_active_at DESC
-            LIMIT $1 OFFSET $2
-                "#,
-                page_size as i64,
-                offset as i64,
-            )
-            .fetch_all(&*self.db_pool)
-            .await
-            .map_err(|e| ServerError::Database(format!("查询设备列表失败: {}", e)))?;
-
-            device_rows
-                .into_iter()
-                .map(|d| {
-                    let device_type = DeviceType::from_str(&d.device_type);
-                    DeviceItem {
-                        device_id: d.device_id.to_string(),
-                        device_name: d.device_name.unwrap_or_default(),
-                        device_model: d.device_model.unwrap_or_default(),
-                        app_id: d.app_version.unwrap_or_default(), // 注意：数据库字段是 app_version
-                        device_type,
-                        last_active_at: chrono::DateTime::from_timestamp_millis(
-                            d.last_active_at.unwrap_or(0),
-                        )
-                        .unwrap_or_else(|| Utc::now()),
-                        created_at: chrono::DateTime::from_timestamp_millis(d.created_at)
-                            .unwrap_or_else(|| Utc::now()),
-                        ip_address: d.ip_address.unwrap_or_default(),
-                        is_current: false,
-                    }
-                })
-                .collect()
-        };
-
-        let total = if user_id_filter.is_some() {
-            devices.len() as u32
-        } else {
-            let result = sqlx::query!(
-                r#"
-                SELECT COUNT(*) as count
-                FROM privchat_devices
-                "#
-            )
-            .fetch_one(&*self.db_pool)
-            .await
-            .map_err(|e| ServerError::Database(format!("统计设备数失败: {}", e)))?;
-            result.count.unwrap_or(0) as u32
-        };
-
-        Ok((devices, total))
+        if let Some(user) = user_id_filter {
+            let rows = self.get_user_devices(user).await?;
+            let total = rows.len() as u32;
+            return Ok((rows, total));
+        }
+        self.admin_devices(AdminQuery::Page(page, page_size)).await
     }
 
-    /// 获取设备详情（管理 API）
     pub async fn get_device_admin(&self, device_id: &str) -> Result<DeviceItem> {
-        let device_uuid = parse_device_id(device_id)?;
+        let id = parse_device_id(device_id)?;
+        self.admin_devices(AdminQuery::Detail(*id.as_bytes())).await?.0.pop()
+            .ok_or_else(|| ServerError::NotFound(format!("设备 {} 不存在", device_id)))
+    }
+}
 
-        let device = sqlx::query!(
-            r#"
-            SELECT 
-                device_id,
-                user_id,
-                device_name,
-                device_model,
-                device_type,
-                app_version,
-                session_state as "session_state: i16",
-                session_version,
-                last_active_at,
-                last_ip as ip_address,
-                created_at
-            FROM privchat_devices
-            WHERE device_id = $1
-            LIMIT 1
-            "#,
-            device_uuid,
-        )
-        .fetch_optional(&*self.db_pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询设备详情失败: {}", e)))?;
-
-        let device =
-            device.ok_or_else(|| ServerError::NotFound(format!("设备 {} 不存在", device_id)))?;
-
-        let device_type = DeviceType::from_str(&device.device_type);
-
-        Ok(DeviceItem {
-            device_id: device.device_id.to_string(),
-            device_name: device.device_name.unwrap_or_default(),
-            device_model: device.device_model.unwrap_or_default(),
-            app_id: device.app_version.unwrap_or_default(), // 注意：数据库字段是 app_version
-            device_type,
-            last_active_at: chrono::DateTime::from_timestamp_millis(
-                device.last_active_at.unwrap_or(0),
-            )
-            .unwrap_or_else(|| Utc::now()),
-            created_at: chrono::DateTime::from_timestamp_millis(device.created_at)
-                .unwrap_or_else(|| Utc::now()),
-            ip_address: device.ip_address.unwrap_or_default(),
-            is_current: false,
-        })
+fn admin_item(device: AdminDevice) -> DeviceItem {
+    DeviceItem {
+        device_id: device.device_id.to_string(),
+        device_name: device.device_name.unwrap_or_default(),
+        device_model: device.device_model.unwrap_or_default(),
+        app_id: device.app_version.unwrap_or_default(),
+        device_type: DeviceType::from_str(&device.device_type),
+        last_active_at: chrono::DateTime::from_timestamp_millis(device.last_active_at.unwrap_or(0))
+            .unwrap_or_else(Utc::now),
+        created_at: chrono::DateTime::from_timestamp_millis(device.created_at).unwrap_or_else(Utc::now),
+        ip_address: device.last_ip.unwrap_or_default(),
+        is_current: false,
     }
 }
 

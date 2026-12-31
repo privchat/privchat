@@ -3626,5 +3626,27 @@ The directory fixture checks both HTTP responses against the owner's UUIDs,
 checks authentication and attributes both SELECTs to Logic. It revokes
 last_ip access from channel_writer and requires both requests to fail,
 then restores the grant. The regional crash fixture repeats the positive
-checks on both sides of failover. Unfiltered fleet listing, total counts
-and UUID-only detail still use Msg SQL.
+checks on both sides of failover. Global administrative queries use the Logic path below.
+
+## Global administrative device reads
+
+Operation 46 carries a bounded page request or UUID detail request over
+the authenticated Msg reader link. Upgrade Logic first. An unsupported
+request, missing lease, invalid reply or denied SQL grant fails closed.
+The reply echoes the complete query and is limited to 1 MiB. The response
+omits session state, session versions and account identifiers.
+
+The unfiltered /devices endpoint clamps page to at least 1 and page_size
+to 1 through 100. Logic reads count and page in a single read-only
+REPEATABLE READ transaction. An empty page retains the total. Ordering
+uses descending activity with nulls last, then descending creation time,
+ascending user ID and ascending device UUID. Separate HTTP requests have
+separate snapshots. The UUID-only detail endpoint returns the first
+matching record in this order, because the device key includes user ID.
+Use the owner endpoint for account-specific records.
+
+The split fixture checks the first and out-of-range pages, missing and
+present details, and SQL attribution for page, count and detail before
+and after failover. Standalone revocation of last_ip must prevent both
+global and owner queries until the grant is restored. This migration
+does not move device mutations or activity updates.

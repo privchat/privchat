@@ -485,6 +485,11 @@ impl ModerationService {
                 let row = crate::identity::device::session(pool, user, device).await?;
                 privchat_internal::directory_link::moderation::device_session_reply(user, device, row)
             }
+            Query::AdminDevices(request) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("device admin reads disabled"))?;
+                crate::channel::device_list::serve_admin(pool, request).await?
+            }
             Query::DeviceList(user) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("device reads disabled"))?;

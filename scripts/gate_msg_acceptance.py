@@ -653,20 +653,39 @@ def verify_owner_devices(db, admin, sql, subject, pg_log, *, revoke=False):
     for page in (data, listing(query)):
         assert page["total"] == len(expected)
         assert sorted(row["device_id"] for row in page["devices"]) == expected
+    fleet = sql("""SELECT device_id FROM privchat_devices
+                   ORDER BY last_active_at DESC NULLS LAST,created_at DESC,user_id,device_id""").splitlines()
+    listing("", 401, False)
+    first = listing("?page=0&page_size=0")
+    assert first["page"] == first["page_size"] == 1 and first["total"] == len(fleet)
+    assert [row["device_id"] for row in first["devices"]] == fleet[:1]
+    empty = listing("?page=4294967295&page_size=100")
+    assert empty["devices"] == [] and empty["total"] == len(fleet)
+    path = "/" + expected[0]
+    listing(path, 401, False)
+    assert listing(path)["device_id"] == expected[0]
+    listing("/d5a874df-04a0-49d1-b02c-c97ea906ac19", 404)
+    role = b"logic-channels" if revoke else b"logic-planner"
     with pg_log.open("rb") as log:
         log.seek(offset)
-        readers = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* owner device list \*/", log.read())
-    role = b"logic-channels" if revoke else b"logic-planner"
-    if len(readers) < 2 or set(readers) != {role}:
-        raise ValueError("admin device reads outside Logic or missing")
+        queries = log.read()
+    for tag in (b"owner device list", b"admin device page", b"admin device count", b"admin device detail"):
+        pattern = rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* " + tag + rb" \*/"
+        readers = re.findall(pattern, queries)
+        if len(readers) < 2 or set(readers) != {role}:
+            raise ValueError(f"admin device reads outside Logic or missing for {tag!r}")
     if revoke:
         sql("REVOKE SELECT(last_ip) ON privchat_devices FROM channel_writer")
         try:
             owner("", 500)
             listing(query, 500)
+            listing("", 500)
+            listing(path, 500)
         finally:
             sql("GRANT SELECT(last_ip) ON privchat_devices TO channel_writer")
         assert owner("")["total"] == len(expected)
+        assert listing("")["total"] == len(fleet)
+        assert listing(path)["device_id"] == expected[0]
 
 
 def verify_login_history(db, admin, sql, subject, pg_log, *, revoke=False):
