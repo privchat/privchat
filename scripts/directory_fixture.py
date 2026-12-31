@@ -462,6 +462,7 @@ def verify_history_queries(log, offset, role):
     prefix = rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+:\s+"
     for name, minimum, statement in (
         ("heads", 1, rb"SELECT c\.channel_id, COALESCE\(p\.current_pts, 0\)\s+FROM privchat_channels c LEFT JOIN privchat_channel_pts p"),
+        ("difference", 1, rb"WITH visible_difference AS MATERIALIZED \(\s+SELECT COALESCE\(\$4::bigint,p\.current_pts,0\) AS head,"),
         ("window", 2, rb"WITH pivot AS MATERIALIZED \(\s+SELECT c\.server_latest_message_pts,c\.server_latest_message_id,"),
         ("search", 1, rb"SELECT message_id, channel_id, sender_id, message_type, content, created_at\s+FROM privchat_messages m\s+WHERE privchat_search_tokens\(m\.content\)"),
     ):
@@ -833,6 +834,9 @@ def verify_routed_handoff(lines, owners):
 
 # Used by both standalone SDK acceptance and the live call delivery fixture.
 CHANNEL_WRITER_GRANTS = """
+GRANT SELECT(id,pts,server_msg_id,local_message_id,channel_id,channel_type,message_type,content,
+             server_timestamp,sender_id,sender_username,created_at,event_schema_version,canonical_event)
+             ON privchat_commit_log TO channel_writer;
 GRANT SELECT(channel_id,current_pts) ON privchat_channel_pts TO channel_writer;
 GRANT SELECT(server_latest_message_pts,server_latest_message_id) ON privchat_channels TO channel_writer;
 GRANT SELECT(message_id,channel_id,sender_id,pts,message_type,content,metadata,reply_to_message_id,

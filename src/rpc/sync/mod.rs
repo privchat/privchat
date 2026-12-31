@@ -141,37 +141,6 @@ fn view_unavailable(stage: &'static str, e: impl std::fmt::Display) -> RpcError 
     ))
 }
 
-struct AuthorizedView {
-    _guard: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
-    tail: Option<crate::regional::DifferenceTail>,
-}
-
-// Keep the guard through response construction, including any tail merge.
-async fn authorized_view(
-    services: &RpcServiceContext,
-    channel_id: u64,
-    user_id: u64,
-    after: u64,
-) -> RpcResult<AuthorizedView> {
-    let (guard, tail) = crate::regional::difference_view(channel_id, after)
-        .await
-        .map_err(|e| view_unavailable("tail", e))?;
-    if guard.is_some() {
-        let id = channel_id as i64;
-        let heads = visible_heads(services, &[id], user_id).await?;
-        heads.get(&id)
-            .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", channel_id)))?;
-    } else {
-        crate::rpc::ensure_channel_visible(
-            services.channel_service.as_ref(),
-            channel_id,
-            user_id,
-        )
-        .await?;
-    }
-    Ok(AuthorizedView { _guard: guard, tail })
-}
-
 // A pending WAL position is never evidence of membership. The database
 // may have overtaken the original ReadIndex while Logic checked visibility.
 fn authorized_pts(
@@ -225,26 +194,23 @@ async fn handle_get_difference_rpc(
     // 成员校验：非成员/频道不存在统一 not_found（被踢用户的 stale resume 会在
     // 此处正确终止该频道的同步）。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
-    let view = authorized_view(&services, request.channel_id, user_id, request.last_pts).await?;
-
-    tracing::debug!(
-        "收到差异拉取请求: channel_id={}, channel_type={}, last_pts={}, limit={:?}",
-        request.channel_id,
-        request.channel_type,
-        request.last_pts,
-        request.limit
-    );
-
-    // 使用 SyncService 处理差异拉取
-    let response = services
-        .sync_service
-        .handle_difference_with_tail(request, view.tail)
+    use privchat_logic::difference::Read;
+    let (_guard, tail) = crate::regional::difference_view(request.channel_id, request.last_pts)
         .await
-        .map_err(|e| {
-            error!("SyncService.handle_get_difference 失败: {}", e);
-            RpcError::from(e)
-        })?;
-
+        .map_err(|e| view_unavailable("tail", e))?;
+    // Keep the guard and any WAL reservation alive through serialization.
+    let read = services.channel_service.entity_reads().difference(
+        user_id,
+        &request,
+        tail.as_ref().map(|page| (page.target, page.commits.as_slice())),
+    ).await.map_err(|e| view_unavailable("difference", e))?;
+    let response = match read {
+        Read::Missing => return Err(RpcError::not_found(format!("频道不存在: {}", request.channel_id))),
+        Read::Resync => return Err(RpcError::from(crate::error::ServerError::ChannelResyncRequired(
+            "difference outside retained timeline".into(),
+        ))),
+        Read::Page(page) => page,
+    };
     serde_json::to_value(&response)
         .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
 }

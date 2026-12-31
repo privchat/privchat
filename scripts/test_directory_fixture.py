@@ -295,11 +295,12 @@ class ProjectionEvidence(unittest.TestCase):
         head = prefix + b"SELECT c.channel_id, COALESCE(p.current_pts, 0)\n FROM privchat_channels c LEFT JOIN privchat_channel_pts p\n"
         page = prefix + b"\n\tWITH pivot AS MATERIALIZED (\n SELECT c.server_latest_message_pts,c.server_latest_message_id,\n"
         search = prefix + b"SELECT message_id, channel_id, sender_id, message_type, content, created_at\n FROM privchat_messages m\n WHERE privchat_search_tokens(m.content)\n"
-        good = head + page + page + search
+        difference = prefix + b"WITH visible_difference AS MATERIALIZED (\n SELECT COALESCE($4::bigint,p.current_pts,0) AS head,\n"
+        good = head + page + page + search + difference
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "postgres.log"
-            for invalid in (b"", head + page + search, page + page + search,
-                            head + page + page, good + search.replace(b"logic-channels", b"msg")):
+            for invalid in (b"", head + page + search + difference, page + page + search + difference,
+                            head + page + page + search, head + page + page + difference, good + search.replace(b"logic-channels", b"msg")):
                 log.write_bytes(good + invalid)
                 with self.assertRaises(ValueError):
                     verify_sdk_history(log, len(good), marker)

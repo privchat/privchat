@@ -4565,3 +4565,33 @@ The three remote Raft recovery variants additionally require that the SDK
 repeat the window and search checks after a lost ACK and coordinator
 replacement, with fresh logic-planner reads. Those variants and the full
 release soak still require verification on this revision.
+
+### Authorized SDK differences through Logic
+
+Upgrade the Logic database grants first. Apply the column grant below to
+the planner role used for channel reads. Deploy Logic with selector 75
+before upgrading Msg. A remote read failure never falls back to Msg SQL.
+
+```sql
+GRANT SELECT(id,pts,server_msg_id,local_message_id,channel_id,channel_type,
+             message_type,content,server_timestamp,sender_id,sender_username,
+             created_at,event_schema_version,canonical_event)
+ON privchat_commit_log TO channel_writer;
+```
+
+Logic checks visibility, the projected head and retained history in one
+PostgreSQL statement. Msg supplies up to 32 applied WAL events within a
+2 MiB budget. Matching projected events collapse into one result. Conflicts
+and internal gaps fail the read. The SDK accounts example compares the
+returned difference with the send receipt and checks the head again after
+coordinator replacement.
+
+Remote Logic tests exercised a 1.1 MB suffix, overlapping projections,
+conflicts, missing events and caller role checks. The Python suites passed
+113 tests. Release failover, concurrent throughput and both 24-hour runs
+still require validation on this revision.
+
+The local debug run with SDK 162e366, two Gates, one standalone Msg,
+one Logic and two File processes passed ten SDK phases and checked
+13 channel heads and message counts. Signed range reads and upload
+session recovery after SIGKILL also passed.

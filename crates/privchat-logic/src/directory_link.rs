@@ -372,6 +372,7 @@ impl ModerationService {
             .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
         Self::check_profile_reads(&pool).await?;
         for sql in [
+            "SELECT * FROM privchat_commit_log LIMIT 0",
             "SELECT channel_id,current_pts FROM privchat_channel_pts LIMIT 0",
             "SELECT message_id,channel_id,sender_id,pts,message_type,content,metadata,reply_to_message_id,
                     created_at,deleted,revoked,revoked_at,revoked_by FROM privchat_messages LIMIT 0",
@@ -501,6 +502,7 @@ impl ModerationService {
         *phase = (
             match &q {
                 Query::MessageCommit(_) | Query::GroupJoin(..) => "message_commit",
+                Query::Difference(_) => "difference",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
                 Query::MessageStats => "message_stats",
@@ -726,6 +728,11 @@ impl ModerationService {
             Query::Relationship(data, false) => {
                 let pool = self.channels.as_ref().ok_or_else(|| anyhow::anyhow!("relationship writes disabled"))?;
                 login_writer::commit_command(pool, d, who, token, login_writer::Command::Relationship(data)).await?
+            }
+            Query::Difference(data) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("difference disabled"))?;
+                crate::difference::serve(pool, data, self.planner.is_some()).await?
             }
             Query::HistoryPage(data) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
@@ -1056,7 +1063,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {
@@ -1300,11 +1307,14 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
+                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some()) {
+                    // The planner may receive an applied WAL suffix plus the lease envelope.
+                    3 * privchat_internal::directory_link::moderation::MAX_COMMIT + 73
                 } else if moderation.as_ref().is_some_and(|m| m.commits.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_COMMIT + 73
                 } else if moderation.as_ref().is_some_and(|m| m.peer.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_PEER + 73
-                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some() || m.mutations.is_some()) {
+                } else if moderation.as_ref().is_some_and(|m| m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some() || m.mutations.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
                     let base = if publication.as_ref().is_some_and(|p| p.writer.is_some()) {

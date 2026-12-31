@@ -18,6 +18,7 @@ pub mod message_commit;
 pub mod message_read;
 pub mod message_search;
 pub mod history_page;
+pub mod difference;
 pub mod message_retention;
 pub mod migrate;
 pub mod prefix;

@@ -1,4 +1,7 @@
 //! Run against an explicitly provisioned, disposable database only.
+#[cfg(all(unix, feature = "directory-link"))]
+#[path = "directory/difference.rs"]
+mod difference;
 use anyhow::Result;
 use privchat_internal::directory::{Role, Token};
 use privchat_logic::{
@@ -877,6 +880,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         let heads = remote.visible_heads(member, &channels).await?;
         assert_eq!(heads.len(), 1);
         assert_eq!(heads[&group_id], 0);
+        Box::pin(difference::exercise(&pool,&pages,&local_pages,searcher,group_id)).await?;
         let mut many = (1..=2048).filter(|&id| id != group_id && id != g).collect::<Vec<_>>();
         many.extend([group_id, i64::MAX-1, i64::MAX]);
         many.sort_unstable();
@@ -888,6 +892,8 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         sqlx::query("UPDATE privchat_group_members SET left_at=now_millis() WHERE group_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
         assert!(pages.visible_heads(searcher, &channels).await?.is_empty());
+        assert!(matches!(pages.difference(searcher,&difference::request(gid),None).await?,
+            privchat_logic::difference::Read::Missing));
         sqlx::query("UPDATE privchat_group_members SET left_at=NULL WHERE group_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
         assert!(remote.visible_heads(i64::MAX, &channels).await?.is_empty());
@@ -1771,6 +1777,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
         assert!(gate_search.history_page(first_page).await.is_err());
         assert!(gate_search.visible_heads(searcher, &many).await.is_err());
+        assert!(gate_search.difference(searcher,&difference::request(gid),None).await.is_err());
         assert!(gate_search.history_search(uid, None, "needle", None, 5).await.is_err());
         let gate_notices = EventReads {
             pool: &pool,

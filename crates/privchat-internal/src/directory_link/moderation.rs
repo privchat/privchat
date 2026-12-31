@@ -60,6 +60,7 @@ pub enum Query<'a> {
     Membership(i64, i64, &'a [u8]),
     LoginHistory(&'a [u8]),
     LoginClaim,
+    Difference(&'a [u8]),
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     MessageStats,
@@ -187,6 +188,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::Difference(data) => {
+                ensure!((1..=3*MAX_COMMIT).contains(&data.len()), "invalid difference size");
+                b.put_u8(75);
+                b.put_slice(data);
             }
             Self::HistoryPage(data) => {
                 ensure!(data.len() == 27, "invalid history page size");
@@ -484,6 +490,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 71 | 72) {
             ensure!(r.0.is_empty(), "unexpected retention parameters");
             return Ok((token, Self::ExpireClientKeys(kind == 72)));
+        }
+        if kind == 75 {
+            ensure!((1..=3*MAX_COMMIT).contains(&r.0.len()), "invalid difference size");
+            return Ok((token, Self::Difference(r.0)));
         }
         if kind == 74 {
             ensure!(r.0.len() == 27, "invalid history page size");
@@ -1066,6 +1076,11 @@ impl Remote<'_> {
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
+    }
+    pub async fn difference(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::Difference(data), self.trace).await?;
+        ensure!((2..=3*MAX_COMMIT).contains(&reply.len()), "difference refused");
+        Ok(reply)
     }
     pub async fn history_page(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::HistoryPage(data), self.trace).await?;
@@ -2135,6 +2150,9 @@ fn device_session_binds_owner_device_and_presence() -> Result<()> {
 #[test]
 fn message_stats_frame() -> Result<()> {
     let token = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    let diff = Query::Difference(b"test").encode(token)?;
+    assert!(matches!(Query::decode(&diff)?, (_, Query::Difference(b"test"))));
+    assert!(Query::Difference(&[]).encode(token).is_err());
     let page = Query::HistoryPage(&[1; 27]).encode(token)?;
     assert!(matches!(Query::decode(&page)?, (_, Query::HistoryPage(data)) if data == [1; 27]));
     assert!(Query::decode(&page[..page.len()-1]).is_err());

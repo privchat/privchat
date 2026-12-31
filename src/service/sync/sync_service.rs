@@ -714,45 +714,6 @@ impl SyncService {
         load_difference_page(&self.pts_dao, &self.commit_dao, &self.cache, &req).await
     }
 
-    pub(crate) async fn handle_difference_with_tail(
-        &self,
-        req: GetDifferenceRequest,
-        tail: Option<crate::regional::DifferenceTail>,
-    ) -> Result<GetDifferenceResponse> {
-        let Some(tail) = tail else {
-            return self.handle_get_difference(req).await;
-        };
-        use crate::error::ServerError;
-        let target = tail.target;
-        let limit = req.limit.unwrap_or(100).clamp(1, 100);
-        let mut commits = self
-            .commit_dao
-            .query_page(
-                req.channel_id,
-                req.last_pts,
-                limit + 1,
-                Some((target, tail.commits)),
-            )
-            .await?;
-        let end = continuous_page_end(&req, &commits);
-        if end.is_none() || req.last_pts > target || (commits.is_empty() && req.last_pts < target) {
-            tracing::error!(
-                channel_id = req.channel_id,
-                "conflicting or incomplete journal difference"
-            );
-            return Err(ServerError::ServiceUnavailable(
-                "inconsistent timeline".into(),
-            ));
-        }
-        commits.truncate(limit as usize);
-        let end = commits.last().map_or(req.last_pts, |c| c.pts);
-        Ok(GetDifferenceResponse {
-            commits,
-            current_pts: target.max(end),
-            has_more: end < target,
-        })
-    }
-
     /// 处理获取频道 pts 请求 ⭐
     ///
     /// RPC: sync/get_channel_pts
