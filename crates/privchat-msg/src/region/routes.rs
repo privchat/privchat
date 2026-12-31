@@ -160,9 +160,7 @@ impl Client {
         // Only the multi-group route for Image::Delivered sets delivery.
         // Its projection inserts a receipt and cannot affect authorization,
         // claims, PTS or ownership. Never exempt a generic/system write.
-        if !delivery {
-            self.budget.generation.update(keys, true);
-        }
+        let pending = (!delivery).then(|| self.budget.generation.begin(keys));
         let mut queued = permit.clone();
         queued.queued_at = Some(tokio::time::Instant::now());
         slot.send((
@@ -186,13 +184,12 @@ impl Client {
                     .context(authority::ProposalUnconfirmed)?
             })
             .await;
-        if !delivery
-            && (result.is_ok()
-                || result
-                    .as_ref()
-                    .is_err_and(|e| e.is::<authority::AdmissionRejected>()))
+        if result.is_ok()
+            || result.as_ref().is_err_and(|e| e.is::<authority::AdmissionRejected>())
         {
-            self.budget.generation.update(keys, false);
+            if let Some(pending) = pending {
+                pending.resolve();
+            }
         }
         result
     }
@@ -283,7 +280,7 @@ impl Client {
             .calls
             .try_reserve()
             .map_err(|_| authority::AdmissionRejected("channel batch queue unavailable"))?;
-        self.budget.generation.start();
+        let pending = self.budget.generation.begin(None);
         let queued_at = tokio::time::Instant::now();
         for (_, _, permit) in &mut rows {
             permit.queued_at = Some(queued_at);
@@ -302,7 +299,7 @@ impl Client {
                 .as_ref()
                 .is_err_and(|e| e.is::<authority::AdmissionRejected>())
         {
-            self.budget.generation.resolved();
+            pending.resolve();
         }
         drop(permits);
         drop(guard);

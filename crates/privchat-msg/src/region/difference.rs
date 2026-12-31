@@ -907,9 +907,9 @@ pub(super) mod tests {
                             assert!(client.reuse_caught_up(generation, 8, user, &indexes));
                             for keys in [Some((8, 1)), Some((7, user)), None] {
                                 let start = client.submit_generation().unwrap();
-                                client.budget.generation.update(keys, true);
+                                let pending = client.budget.generation.begin(keys);
                                 assert!(!client.reuse_caught_up(start, 8, user, &indexes));
-                                client.budget.generation.update(keys, false);
+                                pending.resolve();
                                 assert!(!client.reuse_caught_up(start, 8, user, &indexes));
                             }
                         }

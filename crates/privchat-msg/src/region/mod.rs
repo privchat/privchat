@@ -71,11 +71,7 @@ fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> 
 }
 
 
-type Permit = tokio::sync::OwnedSemaphorePermit;
-type Budget = Arc<tokio::sync::Semaphore>;
-fn byte_budget() -> Budget {
-    Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024))
-}
+use privchat_msg::admission::{byte_budget, Budget};
 // A quorum index may be ahead of local apply on a remote shard.
 // Only an applied prefix can certify that a lagging SQL suffix contains
 // ordinary timeline entries and no pending authorization changes.
