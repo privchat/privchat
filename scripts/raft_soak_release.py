@@ -46,6 +46,26 @@ def rss_growth(rows, width=5):
     return growth
 
 
+def paired_quantile(rows):
+    # Same ordering as the aggregate gate. Never add independent RPC percentiles.
+    paired = []
+    for row in rows:
+        totals = batch_latencies(row)
+        parts = row.get("components_us")
+        if not isinstance(parts, list) or len(parts) != len(totals):
+            raise ValueError("missing timing components")
+        for total, pair in zip(totals, parts):
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or any(type(n) is not int or n < 0 for n in pair)
+                    or sum(pair) > total):
+                raise ValueError("invalid timing components")
+            paired.append((total, *pair, row["round"]))
+    paired.sort(key=lambda item: item[0])
+    total, prepare, submit, batch = paired[len(paired)*99//100-1]
+    return dict(batch=batch, total_us=total, prepare_us=prepare,
+                submit_us=submit, other_us=total-prepare-submit)
+
+
 def verify(path, profile, groups, seconds, elapsed):
     if not math.isfinite(elapsed) or elapsed < seconds:
         raise ValueError("short elapsed duration")
@@ -102,7 +122,7 @@ def verify(path, profile, groups, seconds, elapsed):
         if growth != recorded:
             raise ValueError("inconsistent RSS growth")
     return dict(driver_elapsed_ms=last_ms, max_gap_ms=max_gap_ms,
-                rss_growth_kib=growth, tail=tail, batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
+                rss_growth_kib=growth, tail=tail, paired_p99=paired_quantile(rows), batches=len(rows), messages=total, p99_ms=p99, elapsed_s=elapsed,
                 result="passed-24h" if seconds == 86400 else "smoke-only")
 
 

@@ -28,6 +28,7 @@ class ReleaseTest(unittest.TestCase):
         self.lines = ["isolated build release", "soak_seconds 60 raft 1", "raft_batch_audit v5"]
         for i in (1, 2):
             self.lines.append(json.dumps(dict(worker=0, round=i, sql_verified_rows=100, ts=i*60, driver_elapsed_ms=(i-1)*60000+2000, rss_kib=[1],
+                                              components_us=[[500, 400]]*100,
                                               latency_us=[1000]*50 + [2000]*45 + [3000]*5,
                                               p99_ms=3, raft_journal_bytes=12, raft_segments=0,
                                               projection_sample=sample, raft_audit=audit)))
@@ -145,6 +146,28 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.run_check()
             self.lines[index] = old
+
+    def test_paired_p99_across_batches(self):
+        from gate_capacity import ordered_components
+        first = json.loads(self.lines[3])
+        rows = [(55, i, t, 100, 200) for i, t in enumerate(first["latency_us"])]
+        rows[-2:] = [(55, 98, 3000, 2700, 230), (55, 99, 4000, 1, 3900)]
+        first["latency_us"][-1] = 4000
+        first["components_us"] = ordered_components(rows[-1:] + rows[:-1])
+        self.lines[3] = json.dumps(first)
+        second = json.loads(self.lines[4])
+        second["latency_us"][-5:] = [2500]*4 + [5000]
+        second["p99_ms"] = 2.5
+        self.lines[4] = json.dumps(second)
+        self.assertEqual(self.run_check()["paired_p99"], dict(
+            batch=1, total_us=3000, prepare_us=2700, submit_us=230, other_us=70))
+        with self.assertRaises(ValueError):
+            ordered_components([(1, 2, 3, 2, 2)])
+        for bad in (None, [], [[True, 1]], [[-1, 0]], [[1001, 0]], [[1]], ["bad"]):
+            first["components_us"] = bad * 100 if bad else bad
+            self.lines[3] = json.dumps(first)
+            with self.assertRaisesRegex(ValueError, "timing components"):
+                self.run_check()
 
     def test_tail_is_recomputed_across_batches(self):
         row = json.loads(self.lines[4])

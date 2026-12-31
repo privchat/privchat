@@ -27,6 +27,14 @@ def report_line(*parts, flush=True):
         print(*parts, flush=flush)
 
 
+def ordered_components(rows):
+    # Match latency_us exactly. Stable ties retain the input PTS order.
+    if any(len(row) != 5 or any(type(n) is not int or n < 0 for n in row[2:])
+           or row[3] + row[4] > row[2] for row in rows):
+        raise ValueError("invalid SDK timing components")
+    return [[r[3], r[4]] for r in sorted(rows, key=lambda r: r[2])]
+
+
 def paired_tail(samples):
     """Keep preparation and submit times from the same sends at the P99 boundary."""
     ordered = sorted(samples, key=lambda row: row[0])
@@ -633,6 +641,7 @@ class Capacity:
                         # quantiles in short, sustained and day-long runs.
                         extra["latency_us"] = sorted(row[2] for row in rows)
                         if seconds:
+                            extra["components_us"] = ordered_components(rows)
                             extra["sql_verified_rows"] = len(rows)
                             extra["raft_audit"],extra["projection_sample"]=audit
                             group_count = len(extra["raft_audit"]["target"])

@@ -3412,3 +3412,19 @@ observed identical applied prefixes through [52, 17] on three voters.
 Its measured recovery was 22.978 s in this run. These checks establish
 functional behavior only. They do not certify production latency or
 24-hour stability.
+
+### Matching soak P99 to a single send
+
+Each 100-send Raft soak batch retains `components_us` alongside
+`latency_us`. Both arrays use ascending total time with ties in PTS
+order. Each pair contains SDK preparation (including the head lookup)
+and submit time in microseconds. No message IDs or payloads are added.
+Release verification rejects missing pairs, negative or non-integer
+times and pairs exceeding their own total. Older logs remain readable
+by the status tool but cannot supply this release evidence.
+
+The direct and routed release reports select `paired_p99` from the
+entire run, breaking ties by batch then PTS order. The remaining
+`other_us` is time outside those two measurements. This does not
+attribute SDK actor queue maxima or server journal waits to the selected
+send. The aggregate P99 and burst completion thresholds are unchanged.
