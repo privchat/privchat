@@ -2713,3 +2713,9 @@ submit durations and the separate P99 limit cannot establish this deadline.
 新增 renewal_busy_reuses_session_then_fails_over。真实 Msg 目录代理通过 mTLS msgtrans 连接两个 Logic 进程，主地址的透明代理只接受一次 TCP 会话。隔离 PostgreSQL 触发器在第 1、3、4 次续租更新中抛出 55P03，序列在事务回滚后保留次数。要求第 2 次由 Logic 0 提交 seq=1、ready=0，第 5 次由 Logic 1 提交 seq=2、ready=1，切换前后令牌完全相同。一次 Busy 后断开重连、过早切换或持续重试同一个 Logic 均不能通过。
 
 三个独立数据库的 Debug 测试耗时 2.97、3.76、2.95 秒。再使用 Debug 二进制运行目录验收脚本，业务权限与续租切换两项在同一个隔离数据库中通过，耗时 15.09 秒。脚本测试 112 项通过。后续 Release 验收必须同时提供两项成功记录。该注入只证明明确 Busy 的处理，不能判定此前长稳故障的根因。
+
+### 快速退出和恢复时的旧回执
+
+按 SERVICE_REGISTRATION_SPEC.md（privchat-docs e11503a），实际就绪状态变化创建新的进程内 UUID。同一租约从 Serving 转到 Offline 再恢复，旧 Serving 回执不能确认新的就绪周期。重试保留原周期。每批远程清理捕获已确认的周期与令牌，排队后、改拨及发送前复查。保留 Logic 写者检查，未改线上帧和持久化格式。
+
+privchat-internal 的 46 项测试通过。双 Logic 测试在三个独立 PostgreSQL 数据库中分别耗时 3.47、2.72、2.69 秒。切换至备用 Logic 后用 SHARE 锁阻塞续租，观察实际锁等待，确认本地恢复 Serving 时仍须等待新回执。释放锁后同一令牌得到确认。此测试覆盖清理准入条件，未证明旧版长稳目录检查的失败原因。

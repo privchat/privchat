@@ -75,6 +75,39 @@ pub async fn exercise(pool: &PgPool, mut settings: Settings) -> Result<()> {
         rows,
         [(2, "logic-0".into(), 1, 0), (5, "logic-1".into(), 2, 1)]
     );
+    // Hold all new acknowledgements while the same lease goes offline and
+    // back to serving. No previous reply may authorize this new period.
+    let mut barrier = pool.begin().await?;
+    sqlx::query("LOCK TABLE privchat_service_slots IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await?;
+    view.set_ready(false);
+    view.set_ready(true);
+    assert!(view.locally_ready());
+    assert!(!view.serving_confirmed());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+             AND relation='privchat_service_slots'::regclass
+             AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *barrier)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(!view.serving_confirmed());
+    barrier.commit().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !view.serving_confirmed() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert!(token == view.projection_grant()?);
     agent.shutdown().await;
     tokio::time::timeout(Duration::from_secs(3), forward).await???;
     sqlx::raw_sql("DROP TRIGGER fixture_busy ON privchat_service_slots;

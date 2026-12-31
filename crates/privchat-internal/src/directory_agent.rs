@@ -84,9 +84,30 @@ pub fn private_key(path: &std::path::Path) -> Result<String> {
     Ok(std::io::read_to_string(file)?)
 }
 
+// A lease may survive multiple withdrawals of local readiness. Only a
+// response for the same uninterrupted period can confirm serving again.
+#[derive(Clone, Copy)]
+struct Readiness {
+    mode: Ready,
+    period: Uuid,
+}
+impl Readiness {
+    fn new(mode: Ready) -> Self {
+        Self { mode, period: Uuid::new_v4() }
+    }
+
+    fn change(&mut self, mode: Ready) -> bool {
+        if self.mode == mode {
+            return false;
+        }
+        *self = Self::new(mode);
+        true
+    }
+}
+
 struct State {
     renewed_at: Option<SocketAddr>,
-    confirmed_mask: i64,
+    confirmed_period: Option<Uuid>,
     grant: Option<Token>,
     deadline: Instant,
     epoch: Uuid,
@@ -100,7 +121,7 @@ pub struct View {
     moderation: Option<Arc<ModerationLink>>,
     plan_moderation: bool,
     state: Arc<RwLock<State>>,
-    readiness: watch::Sender<Ready>,
+    readiness: watch::Sender<Readiness>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -121,22 +142,11 @@ impl View {
     pub fn set_follower_ingress(&self, eligible: bool) {
         self.readiness.send_if_modified(|state| {
             let next = if eligible { Ready::Follower } else { Ready::Offline };
-            if *state == Ready::Serving || *state == next {
-                return false;
-            }
-            *state = next;
-            true
+            state.mode != Ready::Serving && state.change(next)
         });
     }
     fn publish(&self, ready: Ready) {
-        self.readiness.send_if_modified(|v| {
-            if *v == ready {
-                false
-            } else {
-                *v = ready;
-                true
-            }
-        });
+        self.readiness.send_if_modified(|state| state.change(ready));
     }
     pub fn boot_id(&self) -> Uuid {
         self.boot
@@ -149,14 +159,22 @@ impl View {
         Ok(grant)
     }
     pub fn locally_ready(&self) -> bool {
-        *self.readiness.borrow() == Ready::Serving && self.live()
+        self.readiness.borrow().mode == Ready::Serving && self.live()
     }
     pub fn serving_confirmed(&self) -> bool {
-        if *self.readiness.borrow() != Ready::Serving {
-            return false;
+        self.confirmed_serving().is_some()
+    }
+    fn confirmed_serving(&self) -> Option<(Token, Uuid)> {
+        let local = self.readiness.borrow();
+        if local.mode != Ready::Serving {
+            return None;
         }
         let state = self.state.read().unwrap();
-        state.confirmed_mask & 1 != 0 && state.grant.is_some() && Instant::now() < state.deadline
+        let grant = state.grant?;
+        (state.confirmed_period == Some(local.period)
+            && grant.boot == self.boot
+            && Instant::now() < state.deadline)
+            .then_some((grant, local.period))
     }
     pub fn live(&self) -> bool {
         let state = self.state.read().unwrap();
@@ -207,7 +225,7 @@ impl View {
         let mut state = self.state.write().unwrap();
         state.grant = None;
         state.renewed_at = None;
-        state.confirmed_mask = 0;
+        state.confirmed_period = None;
         state.deadline = Instant::now();
         state.endpoints = None;
     }
@@ -275,7 +293,7 @@ impl Agent {
             ready_mask,
             expected_address,
         };
-        let (readiness, ready) = watch::channel(Ready::Offline);
+        let (readiness, ready) = watch::channel(Readiness::new(Ready::Offline));
         let (stop, shutdown) = watch::channel(false);
         let boot = Uuid::new_v4();
         let view = View {
@@ -284,7 +302,7 @@ impl Agent {
             plan_moderation: false,
             state: Arc::new(RwLock::new(State {
                 renewed_at: None,
-                confirmed_mask: 0,
+                confirmed_period: None,
                 deadline: Instant::now(),
                 epoch: Uuid::nil(),
                 generation: 0,
@@ -334,12 +352,12 @@ impl Drop for Agent {
 struct Worker {
     credentials: Credentials,
     view: View,
-    ready: watch::Receiver<Ready>,
+    ready: watch::Receiver<Readiness>,
     boot: Uuid,
     epoch: Option<Uuid>,
     token: Option<Token>,
     registration: Option<(Request, Uuid)>,
-    renewal: Option<(Request, Uuid)>,
+    renewal: Option<(Request, Uuid, Uuid)>,
     seq: i64,
 }
 
@@ -446,7 +464,7 @@ impl Worker {
         loop {
             if self.ready.has_changed()? || Instant::now() >= next {
                 let token = self.token.context("unregistered")?;
-                let (request, trace) = match self.renewal {
+                let (request, trace, period) = match self.renewal {
                     Some(pending) => pending,
                     None => {
                         let ready = *self.ready.borrow_and_update();
@@ -454,9 +472,9 @@ impl Worker {
                         let request = Request::new(Call::Renew {
                             token,
                             seq: self.seq,
-                            ready: ready.mask(self.credentials.ready_mask),
+                            ready: ready.mode.mask(self.credentials.ready_mask),
                         });
-                        let pending = (request, Uuid::new_v4());
+                        let pending = (request, Uuid::new_v4(), ready.period);
                         self.renewal = Some(pending);
                         pending
                     }
@@ -474,7 +492,7 @@ impl Worker {
                             // The application may have changed its local ready
                             // state while this renewal was awaiting a reply.
                             if let Call::Renew { ready, .. } = request.call {
-                                state.confirmed_mask = ready;
+                                state.confirmed_period = (ready & 1 != 0).then_some(period);
                             }
                         }
                         // An idempotent retry can return a nearly expired grant.
@@ -985,8 +1003,17 @@ impl View {
             Duration::from_millis(500)
         };
         let deadline = tokio::time::Instant::now() + budget;
-        ensure!(self.locally_ready(), "Msg inactive");
-        let grant = self.projection_grant()?;
+        let (grant, period) = if matches!(&query, Query::ExpireClientKeys(_)) {
+            let (token, period) = self.confirmed_serving().context("unconfirmed Msg serving period")?;
+            (token, Some(period))
+        } else {
+            ensure!(self.locally_ready(), "Msg inactive");
+            (self.projection_grant()?, None)
+        };
+        let current = || match period {
+            Some(id) => self.confirmed_serving() == Some((grant, id)),
+            None => self.locally_ready() && self.projection_grant().ok() == Some(grant),
+        };
         // Queue delivery work before taking a shared RPC permit. Keep one
         // separate slot for completing a leased notification batch. Neither
         // path may bridge re-registration or reset its deadline while waiting.
@@ -1028,12 +1055,8 @@ impl View {
             &link.slot
         };
         let _permit = link.permits.try_acquire()?;
-        ensure!(
-            self.locally_ready() && self.projection_grant()? == grant,
-            "Msg lease changed"
-        );
+        ensure!(current(), "Msg lease changed");
         let data = query.encode(grant)?;
-        let current = || self.locally_ready() && self.projection_grant().ok() == Some(grant);
         let mut next = connection.attempts();
         moderation_exchange(&query, link.tls.seeds.len(), deadline, current, |attempt| {
             let data = &data;
@@ -1057,10 +1080,7 @@ impl View {
                     connection.failed(index);
                 }
                 let client = connected.context(BeforeSend)?.context(BeforeSend)?;
-                ensure!(
-                    self.locally_ready() && self.projection_grant()? == grant,
-                    "Msg lease changed"
-                );
+                ensure!(current(), "Msg lease changed");
                 let remaining = attempt.saturating_duration_since(tokio::time::Instant::now());
                 ensure!(!remaining.is_zero(), "Logic attempt elapsed");
                 let result = tokio::time::timeout_at(
@@ -1380,7 +1400,7 @@ async fn message_stats_dials_one_backup_only_before_sending() {
 
 #[test]
 fn retention_requires_confirmed_serving_lease() {
-    let (readiness, _rx) = watch::channel(Ready::Serving);
+    let (readiness, _rx) = watch::channel(Readiness::new(Ready::Serving));
     let boot = Uuid::new_v4();
     let epoch = Uuid::new_v4();
     let view = View {
@@ -1390,7 +1410,7 @@ fn retention_requires_confirmed_serving_lease() {
         readiness,
         state: Arc::new(RwLock::new(State {
             renewed_at: None,
-            confirmed_mask: MSG_FOLLOWER_INGRESS,
+            confirmed_period: None,
             deadline: Instant::now() + Duration::from_secs(60),
             epoch,
             generation: 1,
@@ -1400,11 +1420,27 @@ fn retention_requires_confirmed_serving_lease() {
     };
     assert!(view.locally_ready());
     assert!(!view.serving_confirmed());
-    view.state.write().unwrap().confirmed_mask = 1;
+    let first = view.readiness.borrow().period;
+    view.state.write().unwrap().confirmed_period = Some(first);
+    let queued = view.confirmed_serving().unwrap();
+    view.set_ready(true);
+    view.set_follower_ingress(true);
+    assert!(view.confirmed_serving() == Some(queued));
     assert!(view.serving_confirmed());
     view.set_ready(false);
     assert!(!view.serving_confirmed());
+    view.set_follower_ingress(true);
     view.set_ready(true);
+    assert!(view.locally_ready());
+    assert!(!view.serving_confirmed());
+    let next = view.readiness.borrow().period;
+    assert_ne!(first, next);
+    // A delayed retry still refers to the original serving period.
+    view.state.write().unwrap().confirmed_period = Some(first);
+    assert!(!view.serving_confirmed());
+    view.state.write().unwrap().confirmed_period = Some(next);
+    assert!(view.serving_confirmed());
+    assert!(view.confirmed_serving() != Some(queued));
     view.revoke();
     assert!(!view.serving_confirmed());
 }
