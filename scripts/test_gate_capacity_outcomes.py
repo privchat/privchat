@@ -57,6 +57,16 @@ class BatchProjection(unittest.TestCase):
         with patch("gate_capacity.subprocess.check_output", side_effect=self.read):
             return self.fixture.verify_group_batch(Path("."), 42, self.rows, soak)
 
+    def test_split_batch_requires_matching_logic_registry(self):
+        self.fixture.verify_logic_registry = True
+        self.visible = self.expected
+        with patch("gate_capacity.subprocess.check_output", side_effect=self.read) as query:
+            self.fixture.verify_group_batch(Path("."), 42, self.rows, False)
+        sql = query.call_args[0][0][-1]
+        self.assertIn("FROM privchat_client_msg_registry", sql)
+        self.assertIn("(r.server_msg_id,r.pts,r.sender_id)=(c.server_msg_id,c.pts,c.sender_id)", sql)
+        self.assertIn("WHEN r.server_msg_id IS NULL", sql)
+
     def test_soak_waits_for_projection_before_sql_and_reuses_evidence(self):
         self.assertIs(self.check(True), self.proof)
         self.assertEqual(self.events, ["barrier", "sql"])

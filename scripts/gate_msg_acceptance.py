@@ -648,6 +648,23 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
                 sql("GRANT SELECT(create_source_id) ON privchat_channels TO admin_reader")
             count = f"SELECT count(*) FROM privchat_message_dedup WHERE dedup_key='{payload['dedup_key']}'"
             assert sql(count) == "0"
+            # Fail after the PTS and message writes. A local retry by Msg
+            # would succeed as fixture owner, and must fail this scenario.
+            channel = int(direct["channel_id"])
+            state = f"""SELECT message_count,server_latest_message_pts,
+                      (SELECT current_pts FROM privchat_channel_pts WHERE channel_id={channel}),
+                      (SELECT count(*) FROM privchat_messages WHERE channel_id={channel}),
+                      (SELECT count(*) FROM privchat_commit_log WHERE channel_id={channel})
+                      FROM privchat_channels WHERE channel_id={channel}"""
+            before = sql(state)
+            assert before
+            sql("REVOKE INSERT ON privchat_message_dispatch_outbox FROM message_writer")
+            try:
+                delegated("", 500, payload=payload)
+                assert sql(count) == "0" and sql(state) == before
+            finally:
+                sql("GRANT INSERT ON privchat_message_dispatch_outbox TO message_writer")
+            print("PASS Logic outbox failure rolled back message and PTS", flush=True)
             first = delegated("", payload=payload)
             retry = delegated("", payload=payload)
             assert first["message_id"] == retry["message_id"] and sql(count) == "1"

@@ -4223,4 +4223,6 @@ and legacy writes remain in the root repository.
 
 Msg 使用 msgtrans 命令 67，traceId 由 metadata 传输。请求与回复各限 1 MiB，标准事件采用 FlatBuffers。Logic 在原有写入租约保护下执行设备或发送者检查、消息与 PTS、附件、幂等登记、投递快照和 outbox 事务，提交前再次核实写者与租约。超时或丢回复时结果未知，禁止自动切回本地写库。调用方重试必须保留原有幂等键。外层事务中的群操作、其他业务读写和 Raft 提案路径仍保留原有实现。
 
-初次提交已通过编解码测试。独立数据库角色、实际请求、故障恢复和长稳验收仍待核实。
+本机以两个 Gate、一个 Msg、一个 Logic 和两个 File 跑通 SDK 联调。测试用 PostgreSQL 触发器约束客户端幂等登记的写入角色与应用名。撤销 Logic 的 outbox 插入权限后，发送失败，消息、频道头、PTS、提交日志和幂等记录均无残留。恢复权限并用原键重试，返回同一条消息。该演练覆盖单 Msg，不能证明 Raft 切主安全。
+
+四服务短压测可运行 `bash scripts/gate-msg-e2e.sh multi --directory --capacity group --groups 2 --group-rounds 2`。每批按频道与 PTS 范围比对消息、提交、投递和已接受的幂等记录。开发构建混用 Debug Msg/Logic 和 Release Gate/File 期间，有一次两组共 400 条消息、3,200 条接收记录核对成功，但其中一组 P99 达 1,118.523 ms，超出门槛。另一次有发送进程在第一批完成前退出。容量和长稳验收均未通过，不能据此估算生产吞吐。

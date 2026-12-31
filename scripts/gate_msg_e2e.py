@@ -78,8 +78,8 @@ if args.remote_projection:
         parser.error("--remote-projection requires three voters and soak, crash (two groups) or burst (one or four groups)")
     args.directory = True
 single_directory = args.directory and not (args.raft or args.raft_release or args.raft_groups > 1 or args.replace_voter)
-if single_directory and (not __debug__ or args.mode != "multi" or args.transport != "tcp" or args.proxy or args.capacity or args.acceptance or args.restart or args.pool or args.remote_projection):
-    parser.error("standalone discovery requires multi SDK smoke without restart or capacity modes")
+if single_directory and (not __debug__ or args.mode != "multi" or args.transport != "tcp" or args.proxy or args.capacity not in (None,"group") or args.acceptance or args.restart or args.pool or args.remote_projection):
+    parser.error("standalone discovery requires multi SDK smoke or group capacity without restart")
 if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate")
                        or ((args.follower_ingress or args.routed_ingress or args.pool) and not routed_split)
                        or args.single_seed or args.archive_restore):
@@ -624,6 +624,16 @@ with ExitStack() as stack:
                                   msg_issuer=single_directory, routed=routed_split)
             logic_env = dict(db)
             if single_directory:
+                def role_url(role):
+                    if not args.capacity:
+                        return db["DATABASE_URL"].replace("fixture@", role+"@")
+                    # Scope the generated password to one role and keep it out of argv.
+                    secret = secrets.token_hex(24)
+                    subprocess.run(["psql", audit_url, "-Xq", "-v", "ON_ERROR_STOP=1"],
+                                   cwd=tmp, env=env, input=f"ALTER ROLE {role} PASSWORD '{secret}';",
+                                   text=True, check=True, timeout=10)
+                    return db["DATABASE_URL"].replace(f"fixture:{password}@", f"{role}:{secret}@")
+
                 # Reuse one PostgreSQL backend across transactions. An IMMUTABLE
                 # wrapper around now() would freeze time at the first EXECUTE.
                 ticks = subprocess.check_output(
@@ -664,22 +674,26 @@ with ExitStack() as stack:
                 sql("CREATE ROLE call_sweeper LOGIN; ALTER ROLE call_sweeper SET log_statement='all'; "
                     + CALL_SWEEP_GRANTS)
                 logic_env["PRIVCHAT_CALL_SWEEP_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "call_sweeper@") + "?application_name=logic-sweep")
+                    role_url("call_sweeper") + "?application_name=logic-sweep")
                 discovery_env["1"]["PRIVCHAT_LOOKUP_FAILURES"] = "1"
                 discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
-                from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS
+                from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS, MESSAGE_COMMIT_GRANTS
+                sql(MESSAGE_COMMIT_GRANTS)
+                logic_env["PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL"] = (
+                    role_url("message_writer") + "?application_name=logic-messages")
+                discovery_env["1"]["PRIVCHAT_REMOTE_MESSAGE_COMMIT"] = "1"
                 sql("CREATE ROLE call_mutator LOGIN; CREATE ROLE call_effect_writer LOGIN; "
                     "ALTER ROLE call_effect_writer SET log_statement='all'; "
                     + CALL_MUTATION_GRANTS + CALL_EFFECT_GRANTS)
                 (tmp / "rtc.json").write_text(json.dumps({"enabled": True, "peer": {"enabled": True}}))
                 logic_env["PRIVCHAT_CALL_CONFIG"] = str(tmp / "rtc.json")
                 logic_env["PRIVCHAT_CALL_MUTATION_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "call_mutator@") + "?application_name=logic-mutation")
+                    role_url("call_mutator") + "?application_name=logic-mutation")
                 logic_env["PRIVCHAT_CALL_EFFECT_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "call_effect_writer@") + "?application_name=logic-effects")
+                    role_url("call_effect_writer") + "?application_name=logic-effects")
                 discovery_env["1"]["PRIVCHAT_REMOTE_CALL_EFFECTS"] = "1"
                 logic_env["PRIVCHAT_CHANNEL_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "channel_writer@") + "?application_name=logic-channels")
+                    role_url("channel_writer") + "?application_name=logic-channels")
                 discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"
                 sql("""CREATE ROLE admin_reader LOGIN;
                        ALTER ROLE admin_reader SET log_statement='all';
@@ -689,14 +703,14 @@ with ExitStack() as stack:
                          ON privchat_channels TO admin_reader;
                        GRANT SELECT(group_id,user_id,left_at) ON privchat_group_members TO admin_reader""")
                 logic_env["PRIVCHAT_ADMIN_READ_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "admin_reader@") + "?application_name=logic-planner")
+                    role_url("admin_reader") + "?application_name=logic-planner")
                 discovery_env["1"]["PRIVCHAT_REMOTE_ADMIN_READS"] = "1"
                 sql("""CREATE ROLE history_reader LOGIN;
                        ALTER ROLE history_reader SET log_statement='all';
                        GRANT SELECT ON privchat_login_logs TO history_reader""")
                 logic_env["PRIVCHAT_MODERATION_DATABASE_URL"] = db["DATABASE_URL"]
                 logic_env["PRIVCHAT_LOGIN_HISTORY_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "history_reader@") + "?application_name=logic-planner")
+                    role_url("history_reader") + "?application_name=logic-planner")
                 sql("""CREATE ROLE login_writer LOGIN;
                        GRANT SELECT, INSERT, UPDATE(notification_sent,notification_method,notification_sent_at)
                           ON privchat_login_logs TO login_writer;
@@ -743,7 +757,7 @@ with ExitStack() as stack:
                        CREATE TRIGGER check_login_writer BEFORE INSERT ON privchat_login_logs
                           FOR EACH ROW EXECUTE FUNCTION check_login_writer()""")
                 logic_env["PRIVCHAT_LOGIN_WRITE_DATABASE_URL"] = (
-                    db["DATABASE_URL"].replace("fixture@", "login_writer@") + "?application_name=logic-login")
+                    role_url("login_writer") + "?application_name=logic-login")
                 discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_HISTORY"] = "1"
                 discovery_env["1"]["PRIVCHAT_REMOTE_LOGIN_WRITE"] = "1"
                 for mode in ({}, {**discovery_env["1"], "PRIVCHAT_RAFT_CONFIG": "raft.toml"}):
@@ -1140,8 +1154,14 @@ with ExitStack() as stack:
                 print("PASS expired soak login audit 12 accounts", 12 * expected, "tokens", flush=True)
 
             capacity.expiry_probe = expiry_clients, audit_login
+        capacity.verify_logic_registry = single_directory
         capacity.run(args.capacity, args.seconds, args.groups, args.group_rounds or 10,
                      verify=verify_voters if args.raft else None)
+        if single_directory:
+            expected = args.groups * (args.group_rounds or 10) * 100
+            actual = int(sql("SELECT count(*) FROM privchat_client_msg_registry"))
+            assert actual >= expected and logic.poll() is None and uploads.ready(), (actual, expected)
+            print("PASS split group Logic registry", actual, "expected at least", expected, flush=True)
         if split_soak:
             uploads.issue()
             for part in range(3):
@@ -2475,6 +2495,8 @@ with ExitStack() as stack:
         until(call_history.completed, 60)
         print("PASS call summary retained ID and PTS across Msg restart", flush=True)
         verify_call_effects(pg_log)
+        assert sql("SELECT count(*)>0 FROM privchat_client_msg_registry") == "t"
+        print("PASS independent Logic message writer enforced by PostgreSQL", flush=True)
         print("PASS standalone Logic call effect poll with dedicated role", flush=True)
         verify_call_sweep(pg_log)
         print("PASS standalone Logic call sweep with dedicated role", flush=True)

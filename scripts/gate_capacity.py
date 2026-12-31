@@ -538,6 +538,15 @@ class Capacity:
         # Group batches use wire Group=2 in the commit and DB Group=1
         # in the outbox. Event kind 1 is a new message.
         bounds = f"channel_id={int(channel)} AND pts BETWEEN {int(first)} AND {int(last)}"
+        registry_join = registry_check = ""
+        if getattr(self, "verify_logic_registry", False):
+            # Check each acknowledged message in this snapshot. Extra registry
+            # entries for one commit duplicate the row and also fail comparison.
+            registry_join = f"""LEFT JOIN (
+                SELECT server_msg_id,pts,sender_id FROM privchat_client_msg_registry
+                WHERE {bounds} AND decision='accepted'
+            ) r ON (r.server_msg_id,r.pts,r.sender_id)=(c.server_msg_id,c.pts,c.sender_id)"""
+            registry_check = "WHEN r.server_msg_id IS NULL THEN 'missing_logic_registry'"
         query = f"""WITH commits AS (
                 SELECT id,server_msg_id,pts,sender_id,channel_id,channel_type,server_timestamp
                 FROM privchat_commit_log WHERE {bounds}
@@ -554,9 +563,11 @@ class Capacity:
                 WHEN o.event_id IS NULL THEN 'missing_dispatch'
                 WHEN (o.pts,o.channel_id,o.channel_type,o.sender_id,o.event_kind) IS DISTINCT FROM
                      (c.pts,c.channel_id,1,c.sender_id,1) THEN 'dispatch_mismatch'
+                {registry_check}
                 ELSE c.server_msg_id::text END, coalesce(c.pts,m.pts)
             FROM commits c FULL JOIN messages m ON m.pts=c.pts
             LEFT JOIN privchat_message_dispatch_outbox o ON o.event_id=c.id
+            {registry_join}
             ORDER BY coalesce(c.pts,m.pts)"""
 
         def read():

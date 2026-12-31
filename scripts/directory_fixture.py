@@ -1011,3 +1011,31 @@ class HistoryHandoff:
             FROM privchat_calls,history_attempt WHERE call_id=880077""") != "t":
             raise ValueError("call summary changed or invalid lease takeover")
         return True
+
+# Dedicated standalone message writer. No directory mutation or account administration.
+MESSAGE_COMMIT_GRANTS = """
+CREATE ROLE message_writer LOGIN;
+GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO message_writer;
+GRANT UPDATE(revision) ON privchat_service_directory TO message_writer;
+GRANT UPDATE(ready) ON privchat_service_slots TO message_writer;
+GRANT SELECT(user_id,device_id,session_version,session_state),UPDATE(updated_at) ON privchat_devices TO message_writer;
+GRANT SELECT(user_id,user_type,status),UPDATE(updated_at) ON privchat_users TO message_writer;
+GRANT SELECT,UPDATE(server_latest_message_pts,server_latest_message_id,last_message_id,last_message_at,message_count,updated_at)
+    ON privchat_channels TO message_writer;
+GRANT SELECT ON privchat_group_members,privchat_channel_participants TO message_writer;
+GRANT SELECT(file_id,uploader_id,business_type,business_id),UPDATE(business_type,business_id)
+    ON privchat_file_uploads TO message_writer;
+GRANT SELECT,INSERT,UPDATE ON privchat_channel_pts TO message_writer;
+GRANT SELECT,INSERT ON privchat_messages,privchat_message_dedup,privchat_client_msg_registry,privchat_commit_log,
+    privchat_message_dispatch_outbox,privchat_message_dispatch_recipient,privchat_message_file_refs TO message_writer;
+GRANT USAGE ON SEQUENCE privchat_channel_entity_sync_version_seq,privchat_commit_log_id_seq TO message_writer;
+CREATE FUNCTION require_message_writer() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF current_user <> 'message_writer' OR current_setting('application_name') <> 'logic-messages' THEN
+        RAISE EXCEPTION 'unexpected message writer';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER require_message_writer BEFORE INSERT ON privchat_client_msg_registry
+    FOR EACH ROW EXECUTE FUNCTION require_message_writer();
+"""
