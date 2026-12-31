@@ -105,14 +105,17 @@ def main(profile, download=False, directory=False):
                 verify_download([header, *output.splitlines()], profile)
                 return
             if directory:
-                from directory_fixture import CHANNEL_WRITER_GRANTS, CALL_SWEEP_GRANTS, CALL_INVITE_GRANTS, CALL_MUTATION_GRANTS, CALL_PEER_GRANTS, RTC_WRITER_GRANTS
+                from directory_fixture import CHANNEL_WRITER_GRANTS, CALL_SWEEP_GRANTS, CALL_INVITE_GRANTS, CALL_MUTATION_GRANTS, CALL_PEER_GRANTS, RTC_WRITER_GRANTS, CALL_EFFECT_GRANTS
                 run("psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "directory_test",
                     input="CREATE ROLE channel_writer LOGIN;\n" + CHANNEL_WRITER_GRANTS
                           + "CREATE ROLE call_sweeper LOGIN;\n" + CALL_SWEEP_GRANTS
                           + "CREATE ROLE call_inviter LOGIN;\n" + CALL_INVITE_GRANTS
                           + "CREATE ROLE call_mutator LOGIN;\n" + CALL_MUTATION_GRANTS
                           + "CREATE ROLE call_signaller LOGIN;\n" + CALL_PEER_GRANTS
-                          + "CREATE ROLE rtc_writer LOGIN;\n" + RTC_WRITER_GRANTS, text=True)
+                          + "CREATE ROLE rtc_writer LOGIN;\n" + RTC_WRITER_GRANTS
+                          + "CREATE ROLE call_effect_writer LOGIN;\n" + CALL_EFFECT_GRANTS, text=True)
+                env["PRIVCHAT_TEST_CALL_EFFECT_URL"] = (
+                    "postgres://call_effect_writer@" + quote(tmp, safe="") + "/directory_test")
                 env["PRIVCHAT_TEST_RTC_URL"] = (
                     "postgres://rtc_writer@" + quote(tmp, safe="") + "/directory_test")
                 env["PRIVCHAT_TEST_CALL_PEER_URL"] = (

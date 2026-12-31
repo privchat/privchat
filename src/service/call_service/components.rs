@@ -22,6 +22,12 @@ fn error(failure: Failure) -> ServerError {
 impl CallService {
     /// Expire durable leases even without credentials; false forbids worker media dispatch.
     pub async fn sweep_for_worker(&self) -> RpcResult<bool> {
+        if std::env::var("PRIVCHAT_REMOTE_CALL_EFFECTS").as_deref() == Ok("1")
+            && std::env::var("PRIVCHAT_REMOTE_CALL_SWEEP").as_deref() == Ok("1")
+        {
+            self.sweep().await?;
+            return Ok(true);
+        }
         match self.runtime().await {
             Ok(runtime) => {
                 runtime.sweep().await?;

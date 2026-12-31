@@ -46,12 +46,15 @@ class FileEvidence(unittest.TestCase):
             "PASS signed HTTPS File downloads and byte ranges on three objects",
             "PASS whole upload preflight miss and hit",
             "PASS SDK chunked upload resume metadata and dedup through Msg",
+            "PASS standalone Logic call effect poll with dedicated role",
             "PASS standalone Logic call sweep with dedicated role",
             "PASS Logic executed four SDK existence checks",
             "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
             "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
         ]
+        with self.assertRaises(ValueError):
+            audit.verify_standalone(rows[:1] + ["PASS standalone Logic call effect poll with dedicated role"] + rows[1:], "phase3-123")
         checked = audit.verify_standalone(rows, "phase3-123")
         self.assertEqual(checked["claimed"], 3)
         self.assertEqual(checked["checked_channels"], 12)

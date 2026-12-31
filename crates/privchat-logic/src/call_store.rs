@@ -263,9 +263,8 @@ pub struct PendingEffect {
 pub async fn next_effect(tx: &mut Tx<'_>) -> Result<Option<PendingEffect>> {
     let row: Option<(i64, i64, String, Value)> = sqlx::query_as(
         "SELECT id,call_id,kind,payload FROM privchat_call_effects
-         WHERE NOT completed AND next_attempt_at <= $1 ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1",
+         WHERE NOT completed AND next_attempt_at <= (extract(epoch from statement_timestamp())*1000)::bigint ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1",
     )
-    .bind(now())
     .fetch_optional(&mut **tx)
     .await?;
     let Some((id, call_id, kind, payload)) = row else {
@@ -440,3 +439,5 @@ pub mod config;
 pub mod mutation;
 pub mod peer;
 pub mod rtc;
+#[cfg(feature="directory-link")]
+pub mod effects;

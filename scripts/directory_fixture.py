@@ -916,3 +916,19 @@ GRANT SELECT(component,revision,settings),INSERT(component,revision,settings),UP
 GRANT SELECT(call_id,state,document) ON privchat_calls TO rtc_writer;
 GRANT SELECT(call_id,kind,completed) ON privchat_call_effects TO rtc_writer;
 """
+
+# State visibility can expire a call and reconcile its notification rows.
+CALL_EFFECT_GRANTS = CALL_SWEEP_GRANTS.replace("call_sweeper", "call_effect_writer") + """
+GRANT SELECT(id,call_id,kind,payload,completed,next_attempt_at,lease_id,lease_boot),
+      UPDATE(completed,next_attempt_at,lease_id,lease_boot) ON privchat_call_effects TO call_effect_writer;
+GRANT SELECT(history_message_id),UPDATE(history_message_id) ON privchat_calls TO call_effect_writer;
+"""
+
+
+def verify_call_effects(log):
+    roles = re.findall(
+        rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT id,call_id,kind,payload FROM privchat_call_effects"
+        rb"\s+WHERE NOT completed AND next_attempt_at <= [^\n]+ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1[ \t]*$",
+        log.read_bytes())
+    if not roles or set(roles) != {b"logic-effects"}:
+        raise ValueError("missing or unexpected call effect polling role")

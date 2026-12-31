@@ -3960,7 +3960,7 @@ cannot take over the claim. Heartbeats and same-device SFU renewals
 preserve the call version. Expiry can still commit when admission fails.
 The state, effects and reply journal share a PostgreSQL transaction
 fenced against writer changes. These commands do not enter the Raft log.
-The media cleanup worker still uses the root adapter.
+Media cleanup can use the independent effect worker described below.
 
 ## Writer lock diagnostics during soak
 
@@ -4021,8 +4021,7 @@ role needs the permissions in `RTC_WRITER_GRANTS` in
 the business and directory writers. After provisioning Logic, enable
 `PRIVCHAT_REMOTE_RTC=1` on registered standalone Msg or regional planners.
 Keep call policy, credential references and environment provisioning
-consistent across hosts. The compatibility media worker still resolves
-its own runtime and credentials.
+consistent across hosts. The embedded media worker resolves its own runtime and credentials.
 
 Authenticated discovery and the existing service-key-only HTTP routes
 use msgtrans operations 63 (regional) and 64 (standalone). The HTTP
@@ -4051,3 +4050,43 @@ pool acquisition from SQL execution. Subsequent runs record `grant_pool`
 and `grant_query` separately under the original deadline. The summary
 parser also accepts the earlier `grant` label. A timeout still rejects
 the operation. These diagnostics do not establish the cause of that failure.
+
+## Independent call effect worker
+
+Apply migration 019 and configure the call mutation writer first. Give
+each Logic read listener a `PRIVCHAT_CALL_EFFECT_DATABASE_URL` for the
+same business database. See `CALL_EFFECT_GRANTS` in
+`scripts/directory_fixture.py`. Set `PRIVCHAT_REMOTE_CALL_EFFECTS=1` on
+registered Msg writers after upgrading Logic. With remote sweep also
+enabled, the periodic loop no longer loads the embedded RTC runtime
+before polling. Operations 65 (regional) and 66 (standalone) use the
+existing authenticated msgtrans link with trace metadata. There is no
+automatic fallback to embedded dispatch.
+
+Msg triggers polling every two seconds. Logic locks a due row with
+`FOR UPDATE SKIP LOCKED` and handles LiveKit cleanup directly. Cleanup
+uses the deployment's credentials, disables redirects and has a three
+second budget within the writer transaction. A success or Twirp
+`not_found` completes the task. A bare HTTP 404 schedules a retry.
+Configuration changes remain blocked while required media effects are
+pending.
+
+For state and history, Logic commits a random lease ID, the requesting
+Msg boot UUID and a 45-second database-clock deadline before replying.
+Msg limits dispatch to 25 seconds. It never holds the regional order
+guard across a history proposal. State delivery asks Logic for the
+current authorized snapshot for each recipient. A denied recipient is
+skipped. A failed read retries the task. History retains the stable
+`call-summary:<call_id>` deduplication key. Only a positive message ID
+can complete a history claim, and the history link and completion commit
+together. Explicit retry clears the claim and delays the next attempt by
+five seconds. A lost reply or dead worker leaves the task eligible after
+expiry. Late, duplicate, wrong-kind and stale writer acknowledgements
+are rejected. Delivery is at least once. Clients reconcile duplicate
+state notifications by call version.
+
+The directory fixture exercises concurrent polling, forced lease expiry,
+reclaim, stale completion, retry, history linking and cleanup through
+a loopback Twirp receiver. The history acknowledgement fixture uses a
+synthetic message ID. A full Msg restart during a real timeline send
+still requires end-to-end acceptance.

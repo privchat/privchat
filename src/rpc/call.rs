@@ -225,7 +225,16 @@ async fn handle(
     }
 }
 
+mod effects;
+use effects::{notify_user, send_summary};
+
 async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> anyhow::Result<bool> {
+    match std::env::var("PRIVCHAT_REMOTE_CALL_EFFECTS") {
+        Ok(v) if v == "1" => return effects::dispatch(service, services).await,
+        Ok(v) if v != "0" => anyhow::bail!("invalid effect configuration"),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("invalid effect configuration"),
+        _ => (),
+    }
     // Lock the work item across bounded effects. Crash before completion causes replay;
     // history writes have a permanent dedup key, state consumers use call.version.
     let mut tx = service.pool.begin().await?;
@@ -244,26 +253,13 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
                     // The authority read can expire a lease or advance the call while this
                     // effect waits. Never send the snapshot read before that check.
                     let Some(current) = visible_state_recipient(service.get(participant.user_id,call.call_id).await)? else { continue; };
-                    let bytes = state_notification(current)?;
-                    for connection in services.connection_manager.get_user_connections(participant.user_id).await {
-                        let transport = services.connection_manager.transport_server.read().await;
-                        let Some(server) = transport.as_ref() else { anyhow::bail!("Call transport unavailable"); };
-                        tokio::time::timeout(std::time::Duration::from_secs(5), server.send_with_options(connection.session_id,bytes.clone().into(),MessageType::RpcRequest as u8)).await??;
-                    }
+                    notify_user(services,participant.user_id,current).await?;
                 }
             }
             "history" => {
                 if effect.history_message_id.is_none() {
-                    let content = json!({"event":"call.ended","call_id":call.call_id,"media_kind":call.media_kind,
-                        "duration_ms":call.answered_at_ms.zip(call.ended_at_ms).map(|(a,b)|(b-a).max(0)).unwrap_or(0),"end_reason":call.end_reason});
-                    let result = services.message_service.send_message(ServerSendMessageRequest {
-                        channel_id:call.channel_id,sender_id:crate::config::SYSTEM_USER_ID,content:content.to_string(),
-                        message_type:privchat_protocol::ContentMessageType::System, metadata:content,
-                        channel_type:document["channel_type"].as_u64().unwrap_or(0) as u8 + 1,
-                        recipient_user_ids:call.participants.iter().map(|p|p.user_id).collect(),
-                        dedup_key:Some(format!("call-summary:{}",call.call_id)),attachment_refs_override:None,
-                    }).await?;
-                    effect.link_history(&mut tx, result.message_id as u64).await?;
+                    let message = send_summary(services,&call,document["channel_type"].as_u64().unwrap_or(0) as u8 + 1).await?;
+                    effect.link_history(&mut tx, message).await?;
                 }
             }
             "delete_room" => service.media_cleanup(&call,None).await?,

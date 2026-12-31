@@ -954,7 +954,7 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_)) {
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..)) {
             Duration::from_millis(4500)
         } else {
             Duration::from_millis(500)

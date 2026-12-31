@@ -126,11 +126,13 @@ def verify_standalone(lines, profile):
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
     if (lines[:1] != [f"isolated {profile} release"]
+            or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, demotion, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
-            or lines[-7:] != ["PASS whole upload preflight miss and hit",
+            or lines[-8:] != ["PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
+                              "PASS standalone Logic call effect poll with dedicated role",
                               "PASS standalone Logic call sweep with dedicated role",
                               "PASS Logic executed four SDK existence checks",
                               heads[0],

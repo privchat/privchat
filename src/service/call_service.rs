@@ -3,7 +3,7 @@ use super::call_config::CallConfig;
 use crate::rpc::error::{RpcError, RpcResult};
 use privchat_protocol::rpc::call::*;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use privchat_logic::call_store::{self as store, reads::Lookup};
 pub mod components;
@@ -18,9 +18,6 @@ fn db(_: sqlx::Error) -> RpcError {
         privchat_protocol::ErrorCode::ServiceUnavailable,
         "Call storage unavailable".into(),
     )
-}
-fn now() -> i64 {
-    chrono::Utc::now().timestamp_millis()
 }
 fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(|_| RpcError::internal("Call encoding failed"))
@@ -340,9 +337,6 @@ impl CallService {
     pub fn room(call: &CallSnapshot) -> String {
         store::mutation::Media::room(call)
     }
-    fn token(&self, claims: Value) -> RpcResult<String> {
-        self.media().token(claims).map_err(|_| RpcError::internal("Call credential generation failed"))
-    }
     pub fn join_token(&self, call: &CallSnapshot, actor: u64, device: &str, expires: i64) -> RpcResult<String> {
         if call.transport != CallTransport::Livekit {
             return Err(RpcError::forbidden("Peer calls do not receive SFU credentials"));
@@ -361,55 +355,8 @@ impl CallService {
         let mut tx = self.pool.begin().await.map_err(db)?;
         let runtime = self.runtime_in(&mut tx).await?;
         let service = &runtime;
-        let (key, _) = service
-            .credentials
-            .as_ref()
-            .ok_or_else(|| RpcError::internal("LiveKit unavailable"))?;
-        let grant = if identity.is_some() {
-            json!({"roomAdmin":true,"room":Self::room(call)})
-        } else {
-            json!({"roomCreate":true})
-        };
-        let token =
-            service.token(json!({"iss":key,"nbf":now()/1000-5,"exp":now()/1000+60,"video":grant}))?;
-        let method = if identity.is_some() {
-            "RemoveParticipant"
-        } else {
-            "DeleteRoom"
-        };
-        let mut base = url::Url::parse(&service.config.livekit_url)
-            .map_err(|_| RpcError::internal("Invalid LiveKit URL"))?;
-        let scheme = if base.scheme() == "wss" {
-            "https"
-        } else {
-            "http"
-        };
-        base.set_scheme(scheme)
-            .map_err(|_| RpcError::internal("Invalid LiveKit URL"))?;
-        base.set_path(&format!("/twirp/livekit.RoomService/{method}"));
-        let body = match identity {
-            Some(id) => json!({"room":Self::room(call),"identity":id}),
-            None => json!({"room":Self::room(call)}),
-        };
-        let response = reqwest::Client::new()
-            .post(base)
-            .timeout(std::time::Duration::from_secs(5))
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| RpcError::internal("LiveKit cleanup unavailable"))?;
-        if response.status().is_success() {
-            tx.commit().await.map_err(db)?;
-            return Ok(());
-        }
-        // Only Twirp not_found is an idempotent success, not every HTTP 404.
-        let body: Value = response.json().await.unwrap_or(Value::Null);
+        service.media().cleanup(call, identity).await.map_err(|_| RpcError::internal("LiveKit cleanup failed"))?;
         tx.commit().await.map_err(db)?;
-        if body.get("code").and_then(Value::as_str) == Some("not_found") {
-            Ok(())
-        } else {
-            Err(RpcError::internal("LiveKit cleanup rejected"))
-        }
+        Ok(())
     }
 }

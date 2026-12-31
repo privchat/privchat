@@ -7,6 +7,18 @@ from unittest.mock import Mock, patch
 
 
 class LoginEvidence(unittest.TestCase):
+    def test_effect_poll_requires_dedicated_role_and_complete_lock_query(self):
+        from directory_fixture import verify_call_effects
+        line = (b"logic-effects LOG: execute sqlx_s_2: SELECT id,call_id,kind,payload FROM privchat_call_effects\n"
+                b"         WHERE NOT completed AND next_attempt_at <= (extract(epoch from statement_timestamp())*1000)::bigint ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1\n")
+        log = Mock()
+        log.read_bytes.return_value = line * 2
+        verify_call_effects(log)
+        for data in (b"", line[:-5], line + line.replace(b"logic-effects", b"msg")):
+            log.read_bytes.return_value = data
+            with self.assertRaises(ValueError):
+                verify_call_effects(log)
+
     def test_call_sweep_requires_only_dedicated_logic_connection(self):
         from directory_fixture import verify_call_sweep
         line = (b"logic-sweep LOG: execute sqlx_s_1: SELECT call_id FROM privchat_calls "

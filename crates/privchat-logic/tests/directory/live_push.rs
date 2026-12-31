@@ -85,11 +85,18 @@ pub(super) async fn exercise(
     } else {
         db.to_owned()
     };
+    let effect_writer = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
+        std::env::var("PRIVCHAT_TEST_CALL_EFFECT_URL")?
+    } else {
+        db.to_owned()
+    };
     let service = ModerationService::connect(db)
         .await?
         .with_channels(&writer)
         .await?
         .with_call_mutations(&mutator, config)
+        .await?
+        .with_call_effects(&effect_writer)
         .await?
         .with_rtc_settings(&rtc_writer)
         .await?
@@ -446,6 +453,9 @@ pub(super) async fn check_invites(
         member,
     ))
     .await?;
+    if regional {
+        Box::pin(check_media_cleanup(pool, link, id)).await?;
+    }
     cleanup_ended(pool, id).await?;
     let mut second = invitation(channel, owner, member);
     second.id = id + 10;
@@ -671,6 +681,7 @@ async fn check_peer(
     ));
     let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM privchat_call_peer_events WHERE call_id=$1) AND NOT EXISTS(SELECT FROM privchat_call_peer_commands WHERE call_id=$1) AND NOT EXISTS(SELECT FROM privchat_call_peer_rates WHERE call_id=$1)").bind(channel).fetch_one(pool).await?;
     assert!(empty);
+    Box::pin(check_effects(pool, link, regional, id, owner)).await?;
     cleanup_ended(pool, id).await?;
     sqlx::query("DELETE FROM privchat_channels WHERE channel_id=$1")
         .bind(channel)
@@ -750,6 +761,146 @@ async fn check_rtc(pool: &PgPool, link: &Remote<'_>, regional: bool) -> Result<(
     )
     .await?
     .is_ok());
+    sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc'")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn check_effects(
+    pool: &PgPool,
+    link: &Remote<'_>,
+    regional: bool,
+    id: u64,
+    owner: i64,
+) -> Result<()> {
+    use privchat_logic::call_store::effects::{
+        remote as effect, Completion::*, Reply, Request::*, Task,
+    };
+    let subject = id as i64;
+    // Keep a single state item due until recovery is checked.
+    sqlx::query("UPDATE privchat_call_effects SET next_attempt_at=9223372036854775807 WHERE call_id=$1 AND id<>(SELECT min(id) FROM privchat_call_effects WHERE call_id=$1 AND kind='state')")
+ .bind(subject).execute(pool).await?;
+    let (a, b) = tokio::join!(effect(link, regional, Poll), effect(link, regional, Poll));
+    let old = match (a?, b?) {
+        (Reply::Work(lease, Task::State(users)), Reply::Idle)
+        | (Reply::Idle, Reply::Work(lease, Task::State(users)))
+            if users.contains(&(owner as u64)) =>
+        {
+            lease
+        }
+        _ => anyhow::bail!("one live effect lease required"),
+    };
+    assert!(
+        matches!(effect(link,regional,Visible(old,owner as u64)).await?,Reply::Visible(Some(c)) if c.call_id==id && c.state==privchat_protocol::rpc::call::CallState::Ended)
+    );
+    assert!(matches!(
+        effect(link, regional, Visible(old, owner as u64 + 99)).await?,
+        Reply::Visible(None)
+    ));
+    assert!(effect(link, regional, Finish(old, History(1)))
+        .await
+        .is_err());
+    sqlx::query("UPDATE privchat_call_effects SET next_attempt_at=0 WHERE call_id=$1 AND lease_id IS NOT NULL").bind(subject).execute(pool).await?;
+    assert!(effect(link, regional, Finish(old, Delivered))
+        .await
+        .is_err());
+    let Reply::Work(new, Task::State(_)) = effect(link, regional, Poll).await? else {
+        anyhow::bail!("lost claim not recovered")
+    };
+    assert!(old != new);
+    assert!(effect(link, regional, Finish(old, Delivered))
+        .await
+        .is_err());
+    assert!(matches!(
+        effect(link, regional, Finish(new, Retry)).await?,
+        Reply::Finished
+    ));
+    assert!(matches!(effect(link, regional, Poll).await?, Reply::Idle));
+    sqlx::query("UPDATE privchat_call_effects SET next_attempt_at=0 WHERE call_id=$1")
+        .bind(subject)
+        .execute(pool)
+        .await?;
+    let mut history = false;
+    for _ in 0..10 {
+        match effect(link, regional, Poll).await? {
+            Reply::Work(lease, Task::State(_)) => {
+                effect(link, regional, Finish(lease, Delivered)).await?;
+            }
+            Reply::Work(lease, Task::History(call, kind)) => {
+                assert!(!history && kind == 1 && call.call_id == id);
+                assert!(effect(link, regional, Finish(lease, Delivered))
+                    .await
+                    .is_err());
+                effect(link, regional, Finish(lease, History(777))).await?;
+                assert!(effect(link, regional, Finish(lease, History(778)))
+                    .await
+                    .is_err());
+                history = true;
+            }
+            Reply::Idle => break,
+            _ => anyhow::bail!("unexpected remote call task"),
+        }
+    }
+    let done:bool=sqlx::query_scalar("SELECT history_message_id=777 AND NOT EXISTS (SELECT FROM privchat_call_effects WHERE call_id=$1 AND (NOT completed OR lease_id IS NOT NULL OR lease_boot IS NOT NULL)) FROM privchat_calls WHERE call_id=$1")
+ .bind(subject).fetch_one(pool).await?;
+    assert!(history && done);
+    Ok(())
+}
+
+async fn check_media_cleanup(pool: &PgPool, link: &Remote<'_>, id: u64) -> Result<()> {
+    use privchat_logic::call_store::effects::{remote as effect, Reply, Request};
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    sqlx::query("INSERT INTO privchat_component_config(component,revision,settings) VALUES('rtc','loopback',$1)")
+        .bind(serde_json::json!({"enabled":true,"livekitUrl":format!("ws://{}",http.local_addr()?),
+        "apiKeyEnv":"PC_FIXTURE_RTC_KEY","apiSecretEnv":"PC_FIXTURE_RTC_SECRET"})).execute(pool).await?;
+    sqlx::query("UPDATE privchat_call_effects SET completed=true WHERE call_id=$1 AND kind IN ('state','history')").bind(id as i64).execute(pool).await?;
+    for (method, response, done) in [
+        ("RemoveParticipant", "{}", false),
+        ("RemoveParticipant", r#"{"code":"not_found"}"#, true),
+        ("DeleteRoom", r#"{"code":"not_found"}"#, true),
+    ] {
+        let receive = async {
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(5), http.accept()).await??;
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                anyhow::ensure!(
+                    headers.len() < 8192 && reader.read_line(&mut headers).await? > 0,
+                    "missing cleanup headers"
+                );
+            }
+            assert!(headers.starts_with(&format!("POST /twirp/livekit.RoomService/{method} ")));
+            let fields = headers.to_ascii_lowercase();
+            assert!(fields.contains("\r\nauthorization: bearer "));
+            let size: usize = fields
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()?;
+            assert!(size < 8192);
+            let mut data = vec![0; size];
+            reader.read_exact(&mut data).await?;
+            let body: serde_json::Value = serde_json::from_slice(&data)?;
+            assert!(body["room"].as_str().unwrap().ends_with(&format!("-{id}")));
+            assert_eq!(body["identity"].is_string(), method == "RemoveParticipant");
+            reader.get_mut().write_all(format!("HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).as_bytes()).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = tokio::try_join!(effect(link, true, Request::Poll), receive)?;
+        assert!(matches!(
+            (result, done),
+            (Reply::Handled, true) | (Reply::Deferred, false)
+        ));
+        if !done {
+            assert_eq!(sqlx::query("UPDATE privchat_call_effects SET next_attempt_at=0 WHERE call_id=$1 AND kind='remove_participant' AND NOT completed AND next_attempt_at>0")
+                .bind(id as i64).execute(pool).await?.rows_affected(),1);
+        }
+    }
+    assert!(matches!(
+        effect(link, true, Request::Poll).await?,
+        Reply::Idle
+    ));
     sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc'")
         .execute(pool)
         .await?;

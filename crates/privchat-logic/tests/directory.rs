@@ -372,6 +372,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_CALL_EFFECT_DATABASE_URL")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_EFFECT_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_RTC_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_RTC_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_PEER_DATABASE_URL")
@@ -2723,6 +2725,8 @@ async fn check_push_handoff(
     use privchat_logic::call_store::rtc;
     assert!(rtc::remote(push_link,true,&rtc::Request::Admin).await.is_err());
     assert!(rtc::remote(push_link,true,&live_push::disable("stale")).await.is_err());
+    use privchat_logic::call_store::effects;
+    assert!(effects::remote(push_link,true,effects::Request::Poll).await.is_err());
     let stale_peer = live_push::events(owner, "stale", g as u64, 0);
     assert!(privchat_logic::call_store::peer::remote(push_link,true,&stale_peer).await.is_err());
     let stale_command = live_push::command("heartbeat", owner, "stale", g as u64);

@@ -655,6 +655,17 @@ with ExitStack() as stack:
                 logic_env["PRIVCHAT_CALL_SWEEP_DATABASE_URL"] = (
                     db["DATABASE_URL"].replace("fixture@", "call_sweeper@") + "?application_name=logic-sweep")
                 discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
+                from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS
+                sql("CREATE ROLE call_mutator LOGIN; CREATE ROLE call_effect_writer LOGIN; "
+                    "ALTER ROLE call_effect_writer SET log_statement='all'; "
+                    + CALL_MUTATION_GRANTS + CALL_EFFECT_GRANTS)
+                (tmp / "rtc.json").write_text(json.dumps({"enabled": False}))
+                logic_env["PRIVCHAT_CALL_CONFIG"] = str(tmp / "rtc.json")
+                logic_env["PRIVCHAT_CALL_MUTATION_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "call_mutator@") + "?application_name=logic-mutation")
+                logic_env["PRIVCHAT_CALL_EFFECT_DATABASE_URL"] = (
+                    db["DATABASE_URL"].replace("fixture@", "call_effect_writer@") + "?application_name=logic-effects")
+                discovery_env["1"]["PRIVCHAT_REMOTE_CALL_EFFECTS"] = "1"
                 logic_env["PRIVCHAT_CHANNEL_DATABASE_URL"] = (
                     db["DATABASE_URL"].replace("fixture@", "channel_writer@") + "?application_name=logic-channels")
                 discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"
@@ -2424,7 +2435,9 @@ with ExitStack() as stack:
         from directory_fixture import verify_device_session_reader, verify_device_writer
         verify_device_session_reader(pg_log, b"logic-channels")
         verify_device_writer(pg_log, b"logic-channels")
-        from directory_fixture import verify_call_sweep
+        from directory_fixture import verify_call_sweep, verify_call_effects
+        verify_call_effects(pg_log)
+        print("PASS standalone Logic call effect poll with dedicated role", flush=True)
         verify_call_sweep(pg_log)
         print("PASS standalone Logic call sweep with dedicated role", flush=True)
         print("PASS Logic executed four SDK existence checks", flush=True)

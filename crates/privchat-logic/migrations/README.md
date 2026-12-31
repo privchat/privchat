@@ -73,3 +73,13 @@ These checks run when a physical connection opens. Existing connections
 still depend on the writer monitor and transaction fences. After failover
 restart the writer to acquire a new session. An old pool cannot reconnect
 using a successor's lock. Redis multi mode has no single-writer witness.
+
+## Call effect leases
+
+Migration 019 adds two nullable UUID columns to `privchat_call_effects`.
+Existing pending rows need no backfill. Run the standard migrator before
+enabling remote effects. The Logic worker role needs the permissions in
+`CALL_EFFECT_GRANTS` in `scripts/directory_fixture.py`. Stop new claims and
+wait for in-flight work to finish or leases to expire before reverting to
+embedded dispatch. Retain the columns on rollback. Do not clear deadlines
+to accelerate recovery.

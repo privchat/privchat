@@ -94,7 +94,7 @@ impl Media<'_> {
     fn identity(&self, call: u64, actor: u64, device: &str) -> String {
         super::identity(call, actor, device)
     }
-    pub fn token(&self, claims: Value) -> Result<String> {
+    fn token(&self, claims: Value) -> Result<String> {
         let (_, secret) = self
             .credentials
             .as_ref()
@@ -105,6 +105,61 @@ impl Media<'_> {
             &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
         )
         .map_err(|_| anyhow!("Call credential generation failed"))
+    }
+    pub async fn cleanup(&self, call: &CallSnapshot, identity: Option<&str>) -> Result<()> {
+        if call.transport == CallTransport::Webrtc {
+            return Ok(());
+        }
+        let (key, _) = self
+            .credentials
+            .as_ref()
+            .ok_or_else(|| anyhow!("LiveKit unavailable"))?;
+        let grant = if identity.is_some() {
+            json!({"roomAdmin":true,"room":Self::room(call)})
+        } else {
+            json!({"roomCreate":true})
+        };
+        let token =
+            self.token(json!({"iss":key,"nbf":now()/1000-5,"exp":now()/1000+60,"video":grant}))?;
+        let method = if identity.is_some() {
+            "RemoveParticipant"
+        } else {
+            "DeleteRoom"
+        };
+        let mut base = url::Url::parse(&self.config.livekit_url)
+            .map_err(|_| anyhow!("Invalid LiveKit URL"))?;
+        let scheme = if base.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        base.set_scheme(scheme)
+            .map_err(|_| anyhow!("Invalid LiveKit URL"))?;
+        base.set_path(&format!("/twirp/livekit.RoomService/{method}"));
+        let body = match identity {
+            Some(id) => json!({"room":Self::room(call),"identity":id}),
+            None => json!({"room":Self::room(call)}),
+        };
+        let response = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .post(base)
+            .timeout(std::time::Duration::from_secs(5))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| anyhow!("LiveKit cleanup unavailable"))?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        // Only Twirp not_found is an idempotent success, not every HTTP 404.
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if body.get("code").and_then(Value::as_str) == Some("not_found") {
+            Ok(())
+        } else {
+            Err(anyhow!("LiveKit cleanup rejected"))
+        }
     }
     pub fn join_token(
         &self,

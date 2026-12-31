@@ -64,6 +64,7 @@ pub enum Query<'a> {
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
+    CallEffect(&'a [u8], bool),
     CallRtc(&'a [u8], bool),
     CallPeer(&'a [u8], bool),
     CallMutation(&'a [u8], bool),
@@ -177,6 +178,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::CallEffect(data, regional) => {
+                ensure!((1..=256).contains(&data.len()), "invalid call effect");
+                b.put_u8(if regional { 65 } else { 66 });
+                b.put_slice(data);
             }
             Self::CallRtc(data, regional) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid call rtc");
@@ -441,6 +447,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 65 | 66) {
+            ensure!((1..=256).contains(&r.0.len()), "invalid call effect");
+            return Ok((token, Self::CallEffect(r.0, kind == 65)));
         }
         if matches!(kind, 63 | 64) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid call rtc");
@@ -948,6 +958,9 @@ impl Remote<'_> {
         };
         self.view.moderation_call(request, self.trace).await
     }
+    pub async fn call_effect(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::CallEffect(data, regional), self.trace).await
+    }
     pub async fn call_rtc(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::CallRtc(data, regional), self.trace).await
     }
@@ -1406,6 +1419,10 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     for mode in [true, false] {
+        let effect = Query::CallEffect(&[1, 2],mode).encode(t)?;
+        assert!(matches!(Query::decode(&effect)?.1, Query::CallEffect([1,2],m) if m == mode));
+        assert!(Query::CallEffect(&[],mode).encode(t).is_err());
+        assert!(Query::CallEffect(&vec![1; 256+1],mode).encode(t).is_err());
         let rtc = Query::CallRtc(&[1, 2],mode).encode(t)?;
         assert!(matches!(Query::decode(&rtc)?.1, Query::CallRtc([1,2],m) if m == mode));
         assert!(Query::CallRtc(&[],mode).encode(t).is_err());
