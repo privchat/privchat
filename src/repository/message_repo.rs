@@ -2603,17 +2603,43 @@ mod atomic_dispatch_tests {
             Err(DatabaseError::Unauthorized(_))));
         assert!(matches!(repo.commit_with_device(request.clone(), fence(1)).await,
             Err(DatabaseError::Unauthorized(_))));
-        let DeviceCommit::Full(result) = repo.commit_with_device(request.clone(), fence(2))
+        sqlx::query("DELETE FROM privchat_channel_pts WHERE channel_id=$1")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
+        let mut first = request.clone();
+        first.message.pts = Some(899);
+        let DeviceCommit::Full(result) = repo.commit_with_device(first, fence(2))
             .await.expect("atomic message commit") else { panic!("unexpected replay") };
         assert!(result.inserted);
-        // Force a registry conflict after message, head and outbox writes.
-        // Only a matching timeline may reuse the original commit.
+        assert_eq!(result.message.pts, Some(1));
+        // Both attempts allocate a PTS and snapshot recipients before the
+        // registry rejects them. Neither may advance the committed prefix.
         let mut retry = request.clone();
         retry.message.message_id += 1;
-        let DeviceCommit::Full(replayed) = repo.commit_with_device(retry.clone(), fence(2))
-            .await.unwrap() else { panic!("unexpected compact receipt") };
-        assert!(!replayed.inserted);
-        assert_eq!(replayed.message.message_id, MESSAGE_ID);
+        let mut concurrent = retry.clone();
+        concurrent.message.message_id += 1;
+        let (a, b) = tokio::join!(
+            repo.commit_with_device(retry.clone(), fence(2)),
+            repo.commit_with_device(concurrent, fence(2)),
+        );
+        for response in [a, b] {
+            let DeviceCommit::Full(replayed) = response.unwrap() else {
+                panic!("unexpected compact receipt")
+            };
+            assert!(!replayed.inserted);
+            assert_eq!(replayed.message.message_id, MESSAGE_ID);
+            assert_eq!(replayed.message.pts, Some(1));
+        }
+        let prefix: (i64, i64, i64) = sqlx::query_as(
+            "SELECT current_pts,
+                    (SELECT count(*) FROM privchat_commit_log WHERE channel_id=$1),
+                    (SELECT count(*) FROM privchat_message_dispatch_outbox WHERE channel_id=$1)
+             FROM privchat_channel_pts WHERE channel_id=$1",
+        )
+        .bind(GROUP_ID)
+        .fetch_one(repo.pool())
+        .await
+        .unwrap();
+        assert_eq!(prefix, (1, 1, 1));
         sqlx::query("UPDATE privchat_client_msg_registry SET channel_type=1 WHERE sender_id=$1 AND device_id=$2")
             .bind(OWNER_ID).bind(&device).execute(repo.pool()).await.unwrap();
         assert!(matches!(repo.commit_with_device(retry, fence(2)).await,

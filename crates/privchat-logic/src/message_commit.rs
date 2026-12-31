@@ -169,25 +169,39 @@ async fn create_dispatch_snapshot_in_tx(
     }
     let membership_version = channel.get::<i64, _>("membership_version");
 
-    sqlx::query(
-        r#"
-        INSERT INTO privchat_message_dispatch_outbox
-            (event_id, channel_id, channel_type, pts, sender_id, event_kind,
-             membership_version, status, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
-        "#,
-    )
-    .bind(event_id)
-    .bind(channel_id)
-    .bind(channel_type)
-    .bind(pts)
-    .bind(sender_id)
-    .bind(event_kind)
-    .bind(membership_version)
-    .bind(now)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| CommitError::Database(format!("Failed to create dispatch outbox: {e}")))?;
+    // Keep the membership query in a fresh statement after FOR UPDATE.
+    // RETURNING ties every recipient to the inserted outbox row. A suppressed
+    // insert produces zero recipients and fails the transaction below.
+    macro_rules! snapshot {
+        ($members:literal) => {
+            sqlx::query(concat!(
+                r#"
+                WITH pending AS (
+                    INSERT INTO privchat_message_dispatch_outbox
+                        (event_id, channel_id, channel_type, pts, sender_id, event_kind,
+                         membership_version, status, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+                    RETURNING event_id
+                )
+                INSERT INTO privchat_message_dispatch_recipient
+                    (event_id, user_id, state, attempts, next_attempt_at)
+                SELECT pending.event_id, members.user_id, 0, 0, $8
+                FROM pending CROSS JOIN ("#,
+                $members,
+                r#") AS members
+                ON CONFLICT (event_id, user_id) DO NOTHING
+                "#
+            ))
+            .bind(event_id)
+            .bind(channel_id)
+            .bind(channel_type)
+            .bind(pts)
+            .bind(sender_id)
+            .bind(event_kind)
+            .bind(membership_version)
+            .bind(now)
+        };
+    }
 
     // Direct membership is stored on the channel row; group membership is
     // authoritative in group_members. Room-like channels retain the
@@ -206,55 +220,21 @@ async fn create_dispatch_snapshot_in_tx(
             if let Some(u) = channel.get::<Option<i64>, _>("direct_user2_id") {
                 users.push(u);
             }
-            sqlx::query(
-                r#"
-                INSERT INTO privchat_message_dispatch_recipient
-                    (event_id, user_id, state, attempts, next_attempt_at)
-                SELECT $1, u, 0, 0, $3
-                FROM unnest($2::bigint[]) AS u
-                ON CONFLICT (event_id, user_id) DO NOTHING
-                "#,
-            )
-            .bind(event_id)
-            .bind(&users)
-            .bind(now)
-            .execute(&mut **tx)
-            .await
+            snapshot!("SELECT unnest($9::bigint[]) AS user_id")
+                .bind(&users)
+                .execute(&mut **tx)
+                .await
         }
-        1 => {
-            sqlx::query(
-                r#"
-            INSERT INTO privchat_message_dispatch_recipient
-                (event_id, user_id, state, attempts, next_attempt_at)
-            SELECT $1, user_id, 0, 0, $3
-            FROM privchat_group_members
-            WHERE group_id = $2 AND left_at IS NULL
-            ON CONFLICT (event_id, user_id) DO NOTHING
-            "#,
-            )
-            .bind(event_id)
-            .bind(channel_id)
-            .bind(now)
-            .execute(&mut **tx)
-            .await
-        }
-        _ => {
-            sqlx::query(
-                r#"
-            INSERT INTO privchat_message_dispatch_recipient
-                (event_id, user_id, state, attempts, next_attempt_at)
-            SELECT $1, user_id, 0, 0, $3
-            FROM privchat_channel_participants
-            WHERE channel_id = $2 AND left_at IS NULL
-            ON CONFLICT (event_id, user_id) DO NOTHING
-            "#,
-            )
-            .bind(event_id)
-            .bind(channel_id)
-            .bind(now)
-            .execute(&mut **tx)
-            .await
-        }
+        1 => snapshot!(
+            "SELECT user_id FROM privchat_group_members WHERE group_id = $2 AND left_at IS NULL"
+        )
+        .execute(&mut **tx)
+        .await,
+        _ => snapshot!(
+            "SELECT user_id FROM privchat_channel_participants WHERE channel_id = $2 AND left_at IS NULL"
+        )
+        .execute(&mut **tx)
+        .await,
     }
     .map_err(|e| CommitError::Database(format!("Failed to snapshot dispatch recipients: {e}")))?;
 
@@ -567,15 +547,13 @@ pub async fn create_message_in_transaction(
         }
     }
 
-    let pts = allocate_pts(&mut tx, request.message.channel_id as i64, now).await?;
     let mut message = request.message;
-    message.pts = Some(pts);
 
     let (
         message_id,
         channel_id,
         sender_id,
-        pts,
+        _incoming_pts,
         local_message_id,
         content,
         message_type,
@@ -593,21 +571,32 @@ pub async fn create_message_in_transaction(
     let metadata_json = serde_json::to_value(&metadata)
         .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
-    sqlx::query(
+    // Prepare content before taking the hot PTS lock. Never use a supplied
+    // PTS for a new message. The upsert also handles concurrent first sends.
+    let pts = sqlx::query_scalar::<_, i64>(
         r#"
+        WITH allocated AS (
+            INSERT INTO privchat_channel_pts (channel_id, current_pts, created_at, updated_at)
+            VALUES ($2, 1, $4, $4)
+            ON CONFLICT (channel_id) DO UPDATE
+            SET current_pts = privchat_channel_pts.current_pts + 1, updated_at = $4
+            RETURNING current_pts
+        )
         INSERT INTO privchat_messages (
             message_id, channel_id, sender_id, pts, local_message_id,
             message_type, content, metadata, reply_to_message_id,
             created_at, updated_at, deleted, deleted_at, revoked, revoked_at, revoked_by,
             read_detail_expires_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        SELECT $1, $2, $3, current_pts, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+        FROM allocated
+        RETURNING pts
         "#,
     )
     .bind(message_id)
     .bind(channel_id)
     .bind(sender_id)
-    .bind(pts)
+    .bind(now)
     .bind(local_message_id)
     .bind(message_type)
     .bind(content)
@@ -622,9 +611,11 @@ pub async fn create_message_in_transaction(
     .bind(revoked_by)
     // 明细截止时间在发送时固定，见 READ_STATUS_SPEC §6.5.4。
     .bind(message.read_detail_expires_at_for_insert())
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| CommitError::Database(format!("Failed to create message: {}", e)))?;
+
+    message.pts = Some(pts);
 
     // 引用表双写（MEDIA_REFERENCE_AND_FORWARD_SPEC §10 第 4 步）。
     //
