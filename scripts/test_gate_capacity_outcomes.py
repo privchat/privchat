@@ -13,6 +13,35 @@ from gate_capacity import Capacity, order_failures, voter_events, pair_admission
 from gate_msg_acceptance import burst_failure, report_lookup_failures, logic_failures, burst_markers, correlated_burst, Acceptance, actor_sample, report_actor, report_submit_waits, report_journal_phases, verify_append_mix
 
 
+class ConnectionProbe(unittest.TestCase):
+    def test_timeout_keeps_stage_and_listener_without_retry_or_payload(self):
+        for stage in ("send", "pong"):
+            cap = object.__new__(Capacity)
+            cap.targets = [10, 11]
+            cap.frame = b"private-frame"
+            cap.sockets = [Mock(), Mock()]
+            failure = TimeoutError("private-detail")
+            cap.receive = Mock(side_effect=[True, failure])
+            if stage == "send":
+                cap.sockets[1].sendall.side_effect = failure
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), concurrent.futures.ThreadPoolExecutor(1) as pool:
+                with self.assertRaises(TimeoutError):
+                    cap.ping_round(pool, 1)
+            self.assertIn("gate 1 socket_index 1 reused False stage " + stage, output.getvalue())
+            self.assertNotIn("private", output.getvalue())
+            cap.sockets[1].sendall.assert_called_once_with(cap.frame)
+
+    def test_reused_connections_all_receive_pong(self):
+        cap = object.__new__(Capacity)
+        cap.targets, cap.frame = [10, 11], b"ping"
+        cap.sockets = [Mock(), Mock(), Mock()]
+        cap.receive = Mock(return_value=True)
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            self.assertEqual(cap.ping_round(pool, 3), 3)
+        self.assertEqual(cap.receive.call_count, 3)
+
+
 class BurstAdmission(unittest.TestCase):
     def test_only_known_refusals_are_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

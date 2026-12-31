@@ -379,6 +379,25 @@ class Capacity:
         conn.sendall(self.frame)
         return self.receive(conn)
 
+    def ping_round(self, pool, previous):
+        # ramp() assigns sockets round-robin and pool.map preserves input order.
+        # Never include a frame, exception text, address or TLS state in this log.
+        def probe(index):
+            conn = self.sockets[index]
+            stage = "send"
+            start = time.monotonic()
+            try:
+                conn.sendall(self.frame)
+                stage = "pong"
+                return self.receive(conn)
+            except (OSError, EOFError) as exc:
+                report_line("connection probe failure", "gate", index % len(self.targets),
+                            "socket_index", index, "reused", index < previous, "stage", stage,
+                            "error", type(exc).__name__,
+                            "elapsed_ms", round((time.monotonic() - start) * 1000, 1))
+                raise
+        return sum(pool.map(probe, range(len(self.sockets))))
+
     def ramp(self, pool, count):
         started = time.monotonic()
         while len(self.sockets)<count:
@@ -399,9 +418,11 @@ class Capacity:
 
     def connections(self, pool):
         for n in (1000,5000,10000):
+            previous = len(self.sockets)
             self.ramp(pool,n)
             start = time.monotonic()
-            assert sum(pool.map(self.ping,self.sockets)) == n
+            responses = self.ping_round(pool, previous)
+            assert responses == n
             report_line("responses",n,"elapsed_s",round(time.monotonic()-start,3),flush=True)
             assert self.backend()[0] == n
         time.sleep(5)
@@ -409,7 +430,7 @@ class Capacity:
         for cycle in range(3):
             if cycle:
                 self.ramp(pool,10000)
-            responses = sum(pool.map(self.ping, self.sockets))
+            responses = self.ping_round(pool, 0 if cycle else len(self.sockets))
             report_line("cycle", cycle+1, "responses", responses, flush=True)
             assert responses == 10000
             self.close()
@@ -542,8 +563,13 @@ class Capacity:
             for i in range(len(self.children)-1):
                 name=f"gate-{i}.log"
                 with (self.tmp/name).open("rb") as log:
-                    registrations=sum(b"registered at" in line for line in log)
-                report_line("gate",i,"registrations",registrations,"drain",self.stats(name),flush=True)
+                    registrations = failures = deadlines = 0
+                    for line in log:
+                        registrations += b"registered at" in line
+                        failures += b"request failed:" in line
+                        deadlines += b"Gate request deadline" in line
+                report_line("gate",i,"registrations",registrations,"drain",self.stats(name),
+                            "request_failures", failures, "deadlines", deadlines, flush=True)
             if self.raft:
                 report_lookup_failures(self.tmp, kind)
                 report_line("voter log events", {node: voter_events(self.tmp/f"raft-{node}.log")
