@@ -275,10 +275,20 @@ async fn failover_and_expiry() -> Result<()> {
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
-#[tokio::test]
+#[test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL with application migrations"]
-async fn remote_moderation_checks_claim_role_and_lease() -> Result<()> {
-    Box::pin(exercise_agents(true)).await
+fn remote_moderation_checks_claim_role_and_lease() -> Result<()> {
+    // The unoptimized integration future spans the full directory and projection fixture.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| -> Result<()> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(exercise_agents(true)))
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
@@ -339,6 +349,13 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
     let addr = sockets[2].local_addr()?;
     let seeds = vec![sockets[0].local_addr()?, sockets[1].local_addr()?];
     drop(sockets);
+    // The worker sees only expired or absent notifications. No
+    // external HTTP delivery is permitted in the directory fixture.
+    fs::write(path("push.key"), KeyPair::generate()?.serialize_pem())?;
+    fs::write(path("push.json"), serde_json::to_vec(&json!({
+        "enabled":true, "apns":{"enabled":true,"bundle_id":"dev.privchat.fixture",
+            "team_id":"test","key_id":"test","private_key_path":path("push.key")}
+    }))?)?;
     let launch = |i: usize| -> Result<Server> {
         let cfg = json!({"projection_bind":(moderation && i==0).then_some(addr),"cluster":cluster,"bind":seeds[i],"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":peers,"max_inflight":32});
         let file = path(&format!("logic{i}.json"));
@@ -350,6 +367,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_CALL_PUSH_CONFIG")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_PUSH_CONFIG", path("push.json"))))
                 .env("PRIVCHAT_PROJECTION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)
@@ -408,7 +427,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         // A separate listener admits a leased Msg before it becomes routable.
         wait(|| lease.live()).await?;
         assert!(!lease.locally_ready());
-        {
+        Box::pin(async {
             use privchat_internal::ports::{
                 FenceLost, ProjectionBatch, ProjectionSource, ProjectionTarget, RouteWrite,
             };
@@ -616,18 +635,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             lease.set_ready(true);
             wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
             let push_link = Remote { view: &lease, trace: Uuid::new_v4() };
-            Box::pin(check_call_bindings(&pool, &push_link, member)).await?;
-            sqlx::query("UPDATE privchat_raft_cursor SET term=term+1")
-                .execute(&pool)
-                .await?;
-            sqlx::query("UPDATE privchat_raft_projector SET term=term+1,boot=$1")
-                .bind(Uuid::new_v4())
-                .execute(&pool)
-                .await?;
-            let stale = privchat_logic::call_push::Binding {
-                actor: member, device: Uuid::new_v4(), version: 1, registration: None,
-            };
-            assert!(privchat_logic::call_push::remote(&push_link, stale, true).await.is_err());
+            Box::pin(check_push_handoff(&pool, &push_link, g, owner, member)).await?;
             assert!(
                 matches!(remote.project("a".into(),0,9,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
             );
@@ -635,7 +643,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             sqlx::raw_sql("DROP TABLE privchat_raft_routes,privchat_raft_retired,privchat_raft_projector,privchat_raft_cursor")
                 .execute(&pool)
                 .await?;
-        }
+            Ok::<(), anyhow::Error>(())
+        }).await?;
         lease.set_ready(true);
         wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
         let trace = Uuid::new_v4();
@@ -2629,5 +2638,65 @@ async fn check_call_bindings(
     assert_eq!(count, 0);
     sqlx::query("DELETE FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
         .bind(actor).bind(device).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_expired_delivery(
+    pool: &PgPool,
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    channel: i64,
+    owner: i64,
+    member: i64,
+) -> Result<()> {
+    let document = serde_json::json!({
+        "channel_type":1, "claims":{}, "call":{
+            "call_id":channel, "channel_id":channel, "initiator_id":owner,
+            "media_kind":"audio", "state":"ringing", "version":1,
+            "created_at_ms":1, "expires_at_ms":2,
+            "participants":[{"user_id":member,"state":"invited"}]
+        }
+    });
+    sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at)
+                 VALUES($1,$1,'ringing',$2,1)")
+        .bind(channel).bind(document).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_call_push_outbox(call_id,user_id,device_id,kind,call_version,expires_at)
+                 VALUES($1,$2,$3,'incoming',1,2)")
+        .bind(channel).bind(member).bind(Uuid::new_v4()).execute(pool).await?;
+    assert_eq!(link.call_delivery(true, 3).await?, 1);
+    let row: (String,i32) = sqlx::query_as(
+        "SELECT status,attempts FROM privchat_call_push_outbox WHERE call_id=$1")
+        .bind(channel).fetch_one(pool).await?;
+    assert_eq!(row, ("expired".into(), 0));
+    sqlx::query("DELETE FROM privchat_call_push_outbox WHERE call_id=$1").bind(channel).execute(pool).await?;
+    sqlx::query("DELETE FROM privchat_calls WHERE call_id=$1").bind(channel).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_push_handoff(
+    pool: &PgPool,
+    push_link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    g: i64,
+    owner: i64,
+    member: i64,
+) -> Result<()> {
+    assert_eq!(push_link.call_delivery(true, 0).await?, 1);
+    Box::pin(check_expired_delivery(pool, push_link, g, owner, member)).await?;
+    assert_eq!(push_link.call_delivery(true, 3).await?, 0);
+    assert!(push_link.call_delivery(false, 3).await.is_err());
+    Box::pin(check_call_bindings(pool, push_link, member)).await?;
+    sqlx::query("UPDATE privchat_raft_cursor SET term=term+1")
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE privchat_raft_projector SET term=term+1,boot=$1")
+        .bind(Uuid::new_v4())
+        .execute(pool)
+        .await?;
+    assert!(push_link.call_delivery(true, 3).await.is_err());
+    let stale = privchat_logic::call_push::Binding {
+        actor: member, device: Uuid::new_v4(), version: 1, registration: None,
+    };
+    assert!(privchat_logic::call_push::remote(push_link, stale, true).await.is_err());
     Ok(())
 }

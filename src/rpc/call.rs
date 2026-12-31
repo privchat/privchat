@@ -156,7 +156,11 @@ async fn handle(
             }
             let request: CallPushRegisterRequest =
                 serde_json::from_value(params).map_err(invalid)?;
-            if !push_worker.is_some_and(|w| w.supports(request.platform)) {
+            let available = match push_worker {
+                Some(worker) => worker.available(request.platform).await,
+                None => false,
+            };
+            if !available {
                 return Err(RpcError::from_code(
                     privchat_protocol::ErrorCode::ServiceUnavailable,
                     "Call push provider unavailable".into(),

@@ -3724,6 +3724,55 @@ lock. Device session checks use the existing device grants. See the
 standalone fixture for the exact statements.
 
 The call state machine still invokes Logic reconciliation inside its
-existing transaction. Provider HTTP requests, outbox dispatch and managed
-RTC settings still use the root runtime. This prevents revoking all Msg
-database access at this point.
+existing transaction. Managed RTC settings and the call state machine still use the root runtime.
+The delivery worker is described below.
+
+## Call push delivery in Logic
+
+Both deployment modes use the Logic outbox worker and HTTP adapter.
+For independent delivery, configure each eligible Logic replica in
+`--reads` mode with `PRIVCHAT_CALL_PUSH_CONFIG` pointing to a private
+JSON file. Use the existing standalone channel writer or regional planner
+and the same provider settings across replicas. For example, a deployment
+using FCM alone can load this file on Logic.
+
+```json
+{
+  "enabled": true,
+  "fcm": {
+    "enabled": true,
+    "service_account_path": "/run/secrets/fcm.json"
+  }
+}
+```
+
+FCM also accepts project_id and https_proxy. APNs uses an apns object
+with enabled, bundle_id, team_id, key_id, private_key_path and use_sandbox.
+The worker loads private keys from local files. Never place credentials in
+msgtrans metadata. No environment option accepts a test HTTP endpoint.
+
+Enable call.push on Msg with a retry limit of 1 through 8, configure its
+remote Logic writer and set `PRIVCHAT_REMOTE_CALL_PUSH=1`. Msg retains
+the scheduling tick after the call lease sweep. It checks the platform
+on Logic before registering a token. Each tick requests at most 32
+one-item operations over authenticated msgtrans. The reply carries only
+the mode, limit and work status. If the configured Logic link or provider
+is unavailable, registration and delivery fail closed. With the flag
+absent or zero, the embedded worker uses the existing Msg push settings.
+
+Operations 51 (regional) and 52 (standalone) carry a one-byte attempt
+limit. Zero requests the APNs/FCM availability mask and never sends.
+A nonzero request uses the binding transaction's writer and lease checks.
+Allow one concurrent dispatch per Logic process. Only dispatch gets a
+four-second server budget and a 4.5-second caller budget. HTTP delivery
+is capped at three seconds or the remaining notification lifetime.
+Normal lookups retain their 400 ms server and 500 ms client limits.
+
+The worker locks the call before the outbox item and rechecks membership,
+blocks, participant state, token ownership, session version and expiration.
+An ambiguous provider response can be delivered more than once. Retries
+use the same delivery ID. Invalid-token removal runs after commit with
+an exact token and session version comparison to preserve rotations.
+The worker needs the binding grants above plus ordinary APNs token reads,
+contact policy and membership reads and the column grants required by
+PostgreSQL row locks. See scripts/gate_msg_e2e.py for the standalone grants.

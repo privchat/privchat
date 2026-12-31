@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     CallBinding(&'a [u8], bool),
+    CallDelivery(&'a dyn crate::call_push::CallPushProvider, bool, u8),
     Device(&'a [u8]),
     Relationship(&'a [u8]),
     Login(&'a [u8]),
@@ -61,7 +62,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::CallBinding(_, true));
+    let regional = matches!(&command, Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -81,7 +82,13 @@ pub(super) async fn commit_command(
         audit_marker(d.cluster(), &who.node, token.boot)
     };
     check_writer(&mut tx, marker).await?;
+    let mut invalid = None;
     let reply = match command {
+        Command::CallDelivery(provider, mode, attempts) => {
+            let (worked, token) = crate::call_push::dispatch_in(&mut tx, provider, attempts.into()).await?;
+            invalid = token;
+            vec![1, mode as u8, attempts, worked as u8]
+        }
         Command::CallBinding(data, mode) => crate::call_push::serve(&mut tx, data, mode).await?,
         Command::Device(data) => crate::identity::device::command::standalone(&mut tx, data).await?,
         Command::Relationship(data) => crate::relationship::command::standalone(&mut tx, data).await?,
@@ -131,6 +138,9 @@ pub(super) async fn commit_command(
     ensure!(live, "expired business writer");
     check_writer(&mut tx, marker).await?;
     tx.commit().await?;
+    if let Some(token) = invalid {
+        token.remove(pool).await?;
+    }
     Ok(reply)
 }
 
@@ -241,11 +251,15 @@ mod tests {
             }))?;
         let bind = || commit_command(&pool, &d, &who, grant, Command::CallBinding(&push_data, false));
         assert!(bind().await.is_err());
+        let fixture = crate::call_push::provider::CallHttpPushProvider::loopback_fixture("http://127.0.0.1:1")?;
+        let deliver = || commit_command(&pool, &d, &who, grant, Command::CallDelivery(&fixture, false, 3));
+        assert!(deliver().await.is_err());
         let guard = SingleInstanceGuard::acquire(&url).await?;
         assert!(open().await.is_err());
         assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
         assert!(set_pin(4).await.is_err());
         mark_login_writer(&guard, d.cluster(), &who.node, boot).await?;
+        assert_eq!(deliver().await?, [1, 0, 3, 0]);
         bind().await?;
         let count:i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2")
             .bind(user).bind(push_id).fetch_one(&pool).await?;
@@ -258,6 +272,7 @@ mod tests {
             assert!(set_pin(4).await.is_err());
             assert!(open().await.is_err());
             assert!(bind().await.is_err());
+            assert!(deliver().await.is_err());
             sqlx::query(&format!("DROP TABLE privchat_raft_{table}"))
                 .execute(&pool)
                 .await?;

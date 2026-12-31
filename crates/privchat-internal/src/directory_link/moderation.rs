@@ -61,6 +61,7 @@ pub enum Query<'a> {
     DirectPolicy(i64, i64, bool, i64),
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
+    CallDelivery(bool, u8),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -168,6 +169,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::CallDelivery(regional, attempts) => {
+                ensure!(attempts <= 8, "invalid call delivery limit");
+                b.put_u8(if regional { 51 } else { 52 });
+                b.put_u8(attempts);
             }
             Self::CallBinding(data, regional) => {
                 ensure!((1..=4096).contains(&data.len()), "invalid call binding");
@@ -400,6 +406,11 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 51 | 52) {
+            let attempts = r.byte()?;
+            ensure!(r.0.is_empty() && attempts <= 8, "invalid call delivery request");
+            return Ok((token, Self::CallDelivery(kind == 51, attempts)));
         }
         if matches!(kind, 49 | 50) {
             ensure!((1..=4096).contains(&r.0.len()), "invalid call binding");
@@ -876,6 +887,14 @@ impl Remote<'_> {
         };
         self.view.moderation_call(request, self.trace).await
     }
+    /// Zero queries supported platforms. A positive limit dispatches one
+    /// pending notification, with no automatic retry on an uncertain reply.
+    pub async fn call_delivery(&self, regional: bool, attempts: u8) -> Result<u8> {
+        let data = self.view.moderation_call(Query::CallDelivery(regional, attempts), self.trace).await?;
+        ensure!(data.len()==4 && data[..3]==[1, regional as u8, attempts]
+            && data[3] <= if attempts == 0 { 3 } else { 1 }, "invalid call delivery reply");
+        Ok(data[3])
+    }
     pub async fn call_binding(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::CallBinding(data, regional), self.trace).await
     }
@@ -1110,10 +1129,10 @@ impl Moderation for Remote<'_> {
     }
 }
 impl Client {
-    pub(crate) async fn moderation_request(&self, data: Bytes, trace: Uuid) -> Result<Bytes> {
+    pub(crate) async fn moderation_request(&self, data: Bytes, trace: Uuid, budget: Duration) -> Result<Bytes> {
         let opts = RequestOptions::new()
             .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(Duration::from_millis(500));
+            .timeout(budget);
         Ok(self.0.request_with_options(data, opts).await?)
     }
 }
@@ -1303,6 +1322,16 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         *bad.last_mut().unwrap() = 2;
         assert!(Query::decode(&bad).is_err());
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
+    }
+    for mode in [true, false] {
+        for attempts in [0, 1, 8] {
+            let mut wire = Query::CallDelivery(mode, attempts).encode(t)?.to_vec();
+            assert!(matches!(Query::decode(&wire)?.1, Query::CallDelivery(m, n) if m == mode && n == attempts));
+            assert!(Query::decode(&wire[..wire.len()-1]).is_err());
+            wire.push(0);
+            assert!(Query::decode(&wire).is_err());
+        }
+        assert!(Query::CallDelivery(mode, 9).encode(t).is_err());
     }
     let search = Query::AccountSearch(1, "Alice").encode(t)?;
     assert!(matches!(Query::decode(&search)?.1, Query::AccountSearch(1, "Alice")));

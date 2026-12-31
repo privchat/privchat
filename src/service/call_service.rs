@@ -186,54 +186,16 @@ impl CallService {
         Ok(())
     }
     // Read authoritative membership, not the in-memory channel cache. DB channel types are 0/1.
-    async fn members(
-        tx: &mut Transaction<'_, Postgres>,
-        channel: u64,
-    ) -> RpcResult<(i16, BTreeMap<u64, (i16, bool)>)> {
-        let row = sqlx::query("SELECT channel_type,direct_user1_id,direct_user2_id,group_id FROM privchat_channels WHERE channel_id=$1 FOR SHARE")
-            .bind(channel as i64).fetch_optional(&mut **tx).await.map_err(db)?.ok_or_else(|| RpcError::not_found("Channel unavailable"))?;
-        let kind: i16 = row.get("channel_type");
-        let mut members = BTreeMap::new();
-        if kind == 0 {
-            for name in ["direct_user1_id", "direct_user2_id"] {
-                if let Some(id) = row.get::<Option<i64>, _>(name) {
-                    members.insert(id as u64, (2, false));
-                }
-            }
-        } else if kind == 1 {
-            let rows = sqlx::query("SELECT m.user_id,m.role,m.mute_until,m.permissions,g.all_muted,g.allow_member_post FROM privchat_group_members m JOIN privchat_groups g ON g.group_id=m.group_id WHERE m.group_id=$1 AND m.left_at IS NULL AND g.status=0 FOR SHARE OF m,g")
-                .bind(row.get::<Option<i64>,_>("group_id")).fetch_all(&mut **tx).await.map_err(db)?;
-            for r in rows {
-                let role = r.get::<Option<i16>, _>("role").unwrap_or(2);
-                let mute = r
-                    .get::<Option<i64>, _>("mute_until")
-                    .is_some_and(|until| until == 0 || until > now());
-                let policy = role > 1
-                    && (r.get::<bool, _>("all_muted") || !r.get::<bool, _>("allow_member_post"));
-                let perms = r
-                    .get::<Option<Value>, _>("permissions")
-                    .unwrap_or(json!({}));
-                members.insert(
-                    r.get::<i64, _>("user_id") as u64,
-                    (
-                        role,
-                        mute || policy
-                            || perms.get("can_send_message").and_then(Value::as_bool)
-                                == Some(false),
-                    ),
-                );
-            }
-        } else {
-            return Err(RpcError::validation(
-                "Calls require a direct or group channel",
-            ));
-        }
-        Ok((kind, members))
+    async fn members(tx:&mut Transaction<'_,Postgres>,channel:u64)->RpcResult<(i16,BTreeMap<u64,(i16,bool)>)>{
+        use privchat_logic::call_push::MembershipError;
+        privchat_logic::call_push::members(tx,channel).await.map_err(|e|match e{
+            MembershipError::Database(e)=>db(e),
+            MembershipError::Missing=>RpcError::not_found("Channel unavailable"),
+            MembershipError::Unsupported=>RpcError::validation("Calls require a direct or group channel"),
+        })
     }
-    async fn not_blocked(tx: &mut Transaction<'_, Postgres>, a: u64, b: u64) -> RpcResult<()> {
-        let blocked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_blacklist WHERE (user_id=$1 AND blocked_user_id=$2) OR (user_id=$2 AND blocked_user_id=$1))")
-            .bind(a as i64).bind(b as i64).fetch_one(&mut **tx).await.map_err(db)?;
-        if blocked {
+    async fn not_blocked(tx:&mut Transaction<'_,Postgres>,a:u64,b:u64)->RpcResult<()>{
+        if privchat_logic::call_push::blocked(tx,a,b).await.map_err(db)? {
             return Err(RpcError::forbidden("Call blocked by contact policy"));
         }
         Ok(())

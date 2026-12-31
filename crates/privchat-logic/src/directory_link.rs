@@ -177,6 +177,8 @@ pub async fn verify_application_pools(
 }
 
 pub struct ModerationService {
+    call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
+    call_permit: tokio::sync::Semaphore,
     channels: Option<sqlx::PgPool>,
     login_writer: Option<sqlx::PgPool>,
     admin_reads: Option<sqlx::PgPool>,
@@ -196,6 +198,8 @@ impl ModerationService {
             sqlx::query(sql).execute(&pool).await?;
         }
         Ok(Self {
+            call_provider: None,
+            call_permit: tokio::sync::Semaphore::new(1),
             channels: None,
             login_writer: None,
             admin_reads: None,
@@ -204,6 +208,11 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub fn with_call_provider(mut self, provider: std::sync::Arc<dyn crate::call_push::CallPushProvider>) -> Result<Self> {
+        ensure!(self.planner.is_some() || self.channels.is_some(), "call delivery requires a business writer");
+        self.call_provider=Some(provider);
+        Ok(self)
     }
     pub async fn with_login_writer(mut self, url: &str) -> Result<Self> {
         ensure!(self.history.is_some(), "standalone login writer requires dedicated history");
@@ -465,6 +474,21 @@ impl ModerationService {
                 // Older Msg versions perform a separate privacy read.
                 if channel.is_some() { data.pop(); }
                 data
+            }
+            Query::CallDelivery(regional, attempts) => {
+                use privchat_protocol::rpc::call::CallPushPlatform;
+                let pool = if regional { self.planner.as_ref() } else { self.channels.as_ref() }
+                    .ok_or_else(|| anyhow::anyhow!("call delivery writer unavailable"))?;
+                let provider = self.call_provider.as_ref().ok_or_else(|| anyhow::anyhow!("call push disabled"))?;
+                if attempts == 0 {
+                    let apns = provider.supports(CallPushPlatform::ApnsVoip) as u8;
+                    let fcm = provider.supports(CallPushPlatform::Fcm) as u8;
+                    vec![1,regional as u8,0,apns | (fcm<<1)]
+                } else {
+                    let _permit = self.call_permit.try_acquire()?;
+                    login_writer::commit_command(pool, d, who, token,
+                        login_writer::Command::CallDelivery(provider.as_ref(),regional,attempts)).await?
+                }
             }
             Query::CallBinding(data, regional) => {
                 let pool = if regional { self.planner.as_ref() } else { self.channels.as_ref() }
@@ -801,7 +825,13 @@ impl SessionHandler for Handler {
         use privchat_internal::{directory_link::PUBLICATION, trace_header};
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
-            let budget = std::time::Duration::from_millis(400);
+            use privchat_internal::directory_link::moderation::Query;
+            let budget = if packet.payload().len() <= 80 &&
+                matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8)))) {
+                std::time::Duration::from_secs(4)
+            } else {
+                std::time::Duration::from_millis(400)
+            };
             // msgtrans awaits on_request on the session actor. Do not make
             // unrelated channel reads wait behind a blocked delivery query.
             // Acquire before spawning and retain through the correlated reply.

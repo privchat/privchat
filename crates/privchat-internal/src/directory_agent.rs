@@ -954,7 +954,12 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8)) {
+            Duration::from_millis(4500)
+        } else {
+            Duration::from_millis(500)
+        };
+        let deadline = tokio::time::Instant::now() + budget;
         ensure!(self.locally_ready(), "Msg inactive");
         let grant = self.projection_grant()?;
         // Queue delivery work before taking a shared RPC permit. Keep one
@@ -1012,7 +1017,7 @@ impl View {
                     "Msg lease changed"
                 );
                 let result =
-                    tokio::time::timeout_at(attempt, client.moderation_request(data.clone(), trace))
+                    tokio::time::timeout_at(attempt, client.moderation_request(data.clone(), trace, budget))
                         .await;
                 if !matches!(&result, Ok(Ok(_))) {
                     seed.invalidate(&client, || connection.failed(index));

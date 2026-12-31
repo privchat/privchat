@@ -87,6 +87,8 @@ async fn main() -> Result<()> {
     ensure!(history.is_none() || args[0] == "--reads", "login history requires --reads");
     let login_writer = std::env::var_os("PRIVCHAT_LOGIN_WRITE_DATABASE_URL");
     ensure!(login_writer.is_none() || history.is_some(), "login writer requires dedicated history");
+    let call_settings = std::env::var_os("PRIVCHAT_CALL_PUSH_CONFIG");
+    ensure!(call_settings.is_none() || args[0] == "--reads", "call push requires --reads");
     let moderation = if args[0] == "--reads" {
         let mut service =
             ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?;
@@ -106,6 +108,11 @@ async fn main() -> Result<()> {
         }
         if login_writer.is_some() {
             service = service.with_login_writer(&std::env::var("PRIVCHAT_LOGIN_WRITE_DATABASE_URL")?).await?;
+        }
+        if let Some(path) = call_settings {
+            use privchat_logic::call_push::provider::{CallHttpPushProvider, PushConfig};
+            let cfg: PushConfig = serde_json::from_slice(&std::fs::read(path)?)?;
+            service = service.with_call_provider(std::sync::Arc::new(CallHttpPushProvider::from_config(&cfg)?))?;
         }
         Some(service)
     } else {

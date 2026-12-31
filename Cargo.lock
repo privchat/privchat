@@ -2659,10 +2659,12 @@ dependencies = [
  "bincode",
  "chrono",
  "hex",
+ "jsonwebtoken",
  "msgtrans",
  "privchat-internal",
  "privchat-protocol",
  "rcgen",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -2671,6 +2673,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 

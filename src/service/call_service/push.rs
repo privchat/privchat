@@ -7,33 +7,9 @@ use uuid::Uuid;
 mod provider;
 pub use provider::CallHttpPushProvider;
 
-#[derive(Clone)]
-pub struct CallPushNotification {
-    pub platform: CallPushPlatform,
-    pub token: String,
-    pub ordinary_apns_token: Option<String>,
-    pub incoming: bool,
-    pub delivery_id: Uuid,
-    pub data: BTreeMap<String, String>,
-    pub expires_at_ms: i64,
-}
+pub use privchat_logic::call_push::{CallPushNotification, CallPushProvider, CallPushResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallPushResult {
-    Accepted,
-    Retry,
-    InvalidToken,
-    Rejected,
-    NoControlToken,
-}
-
-#[async_trait]
-pub trait CallPushProvider: Send + Sync {
-    fn supports(&self, platform: CallPushPlatform) -> bool;
-    async fn send(&self, notification: &CallPushNotification) -> CallPushResult;
-}
-
-use privchat_logic::call_push::{self, eligible, Binding, Status};
+use privchat_logic::call_push::{self, Binding, Status};
 
 fn device_uuid(device: &str) -> RpcResult<Uuid> {
     crate::auth::parse_device_id(device)
@@ -148,168 +124,72 @@ pub(super) async fn reconcile(
 
 pub struct CallPushWorker {
     service: CallService,
-    provider: Arc<dyn CallPushProvider>,
+    provider: Option<Arc<dyn CallPushProvider>>,
 }
 impl CallPushWorker {
     pub fn from_config(
         service: CallService,
         config: &crate::config::PushConfig,
     ) -> anyhow::Result<Self> {
+        if let Some(mode) = std::env::var_os("PRIVCHAT_REMOTE_CALL_PUSH") {
+            if mode == "1" {
+                return Ok(Self {
+                    service,
+                    provider: None,
+                });
+            }
+            anyhow::ensure!(mode == "0", "invalid remote call delivery setting");
+        }
         Ok(Self::new(
             service,
             Arc::new(CallHttpPushProvider::from_config(config)?),
         ))
     }
     pub fn new(service: CallService, provider: Arc<dyn CallPushProvider>) -> Self {
-        Self { service, provider }
+        Self {
+            service,
+            provider: Some(provider),
+        }
     }
     pub fn supports(&self, platform: CallPushPlatform) -> bool {
-        self.provider.supports(platform)
+        self.provider.as_ref().is_some_and(|p| p.supports(platform))
+    }
+
+    async fn remote(&self, attempts: u8) -> anyhow::Result<u8> {
+        let view = self
+            .service
+            .push_directory
+            .as_ref()
+            .and_then(|manager| manager.session_reader.get())
+            .ok_or_else(|| {
+                anyhow::anyhow!("remote call delivery requires a configured Logic writer")
+            })?;
+        let link = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
+        };
+        link.call_delivery(crate::regional::enabled(), attempts)
+            .await
+    }
+
+    pub(crate) async fn available(&self, platform: CallPushPlatform) -> bool {
+        if self.provider.is_some() {
+            return self.supports(platform);
+        }
+        let flag = match platform {
+            CallPushPlatform::ApnsVoip => 1,
+            CallPushPlatform::Fcm => 2,
+        };
+        self.remote(0).await.is_ok_and(|mask| mask & flag != 0)
     }
 
     pub async fn dispatch_one(&self) -> anyhow::Result<bool> {
-        let mut tx = self.service.pool.begin().await?;
-        // Match call-command lock order: call before outbox. This avoids deadlocking an answer.
-        let row=sqlx::query("SELECT q.id,c.document FROM privchat_call_push_outbox q JOIN privchat_calls c ON c.call_id=q.call_id WHERE q.status='pending' AND q.next_attempt_at<=$1 ORDER BY q.id FOR UPDATE OF c SKIP LOCKED LIMIT 1")
-            .bind(now()).fetch_optional(&mut *tx).await?;
-        let Some(row) = row else { return Ok(false) };
-        let id: i64 = row.get("id");
-        let stored: StoredCall = serde_json::from_value(row.get("document"))?;
-        let q = sqlx::query("SELECT * FROM privchat_call_push_outbox WHERE id=$1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if q.get::<String, _>("status") != "pending" {
-            tx.commit().await?;
-            return Ok(true);
-        }
-        let user = q.get::<i64, _>("user_id") as u64;
-        let device: Uuid = q.get("device_id");
-        let incoming = q.get::<String, _>("kind") == "incoming";
-        let expiry: i64 = q.get("expires_at");
-        let (_, members) = CallService::members(&mut tx, stored.call.channel_id).await?;
-        let mut authorized = members.contains_key(&user);
-        if incoming {
-            match CallService::not_blocked(&mut tx, stored.call.initiator_id, user).await {
-                Ok(()) => (),
-                Err(e) if e.code == privchat_protocol::ErrorCode::PermissionDenied => {
-                    authorized = false
-                }
-                Err(e) => return Err(e.into()),
+        let attempts = self.service.config.push.max_attempts;
+        match &self.provider {
+            Some(provider) => {
+                call_push::dispatch(&self.service.pool, provider.as_ref(), attempts).await
             }
+            None => Ok(self.remote(attempts.try_into()?).await? == 1),
         }
-        let winner = stored.call.state != CallState::Ended
-            && stored
-                .claims
-                .get(&user)
-                .is_some_and(|c| c.device == device.to_string());
-        let stale = expiry <= now()
-            || !authorized
-            || (incoming && !eligible(&stored.call, user, now()))
-            || (!incoming && winner);
-        if stale {
-            sqlx::query("UPDATE privchat_call_push_outbox SET status=$2,last_error='stale_or_unauthorized' WHERE id=$1").bind(id).bind(if expiry<=now(){"expired"}else{"cancelled"}).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(true);
-        }
-        let registration=sqlx::query("SELECT r.platform,r.token,r.session_version,(SELECT u.push_token FROM privchat_user_devices u WHERE u.user_id=r.user_id AND u.device_id=r.device_id::text AND u.vendor='apns' AND u.apns_armed=true) AS ordinary_token FROM privchat_call_push_devices r JOIN privchat_devices d ON d.device_id=r.device_id AND d.user_id=r.user_id AND d.session_version=r.session_version JOIN privchat_users u ON u.user_id=r.user_id WHERE r.user_id=$1 AND r.device_id=$2 AND d.session_state=0 AND u.status=0")
-            .bind(user as i64).bind(device).fetch_optional(&mut *tx).await?;
-        let Some(r) = registration else {
-            sqlx::query("UPDATE privchat_call_push_outbox SET status='cancelled',last_error='device_unavailable' WHERE id=$1").bind(id).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(true);
-        };
-        let platform = if r.get::<String, _>("platform") == "apns_voip" {
-            CallPushPlatform::ApnsVoip
-        } else {
-            CallPushPlatform::Fcm
-        };
-        let mut data = BTreeMap::new();
-        for (k, v) in [
-            ("schema_version", "1".into()),
-            (
-                "type",
-                if incoming {
-                    "call.incoming"
-                } else {
-                    "call.cancel"
-                }
-                .into(),
-            ),
-            (
-                "call_uuid",
-                Uuid::new_v5(
-                    &Uuid::NAMESPACE_URL,
-                    format!("privchat:call:{}", stored.call.call_id).as_bytes(),
-                )
-                .to_string(),
-            ),
-            ("call_id", stored.call.call_id.to_string()),
-            ("channel_id", stored.call.channel_id.to_string()),
-            ("initiator_id", stored.call.initiator_id.to_string()),
-            ("recipient_user_id", user.to_string()),
-            (
-                "media_kind",
-                if stored.call.media_kind == CallMediaKind::Video {
-                    "video"
-                } else {
-                    "audio"
-                }
-                .into(),
-            ),
-            (
-                "transport",
-                if stored.call.transport == CallTransport::Webrtc {
-                    "webrtc"
-                } else {
-                    "livekit"
-                }
-                .into(),
-            ),
-            ("version", stored.call.version.to_string()),
-            ("expires_at_ms", expiry.to_string()),
-        ] {
-            data.insert(k.to_owned(), v);
-        }
-        let n = CallPushNotification {
-            platform,
-            token: r.get("token"),
-            ordinary_apns_token: r.get("ordinary_token"),
-            incoming,
-            delivery_id: Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("privchat:call-push:{id}").as_bytes(),
-            ),
-            data,
-            expires_at_ms: expiry,
-        };
-        let attempts = q.get::<i32, _>("attempts") + 1;
-        // Bound the entire operation, including OAuth refresh; never hold an answer behind a 15s provider timeout.
-        let result = tokio::time::timeout(
-            std::time::Duration::from_millis((expiry - now()).clamp(1, 3000) as u64),
-            self.provider.send(&n),
-        )
-        .await
-        .unwrap_or(CallPushResult::Retry);
-        let (status, error) = match result {
-            CallPushResult::Accepted => ("sent", None),
-            CallPushResult::NoControlToken => ("unavailable", Some("no_control_token")),
-            CallPushResult::InvalidToken => ("failed", Some("invalid_token")),
-            CallPushResult::Rejected => ("failed", Some("provider_rejected")),
-            CallPushResult::Retry if attempts >= self.service.config.push.max_attempts as i32 => {
-                ("failed", Some("retry_exhausted"))
-            }
-            CallPushResult::Retry => ("pending", Some("transient_provider_error")),
-        };
-        sqlx::query("UPDATE privchat_call_push_outbox SET status=$2,attempts=$3,next_attempt_at=$4,last_error=$5 WHERE id=$1")
-            .bind(id).bind(status).bind(attempts).bind(now()+1000*(1i64<<attempts.min(3))).bind(error).execute(&mut *tx).await?;
-        // Registration takes token/device rows before active call rows. Release the call/outbox
-        // locks before invalidation, and compare the exact token/version so rotation cannot be erased.
-        tx.commit().await?;
-        if result == CallPushResult::InvalidToken && incoming {
-            sqlx::query("DELETE FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2 AND token=$3 AND session_version=$4")
-                .bind(user as i64).bind(device).bind(&n.token).bind(r.get::<i64,_>("session_version")).execute(&self.service.pool).await?;
-        }
-        Ok(true)
     }
 }

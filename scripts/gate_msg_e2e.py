@@ -635,6 +635,10 @@ with ExitStack() as stack:
                        GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_call_push_devices TO channel_writer;
                        GRANT SELECT,INSERT,UPDATE ON privchat_call_push_outbox TO channel_writer;
                        GRANT USAGE ON SEQUENCE privchat_call_push_outbox_id_seq TO channel_writer;
+                       GRANT SELECT(user_id,device_id,vendor,apns_armed,push_token) ON privchat_user_devices TO channel_writer;
+                       GRANT UPDATE(updated_at) ON privchat_channels TO channel_writer;
+                       GRANT SELECT(allow_member_post),UPDATE(updated_at) ON privchat_groups TO channel_writer;
+                       GRANT SELECT(permissions),UPDATE(updated_at) ON privchat_group_members TO channel_writer;
                        GRANT SELECT(call_id,state,document),UPDATE(updated_at) ON privchat_calls TO channel_writer;
                        GRANT SELECT(user_id,device_id,app_id,status,token_first_used_at,log_id) ON privchat_login_logs TO channel_writer;
                        GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
