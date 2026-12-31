@@ -60,6 +60,7 @@ pub enum Query<'a> {
     Membership(i64, i64, &'a [u8]),
     LoginHistory(&'a [u8]),
     LoginClaim,
+    HistorySearch(&'a [u8]),
     MessageStats,
     SystemSender(&'a [u8]),
     RelationshipRead(&'a [u8], bool),
@@ -185,6 +186,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::HistorySearch(data) => {
+                ensure!((1..=512).contains(&data.len()), "invalid history search size");
+                b.put_u8(73);
+                b.put_slice(data);
             }
             Self::MessageStats => { b.put_u8(70); }
             Self::GroupJoin(ids, plan) => {
@@ -472,6 +478,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 71 | 72) {
             ensure!(r.0.is_empty(), "unexpected retention parameters");
             return Ok((token, Self::ExpireClientKeys(kind == 72)));
+        }
+        if kind == 73 {
+            ensure!((1..=512).contains(&r.0.len()), "invalid history search size");
+            return Ok((token, Self::HistorySearch(r.0)));
         }
         if kind == 70 {
             ensure!(r.0.is_empty(), "unexpected message stats parameters");
@@ -1046,6 +1056,11 @@ impl Remote<'_> {
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
+    }
+    pub async fn history_search(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::HistorySearch(data), self.trace).await?;
+        ensure!(reply.as_ref() != [0], "history search refused");
+        Ok(reply)
     }
     pub async fn account_search(&self, viewer: i64, query: &str) -> Result<Bytes> {
         self.view.moderation_call(Query::AccountSearch(viewer, query), self.trace).await
@@ -2105,6 +2120,10 @@ fn device_session_binds_owner_device_and_presence() -> Result<()> {
 #[test]
 fn message_stats_frame() -> Result<()> {
     let token = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    let frame = Query::HistorySearch(b"search").encode(token)?;
+    assert!(matches!(Query::decode(&frame)?, (_, Query::HistorySearch(b"search"))));
+    assert!(Query::decode(&frame[..frame.len()-6]).is_err());
+    assert!(Query::HistorySearch(&[0; 513]).encode(token).is_err());
     let data = Query::MessageStats.encode(token)?;
     assert_eq!(data.last(), Some(&70));
     assert!(matches!(Query::decode(&data)?, (_, Query::MessageStats)));

@@ -4483,3 +4483,17 @@ and 6 application cases. An isolated PostgreSQL rerun passed the series
 prefix retry, missing projection receipt and old-term sequence tests.
 The release wire comparison was not run. This removes one multi-group
 decode and does not establish an end-to-end latency or throughput ratio.
+
+### Phase 3 history search
+
+The Msg handler authenticates, rate limits and waits for the regional
+projection barrier. Logic handles tokenization, membership filtering and
+snippet generation for embedded and remote reads. The leased msgtrans
+request uses selector 73 and the historical lookup connection, with no
+local database fallback on remote refusal. Both sides need this selector.
+
+An isolated PostgreSQL run passed 51 internal tests, 5 history/search
+tests and the directory role and lease integration test. The latter compares
+local and remote snippets, checks a cursor and membership withdrawal, and
+rejects malformed input and a Gate caller. This does not exercise a full SDK
+search during failover or establish a throughput ratio.

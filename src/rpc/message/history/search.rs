@@ -44,9 +44,6 @@ const MAX_QUERY_CHARS: usize = 64;
 const MIN_QUERY_CHARS: usize = 2;
 const MAX_LIMIT: u64 = 50;
 const DEFAULT_LIMIT: u64 = 20;
-/// snippet 命中词两侧各保留的字符数
-const SNIPPET_CONTEXT_CHARS: usize = 24;
-
 fn rate_limiter() -> &'static Mutex<HashMap<u64, Instant>> {
     static LIMITER: OnceLock<Mutex<HashMap<u64, Instant>>> = OnceLock::new();
     LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
@@ -69,80 +66,6 @@ fn check_rate_limit(user_id: u64) -> RpcResult<()> {
         map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
     }
     Ok(())
-}
-
-/// ILIKE 模式转义：\ % _ 是 LIKE 元字符，query 里出现时按字面匹配。
-fn escape_ilike(query: &str) -> String {
-    let mut escaped = String::with_capacity(query.len() + 8);
-    for ch in query.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    format!("%{}%", escaped)
-}
-
-/// 大小写不敏感的字符级 snippet + 命中区间（相对 snippet 的字符偏移，[start,end)）。
-/// 按字符不按字节：客户端（Kotlin/TS/Swift）都以字符/码点处理高亮更稳。
-fn build_snippet(content: &str, query: &str) -> (String, Vec<(u32, u32)>) {
-    let lower1 = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let chars: Vec<char> = content.chars().collect();
-    let lc: Vec<char> = chars.iter().map(|c| lower1(*c)).collect();
-    let q: Vec<char> = query.chars().map(lower1).collect();
-    let qlen = q.len();
-
-    // 找第一处命中
-    let mut first: Option<usize> = None;
-    if qlen > 0 && lc.len() >= qlen {
-        'outer: for i in 0..=(lc.len() - qlen) {
-            for j in 0..qlen {
-                if lc[i + j] != q[j] {
-                    continue 'outer;
-                }
-            }
-            first = Some(i);
-            break;
-        }
-    }
-
-    let (start, end) = match first {
-        Some(i) => (
-            i.saturating_sub(SNIPPET_CONTEXT_CHARS),
-            (i + qlen + SNIPPET_CONTEXT_CHARS).min(chars.len()),
-        ),
-        // 理论上 ILIKE recheck 保证有命中；兜底取头部
-        None => (0, chars.len().min(60)),
-    };
-
-    let prefix_ellipsis = start > 0;
-    let suffix_ellipsis = end < chars.len();
-    let offset = if prefix_ellipsis { 1u32 } else { 0 };
-
-    let mut snippet = String::new();
-    if prefix_ellipsis {
-        snippet.push('…');
-    }
-    snippet.extend(&chars[start..end]);
-    if suffix_ellipsis {
-        snippet.push('…');
-    }
-
-    // 窗口内全部命中（相对 snippet 偏移），上限 8 段
-    let mut ranges = Vec::new();
-    if qlen > 0 && end - start >= qlen {
-        let win = &lc[start..end];
-        let mut i = 0;
-        while i + qlen <= win.len() && ranges.len() < 8 {
-            if win[i..i + qlen] == q[..] {
-                ranges.push((i as u32 + offset, (i + qlen) as u32 + offset));
-                i += qlen;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    (snippet, ranges)
 }
 
 fn parse_cursor(raw: &str) -> RpcResult<(i64, i64)> {
@@ -189,6 +112,9 @@ pub async fn handle(
         )));
     }
 
+    if query.contains('\0') {
+        return Err(RpcError::validation("invalid search query".to_string()));
+    }
     let scope = body
         .get("scope")
         .and_then(|v| v.as_str())
@@ -232,21 +158,14 @@ pub async fn handle(
         .map(parse_cursor)
         .transpose()?;
 
-    let repo = services.message_repository.as_ref();
-    let ilike_pattern = escape_ilike(query);
-
-    // ---- 查询（statement_timeout=4s + tokio 6s 双兜底）----
-    let hits = tokio::time::timeout(
-        SEARCH_TIMEOUT,
-        repo.search_visible_raw(
-            user_id,
-            scope_channel,
-            query,
-            &ilike_pattern,
-            cursor,
-            limit,
-        ),
-    )
+    let hits = tokio::time::timeout(SEARCH_TIMEOUT, async {
+        crate::regional::barrier().await?;
+        services
+            .channel_service
+            .entity_reads()
+            .history_search(user_id, scope_channel, query, cursor, limit as u8)
+            .await
+    })
     .await
     .map_err(|_| {
         RpcError::from_code(
@@ -254,7 +173,7 @@ pub async fn handle(
             "search timed out".to_string(),
         )
     })?
-    .map_err(|e| RpcError::internal(format!("search failed: {}", e)))?;
+    .map_err(|_| RpcError::internal("history search unavailable".to_string()))?;
 
     let next_cursor = if hits.len() as i64 == limit {
         hits.last()
@@ -266,19 +185,14 @@ pub async fn handle(
     let hit_views: Vec<Value> = hits
         .iter()
         .map(|h| {
-            let (snippet, ranges) = build_snippet(&h.content, query);
-            let highlight_ranges: Vec<Value> =
-                ranges.iter().map(|(s, e)| json!([s, e])).collect();
             json!({
                 "channel_id": h.channel_id,
                 "message_id": h.message_id,
                 "sender_user_id": h.sender_id,
                 "created_at": h.created_at,
-                "message_type": privchat_protocol::ContentMessageType::from_u32(h.message_type as u32)
-                    .unwrap_or(privchat_protocol::ContentMessageType::Text)
-                    .as_str(),
-                "snippet": snippet,
-                "highlight_ranges": highlight_ranges,
+                "message_type": privchat_protocol::ContentMessageType::Text.as_str(),
+                "snippet": h.snippet,
+                "highlight_ranges": h.ranges,
             })
         })
         .collect();
@@ -301,6 +215,7 @@ pub async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use privchat_logic::message_search::{build_snippet, escape_ilike};
 
     #[test]
     fn escape_ilike_escapes_metacharacters() {

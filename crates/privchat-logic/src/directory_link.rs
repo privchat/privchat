@@ -497,6 +497,7 @@ impl ModerationService {
         *phase = (
             match &q {
                 Query::MessageCommit(_) | Query::GroupJoin(..) => "message_commit",
+                Query::HistorySearch(_) => "history_search",
                 Query::MessageStats => "message_stats",
                 Query::Position(..) => "position",
                 Query::Delivery(_) => "delivery",
@@ -719,6 +720,11 @@ impl ModerationService {
             Query::Relationship(data, false) => {
                 let pool = self.channels.as_ref().ok_or_else(|| anyhow::anyhow!("relationship writes disabled"))?;
                 login_writer::commit_command(pool, d, who, token, login_writer::Command::Relationship(data)).await?
+            }
+            Query::HistorySearch(data) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("history search disabled"))?;
+                crate::message_search::serve(pool, data).await?
             }
             Query::AccountSearch(viewer, query) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
@@ -1039,7 +1045,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

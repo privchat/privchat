@@ -813,6 +813,18 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         let local_pages = EntityReads { pool: &pool, remote: None };
         let uid = owner as u64;
         let gid = group_id as u64;
+        sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content)
+            VALUES ($1,$1,$2,1,0,repeat('x',80)||'needle红包'||repeat('y',80))")
+            .bind(group_id).bind(owner).execute(&pool).await?;
+        let searcher = member as u64;
+        assert!(remote.history_search(&[0; 24]).await.is_err());
+        let hits = pages.history_search(searcher, Some(gid), "needle红包", None, 5).await?;
+        assert_eq!(hits, local_pages.history_search(searcher, Some(gid), "needle红包", None, 5).await?);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].ranges, vec![(25,33)]);
+        assert!(hits[0].snippet.starts_with('…') && hits[0].snippet.ends_with('…'));
+        let key = (hits[0].created_at, hits[0].message_id);
+        assert!(pages.history_search(searcher, None, "needle红包", Some(key), 5).await?.is_empty());
         let groups = pages.groups(uid, 0, 200).await?;
         assert_eq!(groups, local_pages.groups(uid, 0, 200).await?);
         assert!(groups.0.iter().any(|r| r.group_id == group_id));
@@ -826,6 +838,9 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         sqlx::query("UPDATE privchat_channel_participants SET left_at=now_millis() WHERE channel_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
         assert!(pages.members(member as u64, 0, gid, 200).await?.0.is_empty());
+        assert!(pages.history_search(searcher, Some(gid), "needle红包", None, 5).await?.is_empty());
+        sqlx::query("DELETE FROM privchat_messages WHERE message_id=$1 AND channel_id=$1")
+            .bind(group_id).execute(&pool).await?;
         sqlx::query("UPDATE privchat_channel_participants SET left_at=NULL WHERE channel_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
         use privchat_logic::channel::snapshot;
@@ -1724,6 +1739,8 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
             view: &gate_lease,
             trace,
         };
+        let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
+        assert!(gate_search.history_search(uid, None, "needle", None, 5).await.is_err());
         let gate_notices = EventReads {
             pool: &pool,
             remote: Some(Remote { view: &gate_lease, trace }),

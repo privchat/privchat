@@ -936,7 +936,7 @@ where
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
     let position = matches!(query, Query::Position(..));
-    let dial_only = matches!(query, Query::MessageStats | Query::ExpireClientKeys(_));
+    let dial_only = matches!(query, Query::MessageStats | Query::HistorySearch(_) | Query::ExpireClientKeys(_));
     let mut retry = seeds > 1
         && (dial_only || snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
@@ -1032,7 +1032,7 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats) {
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_)) {
             Duration::from_millis(4500)
         } else {
             Duration::from_millis(500)
@@ -1076,7 +1076,7 @@ impl View {
         };
         let connection = if delivery.is_some() {
             &link.delivery_slot
-        } else if matches!(&query, Query::MessageStats) {
+        } else if matches!(&query, Query::MessageStats | Query::HistorySearch(_)) {
             // A slow historical scan cannot invalidate the authorization socket.
             &link.stats_slot
         } else if matches!(&query, Query::Position(..)) {
@@ -1175,6 +1175,8 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         (&Query::Position(1, 2), 2, true, true, 1),
         (&Query::Position(1, 2), 1, true, false, 1),
         (&Query::MessageStats, 2, true, false, 1),
+        (&Query::HistorySearch(b"query"), 2, true, false, 1),
+        (&Query::HistorySearch(b"query"), 2, true, true, 1),
         (&Query::MessageStats, 2, true, true, 1),
         (&Query::ExpireClientKeys(false), 2, true, false, 1),
         (&Query::ExpireClientKeys(true), 2, true, false, 1),
