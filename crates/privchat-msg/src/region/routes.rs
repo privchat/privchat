@@ -6,9 +6,10 @@ use privchat_internal::ports::RouteWrite;
 pub(super) use privchat_msg::log_context::MOVE;
 pub(super) use privchat_msg::log_context::{epoch, DATA};
 pub(super) use privchat_msg::routing::Plan;
+pub(super) use privchat_msg::series::{series_outcome, Routes};
+use privchat_msg::series::{route_guard, Route, ROUTE_WAIT};
+#[cfg(test)]
 use tokio::sync::RwLock;
-type Route = (usize, i64);
-pub(super) type Routes = Vec<RwLock<Option<Route>>>;
 
 pub(super) fn partition(image: &regional::Image) -> Result<usize> {
     image.partition()
@@ -25,43 +26,6 @@ pub(super) fn projection_write(
         _ => Some(partition(image)?),
     };
     privchat_msg::routing::projection_write(c, ctx, key)
-}
-
-const ROUTE_WAIT: Duration = Duration::from_secs(2);
-
-async fn route_guard(
-    lock: &RwLock<Option<Route>>,
-    limit: Duration,
-) -> Result<tokio::sync::RwLockReadGuard<'_, Option<Route>>> {
-    Ok(timeout(limit, lock.read())
-        .await
-        .map_err(|_| authority::AdmissionRejected("partition frozen"))?)
-}
-
-// Keep every receiver and the route guard until the entire series resolves.
-// A single pressure refusal is not proof that no prefix has committed.
-pub(super) async fn series_outcome(answers: Vec<oneshot::Receiver<Result<u64>>>) -> Result<()> {
-    let results = futures::future::join_all(answers).await;
-    if results.len() < 2 {
-        return Err(authority::ProposalUnconfirmed.into());
-    }
-    if results
-        .iter()
-        .all(|r| matches!(r, Ok(Err(e)) if e.is::<authority::AdmissionRejected>()))
-    {
-        return Err(authority::AdmissionRejected("entire channel batch refused").into());
-    }
-    let mut last: Option<u64> = None;
-    for result in results {
-        let Ok(Ok(index)) = result else {
-            return Err(authority::ProposalUnconfirmed.into());
-        };
-        if index == 0 || last.is_some_and(|n| n.checked_add(1) != Some(index)) {
-            return Err(authority::ProposalUnconfirmed.into());
-        }
-        last = Some(index);
-    }
-    Ok(())
 }
 
 // Restrict the exemption to ordinary, registry-keyed sends. Anything
@@ -203,8 +167,8 @@ impl Client {
             "message batch too large"
         );
         let mut last = None;
-        let mut claims = std::collections::HashSet::new();
-        let mut ids = std::collections::HashSet::new();
+        let mut claims = std::collections::HashSet::with_capacity(entries.len());
+        let mut ids = std::collections::HashSet::with_capacity(entries.len());
         for bytes in &entries {
             let image: regional::Image = serde_json::from_slice(bytes)?;
             image.validate()?;
@@ -255,9 +219,9 @@ impl Client {
                 (g, [DATA, &epoch.to_be_bytes()].concat())
             }
         };
-        let mut rows = Vec::new();
-        let mut answers = Vec::new();
-        let mut permits = Vec::new();
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut answers = Vec::with_capacity(entries.len());
+        let mut permits = Vec::with_capacity(entries.len());
         for data in entries {
             let permit = self
                 .budget
@@ -429,22 +393,6 @@ fn refused_send_follows_the_channel_without_consuming_pts() -> Result<()> {
 }
 
 #[tokio::test]
-async fn frozen_partition_times_out_without_reopening_old_route() -> Result<()> {
-    let lock = RwLock::new(Some((2, 7)));
-    let mut owner = lock.write().await;
-    *owner = None;
-    let err = route_guard(&lock, Duration::from_millis(10))
-        .await
-        .unwrap_err();
-    assert!(err.is::<authority::AdmissionRejected>());
-    assert_eq!(*owner, None);
-    *owner = Some((3, 8));
-    drop(owner);
-    assert_eq!(*route_guard(&lock, ROUTE_WAIT).await?, Some((3, 8)));
-    Ok(())
-}
-
-#[tokio::test]
 async fn handoff_retries_refusal_but_fences_unknown_outcome() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let plan = dir.path().join("partition.toml");
@@ -567,40 +515,6 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
     assert_eq!(retries, [0, 1, 1, 0]);
     assert!(client.wait_projection(vec![1, 1, 1]).await.is_err());
     Ok(())
-}
-
-#[tokio::test]
-async fn partial_series_never_reports_definite_rejection_or_success() {
-    let reject = || Err(authority::AdmissionRejected("fixture pressure").into());
-    for (first, last) in [
-        (Some(Ok(10)), Some(reject())),
-        (Some(reject()), Some(Ok(11))),
-        (None, Some(reject())),
-        (Some(reject()), None),
-        (Some(Ok(0)), Some(Ok(1))),
-        (Some(Ok(u64::MAX)), Some(Ok(1))),
-        (Some(Ok(10)), Some(Ok(10))),
-        (Some(reject()), Some(Err(anyhow::anyhow!("unknown")))),
-    ] {
-        let (a, x) = oneshot::channel();
-        let (b, y) = oneshot::channel();
-        let mut pending = Box::pin(series_outcome(vec![x, y]));
-        if let Some(answer) = first {
-            a.send(answer).unwrap();
-        } else {
-            drop(a);
-        }
-        assert!(futures::poll!(&mut pending).is_pending());
-        if let Some(answer) = last {
-            b.send(answer).unwrap();
-        } else {
-            drop(b);
-        }
-        assert!(pending
-            .await
-            .unwrap_err()
-            .is::<authority::ProposalUnconfirmed>());
-    }
 }
 
 #[cfg(test)]

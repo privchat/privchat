@@ -4321,3 +4321,24 @@ passed (47 internal, 8 upload with 6 ignored, 112 Python checks). The mixed
 debug Msg/File/issuer and release Gate/Logic/SDK restart drill failed at
 checkpoint 2 with `owner_download_signing`. This does not establish the cause
 of the signing failure or qualify the release for a 24-hour run.
+
+### Single-region Msg route guards and series receipts
+
+The repeat of the File recovery drill above passed, including signing and
+range reads for three objects. The prior intermittent signing failure remains
+open. These two mixed-build runs do not qualify a frozen release.
+
+The Msg library now owns the frozen-route read guard and channel series
+outcome. The compatibility binary still validates business images and sends
+one call for the entire batch. It sizes the claim sets, rows, reply channels
+and reservations from the validated batch length. The reducer consumes
+already-submitted replies in order without a join buffer or a result vector.
+It drains even after an ambiguous answer under the existing six-second
+deadline. Only rejection of every entry is a definite refusal. A missing
+reply, mixed result, zero, gap or index overflow leaves the outcome unknown.
+
+The sender still coalesces at most two waiting messages. The receiver
+accepts two through eight. The standalone library tests cover reverse
+completion across that range. With eight replies and the first index
+delayed, a counting waker observed zero wakes for the seven later replies
+and one for the first. This is a scheduler check, not a throughput measurement.
