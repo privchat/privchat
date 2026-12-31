@@ -105,6 +105,11 @@ def main(profile, download=False, directory=False):
                 verify_download([header, *output.splitlines()], profile)
                 return
             if directory:
+                from directory_fixture import CHANNEL_WRITER_GRANTS
+                run("psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "directory_test",
+                    input="CREATE ROLE channel_writer LOGIN;\n" + CHANNEL_WRITER_GRANTS, text=True)
+                env["PRIVCHAT_TEST_CHANNEL_WRITER_URL"] = (
+                    "postgres://channel_writer@" + quote(tmp, safe="") + "/directory_test")
                 cmd = [release / "examples/directory", "--exact", DIRECTORY_CASE]
             else:
                 cmd = [release / "examples/file_listener_test", "file_listener::"]

@@ -365,7 +365,7 @@ pub(crate) async fn dispatch_in(
     };
     let id: i64 = row.get("id");
     let stored: StoredCall = serde_json::from_value(row.get("document"))?;
-    let q = sqlx::query("SELECT * FROM privchat_call_push_outbox WHERE id=$1 FOR UPDATE")
+    let q = sqlx::query("SELECT user_id,device_id,kind,expires_at,status,attempts FROM privchat_call_push_outbox WHERE id=$1 FOR UPDATE")
         .bind(id)
         .fetch_one(&mut **tx)
         .await?;

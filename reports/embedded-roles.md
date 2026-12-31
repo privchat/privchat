@@ -3789,3 +3789,12 @@ an empty subsequent dispatch. This listener uses the fixture provider
 with proxies and redirects disabled. The separate regional Logic process
 exercises expired notifications and rejection of stale writers. Neither
 test establishes delivery to a real device through APNs or FCM.
+
+The Phase 3 directory harness provisions the same channel_writer grants
+as the standalone SDK run. It starts the call before registration and
+requires registration to create a pending notification with zero attempts.
+The writer can advance delivery status but cannot change the recipient
+device, edit the call document, read the outbox error field or delete
+outbox entries. Manual Cargo runs without a frozen binary directory can
+use the disposable database owner. Only the restricted run qualifies for
+the release check.

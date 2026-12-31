@@ -31,9 +31,35 @@ pub(super) async fn exercise(
     let http = TcpListener::bind("127.0.0.1:0").await?;
     let provider =
         CallHttpPushProvider::loopback_fixture(&format!("http://{}", http.local_addr()?))?;
+    let writer = match std::env::var("PRIVCHAT_TEST_CHANNEL_WRITER_URL") {
+        Ok(url) => {
+            let limited = PgPool::connect(&url).await?;
+            let restricted: bool = sqlx::query_scalar(
+                "SELECT current_user='channel_writer'
+                 AND NOT has_column_privilege('privchat_calls','document','UPDATE')
+                 AND NOT has_column_privilege('privchat_call_push_outbox','device_id','UPDATE')
+                 AND NOT has_column_privilege('privchat_call_push_outbox','last_error','SELECT')
+                 AND NOT has_table_privilege('privchat_call_push_outbox','DELETE')",
+            )
+            .fetch_one(&limited)
+            .await?;
+            assert!(
+                restricted,
+                "delivery fixture must use the limited business role"
+            );
+            limited.close().await;
+            url
+        }
+        Err(std::env::VarError::NotPresent)
+            if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_none() =>
+        {
+            db.to_owned()
+        }
+        Err(e) => return Err(e.into()),
+    };
     let service = ModerationService::connect(db)
         .await?
-        .with_channels(db)
+        .with_channels(&writer)
         .await?
         .with_call_provider(Arc::new(provider))?;
     let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
@@ -94,7 +120,6 @@ pub(super) async fn exercise(
         platform: CallPushPlatform::ApnsVoip,
         token: "AB".repeat(32),
     };
-    assert!(remote(&link, binding(Some(registration)), false).await? == Status::Registered);
     let expiry = chrono::Utc::now().timestamp_millis() + 60000;
     let document = serde_json::json!({
         "channel_type":1, "claims":{}, "call":{
@@ -106,8 +131,15 @@ pub(super) async fn exercise(
     });
     sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES($1,$1,'ringing',$2,1)")
         .bind(channel).bind(document).execute(pool).await?;
-    sqlx::query("INSERT INTO privchat_call_push_outbox(call_id,user_id,device_id,kind,call_version,expires_at) VALUES($1,$2,$3,'incoming',1,$4)")
-        .bind(channel).bind(member).bind(device).bind(expiry).execute(pool).await?;
+    // A device registering mid-ring must enqueue its own notification.
+    assert!(remote(&link, binding(Some(registration)), false).await? == Status::Registered);
+    let queued: (Uuid, String, i32) = sqlx::query_as(
+        "SELECT device_id,status,attempts FROM privchat_call_push_outbox WHERE call_id=$1",
+    )
+    .bind(channel)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(queued, (device, "pending".into(), 0));
     let (worked, ()) = tokio::try_join!(
         link.call_delivery(false, 3),
         receive(&http, channel, member)

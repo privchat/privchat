@@ -597,7 +597,7 @@ with ExitStack() as stack:
             sample_raft = args.shard_failover or args.acceptance in ("migrate", "burst") or args.archive_stall or args.projection_timeout or bool(args.capacity or args.partition_fixture)
             if sample_raft: (tmp/"metrics").mkdir()
         if args.directory:
-            from directory_fixture import configure
+            from directory_fixture import CHANNEL_WRITER_GRANTS, configure
             gate_ports = {node: port() for node in keys}
             file_ports = {}
             if single_directory or split_soak or (args.remote_projection and args.acceptance == "crash"):
@@ -627,44 +627,7 @@ with ExitStack() as stack:
                 print("PASS prepared login clock advanced across transactions", flush=True)
                 sql("""CREATE ROLE channel_writer LOGIN;
                        ALTER ROLE channel_writer SET log_statement='all';
-                       GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
-                       GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at,kicked_at,kicked_by_device_id,kicked_reason),
-                             INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),
-                             UPDATE(device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,kicked_at,kicked_by_device_id,kicked_reason,updated_at)
-                             ON privchat_devices TO channel_writer;
-                       GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_call_push_devices TO channel_writer;
-                       GRANT SELECT,INSERT,UPDATE ON privchat_call_push_outbox TO channel_writer;
-                       GRANT USAGE ON SEQUENCE privchat_call_push_outbox_id_seq TO channel_writer;
-                       GRANT SELECT(user_id,device_id,vendor,apns_armed,push_token) ON privchat_user_devices TO channel_writer;
-                       GRANT UPDATE(updated_at) ON privchat_channels TO channel_writer;
-                       GRANT SELECT(allow_member_post),UPDATE(updated_at) ON privchat_groups TO channel_writer;
-                       GRANT SELECT(permissions),UPDATE(updated_at) ON privchat_group_members TO channel_writer;
-                       GRANT SELECT(call_id,state,document),UPDATE(updated_at) ON privchat_calls TO channel_writer;
-                       GRANT SELECT(user_id,device_id,app_id,status,token_first_used_at,log_id) ON privchat_login_logs TO channel_writer;
-                       GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
-                       GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
-                       GRANT INSERT(user_id,friend_id,status,source,source_id,request_message,created_at,updated_at), UPDATE(status,source,source_id,request_message,updated_at,alias) ON privchat_friendships TO channel_writer;
-                       GRANT INSERT(user_id,blocked_user_id,reason,created_at), UPDATE(reason), DELETE ON privchat_blacklist TO channel_writer;
-                       GRANT SELECT(user_id,blocked_user_id,reason,created_at) ON privchat_blacklist TO channel_writer;
-                       GRANT SELECT(user_id,bot_user_id,status) ON privchat_bot_follow TO channel_writer;
-                       GRANT SELECT(user_id,friend_id,status,alias,request_message,source,source_id,created_at,updated_at,sync_version) ON privchat_friendships TO channel_writer;
-                       GRANT SELECT(create_source,create_source_id) ON privchat_channels TO channel_writer;
-                       GRANT SELECT(last_message_id,message_count,created_at,updated_at) ON privchat_channels TO channel_writer;
-                       GRANT INSERT(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version) ON privchat_channels TO channel_writer;
-                       GRANT INSERT(channel_id,user_id,role,joined_at) ON privchat_channel_participants TO channel_writer;
-                       GRANT INSERT(unread_count) ON privchat_user_channels TO channel_writer;
-                       GRANT USAGE ON SEQUENCE privchat_channels_channel_id_seq TO channel_writer;
-                       GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
-                       GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,max_members,settings) ON privchat_groups TO channel_writer;
-                       GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
-                       GRANT SELECT(channel_id,user_id,left_at,nickname,permissions,mute_until,joined_at) ON privchat_channel_participants TO channel_writer;
-                       GRANT SELECT(channel_id,user_id,is_pinned,is_muted,is_hidden,unread_count,updated_at,sync_version),
-                             INSERT(channel_id,user_id,is_pinned,is_muted,is_hidden,updated_at,sync_version),
-                             UPDATE(is_pinned,is_muted,is_hidden,updated_at,sync_version) ON privchat_user_channels TO channel_writer;
-                       GRANT USAGE ON SEQUENCE privchat_channel_entity_sync_version_seq TO channel_writer;
-                       GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO channel_writer;
-                       GRANT UPDATE(revision) ON privchat_service_directory TO channel_writer;
-                       GRANT UPDATE(ready) ON privchat_service_slots TO channel_writer;
+                     """ + CHANNEL_WRITER_GRANTS + """
                        CREATE TABLE direct_changes(actor text,channel bigint,relation text,transaction_id bigint);
                        GRANT INSERT ON direct_changes TO channel_writer;
                        CREATE FUNCTION record_direct() RETURNS trigger LANGUAGE plpgsql AS $$
