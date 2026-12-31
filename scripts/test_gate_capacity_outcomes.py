@@ -242,14 +242,16 @@ class CapacityOutcomes(unittest.TestCase):
             (root/"backup.log").write_text("projection_stage 15 cursor pool\n")
             (root/"raft-1.log").write_text("projection_stage 0 journal pending\n"
                 "projection_stage 0 hidden failed\nprojection_stage 0 journal pending")
-            (root/"raft-2.log").write_text("projection_stage 0 journal pending\n")
+            (root/"raft-2.log").write_text("projection_stage 0 journal pending\n"
+                "projection_stage 1 probe_connect pending\nprojection_stage 1 probe_cursor fenced\n"
+                "projection_stage 1 probe_cursor failed secret\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 report_lookup_failures(root, "soak")
             self.assertEqual(out.getvalue().splitlines(), [
                 "soak Logic projection stages {'1 apply lock': 1}",
                 "soak backup Logic projection stages {'15 cursor pool': 1}",
-                "soak Msg projection stages {'0 journal pending': 2}",
+                "soak Msg projection stages {'0 journal pending': 2, '1 probe_connect pending': 1, '1 probe_cursor fenced': 1}",
             ])
 
     def test_soak_lookup_evidence_includes_backup_without_raw_log_fields(self):

@@ -224,6 +224,49 @@ fn confirms_cursor(
     }
 }
 
+// A probe may overtake the original write. Reuse its authenticated socket
+// for at most three further reads while the original RPC remains in flight.
+async fn probe_cursor<F, R>(
+    write: Option<((u64, i64), (u64, i64))>,
+    mut read: F,
+) -> Result<Option<(u64, i64)>>
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = Result<(u64, i64)>>,
+{
+    for delay in [0, 250, 500, 1000] {
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let pos = read().await?;
+        if confirms_cursor(write, pos)? {
+            return Ok(Some(pos));
+        }
+    }
+    Ok(None)
+}
+
+#[tokio::test]
+async fn remote_projection_probe_rechecks_only_the_predecessor() -> Result<()> {
+    let write = Some(((20, 5), (23, 6)));
+    for (last, expected_reads) in [(Some((23, 6)), 2), (None, 4), (Some((23, 5)), 2)] {
+        let mut reads = 0;
+        let result = probe_cursor(write, || {
+            reads += 1;
+            let pos = if reads == 1 { (20, 5) } else { last.unwrap_or((20, 5)) };
+            std::future::ready(Ok(pos))
+        })
+        .await;
+        assert_eq!(reads, expected_reads);
+        if last == Some((23, 5)) {
+            assert!(result.unwrap_err().is::<FenceLost>());
+        } else {
+            assert_eq!(result?, last);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn remote_projection_probe_requires_exact_prefix_and_term() -> Result<()> {
     let batch = Some(((20, 5), (23, 6)));
@@ -356,7 +399,7 @@ impl Remote {
             .context("remote recovery timeout")?
     }
     // A lost reply must not stall a healthy projector until the full
-    // transaction timeout. Probe once on an independent connection without
+    // transaction timeout. Probe on one independent connection without
     // resending the batch. The outer project deadline covers both futures.
     async fn request(
         &self,
@@ -377,23 +420,31 @@ impl Remote {
                 let probe = async {
                     let c = &self.channel;
                     let seed = c.slots[q.group].lock().await.next_seed;
-                    let fresh = Client::connect(c.seeds[seed], &c.name, &c.ca, &c.cert, &c.key).await?;
+                    let fresh = observe(
+                        q.group,
+                        "probe_connect",
+                        Client::connect(c.seeds[seed], &c.name, &c.ca, &c.cert, &c.key),
+                    )
+                    .await?;
                     let read = Query {
                         identity: q.identity.clone(),
                         group: q.group,
                         term: q.term,
                         write: None,
                     };
-                    let pos = fresh.projection(&read, token, trace, deadline).await?;
                     let write = q.write.as_ref().map(|w| w.previous).zip(expected);
-                    let confirmed = confirms_cursor(write, pos)?;
-                    Ok::<_, anyhow::Error>((confirmed, pos, Arc::new(fresh)))
+                    let confirmed = probe_cursor(write, || async {
+                        ensure!(self.view.projection_grant()? == token, "projection lease changed");
+                        observe(q.group, "probe_cursor", fresh.projection(&read, token, trace, deadline)).await
+                    })
+                    .await?;
+                    Ok::<_, anyhow::Error>(confirmed.map(|pos| (pos, Arc::new(fresh))))
                 };
                 tokio::select! {
                     biased;
                     answer = &mut primary => answer,
                     checked = probe => match checked {
-                        Ok((true, pos, fresh)) => {
+                        Ok(Some((pos, fresh))) => {
                             let mut slot = self.channel.slots[q.group].lock().await;
                             if slot.client.as_ref().is_some_and(|old| Arc::ptr_eq(old, &client)) {
                                 slot.client = Some(fresh);
@@ -402,8 +453,7 @@ impl Remote {
                             Ok(pos)
                         }
                         Err(e) if e.is::<FenceLost>() => Err(e),
-                        // The read may have arrived before the write. Only
-                        // the original RPC can then confirm this transaction.
+                        // No independent proof. Keep waiting for the original RPC.
                         _ => primary.await,
                     }
                 }

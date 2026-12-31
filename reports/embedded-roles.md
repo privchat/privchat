@@ -3506,8 +3506,11 @@ covers both paths. A stalled initial TLS handshake still uses the ordinary
 connection timeout.
 
 A cursor probe can resolve a pending write only at the exact attempted
-index and log term. The previous cursor is inconclusive and leaves the
-original request in flight. Another prefix, a term mismatch or a writer
+index and log term. The previous cursor is inconclusive. If that read
+overtook the write, Msg can recheck on the same independent connection
+after successive delays of 250, 500 and 1,000 ms. Each read requires the
+same live grant. Four unchanged observations leave only the original RPC
+in flight. Another prefix, a term mismatch or a writer
 fence fails closed. A transport error on the probe leaves the original
 RPC in charge. If the original request was a cursor lookup, the usual
 Msg WAL proof checks still apply to the returned cursor. A successful
