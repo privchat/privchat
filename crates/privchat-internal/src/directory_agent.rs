@@ -851,6 +851,15 @@ impl DeliveryBudget {
     }
 }
 
+// Only acquisition errors receive this marker, never request or reply errors.
+#[derive(Debug)]
+struct BeforeSend;
+impl std::fmt::Display for BeforeSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Logic connection unavailable before send")
+    }
+}
+
 // Replay only channel snapshots, visible heads and receipt lookups. Position
 // allocates a sequence value. A negative Logic reply is a completed exchange.
 async fn moderation_exchange<F, Fut>(
@@ -867,8 +876,9 @@ where
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
     let position = matches!(query, Query::Position(..));
+    let stats = matches!(query, Query::MessageStats);
     let mut retry = seeds > 1
-        && (snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
+        && (stats || snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
         ensure!(current(), "Msg lease changed");
         let now = tokio::time::Instant::now();
@@ -906,7 +916,9 @@ where
             }
         }
         ensure!(tokio::time::Instant::now() < deadline, "Logic deadline elapsed");
-        if !retry || result.is_ok() {
+        if !retry || result.is_ok()
+            || (stats && !result.as_ref().is_err_and(|e| e.is::<BeforeSend>()))
+        {
             return result;
         }
         retry = false;
@@ -916,6 +928,7 @@ where
 mod foreground;
 
 struct ModerationLink {
+    stats_slot: LookupSlots,
     foreground: foreground::Foreground,
     tls: PublicationClient,
     slot: LookupSlots,
@@ -929,6 +942,7 @@ impl View {
     pub fn enable_moderation(&mut self, settings: &Settings) -> Result<()> {
         let tls = PublicationClient::new(settings)?;
         self.moderation = Some(Arc::new(ModerationLink {
+            stats_slot: LookupSlots::new(tls.seeds.len()),
             foreground: foreground::Foreground::new(),
             slot: LookupSlots::new(tls.seeds.len()),
             heads_slot: LookupSlots::new(tls.seeds.len()),
@@ -958,7 +972,7 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..)) {
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats) {
             Duration::from_millis(4500)
         } else {
             Duration::from_millis(500)
@@ -974,9 +988,9 @@ impl View {
             Query::Notices(_) => Some(link.delivery.enter(true, deadline).await?),
             _ => None,
         };
-        // Delivery and notice calls have their own Logic admission budget.
+        // Delivery, notices and statistics have separate Logic admission budgets.
         // Other requests wait here before encoding or acquiring transport.
-        let _foreground = if delivery.is_none() {
+        let _foreground = if delivery.is_none() && !matches!(&query, Query::MessageStats) {
             Some(link.foreground.enter(deadline).await.inspect_err(|_| {
                 if std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
                     || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some()
@@ -993,6 +1007,9 @@ impl View {
         };
         let connection = if delivery.is_some() {
             &link.delivery_slot
+        } else if matches!(&query, Query::MessageStats) {
+            // A slow historical scan cannot invalidate the authorization socket.
+            &link.stats_slot
         } else if matches!(&query, Query::Position(..)) {
             // A snapshot timeout must not tear down an in-flight allocation.
             &link.position_slot
@@ -1032,7 +1049,7 @@ impl View {
                 if !matches!(&connected, Ok(Ok(_))) && seed.current().is_none() {
                     connection.failed(index);
                 }
-                let client = connected??;
+                let client = connected.context(BeforeSend)?.context(BeforeSend)?;
                 ensure!(
                     self.locally_ready() && self.projection_grant()? == grant,
                     "Msg lease changed"
@@ -1095,6 +1112,8 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         (&Query::Position(1, 2), 2, false, false, 1),
         (&Query::Position(1, 2), 2, true, true, 1),
         (&Query::Position(1, 2), 1, true, false, 1),
+        (&Query::MessageStats, 2, true, false, 1),
+        (&Query::MessageStats, 2, true, true, 1),
         (&Query::LoginPlan(&[1]), 2, true, false, 1),
     ] {
         let count = Cell::new(0);
@@ -1322,4 +1341,24 @@ fn routed_readiness_never_grants_coordinator_reads() {
     assert_eq!(Ready::Serving.mask(FILE_PRIVATE_OWNER), FILE_PRIVATE_OWNER);
     assert_eq!(Ready::Follower.mask(1), MSG_FOLLOWER_INGRESS);
     assert_eq!(Ready::Follower.mask(1) & 1, 0);
+}
+
+#[tokio::test]
+async fn message_stats_dials_one_backup_only_before_sending() {
+    use crate::directory_link::moderation::Query;
+    use std::cell::Cell;
+    for (seeds, current, expected) in [(1, true, 1), (3, true, 2), (2, false, 1)] {
+        let calls = Cell::new(0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let result = moderation_exchange(
+            &Query::MessageStats, seeds, deadline, || current || calls.get() == 0,
+            |until| {
+                calls.set(calls.get() + 1);
+                assert!(until <= deadline);
+                std::future::ready(Err(anyhow::anyhow!("dial failed").context(BeforeSend)))
+            },
+        ).await;
+        assert!(result.is_err());
+        assert_eq!(calls.get(), expected);
+    }
 }

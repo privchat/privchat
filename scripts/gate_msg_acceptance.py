@@ -480,10 +480,47 @@ def admin_reader(db, admin, route):
     return get
 
 
+def verify_stats_isolation(db, admin, sql, get):
+    # Only the isolated admin_reader sees the slow policy. A table lock would
+    # also block the writer and could not exercise live traffic during a scan.
+    marker = "authorized-system-sender-fixture"
+    bot, channel = map(int, sql(f"""SELECT sender_id,channel_id FROM privchat_messages
+        WHERE content LIKE '%{marker}%' ORDER BY created_at DESC LIMIT 1""").split("|"))
+    sql("""BEGIN;
+        CREATE POLICY fixture_slow_stats ON privchat_messages
+          USING (CASE WHEN current_user='admin_reader'
+                      THEN (SELECT true FROM pg_sleep(8)) ELSE true END)
+          WITH CHECK (true);
+        ALTER TABLE privchat_messages ENABLE ROW LEVEL SECURITY;
+        COMMIT""")
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
+            slow = worker.submit(get, "", 500)
+            waiting = """SELECT count(*) FROM pg_stat_activity WHERE usename='admin_reader'
+                AND wait_event='PgSleep' AND query LIKE 'WITH boundary AS MATERIALIZED%'"""
+            until(lambda: sql(waiting) == "1", 2)
+            get("", 429)
+            listing = admin_reader(db, admin, "system-messages/senders")
+            assert listing("")["items"]
+            send = admin_reader(db, admin, "messages/send-system")
+            result = send("", payload=dict(sender_id=bot, channel_id=channel, content="during-admin-scan"))
+            assert result["success"]
+            message = int(result["message_id"])
+            assert sql(f"SELECT count(*) FROM privchat_messages WHERE message_id={message}") == "1"
+            assert sql(waiting) == "1" and not slow.done()
+            slow.result(timeout=5)
+            assert sql(waiting) == "0", "abandoned PostgreSQL scan still running"
+    finally:
+        sql("""BEGIN; ALTER TABLE privchat_messages DISABLE ROW LEVEL SECURITY;
+            DROP POLICY fixture_slow_stats ON privchat_messages; COMMIT""")
+    print("PASS stalled stats shed duplicate request and concurrent authorized send committed", flush=True)
+
+
 def verify_message_stats(db, admin, sql, *, revoke=False):
     get = admin_reader(db, admin, "stats/messages")
     get("", 401, False)
     if revoke:
+        verify_stats_isolation(db, admin, sql, get)
         sql("REVOKE SELECT(created_at) ON privchat_messages FROM admin_reader")
         try:
             get("", 500)

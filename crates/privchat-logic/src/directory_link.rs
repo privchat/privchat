@@ -160,6 +160,7 @@ pub async fn verify_application_pools(
             ("call invites", service.invites.as_ref()),
             ("history", service.history.as_ref()),
             ("admin reads", service.admin_reads.as_ref()),
+            ("message counts", service.stats.as_ref()),
             ("standalone channels", service.channels.as_ref()),
             ("login writer", service.login_writer.as_ref()),
         ] {
@@ -197,6 +198,7 @@ pub struct ModerationService {
     channels: Option<sqlx::PgPool>,
     login_writer: Option<sqlx::PgPool>,
     admin_reads: Option<sqlx::PgPool>,
+    stats: Option<sqlx::PgPool>,
     history: Option<sqlx::PgPool>,
     planner: Option<sqlx::PgPool>,
     pool: sqlx::PgPool,
@@ -226,6 +228,7 @@ impl ModerationService {
             channels: None,
             login_writer: None,
             admin_reads: None,
+            stats: None,
             history: None,
             planner: None,
             pool,
@@ -417,6 +420,7 @@ impl ModerationService {
         ] {
             sqlx::query(sql).execute(&pool).await?;
         }
+        self.stats = Some(primary::message_counts(url).await?);
         self.admin_reads = Some(pool);
         Ok(self)
     }
@@ -469,6 +473,7 @@ impl ModerationService {
                 AND has_sequence_privilege('privchat_login_logs_log_id_seq','USAGE')"
         ).fetch_one(&pool).await?;
         ensure!(audit, "missing login audit planner privileges");
+        self.stats = Some(primary::message_counts(url).await?);
         self.planner = Some(pool);
         Ok(self)
     }
@@ -486,6 +491,7 @@ impl ModerationService {
         *phase = (
             match &q {
                 Query::MessageCommit(_) | Query::GroupJoin(..) => "message_commit",
+                Query::MessageStats => "message_stats",
                 Query::Position(..) => "position",
                 Query::Delivery(_) => "delivery",
                 Query::Notices(_) => "notice",
@@ -763,7 +769,7 @@ impl ModerationService {
                 crate::channel::GroupIntent::serve(pool, data).await?
             }
             Query::MessageStats => {
-                let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
+                let pool = self.stats.as_ref()
                     .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
                 crate::message_stats::read(pool).await?.encode()
             }
@@ -1020,7 +1026,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

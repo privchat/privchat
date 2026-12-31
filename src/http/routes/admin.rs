@@ -3084,6 +3084,10 @@ async fn search_messages(
 
 async fn message_counts(state: &AdminServerState) -> Result<Value> {
     use privchat_logic::message_stats;
+    // Both admin routes share the same full-history scan budget.
+    static SCAN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _scan = SCAN.try_acquire()
+        .map_err(|_| ServerError::RateLimit("消息统计正在执行".into()))?;
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
     let counts = if let Some(view) = admin_read_view(state) {
         let remote = privchat_internal::directory_link::moderation::Remote {

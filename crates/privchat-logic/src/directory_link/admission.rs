@@ -5,6 +5,7 @@ use privchat_internal::directory_link::moderation::{Query, FOREGROUND_LIMIT};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct Admission {
+    stats: Semaphore,
     active: Semaphore,
     delivery: Semaphore,
     delivery_budget: Semaphore,
@@ -14,6 +15,7 @@ pub(super) struct Admission {
 impl Admission {
     pub(super) fn new() -> Self {
         Self {
+            stats: Semaphore::new(1),
             active: Semaphore::new(8),
             delivery: Semaphore::new(3),
             delivery_budget: Semaphore::new(8),
@@ -21,7 +23,7 @@ impl Admission {
         }
     }
 
-    // The caller's existing 400ms deadline covers the full wait, lease
+    // The caller's existing deadline covers the full wait, lease
     // verification and SQL. Acquire the narrower gate first. Cancellation
     // drops every permit, even between the two awaits.
     pub(super) async fn enter(
@@ -30,8 +32,11 @@ impl Admission {
     ) -> Result<(
         SemaphorePermit<'_>,
         Option<SemaphorePermit<'_>>,
-        SemaphorePermit<'_>,
+        Option<SemaphorePermit<'_>>,
     )> {
+        if matches!(query, Query::MessageStats) {
+            return Ok((self.stats.try_acquire()?, None, None));
+        }
         let (budget, delivery) = match query {
             Query::Delivery(_) | Query::Notices(_) => {
                 let budget = self.delivery_budget.try_acquire()?;
@@ -40,7 +45,7 @@ impl Admission {
             _ => (self.foreground_budget.try_acquire()?, None),
         };
         let active = self.active.acquire().await?;
-        Ok((budget, delivery, active))
+        Ok((budget, delivery, Some(active)))
     }
 }
 
@@ -48,6 +53,19 @@ impl Admission {
 mod tests {
     use super::*;
     use std::{future::Future, task::Poll};
+
+    #[tokio::test]
+    async fn message_stats_has_one_independent_permit() -> Result<()> {
+        let gate = Admission::new();
+        let scan = gate.enter(&Query::MessageStats).await?;
+        assert!(gate.enter(&Query::MessageStats).await.is_err());
+        let active = gate.active.try_acquire_many(8)?;
+        let budget = gate.foreground_budget.try_acquire_many(FOREGROUND_LIMIT as u32)?;
+        drop(scan);
+        let _second = gate.enter(&Query::MessageStats).await?;
+        drop((active, budget));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn moderation_delivery_cannot_starve_policy_or_leak_waiters() -> Result<()> {
