@@ -4184,3 +4184,29 @@ ten SDK phases, including the call history and File restart checks.
 This mixed build is diagnostic evidence only. The original HTTP 500
 and first File failure remain unexplained. Future File failures report
 a bounded category or source line, without signed URLs.
+
+## Message transaction ownership
+
+`privchat_logic::message_commit` owns the PostgreSQL write set for new
+messages and for timeline mutations. The embedded single-writer path uses
+`standalone` to hold any system or assistant admission locks until commit.
+The order of operations is unchanged. Claim the server deduplication key,
+bind uploads in file ID order, allocate PTS, insert the message and media
+references, advance the channel head, append the canonical event, snapshot
+dispatch recipients and record the device claim. A duplicate device claim
+rolls back the message savepoint before reading the original receipt on
+the same connection. New messages, revokes and reactions share the same
+PTS allocation statement.
+
+Group profile changes can still pass their outer transaction to Logic so
+a failed rename notice rolls back the profile and timeline together. In
+regional mode Msg retains order and proposal control. The provisional
+revoke or reaction transaction is discarded after Raft submission.
+Projection still replays the committed image through the fenced writer.
+
+The original model and repository imports re-export the Logic types.
+The read-detail expiry policy and wire-to-database channel mapping have
+one implementation. This extraction moves code into the Logic crate.
+It does not yet move every transaction into the standalone Logic process.
+The compatibility Msg still holds the application pool, and history reads
+and legacy writes remain in the root repository.

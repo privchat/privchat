@@ -408,11 +408,7 @@ pub(crate) async fn authorize_proposal<'db>(
     Ok((tx, ty, version, recipients))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum SenderGuard {
-    System,
-    Assistant(u64),
-}
+pub(crate) use privchat_logic::message_commit::SenderGuard;
 
 impl PgMessageRepository {
     // Caller holds ORDER through the apply receipt. No business INSERT/UPDATE
@@ -445,30 +441,7 @@ impl PgMessageRepository {
                 DeviceCommit::Replay(_) => Err(failure("unexpected admin device receipt")),
             };
         }
-        let mut tx = self.pool().begin().await.map_err(failure)?;
-        Self::lock_admin_sender(&mut tx, r.message.sender_id, r.message.channel_id, guard).await?;
-        let result = self.create_message_in_transaction(&mut tx, r).await?;
-        tx.commit().await.map_err(failure)?;
-        Ok(result)
-    }
-
-    async fn lock_admin_sender(
-        tx: &mut Transaction<'_, Postgres>,
-        sender: u64,
-        channel: u64,
-        guard: SenderGuard,
-    ) -> crate::error::Result<()> {
-        use privchat_logic::identity::system_sender;
-        let allowed = match guard {
-            SenderGuard::System => system_sender::lock_authorized(tx, sender).await,
-            SenderGuard::Assistant(owner) => {
-                system_sender::lock_assistant(tx, owner, sender, channel).await
-            }
-        }.map_err(failure)?;
-        if !allowed {
-            return Err(crate::error::ServerError::Authorization("sender authorization changed".into()));
-        }
-        Ok(())
+        Ok(privchat_logic::message_commit::standalone(self.pool(), r, Some(guard)).await?)
     }
 
     async fn propose_checked(
@@ -555,7 +528,7 @@ impl PgMessageRepository {
         }).map(|f| DeviceFence { device: f.device, version: f.version });
         let mut tx = self.pool().begin().await.map_err(failure)?;
         if let Some(guard) = sender_guard {
-            Self::lock_admin_sender(&mut tx, r.message.sender_id, r.message.channel_id, guard).await?;
+            guard.lock(&mut tx, r.message.sender_id, r.message.channel_id).await?;
         }
         let (tx,image,result) = self.prepare_message(tx,r,fence,0,checked.prefix).await?;
         // The channel worker outlives its callers. Only cancel before

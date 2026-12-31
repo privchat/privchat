@@ -21,10 +21,8 @@ use crate::regional::SubmitImage as _;
 use crate::error::DatabaseError;
 use crate::model::message::Message;
 use privchat_protocol::rpc::sync::ServerCommit;
-use privchat_protocol::{
-    CanonicalTimelineEvent, FlatBufferMessage, CANONICAL_TIMELINE_EVENT_SCHEMA_V1,
-};
-use sqlx::{Acquire, PgPool, Postgres, Row, Transaction};
+use privchat_protocol::CanonicalTimelineEvent;
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -101,48 +99,21 @@ pub struct PgMessageRepository {
     pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AtomicMessageCommitRequest {
-    pub message: Message,
-    /// None = 客户端未提供幂等键（local_message_id=0），事务内不 claim dedup key。
-    pub dedup_key: Option<String>,
-    /// sync/submit durable idempotency claim. Mutually exclusive with dedup_key.
-    pub client_registry_claim: Option<ClientRegistryClaim>,
-    /// 这条消息用到的媒体引用（带 role/ordinal）。
-    ///
-    /// **只有一个来源**：`service::legacy_media_refs`（裸 JSON 或 typed 两个入口）。
-    /// 事务里按两个维度消费——绑定守卫按去重后的 file_id，引用表按 (role, ordinal)。
-    pub attachment_refs: Vec<privchat_protocol::MediaRef>,
-    pub channel_type: i16,
-    pub event: CanonicalTimelineEvent,
-    pub sender_username: Option<String>,
-}
+use privchat_logic::message_commit::{self, MessageRow};
+pub use privchat_logic::message_commit::{
+    AtomicMessageCommitRequest, AtomicMessageCommitResult, AtomicTimelineEventRequest, ClientRegistryClaim,
+};
 
-#[derive(Debug, Clone)]
-pub struct AtomicTimelineEventRequest {
-    pub server_msg_id: u64,
-    pub channel_id: u64,
-    pub channel_type: u8,
-    pub event: CanonicalTimelineEvent,
-    pub sender_id: u64,
-    pub sender_username: Option<String>,
-    pub server_timestamp: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ClientRegistryClaim {
-    pub device_id: String,
-    pub decision: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct AtomicMessageCommitResult {
-    pub head: Option<privchat_logic::timeline::CommittedHead>,
-    pub message: Message,
-    pub inserted: bool,
-    pub event_id: Option<u64>,
-    pub event_schema_version: Option<u16>,
-    pub canonical_event: Option<Vec<u8>>,
+impl From<message_commit::CommitError> for DatabaseError {
+    fn from(error: message_commit::CommitError) -> Self {
+        use message_commit::CommitError::*;
+        match error {
+            Database(reason) => Self::Database(reason),
+            NotFound(reason) => Self::NotFound(reason),
+            Validation(reason) => Self::Validation(reason),
+            Authorization(reason) => Self::Authorization(reason),
+        }
+    }
 }
 
 /// A fenced replay never supplies message content to history or fanout.
@@ -157,18 +128,6 @@ pub use privchat_internal::timeline::MessageDeliveryReceiptRecord;
 use privchat_logic::timeline::ADVANCE_CHANNEL_MESSAGE_HEAD_SQL;
 #[cfg(test)]
 use privchat_logic::timeline::PROJECT_CHANNEL_MESSAGE_HEAD_SQL;
-
-const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
-            SELECT
-                m.message_id, m.channel_id, m.sender_id, m.pts, m.local_message_id,
-                m.content, m.message_type, m.metadata, m.reply_to_message_id,
-                m.created_at, m.updated_at, m.deleted, m.deleted_at,
-                m.revoked, m.revoked_at, m.revoked_by, m.read_detail_expires_at
-            FROM privchat_client_msg_registry r
-            JOIN privchat_messages m ON m.message_id = r.server_msg_id
-            WHERE r.sender_id = $1 AND r.device_id = $2 AND r.local_message_id = $3
-            LIMIT 1
-            "#;
 
 impl PgMessageRepository {
     /// 创建新的消息仓库
@@ -218,192 +177,8 @@ impl PgMessageRepository {
             .await.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
     }
 
-    async fn create_dispatch_snapshot_in_tx(
-        tx: &mut Transaction<'_, Postgres>,
-        event_id: i64,
-        channel_id: i64,
-        wire_channel_type: i16,
-        pts: i64,
-        sender_id: i64,
-        event_kind: i16,
-        now: i64,
-    ) -> Result<(), DatabaseError> {
-        let channel = sqlx::query(
-            r#"
-            SELECT channel_type, membership_version, direct_user1_id, direct_user2_id
-            FROM privchat_channels
-            WHERE channel_id = $1
-            FOR UPDATE
-            "#,
-        )
-        .bind(channel_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to lock channel: {e}")))?
-        .ok_or_else(|| DatabaseError::NotFound(format!("Channel not found: {channel_id}")))?;
-
-        let expected_db_channel_type = match crate::model::channel::ChannelType::from_wire_u8(
-            u8::try_from(wire_channel_type).unwrap_or(u8::MAX),
-        ) {
-            Some(ty) => ty.to_i16(),
-            None => {
-                let value = wire_channel_type;
-                return Err(DatabaseError::Database(format!(
-                    "unsupported wire channel type for {channel_id}: {value}"
-                )));
-            }
-        };
-        let channel_type = channel.get::<i16, _>("channel_type");
-        if channel_type != expected_db_channel_type {
-            return Err(DatabaseError::Database(format!(
-                "channel type mismatch for {channel_id}: wire {wire_channel_type} maps to DB {expected_db_channel_type}, actual {channel_type}"
-            )));
-        }
-        let membership_version = channel.get::<i64, _>("membership_version");
-
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_message_dispatch_outbox
-                (event_id, channel_id, channel_type, pts, sender_id, event_kind,
-                 membership_version, status, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
-            "#,
-        )
-        .bind(event_id)
-        .bind(channel_id)
-        .bind(channel_type)
-        .bind(pts)
-        .bind(sender_id)
-        .bind(event_kind)
-        .bind(membership_version)
-        .bind(now)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to create dispatch outbox: {e}")))?;
-
-        // Direct membership is stored on the channel row; group membership is
-        // authoritative in group_members. Room-like channels retain the
-        // participant-table fallback until their membership model is frozen.
-        //
-        // P0-5：channel_type 已在上面同一把 FOR UPDATE 锁下读出并校验，按类型走
-        // 单分支快照，替代原 4 分支 UNION + EXISTS 重扫 channels 的写法——语义
-        // 不变（仍是 MESSAGE_SPEC D6 的「同一锁下 commit-time 快照」），但热行锁
-        // 内的查询规划与执行开销显著下降（同 channel 高并发发送不再互相等全写集）。
-        let inserted = match channel_type {
-            0 => {
-                let mut users = Vec::with_capacity(2);
-                if let Some(u) = channel.get::<Option<i64>, _>("direct_user1_id") {
-                    users.push(u);
-                }
-                if let Some(u) = channel.get::<Option<i64>, _>("direct_user2_id") {
-                    users.push(u);
-                }
-                sqlx::query(
-                    r#"
-                    INSERT INTO privchat_message_dispatch_recipient
-                        (event_id, user_id, state, attempts, next_attempt_at)
-                    SELECT $1, u, 0, 0, $3
-                    FROM unnest($2::bigint[]) AS u
-                    ON CONFLICT (event_id, user_id) DO NOTHING
-                    "#,
-                )
-                .bind(event_id)
-                .bind(&users)
-                .bind(now)
-                .execute(&mut **tx)
-                .await
-            }
-            1 => sqlx::query(
-                r#"
-                INSERT INTO privchat_message_dispatch_recipient
-                    (event_id, user_id, state, attempts, next_attempt_at)
-                SELECT $1, user_id, 0, 0, $3
-                FROM privchat_group_members
-                WHERE group_id = $2 AND left_at IS NULL
-                ON CONFLICT (event_id, user_id) DO NOTHING
-                "#,
-            )
-            .bind(event_id)
-            .bind(channel_id)
-            .bind(now)
-            .execute(&mut **tx)
-            .await,
-            _ => sqlx::query(
-                r#"
-                INSERT INTO privchat_message_dispatch_recipient
-                    (event_id, user_id, state, attempts, next_attempt_at)
-                SELECT $1, user_id, 0, 0, $3
-                FROM privchat_channel_participants
-                WHERE channel_id = $2 AND left_at IS NULL
-                ON CONFLICT (event_id, user_id) DO NOTHING
-                "#,
-            )
-            .bind(event_id)
-            .bind(channel_id)
-            .bind(now)
-            .execute(&mut **tx)
-            .await,
-        }
-        .map_err(|e| {
-            DatabaseError::Database(format!("Failed to snapshot dispatch recipients: {e}"))
-        })?;
-
-        if inserted.rows_affected() == 0 {
-            return Err(DatabaseError::Database(format!(
-                "dispatch recipient snapshot is empty for channel {channel_id}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn message_from_row(row: MessageRow) -> Message {
-        Message::from_db_row(
-            row.message_id,
-            row.channel_id,
-            row.sender_id,
-            row.pts,
-            row.local_message_id.map(|n| n as u64),
-            row.content,
-            row.message_type,
-            row.metadata
-                .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-            row.reply_to_message_id,
-            row.created_at,
-            row.updated_at,
-            row.deleted,
-            row.deleted_at,
-            row.revoked,
-            row.revoked_at,
-            row.revoked_by,
-            row.read_detail_expires_at,
-        )
-    }
-
-    /// 按 dedup_key 查完整消息。
-    pub async fn find_message_by_dedup_key(
-        &self,
-        dedup_key: &str,
-    ) -> Result<Option<Message>, DatabaseError> {
-        let row = sqlx::query_as::<_, MessageRow>(
-            r#"
-            SELECT
-                m.message_id, m.channel_id, m.sender_id, m.pts, m.local_message_id,
-                m.content, m.message_type, m.metadata, m.reply_to_message_id,
-                m.created_at, m.updated_at, m.deleted, m.deleted_at,
-                m.revoked, m.revoked_at, m.revoked_by, m.read_detail_expires_at
-            FROM privchat_message_dedup d
-            JOIN privchat_messages m ON m.message_id = d.message_id
-            WHERE d.dedup_key = $1
-            ORDER BY m.created_at DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(dedup_key)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query dedup message: {}", e)))?;
-
-        Ok(row.map(Self::message_from_row))
+    pub async fn find_message_by_dedup_key(&self, key: &str) -> Result<Option<Message>, DatabaseError> {
+        Ok(message_commit::find_message_by_dedup_key(&self.pool, key).await?)
     }
 
     pub async fn find_message_by_client_registry(
@@ -412,16 +187,9 @@ impl PgMessageRepository {
         device_id: &str,
         local_message_id: u64,
     ) -> Result<Option<Message>, DatabaseError> {
-        let row = sqlx::query_as::<_, MessageRow>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
-        .bind(sender_id as i64)
-        .bind(device_id)
-        .bind(local_message_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            DatabaseError::Database(format!("Failed to query client registry message: {e}"))
-        })?;
-        Ok(row.map(Self::message_from_row))
+        Ok(message_commit::find_message_by_client_registry(
+            &self.pool, sender_id, device_id, local_message_id,
+        ).await?)
     }
 
     /// 普通客户端消息的权威写入路径：在同一个 DB transaction 内完成
@@ -447,392 +215,18 @@ impl PgMessageRepository {
             return self.propose_message(request, fence).await;
         }
         let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to begin message tx: {e}")))?;
-        let result = self.create_message_in_transaction(&mut tx, request).await?;
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to commit message tx: {e}")))?;
+        let result = message_commit::standalone(&self.pool, request, None).await?;
         Ok(DeviceCommit::Full(result))
     }
 
-    /// Writes the canonical message and dispatch snapshot under the caller's transaction.
-    /// A savepoint preserves duplicate-claim rollback without rolling back caller mutations.
-    /// The caller must discard its transaction on error and dispatch only after outer commit.
+    /// Logic owns the full write set. The caller retains the outer transaction
+    /// for admission locks and must not dispatch before that transaction commits.
     pub(crate) async fn create_message_in_transaction(
         &self,
         parent: &mut Transaction<'_, Postgres>,
         request: AtomicMessageCommitRequest,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
-        if request.dedup_key.is_some() && request.client_registry_claim.is_some() {
-            return Err(DatabaseError::Database(
-                "dedup_key and client_registry_claim are mutually exclusive".to_string(),
-            ));
-        }
-        let CanonicalTimelineEvent::NewMessage(new_message_event) = &request.event else {
-            return Err(DatabaseError::Database(
-                "message transaction requires a canonical new-message event".to_string(),
-            ));
-        };
-        if new_message_event.message_type != request.message.message_type {
-            return Err(DatabaseError::Database(format!(
-                "canonical message type {} does not match row type {}",
-                new_message_event.message_type.as_str(),
-                request.message.message_type.as_str()
-            )));
-        }
-        let (commit_message_type, commit_content) = request
-            .event
-            .to_legacy_commit(request.message.channel_id, request.channel_type as u8)
-            .map_err(|error| {
-                DatabaseError::Database(format!("legacy event projection failed: {error}"))
-            })?;
-        let canonical_event = request.event.encode_fb().map_err(|error| {
-            DatabaseError::Database(format!("canonical event encoding failed: {error}"))
-        })?;
-        let mut tx = parent.begin().await.map_err(|e| {
-            DatabaseError::Database(format!("Failed to begin message savepoint: {e}"))
-        })?;
-
-        let created_at = request.message.created_at.timestamp_millis();
-
-        // dedup_key=None（local_message_id=0）时不 claim：无幂等键的发送不做判重。
-        if let Some(dedup_key) = request.dedup_key.as_deref() {
-            let claim = sqlx::query(
-                r#"
-                INSERT INTO privchat_message_dedup (dedup_key, message_id, created_at)
-                VALUES ($1, $2, $3)
-                ON CONFLICT (dedup_key) DO NOTHING
-                "#,
-            )
-            .bind(dedup_key)
-            .bind(request.message.message_id as i64)
-            .bind(created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to claim dedup_key: {}", e)))?;
-
-            if claim.rows_affected() == 0 {
-                let existing = sqlx::query_as::<_, MessageRow>(
-                    r#"
-                    SELECT
-                        m.message_id, m.channel_id, m.sender_id, m.pts, m.local_message_id,
-                        m.content, m.message_type, m.metadata, m.reply_to_message_id,
-                        m.created_at, m.updated_at, m.deleted, m.deleted_at,
-                        m.revoked, m.revoked_at, m.revoked_by, m.read_detail_expires_at
-                    FROM privchat_message_dedup d
-                    JOIN privchat_messages m ON m.message_id = d.message_id
-                    WHERE d.dedup_key = $1
-                    ORDER BY m.created_at DESC
-                    LIMIT 1
-                    "#,
-                )
-                .bind(dedup_key)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| {
-                    DatabaseError::Database(format!("Failed to fetch duplicate message: {}", e))
-                })?;
-
-                tx.rollback().await.ok();
-                let message = existing.ok_or_else(|| {
-                    DatabaseError::Database(format!(
-                        "dedup_key exists but message is missing: {}",
-                        dedup_key
-                    ))
-                })?;
-                return Ok(AtomicMessageCommitResult {
-                    head: None,
-                    message: Self::message_from_row(message),
-                    inserted: false,
-                    event_id: None,
-                    event_schema_version: None,
-                    canonical_event: None,
-                });
-            }
-        }
-
-        let now = chrono::Utc::now().timestamp_millis();
-
-        // P0-5：附件绑定放在 pts 分配之前。business_id 无外键、不依赖 pts/message
-        // 行，先做完这些写再取 privchat_channel_pts 热行锁，缩短同频道提交串行化的
-        // 锁持有窗口；失败仍走 savepoint 回滚，语义不变。
-        let bind_file_ids =
-            crate::service::legacy_media_refs::unique_file_ids_of(&request.attachment_refs);
-        for file_id in bind_file_ids {
-            // P1-19 归属守卫：file_id 来自客户端可控的 metadata，必须校验
-            // ① 上传者就是发送者（不能引用他人的 file）
-            // ② 未绑定到其它业务（不能把已绑定的附件重绑劫持；同消息重绑幂等放行）
-            let updated = privchat_logic::file_upload::bind_message(
-                &mut tx,
-                file_id as i64,
-                request.message.sender_id as i64,
-                request.message.message_id as i64,
-            )
-            .await
-            .map_err(|e| {
-                DatabaseError::Database(format!(
-                    "Failed to bind attachment file_id={} to message_id={}: {}",
-                    file_id, request.message.message_id, e
-                ))
-            })?;
-
-            if !updated {
-                // 终局判定，不是数据库故障：文件不存在 / 不属于发送者 / 已被别的消息占用，
-                // 三种情形重试多少次都是同一个结果。走 ATTACHMENT_BINDING_REJECTED 哨兵
-                // 映射到不可重试码（见 error.rs::subcode_from_message），客户端据此把
-                // outbox 置为 failed 让用户重发；用 Database 会落进可重试段，客户端将
-                // 每十几秒重试一次直到天荒地老。
-                return Err(DatabaseError::Validation(format!(
-                    "ATTACHMENT_BINDING_REJECTED attachment file_id={} rejected while binding \
-                     message_id={}: not found, not uploaded by sender {}, or already bound to \
-                     another business",
-                    file_id, request.message.message_id, request.message.sender_id
-                )));
-            }
-        }
-
-        let pts_row = sqlx::query(
-            r#"
-            INSERT INTO privchat_channel_pts
-            (channel_id, current_pts, created_at, updated_at)
-            VALUES ($1, 1, $2, $2)
-            ON CONFLICT (channel_id) DO UPDATE
-            SET current_pts = privchat_channel_pts.current_pts + 1,
-                updated_at = $2
-            RETURNING current_pts
-            "#,
-        )
-        .bind(request.message.channel_id as i64)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to allocate pts: {}", e)))?;
-
-        let pts = pts_row.get::<i64, _>("current_pts");
-        let mut message = request.message;
-        message.pts = Some(pts);
-
-        let (
-            message_id,
-            channel_id,
-            sender_id,
-            pts,
-            local_message_id,
-            content,
-            message_type,
-            metadata,
-            reply_to_message_id,
-            created_at,
-            updated_at,
-            deleted,
-            deleted_at,
-            revoked,
-            revoked_at,
-            revoked_by,
-        ) = message.to_db_values();
-
-        let metadata_json = serde_json::to_value(&metadata)
-            .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_messages (
-                message_id, channel_id, sender_id, pts, local_message_id,
-                message_type, content, metadata, reply_to_message_id,
-                created_at, updated_at, deleted, deleted_at, revoked, revoked_at, revoked_by,
-                read_detail_expires_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-            "#,
-        )
-        .bind(message_id)
-        .bind(channel_id)
-        .bind(sender_id)
-        .bind(pts)
-        .bind(local_message_id)
-        .bind(message_type)
-        .bind(content)
-        .bind(&metadata_json)
-        .bind(reply_to_message_id)
-        .bind(created_at)
-        .bind(updated_at)
-        .bind(deleted)
-        .bind(deleted_at)
-        .bind(revoked)
-        .bind(revoked_at)
-        .bind(revoked_by)
-        // 明细截止时间在发送时固定，见 READ_STATUS_SPEC §6.5.4。
-        .bind(message.read_detail_expires_at_for_insert())
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to create message: {}", e)))?;
-
-        // 引用表双写（MEDIA_REFERENCE_AND_FORWARD_SPEC §10 第 4 步）。
-        //
-        // 与上面的 business_id 绑定**同事务**：两者一致是后续「按引用存在性授权」
-        // 能安全切换的前提。此刻 get_url 仍读旧鉴权，这张表只写不读；先写满，
-        // 回填补齐存量，校验零缺口之后才切读。
-        //
-        // 冲突即幂等：同一条消息重试提交（同 message_id/role/ordinal）不该报错。
-        // 必须留在 messages INSERT 之后：(message_id, message_created_at) 有外键。
-        for media_ref in &request.attachment_refs {
-            sqlx::query(
-                r#"
-                INSERT INTO privchat_message_file_refs
-                    (message_id, message_created_at, file_id, role, ordinal, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6)
-                ON CONFLICT (message_id, role, ordinal) DO NOTHING
-                "#,
-            )
-            .bind(message.message_id as i64)
-            // 列是 bigint 毫秒时间戳，不是 timestamptz。整条提交路径统一用
-            // 上面算好的 created_at，直接 bind DateTime 会被数据库拒掉。
-            .bind(created_at)
-            .bind(media_ref.file_id as i64)
-            .bind(media_ref.role as i16)
-            .bind(media_ref.ordinal)
-            .bind(created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                DatabaseError::Database(format!(
-                    "Failed to record media ref file_id={} role={:?} for message_id={}: {}",
-                    media_ref.file_id, media_ref.role, message.message_id, e
-                ))
-            })?;
-        }
-
-        // 维护 message head（V019）。与建消息同事务：head 落后于消息会让客户端以为
-        // 自己已经追平最新，从而不去补那几条差值——那是静默丢消息。
-        //
-        // 排序键必须与 V019 回填用的 canonical 查询一致：deleted = false 排除软删，
-        // revoked 仍参与（撤回只清内容，消息仍占时间线位置），按 (pts, message_id) 比大小。
-        // 用 IS DISTINCT FROM 守住空值，并且只在真的更靠前时才写：
-        // privchat_channels 上有 BEFORE UPDATE 触发器会重分配 sync_version，
-        // 无谓的写会让所有在线成员重新同步一遍这个频道。
-        let head = privchat_logic::timeline::commit_message_head(
-            &mut tx, message.channel_id as i64, pts, message.message_id as i64,
-            message.created_at.timestamp_millis(),
-        )
-            .await
-            .map_err(|e| {
-                DatabaseError::Database(format!(
-                    "update channel message head channel_id={} message_id={}: {e}",
-                    message.channel_id, message.message_id
-                ))
-            })?;
-
-        let event_schema_version = CANONICAL_TIMELINE_EVENT_SCHEMA_V1;
-
-        let event_id = sqlx::query_scalar::<_, i64>(
-            r#"
-            INSERT INTO privchat_commit_log
-            (pts, server_msg_id, local_message_id, channel_id, channel_type,
-             message_type, content, server_timestamp, sender_id, sender_username, created_at,
-             event_schema_version, canonical_event)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-            RETURNING id
-            "#,
-        )
-        .bind(message.pts.unwrap_or(0))
-        .bind(message.message_id as i64)
-        .bind(message.local_message_id.map(|v| v as i64))
-        .bind(message.channel_id as i64)
-        .bind(request.channel_type)
-        .bind(&commit_message_type)
-        .bind(&commit_content)
-        .bind(message.created_at.timestamp_millis())
-        .bind(message.sender_id as i64)
-        .bind(request.sender_username.as_deref())
-        .bind(now)
-        .bind(event_schema_version as i16)
-        .bind(&canonical_event)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to save commit: {}", e)))?;
-
-        Self::create_dispatch_snapshot_in_tx(
-            &mut tx,
-            event_id,
-            message.channel_id as i64,
-            request.channel_type,
-            message.pts.unwrap_or(0),
-            message.sender_id as i64,
-            1,
-            now,
-        )
-        .await?;
-
-        if let Some(claim) = request.client_registry_claim.as_ref() {
-            let local_message_id = message.local_message_id.unwrap_or(0);
-            if local_message_id != 0 {
-                let registered = sqlx::query(
-                    r#"
-                    INSERT INTO privchat_client_msg_registry
-                        (local_message_id, server_msg_id, pts, channel_id, channel_type,
-                         sender_id, device_id, decision, created_at)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-                    ON CONFLICT (sender_id, device_id, local_message_id) DO NOTHING
-                    "#,
-                )
-                .bind(local_message_id as i64)
-                .bind(message.message_id as i64)
-                .bind(message.pts.unwrap_or(0))
-                .bind(message.channel_id as i64)
-                .bind(request.channel_type)
-                .bind(message.sender_id as i64)
-                .bind(&claim.device_id)
-                .bind(&claim.decision)
-                .bind(now)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    DatabaseError::Database(format!("Failed to claim client registry: {e}"))
-                })?;
-
-                if registered.rows_affected() == 0 {
-                    tx.rollback().await.ok();
-                    let existing = sqlx::query_as::<_, MessageRow>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
-                        .bind(message.sender_id as i64)
-                        .bind(&claim.device_id)
-                        .bind(local_message_id as i64)
-                        .fetch_optional(&mut **parent)
-                        .await
-                        .map_err(|e| DatabaseError::Database(format!("Failed to query client registry message: {e}")))?
-                        .map(Self::message_from_row)
-                        .ok_or_else(|| {
-                            DatabaseError::Database(
-                                "client registry conflict without message projection".to_string(),
-                            )
-                        })?;
-                    return Ok(AtomicMessageCommitResult {
-                        head: None,
-                        message: existing,
-                        inserted: false,
-                        event_id: None,
-                        event_schema_version: None,
-                        canonical_event: None,
-                    });
-                }
-            }
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to commit message tx: {}", e)))?;
-
-        Ok(AtomicMessageCommitResult {
-            head,
-            message,
-            inserted: true,
-            event_id: Some(event_id as u64),
-            event_schema_version: Some(event_schema_version),
-            canonical_event: Some(canonical_event),
-        })
+        Ok(message_commit::create_message_in_transaction(parent, request).await?)
     }
 
     /// Append a non-message timeline event (revoke/reaction) with its dispatch
@@ -841,102 +235,19 @@ impl PgMessageRepository {
         &self,
         request: AtomicTimelineEventRequest,
     ) -> Result<ServerCommit, DatabaseError> {
-        let event_kind = match &request.event {
-            CanonicalTimelineEvent::NewMessage(_) => 1,
-            CanonicalTimelineEvent::Revoke(_) => 2,
-            CanonicalTimelineEvent::ReactionChange(_) => 3,
-        };
-        let (message_type, content) = request
-            .event
-            .to_legacy_commit(request.channel_id, request.channel_type)
-            .map_err(|e| DatabaseError::Database(format!("legacy event projection failed: {e}")))?;
-        let canonical_event = request.event.encode_fb().map_err(|e| {
-            DatabaseError::Database(format!("canonical event encoding failed: {e}"))
-        })?;
-        let now = chrono::Utc::now().timestamp_millis();
         let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to begin event tx: {e}")))?;
-        let pts = sqlx::query_scalar::<_, i64>(
-            r#"
-            INSERT INTO privchat_channel_pts
-                (channel_id, current_pts, created_at, updated_at)
-            VALUES ($1, 1, $2, $2)
-            ON CONFLICT (channel_id) DO UPDATE
-            SET current_pts = privchat_channel_pts.current_pts + 1,
-                updated_at = $2
-            RETURNING current_pts
-            "#,
-        )
-        .bind(request.channel_id as i64)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to allocate event pts: {e}")))?;
-        if let CanonicalTimelineEvent::Revoke(revoke) = &request.event {
-            let updated = sqlx::query(
-                "UPDATE privchat_messages
-                 SET revoked = true, revoked_at = $1, revoked_by = $2, updated_at = $1
-                 WHERE message_id = $3 AND channel_id = $4 AND NOT revoked AND NOT deleted",
-            )
-            .bind(revoke.revoked_at)
-            .bind(revoke.revoked_by as i64)
-            .bind(revoke.target_server_message_id as i64)
-            .bind(request.channel_id as i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to revoke message: {e}")))?;
-            if updated.rows_affected() != 1 {
-                return Err(DatabaseError::Validation(
-                    "Message no longer available for revocation".to_string(),
-                ));
-            }
-        }
-        let event_id = sqlx::query_scalar::<_, i64>(
-            r#"
-            INSERT INTO privchat_commit_log
-                (pts, server_msg_id, local_message_id, channel_id, channel_type,
-                 message_type, content, server_timestamp, sender_id,
-                 sender_username, created_at, event_schema_version, canonical_event)
-            VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-            RETURNING id
-            "#,
-        )
-        .bind(pts)
-        .bind(request.server_msg_id as i64)
-        .bind(request.channel_id as i64)
-        .bind(i16::from(request.channel_type))
-        .bind(&message_type)
-        .bind(&content)
-        .bind(request.server_timestamp)
-        .bind(request.sender_id as i64)
-        .bind(request.sender_username.as_deref())
-        .bind(now)
-        .bind(CANONICAL_TIMELINE_EVENT_SCHEMA_V1 as i16)
-        .bind(&canonical_event)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to save timeline event: {e}")))?;
-
-        Self::create_dispatch_snapshot_in_tx(
-            &mut tx,
-            event_id,
-            request.channel_id as i64,
-            i16::from(request.channel_type),
-            pts,
-            request.sender_id as i64,
-            event_kind,
-            now,
-        )
-        .await?;
+        let commit = message_commit::append_event(&mut tx, &request).await?;
         if crate::regional::enabled() {
             let revoke = match &request.event {
                 CanonicalTimelineEvent::Revoke(r) => Some((r.target_server_message_id as i64, r.revoked_at, r.revoked_by as i64)),
                 _ => None,
             };
+            let event_id = commit.event_id.ok_or_else(|| DatabaseError::Database("missing event ID".into()))? as i64;
             let image = crate::regional::Image::capture(&mut tx, event_id, revoke, None)
                 .await.map_err(crate::regional::failure)?;
             image.submit().await.map_err(crate::regional::failure)?;
@@ -945,21 +256,7 @@ impl PgMessageRepository {
             tx.commit().await.map_err(|e| DatabaseError::Database(format!("Failed to commit event tx: {e}")))?;
         }
 
-        Ok(ServerCommit {
-            event_id: Some(event_id as u64),
-            pts: pts as u64,
-            server_msg_id: request.server_msg_id,
-            local_message_id: None,
-            channel_id: request.channel_id,
-            channel_type: request.channel_type,
-            message_type,
-            content,
-            server_timestamp: request.server_timestamp,
-            sender_id: request.sender_id,
-            sender_info: None,
-            event_schema_version: Some(CANONICAL_TIMELINE_EVENT_SCHEMA_V1),
-            canonical_event: Some(canonical_event),
-        })
+        Ok(commit)
     }
 
     /// 按 message_id 取 channel_id（附件访问授权用：file→message→channel）。
@@ -1480,34 +777,6 @@ impl PgMessageRepository {
 
         Ok((message_id, now))
     }
-}
-
-#[derive(sqlx::FromRow)]
-struct MessageRow {
-    message_id: i64,
-    channel_id: i64,
-    sender_id: i64,
-    pts: i64,
-    local_message_id: Option<i64>,
-    content: String,
-    message_type: i16,
-    metadata: Option<serde_json::Value>,
-    reply_to_message_id: Option<i64>,
-    created_at: i64,
-    updated_at: i64,
-    deleted: bool,
-    deleted_at: Option<i64>,
-    revoked: bool,
-    revoked_at: Option<i64>,
-    revoked_by: Option<i64>,
-    read_detail_expires_at: Option<i64>,
-    /// LEFT JOIN privchat_users 带回：发送方账号已删除时为 None。
-    #[sqlx(default)]
-    sender_username: Option<String>,
-    #[sqlx(default)]
-    sender_display_name: Option<String>,
-    #[sqlx(default)]
-    sender_avatar_url: Option<String>,
 }
 
 impl MessageRepository for PgMessageRepository {
@@ -2746,7 +2015,9 @@ mod atomic_dispatch_tests {
             .unwrap_or(src.len());
         let body = &src[fn_start..fn_end];
         assert!(
-            body.contains("privchat_logic::timeline::commit_message_head("),
+            body.contains("message_commit::create_message_in_transaction(")
+                && include_str!("../../crates/privchat-logic/src/message_commit.rs")
+                    .contains("crate::timeline::commit_message_head("),
             "committing a message must advance the channel head",
         );
     }

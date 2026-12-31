@@ -13,6 +13,8 @@ pub mod directory_link;
 pub mod identity;
 pub mod image;
 pub mod membership;
+pub mod message;
+pub mod message_commit;
 pub mod migrate;
 pub mod prefix;
 pub mod profile;

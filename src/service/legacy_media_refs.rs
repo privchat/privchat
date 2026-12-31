@@ -161,13 +161,7 @@ pub fn typed_media_file_ids(metadata: Option<&MessageMetadata>) -> Vec<u64> {
     metadata.map(MessageMetadata::unique_file_ids).unwrap_or_default()
 }
 
-/// 一组引用去重后的 file_id。绑定守卫按「文件」算，引用表按「角色」算。
-pub fn unique_file_ids_of(refs: &[MediaRef]) -> Vec<u64> {
-    let mut ids: Vec<u64> = refs.iter().map(|r| r.file_id).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
-}
+pub use privchat_logic::message_commit::unique_file_ids_of;
 
 /// 三条写入路径共享的用例表（spec §12 门禁 1）。
 ///

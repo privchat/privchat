@@ -2706,24 +2706,8 @@ pub struct MessageConfig {
     pub read_detail_retention_days: i64,
 }
 
-/// 发送路径要固定明细截止时间，但 send_message_handler 拿不到 ServerConfig。
-///
-/// 与其把 config 一路穿进 handler 和 repository，这里在启动时装一次全局值。
-/// 只读一次、之后不变：改配置要重启，这和其它 `[message]` 项的语义一致。
-static READ_DETAIL_RETENTION_DAYS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-
-pub fn init_read_detail_retention_days(days: i64) {
-    let _ = READ_DETAIL_RETENTION_DAYS.set(days.max(0));
-}
-
-/// 发送时用它算截止时间；查询时优先用消息上已固定的值，见 privchat_logic::channel::detail::Access::authorize。
-pub fn read_detail_retention_days_global() -> i64 {
-    *READ_DETAIL_RETENTION_DAYS
-        .get()
-        .unwrap_or(&DEFAULT_READ_DETAIL_RETENTION_DAYS)
-}
-
-const DEFAULT_READ_DETAIL_RETENTION_DAYS: i64 = 7;
+pub use privchat_logic::message::{init_read_detail_retention_days, read_detail_retention_days_global};
+use privchat_logic::message::DEFAULT_READ_DETAIL_RETENTION_DAYS;
 
 fn default_read_detail_retention_days() -> i64 {
     DEFAULT_READ_DETAIL_RETENTION_DAYS

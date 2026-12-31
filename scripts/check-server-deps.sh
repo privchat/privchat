@@ -59,3 +59,14 @@ else
     status=$?
     if [[ $status != 1 ]]; then exit "$status"; fi
 fi
+
+# The compatibility repository still owns reads. Allocation and dispatch must
+# stay with the message transaction, including revoke and reaction appends.
+if grep -Ein 'insert[[:space:]]+into[[:space:]]+(public\.)?privchat_(channel_pts|commit_log|client_msg_registry|message_dispatch_outbox|message_dispatch_recipient|message_file_refs)([[:space:](]|$)' \
+    src/repository/message_repo.rs; then
+    echo 'atomic timeline writes belong in privchat-logic' >&2
+    exit 1
+else
+    status=$?
+    if [[ $status != 1 ]]; then exit "$status"; fi
+fi
