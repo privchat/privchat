@@ -1,4 +1,5 @@
 //! One process boot, one logical lease across all authenticated Logic seeds.
+mod control;
 use crate::directory::{Cache, Role, Token, RENEW_AFTER_MS};
 use crate::directory_link::{Answer, Call, Client, Request};
 use anyhow::{ensure, Context, Result};
@@ -461,7 +462,7 @@ impl Worker {
                     }
                 };
                 let sent = Instant::now();
-                match client.call(&request, trace).await? {
+                match control::call(client, &request, trace).await? {
                     Answer::Granted(grant) => {
                         self.renewal = None;
                         let deadline = grant.deadline(sent)?;
@@ -513,17 +514,8 @@ impl Worker {
                         .and_then(Cache::version)
                 };
                 let sent = Instant::now();
-                match client
-                    .call(
-                        &Request::new(Call::Discover {
-                            token,
-                            role: desired,
-                            from,
-                        }),
-                        Uuid::new_v4(),
-                    )
-                    .await?
-                {
+                let request = Request::new(Call::Discover { token, role: desired, from });
+                match control::call(client, &request, Uuid::new_v4()).await? {
                     Answer::Directory(update) => {
                         let mut state = self.view.state.write().unwrap();
                         let cache = state

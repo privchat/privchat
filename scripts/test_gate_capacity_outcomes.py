@@ -351,6 +351,23 @@ class CapacityOutcomes(unittest.TestCase):
                 "soak Msg projection stages {'0 journal pending': 2, '1 probe_connect pending': 1, '1 probe_cursor fenced': 1}",
             ])
 
+    def test_directory_control_evidence_is_node_scoped_and_redacted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"gate-0.log").write_text("directory_control discover busy\n"
+                "directory_control discover recovered\ndirectory_control discover denied secret\n")
+            (root/"raft-2.log").write_text("directory_control renew deadline\n")
+            (root/"file-1.log").write_text("directory_control renew transport\n"
+                "directory_control renew exhausted")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                report_lookup_failures(root, "soak")
+            self.assertEqual(out.getvalue().splitlines(), [
+                "soak gate-0 directory control {'discover busy': 1, 'discover recovered': 1}",
+                "soak raft-2 directory control {'renew deadline': 1}",
+                "soak file-1 directory control {'renew transport': 1}",
+            ])
+
     def test_soak_lookup_evidence_includes_backup_without_raw_log_fields(self):
         from gate_msg_acceptance import report_lookup_failures
         with tempfile.TemporaryDirectory() as directory:

@@ -225,6 +225,14 @@ def projection_stages(data):
 def report_lookup_failures(directory, scenario="burst"):
     # Count only fixed categories on complete lines. Never echo identifiers,
     # database errors, trace metadata or untrusted message contents.
+    for node in ("gate-0", "gate-1", "raft-1", "raft-2", "raft-3", "file-1", "file-2"):
+        events = Counter()
+        for op, reason in re.findall(
+                rb"(?m)^directory_control (renew|discover) (busy|exhausted|deadline|denied|transport|recovered)\n",
+                failure_tail(directory/(node + ".log"))):
+            events[(op + b" " + reason).decode("ascii")] += 1
+        if events:
+            print(scenario, node, "directory control", dict(events), flush=True)
     for name, label in (("logic.log", "Logic"), ("backup.log", "backup Logic")):
         failures = logic_failures(directory/name)
         if failures:
