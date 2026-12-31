@@ -44,7 +44,18 @@ pub async fn remote(link: &Remote<'_>, regional: bool, input: &Request) -> Resul
     }
     let nonce = Uuid::new_v4();
     let data = codec(MAX_PEER).serialize(&(nonce, regional, input))?;
-    let reply = link.call_peer(&data, regional).await?;
+    let started = std::time::Instant::now();
+    let reply = link.call_peer(&data, regional).await;
+    if std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some() {
+        eprintln!(
+            "msg_peer_timing traceId={} rpc_us={} bytes={} received={}",
+            link.trace.simple(),
+            started.elapsed().as_micros(),
+            reply.as_ref().map_or(0, |frame| frame.len()),
+            reply.is_ok()
+        );
+    }
+    let reply = reply?;
     ensure!(reply.len() <= MAX_REPLY, "oversize peer response");
     let (echo, mode, result): (Uuid, bool, Outcome) = codec(MAX_REPLY).deserialize(&reply)?;
     ensure!(nonce == echo && regional == mode, "peer response mismatch");

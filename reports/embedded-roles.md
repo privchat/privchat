@@ -4795,3 +4795,45 @@ including two groups with different leaders and a delayed shard binding.
 Three PostgreSQL recovery tests ran separately and passed. The dev build
 and two-Logic directory integration also passed. These checks do not
 replace a release cluster restart with active Gate sessions.
+
+### Gate-facing voter ingress
+
+Both the opaque TCP relay and the routed msgtrans listener now build in
+the standalone Msg library. The executable provides TLS file paths and
+the authenticated peer keys. The direct coordinator's application handlers
+remain in the compatibility server. The routed ingress still authenticates
+each registration and pins each link to one coordinator term.
+
+The 4,096 partition semaphores share one allocation. Forwarding borrows
+a permit from the link's shared array instead of incrementing a separate
+reference count on every channel request. A saturated link can now send
+up to 32 busy replies concurrently without awaiting a reply in the lease
+polling loop. At that limit it stops taking additional queued data until
+a slot opens. The independent heartbeat lane and existing data byte
+budget remain in force. The production request limit remains 2,048.
+
+The TLS fixture reduces the per-link limit to one, holds that request
+without an upstream receipt and sends 64 excess writes plus a renewal.
+It checks busy replies against the original binding, confirms that the
+writer saw only the original request, then submits successfully over the
+same link after timeout. Six existing ingress tests moved into the library.
+
+### Peer journal timing diagnostics
+
+The two-Logic directory fixture hit its 500 ms full peer journal deadline
+on two suite attempts. Both are failures. Two standalone reruns before
+instrumentation and three with PRIVCHAT_SUBMIT_TIMING=1 passed on fresh
+databases. An attempted separate binary-directory fixture lacked the
+role-specific database URLs and was excluded from the samples.
+
+Match logic_peer_timing and msg_peer_timing by traceId and request order.
+The former reports preparation through transaction completion and the
+response send wait, the latter measures the caller's RPC through receipt
+before decoding. These overlap. Neither emits event contents. The six
+4,222,182-byte replies in the three timed reruns took 12.6–47.8 ms each
+at the caller. No timed sample reproduced the failure. The original
+intermittent timeout is still open and no deadline was increased.
+
+The third suite attempt passed 96 standalone tests, 104 executable tests,
+three explicit PostgreSQL recovery cases and the two-Logic directory case.
+The dev Msg executable linked. Release cluster validation remains separate.

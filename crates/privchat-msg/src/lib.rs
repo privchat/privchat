@@ -9,6 +9,10 @@ pub mod quorum;
 pub mod proposals;
 #[path = "region/router/directory.rs"]
 pub mod directory;
+#[path = "region/ingress.rs"]
+pub mod ingress;
+#[path = "region/router.rs"]
+mod router;
 pub mod bootstrap;
 pub mod config;
 pub mod forward;

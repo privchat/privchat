@@ -148,6 +148,15 @@ fn assert_busy(answer: Bytes, origin: &Origin) -> Result<()> {
 
 #[tokio::test]
 async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> Result<()> {
+    exercise(2048).await
+}
+
+#[tokio::test]
+async fn saturated_link_refuses_writes_while_renewals_continue() -> Result<()> {
+    exercise(1).await
+}
+
+async fn exercise(request_limit: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cert = rcgen::generate_simple_self_signed(vec!["privchat-msg".into()])?;
     let pin = spki_sha256_base64(cert.cert.der()).map_err(anyhow::Error::msg)?;
@@ -155,10 +164,9 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
     let key = dir.path().join("server.key");
     std::fs::write(&crt, cert.cert.pem())?;
     std::fs::write(&key, cert.signing_key.serialize_pem())?;
-    let cfg = ServerConfig {
-        tls_cert_path: Some(crt.display().to_string()),
-        tls_key_path: Some(key.display().to_string()),
-        ..Default::default()
+    let tls = Tls {
+        certificate: crt.to_str().unwrap(),
+        key: key.to_str().unwrap(),
     };
     let reserve = std::net::TcpListener::bind("127.0.0.1:0")?;
     let entrance = reserve.local_addr()?.to_string();
@@ -176,7 +184,7 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
         .await?;
     let upstream_task = tokio::spawn(async move { upstream.serve().await });
     ready(&direct).await?;
-    let mut c = crate::region::tests::fixture();
+    let mut c = crate::ingress::fixture();
     c.peers[0].msg = direct;
     c.peers[0].pin = pin.clone();
     let secret = "x".repeat(32);
@@ -186,12 +194,13 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
     drop(reserve);
     let server = build_with_limits(
         &c,
-        &cfg,
+        tls,
         &keys,
         &entrance,
         rx,
         bytes.clone(),
         1,
+        request_limit,
         Leaders::default(),
         PeerKey::derive("test", 1, &[1; 32])?,
     )
@@ -291,6 +300,39 @@ async fn saturated_partition_and_unknown_write_do_not_evict_other_sessions() -> 
     origin.session = 2;
     let (data, opts) = request(42, &origin);
     assert_busy(gate.request_with_options(data, opts).await?, &origin)?;
+    if request_limit == 1 {
+        // More requests than the refusal lane can hold. No rejected write
+        // may reach the upstream writer or prevent lease renewal.
+        let burst = futures::future::join_all((0..64).map(|_| {
+            let (data, opts) = request(1, &origin);
+            gate.request_with_options(data, opts)
+        }));
+        let (busy, heartbeat) = tokio::join!(
+            burst,
+            gate.request_with_options(
+                Bytes::new(),
+                RequestOptions::new()
+                    .metadata(Bytes::from_static(HEARTBEAT))
+                    .timeout(Duration::from_secs(2))
+            ),
+        );
+        for response in busy {
+            assert_busy(response?, &origin)?;
+        }
+        assert_eq!(heartbeat?.as_ref(), b"ok");
+        assert!(pending.await??.is_empty());
+        assert_eq!(writer.dispatched.load(Ordering::Relaxed), 1);
+        let (data, opts) = request(1, &origin);
+        assert_eq!(
+            gate.request_with_options(data, opts).await?.as_ref(),
+            b"other partition"
+        );
+        assert_eq!(writer.dispatched.load(Ordering::Relaxed), 2);
+        gate.shutdown().await?;
+        server_task.abort();
+        upstream_task.abort();
+        return Ok(());
+    }
     let (data, opts) = request(1, &origin);
     assert_eq!(
         gate.request_with_options(data, opts).await?.as_ref(),

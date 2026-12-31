@@ -35,13 +35,14 @@ use privchat_msg::local_file;
 use privchat_msg::{net, plan_file, FRAME_LIMIT};
 #[cfg(test)]
 use privchat_msg::wire;
-use privchat_msg::config::{channel_partition, Config};
+use privchat_msg::config::Config;
+#[cfg(test)]
+use privchat_msg::config::channel_partition;
 #[cfg(test)]
 use privchat_msg::config::Peer;
 #[cfg(test)]
 use privchat_msg::archive::CHECKPOINT;
-mod ingress;
-mod router;
+use privchat_msg::{directory, ingress};
 use privchat_msg::pressure;
 mod projection;
 #[cfg(test)]
@@ -96,7 +97,9 @@ fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> 
 }
 
 
-use privchat_msg::admission::{byte_budget, Budget};
+use privchat_msg::admission::Budget;
+#[cfg(test)]
+use privchat_msg::admission::byte_budget;
 #[cfg(test)]
 use privchat_msg::routing::ReadPosition;
 
@@ -105,7 +108,7 @@ use privchat_msg::batching::Answer;
 use privchat_msg::{batching::{Call, Batches}, quorum::{Reads, wait_committed_projection}};
 
 struct Client {
-    leaders: router::directory::Leaders,
+    leaders: directory::Leaders,
     waits: Vec<metrics::Waits>,
     paths: Vec<PathBuf>,
     readers: Budget,
@@ -339,16 +342,19 @@ pub async fn run(
         });
         (permits, hold_snapshot_slots(&tx[net::SNAPSHOT]))
     });
-    let leaders = router::directory::Leaders::default();
+    let leaders = directory::Leaders::default();
+    let tls = ingress::Tls {
+        certificate: cfg.tls_cert_path.as_deref().context("missing TLS certificate")?,
+        key: cfg.tls_key_path.as_deref().context("missing TLS key")?,
+    };
     let (outbound, ingress_keys) =
         net::serve(
             &c,
-            cfg.tls_cert_path.as_deref().context("missing TLS certificate")?,
-            cfg.tls_key_path.as_deref().context("missing TLS key")?,
+            tls.certificate, tls.key,
             tx, receive_budget.clone(), lost, &keys,
         ).await?;
     let mut ingress =
-        ingress::Ingress::start(&c, &cfg, &keys, leaders.clone(), &ingress_keys).await?;
+        ingress::Ingress::start(&c, tls, &keys, leaders.clone(), &ingress_keys).await?;
     #[cfg(test)]
     let _snapshot_outbound = saturate.then(|| {
         outbound

@@ -1,9 +1,12 @@
 //! Gate-facing msgtrans endpoint. Only the group-zero coordinator owns the
 //! application session and may dispatch authenticated commands to shard leaders.
 //! Never redial or retry a request on a replacement application session.
-pub(super) use privchat_msg::directory;
-use super::{Config, ServerConfig};
-use directory::{Directory, Leaders};
+use crate::{
+    admission::byte_budget,
+    config::{channel_partition, Config},
+    directory::{Directory, Leaders},
+    ingress::Tls,
+};
 use privchat_internal::ingress::{ingress_channel, Route, FROZEN};
 use privchat_internal::ingress_peer::PeerKey;
 use privchat_internal::{ForwardHeader, ROUTE_CHALLENGE};
@@ -51,12 +54,13 @@ struct Router {
     links: Mutex<HashMap<SessionId, Inbox>>,
     bytes: Arc<Semaphore>,
     directory: Arc<Directory>,
-    partitions: Arc<[Arc<Semaphore>]>,
+    partitions: Arc<[Semaphore]>,
+    request_limit: usize,
 }
 
 pub(super) async fn build(
     c: &Config,
-    cfg: &ServerConfig,
+    tls: Tls<'_>,
     keys: &HashMap<String, String>,
     bind: &str,
     owner: watch::Receiver<Owner>,
@@ -65,12 +69,13 @@ pub(super) async fn build(
 ) -> Result<Arc<TransportServer>> {
     build_with_limits(
         c,
-        cfg,
+        tls,
         keys,
         bind,
         owner,
-        super::byte_budget(),
+        byte_budget(),
         512,
+        2048,
         leaders,
         key,
     )
@@ -79,12 +84,13 @@ pub(super) async fn build(
 
 async fn build_with_limits(
     c: &Config,
-    cfg: &ServerConfig,
+    tls: Tls<'_>,
     keys: &HashMap<String, String>,
     bind: &str,
     owner: watch::Receiver<Owner>,
     bytes: Arc<Semaphore>,
     partition_limit: usize,
+    request_limit: usize,
     leaders: Leaders,
     key: PeerKey,
 ) -> Result<Arc<TransportServer>> {
@@ -93,12 +99,8 @@ async fn build_with_limits(
         "missing Gate keys"
     );
     let listener = TcpServerConfig::new(bind)?
-        .cert_pem(std::fs::read_to_string(
-            cfg.tls_cert_path.as_ref().context("missing TLS cert")?,
-        )?)
-        .key_pem(std::fs::read_to_string(
-            cfg.tls_key_path.as_ref().context("missing TLS key")?,
-        )?);
+        .cert_pem(std::fs::read_to_string(tls.certificate)?)
+        .key_pem(std::fs::read_to_string(tls.key)?);
     let router = Arc::new(Router {
         key,
         server: OnceLock::new(),
@@ -112,9 +114,8 @@ async fn build_with_limits(
         links: Mutex::default(),
         bytes,
         directory: Arc::new(Directory::new(leaders, c.groups)),
-        partitions: (0..4096)
-            .map(|_| Arc::new(Semaphore::new(partition_limit)))
-            .collect(),
+        request_limit,
+        partitions: (0..4096).map(|_| Semaphore::new(partition_limit)).collect(),
     });
     let server = Arc::new(
         TransportServerBuilder::new()
@@ -243,6 +244,7 @@ impl SessionHandler for Router {
         let keys = self.keys.clone();
         let key = self.key.clone();
         let partitions = self.partitions.clone();
+        let request_limit = self.request_limit;
         let directory = self.directory.clone();
         let bytes = self.bytes.clone();
         tokio::spawn(async move {
@@ -286,6 +288,9 @@ impl SessionHandler for Router {
                     let mut deliveries = FuturesUnordered::new();
                     let mut renewal = FuturesUnordered::new();
                     let mut rejected = FuturesUnordered::new();
+                    // A slow busy response must not block polling the lease or
+                    // unrelated completions. Stop dequeuing at the fixed cap.
+                    let mut refusals = FuturesUnordered::new();
                     loop {
                         tokio::select! {
                             biased;
@@ -293,6 +298,7 @@ impl SessionHandler for Router {
                             Some(work) = renewals.recv(), if renewal.is_empty() => {
                                 renewal.push(forward(upstream, &gate, generation, &partitions, &directory, work));
                             }
+                            Some(done) = refusals.next() => { done?; }
                             Some(done) = requests.next() => { done?; }
                             Some(done) = deliveries.next() => { done?; }
                             Some(_) = rejected.next() => {}
@@ -324,10 +330,10 @@ impl SessionHandler for Router {
                                 }
                                 _ => {}
                             },
-                            item = rx.recv() => {
+                            item = rx.recv(), if requests.len() < request_limit || refusals.len() < 32 => {
                                 let Some(work) = item else { break };
-                                if requests.len() >= 2048 {
-                                    reject(work, &gate, generation).await?;
+                                if requests.len() >= request_limit {
+                                    refusals.push(reject(work, &gate, generation));
                                     continue;
                                 }
                                 requests.push(forward(upstream, &gate, generation, &partitions, &directory, work));
@@ -425,7 +431,7 @@ async fn forward(
     client: &TransportClient,
     gate: &str,
     generation: u64,
-    partitions: &[Arc<Semaphore>],
+    partitions: &[Semaphore],
     directory: &Directory,
     work: Work,
 ) -> Result<()> {
@@ -453,9 +459,7 @@ async fn forward(
         .map(|channel| {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| eprintln!("Msg ingress classified first channel write"));
-            partitions[super::channel_partition(channel)]
-                .clone()
-                .try_acquire_owned()
+            partitions[channel_partition(channel)].try_acquire()
         })
         .transpose();
     let Ok(_lane) = lane else {
@@ -546,9 +550,7 @@ async fn forward(
             deadline,
             client.send_with_options(
                 body,
-                SendOptions::new()
-                    .biz_type(p.biz_type())
-                    .metadata(header()),
+                SendOptions::new().biz_type(p.biz_type()).metadata(header()),
             ),
         )
         .await??;
@@ -655,4 +657,5 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "router/pressure_tests.rs"]
 mod pressure_tests;

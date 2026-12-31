@@ -506,6 +506,7 @@ impl ModerationService {
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
                 Query::MessageStats => "message_stats",
+                Query::CallPeer(..) => "call_peer",
                 Query::Position(..) => "position",
                 Query::Delivery(_) => "delivery",
                 Query::Notices(_) => "notice",
@@ -1106,11 +1107,22 @@ impl SessionHandler for Handler {
                     || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some()) {
                     eprintln!("logic_read_failure {} {} {}", phase.0, phase.1, outcome);
                 }
-                let _ = tokio::time::timeout(
+                // The transport acknowledgement here covers response enqueue.
+                // Only the caller can measure receipt of the complete frame.
+                let timing = phase.0 == "call_peer"
+                    && std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some();
+                let size = response.as_ref().map_or(0, Vec::len);
+                let prepared = tokio::time::Instant::now();
+                let sent = tokio::time::timeout(
                     budget,
                     reply.respond_with_options(response.unwrap_or_else(|| vec![0]), options),
                 )
                 .await;
+                if timing {
+                    eprintln!("logic_peer_timing traceId={} prepare_us={} enqueue_us={} bytes={} outcome={} queued={}",
+                        trace.simple(), prepared.saturating_duration_since(deadline - budget).as_micros(),
+                        prepared.elapsed().as_micros(), size, outcome, matches!(sent, Ok(Ok(_))));
+                }
             });
             return;
         }

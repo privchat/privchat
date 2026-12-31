@@ -1,6 +1,6 @@
 //! One hop to the direct Msg listener. Optional routed mode terminates
 //! msgtrans on this node and pins the upstream coordinator separately.
-use super::Config;
+use crate::config::Config;
 use anyhow::Result;
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use tokio::{
@@ -13,29 +13,40 @@ use tokio::{
 
 type Owner = (u64, u64);
 
-pub(super) struct Ingress {
+/// The caller owns configuration and certificate rotation.
+#[derive(Clone, Copy)]
+pub struct Tls<'a> {
+    pub certificate: &'a str,
+    pub key: &'a str,
+}
+
+pub struct Ingress {
     owner: watch::Sender<Owner>,
     tasks: JoinSet<Result<()>>,
 }
 
 impl Ingress {
-    pub(super) async fn start(
+    pub async fn start(
         c: &Config,
-        cfg: &super::ServerConfig,
+        tls: Tls<'_>,
         keys: &HashMap<String, String>,
-        leaders: super::router::directory::Leaders,
+        leaders: crate::directory::Leaders,
         ingress_keys: &privchat_internal::ingress_peer::PeerKeys,
     ) -> Result<Self> {
         let (owner, rx) = watch::channel((0, 0));
         let mut tasks = JoinSet::new();
-        let local = c.peers.iter().find(|p| p.id == c.node_id).unwrap();
+        let local = c
+            .peers
+            .iter()
+            .find(|p| p.id == c.node_id)
+            .ok_or_else(|| anyhow::anyhow!("missing local ingress peer"))?;
         if let Some(bind) = &local.ingress {
             if local.routed {
                 let key = ingress_keys
                     .get(&c.node_id)
                     .ok_or_else(|| anyhow::anyhow!("missing local Msg ingress key"))?;
                 let server =
-                    super::router::build(c, cfg, keys, bind, rx, leaders, key.clone()).await?;
+                    crate::router::build(c, tls, keys, bind, rx, leaders, key.clone()).await?;
                 tasks.spawn(async move {
                     server.serve().await?;
                     Ok(())
@@ -54,13 +65,13 @@ impl Ingress {
         Ok(Self { owner, tasks })
     }
 
-    pub(super) fn update(&self, next: Owner) {
+    pub fn update(&self, next: Owner) {
         if *self.owner.borrow() != next {
             self.owner.send_replace(next);
         }
     }
 
-    pub(super) async fn stopped(&mut self) -> Result<()> {
+    pub async fn stopped(&mut self) -> Result<()> {
         if self.tasks.is_empty() {
             return std::future::pending().await;
         }
@@ -138,12 +149,28 @@ async fn relay(mut gate: TcpStream, direct: SocketAddr) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture() -> Config {
+    let peers: Vec<_> = (1..=3)
+        .map(|id| {
+            serde_json::json!({
+                "id":id, "region":"east", "pin":"test",
+                "addr":format!("127.0.0.1:{}",9200+id), "msg":format!("127.0.0.1:{}",9300+id)
+            })
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "cluster":"dev", "node_id":1, "region":"east", "dir":"tmp", "peers":peers
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn rejects_shared_ports() {
-        let mut c = super::super::tests::fixture();
+        let mut c = super::fixture();
         let bind = &c.peers[0].msg.clone();
         c.peers[1].ingress = Some("127.0.0.1:9402".into());
         c.validate(bind).unwrap();
