@@ -2423,8 +2423,13 @@ with ExitStack() as stack:
         print("PASS standalone Logic Direct atomic creation and retry", flush=True)
         print("PASS standalone Logic channel sync and fenced preference writes", flush=True)
         uploads.issue()
-        for part in range(3):
-            uploads.advance(part)
+        uploads.advance(0)
+        generation = uploads.interrupt("file-1")
+        uploads.restore("file-1", generation)
+        uploads.advance(1)
+        uploads.advance(2)
+        print("PASS File owner resumed original session after SIGKILL", flush=True)
+        generation = uploads.interrupt("file-2")
         # The test issuer has exited. Only Msg can open this new session.
         from phase3_upload import sdk_upload, verify_issuer_queries
         pg_log = tmp/"postgres.log"
@@ -2433,6 +2438,9 @@ with ExitStack() as stack:
         with pg_log.open("rb") as log:
             log.seek(offset)
             verify_issuer_queries(log.read().decode(errors="replace").splitlines())
+        uploads.require_survivor("file-2")
+        uploads.restore("file-2", generation)
+        print("PASS SDK upload excluded expired File owner and pair recovered", flush=True)
         from directory_fixture import verify_direct_policy_session
         verify_direct_policy_session(pg_log, b"logic-channels")
         from directory_fixture import verify_device_session_reader, verify_device_writer

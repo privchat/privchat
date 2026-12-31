@@ -126,13 +126,17 @@ def verify_standalone(lines, profile):
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
     if (lines[:1] != [f"isolated {profile} release"]
+            or lines.count("PASS File owner resumed original session after SIGKILL") != 1
+            or lines.count("PASS SDK upload excluded expired File owner and pair recovered") != 1
             or lines.count("PASS call summary retained ID and PTS across Msg restart") != 1
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
             or [line for line in lines if line in (clock, lease, writes, replacement, timing[0], retry, history, demotion, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
-            or lines[-9:] != ["PASS whole upload preflight miss and hit",
+            or lines[-11:] != ["PASS File owner resumed original session after SIGKILL",
+                              "PASS whole upload preflight miss and hit",
                               "PASS SDK chunked upload resume metadata and dedup through Msg",
+                              "PASS SDK upload excluded expired File owner and pair recovered",
                               "PASS call summary retained ID and PTS across Msg restart",
                               "PASS standalone Logic call effect poll with dedicated role",
                               "PASS standalone Logic call sweep with dedicated role",

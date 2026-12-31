@@ -25,7 +25,22 @@ even when the object is available in the local database. During the SDK
 upload, the fixture requires four existence queries on the Logic writer
 connection. PostgreSQL bind parameter logging is disabled.
 
-The audit matches the returned file ID to a fourth sealed Logic grant and its callback hash.
+After both private owners accept 64 KiB, the standalone fixture kills
+file-1, observes lease expiry in PostgreSQL and starts the same identity on
+its original volume. It requires a newer ready registration. The issuer
+continues with the original tokens, offsets and file IDs, checks duplicate
+chunks and completion, and verifies three signed downloads and byte ranges.
+It then kills file-2 and waits for its registration to expire before the
+SDK opens a fourth upload through Msg. The audit matches the SDK file ID
+to a fourth sealed Logic grant on file-1 and its callback hash. Both
+registrations must recover before exit. This exercises process loss on one
+host. It does not demonstrate recovery after volume loss or immediate
+rerouting before lease expiry.
+
+A local run of these File checks against the 67d7f56 binaries passed
+all ten SDK phases on the second attempt. The first attempt returned
+HTTP 500 in the system sender test before File injection. Its cause
+remains open. This run does not count as preflight for newer binaries.
 The example maps two reserved `.invalid` URLs to loopback File listeners
 only when `PRIVCHAT_TEST_FILE_PORTS` is set. The SDK example checks
 metadata. The separate issuer fixture checks encrypted byte downloads

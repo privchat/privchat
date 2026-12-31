@@ -101,6 +101,7 @@ class SDKUploadEvidence(unittest.TestCase):
         sql = Mock(side_effect=["4|1", "5"])
         sdk_upload(".", "chunked", {}, ports, sql)
         self.assertIn("g.file_id=123", sql.call_args_list[0].args[0])
+        self.assertIn("g.node='file-1'", sql.call_args_list[0].args[0])
         self.assertEqual(run.call_args.kwargs["env"]["PRIVCHAT_TEST_FILE_PORTS"], "[4201, 4202]")
 
 
@@ -575,3 +576,39 @@ class HistoryEvidence(unittest.TestCase):
             history = HistoryHandoff(Mock(side_effect=["77|1|2", "", "t", message]))
             with self.assertRaises(ValueError):
                 history.pending()
+
+class FileRecovery(unittest.TestCase):
+    def setUp(self):
+        from phase3_upload import UploadProbe
+        self.probe = UploadProbe.__new__(UploadProbe)
+        self.probe.workers = [Mock(), Mock()]
+        self.probe.workers[1].poll.return_value = None
+        self.probe.ready = Mock(return_value=True)
+        self.probe.generation = Mock()
+        self.new = Mock()
+        self.new.poll.return_value = None
+        self.probe.launchers = {"file-1": Mock(return_value=self.new)}
+
+    def test_wait_for_expiry_and_fresh_ready_generation(self):
+        import signal
+        old, survivor = self.probe.workers
+        old.wait.return_value = -signal.SIGKILL
+        self.probe.generation.side_effect = [8, 8, 0, 0, 4, 0, 4, 8, 9]
+        with patch("gate_msg_acceptance.time.sleep") as sleep:
+            generation = self.probe.interrupt("file-1")
+            self.probe.restore("file-1", generation)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(generation, 8)
+        old.kill.assert_called_once()
+        survivor.kill.assert_not_called()
+        self.assertEqual(self.probe.workers, [self.new, survivor])
+
+    def test_require_exactly_one_survivor_and_reject_dead_replacement(self):
+        for generations in ([1], [0, 0]):
+            self.probe.generation.side_effect = generations
+            with self.assertRaisesRegex(RuntimeError, "single surviving"):
+                self.probe.require_survivor("file-1")
+        self.probe.generation.side_effect = [0, 4]
+        self.new.poll.return_value = 1
+        with self.assertRaisesRegex(RuntimeError, "replacement File exited"):
+            self.probe.restore("file-1", 8)

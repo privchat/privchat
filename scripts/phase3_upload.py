@@ -1,6 +1,7 @@
 """Exercise private File owners and the Logic publication pool across Msg loss."""
 import base64
 import secrets
+import signal
 import sys
 from pathlib import Path
 import json
@@ -32,7 +33,7 @@ def sdk_upload(tmp, binary, env, file_ports, sql):
         raise RuntimeError(f"SDK File upload failed at stage {stages[-1:]}, exit={result.returncode}")
     rows = sql(f"""
         SELECT count(*), count(*) FILTER (WHERE g.file_id={int(ids[0])}
-            AND g.node IN ('file-1','file-2') AND g.sealed IS NOT NULL
+            AND g.node='file-1' AND g.sealed IS NOT NULL
             AND u.callback_sha256=g.callback_sha256 AND u.original_filename='chunked-probe.bin'
             AND u.claim_key_hash IS NULL AND u.uploader_id>0)
         FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
@@ -47,8 +48,11 @@ class UploadProbe:
     attempt_offset = 0
 
     def __init__(self, tmp, binary, ports, clients, start, sql, database, defer=False):
+        if list(ports) != ["file-1", "file-2"]:
+            raise ValueError("File ports must match storage sources 16 and 17")
         self.tmp, self.sql = tmp, sql
         self.workers = []
+        self.launchers = {}
         peers = {p["node"]: p for p in json.loads((tmp/"logic.json").read_text())["peers"]}
         issuers = ["issuer"]
         if "msg-issuer" in peers:
@@ -74,8 +78,11 @@ class UploadProbe:
             config.write_text(json.dumps(dict(bind=f"127.0.0.1:{port}", session_root=str(staging),
                                               max_inflight=4, control=control, completion=completion,
                                               publication_lookup=True)))
-            self.workers.append(start(node+".log", [binary/"privchat-file", "--proxy",
-                                                     "--config-file", config], clients[node]))
+            def launch(suffix="", node=node, config=config):
+                return start(node+suffix+".log", [binary/"privchat-file", "--proxy",
+                                                  "--config-file", config], clients[node])
+            self.launchers[node] = launch
+            self.workers.append(launch())
             files.append(dict(node=node, server_name="localhost", storage_source_id=15+i,
                               upload_url=bases[15+i].replace("/files", "/api/app/files")))
         for name in issuers:
@@ -138,6 +145,46 @@ class UploadProbe:
              WHERE cluster='fixture' AND role=3 AND node IN ('file-1','file-2')
                AND ready=6 AND NOT draining AND NOT retired
                AND expires_at>statement_timestamp()""") == "2"
+
+    def generation(self, node):
+        if node not in ("file-1", "file-2"):
+            raise ValueError("unknown File owner")
+        return int(self.sql(f"""
+            SELECT COALESCE(max(generation),0) FROM privchat_service_slots
+            WHERE cluster='fixture' AND role=3 AND node='{node}' AND ready=6
+              AND NOT draining AND NOT retired AND expires_at>clock_timestamp()"""))
+
+    def interrupt(self, node):
+        from gate_msg_acceptance import until
+        old = self.generation(node)
+        if not old or not self.ready():
+            raise RuntimeError("File pair unavailable before fault")
+        worker = self.workers[int(node[-1])-1]
+        worker.kill()
+        if worker.wait(timeout=10) != -signal.SIGKILL:
+            raise RuntimeError("File fault did not kill the expected process")
+        until(lambda: self.generation(node) == 0, 45)
+        self.require_survivor(node)
+        return old
+
+    def require_survivor(self, node):
+        other = "file-2" if node == "file-1" else "file-1"
+        if (self.generation(node) or not self.generation(other)
+                or self.workers[int(other[-1])-1].poll() is not None):
+            raise RuntimeError("expected a single surviving File owner")
+
+    def restore(self, node, old):
+        from gate_msg_acceptance import until
+        self.require_survivor(node)
+        replacement = self.launchers[node]("-replacement")
+        self.workers[int(node[-1])-1] = replacement
+
+        def registered():
+            if replacement.poll() is not None:
+                raise RuntimeError("replacement File exited")
+            return self.generation(node) > old and self.ready()
+
+        until(registered, 45)
 
     def advance(self, part):
         if not self.ready():

@@ -44,8 +44,10 @@ class FileEvidence(unittest.TestCase):
             "remote File owners 2 bytes each 131072 published 1 claimed 1",
             "remote File owners 2 bytes each 196608 published 3 claimed 3",
             "PASS signed HTTPS File downloads and byte ranges on three objects",
+            "PASS File owner resumed original session after SIGKILL",
             "PASS whole upload preflight miss and hit",
             "PASS SDK chunked upload resume metadata and dedup through Msg",
+            "PASS SDK upload excluded expired File owner and pair recovered",
             "PASS call summary retained ID and PTS across Msg restart",
             "PASS standalone Logic call effect poll with dedicated role",
             "PASS standalone Logic call sweep with dedicated role",
@@ -56,10 +58,12 @@ class FileEvidence(unittest.TestCase):
         ]
         with self.assertRaises(ValueError):
             audit.verify_standalone(rows[:1] + ["PASS standalone Logic call effect poll with dedicated role"] + rows[1:], "phase3-123")
-        marker = "PASS call summary retained ID and PTS across Msg restart"
-        for invalid in (rows[:1] + [marker] + rows[1:], [row for row in rows if row != marker]):
-            with self.assertRaises(ValueError):
-                audit.verify_standalone(invalid, "phase3-123")
+        for marker in ("PASS call summary retained ID and PTS across Msg restart",
+                       "PASS File owner resumed original session after SIGKILL",
+                       "PASS SDK upload excluded expired File owner and pair recovered"):
+            for invalid in (rows[:1] + [marker] + rows[1:], [row for row in rows if row != marker]):
+                with self.assertRaises(ValueError):
+                    audit.verify_standalone(invalid, "phase3-123")
         checked = audit.verify_standalone(rows, "phase3-123")
         self.assertEqual(checked["claimed"], 3)
         self.assertEqual(checked["checked_channels"], 12)
