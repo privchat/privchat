@@ -4359,3 +4359,20 @@ regular and both opt-in PostgreSQL cases), and the two-process Logic
 directory fixture including bootstrap, cursor probes and writer changes.
 A separate, earlier frozen build failed during owner download after File
 restart. Its coarse error category does not identify the failed operation.
+
+### Private File signer discovery after restart
+
+A registered replacement may still be absent from the caller's local
+discovery snapshot. A missing configured private signer now waits for local
+refresh notifications before sending, bounded by the original four-second
+signing deadline and the caller lease. Revocation wakes waiters. An identity
+change aborts the wait. Matching still requires the original storage source.
+Shared signing, the RPC retry policy and publication rules are unchanged.
+
+Local checks passed for internal transport (51), upload tests (8), and the
+five opt-in File listener cases. Two fresh standalone multi-process drills
+ran the remaining coordinator fixture. Both resumed the original session
+after SIGKILL, published and claimed three objects, and verified signed HTTPS
+and range reads. The drills used current debug Msg, File and issuer with
+earlier release Gate, Logic and SDK. They do not prove the historical failure
+was solely discovery lag or qualify a same-revision release.

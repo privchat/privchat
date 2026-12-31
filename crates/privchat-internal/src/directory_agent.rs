@@ -122,6 +122,7 @@ pub struct View {
     plan_moderation: bool,
     state: Arc<RwLock<State>>,
     readiness: watch::Sender<Readiness>,
+    discovered: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -221,6 +222,29 @@ impl View {
                     })
             })
     }
+    // Subscribe before reading the snapshot. notify_waiters also reaches
+    // Notified futures created but not yet polled. No lock spans the wait.
+    pub(crate) async fn await_discovery<T>(
+        &self,
+        end: tokio::time::Instant,
+        mut select: impl FnMut() -> Option<T>,
+    ) -> Result<T> {
+        let grant = self.projection_grant()?;
+        loop {
+            let changed = self.discovered.notified();
+            let lease = {
+                let state = self.state.read().unwrap();
+                ensure!(state.grant == Some(grant), "discovery lease changed");
+                tokio::time::Instant::from_std(state.deadline)
+            };
+            ensure!(tokio::time::Instant::now() < end.min(lease), "discovery deadline");
+            if let Some(value) = select() {
+                ensure!(self.projection_grant()? == grant, "discovery lease changed");
+                return Ok(value);
+            }
+            tokio::time::timeout_at(end.min(lease), changed).await.context("discovery timeout")?;
+        }
+    }
     fn revoke(&self) {
         let mut state = self.state.write().unwrap();
         state.grant = None;
@@ -228,6 +252,8 @@ impl View {
         state.confirmed_period = None;
         state.deadline = Instant::now();
         state.endpoints = None;
+        drop(state);
+        self.discovered.notify_waiters();
     }
 }
 
@@ -297,6 +323,7 @@ impl Agent {
         let (stop, shutdown) = watch::channel(false);
         let boot = Uuid::new_v4();
         let view = View {
+            discovered: Default::default(),
             boot,
             moderation: None,
             plan_moderation: false,
@@ -540,6 +567,8 @@ impl Worker {
                             .endpoints
                             .get_or_insert_with(|| Cache::new(desired, version.epoch));
                         cache.apply(update, sent, Instant::now())?;
+                        drop(state);
+                        self.view.discovered.notify_waiters();
                         full = false;
                     }
                     Answer::Denied => {
@@ -1426,12 +1455,13 @@ async fn message_stats_dials_one_backup_only_before_sending() {
     }
 }
 
-#[test]
-fn retention_requires_confirmed_serving_lease() {
+#[cfg(test)]
+fn serving_fixture() -> View {
     let (readiness, _rx) = watch::channel(Readiness::new(Ready::Serving));
     let boot = Uuid::new_v4();
     let epoch = Uuid::new_v4();
     let view = View {
+        discovered: Default::default(),
         boot,
         moderation: None,
         plan_moderation: false,
@@ -1446,6 +1476,60 @@ fn retention_requires_confirmed_serving_lease() {
             endpoints: None,
         })),
     };
+    view
+}
+
+#[tokio::test]
+async fn discovery_observes_refresh_even_between_lookup_and_first_poll() -> Result<()> {
+    let view = serving_fixture();
+    let end = tokio::time::Instant::now() + Duration::from_secs(1);
+    assert_eq!(view.await_discovery(end, || Some(1)).await?, 1);
+    let mut calls = 0;
+    let found = view.await_discovery(end, || {
+        calls += 1;
+        if calls == 1 {
+            view.discovered.notify_waiters();
+            return None;
+        }
+        Some(2)
+    }).await?;
+    assert_eq!((found, calls), (2, 2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_cannot_cross_lease_or_outlive_either_deadline() {
+    let end = tokio::time::Instant::now() + Duration::from_secs(2);
+    for replace in [false, true] {
+        let view = serving_fixture();
+        let mut wait = Box::pin(view.await_discovery(end, || None::<()>));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(wait.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        if replace {
+            view.state.write().unwrap().grant.as_mut().unwrap().generation += 1;
+            view.discovered.notify_waiters();
+        } else {
+            view.revoke();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(200), wait).await.unwrap().is_err());
+    }
+    for expire_lease in [false, true] {
+        let view = serving_fixture();
+        let short = Instant::now() + Duration::from_millis(10);
+        let deadline = if expire_lease {
+            view.state.write().unwrap().deadline = short;
+            end
+        } else { short.into() };
+        let wait = view.await_discovery(deadline, || None::<()>);
+        assert!(tokio::time::timeout(Duration::from_millis(200), wait).await.unwrap().is_err());
+    }
+}
+
+#[test]
+fn retention_requires_confirmed_serving_lease() {
+    let view = serving_fixture();
     assert!(view.locally_ready());
     assert!(!view.serving_confirmed());
     let first = view.readiness.borrow().period;

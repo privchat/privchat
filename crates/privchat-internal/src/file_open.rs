@@ -467,15 +467,21 @@ impl Opener {
     ) -> Result<(String, i64)> {
         use crate::file_read::{parse_reply, Read, HEADER as READ};
         ensure!(self.remote_read(source), "remote signing disabled");
-        let mut candidates = self.candidates();
-        if node_base.is_some() {
-            candidates.retain(|(owner, _)| owner.storage_source_id == Some(source));
-        }
+        let end = tokio::time::Instant::now() + TIMEOUT;
+        let mut candidates = if node_base.is_some() {
+            ensure!(self.owners.iter().any(|o| o.storage_source_id == Some(source)), "unknown File signer");
+            self.agent.view().await_discovery(end, || {
+                let mut matches = self.candidates();
+                matches.retain(|(owner, _)| owner.storage_source_id == Some(source));
+                (!matches.is_empty()).then_some(matches)
+            }).await?
+        } else {
+            self.candidates()
+        };
         let n = candidates.len();
         ensure!(n > 0, "no File signer");
         candidates.rotate_left(self.next.fetch_add(1, Ordering::Relaxed) % n);
         candidates.sort_by_cached_key(|(o, _)| o.inflight.load(Ordering::Relaxed));
-        let end = tokio::time::Instant::now() + TIMEOUT;
         let issued = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         for (index, (owner, target)) in candidates.into_iter().enumerate() {
             let now = tokio::time::Instant::now();
