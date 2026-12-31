@@ -185,9 +185,29 @@ async fn peer_event(tx: &mut Tx<'_>, call: u64, seq: i64) -> Result<Option<PeerE
     sqlx::query_as("SELECT seq,revision,kind,payload,from_user_id FROM privchat_call_peer_events WHERE call_id=$1 AND seq=$2 AND expires_at>$3")
         .bind(call as i64).bind(seq).bind(now()).fetch_optional(&mut **tx).await
 }
-async fn peer_events(tx: &mut Tx<'_>, call: u64) -> Result<Vec<PeerEvent>> {
-    sqlx::query_as("SELECT seq,revision,kind,payload,from_user_id FROM privchat_call_peer_events WHERE call_id=$1 AND expires_at>$2 ORDER BY seq LIMIT 512")
-        .bind(call as i64).bind(now()).fetch_all(&mut **tx).await
+async fn peer_events(
+    tx: &mut Tx<'_>,
+    call: u64,
+    after: u64,
+    actor: u64,
+    revision: u32,
+) -> Result<Vec<PeerEvent>> {
+    // Keep the first live sequence and offer metadata for expiry checks in
+    // this same snapshot. Avoid transferring discarded payloads from PG.
+    sqlx::query_as(
+        "SELECT seq,revision,kind,
+                CASE WHEN seq > $3 AND from_user_id <> $4 AND revision = $5
+                     THEN payload ELSE '' END AS payload,from_user_id
+         FROM privchat_call_peer_events
+         WHERE call_id=$1 AND expires_at>$2 ORDER BY seq LIMIT 512",
+    )
+    .bind(call as i64)
+    .bind(now())
+    .bind(after as i64)
+    .bind(actor as i64)
+    .bind(i64::from(revision))
+    .fetch_all(&mut **tx)
+    .await
 }
 async fn peer_capacity(tx: &mut Tx<'_>, call: u64) -> Result<bool> {
     sqlx::query("DELETE FROM privchat_call_peer_events WHERE call_id=$1 AND expires_at<=$2")

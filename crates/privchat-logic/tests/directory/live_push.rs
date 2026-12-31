@@ -666,10 +666,20 @@ async fn check_peer(
     // A legal full journal may exceed the directory's ordinary 1 MiB response size.
     let candidate = serde_json::json!({"candidate":"x".repeat(8100),"sdpMLineIndex":0}).to_string();
     sqlx::query("INSERT INTO privchat_call_peer_events(call_id,seq,revision,kind,payload,from_user_id,expires_at) SELECT $1,n,1,'ice',$2,$3,$4 FROM generate_series(4,512) n")
- .bind(channel).bind(candidate).bind(owner).bind(chrono::Utc::now().timestamp_millis()+60000).execute(pool).await?;
+ .bind(channel).bind(&candidate).bind(owner).bind(chrono::Utc::now().timestamp_millis()+60000).execute(pool).await?;
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{peer_seq}','512') WHERE call_id=$1").bind(channel).execute(pool).await?;
     assert!(
         matches!(anyhow::Context::context(send_peer(link,regional,&read).await,"full peer journal")?,Ok(r) if r.next_seq==512 && r.events.len()==511)
+    );
+    let tail = events(member, "joined", id, 511);
+    let result = send_peer(link, regional, &tail)
+        .await?
+        .map_err(|_| anyhow::anyhow!("tail request rejected"))?;
+    assert_eq!(result.next_seq, 512);
+    assert!(matches!(result.events.as_slice(), [e] if e.seq == 512 && e.payload == candidate));
+    let own = events(owner, &invitation.device, id, 3);
+    assert!(
+        matches!(send_peer(link,regional,&own).await?,Ok(r) if r.next_seq==512 && r.events.is_empty())
     );
     let end = command("end", owner, &invitation.device, id);
     assert!(matches!(

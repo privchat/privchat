@@ -137,7 +137,7 @@ async fn peer_rate(
     Ok(())
 }
 
-fn peer_event(row: &store::PeerEvent) -> Result<CallPeerEvent> {
+fn peer_event(row: store::PeerEvent) -> Result<CallPeerEvent> {
     Ok(CallPeerEvent {
         seq: row.seq as u64,
         revision: row.revision as u32,
@@ -147,7 +147,7 @@ fn peer_event(row: &store::PeerEvent) -> Result<CallPeerEvent> {
             "ice" => CallPeerSignalKind::Ice,
             _ => return Err(Fault::Storage),
         },
-        payload: row.payload.clone(),
+        payload: row.payload,
         from_user_id: row.from_user_id as u64,
     })
 }
@@ -216,7 +216,7 @@ async fn peer_signal(
             .await?
             .ok_or_else(|| Fault::validation("Peer replay expired"))?;
         let response = CallPeerEventsResponse {
-            events: vec![peer_event(&event)?],
+            events: vec![peer_event(event)?],
             next_seq: row.seq as u64,
         };
 
@@ -310,7 +310,8 @@ async fn peer_events(
     if req.after_seq > stored.peer_seq {
         return Err(Fault::validation("Peer cursor exceeds current sequence"));
     }
-    let rows = store::peer_events(tx, req.call_id).await?;
+    let rows =
+        store::peer_events(tx, req.call_id, req.after_seq, actor, stored.peer_revision).await?;
     let first = rows
         .first()
         .map(|r| r.seq as u64)
@@ -331,7 +332,7 @@ async fn peer_events(
         ));
     }
     let events = rows
-        .iter()
+        .into_iter()
         .filter(|r| {
             r.seq as u64 > req.after_seq
                 && r.from_user_id != actor as i64

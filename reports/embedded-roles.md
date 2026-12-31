@@ -4663,3 +4663,23 @@ passed both directory cases in 15.35, 15.66 and 16.34 seconds respectively.
 These times cover both cases, not the individual RPC. The 500 ms RPC budget
 was unchanged. The original preflight remains failed and the cause of the
 intermittent timeout remains open.
+
+### Logic peer journal reads
+
+The query keeps the first live sequence and offer metadata visible in
+one PostgreSQL snapshot, including events hidden from the caller. It
+returns payloads only for new events from the other participant in the
+current revision. The response takes ownership of these strings.
+
+On a temporary table with 512 live events of 8,100 bytes each, executing
+the store query and summing octet_length(payload) returned 4,147,200 bytes
+for a full read, 8,100 after sequence 511 and zero for a sender reading
+its own events or a different revision. All four results retained 512
+metadata rows. This measures projected payload bytes only. It does not
+establish a latency improvement for a full read or resolve the earlier
+directory timeout.
+
+The Logic library suite passed 40 cases with eight ignored. The separate
+two-process directory test passed on a disposable PostgreSQL instance,
+including the full journal, a one-event tail with exact payload comparison
+and an empty sender-only tail advancing the cursor to 512.
