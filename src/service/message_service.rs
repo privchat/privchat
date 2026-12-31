@@ -437,11 +437,7 @@ impl MessageService {
             }
         });
 
-        // 8. 更新 last_message
-        let _ = self
-            .channel_service
-            .update_last_message(req.channel_id, message_id)
-            .await;
+        self.channel_service.cache_committed_head(req.channel_id, tx_result.head).await;
 
         info!(
             "✅ MessageService: 消息发送完成 channel_id={}, message_id={}, pts={}, recipients={}",

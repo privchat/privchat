@@ -137,6 +137,7 @@ pub struct ClientRegistryClaim {
 
 #[derive(Debug, Clone)]
 pub struct AtomicMessageCommitResult {
+    pub head: Option<privchat_logic::timeline::CommittedHead>,
     pub message: Message,
     pub inserted: bool,
     pub event_id: Option<u64>,
@@ -152,7 +153,8 @@ pub(crate) enum DeviceCommit {
 }
 
 pub use privchat_internal::timeline::MessageDeliveryReceiptRecord;
-pub(crate) use privchat_logic::timeline::ADVANCE_CHANNEL_MESSAGE_HEAD_SQL;
+#[cfg(test)]
+use privchat_logic::timeline::ADVANCE_CHANNEL_MESSAGE_HEAD_SQL;
 #[cfg(test)]
 use privchat_logic::timeline::PROJECT_CHANNEL_MESSAGE_HEAD_SQL;
 
@@ -543,6 +545,7 @@ impl PgMessageRepository {
                     ))
                 })?;
                 return Ok(AtomicMessageCommitResult {
+                    head: None,
                     message: Self::message_from_row(message),
                     inserted: false,
                     event_id: None,
@@ -711,11 +714,10 @@ impl PgMessageRepository {
         // 用 IS DISTINCT FROM 守住空值，并且只在真的更靠前时才写：
         // privchat_channels 上有 BEFORE UPDATE 触发器会重分配 sync_version，
         // 无谓的写会让所有在线成员重新同步一遍这个频道。
-        sqlx::query(ADVANCE_CHANNEL_MESSAGE_HEAD_SQL)
-            .bind(message.channel_id as i64)
-            .bind(pts)
-            .bind(message.message_id as i64)
-            .execute(&mut *tx)
+        let head = privchat_logic::timeline::commit_message_head(
+            &mut tx, message.channel_id as i64, pts, message.message_id as i64,
+            message.created_at.timestamp_millis(),
+        )
             .await
             .map_err(|e| {
                 DatabaseError::Database(format!(
@@ -808,6 +810,7 @@ impl PgMessageRepository {
                             )
                         })?;
                     return Ok(AtomicMessageCommitResult {
+                        head: None,
                         message: existing,
                         inserted: false,
                         event_id: None,
@@ -823,6 +826,7 @@ impl PgMessageRepository {
             .map_err(|e| DatabaseError::Database(format!("Failed to commit message tx: {}", e)))?;
 
         Ok(AtomicMessageCommitResult {
+            head,
             message,
             inserted: true,
             event_id: Some(event_id as u64),
@@ -2701,6 +2705,17 @@ mod atomic_dispatch_tests {
             assert_eq!(read_channel_head(&repo, CH as u64).await, (Some(12), Some(103)));
         }
 
+        // Standalone returns the guarded row, including trigger-assigned version.
+        use privchat_logic::timeline::commit_message_head;
+        let mut tx = repo.pool().begin().await.unwrap();
+        let head = commit_message_head(&mut tx, CH, 13, 104, 800).await.unwrap().unwrap();
+        assert_eq!((head.last_message_id, head.last_message_at, head.message_count), (104, 800, 2));
+        assert!(head.sync_version > version.unwrap());
+        assert!(commit_message_head(&mut tx, CH, 13, 104, 900).await.unwrap().is_none());
+        assert!(commit_message_head(&mut tx, CH, 12, 103, 900).await.unwrap().is_none());
+        tx.rollback().await.unwrap();
+        assert_eq!(read_channel_head(&repo, CH as u64).await, (Some(12), Some(103)));
+
         let _ = sqlx::query("DELETE FROM privchat_channels WHERE channel_id = $1")
             .bind(CH)
             .execute(repo.pool())
@@ -2731,7 +2746,7 @@ mod atomic_dispatch_tests {
             .unwrap_or(src.len());
         let body = &src[fn_start..fn_end];
         assert!(
-            body.contains("ADVANCE_CHANNEL_MESSAGE_HEAD_SQL"),
+            body.contains("privchat_logic::timeline::commit_message_head("),
             "committing a message must advance the channel head",
         );
     }
@@ -3275,6 +3290,10 @@ mod atomic_dispatch_tests {
             })
             .await
             .expect("atomic message commit");
+        let head = result.head.expect("standalone committed head");
+        assert_eq!(head.last_message_id, result.message.message_id as i64);
+        assert_eq!(head.last_message_at, result.message.created_at.timestamp_millis());
+        assert_eq!(head.message_count, 1);
         let event_id = result.event_id.expect("event id");
 
         let snapshot_version: i64 = sqlx::query_scalar(

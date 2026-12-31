@@ -182,17 +182,23 @@ impl DirectNotice {
         channels: std::sync::Arc<crate::service::ChannelService>,
         client: std::sync::Arc<crate::server_event::ServerEventClient>,
     ) {
-        crate::context::spawn_traced(async move {
-            match self.build(&channels.sender_reads()).await {
-                Ok(Some(event)) => {
-                    if let Err(e) = client.send(&event).await {
-                        tracing::warn!("direct event delivery failed: {e}");
-                    }
+        crate::context::spawn_traced(self.dispatch(channels, client));
+    }
+
+    pub async fn dispatch(
+        self,
+        channels: std::sync::Arc<crate::service::ChannelService>,
+        client: std::sync::Arc<crate::server_event::ServerEventClient>,
+    ) {
+        match self.build(&channels.sender_reads()).await {
+            Ok(Some(event)) => {
+                if let Err(e) = client.send(&event).await {
+                    tracing::warn!("direct event delivery failed: {e}");
                 }
-                Ok(None) => {}
-                Err(e) => tracing::warn!("direct event lookup or encoding failed: {e}"),
             }
-        });
+            Ok(None) => {}
+            Err(e) => tracing::warn!("direct event lookup or encoding failed: {e}"),
+        }
     }
 
     async fn build(

@@ -2425,5 +2425,21 @@ with ExitStack() as stack:
         print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
+        # Compare both heads in one snapshot after real SDK traffic, including
+        # the login retry. A duplicate callback must not inflate message_count.
+        heads = sql("""WITH latest AS (
+              SELECT DISTINCT ON (channel_id) channel_id,message_id,created_at,pts,
+                     count(*) OVER (PARTITION BY channel_id) AS total
+              FROM privchat_messages ORDER BY channel_id,pts DESC,message_id DESC
+            )
+            SELECT count(*), count(*) FILTER (WHERE
+              (c.last_message_id,c.last_message_at,c.message_count,
+               c.server_latest_message_pts,c.server_latest_message_id)
+              IS DISTINCT FROM (m.message_id,m.created_at,m.total,m.pts,m.message_id))
+            FROM latest m LEFT JOIN privchat_channels c USING(channel_id)""")
+        checked, mismatches = map(int, heads.split("|"))
+        if not checked or mismatches:
+            raise RuntimeError(f"standalone channel heads checked={checked} mismatches={mismatches}")
+        print("PASS standalone committed heads and message counts", checked, flush=True)
         print("PASS standalone discovery and two File publications", flush=True)
     print(args.mode,args.transport,args.proxy,args.phases,"passed")

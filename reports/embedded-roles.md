@@ -3283,7 +3283,7 @@ their independent event IDs and existing payloads. Group sends skip the
 lookup. Regional submit retries served from a confirmed receipt return
 before dispatch. Delivery remains best effort. A process exit or failed
 projection barrier can lose an external notification. The submit path
-still reads the message projection on Msg to obtain the stored type.
+uses the type returned by the committing writer, without a message reread.
 
 The standalone Direct writer accepts an existing active owner binding
 and a login notice paired with a system account. Other assistant opens
@@ -3308,3 +3308,32 @@ Logic test exercised recipient lookup over msgtrans and rejected calls
 from a Gate lease. Two request trace tests, ten monolith SDK phases and
 117 Python harness tests passed. These checks do not certify external
 webhook delivery or the 24-hour Raft soak.
+
+## Submit retries and channel heads
+
+Standalone wire sends, server messages and `sync/submit` now advance the
+PTS head, last message, timestamp and count in the message transaction.
+The Logic helper uses the regional projector's ordering predicate and
+returns the updated row with its trigger-assigned sync version. A cache
+refresh only touches resident embedded channels and ignores an older
+count. The split channel reader bypasses this cache. No handler writes a
+cached channel back to PostgreSQL after the transaction.
+
+`sync/submit` carries the committed message type locally only when the
+transaction inserted a new row. A receipt replay and a duplicate found
+inside the transaction both retain their original client response and
+skip the notification. The RPC no longer clones the request to reconstruct
+a missing projection. Regional Direct notifications still wait for a
+projection barrier outside the ACK path. Recovery of missing durable
+rows belongs to the writer and replay process.
+
+The PostgreSQL tests checked the returned head, repeat and stale PTS,
+rollback and group dispatch. The submit test checked the public receipt
+fields and the absence of new-write effects on both replay paths.
+
+Local monolith and split runs passed ten SDK phases each. The single
+Msg run audited all 12 populated channels after login retry, assistant
+dispatch and SDK traffic. Both heads and counts agreed with the ordered
+message rows. The routed two-group crash run replaced Logic and
+PostgreSQL, recovered in 22.564 seconds and matched voter prefixes
+through [52, 17]. These runs do not establish sustained capacity.

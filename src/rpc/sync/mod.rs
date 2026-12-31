@@ -15,7 +15,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::repository::MessageRepository;
 /// Phase 8: 同步相关 RPC 处理器
 ///
 /// RPC 路由：
@@ -25,7 +24,6 @@ use crate::repository::MessageRepository;
 /// - sync/batch_get_channel_pts - 批量获取频道 pts
 use crate::rpc::router::GLOBAL_RPC_ROUTER;
 use crate::rpc::RpcServiceContext;
-use chrono::{DateTime, Utc};
 use msgtrans::SessionId;
 use privchat_protocol::rpc::routes;
 use tracing::{error, warn};
@@ -298,8 +296,6 @@ async fn handle_submit_rpc(
     }
 
 
-    let request_for_projection = request.clone();
-
     // 保存需要的字段（在 request 被移动之前）
     let channel_id = request.channel_id;
 
@@ -374,7 +370,7 @@ async fn handle_submit_rpc(
     };
 
     crate::regional::submit_timing::mark(crate::regional::submit_timing::Stage::Policy);
-    let response = services
+    let outcome = services
         .sync_service
         .submit_with_session(request, sender_id, &device_id, version)
         .await
@@ -389,28 +385,39 @@ async fn handle_submit_rpc(
             RpcError::internal(format!("提交失败: {}", e))
         })?;
 
-    if crate::regional::enabled() {
+    let response = outcome.response;
+    let regional = crate::regional::enabled();
+    if regional {
         crate::regional::submit_timing::acknowledged(response.server_msg_id);
-        // Message views are already part of the replicated event. Only the
-        // optional external event needs a post-projection lookup.
-        if direct && services.server_event_client.is_some() {
-            let receipt = response.clone();
-            crate::context::spawn_traced(async move {
-                if crate::regional::barrier().await.is_ok() {
-                    if let Err(e) = project_submit_to_message_views(&services, &request_for_projection, sender_id, &receipt, direct).await {
-                        warn!("async view update failed: {e}");
-                    }
-                }
-            });
-        }
-    } else if let Err(e) =
-        project_submit_to_message_views(&services, &request_for_projection, sender_id, &response, direct)
-            .await
+    }
+
+    // Both writers commit the canonical message. Never reconstruct a row
+    // from an RPC payload or run fresh-write effects on a replayed receipt.
+    if let (Some(kind), Some(message), Some(pts)) =
+        (outcome.inserted_kind, response.server_msg_id, response.pts)
     {
-        warn!(
-            "sync/submit 投影到消息视图失败: channel_id={}, local_message_id={}, error={}",
-            request_for_projection.channel_id, request_for_projection.local_message_id, e
-        );
+        if direct {
+            if let Some(client) = services.server_event_client.clone() {
+                let notice = crate::service::assistant_direct::DirectNotice {
+                    channel: channel_id,
+                    sender: sender_id,
+                    message,
+                    pts,
+                    kind: kind.as_str().to_string(),
+                    timestamp: response.server_timestamp,
+                };
+                let channels = services.channel_service.clone();
+                crate::context::spawn_traced(async move {
+                    if regional {
+                        if let Err(error) = crate::regional::barrier().await {
+                            warn!(channel_id, message, %error, "submit event projection barrier failed");
+                            return;
+                        }
+                    }
+                    notice.dispatch(channels, client).await;
+                });
+            }
+        }
     }
 
     tracing::debug!(
@@ -592,138 +599,4 @@ mod tests {
             "dev-abc"
         );
     }
-}
-
-async fn project_submit_to_message_views(
-    services: &RpcServiceContext,
-    request: &privchat_protocol::rpc::sync::ClientSubmitRequest,
-    sender_id: u64,
-    response: &privchat_protocol::rpc::sync::ClientSubmitResponse,
-    direct: bool,
-) -> Result<(), String> {
-    if !matches!(
-        response.decision,
-        privchat_protocol::rpc::sync::ServerDecision::Accepted
-    ) {
-        return Ok(());
-    }
-    let Some(server_msg_id) = response.server_msg_id else {
-        return Ok(());
-    };
-    let Some(pts) = response.pts else {
-        return Ok(());
-    };
-
-    let existing = services
-        .message_repository
-        .find_by_id(server_msg_id)
-        .await
-        .map_err(|e| format!("query message by id failed: {e}"))?;
-    let msg = if let Some(message) = existing {
-        message
-    } else {
-        if crate::regional::enabled() {
-            return Err("regional projection unavailable".into());
-        }
-        // Rolling compatibility for a mixed deployment where an older
-        // SyncService still commits before the message projection.
-        let (message_type, content, metadata) = normalize_submit_payload(request);
-        let server_ts = DateTime::<Utc>::from_timestamp_millis(response.server_timestamp)
-            .unwrap_or_else(Utc::now);
-        let message = crate::model::message::Message {
-            message_id: server_msg_id,
-            channel_id: request.channel_id,
-            sender_id,
-            pts: Some(pts as i64),
-            local_message_id: Some(request.local_message_id),
-            content,
-            message_type,
-            metadata,
-            reply_to_message_id: None,
-            created_at: server_ts,
-            updated_at: server_ts,
-            deleted: false,
-            deleted_at: None,
-            revoked: false,
-            revoked_at: None,
-            revoked_by: None,
-            // 发送时固定明细截止时间：之后调大配置不会重新开放旧名单（§6.5.4）。
-            read_detail_expires_at: None,
-        };
-        services
-            .message_repository
-            .create(&message)
-            .await
-            .map_err(|e| format!("create message failed: {e}"))?;
-        message
-    };
-
-    let _ = services
-        .channel_service
-        .update_last_message(request.channel_id, server_msg_id)
-        .await;
-    // channel last preview is derived on client from local message table.
-
-    if !direct {
-        return Ok(());
-    }
-    if let Some(client) = services.server_event_client.clone() {
-        if msg.channel_id != request.channel_id || msg.sender_id != sender_id {
-            return Err("event message does not match submit".into());
-        }
-        crate::service::assistant_direct::DirectNotice {
-            channel: request.channel_id,
-            sender: sender_id,
-            message: server_msg_id,
-            pts: pts as u64,
-            kind: msg.message_type.as_str().to_string(),
-            timestamp: response.server_timestamp,
-        }.spawn(services.channel_service.clone(), client);
-    }
-
-    Ok(())
-}
-
-fn normalize_submit_payload(
-    request: &privchat_protocol::rpc::sync::ClientSubmitRequest,
-) -> (
-    privchat_protocol::ContentMessageType,
-    String,
-    serde_json::Value,
-) {
-    let cmd = request.command_type.to_lowercase();
-    let msg_type = match cmd.as_str() {
-        "image" => privchat_protocol::ContentMessageType::Image,
-        // 普通音频文件以 File 消息发送，不再有独立 Audio 消息类型
-        "file" | "audio" => privchat_protocol::ContentMessageType::File,
-        "voice" => privchat_protocol::ContentMessageType::Voice,
-        "video" => privchat_protocol::ContentMessageType::Video,
-        "location" => privchat_protocol::ContentMessageType::Location,
-        "contact_card" => privchat_protocol::ContentMessageType::ContactCard,
-        "sticker" => privchat_protocol::ContentMessageType::Sticker,
-        "forward" => privchat_protocol::ContentMessageType::Forward,
-        "link" => privchat_protocol::ContentMessageType::Link,
-        "system" => privchat_protocol::ContentMessageType::System,
-        _ => privchat_protocol::ContentMessageType::Text,
-    };
-
-    let content = request
-        .payload
-        .get("text")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .or_else(|| {
-            request
-                .payload
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| match msg_type {
-            privchat_protocol::ContentMessageType::Location => "[location]".to_string(),
-            privchat_protocol::ContentMessageType::ContactCard => "[contact_card]".to_string(),
-            _ => request.payload.to_string(),
-        });
-
-    (msg_type, content, request.payload.clone())
 }

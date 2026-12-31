@@ -37,10 +37,45 @@ macro_rules! advance_channel_head {
 pub const ADVANCE_CHANNEL_MESSAGE_HEAD_SQL: &str = advance_channel_head!("");
 // The projector advances exactly one contiguous PTS at a time. Include the
 // legacy fields in the same UPDATE so retries never bump the count or version.
-pub const PROJECT_CHANNEL_MESSAGE_HEAD_SQL: &str = advance_channel_head!(
+macro_rules! project_head {
+    () => {
+        advance_channel_head!(
     ", last_message_id = $3, last_message_at = $4, message_count = COALESCE(message_count, 0) + 1,
        updated_at = GREATEST(updated_at, $4)"
-);
+        )
+    };
+}
+pub const PROJECT_CHANNEL_MESSAGE_HEAD_SQL: &str = project_head!();
+
+/// The standalone writer can refresh an existing cache entry directly from
+/// the guarded UPDATE. Raft followers only need the write.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct CommittedHead {
+    pub last_message_id: i64,
+    pub last_message_at: i64,
+    pub message_count: i64,
+    pub updated_at: i64,
+    pub sync_version: i64,
+}
+
+pub async fn commit_message_head(
+    tx: &mut Transaction<'_, Postgres>,
+    channel: i64,
+    pts: i64,
+    message: i64,
+    created_at: i64,
+) -> Result<Option<CommittedHead>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        project_head!(),
+        " RETURNING last_message_id,last_message_at,message_count,updated_at,sync_version",
+    ))
+    .bind(channel)
+    .bind(pts)
+    .bind(message)
+    .bind(created_at)
+    .fetch_optional(&mut **tx)
+    .await
+}
 
 pub async fn record_retired(
     tx: &mut Transaction<'_, Postgres>,

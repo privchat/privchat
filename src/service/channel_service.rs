@@ -3178,45 +3178,29 @@ impl ChannelService {
         Ok(None)
     }
 
-    /// 更新最后消息
-    pub async fn update_last_message(&self, channel_id: u64, message_id: u64) -> Result<bool> {
-        // Raft writes both heads and the count in the projection transaction.
-        // A delayed callback must never overwrite them from a cached Channel.
-        if regional::enabled() {
-            return Ok(false);
+    /// Refresh only a resident standalone view. The transaction already
+    /// persisted both heads, so late callbacks must never write back to PG.
+    pub(crate) async fn cache_committed_head(
+        &self,
+        channel_id: u64,
+        head: Option<privchat_logic::timeline::CommittedHead>,
+    ) {
+        let Some(head) = head else { return };
+        if regional::enabled() || self.channel_writer.get().is_some() {
+            return;
         }
-        let mut updated_channel = {
-            let mut channels = self.channels.write().await;
-
-            if let Some(channel) = channels.get_mut(&channel_id) {
-                channel.update_last_message(message_id);
-                Some(channel.clone())
-            } else {
-                None
+        let mut channels = self.channels.write().await;
+        if let Some(channel) = channels.get_mut(&channel_id) {
+            if channel.message_count >= head.message_count {
+                return;
             }
-        };
-
-        if updated_channel.is_none() {
-            // cache miss：走 get_channel_opt 加载（会一并读取 participants 填充 members），
-            // 避免把 members 为空的 Channel 塞进缓存，导致后续 get_member_ids() 返回空
-            // （曾导致 admin 发消息 recipients=0）。
-            if let Some(mut channel) = self.get_channel_opt(channel_id).await {
-                channel.update_last_message(message_id);
-                updated_channel = Some(channel.clone());
-
-                let mut channels = self.channels.write().await;
-                channels.insert(channel_id, channel);
+            channel.last_message_id = Some(head.last_message_id as u64);
+            channel.last_message_at = DateTime::from_timestamp_millis(head.last_message_at);
+            channel.message_count = head.message_count;
+            channel.sync_version = channel.sync_version.max(head.sync_version);
+            if let Some(at) = DateTime::from_timestamp_millis(head.updated_at) {
+                channel.updated_at = channel.updated_at.max(at);
             }
-        }
-
-        if let Some(channel) = updated_channel {
-            self.channel_repository
-                .update(&channel)
-                .await
-                .map_err(|e| ServerError::Database(format!("更新会话最后消息失败: {}", e)))?;
-            Ok(true)
-        } else {
-            Ok(false)
         }
     }
 

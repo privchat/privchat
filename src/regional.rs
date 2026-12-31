@@ -526,6 +526,7 @@ impl PgMessageRepository {
                 ));
             }
             return Ok(DeviceCommit::Full(AtomicMessageCommitResult {
+                head: None,
                 message,
                 inserted: false,
                 event_id: None,
@@ -742,6 +743,7 @@ impl PgMessageRepository {
             rename: None,
         }));
         Ok((tx,image,AtomicMessageCommitResult {
+            head: None,
             message: m,
             inserted: true,
             event_id: Some(id as u64),

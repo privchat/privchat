@@ -1216,6 +1216,7 @@ impl MessageHandler for SendMessageHandler {
         };
 
         let crate::repository::message_repo::AtomicMessageCommitResult {
+            head,
             message,
             inserted,
             event_id,
@@ -1419,17 +1420,7 @@ impl MessageHandler for SendMessageHandler {
             }
         }
 
-        // 5.1. 更新频道最后消息信息
-        if let Err(e) = self
-            .channel_service
-            .update_last_message(channel_id, message_record.message_id)
-            .await
-        {
-            warn!("⚠️ SendMessageHandler: 更新频道最后消息信息失败: {}", e);
-        }
-
-        // 5.5. channel last preview is derived client-side from local message table.
-        // Server keeps stable anchor only (last_message_id/timestamp) via update_last_message.
+        self.channel_service.cache_committed_head(channel_id, head).await;
 
         // 6. Use the same DB-authoritative unread projection as sync/submit.
         // The previous Redis-only write made live badges appear, then reset to

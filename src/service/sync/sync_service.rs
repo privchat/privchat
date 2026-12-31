@@ -204,6 +204,36 @@ fn merge_unread_increment(pending: &mut HashMap<u64, HashMap<u64, u64>>, item: U
     }
 }
 
+/// Local bookkeeping only. A receipt can be Accepted even on a replay.
+/// Only the caller that inserted the message may advance the cached head
+/// or dispatch an external Direct notification.
+pub(crate) struct SubmitOutcome {
+    pub response: ClientSubmitResponse,
+    pub inserted_kind: Option<ContentMessageType>,
+}
+
+impl SubmitOutcome {
+    fn committed(message: &Message, local_message_id: u64, has_gap: bool, server_pts: u64, inserted: bool) -> Self {
+        let pts = message.pts.unwrap_or_default().max(0) as u64;
+        Self {
+            response: ClientSubmitResponse {
+                decision: ServerDecision::Accepted,
+                pts: Some(pts),
+                server_msg_id: Some(message.message_id),
+                server_timestamp: message.created_at.timestamp_millis(),
+                local_message_id,
+                has_gap,
+                current_pts: if inserted { server_pts } else { server_pts.max(pts) },
+            },
+            inserted_kind: inserted.then_some(message.message_type),
+        }
+    }
+
+    fn replay(response: ClientSubmitResponse) -> Self {
+        Self { response, inserted_kind: None }
+    }
+}
+
 /// 同步服务（完整版本）⭐
 pub struct SyncService {
     /// pts 生成器（内存中维护）
@@ -443,7 +473,7 @@ impl SyncService {
         sender_id: u64,  // 从 JWT token 中提取
         device_id: &str, // 从认证会话提取（CODEX-8：幂等命名空间的 device 维度，服务端权威）
     ) -> Result<ClientSubmitResponse> {
-        self.submit_with_session(req, sender_id, device_id, None).await
+        Ok(self.submit_with_session(req, sender_id, device_id, None).await?.response)
     }
 
     pub(crate) async fn projected_receipt(
@@ -521,7 +551,7 @@ impl SyncService {
         sender_id: u64,
         device_id: &str,
         version: Option<i64>,
-    ) -> Result<ClientSubmitResponse> {
+    ) -> Result<SubmitOutcome> {
         if crate::regional::enabled() && version.is_none() {
             return Err(crate::error::ServerError::Unauthorized("Authenticated session required".into()));
         }
@@ -534,7 +564,7 @@ impl SyncService {
         // The atomic commit still checks the claim under the channel lock.
         if !crate::regional::enabled() {
             if let Some(receipt) = self.projected_receipt(&req, sender_id, device_id, version).await? {
-                return Ok(receipt);
+                return Ok(SubmitOutcome::replay(receipt));
             }
         }
 
@@ -582,7 +612,9 @@ impl SyncService {
         use crate::repository::message_repo::DeviceCommit;
         let tx_result = match tx_result {
             DeviceCommit::Full(result) => result,
-            DeviceCommit::Replay(row) => return Ok(Self::replay_response(row, req.local_message_id)),
+            DeviceCommit::Replay(row) => {
+                return Ok(SubmitOutcome::replay(Self::replay_response(row, req.local_message_id)));
+            }
         };
         let message = tx_result.message;
         let new_pts = message.pts.unwrap_or(0).max(0) as u64;
@@ -592,18 +624,14 @@ impl SyncService {
             warn!("检测到 pts 间隙: channel_id={}, client_pts={}, server_pts={}, gap={}",
                   req.channel_id, req.last_pts, server_pts, server_pts - req.last_pts);
         }
+        let outcome = SubmitOutcome::committed(
+            &message, req.local_message_id, has_gap, server_pts, tx_result.inserted,
+        );
         if !tx_result.inserted {
-            return Ok(ClientSubmitResponse {
-                decision: ServerDecision::Accepted,
-                pts: Some(new_pts),
-                server_msg_id: Some(message.message_id),
-                server_timestamp: message.created_at.timestamp_millis(),
-                local_message_id: req.local_message_id,
-                has_gap,
-                current_pts: server_pts.max(new_pts),
-            });
+            return Ok(outcome);
         }
 
+        self.channel_service.cache_committed_head(message.channel_id, tx_result.head).await;
         let commit = ServerCommit {
             event_id: tx_result.event_id,
             pts: new_pts,
@@ -658,23 +686,12 @@ impl SyncService {
         // (registry 已在步骤 8 的原子事务内 claim —— 不再单独 register，杜绝「commit 后 register 前
         //  崩溃 → 重试产生重复消息」的窗口。)
 
-        // 12. 返回响应 ⭐
-        let response = ClientSubmitResponse {
-            decision: ServerDecision::Accepted,
-            pts: Some(new_pts),
-            server_msg_id: Some(server_msg_id),
-            server_timestamp: commit.server_timestamp,
-            local_message_id: req.local_message_id,
-            has_gap,
-            current_pts: server_pts,
-        };
-
         debug!(
             "✅ 命令已提交: local_message_id={}, pts={}, server_msg_id={}, has_gap={}",
             req.local_message_id, new_pts, message.message_id, has_gap
         );
 
-        Ok(response)
+        Ok(outcome)
     }
 
     /// RPC: sync/get_difference
@@ -940,9 +957,31 @@ mod tests {
         assert_eq!(pending[&8][&10], 4);
     }
 
-    #[tokio::test]
-    async fn test_handle_client_submit() {
-        // 测试客户端提交
+    #[test]
+    fn accepted_replays_keep_the_receipt_without_repeating_submit_effects() {
+        use super::*;
+        let request = ClientSubmitRequest {
+            local_message_id: 123, channel_id: 7, channel_type: 1, last_pts: 8,
+            command_type: "text".into(), payload: serde_json::json!({"content":"hello"}),
+            client_timestamp: 10, device_id: None,
+        };
+        let (mut message, _, _) =
+            SyncService::message_from_submit(&request, 2, 45, chrono::Utc::now()).unwrap();
+        message.pts = Some(9);
+        let fresh = SubmitOutcome::committed(&message, 123, false, 8, true);
+        assert_eq!(fresh.inserted_kind, Some(ContentMessageType::Text));
+        assert_eq!(fresh.response.current_pts, 8);
+        let duplicate = SubmitOutcome::committed(&message, 123, false, 8, false);
+        assert_eq!(duplicate.response.current_pts, 9);
+        let replay = SubmitOutcome::replay(fresh.response);
+        for result in [duplicate, replay] {
+            assert!(result.inserted_kind.is_none());
+            assert!(matches!(result.response.decision, ServerDecision::Accepted));
+            assert_eq!(result.response.server_msg_id, Some(45));
+            assert_eq!(result.response.pts, Some(9));
+            assert_eq!(result.response.server_timestamp, message.created_at.timestamp_millis());
+            assert_eq!(result.response.local_message_id, 123);
+        }
     }
 
     #[tokio::test]
