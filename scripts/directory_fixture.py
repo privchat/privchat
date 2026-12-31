@@ -699,7 +699,7 @@ def replacement_routes(root, endpoints, leader, previous_term, *, complete):
     return terms.pop() if len(terms) == 1 else False
 
 
-def verify_routed_handoff(lines):
+def verify_routed_handoff(lines, owners):
     """Require the same leader sequence as the independent projection audit."""
     leaders = [int(line.split()[-1]) for line in lines if line.startswith("Raft leader ")]
     evidence = [line for line in lines if line.startswith(("Raft leader ", "directory follower ",
@@ -712,4 +712,9 @@ def verify_routed_handoff(lines):
             or [int(initial[1]), int(final[1])] != leaders or initial[1] == initial[2]
             or int(final[2]) <= int(initial[3])):
         raise ValueError("wrong routed endpoints, sequence or term")
-    return dict(withdrawn=int(initial[2]), terms=[int(initial[3]), int(final[2])])
+    # The topology follows the primary group. Other partitions can elect
+    # in different terms, even when their elected node is the same.
+    terms = [int(initial[3]), int(final[2])]
+    if [(node, groups[0]) for node, groups in owners] != list(zip(leaders, terms)):
+        raise ValueError("Gate topology disagrees with primary projection writer")
+    return dict(withdrawn=int(initial[2]), terms=terms)

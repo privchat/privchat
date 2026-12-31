@@ -384,12 +384,17 @@ class RoutedHandoff(unittest.TestCase):
         from directory_fixture import verify_routed_handoff
         lines = ["Raft leader 1", "directory follower restored 1 2 5", "Raft leader 3",
                  "directory replacement pools 3 6", "remote projection verified ..."]
-        self.assertEqual(verify_routed_handoff(lines), dict(withdrawn=2, terms=[5, 6]))
+        owners = [[1, [5, 9]], [3, [6, 11]]]
+        for wrong in ([[1, [4, 9]], [3, [6, 11]]], [[1, [5, 9]], [3, [7, 11]]],
+                      [[1, [5, 9]], [2, [6, 11]]]):
+            with self.assertRaisesRegex(ValueError, "primary projection writer"):
+                verify_routed_handoff(lines, wrong)
+        self.assertEqual(verify_routed_handoff(lines, owners), dict(withdrawn=2, terms=[5, 6]))
         for bad in (lines[::-1], lines + lines[-1:], lines[1:],
                     lines[:3] + ["directory replacement pools 3 5", lines[-1]],
                     [lines[0], "directory follower restored 1 1 5", *lines[2:]]):
             with self.assertRaises(ValueError):
-                verify_routed_handoff(bad)
+                verify_routed_handoff(bad, owners)
 
     def test_live_follower_slots(self):
         from directory_fixture import replacement_routes

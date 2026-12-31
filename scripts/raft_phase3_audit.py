@@ -168,7 +168,8 @@ def check_preflight(root):
             timings[step.replace("-", "_")] = verify_projection_log(lines, promotion=step != "remote-projection")
             if step == "remote-routed":
                 from directory_fixture import verify_routed_handoff
-                timings["remote_routed"].update(verify_routed_handoff(lines))
+                routed = timings["remote_routed"]
+                routed.update(verify_routed_handoff(lines, routed["owners"]))
         if step == "pool":
             timings["reconnect"] = reconnect(lines)
         if step in ("timeout", "native"):
