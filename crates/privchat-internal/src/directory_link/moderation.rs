@@ -2,6 +2,8 @@
 use super::*;
 use crate::moderation::{Action, Audience, Moderation, Predecessor, Target};
 pub const HEADER: &[u8] = b"PC/logic/moderation/1";
+/// Front-end admission and Logic share a limit per serving Msg.
+pub const FOREGROUND_LIMIT: usize = 16;
 pub const MAX_COMMIT: usize = 1024 * 1024;
 pub const MAX_CHANGE: usize = 64 * 1024;
 // Full-size SDP plus subject, command, device and correlation fields.

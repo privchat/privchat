@@ -294,12 +294,12 @@ class CapacityOutcomes(unittest.TestCase):
     def test_snapshot_failure_diagnostics_sum_voters_and_ignore_unknowns(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root/"raft-1.log").write_text("msg_snapshot_failure refused\nmsg_snapshot_failure token\n")
+            (root/"raft-1.log").write_text("msg_snapshot_failure refused\nmsg_snapshot_failure token\nmsg_foreground_failure deadline\nmsg_foreground_failure secret\n")
             (root/"raft-2.log").write_text("msg_snapshot_failure refused\nmsg_snapshot_failure timeout")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 report_lookup_failures(root)
-            self.assertEqual(out.getvalue(), "burst Msg snapshot failures {'refused': 2}\n")
+            self.assertEqual(out.getvalue(), "burst Msg snapshot failures {'refused': 2}\nburst Msg foreground failures {'deadline': 1}\n")
 
     def test_projection_waits_keep_only_known_stages_and_bounded_groups(self):
         with tempfile.TemporaryDirectory() as directory:

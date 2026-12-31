@@ -233,13 +233,15 @@ def report_lookup_failures(directory, scenario="burst"):
         if stages:
             print(scenario, label, "projection stages", dict(stages), flush=True)
     projection = Counter()
-    counters = {name: Counter() for name in ("snapshot", "heads", "position", "difference", "quorum timeout", "projection timeout")}
+    counters = {name: Counter() for name in ("snapshot", "heads", "position", "foreground", "difference", "quorum timeout", "projection timeout")}
     for path in directory.glob("raft-*.log"):
         data = failure_tail(path)
         projection.update(projection_stages(data))
         for kind, reason in re.findall(
                 rb"(?m)^msg_(snapshot|heads|position)_failure (deadline|timeout|transport|refused)\n", data):
             counters[kind.decode("ascii")][reason.decode("ascii")] += 1
+        for reason in re.findall(rb"(?m)^msg_foreground_failure (deadline|refused)\n", data):
+            counters["foreground"][reason.decode("ascii")] += 1
         stages = re.findall(rb"(?m)^msg_difference_failure (subject|head|heads|embedded|tail|batch)\n", data)
         counters["difference"].update(stage.decode("ascii") for stage in stages)
         for kind, group in re.findall(

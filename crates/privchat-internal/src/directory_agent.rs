@@ -913,7 +913,10 @@ where
     }
 }
 
+mod foreground;
+
 struct ModerationLink {
+    foreground: foreground::Foreground,
     tls: PublicationClient,
     slot: LookupSlots,
     delivery_slot: LookupSlots,
@@ -926,6 +929,7 @@ impl View {
     pub fn enable_moderation(&mut self, settings: &Settings) -> Result<()> {
         let tls = PublicationClient::new(settings)?;
         self.moderation = Some(Arc::new(ModerationLink {
+            foreground: foreground::Foreground::new(),
             slot: LookupSlots::new(tls.seeds.len()),
             heads_slot: LookupSlots::new(tls.seeds.len()),
             position_slot: LookupSlots::new(tls.seeds.len()),
@@ -969,6 +973,23 @@ impl View {
             Query::Delivery(_) => Some(link.delivery.enter(false, deadline).await?),
             Query::Notices(_) => Some(link.delivery.enter(true, deadline).await?),
             _ => None,
+        };
+        // Delivery and notice calls have their own Logic admission budget.
+        // Other requests wait here before encoding or acquiring transport.
+        let _foreground = if delivery.is_none() {
+            Some(link.foreground.enter(deadline).await.inspect_err(|_| {
+                if std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
+                    || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some()
+                {
+                    if tokio::time::Instant::now() >= deadline {
+                        eprintln!("msg_foreground_failure deadline");
+                    } else {
+                        eprintln!("msg_foreground_failure refused");
+                    }
+                }
+            })?)
+        } else {
+            None
         };
         let connection = if delivery.is_some() {
             &link.delivery_slot
@@ -1016,9 +1037,13 @@ impl View {
                     self.locally_ready() && self.projection_grant()? == grant,
                     "Msg lease changed"
                 );
-                let result =
-                    tokio::time::timeout_at(attempt, client.moderation_request(data.clone(), trace, budget))
-                        .await;
+                let remaining = attempt.saturating_duration_since(tokio::time::Instant::now());
+                ensure!(!remaining.is_zero(), "Logic attempt elapsed");
+                let result = tokio::time::timeout_at(
+                    attempt,
+                    client.moderation_request(data.clone(), trace, remaining),
+                )
+                .await;
                 if !matches!(&result, Ok(Ok(_))) {
                     seed.invalidate(&client, || connection.failed(index));
                 }

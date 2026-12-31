@@ -1,7 +1,7 @@
 //! Bound waiting as well as execution. Delivery checks must not occupy all
 //! four planner connections or crowd out channel policy checks on a burst.
 use anyhow::Result;
-use privchat_internal::directory_link::moderation::Query;
+use privchat_internal::directory_link::moderation::{Query, FOREGROUND_LIMIT};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 pub(super) struct Admission {
@@ -17,7 +17,7 @@ impl Admission {
             active: Semaphore::new(8),
             delivery: Semaphore::new(3),
             delivery_budget: Semaphore::new(8),
-            foreground_budget: Semaphore::new(16),
+            foreground_budget: Semaphore::new(FOREGROUND_LIMIT),
         }
     }
 
