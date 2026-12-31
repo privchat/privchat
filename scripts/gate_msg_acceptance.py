@@ -480,6 +480,25 @@ def admin_reader(db, admin, route):
     return get
 
 
+def verify_message_stats(db, admin, sql, *, revoke=False):
+    get = admin_reader(db, admin, "stats/messages")
+    get("", 401, False)
+    if revoke:
+        sql("REVOKE SELECT(created_at) ON privchat_messages FROM admin_reader")
+        try:
+            get("", 500)
+        finally:
+            sql("GRANT SELECT(created_at) ON privchat_messages TO admin_reader")
+    result = get("")
+    expected = sql("""SELECT count(*), count(*) FILTER (WHERE day >= today),
+        count(*) FILTER (WHERE day >= today - 7), count(*) FILTER (WHERE day >= today - 30)
+        FROM (SELECT (to_timestamp(created_at / 1000.0) AT TIME ZONE 'UTC')::date AS day,
+                     (now() AT TIME ZONE 'UTC')::date AS today FROM privchat_messages) m""")
+    if result != dict(zip(("total", "today", "this_week", "this_month"), map(int, expected.split("|")))):
+        raise ValueError("admin message counts diverged from committed history")
+    print("PASS message counts match PostgreSQL UTC calendar windows", flush=True)
+
+
 def verify_admin_join(db, admin, sql, *, remote_commit=False, remote_plan=False, pg_log=None):
     groups = admin_reader(db, admin, "groups")
     owner, peer, joined = map(int, sql("""SELECT user_id FROM privchat_users

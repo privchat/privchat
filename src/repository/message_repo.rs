@@ -671,61 +671,6 @@ impl PgMessageRepository {
             })
         }))
     }
-
-    /// 获取消息统计（管理 API）
-    pub async fn get_message_stats_admin(&self) -> Result<serde_json::Value, DatabaseError> {
-        let now = chrono::Utc::now();
-        let today_start = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
-        let today_start_ts: i64 =
-            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(today_start, chrono::Utc)
-                .timestamp_millis();
-
-        let week_start = today_start - chrono::Duration::days(7);
-        let week_start_ts: i64 =
-            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(week_start, chrono::Utc)
-                .timestamp_millis();
-
-        let month_start = today_start - chrono::Duration::days(30);
-        let month_start_ts: i64 =
-            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(month_start, chrono::Utc)
-                .timestamp_millis();
-
-        let total_result = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM privchat_messages")
-            .fetch_one(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("统计总消息数失败: {}", e)))?;
-
-        let today_result = sqlx::query_as::<_, (i64,)>(
-            "SELECT COUNT(*) FROM privchat_messages WHERE created_at >= $1",
-        )
-        .bind(today_start_ts)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("统计今日消息数失败: {}", e)))?;
-
-        let week_result = sqlx::query_as::<_, (i64,)>(
-            "SELECT COUNT(*) FROM privchat_messages WHERE created_at >= $1",
-        )
-        .bind(week_start_ts)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("统计本周消息数失败: {}", e)))?;
-
-        let month_result = sqlx::query_as::<_, (i64,)>(
-            "SELECT COUNT(*) FROM privchat_messages WHERE created_at >= $1",
-        )
-        .bind(month_start_ts)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("统计本月消息数失败: {}", e)))?;
-
-        Ok(serde_json::json!({
-            "total": total_result.0 as u64,
-            "today": today_result.0 as u64,
-            "this_week": week_result.0 as u64,
-            "this_month": month_result.0 as u64,
-        }))
-    }
 }
 
 impl MessageRepository for PgMessageRepository {

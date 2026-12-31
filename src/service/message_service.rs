@@ -806,13 +806,6 @@ impl MessageService {
         .await
         .map_err(|e| ServerError::Database(format!("搜索消息失败: {}", e)))
     }
-
-    pub async fn admin_stats(&self) -> Result<Value, ServerError> {
-        self.message_repository
-            .get_message_stats_admin()
-            .await
-            .map_err(|e| ServerError::Database(format!("获取消息统计失败: {}", e)))
-    }
 }
 
 #[cfg(test)]

@@ -421,7 +421,7 @@ with ExitStack() as stack:
         if local != "t":
             raise RuntimeError("capacity audit did not reach the fixture over its Unix socket")
         print("capacity PostgreSQL audit via Unix socket", flush=True)
-    if args.raft or single_directory or args.expire_soak:
+    if args.raft or single_directory or args.expire_soak or args.mode == "monolith":
         def sql(statement, *, timeout=10):
             url=audit_url if args.capacity else db["DATABASE_URL"]
             return subprocess.check_output(["psql",url,"-XAt","-v","ON_ERROR_STOP=1","-c",statement],
@@ -699,6 +699,7 @@ with ExitStack() as stack:
                 discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"
                 sql("""CREATE ROLE admin_reader LOGIN;
                        ALTER ROLE admin_reader SET log_statement='all';
+                       GRANT SELECT(created_at) ON privchat_messages TO admin_reader;
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status)
                          ON privchat_users TO admin_reader;
                        GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id)
@@ -1237,8 +1238,9 @@ with ExitStack() as stack:
         if args.remote_projection:
             projection_audit.verify(args.acceptance)
             if args.acceptance == "crash":
-                from gate_msg_acceptance import verify_admin_join
+                from gate_msg_acceptance import verify_admin_join, verify_message_stats
                 verify_admin_join(db, admin, sql, remote_plan=True)
+                verify_message_stats(db, admin, sql)
                 verify_voters()
         if args.acceptance=="migrate":
             from gate_msg_acceptance import until
@@ -1467,8 +1469,9 @@ with ExitStack() as stack:
         voters[old].kill()
         voters[old].wait(timeout=10)
     def verify_join_record():
-        from gate_msg_acceptance import verify_admin_join
+        from gate_msg_acceptance import verify_admin_join, verify_message_stats
         join_query = verify_admin_join(db, admin, sql)
+        verify_message_stats(db, admin, sql)
         verify_voters()
         for voter in voters:
             joins = [data for file in (tmp/f"node-{voter}").rglob("raft.wal")
@@ -2530,8 +2533,9 @@ with ExitStack() as stack:
         print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
-        from gate_msg_acceptance import verify_admin_join
+        from gate_msg_acceptance import verify_admin_join, verify_message_stats
         verify_admin_join(db, admin, sql, remote_commit=True, pg_log=pg_log)
+        verify_message_stats(db, admin, sql, revoke=True)
         # Compare both heads in one snapshot after real SDK traffic, including
         # the login retry. A duplicate callback must not inflate message_count.
         heads = sql("""WITH latest AS (
@@ -2549,4 +2553,7 @@ with ExitStack() as stack:
             raise RuntimeError(f"standalone channel heads checked={checked} mismatches={mismatches}")
         print("PASS standalone committed heads and message counts", checked, flush=True)
         print("PASS standalone discovery and two File publications", flush=True)
+    if args.mode == "monolith" and not args.capacity:
+        from gate_msg_acceptance import verify_message_stats
+        verify_message_stats(db, admin, sql)
     print(args.mode,args.transport,args.proxy,args.phases,"passed")

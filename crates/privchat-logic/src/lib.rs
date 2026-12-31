@@ -32,6 +32,7 @@ pub mod route_projection;
 pub mod single_instance_guard;
 pub mod startup;
 pub mod projected_receipt;
+pub mod message_stats;
 pub mod timeline;
 
 #[cfg(feature = "directory-link")]

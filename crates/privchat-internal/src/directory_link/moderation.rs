@@ -60,6 +60,7 @@ pub enum Query<'a> {
     Membership(i64, i64, &'a [u8]),
     LoginHistory(&'a [u8]),
     LoginClaim,
+    MessageStats,
     SystemSender(&'a [u8]),
     RelationshipRead(&'a [u8], bool),
     PairPolicy(i64, i64, bool, Option<i64>),
@@ -184,6 +185,7 @@ impl<'a> Query<'a> {
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
             }
+            Self::MessageStats => { b.put_u8(70); }
             Self::GroupJoin(ids, plan) => {
                 b.put_u8(if plan { 69 } else { 68 });
                 for id in ids {
@@ -464,6 +466,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if kind == 70 {
+            ensure!(r.0.is_empty(), "unexpected message stats parameters");
+            return Ok((token, Self::MessageStats));
         }
         if matches!(kind, 68 | 69) {
             let ids = [r.number()?, r.number()?, r.number()?];
@@ -1112,6 +1118,9 @@ impl Remote<'_> {
             "direct plan unavailable"
         );
         Ok(reply)
+    }
+    pub async fn message_stats(&self) -> Result<Bytes> {
+        self.view.moderation_call(Query::MessageStats, self.trace).await
     }
     pub async fn system_sender(&self, request: &[u8]) -> Result<Bytes> {
         self.view.moderation_call(Query::SystemSender(request), self.trace).await
@@ -2054,6 +2063,18 @@ fn device_session_binds_owner_device_and_presence() -> Result<()> {
         data.push(0);
         assert!(decode_device_session(&data, 7, device).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn message_stats_frame() -> Result<()> {
+    let token = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    let data = Query::MessageStats.encode(token)?;
+    assert_eq!(data.last(), Some(&70));
+    assert!(matches!(Query::decode(&data)?, (_, Query::MessageStats)));
+    let mut invalid = data.to_vec();
+    invalid.push(0);
+    assert!(Query::decode(&invalid).is_err());
     Ok(())
 }
 

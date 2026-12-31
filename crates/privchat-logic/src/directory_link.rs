@@ -762,6 +762,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
                 crate::channel::GroupIntent::serve(pool, data).await?
             }
+            Query::MessageStats => {
+                let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
+                crate::message_stats::read(pool).await?.encode()
+            }
             Query::SystemSender(data) => {
                 let pool = self.admin_reads.as_ref().or(self.planner.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;

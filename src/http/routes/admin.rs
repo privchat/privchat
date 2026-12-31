@@ -1618,7 +1618,7 @@ async fn get_stats(State(state): State<AdminServerState>, headers: HeaderMap) ->
     let group_total = group_stats["total"].as_u64().unwrap_or(0) as usize;
 
     // 消息数
-    let message_stats = state.message_service.admin_stats().await?;
+    let message_stats = message_counts(&state).await?;
     let message_total = message_stats["total"].as_u64().unwrap_or(0) as usize;
 
     // 设备数
@@ -1689,7 +1689,7 @@ async fn get_message_stats(
 ) -> ApiResult<Value> {
     verify_service_key(&headers, &state).await?;
 
-    let stats = state.message_service.admin_stats().await?;
+    let stats = message_counts(&state).await?;
 
     Ok(ApiEnvelope::ok(stats))
 }
@@ -3080,6 +3080,22 @@ async fn search_messages(
         page,
         page_size,
     }))
+}
+
+async fn message_counts(state: &AdminServerState) -> Result<Value> {
+    use privchat_logic::message_stats;
+    crate::regional::barrier().await.map_err(crate::regional::failure)?;
+    let counts = if let Some(view) = admin_read_view(state) {
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        remote.message_stats().await.and_then(|data| message_stats::Counts::decode(&data))
+    } else {
+        message_stats::read(state.channel_service.pool()).await
+    };
+    counts.map(message_stats::Counts::json)
+        .map_err(|_| ServerError::Database("获取消息统计失败".into()))
 }
 
 fn admin_read_view(state: &AdminServerState) -> Option<&privchat_internal::directory_agent::View> {
