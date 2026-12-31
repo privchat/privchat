@@ -170,7 +170,7 @@ pub(crate) fn visit_page(
     mut records: &[(u64, Pinned)],
     limit: usize,
     mut visit: impl FnMut(Entry) -> Result<()>,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     ensure!(limit <= FRAME_LIMIT && records.len() <= 32, "invalid WAL page limits");
     let mut spare = limit;
     for (_, record) in records {
@@ -208,7 +208,7 @@ pub(crate) fn visit_page(
         }
         records = &records[count..];
     }
-    Ok(reads)
+    Ok((reads, spare))
 }
 
 pub struct Index {
@@ -866,12 +866,13 @@ mod page_tests {
             (payload + gap * 31, 1),
         ] {
             let mut indexes = Vec::new();
-            let reads = visit_page(&rows, budget, |entry| {
+            let (reads, spare) = visit_page(&rows, budget, |entry| {
                 assert_eq!(entry.data, vec![entry.index as u8; 256]);
                 indexes.push(entry.index);
                 Ok(())
             })?;
             assert_eq!(reads, expected);
+            assert_eq!(spare, budget - payload - (32 - reads) * gap);
             assert_eq!(indexes, (1..=32).collect::<Vec<_>>());
         }
         assert!(visit_page(&rows, payload - 1, |_| panic!("over budget")).is_err());
@@ -882,9 +883,9 @@ mod page_tests {
     fn separate_descriptors_and_skipped_frames_break_runs() -> Result<()> {
         let mut rows = page()?;
         rows.remove(12);
-        assert_eq!(visit_page(&rows, FRAME_LIMIT, |_| Ok(()))?, 2);
+        assert_eq!(visit_page(&rows, FRAME_LIMIT, |_| Ok(()))?.0, 2);
         rows[6] = page()?.remove(6);
-        assert_eq!(visit_page(&rows, FRAME_LIMIT, |_| Ok(()))?, 4);
+        assert_eq!(visit_page(&rows, FRAME_LIMIT, |_| Ok(()))?.0, 4);
         Ok(())
     }
 

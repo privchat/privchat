@@ -3,6 +3,8 @@ use super::{log_context as shard, validate_snapshot, wal, CHECKPOINT};
 
 #[path = "journal.rs"]
 pub mod journal;
+#[path = "suffix.rs"]
+pub mod suffix;
 
 /// The business decoder validates the whole image before reporting its effects.
 /// Only ordinary sends and delivery receipts may leave the policy floor unchanged.

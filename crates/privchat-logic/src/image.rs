@@ -155,7 +155,7 @@ impl Image {
             return group.validate();
         }
         if let Self::Delivered(receipt) = self {
-            return validate_delivery(receipt);
+            return receipt.validate();
         }
         if let Self::ReadCursor(change) = self {
             return change.validate();
@@ -236,24 +236,6 @@ impl Image {
 
 async fn persist_event(event: &Event, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     crate::timeline::persist(event, tx, SYSTEM_MESSAGE_TYPE).await
-}
-
-fn validate_delivery(r: &Receipt) -> Result<()> {
-    ensure!(
-        [
-            r.channel_id,
-            r.server_message_id,
-            r.sender_id,
-            r.recipient_user_id,
-            r.delivered_at
-        ]
-        .into_iter()
-        .all(|id| (1..=i64::MAX as u64).contains(&id))
-            && r.sender_id != r.recipient_user_id,
-        "invalid delivery receipt"
-    );
-    // Session IDs are opaque u64 bit patterns, stored as signed bigint.
-    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]

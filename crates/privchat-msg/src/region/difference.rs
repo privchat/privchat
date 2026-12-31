@@ -2,7 +2,7 @@
 //! under the index lock, then release the lock before payload I/O.
 use super::*;
 
-use serde_json::Value;
+
 pub(super) use privchat_msg::hot_pages::HotPages;
 use privchat_msg::hot_pages::PageKey;
 
@@ -248,20 +248,8 @@ impl Client {
 // locks the second check also covers the actual channel. A remote group
 // can still contain the same sender's claim on a different channel. Check
 // every lagging group, never just the currently routed channel owner.
-const MAX_WRITE_CHECK: u64 = 64;
-const WRITE_CHECK_BYTES: usize = 1 << 20;
-// A moving applied tip invalidates a speculative suffix read. Never
-// retry an application error or reuse receipts from a discarded read.
-#[derive(Debug)]
-struct MovingTip;
-
-impl std::fmt::Display for MovingTip {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("write prefix changed")
-    }
-}
-
-impl std::error::Error for MovingTip {}
+use storage::journal::{check_read_prefix, pending_range};
+use storage::suffix::{check_writes, journal, MovingTip, MAX_WRITE_CHECK, WRITE_CHECK_BYTES};
 
 impl Client {
     pub(super) async fn wait_message(
@@ -321,26 +309,15 @@ impl Client {
                     let paths = self.paths.clone();
                     let pages = self.hot_pages.clone();
                     let check = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let mut prefix = None;
-                        let mut receipts = Vec::new();
                         let _permit = permit;
-                        let mut bytes = WRITE_CHECK_BYTES;
+                        let mut guards = Vec::with_capacity(ranges.len());
+                        let mut groups = Vec::with_capacity(ranges.len());
                         for (g, from, end) in ranges {
-                            let _reader = pages.get(g).context("missing group")?.reserve()?;
-                            let observed = independent_suffix(
-                                paths.get(g).context("missing journal")?,
-                                from,
-                                end,
-                                (channel, g == owner, epoch),
-                                sender,
-                                &mut bytes,
-                                &mut receipts,
-                            )?;
-                            if observed.is_some() {
-                                prefix = observed;
-                            }
+                            guards.push(pages.get(g).context("missing group")?.reserve()?);
+                            let path = paths.get(g).context("missing journal")?;
+                            groups.push((path.as_path(), from, end, g == owner));
                         }
-                        Ok((receipts, prefix))
+                        check_writes(&groups, channel, epoch, sender, WRITE_CHECK_BYTES)
                     });
                     let checked = timeout(Duration::from_millis(250), check).await;
                     if let Ok(Ok(Err(e))) = &checked {
@@ -382,162 +359,6 @@ impl Client {
     }
 }
 
-fn independent_suffix(
-    path: &std::path::Path,
-    from: u64,
-    end: u64,
-    (channel, owner, epoch): (u64, bool, i64),
-    sender: u64,
-    bytes: &mut usize,
-    receipts: &mut Vec<authority::PendingReceipt>,
-) -> Result<Option<(i64, i64)>> {
-    let handle = disk::view(path)?;
-    let tx = handle.read().unwrap();
-    // A write checks the full suffix for conflicting claims, including
-    // those from other channels. It must not accept a moving applied tip.
-    ensure!(covered_position(&tx, from)? == end, MovingTip);
-    ensure!(
-        end > from && end - from <= MAX_WRITE_CHECK,
-        "invalid write check range"
-    );
-    let mut records = Vec::with_capacity((end - from) as usize);
-    for index in from + 1..=end {
-        let record = tx.log.pin(index)?;
-        *bytes = bytes
-            .checked_sub(record.len())
-            .context("write check exceeds byte budget")?;
-        records.push((index, record));
-    }
-    drop(tx);
-    let mut seen = from;
-    let mut prefix: Option<(i64, i64)> = None;
-    for (index, record) in records {
-        let term = record.term();
-        let raw = record.read()?;
-        let entry = Entry::decode(raw.as_slice())?;
-        seen += 1;
-        ensure!(
-            entry.index == seen
-                && index == seen
-                && entry.term == term
-                && entry.get_entry_type() == EntryType::EntryNormal,
-            "invalid write suffix"
-        );
-        if entry.data.is_empty() {
-            ensure!(
-                entry.context.is_empty() || entry.context.starts_with(super::CHECKPOINT),
-                "unknown empty command"
-            );
-            continue;
-        }
-        let image: regional::Image = serde_json::from_slice(&entry.data)?;
-        if matches!(image, regional::Image::Delivered(_)) {
-            image.validate()?;
-            continue;
-        }
-        let (other, author) = routes::message_scope(&image).context("global write dependency")?;
-        if other == channel {
-            let (_, ctx) = shard::Ticket::unpack(&entry.context)?;
-            ensure!(
-                owner && routes::epoch(ctx)? == epoch,
-                "wrong owner or epoch for write suffix"
-            );
-            let (_, pts) = image.position().context("missing write position")?;
-            ensure!(pts > 0, "invalid channel PTS");
-            match &mut prefix {
-                Some((_, last)) => {
-                    ensure!(
-                        last.checked_add(1) == Some(pts),
-                        "non-contiguous channel suffix"
-                    );
-                    *last = pts;
-                }
-                None => prefix = Some((pts, pts)),
-            }
-        }
-        if author == sender {
-            let regional::Image::V1(event) = image else {
-                bail!("missing message")
-            };
-            let r = event.registry.context("missing registry")?;
-            let m = event.message.context("missing message")?;
-            ensure!(
-                r["decision"] == "accepted"
-                    && r["channel_type"] == event.commit["channel_type"]
-                    && r["local_message_id"] == m["local_message_id"]
-                    && event.commit["server_timestamp"] == m["created_at"],
-                "inconsistent pending receipt"
-            );
-            let receipt = authority::PendingReceipt {
-                sender,
-                channel: other,
-                device: r["device_id"]
-                    .as_str()
-                    .context("missing device")?
-                    .to_owned(),
-                local: r["local_message_id"].as_i64().context("missing local ID")? as u64,
-                id: r["server_msg_id"].as_i64().context("missing server ID")? as u64,
-                pts: r["pts"].as_u64().context("missing PTS")?,
-                kind: r["channel_type"]
-                    .as_u64()
-                    .context("missing channel type")?
-                    .try_into()?,
-                timestamp: event.commit["server_timestamp"]
-                    .as_i64()
-                    .context("missing timestamp")?,
-            };
-            ensure!(
-                receipt.id != 0
-                    && receipt.pts > 0
-                    && !receipts
-                        .iter()
-                        .any(|v| v.device == receipt.device && v.local == receipt.local),
-                "invalid or duplicate pending claim"
-            );
-            receipts.push(receipt);
-        }
-    }
-    ensure!(seen == end, "missing write suffix");
-    let tx = handle.read().unwrap();
-    ensure!(covered_position(&tx, from)? == end, MovingTip);
-    if channel != 0 && owner {
-        let indexed = pending_range(&tx, channel, epoch, from, end)?;
-        ensure!(
-            indexed == prefix.map(|(a, b)| (a as u64, b as u64)),
-            "write prefix index disagreement"
-        );
-    }
-    Ok(prefix)
-}
-
-use storage::journal::{check_read_prefix, covered_position, pending_range};
-
-fn journal(
-    path: PathBuf,
-    channel: u64,
-    epoch: i64,
-    from: u64,
-    end: u64,
-    after: u64,
-) -> Result<Option<(u64, Vec<Value>)>> {
-    storage::journal::page(&path, channel, epoch, from, end, after, |pts, data| {
-        let image: regional::Image = serde_json::from_slice(data)?;
-        image.validate()?;
-        ensure!(
-            image.position() == Some((channel.try_into()?, pts.try_into()?)),
-            "timeline index mismatch"
-        );
-        let regional::Image::V1(event) = image else {
-            bail!("unknown event")
-        };
-        ensure!(
-            event.message.is_some() && event.revoke.is_none() && event.rename.is_none(),
-            "non-message change pending"
-        );
-        Ok(event.commit)
-    })
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -561,22 +382,86 @@ pub(super) mod tests {
             ..Default::default()
         }
     }
-    fn registered_second_entry() -> Result<Entry> {
-        let mut e = entry(2, 2);
-        let mut image: regional::Image = serde_json::from_slice(&e.data)?;
-        let regional::Image::V1(event) = &mut image else {
+    fn registered(index: u64, claim: u64) -> Result<Entry> {
+        let mut row = entry(index, index as i64);
+        let regional::Image::V1(mut event) = serde_json::from_slice(&row.data)? else {
             unreachable!()
         };
-        event.commit["local_message_id"] = json!(9);
+        event.commit["local_message_id"] = json!(claim);
         event.commit["server_timestamp"] = json!(1234);
         event.commit["channel_type"] = json!(1);
         event.message.as_mut().unwrap()["created_at"] = json!(1234);
-        event.message.as_mut().unwrap()["local_message_id"] = json!(9);
-        event.registry = Some(
-            json!({"sender_id":1,"channel_id":7,"device_id":"test","channel_type":1,"decision":"accepted","server_msg_id":2,"pts":2,"local_message_id":9}),
-        );
-        e.data = serde_json::to_vec(&image)?;
-        Ok(e)
+        event.message.as_mut().unwrap()["local_message_id"] = json!(claim);
+        event.registry = Some(json!({
+            "sender_id":1, "channel_id":7, "device_id":"test", "channel_type":1,
+            "decision":"accepted", "server_msg_id":index, "pts":index, "local_message_id":claim
+        }));
+        row.data = serde_json::to_vec(&regional::Image::V1(event))?;
+        Ok(row)
+    }
+
+    fn registered_second_entry() -> Result<Entry> {
+        registered(2, 9)
+    }
+
+    fn append_rows(disk: &mut Disk, rows: &[Entry]) -> Result<()> {
+        disk.save(
+            rows,
+            Some(HardState {
+                term: 1,
+                commit: rows.last().unwrap().index,
+                ..Default::default()
+            }),
+            rows,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn write_window_reserves_all_groups_before_io_and_rechecks_earlier_tips() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        // Every Raft group exclusively owns its entire WAL directory.
+        let other = tempfile::tempdir()?;
+        let a = temp.path().join("raft.wal");
+        let b = other.path().join("raft.wal");
+        let mut first = Disk::open(&a, "a/1", vec![1, 2, 3])?;
+        let mut second = Disk::open(&b, "b/1", vec![1, 2, 3])?;
+        let rows = [registered(1, 1)?, registered(2, 2)?];
+        append_rows(&mut first, &rows)?;
+        append_rows(&mut second, &rows)?;
+        let groups = [(a.as_path(), 0, 2, false), (b.as_path(), 0, 2, false)];
+        let bytes = rows.iter().map(|e| e.encoded_len()).sum::<usize>() * 2;
+        wal::BEFORE_PINNED_READ.with(|hook| hook.set(Some(Box::new(|| panic!("over budget")))));
+        assert!(check_writes(&groups, 0, 0, 2, bytes - 1).is_err());
+        assert!(wal::BEFORE_PINNED_READ.with(|hook| hook.take()).is_some());
+        check_writes(&groups, 0, 0, 2, bytes)?;
+        let error = check_writes(&groups, 0, 0, 1, bytes).err().expect("duplicate claim");
+        assert!(error.to_string().contains("duplicate pending claim"), "{error}");
+        let next = registered(3, 3)?;
+        wal::BEFORE_PINNED_READ.with(|hook| hook.set(Some(Box::new(move || {
+            wal::BEFORE_PINNED_READ.with(|next_hook| next_hook.set(Some(Box::new(move || {
+                append_rows(&mut first, &[next]).unwrap();
+            }))));
+        }))));
+        let moved = check_writes(&groups, 0, 0, 2, WRITE_CHECK_BYTES).err().expect("old tip");
+        assert!(moved.is::<MovingTip>(), "{moved}");
+        Ok(())
+    }
+
+    #[test]
+    fn write_window_keeps_pts_and_receipts_across_both_pages() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("window.wal");
+        let mut disk = Disk::open(&path, "window/1", vec![1, 2, 3])?;
+        let rows = (1..=64).map(|i| registered(i, i)).collect::<Result<Vec<_>>>()?;
+        append_rows(&mut disk, &rows)?;
+        let full = (path.as_path(), 0, 64, true);
+        let (receipts, prefix) = check_writes(&[full], 7, 0, 1, WRITE_CHECK_BYTES)?;
+        assert_eq!(prefix, Some((1, 64)));
+        assert_eq!(receipts.iter().map(|r| r.pts).collect::<Vec<_>>(), (1..=64).collect::<Vec<_>>());
+        let extra = (path.as_path(), 63, 64, false);
+        assert!(check_writes(&[full, extra], 0, 0, 2, WRITE_CHECK_BYTES).is_err());
+        Ok(())
     }
 
     #[tokio::test]
@@ -597,28 +482,12 @@ pub(super) mod tests {
             &BTreeMap::new(),
         )?;
         let check = |ch, user, n| {
-            independent_suffix(
-                &path,
-                1,
-                2,
-                (ch, true, 0),
-                user,
-                &mut { n },
-                &mut Vec::new(),
-            )
+            check_writes(&[(&path, 1, 2, true)], ch, 0, user, n).map(|(_, prefix)| prefix)
         };
         check(8, 2, WRITE_CHECK_BYTES)?;
         assert_eq!(check(7, 2, WRITE_CHECK_BYTES)?, Some((2, 2)));
         for target in [(7, false, 0), (7, true, 1)] {
-            assert!(independent_suffix(
-                &path,
-                1,
-                2,
-                target,
-                1,
-                &mut { WRITE_CHECK_BYTES },
-                &mut Vec::new()
-            )
+            assert!(check_writes(&[(&path, 1, 2, target.1)], target.0, target.2, 1, WRITE_CHECK_BYTES)
             .is_err());
         }
         assert_eq!(check(8, 1, WRITE_CHECK_BYTES)?, None);
@@ -1112,16 +981,8 @@ pub(super) mod tests {
         assert_eq!(rows[1]["pts"], 2);
         assert!(journal(path.clone(), 7, 0, 0, 2, 0).is_err());
         before_read(entry(4, 3));
-        let error = independent_suffix(
-            &path,
-            1,
-            3,
-            (7, true, 0),
-            2,
-            &mut { WRITE_CHECK_BYTES },
-            &mut vec![],
-        )
-        .unwrap_err();
+        let error = check_writes(&[(&path, 1, 3, true)], 7, 0, 2, WRITE_CHECK_BYTES)
+        .err().expect("moving tip must reject write");
         assert!(error.is::<MovingTip>());
         assert!(
             error.to_string().contains("write prefix changed"),
@@ -1205,15 +1066,7 @@ pub(super) mod tests {
         let (target, page) = journal(path.clone(), 7, 0, 1, 2, 1)?.unwrap();
         assert_eq!((target, page.len()), (2, 1));
         assert_eq!(page[0]["pts"], 2);
-        assert!(independent_suffix(
-            &path,
-            1,
-            2,
-            (7, true, 0),
-            2,
-            &mut { WRITE_CHECK_BYTES },
-            &mut vec![]
-        )
+        assert!(check_writes(&[(&path, 1, 2, true)], 7, 0, 2, WRITE_CHECK_BYTES)
         .is_err());
 
         let (calls, mut queue) = mpsc::channel(4);

@@ -216,3 +216,47 @@ pub enum WireReceipt {
     Registry(ProjectedReceipt),
     Legacy(LegacyReceipt),
 }
+
+impl MessageDeliveryReceiptRecord {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            [
+                self.channel_id,
+                self.server_message_id,
+                self.sender_id,
+                self.recipient_user_id,
+                self.delivered_at
+            ]
+            .into_iter()
+            .all(|id| (1..=i64::MAX as u64).contains(&id))
+                && self.sender_id != self.recipient_user_id,
+            "invalid delivery receipt"
+        );
+        // Session IDs are opaque u64 bit patterns, stored as signed bigint.
+        Ok(())
+    }
+}
+
+impl Event {
+    /// Only registry-backed, ordinary messages can bypass projection lag.
+    pub fn message_scope(&self) -> Option<(u64, u64)> {
+        if self.message.is_none()
+            || !self.files.is_empty()
+            || self.revoke.is_some()
+            || self.rename.is_some()
+            || self.dedup.is_some()
+        {
+            return None;
+        }
+        let r = self.registry.as_ref()?;
+        let channel = self.commit["channel_id"].as_u64()?;
+        let sender = self.commit["sender_id"].as_u64()?;
+        (channel > 0
+            && sender > 0
+            && r["channel_id"] == channel
+            && r["sender_id"] == sender
+            && r["local_message_id"].as_i64()? != 0
+            && self.validate().is_ok())
+        .then_some((channel, sender))
+    }
+}

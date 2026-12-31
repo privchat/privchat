@@ -34,24 +34,7 @@ pub(super) fn message_scope(image: &regional::Image) -> Option<(u64, u64)> {
     let regional::Image::V1(e) = image else {
         return None;
     };
-    if e.message.is_none()
-        || !e.files.is_empty()
-        || e.revoke.is_some()
-        || e.rename.is_some()
-        || e.dedup.is_some()
-    {
-        return None;
-    }
-    let r = e.registry.as_ref()?;
-    let channel = e.commit["channel_id"].as_u64()?;
-    let sender = e.commit["sender_id"].as_u64()?;
-    (channel > 0
-        && sender > 0
-        && r["channel_id"] == channel
-        && r["sender_id"] == sender
-        && r["local_message_id"].as_i64()? != 0
-        && image.validate().is_ok())
-    .then_some((channel, sender))
+    e.message_scope()
 }
 
 impl Client {

@@ -4424,3 +4424,27 @@ the append failed after a partial write. Reopen recovered index 1 and a
 later append resumed at index 2. The release wire microbenchmark was skipped.
 Server normal and build dependency trees for this checkout and the earlier
 frozen build contained no SQLite driver. The SDK build uses rusqlite.
+
+### Message write checks across lagging groups
+
+The standalone Msg library now decodes the V1 and Delivered subset of
+the existing WAL for catch-up and speculative write checks. Unsupported
+business records still require projection. Logic and Msg share the Event
+scope and delivery validation rules. The compatibility runtime retains
+the quorum read, route guard, admission and fallback to projected state.
+
+A write check reserves reader permits without waiting and pins all lagging
+ranges before the first file read. The total window is 64 entries and
+one MiB across groups, with at most 32 entries per page. Only unused bytes
+pay for adjacent frame gaps. After reading every group, the checker
+revalidates each tip and the owning timeline index before returning claims.
+This is not an atomic snapshot across groups. Existing commit guards remain
+necessary.
+
+Separate temporary WAL directories exercised duplicate sender claims,
+insufficient aggregate bytes before I/O and a first-group append during
+the second group's read. A 64-entry test verified both pages and their
+receipts. Local runs passed 55 standalone library cases, 50 binary cases
+and 8 additional receipt and batch cases. The release wire benchmark,
+disk-full and two PostgreSQL-specific cases were excluded from this run.
+No end-to-end throughput gain is asserted.
