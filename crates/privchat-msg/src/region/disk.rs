@@ -5,6 +5,7 @@ use anyhow::Result;
 pub(super) use storage::view;
 
 pub(super) struct BusinessImage;
+#[cfg(test)]
 pub(super) type Disk = storage::Disk<BusinessImage>;
 
 impl storage::Inspect for BusinessImage {

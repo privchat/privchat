@@ -1,7 +1,6 @@
 //! The source group's final entry fences the old route in the same transaction
 //! as its PG cursor. Until that transaction completes the partition stays frozen.
 use super::*;
-use privchat_internal::ports::RouteDirectory;
 use privchat_internal::ports::RouteWrite;
 pub(super) use privchat_msg::log_context::MOVE;
 #[cfg(test)]
@@ -96,17 +95,6 @@ impl Client {
         self.proposals().route_partition(p, bytes, delivery, keys).await
     }
 
-    pub(super) async fn load(&self, pool: &impl RouteDirectory) -> Result<()> {
-        if self.persisted.len() == 1 {
-            return Ok(());
-        }
-        let rows = privchat_msg::routing::load(pool, self.persisted.len()).await?;
-        ensure!(rows.len() == self.routes.len(), "incomplete directory");
-        for (route, owner) in self.routes.iter().zip(rows) {
-            *route.write().await = Some(owner);
-        }
-        Ok(())
-    }
     pub(super) async fn monitor(&self, path: PathBuf) -> Result<()> {
         if self.persisted.len() == 1 {
             return std::future::pending().await;

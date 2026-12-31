@@ -8,7 +8,7 @@ use privchat_msg as kernel;
 mod runtime;
 #[cfg(not(test))]
 use privchat_msg::runtime;
-use runtime::drive_groups;
+use runtime::{coordinator, drive_groups};
 type Node = runtime::Node<disk::BusinessImage>;
 #[cfg(test)]
 use runtime::{archive, fixture_partition, EagerTail};
@@ -51,6 +51,7 @@ mod routes;
 use anyhow::{bail, ensure, Context, Result};
 #[cfg(test)]
 use bytes::Bytes;
+#[cfg(test)]
 use disk::Disk;
 use privchat::{
     config::ServerConfig,
@@ -60,7 +61,9 @@ use privchat::{
 use privchat_internal::authority::{self, Authority};
 #[cfg(test)]
 use prost::Message as _;
-use raft::{prelude::*, StateRole, Storage};
+use raft::{prelude::*, StateRole};
+#[cfg(test)]
+use raft::Storage;
 #[cfg(test)]
 use raft::RawNode;
 #[cfg(test)]
@@ -309,33 +312,14 @@ pub async fn run(
     let mut nodes = Vec::new();
     let mut positions = Vec::new();
     let mut cursors = Vec::new();
-    let mut disks = Vec::new();
     ensure!(
         std::env::var_os("PRIVCHAT_RAFT_GROUP_COMMIT").is_none(),
         "remove obsolete SQLite journal override"
     );
-    let new_voter = c.new_voter(std::env::var("PRIVCHAT_RAFT_BOOTSTRAP").as_deref() == Ok("1"))?;
-    for group in 0..c.groups {
-        let config = Config { group, ..c.clone() };
-        let path = config.path();
-        let disk = Disk::open_bounded(
-            &path,
-            &format!("{}/{}", config.identity(), config.node_id),
-            config.bootstrap(),
-            config.pressure.index_slots(config.groups),
-            new_voter,
-        )?;
-        ensure!(
-            disk.members
-                .voters
-                .iter()
-                .chain(&disk.members.learners)
-                .chain(&disk.members.voters_outgoing)
-                .all(|id| c.peers.iter().any(|p| p.id == *id)),
-            "missing active member route"
-        );
-        disks.push((config, disk));
-    }
+    let disks = coordinator::open::<disk::BusinessImage>(
+        &c,
+        std::env::var("PRIVCHAT_RAFT_BOOTSTRAP").as_deref() == Ok("1"),
+    )?;
     let send_budget = net::Limits::new(c.groups, Some(c.peers.iter().map(|p| p.id)));
     let receive_budget = net::Limits::new(c.groups, None::<std::iter::Empty<u64>>);
     #[cfg(test)]
@@ -400,7 +384,7 @@ pub async fn run(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut count = 0u64;
-    let mut serving: Option<Vec<u64>> = None;
+    let mut serving = None;
     let mut batches = Batches::new();
 
     loop {
@@ -408,74 +392,24 @@ pub async fn run(
         let owner = (nodes[0].raw.raft.term, nodes[0].raw.raft.leader_id);
         client.leaders.update(nodes.iter().map(|n| (n.raw.raft.term, n.raw.raft.leader_id)));
         ingress.update(owner);
-        let primary = nodes[0].raw.raft.state == StateRole::Leader;
+        let decision = coordinator::advance(&mut nodes, serving, &cursors)?;
+        if let coordinator::Decision::Retire = decision {
+            retire()
+        }
         if let Some(view) = routed_directory {
-            let raft = &nodes[0].raw.raft;
-            let voters = &nodes[0].raw.store().members.voters;
-            let eligible = raft.state == StateRole::Follower && owner.0 != 0
-                && owner.1 != 0 && owner.1 != c.node_id
-                && voters.contains(&c.node_id) && voters.contains(&owner.1);
+            let eligible = coordinator::follower_ingress(&nodes[0]);
             if eligible != published_follower {
                 view.set_follower_ingress(eligible);
                 published_follower = eligible;
             }
         }
-        if serving
-            .as_ref()
-            .is_some_and(|active| !primary || active[0] != owner.0)
-        {
-            retire()
-        }
-        let mut ready = primary;
-        for (i, n) in nodes.iter_mut().enumerate() {
-            if i != 0 {
-                n.bind_owner(owner)?;
-                ready &= n.raw.store().owner == owner;
-                // After applying the new term's prefix any remaining old
-                // tickets can no longer commit. Release their waiters.
-                let disk = n.raw.store();
-                if disk.applied > 0 && disk.term(disk.applied)? == n.raw.raft.term {
-                    n.forward.applied_prefix(n.raw.raft.term);
-                }
-                if serving.is_some() && n.forward.unresolved() {
-                    eprintln!("unresolved shard proposal, fencing coordinator");
-                    retire();
-                }
-            }
-            let disk = n.raw.store();
-            ready &= disk.applied > 0 && disk.term(disk.applied)? == disk.hard.term;
-        }
-        if serving.is_none() && ready {
-            let terms = vec![owner.0; nodes.len()];
+        if let coordinator::Decision::Start { term, projects, endpoints } = decision {
+            let terms = vec![term; nodes.len()];
             eprintln!("regional leader node={} terms={terms:?}", c.node_id);
-            serving = Some(terms.clone());
+            serving = Some(term);
             regional::install(client.clone())?;
             let (cfg, bind, keys) = (cfg.clone(), bind.clone(), keys.clone());
             let ingress_keys = ingress_keys.clone();
-            // Try alternate voters before the last coordinator on disconnect.
-            // Include the coordinator last, even if the original seed was a
-            // different voter. Only a serving leader can issue a new lease.
-            let endpoints = c
-                .peers
-                .iter()
-                .filter(|p| p.id != c.node_id)
-                .chain(c.peers.iter().filter(|p| p.id == c.node_id))
-                .map(|p| p.ingress.as_ref().unwrap_or(&p.msg).clone())
-                .collect();
-            let projects: Vec<_> = nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    (
-                        n.config.clone(),
-                        terms[i],
-                        n.applied.subscribe(),
-                        cursors[i].clone(),
-                        n.raw.store().floor(),
-                        n.projection_stats.clone(),
-                    )
-                })
-                .collect();
             let directory = client.clone();
             let registration = registration.clone();
             let projection_peer = projection_peer.clone();
@@ -484,7 +418,7 @@ pub async fn run(
                 let app = ChatServer::new_coordinator(cfg).await?.with_msg_directory(registration);
                 eprintln!("coordinator startup runtime_ready");
                 let (pool, mut workers) = if let Some(remote) = &projection_peer {
-                    app.mark_projection_writer(remote, terms[0]).await?;
+                    app.mark_projection_writer(remote, term).await?;
                     eprintln!("coordinator startup writer_marked");
                     (None, projection::start_remote(projects, remote.clone()).await?)
                 } else {
@@ -493,23 +427,25 @@ pub async fn run(
                 };
                 eprintln!("coordinator startup projectors_started");
                 let serve = async move {
-                    while let Err(e) = regional::barrier().await {
-                        eprintln!("waiting for durable prefix: {e}");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    eprintln!("coordinator startup prefix_ready");
+                    let reads = directory.reads();
+                    let reached = regional::submit_read_index_reached;
                     if let Some(remote) = projection_peer {
-                        let positions = directory.persisted.iter().map(|rx| *rx.borrow()).collect();
-                        let routes = remote.recover(terms[0], positions).await?;
-                        directory.load(&routes).await?;
+                        privchat_msg::bootstrap::prepare_routes(
+                            reads, &directory.routes, reached,
+                            |positions| remote.recover(term, positions),
+                        ).await?;
                     } else {
                         let pool = pool.context("missing embedded projection store")?;
-                        projection::repair_sequences(&pool, terms[0]).await?;
-                        directory.load(&pool).await?;
+                        privchat_msg::bootstrap::prepare_routes(
+                            reads, &directory.routes, reached, |_| async move {
+                                projection::repair_sequences(&pool, term).await?;
+                                Ok(pool)
+                            },
+                        ).await?;
                     }
                     eprintln!("coordinator startup routes_ready");
                     tokio::select! {
-                        result=app.run_msg_with_routes(bind,keys,endpoints,terms[0],ingress_keys)=>result?,
+                        result=app.run_msg_with_routes(bind,keys,endpoints,term,ingress_keys)=>result?,
                         result=directory.monitor(plan)=>result?,
                     }
                     Ok::<_, anyhow::Error>(())
@@ -833,6 +769,41 @@ mod tests {
             nodes[msg.to as usize - 1].raw.step(msg)?;
         }
         bail!("transport failed to drain")
+    }
+
+    #[test]
+    fn coordinator_requires_applied_owner_on_each_shard() -> Result<()> {
+        use coordinator::Decision;
+        let root = tempfile::tempdir()?;
+        let (mut control, mut control_queue) = voters_at(root.path(), 0, 2)?;
+        let (mut data, mut data_queue) = voters_at(root.path(), 1, 2)?;
+        control[0].raw.campaign()?;
+        data[1].raw.campaign()?;
+        pump(&mut control, &mut control_queue, false)?;
+        pump(&mut data, &mut data_queue, false)?;
+        let owner = (control[0].raw.raft.term, 1);
+        let cursors = [watch::channel(0).0, watch::channel(0).0];
+        let mut local = [control.remove(0), data.remove(0)];
+        assert!(matches!(coordinator::advance(&mut local, None, &cursors)?, Decision::Wait));
+        let [leader, follower] = local;
+        data.insert(0, follower);
+        data[1].bind_owner(owner)?;
+        // The shard leader has proposed the binding but the local voter
+        // cannot admit projection until that binding is committed and applied.
+        assert_ne!(data[0].raw.store().owner, owner);
+        pump(&mut data, &mut data_queue, false)?;
+        let mut local = [leader, data.remove(0)];
+        let Decision::Start { term, projects, .. } =
+            coordinator::advance(&mut local, None, &cursors)?
+        else {
+            bail!("bound coordinator did not start")
+        };
+        assert_eq!(term, owner.0);
+        assert_eq!(projects.len(), 2);
+        assert!(projects.iter().all(|p| p.1 == term));
+        assert_eq!(projects[1].0.group, 1);
+        assert_eq!(local[1].raw.store().owner, owner);
+        Ok(())
     }
 
     #[tokio::test]

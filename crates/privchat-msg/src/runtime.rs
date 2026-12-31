@@ -23,6 +23,8 @@ use std::{
 };
 use tokio::sync::{mpsc, watch};
 
+#[path = "coordinator.rs"]
+pub mod coordinator;
 #[path = "region/archive.rs"]
 pub mod archive;
 #[path = "region/membership.rs"]

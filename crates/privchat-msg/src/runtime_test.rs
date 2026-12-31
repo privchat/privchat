@@ -4,8 +4,12 @@ use crate::{
     batching::{Batches, Call},
     config::Config,
     net,
-    runtime::{admit_ready, dispatch_due, Node},
-    storage::{Disk, Effects, Inspect},
+    runtime::{
+        admit_ready,
+        coordinator::{self, Decision},
+        dispatch_due, Node,
+    },
+    storage::{Effects, Inspect},
     wire,
 };
 use anyhow::{ensure, Result};
@@ -32,15 +36,15 @@ fn library_voters_commit_only_after_replication_and_reopen_native_wal() -> Resul
         let peers: Vec<_> = (1..=3)
             .map(|peer| {
                 serde_json::json!({
-                    "id":peer,"region":"local","addr":"","pin":"","msg":""
+                    "id":peer,"region":"local","addr":"","pin":"","msg":format!("msg-{peer}")
                 })
             })
             .collect();
         let config: Config = serde_json::from_value(serde_json::json!({
             "cluster":"test","region":"local","node_id":id,"dir":root.path().join(id.to_string()),"peers":peers
         }))?;
-        let disk =
-            Disk::<Command>::open(&config.path(), &format!("test/{id}"), config.bootstrap())?;
+        assert!(coordinator::open::<Command>(&config, false).is_err());
+        let (_, disk) = coordinator::open::<Command>(&config, true)?.pop().unwrap();
         let links = (1..=3)
             .map(|v| (v, std::array::from_fn(|_| tx.clone())))
             .collect();
@@ -64,9 +68,39 @@ fn library_voters_commit_only_after_replication_and_reopen_native_wal() -> Resul
         }
         anyhow::bail!("voters failed to quiesce")
     };
+    let cursors = [tokio::sync::watch::channel(0).0];
+    assert!(matches!(
+        coordinator::advance(&mut nodes[..1], None, &cursors)?,
+        Decision::Wait
+    ));
     nodes[0].raw.campaign()?;
     pump(&mut nodes)?;
     assert_eq!(nodes[0].raw.raft.state, StateRole::Leader);
+    let Decision::Start {
+        term,
+        projects,
+        endpoints,
+    } = coordinator::advance(&mut nodes[..1], None, &cursors)?
+    else {
+        anyhow::bail!("committed leader must start projection")
+    };
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].1, term);
+    assert_eq!(endpoints, ["msg-2", "msg-3", "msg-1"]);
+    assert!(coordinator::follower_ingress(&nodes[1]));
+    assert!(!coordinator::follower_ingress(&nodes[0]));
+    assert!(matches!(
+        coordinator::advance(&mut nodes[..1], Some(term), &cursors)?,
+        Decision::Wait
+    ));
+    assert!(matches!(
+        coordinator::advance(&mut nodes[..1], Some(term + 1), &cursors)?,
+        Decision::Retire
+    ));
+    assert!(matches!(
+        coordinator::advance(&mut nodes[1..2], Some(term), &cursors)?,
+        Decision::Retire
+    ));
     let before = nodes[0].raw.store().applied;
     let mut batches = Batches::new();
     let (queue, mut commands) = mpsc::channel(4);
@@ -120,11 +154,7 @@ fn library_voters_commit_only_after_replication_and_reopen_native_wal() -> Resul
         .collect();
     let mut nodes = Vec::new();
     for config in configs {
-        let disk = Disk::<Command>::open(
-            &config.path(),
-            &format!("test/{}", config.node_id),
-            config.bootstrap(),
-        )?;
+        let (_, disk) = coordinator::open::<Command>(&config, false)?.pop().unwrap();
         assert_eq!(
             disk.test_view().read().unwrap().log.entry(before + 1)?.data,
             b"sample"

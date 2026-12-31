@@ -363,3 +363,135 @@ mod tests {
         }
     }
 }
+
+/// Startup only. Complete a full ReadIndex fence, then recover the directory
+/// under the writer lease. Never expose a partially populated route table.
+pub async fn prepare_routes<R, F>(
+    reads: crate::quorum::Reads<'_>,
+    routes: &crate::series::Routes,
+    reached: fn(),
+    recover: impl FnOnce(Vec<u64>) -> F,
+) -> Result<()>
+where
+    R: privchat_internal::ports::RouteDirectory,
+    F: std::future::Future<Output = Result<R>>,
+{
+    let groups = reads.persisted.len();
+    ensure!(
+        groups.is_power_of_two() && groups <= 16 && groups == reads.waits.len(),
+        "invalid startup group set"
+    );
+    while let Err(e) = reads.barrier(reached).await {
+        ensure!(
+            !reads.calls.is_closed() && reads.persisted.iter().all(|rx| rx.has_changed().is_ok()),
+            "coordinator stopped during startup"
+        );
+        eprintln!("waiting for durable prefix: {e}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    eprintln!("coordinator startup prefix_ready");
+    let mut positions = Vec::with_capacity(groups);
+    for rx in reads.persisted {
+        let index = *rx.borrow();
+        ensure!(
+            index > 0 && rx.has_changed().is_ok(),
+            "missing live projection prefix"
+        );
+        positions.push(index);
+    }
+    let source = recover(positions).await?;
+    if groups > 1 {
+        let rows = crate::routing::load(&source, groups).await?;
+        ensure!(routes.len() == rows.len(), "incomplete directory");
+        let mut slots = routes
+            .iter()
+            .map(|slot| slot.try_write())
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure!(
+            slots.iter().all(|slot| slot.is_none()),
+            "directory already published"
+        );
+        ensure!(
+            reads.persisted.iter().all(|rx| rx.has_changed().is_ok()),
+            "projector stopped during recovery"
+        );
+        for (slot, row) in slots.iter_mut().zip(rows) {
+            **slot = Some(row);
+        }
+    }
+    ensure!(
+        !reads.calls.is_closed() && reads.persisted.iter().all(|rx| rx.has_changed().is_ok()),
+        "coordinator stopped during recovery"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_fences_projection_and_publishes_all_partitions_together() -> Result<()> {
+    use crate::{batching::Call, metrics::Waits, quorum::Reads, routing::ReadPosition};
+    use privchat_internal::ports::{PartitionRoute, RouteDirectory};
+    use tokio::sync::{mpsc, RwLock};
+    struct Directory;
+    impl RouteDirectory for Directory {
+        async fn directory(&self) -> Result<Vec<PartitionRoute>> {
+            Ok((0..4096)
+                .map(|partition| PartitionRoute {
+                    partition,
+                    owner: partition % 2,
+                    epoch: 5,
+                })
+                .collect())
+        }
+    }
+    for mode in 0..3 {
+        let routes = (0..4096)
+            .map(|_| RwLock::new(None))
+            .collect::<crate::series::Routes>();
+        let held = (mode == 1).then(|| routes[4095].try_read().unwrap());
+        let (calls, mut queue) = mpsc::channel(2);
+        let (a, first) = watch::channel(1);
+        let (b, second) = watch::channel(2);
+        let waits = [Waits::default(), Waits::default()];
+        let positions = [first, second];
+        let reads = Reads {
+            calls: &calls,
+            waits: &waits,
+            persisted: &positions,
+        };
+        let progress = b.clone();
+        let mut ready = Box::pin(prepare_routes(
+            reads,
+            &routes,
+            || {},
+            |prefix| async move {
+                assert_eq!(prefix, [3, 4]);
+                if mode == 2 {
+                    drop(b);
+                }
+                Ok(Directory)
+            },
+        ));
+        assert!(futures::poll!(&mut ready).is_pending());
+        for _ in 0..2 {
+            let (group, Call::Read(reply)) = queue.try_recv()? else {
+                panic!("missing quorum read")
+            };
+            reply
+                .send(ReadPosition::new(3 + group as u64, 4, 0))
+                .unwrap();
+        }
+        a.send_replace(3);
+        assert!(futures::poll!(&mut ready).is_pending());
+        progress.send_replace(4);
+        if mode == 2 {
+            drop(progress);
+        }
+        let result = ready.await;
+        drop(held);
+        assert_eq!(result.is_ok(), mode == 0);
+        for (id, slot) in routes.iter().enumerate() {
+            assert_eq!(*slot.try_read()?, (mode == 0).then_some((id % 2, 5)));
+        }
+    }
+    Ok(())
+}

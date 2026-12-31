@@ -4771,3 +4771,27 @@ linked successfully. Three ignored PostgreSQL recovery cases were explicitly
 run and passed. The two-Logic directory integration passed with its typed
 projection source. A complete release run with the new remote reader is
 still required to measure end-to-end impact.
+
+### Single-region coordinator startup
+
+The standalone Msg runtime opens the complete native journal set before
+listeners start. It checks coordinator leadership, durable current-term
+application and shard ownership before constructing the projection workers.
+The coordinator term fences all projection slots even if a data group
+elects a different leader. A serving coordinator retires on lost leadership,
+term change or unresolved forwarding. The application still supplies the
+process restart, ChatServer and Logic connection setup.
+
+Local and remote startup now share one full ReadIndex barrier and route
+publication path. Recovery receives the live projected positions only after
+the barrier. For multiple groups the reader validates 4,096 rows, acquires
+every startup slot and checks for pre-existing routes before publishing
+any of them. The standalone fixture holds the last slot or disconnects a
+projector during recovery and checks that every slot stays empty. Startup
+fails closed on a busy slot. Normal partition moves retain their own locks.
+
+The standalone library passed 89 cases. The executable passed 110,
+including two groups with different leaders and a delayed shard binding.
+Three PostgreSQL recovery tests ran separately and passed. The dev build
+and two-Logic directory integration also passed. These checks do not
+replace a release cluster restart with active Gate sessions.
