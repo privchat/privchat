@@ -4683,3 +4683,23 @@ The Logic library suite passed 40 cases with eight ignored. The separate
 two-process directory test passed on a disposable PostgreSQL instance,
 including the full journal, a one-event tail with exact payload comparison
 and an empty sender-only tail advancing the cursor to 512.
+
+### Raft queue admission and dispatch
+
+The application loop now supplies a command receiver, the local voters
+and projection positions to the Msg library. The library owns admission,
+the bounded last pass over queued requests at the deadline and dispatch
+to each eligible group. No changes to the 32-call cap, grouping windows,
+receipt deadlines, ACK contract or on-disk format.
+
+Partial dispatch uses Vec::extract_if to retain future receipts in place.
+Receipt counting and queue timing now share a single traversal. The FIFO
+test interleaves two groups and checks both releases independently. The
+three-voter test goes through the actual admission queue and verifies that
+the reply stays pending after the local append and resolves to the committed
+index after replication, before closing and reopening the native logs.
+These tests do not establish a throughput gain.
+
+With default features disabled, the Msg library passed 83 tests with one
+ignored. The compatibility executable passed 107 with five ignored and
+linked without test instrumentation in the dev profile.

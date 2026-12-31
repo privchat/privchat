@@ -196,20 +196,47 @@ impl Batches {
                 *limit = None;
             }
         }
-        let mut held = Vec::new();
-        for (group, call) in self.writes.drain(..) {
-            if ready & (1 << group) != 0 {
-                batches.entry(group).or_insert_with(Vec::new).push(call);
-            } else {
-                held.push((group, call));
-            }
+        // Keep future receipts in the existing allocation, in arrival order.
+        for (group, call) in self
+            .writes
+            .extract_if(.., |(group, _)| ready & (1 << *group) != 0)
+        {
+            batches.entry(group).or_insert_with(Vec::new).push(call);
         }
-        self.writes.extend(held);
         if let Some(next) = self.receipts.iter().flatten().min() {
             self.deadline = *next;
         }
         batches
     }
+}
+
+#[test]
+fn interleaved_receipts_keep_fifo_across_partial_dispatch() {
+    let now = tokio::time::Instant::now();
+    let budget = pressure::Admission::new(2);
+    let mut batches = Batches::new();
+    for (id, group) in [0, 1, 0, 1].into_iter().enumerate() {
+        let call = Call::Delivery(
+            vec![id as u8],
+            vec![],
+            oneshot::channel().0,
+            budget.reserve(group, 1).unwrap(),
+        );
+        batches.push(group, call, now + Duration::from_millis(id as u64), 0);
+    }
+    for (group, ids) in [(0, [0, 2]), (1, [1, 3])] {
+        let due = batches.take_due(now + Duration::from_millis(60 + group as u64));
+        assert_eq!(due.len(), 1);
+        let actual: Vec<_> = due[&group]
+            .iter()
+            .map(|call| match call {
+                Call::Delivery(bytes, ..) => bytes[0],
+                _ => panic!("unexpected call"),
+            })
+            .collect();
+        assert_eq!(actual, ids);
+    }
+    assert!(batches.is_empty());
 }
 
 #[test]

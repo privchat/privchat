@@ -7,7 +7,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use kernel::{
-    batching::{Answer, Call},
+    batching::{Answer, Batches, Call},
     config::Config,
     forward::WriteAnswer,
     log_context, metrics, net, plan_file, pressure, projector,
@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 #[path = "region/archive.rs"]
 pub mod archive;
@@ -933,4 +933,82 @@ fn data_elections_allow_short_stalls_and_stagger_fallbacks() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Admit a bounded round. Reads bypass the write coalescing deadline.
+pub fn admit_ready<C: Inspect + 'static>(
+    batches: &mut Batches,
+    first: Option<(usize, Call)>,
+    commands: &mut mpsc::Receiver<(usize, Call)>,
+    now: tokio::time::Instant,
+    nodes: &mut [Node<C>],
+    persisted: &[watch::Receiver<u64>],
+) -> Result<()> {
+    let readers = batches.collect_ready(first, commands, now, |g, call| {
+        let journal = &mut nodes[g].journal;
+        if !matches!(call, Call::Delivery(..)) {
+            if let Some(at) = call.queued_at() {
+                journal
+                    .queue
+                    .record(now.saturating_duration_since(at).as_micros() as u64);
+            }
+        }
+        journal.recent_flush_us
+    });
+    for (g, batch) in readers {
+        let path = nodes[g].config.path();
+        nodes[g].calls(batch, &path, *persisted[g].borrow())?;
+    }
+    Ok(())
+}
+
+/// Flush eligible groups before returning to the network select loop.
+/// Returns true when the caller should drive Raft again immediately.
+pub fn dispatch_due<C: Inspect + 'static>(
+    batches: &mut Batches,
+    commands: &mut mpsc::Receiver<(usize, Call)>,
+    now: tokio::time::Instant,
+    nodes: &mut [Node<C>],
+    persisted: &[watch::Receiver<u64>],
+) -> Result<bool> {
+    if !batches.due(now) {
+        return Ok(false);
+    }
+    let expired = batches.expired_background(now);
+    // A previous Ready can consume the whole batching window.
+    // Take one nonblocking pass over commands already present, bounded
+    // by the remaining slots. Read traffic cannot extend the deadline.
+    if !batches.is_full() && !commands.is_empty() {
+        admit_ready(batches, None, commands, now, nodes, persisted)?;
+    }
+    if let Some(group) = batches.paired_dispatch() {
+        let count = &mut nodes[group].journal.paired_dispatches;
+        *count = count.saturating_add(1);
+    }
+    for (g, batch) in batches.take_due(now) {
+        let mut deliveries = 0;
+        let journal = &mut nodes[g].journal;
+        let dispatch = tokio::time::Instant::now();
+        for call in &batch {
+            if matches!(call, Call::Delivery(..)) {
+                deliveries += 1;
+            } else if let Some(at) = call.queued_at() {
+                journal
+                    .dispatch
+                    .record(dispatch.saturating_duration_since(at).as_micros() as u64);
+            }
+        }
+        if deliveries == batch.len() {
+            journal.standalone_receipt_batches =
+                journal.standalone_receipt_batches.saturating_add(1);
+        } else {
+            if expired & (1 << g) != 0 {
+                journal.queued_receipt_merges = journal.queued_receipt_merges.saturating_add(1);
+            }
+            journal.mixed_receipts = journal.mixed_receipts.saturating_add(deliveries as u64);
+        }
+        let path = nodes[g].config.path();
+        nodes[g].calls(batch, &path, *persisted[g].borrow())?;
+    }
+    Ok(true)
 }

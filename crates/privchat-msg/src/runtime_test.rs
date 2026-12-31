@@ -1,8 +1,10 @@
 //! Exercise the production voter constructor without linking the application.
 use crate::{
+    admission::Admission,
+    batching::{Batches, Call},
     config::Config,
     net,
-    runtime::Node,
+    runtime::{admit_ready, dispatch_due, Node},
     storage::{Disk, Effects, Inspect},
     wire,
 };
@@ -66,10 +68,47 @@ fn library_voters_commit_only_after_replication_and_reopen_native_wal() -> Resul
     pump(&mut nodes)?;
     assert_eq!(nodes[0].raw.raft.state, StateRole::Leader);
     let before = nodes[0].raw.store().applied;
-    nodes[0].raw.propose(vec![], b"sample".to_vec())?;
+    let mut batches = Batches::new();
+    let (queue, mut commands) = mpsc::channel(4);
+    let (reply, mut ack) = tokio::sync::oneshot::channel();
+    let (_tx, positions) = tokio::sync::watch::channel(before);
+    let persisted = [positions];
+    let budget = Admission::new(1);
+    let write = Call::Write(b"sample".to_vec(), vec![], reply, budget.reserve(0, 6)?);
+    assert!(queue.try_send((0, write)).is_ok());
+    let now = tokio::time::Instant::now();
+    admit_ready(
+        &mut batches,
+        None,
+        &mut commands,
+        now,
+        &mut nodes[..1],
+        &persisted,
+    )?;
+    assert!(!dispatch_due(
+        &mut batches,
+        &mut commands,
+        now,
+        &mut nodes[..1],
+        &persisted
+    )?);
+    let deadline = batches.deadline();
+    assert!(dispatch_due(
+        &mut batches,
+        &mut commands,
+        deadline,
+        &mut nodes[..1],
+        &persisted
+    )?);
+    assert!(batches.is_empty());
     nodes[0].drive()?;
     assert_eq!(nodes[0].raw.store().applied, before);
+    assert!(matches!(
+        ack.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
     pump(&mut nodes)?;
+    assert_eq!(ack.try_recv()??, before + 1);
     // Simulate process loss before deferred apply markers flush. Entries
     // must already be durable. A new quorum recovers the applied prefix.
     let configs: Vec<_> = nodes
