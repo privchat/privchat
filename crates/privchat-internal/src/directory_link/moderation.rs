@@ -62,6 +62,7 @@ pub enum Query<'a> {
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
+    CallMutation(&'a [u8], bool),
     CallInvite(&'a [u8], bool),
     CallSweep(bool),
     CallRead(bool, i64, Option<i64>),
@@ -172,6 +173,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::CallMutation(data, regional) => {
+                ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid call mutation");
+                b.put_u8(if regional { 59 } else { 60 });
+                b.put_slice(data);
             }
             Self::CallInvite(data, regional) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid call invite");
@@ -421,6 +427,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 59 | 60) {
+            ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid call mutation");
+            return Ok((token, Self::CallMutation(r.0, kind == 59)));
         }
         if matches!(kind, 57 | 58) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid call invite");
@@ -916,6 +926,9 @@ impl Remote<'_> {
         };
         self.view.moderation_call(request, self.trace).await
     }
+    pub async fn call_mutation(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::CallMutation(data, regional), self.trace).await
+    }
     pub async fn call_invite(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::CallInvite(data, regional), self.trace).await
     }
@@ -1365,6 +1378,10 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     for mode in [true, false] {
+        let mutation = Query::CallMutation(&[1, 2],mode).encode(t)?;
+        assert!(matches!(Query::decode(&mutation)?.1, Query::CallMutation([1,2],m) if m == mode));
+        assert!(Query::CallMutation(&[],mode).encode(t).is_err());
+        assert!(Query::CallMutation(&vec![1; MAX_CHANGE+1],mode).encode(t).is_err());
         let invite = Query::CallInvite(&[1, 2],mode).encode(t)?;
         assert!(matches!(Query::decode(&invite)?.1, Query::CallInvite([1,2],m) if m == mode));
         assert!(Query::CallInvite(&[],mode).encode(t).is_err());

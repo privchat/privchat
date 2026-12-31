@@ -230,61 +230,7 @@ fn safe_url(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-fn valid_env_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
-}
-
-fn valid_managed_url(raw: &str) -> bool {
-    // Match the application's HTTPS-equivalent policy without DNS-based loopback guesses.
-    if raw.len() > 2048
-        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
-        || raw.contains(['@', '?', '#', '\\'])
-    {
-        return false;
-    }
-    if !raw.starts_with("wss://")
-        && !["ws://127.0.0.1:", "ws://localhost:", "ws://[::1]:"]
-            .iter()
-            .any(|prefix| raw.starts_with(prefix))
-    {
-        return false;
-    }
-    let Ok(url) = url::Url::parse(raw) else {
-        return false;
-    };
-    let authority = raw.split_once("://").unwrap().1.split('/').next().unwrap();
-    if authority.ends_with(':')
-        || url.port() == Some(0)
-        || !authority.is_ascii()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return false;
-    }
-    match url.host() {
-        Some(url::Host::Domain(host)) => {
-            host.len() <= 253
-                && host.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && label.as_bytes()[0].is_ascii_alphanumeric()
-                        && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                })
-        }
-        Some(_) => true,
-        None => false,
-    }
-}
+use store::config::{valid_env_name, valid_managed_url};
 
 #[cfg(test)]
 mod tests {

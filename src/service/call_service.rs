@@ -27,7 +27,7 @@ fn now() -> i64 {
 fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(|_| RpcError::internal("Call encoding failed"))
 }
-use privchat_logic::call_push::{DeviceClaim, StoredCall};
+use privchat_logic::call_push::StoredCall;
 
 #[derive(Clone)]
 pub struct CallService {
@@ -129,42 +129,6 @@ impl CallService {
             CallMediaKind::Video => self.config.video_participant_limit,
         }) as usize
     }
-    async fn command(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        actor: u64,
-        device: &str,
-        id: &str,
-        route: &str,
-        body: &Value,
-    ) -> RpcResult<(String, Option<Value>)> {
-        if device.is_empty() || device.len() > 256 || id.trim().is_empty() || id.len() > 128 {
-            return Err(RpcError::validation(
-                "A nonempty device and command_id (max 128 bytes) are required",
-            ));
-        }
-        store::lock_command(tx, actor, device, id).await.map_err(db)?;
-        let fingerprint = store::invite::fingerprint(route, body);
-        use store::Replay;
-        match store::replay(tx, actor, device, id).await.map_err(db)? {
-            Replay::Peer => Err(RpcError::validation("command_id already used by peer signalling")),
-            Replay::Control(old, _) if old != fingerprint => Err(RpcError::validation(
-                "command_id reused with a different request",
-            )),
-            Replay::Control(_, response) => Ok((fingerprint, Some(response))),
-            Replay::New => Ok((fingerprint, None)),
-        }
-    }
-    async fn record(
-        tx: &mut Transaction<'_, Postgres>,
-        actor: u64,
-        device: &str,
-        id: &str,
-        fingerprint: &str,
-        response: &Value,
-    ) -> RpcResult<()> {
-        store::record(tx, actor, device, id, fingerprint, response).await.map_err(db)
-    }
     // Read authoritative membership, not the in-memory channel cache. DB channel types are 0/1.
     async fn members(tx:&mut Transaction<'_,Postgres>,channel:u64)->RpcResult<(i16,BTreeMap<u64,(i16,bool)>)>{
         privchat_logic::call_push::members(tx,channel).await.map_err(Self::membership_error)
@@ -187,14 +151,6 @@ impl CallService {
         let value = store::load(tx, id).await.map_err(db)?
                 .ok_or_else(|| RpcError::not_found("Call unavailable"))?;
         serde_json::from_value(value).map_err(|_| RpcError::internal("Invalid stored call"))
-    }
-    async fn effect(
-        tx: &mut Transaction<'_, Postgres>,
-        call: &CallSnapshot,
-        kind: &str,
-        payload: Value,
-    ) -> RpcResult<()> {
-        store::effect(tx, call, kind, payload).await.map_err(db)
     }
     async fn save(
         tx: &mut Transaction<'_, Postgres>,
@@ -272,266 +228,43 @@ impl CallService {
         device: &str,
         req: CallMutationRequest,
     ) -> RpcResult<Value> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let runtime = self.runtime_in(&mut tx).await?;
-        let service = &runtime;
-        service.enabled()?;
-        let (fingerprint, replay) = service
-            .command(
-                &mut tx,
-                actor,
-                device,
-                &req.command_id,
-                route,
-                &encode(&req)?,
-            )
-            .await?;
-        let mut stored = Self::load(&mut tx, req.call_id).await?;
-        let (_, members) = Self::members(&mut tx, stored.call.channel_id).await?;
-        let &(role, muted) = members
-            .get(&actor)
-            .ok_or_else(|| RpcError::forbidden("Not a channel member"))?;
-        let position = stored
-            .call
-            .participants
-            .iter()
-            .position(|p| p.user_id == actor)
-            .ok_or_else(|| RpcError::forbidden("Not invited to call"))?;
-        if route == "join" && stored.call.transport == CallTransport::Webrtc && !req.supports_peer {
-            return Err(RpcError::validation(
-                "This direct call requires a peer-capable client",
-            ));
-        }
-        if let Some(mut response) = replay {
-            if route == "join" {
-                // Replayed credentials require the whole call to remain live, not
-                // just this device's lease. The peer may have expired since acceptance.
-                service.expire(&mut tx, &mut stored).await?;
-                if stored.call.state == CallState::Ended
-                    || (stored.call.state == CallState::Ringing
-                        && stored.call.expires_at_ms <= now())
-                    || muted
-                    || stored
-                        .claims
-                        .get(&actor)
-                        .is_none_or(|c| c.device != device || c.lease_until <= now())
-                    || stored.call.participants[position].state != CallParticipantState::Joined
-                {
-                    tx.commit().await.map_err(db)?;
-                    return Err(RpcError::forbidden("Call credential no longer authorized"));
-                }
-                for peer in &stored.call.participants {
-                    if peer.user_id != actor && peer.state == CallParticipantState::Joined {
-                        Self::not_blocked(&mut tx, actor, peer.user_id).await?;
-                    }
-                }
-                if stored.call.transport == CallTransport::Webrtc && !service.config.peer.allow_turn {
-                    // A policy change must also suppress credentials cached by an older command.
-                    response["peer"] = encode(service.peer_config(&stored.call, actor)?)?;
-                }
+        use store::mutation::{self, Mutation, Outcome};
+        let input = Mutation { actor, device: device.into(), route: route.into(), req };
+        let unavailable = || RpcError::from_code(
+            privchat_protocol::ErrorCode::ServiceUnavailable,
+            "Call command unavailable".into(),
+        );
+        let answer = match std::env::var("PRIVCHAT_REMOTE_CALL_MUTATIONS") {
+            Ok(v) if v == "1" => {
+                let view = self.push_directory.as_ref()
+                    .and_then(|manager| manager.session_reader.get())
+                    .ok_or_else(unavailable)?;
+                let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+                let link = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                };
+                mutation::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
             }
-            tx.commit().await.map_err(db)?;
-            return Ok(response);
-        }
-        service.expire(&mut tx, &mut stored).await?;
-        if stored.call.state == CallState::Ended {
-            tx.commit().await.map_err(db)?;
-            return Err(RpcError::validation(
-                "Call has ended; reconcile using call/get",
-            ));
-        }
-        let participant = &stored.call.participants[position];
-        let owns = stored
-            .claims
-            .get(&actor)
-            .is_some_and(|c| c.device == device);
-        let claimed_elsewhere = stored
-            .claims
-            .get(&actor)
-            .is_some_and(|c| c.device != device);
-        let mut notify = true;
-        match route {
-            "join" => {
-                if muted {
-                    return Err(RpcError::forbidden("Member cannot join calls"));
-                }
-                if claimed_elsewhere {
-                    return Err(RpcError::forbidden("Call accepted on another device"));
-                }
-                // Joining an already active SFU call on the claiming device only
-                // renews its lease and media credentials, not its membership.
-                if owns && participant.state == CallParticipantState::Joined
-                    && stored.call.state == CallState::Active
-                    && stored.call.transport == CallTransport::Livekit
-                {
-                    notify = false;
-                }
-                if matches!(
-                    participant.state,
-                    CallParticipantState::Left | CallParticipantState::Rejected
-                ) {
-                    // A late join may have expired this invitation above. Persist
-                    // its released occupancy and notification even though admission fails.
-                    tx.commit().await.map_err(db)?;
-                    return Err(RpcError::forbidden("Participant already left or rejected"));
-                }
-                let busy = store::busy(&mut tx, actor, Some(req.call_id)).await.map_err(db)?;
-                if busy {
-                    return Err(RpcError::validation("User is busy in another call"));
-                }
-                for peer in &stored.call.participants {
-                    if peer.user_id != actor
-                        && matches!(
-                            peer.state,
-                            CallParticipantState::Joined | CallParticipantState::Invited
-                        )
-                    {
-                        Self::not_blocked(&mut tx, actor, peer.user_id).await?;
-                    }
-                }
-                // Occupancy/contact locks may have waited beyond the deadline
-                // checked above. Decide acceptance against the clock at the grant.
-                if stored.call.expires_at_ms <= now()
-                    && (stored.call.state == CallState::Ringing
-                        || stored.call.participants[position].state == CallParticipantState::Invited)
-                {
-                    service.expire(&mut tx, &mut stored).await?;
-                    tx.commit().await.map_err(db)?;
-                    return Err(RpcError::validation("Call invitation expired; reconcile using call/get"));
-                }
-                stored.call.participants[position].state = CallParticipantState::Joined;
-                stored.claims.insert(
-                    actor,
-                    DeviceClaim {
-                        device: device.into(),
-                        lease_until: now() + i64::from(service.config.heartbeat_lease_seconds) * 1000,
-                    },
-                );
-                if actor != stored.call.initiator_id && stored.call.state == CallState::Ringing {
-                    stored.call.state = CallState::Active;
-                    stored.call.answered_at_ms = Some(now());
-                }
+            Ok(v) if v != "0" => return Err(unavailable()),
+            Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
+            _ => {
+                let mut tx = self.pool.begin().await.map_err(db)?;
+                let runtime = self.runtime_in(&mut tx).await?;
+                runtime.enabled()?;
+                let answer = mutation::execute(&mut tx, &runtime.media(), &input)
+                    .await.map_err(|_| unavailable())?;
+                tx.commit().await.map_err(db)?;
+                answer
             }
-            "heartbeat" => {
-                if !owns || participant.state != CallParticipantState::Joined {
-                    return Err(RpcError::forbidden(
-                        "Only the accepting device can heartbeat",
-                    ));
-                }
-                stored.claims.get_mut(&actor).unwrap().lease_until =
-                    now() + i64::from(service.config.heartbeat_lease_seconds) * 1000;
-                notify = false;
-            }
-            "reject" => {
-                if actor == stored.call.initiator_id
-                    || participant.state != CallParticipantState::Invited
-                {
-                    return Err(RpcError::validation(
-                        "Only an unanswered invite can be rejected",
-                    ));
-                }
-                stored.call.participants[position].state = CallParticipantState::Rejected;
-                if stored.channel_type == 0
-                    || !stored
-                        .call
-                        .participants
-                        .iter()
-                        .any(|p| p.state == CallParticipantState::Invited)
-                        && stored.call.state == CallState::Ringing
-                {
-                    store::finish(&mut stored, CallEndReason::Rejected);
-                }
-            }
-            "cancel" => {
-                if actor != stored.call.initiator_id
-                    || !owns
-                    || stored.call.state != CallState::Ringing
-                {
-                    return Err(RpcError::forbidden(
-                        "Only the initiating device can cancel ringing",
-                    ));
-                }
-                store::finish(&mut stored, CallEndReason::Cancelled);
-            }
-            "leave" | "end" => {
-                if !owns || participant.state != CallParticipantState::Joined {
-                    return Err(RpcError::forbidden(
-                        "Only the accepting device may leave or end",
-                    ));
-                }
-                if route == "end"
-                    && stored.channel_type == 1
-                    && actor != stored.call.initiator_id
-                    && role > 1
-                {
-                    return Err(RpcError::forbidden(
-                        "Only initiator or group administrator may end",
-                    ));
-                }
-                stored.call.participants[position].state = CallParticipantState::Left;
-                if route == "end"
-                    || stored.channel_type == 0
-                    || !stored
-                        .call
-                        .participants
-                        .iter()
-                        .any(|p| p.state == CallParticipantState::Joined)
-                {
-                    store::finish(&mut stored, CallEndReason::Normal);
-                } else {
-                    Self::effect(
-                        &mut tx,
-                        &stored.call,
-                        "remove_participant",
-                        json!({"identity":service.identity(stored.call.call_id,actor,device)}),
-                    )
-                    .await?;
-                }
-            }
-            _ => return Err(RpcError::validation("Unknown call operation")),
-        }
-        if notify {
-            stored.call.version += 1;
-        }
-        let response = if route == "join" {
-            let expires = now() + i64::from(service.config.token_ttl_seconds) * 1000;
-            let peer = if stored.call.transport == CallTransport::Webrtc {
-                Some(service.peer_config(&stored.call, actor)?)
-            } else {
-                None
-            };
-            encode(CallJoinResponse {
-                call: stored.call.clone(),
-                url: if peer.is_none() {
-                    service.config.livekit_url.clone()
-                } else {
-                    String::new()
-                },
-                token: if peer.is_none() {
-                    service.join_token(&stored.call, actor, device, expires)?
-                } else {
-                    String::new()
-                },
-                expires_at_ms: if peer.is_none() { expires } else { 0 },
-                peer,
-            })?
-        } else {
-            encode(CallResponse {
-                call: stored.call.clone(),
-            })?
         };
-        Self::save(&mut tx, &stored, notify).await?;
-        Self::record(
-            &mut tx,
-            actor,
-            device,
-            &req.command_id,
-            &fingerprint,
-            &response,
-        )
-        .await?;
-        tx.commit().await.map_err(db)?;
-        Ok(response)
+        match answer {
+            Outcome::Changed(value) => encode(value),
+            Outcome::Joined(value) => encode(value),
+            Outcome::Invalid(msg) => Err(RpcError::validation(msg)),
+            Outcome::Denied(msg) => Err(RpcError::forbidden(msg)),
+            Outcome::Missing(msg) => Err(RpcError::not_found(msg)),
+        }
     }
     async fn remote_read(&self, actor: u64, call: Option<u64>) -> RpcResult<Option<Lookup>> {
         let unavailable = || RpcError::from_code(
@@ -629,47 +362,25 @@ impl CallService {
         }
         Ok(())
     }
-    pub fn room(call: &CallSnapshot) -> String {
-        format!("pc-{}-{}", call.channel_id, call.call_id)
+    fn media(&self) -> store::mutation::Media<'_> {
+        store::mutation::Media {
+            config: &self.config,
+            credentials: &self.credentials,
+            turn_secret: &self.turn_secret,
+        }
     }
-    fn identity(&self, call: u64, actor: u64, device: &str) -> String {
-        store::identity(call, actor, device)
+    pub fn room(call: &CallSnapshot) -> String {
+        store::mutation::Media::room(call)
     }
     fn token(&self, claims: Value) -> RpcResult<String> {
-        let (_, secret) = self
-            .credentials
-            .as_ref()
-            .ok_or_else(|| RpcError::internal("LiveKit unavailable"))?;
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
-        )
-        .map_err(|_| RpcError::internal("Call credential generation failed"))
+        self.media().token(claims).map_err(|_| RpcError::internal("Call credential generation failed"))
     }
-    pub fn join_token(
-        &self,
-        call: &CallSnapshot,
-        actor: u64,
-        device: &str,
-        expires: i64,
-    ) -> RpcResult<String> {
+    pub fn join_token(&self, call: &CallSnapshot, actor: u64, device: &str, expires: i64) -> RpcResult<String> {
         if call.transport != CallTransport::Livekit {
-            return Err(RpcError::forbidden(
-                "Peer calls do not receive SFU credentials",
-            ));
+            return Err(RpcError::forbidden("Peer calls do not receive SFU credentials"));
         }
-        let (key, _) = self
-            .credentials
-            .as_ref()
-            .ok_or_else(|| RpcError::internal("LiveKit unavailable"))?;
-        let sources = if call.media_kind == CallMediaKind::Audio {
-            vec!["microphone"]
-        } else {
-            vec!["microphone", "camera"]
-        };
-        self.token(json!({"iss":key,"sub":self.identity(call.call_id,actor,device),"nbf":now()/1000-5,"exp":expires/1000,
-            "video":{"roomJoin":true,"room":Self::room(call),"canSubscribe":true,"canPublish":true,"canPublishData":false,"canPublishSources":sources}}))
+        self.media().join_token(call, actor, device, expires)
+            .map_err(|_| RpcError::internal("Call credential generation failed"))
     }
     pub async fn media_cleanup(
         &self,

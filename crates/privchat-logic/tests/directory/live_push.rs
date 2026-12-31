@@ -67,9 +67,19 @@ pub(super) async fn exercise(
     } else {
         db.to_owned()
     };
+    let mutator = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
+        std::env::var("PRIVCHAT_TEST_CALL_MUTATION_URL")?
+    } else {
+        db.to_owned()
+    };
+    let mut config = privchat_logic::call_store::config::CallConfig::default();
+    config.enabled = true;
+    config.peer.enabled = true;
     let service = ModerationService::connect(db)
         .await?
         .with_channels(&writer)
+        .await?
+        .with_call_mutations(&mutator, config)
         .await?
         .with_call_invites(&inviter)
         .await?
@@ -394,22 +404,120 @@ pub(super) async fn check_invites(
             .rows_affected(),
         1
     );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM privchat_call_effects WHERE call_id=$1")
+            .bind(id as i64)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(count, 1);
+    let beat = command("heartbeat", owner, &winner.device, id);
+    sqlx::query("INSERT INTO privchat_component_config(component,revision,settings) VALUES('rtc','disabled',$1)")
+        .bind(serde_json::json!({"enabled":false,"apiKeyEnv":"","apiSecretEnv":"","livekitUrl":""}))
+        .execute(pool).await?;
+    assert!(mutate(link, regional, &beat).await.is_err());
+    sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc'")
+        .execute(pool)
+        .await?;
+    Box::pin(check_mutations(
+        link,
+        regional,
+        id,
+        owner,
+        &winner.device,
+        member,
+    ))
+    .await?;
+    cleanup_ended(pool, id).await?;
+    let mut second = invitation(channel, owner, member);
+    second.id = id + 10;
+    assert!(matches!(
+        send_invite(link, regional, &second).await?,
+        Outcome::Accepted(_)
+    ));
+    let reject = command("reject", member, "decline", second.id);
+    assert!(matches!(mutate(link,regional,&reject).await?,Change::Changed(r) if r.call.version==2));
+    cleanup_ended(pool, second.id).await
+}
+
+async fn cleanup_ended(pool: &PgPool, id: u64) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM privchat_call_commands WHERE (response->'call'->>'call_id')::bigint=$1",
+    )
+    .bind(id as i64)
+    .execute(pool)
+    .await?;
     sqlx::query("DELETE FROM privchat_call_push_outbox WHERE call_id=$1")
         .bind(id as i64)
         .execute(pool)
         .await?;
-    for sql in [
-        "DELETE FROM privchat_call_effects WHERE call_id=$1",
-        "DELETE FROM privchat_calls WHERE call_id=$1",
-    ] {
-        assert_eq!(
-            sqlx::query(sql)
-                .bind(id as i64)
-                .execute(pool)
-                .await?
-                .rows_affected(),
-            1
-        );
+    sqlx::query("DELETE FROM privchat_call_effects WHERE call_id=$1")
+        .bind(id as i64)
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        sqlx::query("DELETE FROM privchat_calls WHERE call_id=$1 AND state='ended'")
+            .bind(id as i64)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        1
+    );
+    Ok(())
+}
+
+use privchat_logic::call_store::mutation::{remote as mutate, Mutation, Outcome as Change};
+pub(super) fn command(route: &str, actor: i64, device: &str, id: u64) -> Mutation {
+    Mutation {
+        route: route.into(),
+        actor: actor as u64,
+        device: device.into(),
+        req: privchat_protocol::rpc::call::CallMutationRequest {
+            supports_peer: true,
+            command_id: Uuid::new_v4().to_string(),
+            call_id: id,
+        },
     }
+}
+
+async fn check_mutations(
+    link: &Remote<'_>,
+    regional: bool,
+    id: u64,
+    owner: i64,
+    device: &str,
+    member: i64,
+) -> Result<()> {
+    let mut beat = command("heartbeat", owner, device, id);
+    assert!(matches!(mutate(link,regional,&beat).await?,Change::Changed(r) if r.call.version==1));
+    beat.route = "end".into();
+    assert!(
+        matches!(mutate(link,regional,&beat).await?,Change::Invalid(m) if m.contains("reused"))
+    );
+    if !regional {
+        let cancel = command("cancel", owner, device, id);
+        assert!(
+            matches!(mutate(link,false,&cancel).await?,Change::Changed(r) if r.call.version==2)
+        );
+        return Ok(());
+    }
+    let a = command("join", member, "first", id);
+    let b = command("join", member, "second", id);
+    let (first, second) = tokio::join!(mutate(link, true, &a), mutate(link, true, &b));
+    let (winner, grant) = match (first?, second?) {
+        (Change::Joined(r), Change::Denied(m)) if m.contains("another device") => (a, r),
+        (Change::Denied(m), Change::Joined(r)) if m.contains("another device") => (b, r),
+        _ => anyhow::bail!("concurrent join must admit one device"),
+    };
+    assert_eq!(grant.url, "wss://media.invalid");
+    assert!(!grant.token.is_empty() && grant.call.version == 2);
+    assert!(matches!(mutate(link,true,&winner).await?,Change::Joined(r) if r.token==grant.token));
+    let leave = command("leave", member, &winner.device, id);
+    assert!(matches!(mutate(link,true,&leave).await?,Change::Changed(r) if r.call.version==3));
+    let end = command("end", owner, device, id);
+    assert!(matches!(mutate(link,true,&end).await?,Change::Changed(r) if r.call.version==4));
+    assert!(matches!(
+        mutate(link, true, &winner).await?,
+        Change::Denied(_)
+    ));
     Ok(())
 }

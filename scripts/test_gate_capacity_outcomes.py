@@ -158,9 +158,12 @@ class CapacityOutcomes(unittest.TestCase):
             path.write_bytes(b"Error: secret\n" + b"x"*1048576 +
                 b"\nregional projection unavailable: sensitive\nretiring regional writer\n"
                 b"Error: Msg ingress stopped: private\n"
+                b"writer_lock_failure query_timeout\nwriter_lock_failure query_error sensitive\n"
+                b"writer_lock_failure ownership_lost\nwriter_lock_failure unknown\n"
                 b"cannot confirm single-instance advisory lock; terminating\nError: partial")
             self.assertEqual(voter_events(path), {
                 "projection_stopped": 1, "writer_retired": 1,
+                "writer_lock_query_timeout": 1, "writer_lock_ownership_lost": 1,
                 "writer_lock_unconfirmed": 1, "ingress_stopped": 1})
 
     def test_order_failure_tail_excludes_payloads_and_partial_lines(self):

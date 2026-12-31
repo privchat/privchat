@@ -5,6 +5,9 @@ edition = "2021"
 
 [dependencies]
 url = "2.5"
+base64 = "0.22"
+hmac = "0.12"
+sha1 = "0.10"
 jsonwebtoken = "9.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2"] }
 privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef" }

@@ -3835,9 +3835,9 @@ marking the effect complete commit together. A rollback releases the
 claim and discards the history link, so retries must retain the existing
 call-summary deduplication key.
 
-This moves SQL ownership into the embedded Logic crate. Remote call
-control, signalling and RTC administration still need service contracts
-that keep the complete transaction inside the independent Logic process.
+Independent Logic can handle expiry, reads, invitations and transitions
+using the options below. Signalling and RTC administration still need
+service contracts that keep transactions inside independent Logic.
 The separate remote device binding and push delivery options are unchanged.
 
 ## Independent Logic call expiry
@@ -3925,5 +3925,50 @@ or stale writer fails the request without a local retry.
 
 The directory fixture races two invites, replays the winner, changes its
 payload and checks rejection after a writer change. These are PostgreSQL
-transactions outside the Raft message log. Call mutations and peer
-signalling still use the embedded adapter.
+transactions outside the Raft message log. Transition routing has
+its own switch below.
+
+## Remote call transitions
+
+Logic accepts join, heartbeat, reject, cancel, leave and end via msgtrans
+operations 59 (regional) and 60 (standalone). Start Logic with `--reads`,
+`PRIVCHAT_CALL_MUTATION_DATABASE_URL` and `PRIVCHAT_CALL_CONFIG` together.
+The latter points to a JSON file containing the call section only.
+For example, a peer-only deployment without TURN can use
+
+```json
+{"enabled":true,"peer":{"enabled":true,"allow_turn":false}}
+```
+
+Use matching transport and timeout settings on Msg and every serving Logic
+process. For group calls configure `livekit_url`, `api_key_env` and
+`api_secret_env` and provision the referenced credentials locally. For
+TURN also configure the peer relay URLs and `turn_secret_env`. The
+deployment owns these names. Managed RTC changes are validated under
+the configuration lock and cannot redirect credential lookup. Neither
+signing secrets nor provider configuration are supplied by callers.
+The grant itself is sensitive, including in the existing command journal.
+Do not log RPC bodies or SQL bind values. See `CALL_MUTATION_GRANTS` in
+`scripts/directory_fixture.py` for the dedicated standalone role.
+
+After provisioning Logic, enable `PRIVCHAT_REMOTE_CALL_MUTATIONS=1` on
+the registered standalone writer or regional planner. A failed remote
+request never retries through the local adapter. Retries reuse the
+original command ID and payload. Logic checks membership, device ownership,
+lease and contact policy before replaying a join grant. A second device
+cannot take over the claim. Heartbeats and same-device SFU renewals
+preserve the call version. Expiry can still commit when admission fails.
+The state, effects and reply journal share a PostgreSQL transaction
+fenced against writer changes. These commands do not enter the Raft log.
+Peer signalling and the media cleanup worker still use the root adapter.
+
+## Writer lock diagnostics during soak
+
+The routed run of f9c429b stopped after seven verified batches when
+the coordinator could not confirm its PostgreSQL advisory lock. The
+retained summary cannot distinguish loss of ownership from a failed
+probe. This run failed acceptance. Subsequent runs retain a separate
+allowlisted category for session contention, missing session, ownership
+loss, I/O failure, query error or query timeout, without retaining database
+error text. Session access and the query share the existing five-second
+deadline. Any failed check still terminates the writer.

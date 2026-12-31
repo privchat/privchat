@@ -357,6 +357,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         "enabled":true, "apns":{"enabled":true,"bundle_id":"dev.privchat.fixture",
             "team_id":"test","key_id":"test","private_key_path":path("push.key")}
     }))?)?;
+    fs::write(path("rtc.json"), serde_json::to_vec(&json!({
+        "enabled":true, "livekit_url":"wss://media.invalid",
+        "api_key_env":"PC_FIXTURE_RTC_KEY", "api_secret_env":"PC_FIXTURE_RTC_SECRET"
+    }))?)?;
     let launch = |i: usize| -> Result<Server> {
         let cfg = json!({"projection_bind":(moderation && i==0).then_some(addr),"cluster":cluster,"bind":seeds[i],"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":peers,"max_inflight":32});
         let file = path(&format!("logic{i}.json"));
@@ -368,6 +372,12 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_CALL_MUTATION_DATABASE_URL")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_MUTATION_DATABASE_URL", &db)))
+                .env_remove("PRIVCHAT_CALL_CONFIG")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_CONFIG", path("rtc.json"))))
+                .env("PC_FIXTURE_RTC_KEY", "local-fixture")
+                .env("PC_FIXTURE_RTC_SECRET", Uuid::new_v4().to_string())
                 .env_remove("PRIVCHAT_CALL_INVITE_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_INVITE_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_SWEEP_DATABASE_URL")
@@ -2706,6 +2716,8 @@ async fn check_push_handoff(
         .execute(pool)
         .await?;
     assert!(read(push_link, true, member as u64, None).await.is_err());
+    let stale_command = live_push::command("heartbeat", owner, "stale", g as u64);
+    assert!(privchat_logic::call_store::mutation::remote(push_link, true, &stale_command).await.is_err());
     let stale_invite = live_push::invitation(g, owner, member);
     assert!(privchat_logic::call_store::invite::remote(push_link, true, &stale_invite).await.is_err());
     assert!(push_link.call_sweep(true).await.is_err());

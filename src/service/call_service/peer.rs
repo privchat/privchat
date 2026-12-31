@@ -1,55 +1,7 @@
 //! Bounded, private signalling journal. Never copy SDP/ICE into logs or chat events.
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine};
-use hmac::{Hmac, Mac};
-use sha1::Sha1;
 
 impl CallService {
-    pub(super) fn peer_config(&self, call: &CallSnapshot, actor: u64) -> RpcResult<CallPeerConfig> {
-        if !self.config.peer.enabled {
-            return Err(RpcError::forbidden("Peer transport unavailable"));
-        }
-        let mut credential_expires_at_ms = 0;
-        let mut ice_servers = Vec::new();
-        if !self.config.peer.stun_urls.is_empty() {
-            ice_servers.push(CallIceServer {
-                urls: self.config.peer.stun_urls.clone(),
-                username: None,
-                credential: None,
-            });
-        }
-        if self.config.peer.allow_turn {
-            let secret = self
-                .turn_secret
-                .as_ref()
-                .ok_or_else(|| RpcError::internal("TURN unavailable"))?;
-            let expires = now() / 1000 + i64::from(self.config.peer.credential_ttl_seconds);
-            let username = format!("{expires}:{}:{actor}", call.call_id);
-            let mut mac = Hmac::<Sha1>::new_from_slice(secret.as_bytes())
-                .map_err(|_| RpcError::internal("TURN credential failure"))?;
-            mac.update(username.as_bytes());
-            let credential = STANDARD.encode(mac.finalize().into_bytes());
-            ice_servers.push(CallIceServer {
-                urls: self.config.peer.turn_urls.clone(),
-                username: Some(username),
-                credential: Some(credential),
-            });
-            credential_expires_at_ms = expires * 1000;
-        }
-        Ok(CallPeerConfig {
-            self_user_id: actor,
-            peer_user_id: call
-                .participants
-                .iter()
-                .find(|p| p.user_id != actor)
-                .ok_or_else(|| RpcError::internal("Peer missing"))?
-                .user_id,
-            offerer: actor == call.initiator_id,
-            ice_servers,
-            credential_expires_at_ms,
-        })
-    }
-
     async fn authorize_peer(
         &self,
         tx: &mut Transaction<'_, Postgres>,

@@ -143,23 +143,38 @@ impl SingleInstanceGuard {
         let monitor = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let result = tokio::time::timeout(Duration::from_secs(5), async {
-                    let mut connection = monitor_connection.lock().await;
-                    match connection.as_mut() {
-                        Some(connection) => owns_lock(connection, lock_key).await,
-                        None => Ok(false),
-                    }
-                })
-                .await;
-                if !matches!(result, Ok(Ok(true))) {
-                    error!(
-                        ?result,
-                        "cannot confirm single-instance advisory lock; terminating"
-                    );
-                    // Continuing after losing the session-level lock would
-                    // permit a second instance to run the dispatch worker.
-                    std::process::exit(1);
-                }
+                // One deadline covers both waiting for the session and checking
+                // the lock. Distinguish local contention from a lost backend.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let reason = match tokio::time::timeout_at(deadline, monitor_connection.lock())
+                    .await
+                {
+                    Err(_) => "session_timeout",
+                    Ok(mut guard) => match guard.as_mut() {
+                        None => "session_missing",
+                        Some(conn) => {
+                            match tokio::time::timeout_at(deadline, owns_lock(conn, lock_key)).await
+                            {
+                                Ok(Ok(true)) => continue,
+                                Ok(Ok(false)) => "ownership_lost",
+                                Ok(Err(sqlx::Error::Io(_))) => "connection_error",
+                                Ok(Err(_)) => "query_error",
+                                Err(_) => "query_timeout",
+                            }
+                        }
+                    },
+                };
+                // The soak only retains allowlisted counters. Write the
+                // category before exit even when tracing is buffered.
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(), "writer_lock_failure {reason}");
+                error!(
+                    reason,
+                    "cannot confirm single-instance advisory lock; terminating"
+                );
+                // Continuing after losing the session-level lock would
+                // permit a second instance to run the dispatch worker.
+                std::process::exit(1);
             }
         });
 

@@ -182,6 +182,7 @@ pub struct ModerationService {
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
     sweep: Option<sqlx::PgPool>,
+    mutations: Option<(sqlx::PgPool, crate::call_store::config::CallConfig)>,
     invites: Option<sqlx::PgPool>,
     sweep_permit: tokio::sync::Semaphore,
     channels: Option<sqlx::PgPool>,
@@ -205,6 +206,7 @@ impl ModerationService {
         Ok(Self {
             call_provider: None,
             sweep: None,
+            mutations: None,
             invites: None,
             sweep_permit: tokio::sync::Semaphore::new(1),
             call_permit: tokio::sync::Semaphore::new(1),
@@ -216,6 +218,19 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub async fn with_call_mutations(mut self, url: &str, config: crate::call_store::config::CallConfig) -> Result<Self> {
+        config.validate()?;
+        let pool = primary::connect(url, primary::Access::Write, 4).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('privchat_calls','document','UPDATE')
+             AND has_column_privilege('privchat_call_commands','response','INSERT')
+             AND has_table_privilege('privchat_call_effects','INSERT')
+             AND has_sequence_privilege('privchat_call_effects_id_seq','USAGE')",
+        ).fetch_one(&pool).await?;
+        ensure!(ready, "missing call mutation privileges");
+        self.mutations = Some((pool, config));
+        Ok(self)
     }
     pub async fn with_call_invites(mut self, url: &str) -> Result<Self> {
         let pool = primary::connect(url, primary::Access::Write, 4).await?;
@@ -507,6 +522,11 @@ impl ModerationService {
                 // Older Msg versions perform a separate privacy read.
                 if channel.is_some() { data.pop(); }
                 data
+            }
+            Query::CallMutation(data, regional) => {
+                let (pool, config) = self.mutations.as_ref().ok_or_else(|| anyhow::anyhow!("call mutations disabled"))?;
+                login_writer::commit_command(pool,d,who,token,
+                    login_writer::Command::CallMutation(data,regional,config)).await?
             }
             Query::CallInvite(data, regional) => {
                 let pool = self.invites.as_ref().ok_or_else(|| anyhow::anyhow!("call invitations disabled"))?;
@@ -1126,7 +1146,7 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
-                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some()) {
+                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some() || m.mutations.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
                     let base = if publication.as_ref().is_some_and(|p| p.writer.is_some()) {

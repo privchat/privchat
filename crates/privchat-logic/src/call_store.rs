@@ -446,3 +446,5 @@ async fn expire_with_members(
 pub mod reads;
 
 pub mod invite;
+pub mod config;
+pub mod mutation;

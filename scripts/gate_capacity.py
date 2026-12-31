@@ -90,6 +90,13 @@ def voter_events(path):
     events = {}
     try:
         for line in _tail_records(path):
+            failure = re.fullmatch(
+                rb"writer_lock_failure (session_timeout|session_missing|ownership_lost|connection_error|query_error|query_timeout)\n",
+                line)
+            if failure:
+                name = "writer_lock_" + failure[1].decode("ascii")
+                events[name] = events.get(name, 0) + 1
+                continue
             for marker, name in patterns:
                 if marker in line:
                     events[name] = events.get(name, 0) + 1
