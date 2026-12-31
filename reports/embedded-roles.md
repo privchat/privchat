@@ -3428,3 +3428,28 @@ entire run, breaking ties by batch then PTS order. The remaining
 `other_us` is time outside those two measurements. This does not
 attribute SDK actor queue maxima or server journal waits to the selected
 send. The aggregate P99 and burst completion thresholds are unchanged.
+
+### WAL reader contention during projection catch-up
+
+After a quorum read, Msg tries to reserve a WAL reader immediately.
+If all slots are busy, it observes the same PostgreSQL projection targets
+used by the fallback while waiting up to 40 ms for a slot. A projected
+result can finish admission before that timer expires. If both paths are
+ready on the same poll, projection wins. Only the permit path may start
+a blocking WAL job. Losing the permit race does not count as an incomplete
+mandatory projection barrier.
+
+Single and batched heads and difference pages require the owner groups'
+full positions plus policy floors for unrelated groups. Unknown batch
+routes require all positions. Sender admission always requires the full
+vector to rule out a duplicate claim in a different group. This change
+does not relax ReadIndex, membership checks, WAL durability or the
+fallback barrier.
+
+The local dev build passed 18 targeted tests and the ten SDK phases
+with independent Logic and File. One four-group burst verified all
+400 dispatch rows and matching voter prefixes, with P99 352.642 ms
+and the last unaffected sender observed at 9.016 s. A separate
+two-group routed crash test with Logic and PostgreSQL failover recovered
+in 13.665 s. The unit tests force reader exhaustion. The burst does
+not establish how often that condition occurred or prove a speedup.

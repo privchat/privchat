@@ -161,6 +161,36 @@ impl Client {
         .context("journal reader busy")??)
     }
 
+    // Only subscribe to projection progress when admission is contended.
+    // Race the permit, never a blocking WAL read. Dropping the losing future
+    // releases its waiter without leaving an unaccounted disk job behind.
+    async fn journal_or_projection(
+        &self,
+        targets: impl FnOnce() -> Vec<u64>,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if let Ok(permit) = self.readers.clone().try_acquire_owned() {
+            return Ok(Some(permit));
+        }
+        // These speculative watches may lose to the permit. Keep them
+        // out of the mandatory barrier's incomplete-wait counters.
+        let indexes = targets();
+        ensure!(
+            indexes.len() == self.persisted.len(),
+            "incomplete read vector"
+        );
+        let projected = async {
+            for (mut progress, target) in self.persisted.iter().cloned().zip(indexes) {
+                progress.wait_for(|n| *n >= target).await?;
+            }
+            Ok(None)
+        };
+        tokio::select! {
+            biased;
+            ready = projected => ready,
+            permit = self.journal_slot() => permit.map(Some),
+        }
+    }
+
     pub(super) async fn batch_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
         let positions = self.read_positions().await?;
         let from: Vec<u64> = self.persisted.iter().map(|p| *p.borrow()).collect();
@@ -176,6 +206,12 @@ impl Client {
                 return Ok(heads);
             }
         }
+        self.wait_projection(self.batch_targets(ids, &positions))
+            .await?;
+        Ok(HashMap::new())
+    }
+
+    fn batch_targets(&self, ids: &[u64], positions: &[ReadPosition]) -> Vec<u64> {
         // Pin every requested route while computing the fallback. A route
         // change drains the old owner before publication. Never guess when
         // the partition is frozen or a migration owns its lock.
@@ -201,26 +237,17 @@ impl Client {
                 true
             });
         drop(guards);
-        self.wait_head_projection(positions, |g| !known || targets[g])
-            .await?;
-        Ok(HashMap::new())
+        Self::head_targets(positions, |g| !known || targets[g])
     }
 
     // A failed journal read changes where we obtain the requested PTS,
     // not which unrelated policy changes must be visible to PostgreSQL.
-    async fn wait_head_projection(
-        &self,
-        positions: Vec<ReadPosition>,
-        target: impl Fn(usize) -> bool,
-    ) -> Result<()> {
-        self.wait_projection(
-            positions
-                .into_iter()
-                .enumerate()
-                .map(|(g, p)| if target(g) { p.index } else { p.required })
-                .collect(),
-        )
-        .await
+    fn head_targets(positions: &[ReadPosition], target: impl Fn(usize) -> bool) -> Vec<u64> {
+        positions
+            .iter()
+            .enumerate()
+            .map(|(g, p)| if target(g) { p.index } else { p.required })
+            .collect()
     }
 
     async fn read_pending_heads(
@@ -229,7 +256,10 @@ impl Client {
         positions: &[ReadPosition],
         from: &[u64],
     ) -> Result<HashMap<u64, u64>> {
-        let permit = self.journal_slot().await?;
+        let projected = || self.batch_targets(ids, positions);
+        let Some(permit) = self.journal_or_projection(projected).await? else {
+            return Ok(HashMap::new());
+        };
         let mut locked = BTreeMap::new();
         let mut groups = BTreeMap::new();
         for &id in ids {
@@ -316,7 +346,12 @@ impl Client {
             return Ok(None);
         }
         if others_ready && from >= positions[group].required {
-            if let Ok(permit) = self.journal_slot().await {
+            let projected = || Self::head_targets(&positions, |g| g == group);
+            let slot = self.journal_or_projection(projected).await;
+            if let Ok(None) = slot {
+                return Ok(None);
+            }
+            if let Ok(Some(permit)) = slot {
                 let path = self.paths[group].clone();
                 let cache = self.hot_pages[group].clone();
                 let key = PageKey {
@@ -345,7 +380,8 @@ impl Client {
             }
         }
         drop(route);
-        self.wait_head_projection(positions, |g| g == group).await?;
+        self.wait_projection(Self::head_targets(&positions, |g| g == group))
+            .await?;
         Ok(None)
     }
 }
@@ -406,7 +442,14 @@ impl Client {
                 return Ok((authority::SubmitRead::Projected, None));
             }
             if safe {
-                if let Ok(permit) = self.journal_slot().await {
+                // A sender claim may be pending on any group. Unlike a
+                // head lookup, require the full vector before skipping WAL.
+                let projected = || positions.iter().map(|p| p.index).collect();
+                let slot = self.journal_or_projection(projected).await;
+                if let Ok(None) = slot {
+                    return Ok((authority::SubmitRead::Projected, None));
+                }
+                if let Ok(Some(permit)) = slot {
                     let route = if channel != 0 && positions.len() > 1 {
                         Some(self.read_route(channel_partition(channel)).await?)
                     } else {
@@ -1077,12 +1120,44 @@ pub(super) mod tests {
             }
             assert!(futures::poll!(&mut read).is_pending());
             a.send_replace(9);
+            if required == 7 {
+                // Neither a timer tick nor a free reader is needed once the
+                // target catches up. Group 1 still has unprojected messages.
+                let std::task::Poll::Ready(result) = futures::poll!(&mut read) else {
+                    panic!("projected read still waiting for admission");
+                };
+                result?;
+                continue;
+            }
             if required > 7 {
                 b.send_replace(required - 1);
                 assert!(futures::poll!(&mut read).is_pending());
                 b.send_replace(required);
             }
             timeout(Duration::from_secs(1), read).await??;
+        }
+        // Write admission must still wait for claims on the other group.
+        for channel in [0, 7] {
+            a.send_replace(8);
+            b.send_replace(7);
+            let write = client.wait_message(channel, 33);
+            tokio::pin!(write);
+            assert!(futures::poll!(&mut write).is_pending());
+            for index in [9, 12] {
+                let (_, Call::Read(reply)) = queue.try_recv()? else {
+                    panic!("missing write quorum read")
+                };
+                reply.send(ReadPosition::new(index, index, 0)).unwrap();
+            }
+            assert!(futures::poll!(&mut write).is_pending());
+            a.send_replace(9);
+            b.send_replace(11);
+            assert!(futures::poll!(&mut write).is_pending());
+            b.send_replace(12);
+            let std::task::Poll::Ready(result) = futures::poll!(&mut write) else {
+                panic!("projected write still waiting for admission");
+            };
+            assert!(matches!(result?, (authority::SubmitRead::Projected, None)));
         }
         Ok(())
     }
@@ -1133,6 +1208,25 @@ pub(super) mod tests {
             assert!(queue.try_recv().is_err());
             assert_eq!(client.readers.available_permits(), 1);
         }
+        // A cancelled waiter must not consume the next returned slot.
+        let held_reader = client.readers.clone().try_acquire_owned()?;
+        {
+            let cancelled = client.journal_or_projection(|| vec![2]);
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        }
+        drop(held_reader);
+        assert_eq!(client.readers.available_permits(), 1);
+
+        // If a slot opens first, read the suffix without waiting for PG.
+        let held_reader = client.readers.clone().try_acquire_owned()?;
+        let positions = [position];
+        let waiting = client.read_pending_heads(&[7], &positions, &[1]);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(held_reader);
+        assert_eq!(timeout(Duration::from_secs(1), waiting).await??[&7], 100);
+        assert_eq!(client.readers.available_permits(), 1);
         let cache = &client.hot_pages[0];
         cache.set_pressure(true);
         let held = cache.reserve()?;
