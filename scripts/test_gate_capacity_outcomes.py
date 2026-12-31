@@ -698,6 +698,7 @@ class CapacityOutcomes(unittest.TestCase):
                 'privchat_raft_read_index_late_confirmations_total{node="2",group="1"} 2\n'
                 'privchat_raft_read_index_retries_total{node="2",group="1"} 4\n'
                 'privchat_raft_proposal_regular_slow_total{node="2",group="1"} 2\n'
+                'privchat_raft_receipt_admission_slow_total{node="2",group="1"} 3\n'
                 'privchat_raft_proposal_delivery_slow_total{node="2",group="1"} 5\n'
                 'privchat_raft_proposal_slow_total{node="2",group="1"} 7\n'
                 'privchat_raft_projection_wait_incomplete_total{node="2",group="0"} 3\n'
@@ -708,6 +709,7 @@ class CapacityOutcomes(unittest.TestCase):
                 ("1","proposal"): {"slow_total": 7},
                 ("1","proposal_regular"): {"slow_total": 2},
                 ("1","proposal_delivery"): {"slow_total": 5},
+                ("1","receipt_admission"): {"slow_total": 3},
                 ("0","projection_wait"): {"incomplete_total": 3},
             })
             (metrics / "privchat_raft.fixture.local.3.prom").write_text(
@@ -732,6 +734,7 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(groups["1"]["proposal_slow_total"], 7)
             self.assertEqual(groups["1"]["proposal_regular_slow_total"], 2)
             self.assertEqual(groups["1"]["proposal_delivery_slow_total"], 5)
+            self.assertEqual(groups["1"]["receipt_admission_slow_total"], 3)
             self.assertEqual(groups["0"]["projection_wait_incomplete_total"], 3)
 
     def test_native_wal_soak_requires_every_voter_and_balanced_phase_counts(self):

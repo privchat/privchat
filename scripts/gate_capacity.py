@@ -262,7 +262,7 @@ class Capacity:
                 if direction and lane:
                     budgets=sample.setdefault("transport_available_bytes",{})
                     budgets.setdefault(direction[1],{})[lane[1]]=int(value)
-            elif re.fullmatch(r"(read_index|projection_wait|proposal|proposal_regular|proposal_delivery)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)",key):
+            elif re.fullmatch(r"(read_index|projection_wait|receipt_admission|proposal|proposal_regular|proposal_delivery)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)",key):
                 group=re.search(r'group="(\d+)"',labels)
                 if group: groups.setdefault(group[1],{})[key]=int(value)
             elif key in ("wal_index_charged_bytes","wal_index_admission_bytes","wal_index_warning","wal_index_throttled",

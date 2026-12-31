@@ -188,6 +188,7 @@ pub(super) struct Waits {
     pub(super) projection: Wait,
     pub(super) proposal: Wait,
     pub(super) delivery: Wait,
+    pub(super) receipt_admission: Wait,
     pub(super) retries: AtomicU64,
     pub(super) late_reads: AtomicU64,
     pub(super) reused: AtomicU64,
@@ -349,6 +350,7 @@ impl Snapshot {
         };
         waits.read.publish("read_index", &mut gauge);
         waits.projection.publish("projection_wait", &mut gauge);
+        waits.receipt_admission.publish("receipt_admission", &mut gauge);
         waits.publish_proposals(&mut gauge);
         gauge("journal_reused_views_total", waits.reused.load(Relaxed));
         gauge(

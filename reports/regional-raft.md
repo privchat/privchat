@@ -2659,3 +2659,9 @@ submit durations and the separate P99 limit cannot establish this deadline.
 在隔离的本机测试环境执行 `bash scripts/gate-msg-e2e.sh multi --raft-release --raft-groups 2 --capacity soak --seconds 60 --expire-soak`。去掉两个 Raft 选项可复测单 Msg。此专项将 Msg 签发的访问令牌有效期设置为 20 秒。第一批验证完成后等 30 秒，核对 PostgreSQL 中 12 个账号各有一个令牌，切断全部 12 条客户端 TCP 连接。第二批必须延续第一批 PTS，每个账号的 SDK 必须恰好报告一次续期，数据库必须记录同一设备使用两个不同令牌。SDK 刷新记录从 stderr 单独读取，避免混入 stdout。专项不替代正常长测。
 
 本地服务端 Release `phase3-20261231154336` 搭配 SDK `8dbf0e7` Debug，经两个 Gate、三票、两个 Raft 组验证 200 条消息、1,600 条接收记录，断链前后分别为 12、24 个令牌，三票应用前缀均为 [64, 238]。之前合并输出的试跑未能逐账号匹配刷新日志，无法仅凭那些日志确定原因。另一次独立的路由切主测试中，6 个账号各续期一次，两个 Gate 最迟 4.338 秒恢复写入，三票前缀均为 [59, 30]。以上测试没有保证切断时刻与提交重叠，也不证明 24 小时容量或跨主机稳定性。
+
+### 单组投递回执并发限制
+
+单组的 Delivered 按原有普通写入处理，仍使读视图失效。Msg 在已有字节和请求名额内让这类回执最多四个并发进入提案队列。识别规范序列化的事件标签只会增加限流，不授予权限。排队与提案共享原有 6 秒截止时间。每组新增 `privchat_raft_receipt_admission_*` 记录等待名额的时间和未完成次数，原有 proposal 指标仍从入队后计时。
+
+本机 `multi --raft --raft-groups 1 --acceptance burst` 前后各一次，替换 Debug Msg，沿用同一套 Gate 与 SDK。两次均阻塞一名接收者 12 秒，其他三个发送者最慢分别为 9.295 和 5.597 秒，三票均追到 834。提案未完成计数增量从 17 变成 0。新版本 300 次回执准入平均等待 152.864 毫秒，最长 360.476 毫秒，未完成 0 次。该限制将一部分等待移到后台回执，需继续检查积压及端到端送达延迟。主机并行任务不同，单次样本不能推算稳定提速，也不能证明此前 Release 的 admission-3 已解决。

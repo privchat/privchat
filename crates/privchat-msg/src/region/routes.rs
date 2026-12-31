@@ -133,11 +133,22 @@ impl Client {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         // Bound waiters with the existing byte and slot reservations. Only
         // background work waits here. Keep the original end-to-end deadline.
-        let _delivery_slot = if delivery {
+        // Single-group writes carry the canonical tagged Image directly.
+        // Use its tag only to impose an extra limit, never to bypass the
+        // normal write generation, batching, or validation of an opaque entry.
+        let single_receipt = self.persisted.len() == 1
+            && context.is_empty()
+            && data.starts_with(br#"{"Delivered":"#);
+        let _delivery_slot = if delivery || single_receipt {
             Some(
-                tokio::time::timeout_at(deadline, self.budget.receipts[group].acquire())
-                    .await
-                    .context(authority::AdmissionRejected("receipt backlog"))??,
+                self.waits[group]
+                    .receipt_admission
+                    .measure(async {
+                        Ok(tokio::time::timeout_at(deadline, self.budget.receipts[group].acquire())
+                            .await
+                            .context(authority::AdmissionRejected("receipt backlog"))??)
+                    })
+                    .await?,
             )
         } else {
             None
@@ -756,6 +767,73 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
         }
         assert!(client.routes[partition].try_write().is_ok());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_group_limits_receipts_without_bypassing_write_fences() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(8);
+    let (_tx, pos) = watch::channel(1);
+    let client = Client {
+        leaders: Default::default(),
+        waits: vec![metrics::Waits::default()],
+        paths: vec![],
+        readers: byte_budget(),
+        hot_pages: vec![],
+        routes: vec![],
+        budget: pressure::Admission::new(1),
+        calls,
+        persisted: vec![pos],
+    };
+    let data = serde_json::to_vec(&regional::Image::Delivered(
+        privchat_internal::timeline::MessageDeliveryReceiptRecord {
+            server_message_id: 1,
+            channel_id: 2,
+            sender_id: 3,
+            recipient_user_id: 4,
+            ack_session_id: 5,
+            delivered_at: 6,
+        },
+    ))?;
+    let mut active = Vec::new();
+    let generation = client.quiet_generation().unwrap();
+    for _ in 0..4 {
+        let mut pending = Box::pin(client.route(data.clone()));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let (0, Call::Write(bytes, ctx, tx, _)) = queue.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(bytes, data);
+        assert!(ctx.is_empty());
+        active.push((pending, tx));
+    }
+    assert!(!client.reuse_generation(generation));
+    assert!(client.quiet_generation().is_none());
+    let mut waiting = Box::pin(client.route(data));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert!(queue.try_recv().is_err());
+    let mut foreground = Box::pin(client.route(vec![1]));
+    assert!(futures::poll!(&mut foreground).is_pending());
+    let (0, Call::Write(_, _, tx, _)) = queue.try_recv()? else {
+        panic!()
+    };
+    tx.send(Ok(7)).unwrap();
+    assert_eq!(foreground.await?, (0, 7));
+    let (pending, tx) = active.pop().unwrap();
+    tx.send(Ok(8)).unwrap();
+    assert_eq!(pending.await?, (0, 8));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    let (0, Call::Write(_, _, tx, _)) = queue.try_recv()? else {
+        panic!()
+    };
+    tx.send(Ok(9)).unwrap();
+    assert_eq!(waiting.await?, (0, 9));
+    for (pending, tx) in active {
+        tx.send(Ok(10)).unwrap();
+        pending.await?;
+    }
+    assert!(client.quiet_generation().is_some());
+    assert_eq!(client.budget.receipts[0].available_permits(), 4);
     Ok(())
 }
 
