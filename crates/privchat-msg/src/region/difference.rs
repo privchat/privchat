@@ -510,52 +510,7 @@ fn independent_suffix(
     Ok(prefix)
 }
 
-fn covered_position(tx: &disk::View, from: u64) -> Result<u64> {
-    ensure!(
-        tx.log.state.read_floor <= from,
-        "authorization barrier not ready"
-    );
-    ensure!(from >= tx.log.floor(), "read prefix compacted");
-    Ok(tx.log.state.applied)
-}
-fn check_read_prefix(tx: &disk::View, from: u64, end: u64) -> Result<()> {
-    ensure!(
-        from < end && end <= covered_position(tx, from)?,
-        "application barrier not ready"
-    );
-    Ok(())
-}
-fn pending_range(
-    tx: &disk::View,
-    channel: u64,
-    epoch: i64,
-    from: u64,
-    end: u64,
-) -> Result<Option<(u64, u64)>> {
-    let Some(ch) = tx.timeline.get(&channel) else {
-        return Ok(None);
-    };
-    let (&last, &idx) = ch
-        .positions
-        .last_key_value()
-        .context("missing channel head")?;
-    ensure!(idx <= end, "unapplied timeline entry");
-    if idx <= from {
-        return Ok(None);
-    }
-    ensure!(ch.epoch == epoch, "journal route changed");
-    let mut lo = *ch.positions.first_key_value().unwrap().0;
-    let mut hi = last;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if *ch.positions.get(&mid).context("incomplete timeline")? > from {
-            hi = mid
-        } else {
-            lo = mid + 1
-        }
-    }
-    Ok(Some((lo, last)))
-}
+use storage::journal::{check_read_prefix, covered_position, pending_range};
 
 fn journal(
     path: PathBuf,
@@ -565,48 +520,8 @@ fn journal(
     end: u64,
     after: u64,
 ) -> Result<Option<(u64, Vec<Value>)>> {
-    ensure!(from < end, "invalid journal window");
-    let handle = disk::view(&path)?;
-    let tx = handle.read().unwrap();
-    check_read_prefix(&tx, from, end)?;
-    let Some((first, target)) = pending_range(&tx, channel, epoch, from, end)? else {
-        return Ok(None);
-    };
-    if after >= target {
-        return Ok(Some((target, vec![])));
-    }
-    let start = first.max(after + 1);
-    let mut bytes = 0;
-    let mut records = Vec::new();
-    for (&pts, &idx) in tx.timeline[&channel]
-        .positions
-        .range(start..=target)
-        .take(32)
-    {
-        let record = tx.log.pin(idx)?;
-        bytes += record.len();
-        if bytes > FRAME_LIMIT {
-            break;
-        }
-        records.push((pts, idx, record));
-    }
-    drop(tx);
-    let mut previous = from;
-    let mut result = Vec::new();
-    for (pts, idx, record) in records {
-        let data = record.read()?;
-        ensure!(
-            pts == start + result.len() as u64 && idx > previous && idx <= end,
-            "invalid timeline order"
-        );
-        let entry = Entry::decode(data.as_slice())?;
-        ensure!(
-            entry.index == idx && entry.get_entry_type() == EntryType::EntryNormal,
-            "invalid timeline entry"
-        );
-        let (_, ctx) = shard::Ticket::unpack(&entry.context)?;
-        ensure!(routes::epoch(ctx)? == epoch, "journal route changed");
-        let image: regional::Image = serde_json::from_slice(&entry.data)?;
+    storage::journal::page(&path, channel, epoch, from, end, after, |pts, data| {
+        let image: regional::Image = serde_json::from_slice(data)?;
         image.validate()?;
         ensure!(
             image.position() == Some((channel.try_into()?, pts.try_into()?)),
@@ -619,11 +534,8 @@ fn journal(
             event.message.is_some() && event.revoke.is_none() && event.rename.is_none(),
             "non-message change pending"
         );
-        result.push(event.commit);
-        previous = idx;
-    }
-    ensure!(!result.is_empty(), "missing journal page");
-    Ok(Some((target, result)))
+        Ok(event.commit)
+    })
 }
 
 #[cfg(test)]

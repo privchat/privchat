@@ -1,7 +1,7 @@
 //! Decode the legacy business image for both live apply and cold WAL replay.
 use super::{regional, storage};
 use anyhow::Result;
-pub(super) use storage::{view, View};
+pub(super) use storage::view;
 
 pub(super) struct BusinessImage;
 pub(super) type Disk = storage::Disk<BusinessImage>;

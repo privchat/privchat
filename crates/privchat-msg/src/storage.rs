@@ -1,6 +1,9 @@
 //! Native Raft WAL with a rebuildable, process-local timeline index.
 use super::{log_context as shard, validate_snapshot, wal, CHECKPOINT};
 
+#[path = "journal.rs"]
+pub mod journal;
+
 /// The business decoder validates the whole image before reporting its effects.
 /// Only ordinary sends and delivery receipts may leave the policy floor unchanged.
 pub trait Inspect: Send + Sync {

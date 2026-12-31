@@ -4399,3 +4399,28 @@ Final no-default-features Msg library run passed 52 tests. The binary's
 difference, disk and route filters passed 38, including checkpoint eviction,
 index rebuild and the legacy WAL fixture. The release-only wire benchmark
 and the separate disposable-volume ENOSPC drill were not run in these suites.
+
+### Bounded positional reads for the unprojected suffix
+
+The standalone Msg library owns the applied-prefix barrier, pending PTS
+range, timeline pinning and page reader. The binary still validates the
+business image and checks channel and PTS. A page pins at most 32 records
+and releases the index lock before I/O. It reserves all selected payloads
+against the two MiB limit before using spare bytes for adjacent frame gaps.
+It cannot join across different pinned file descriptors or intervening
+entries. The old format, checkpoint replacement and page cursor are unchanged.
+
+A temporary WAL with 32 adjacent entries (256 bytes of data each) needed
+one positional read call with room for 31 frame gaps, 31 calls with room
+for one gap and 32 with no slack. The returned entries were identical.
+Separate tests split reads at skipped records and descriptor changes, and
+rejected a corrupted middle payload, mismatched index and mismatched term.
+These are application-level read counts, not device IOPS or sender latency.
+
+Local validation passed 55 standalone library tests and 44 binary tests
+covering difference, disk, routes and WAL. The opt-in disk-full case also
+passed separately on a disposable 32 MiB volume. With 217088 bytes free,
+the append failed after a partial write. Reopen recovered index 1 and a
+later append resumed at index 2. The release wire microbenchmark was skipped.
+Server normal and build dependency trees for this checkout and the earlier
+frozen build contained no SQLite driver. The SDK build uses rusqlite.

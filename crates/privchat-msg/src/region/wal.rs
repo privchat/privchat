@@ -163,6 +163,54 @@ impl Pinned {
     }
 }
 
+// Reserve every payload first. Framing gaps may only use the remaining
+// slack, so joining reads never shortens the requested page or exceeds its
+// byte limit. A pinned descriptor survives replacement of the active WAL.
+pub(crate) fn visit_page(
+    mut records: &[(u64, Pinned)],
+    limit: usize,
+    mut visit: impl FnMut(Entry) -> Result<()>,
+) -> Result<usize> {
+    ensure!(limit <= FRAME_LIMIT && records.len() <= 32, "invalid WAL page limits");
+    let mut spare = limit;
+    for (_, record) in records {
+        spare = spare.checked_sub(record.len()).context("WAL page exceeds budget")?;
+    }
+    const GAP: usize = TAG + HEADER;
+    let mut reads = 0;
+    let mut buffer = Vec::new();
+    while let Some((_, first)) = records.first() {
+        let mut count = 1;
+        let mut size = first.len();
+        for (_, next) in &records[1..] {
+            if spare < GAP || !Arc::ptr_eq(&first.file, &next.file)
+                || first.row.offset.checked_add((size + GAP) as u64) != Some(next.row.offset)
+            { break; }
+            spare -= GAP;
+            size += GAP + next.len();
+            count += 1;
+        }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_PINNED_READ.with(|hook| hook.take()) {
+            hook();
+        }
+        buffer.resize(size, 0);
+        read_at(&first.file, &mut buffer, first.row.offset)?;
+        reads += 1;
+        for (index, record) in &records[..count] {
+            let start = (record.row.offset - first.row.offset) as usize;
+            let raw = &buffer[start..start + record.len()];
+            record.row.verify(raw)?;
+            let entry = Entry::decode(raw)?;
+            ensure!(entry.index == *index && entry.term == record.term()
+                && entry.get_entry_type() == EntryType::EntryNormal, "invalid timeline entry");
+            visit(entry)?;
+        }
+        records = &records[count..];
+    }
+    Ok(reads)
+}
+
 pub struct Index {
     file: Arc<File>,
     pub state: State,
@@ -195,11 +243,12 @@ impl Location {
     fn read(&self, file: &File) -> Result<Vec<u8>> {
         let mut data = vec![0; self.len as usize];
         read_at(file, &mut data, self.offset)?;
-        ensure!(
-            Sha256::digest(&data)[..] == self.digest,
-            "WAL entry checksum mismatch"
-        );
+        self.verify(&data)?;
         Ok(data)
+    }
+    fn verify(&self, data: &[u8]) -> Result<()> {
+        ensure!(Sha256::digest(data)[..] == self.digest, "WAL entry checksum mismatch");
+        Ok(())
     }
 }
 
@@ -782,4 +831,78 @@ fn changed_target_is_preserved_after_checkpoint_copy() -> Result<()> {
     assert_eq!(fs::read(path)?, other);
     assert_eq!(fs::read_dir(dir.path())?.count(), 2);
     Ok(())
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn page() -> Result<Vec<(u64, Pinned)>> {
+        let file = Arc::new(tempfile::tempfile()?);
+        let mut chain = Chain::default();
+        let mut records = vec![];
+        for index in 1..=32 {
+            let e = Entry {
+                index,
+                term: 3,
+                data: vec![index as u8; 256],
+                ..Default::default()
+            };
+            let row = chain.entry(&mut &*file, &e.encode_to_vec(), e.term)?;
+            records.push((index, Pinned { file: file.clone(), row }));
+        }
+        Ok(records)
+    }
+
+    #[test]
+    fn adjacent_page_reads_spend_only_frame_slack() -> Result<()> {
+        let rows = page()?;
+        let payload = rows.iter().map(|(_, p)| p.len()).sum::<usize>();
+        let gap = HEADER + TAG;
+        for (budget, expected) in [
+            (payload, 32),
+            (payload + gap - 1, 32),
+            (payload + gap, 31),
+            (payload + gap * 31, 1),
+        ] {
+            let mut indexes = Vec::new();
+            let reads = visit_page(&rows, budget, |entry| {
+                assert_eq!(entry.data, vec![entry.index as u8; 256]);
+                indexes.push(entry.index);
+                Ok(())
+            })?;
+            assert_eq!(reads, expected);
+            assert_eq!(indexes, (1..=32).collect::<Vec<_>>());
+        }
+        assert!(visit_page(&rows, payload - 1, |_| panic!("over budget")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_descriptors_and_skipped_frames_break_runs() -> Result<()> {
+        let mut rows = page()?;
+        rows.remove(12);
+        assert_eq!(visit_page(&rows, FRAME_LIMIT, |_| Ok(()))?, 2);
+        rows[6] = page()?.remove(6);
+        assert_eq!(visit_page(&rows, FRAME_LIMIT, |_| Ok(()))?, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn coalesced_page_checks_every_location() -> Result<()> {
+        let mut rows = page()?;
+        rows[12].0 += 1;
+        assert!(visit_page(&rows, FRAME_LIMIT, |_| Ok(())).is_err());
+        rows[12].0 -= 1;
+        rows[12].1.row.term += 1;
+        assert!(visit_page(&rows, FRAME_LIMIT, |_| Ok(())).is_err());
+        rows[12].1.row.term -= 1;
+        let record = &rows[12].1;
+        let mut file = &*record.file;
+        file.seek(SeekFrom::Start(record.row.offset))?;
+        file.write_all(&[0xff])?;
+        let err = visit_page(&rows, FRAME_LIMIT, |_| Ok(())).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"));
+        Ok(())
+    }
 }
