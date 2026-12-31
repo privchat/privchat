@@ -90,7 +90,7 @@ async fn main() -> Result<()> {
     };
     ensure!(!channels || (!raft && settings.is_some()),
         "standalone channels require registered single Msg");
-    for key in ["PRIVCHAT_REMOTE_CALL_SWEEP", "PRIVCHAT_REMOTE_CALL_READS", "PRIVCHAT_REMOTE_CALL_INVITES", "PRIVCHAT_REMOTE_CALL_MUTATIONS"] {
+    for key in ["PRIVCHAT_REMOTE_CALL_SWEEP", "PRIVCHAT_REMOTE_CALL_READS", "PRIVCHAT_REMOTE_CALL_INVITES", "PRIVCHAT_REMOTE_CALL_MUTATIONS", "PRIVCHAT_REMOTE_CALL_PEER"] {
         match std::env::var(key) {
             Ok(v) if v == "1" => ensure!(
                 channels || plans,

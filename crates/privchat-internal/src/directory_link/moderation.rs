@@ -3,6 +3,8 @@ use super::*;
 use crate::moderation::{Action, Audience, Moderation, Predecessor, Target};
 pub const HEADER: &[u8] = b"PC/logic/moderation/1";
 pub const MAX_CHANGE: usize = 64 * 1024;
+// Full-size SDP plus subject, command, device and correlation fields.
+pub const MAX_PEER: usize = MAX_CHANGE + 1024;
 fn direct_field<'a>(r: &mut Reader<'a>, limit: usize) -> Result<Option<&'a str>> {
     let len = u16::from_be_bytes(r.take(2)?.try_into()?);
     if len == u16::MAX {
@@ -62,6 +64,7 @@ pub enum Query<'a> {
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
+    CallPeer(&'a [u8], bool),
     CallMutation(&'a [u8], bool),
     CallInvite(&'a [u8], bool),
     CallSweep(bool),
@@ -173,6 +176,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::CallPeer(data, regional) => {
+                ensure!((1..=MAX_PEER).contains(&data.len()), "invalid call peer");
+                b.put_u8(if regional { 61 } else { 62 });
+                b.put_slice(data);
             }
             Self::CallMutation(data, regional) => {
                 ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid call mutation");
@@ -427,6 +435,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 61 | 62) {
+            ensure!((1..=MAX_PEER).contains(&r.0.len()), "invalid call peer");
+            return Ok((token, Self::CallPeer(r.0, kind == 61)));
         }
         if matches!(kind, 59 | 60) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid call mutation");
@@ -926,6 +938,9 @@ impl Remote<'_> {
         };
         self.view.moderation_call(request, self.trace).await
     }
+    pub async fn call_peer(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::CallPeer(data, regional), self.trace).await
+    }
     pub async fn call_mutation(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::CallMutation(data, regional), self.trace).await
     }
@@ -1378,6 +1393,10 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     for mode in [true, false] {
+        let peer = Query::CallPeer(&[1, 2],mode).encode(t)?;
+        assert!(matches!(Query::decode(&peer)?.1, Query::CallPeer([1,2],m) if m == mode));
+        assert!(Query::CallPeer(&[],mode).encode(t).is_err());
+        assert!(Query::CallPeer(&vec![1; MAX_PEER+1],mode).encode(t).is_err());
         let mutation = Query::CallMutation(&[1, 2],mode).encode(t)?;
         assert!(matches!(Query::decode(&mutation)?.1, Query::CallMutation([1,2],m) if m == mode));
         assert!(Query::CallMutation(&[],mode).encode(t).is_err());

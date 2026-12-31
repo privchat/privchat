@@ -7,7 +7,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use privchat_logic::call_store::{self as store, reads::Lookup};
-use std::collections::BTreeMap;
 pub mod components;
 mod peer;
 mod push;
@@ -27,7 +26,6 @@ fn now() -> i64 {
 fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
     serde_json::to_value(value).map_err(|_| RpcError::internal("Call encoding failed"))
 }
-use privchat_logic::call_push::StoredCall;
 
 #[derive(Clone)]
 pub struct CallService {
@@ -129,10 +127,6 @@ impl CallService {
             CallMediaKind::Video => self.config.video_participant_limit,
         }) as usize
     }
-    // Read authoritative membership, not the in-memory channel cache. DB channel types are 0/1.
-    async fn members(tx:&mut Transaction<'_,Postgres>,channel:u64)->RpcResult<(i16,BTreeMap<u64,(i16,bool)>)>{
-        privchat_logic::call_push::members(tx,channel).await.map_err(Self::membership_error)
-    }
     fn membership_error(e: privchat_logic::call_push::MembershipError) -> RpcError {
         use privchat_logic::call_push::MembershipError;
         match e {
@@ -140,31 +134,6 @@ impl CallService {
             MembershipError::Missing=>RpcError::not_found("Channel unavailable"),
             MembershipError::Unsupported=>RpcError::validation("Calls require a direct or group channel"),
         }
-    }
-    async fn not_blocked(tx:&mut Transaction<'_,Postgres>,a:u64,b:u64)->RpcResult<()>{
-        if privchat_logic::call_push::blocked(tx,a,b).await.map_err(db)? {
-            return Err(RpcError::forbidden("Call blocked by contact policy"));
-        }
-        Ok(())
-    }
-    async fn load(tx: &mut Transaction<'_, Postgres>, id: u64) -> RpcResult<StoredCall> {
-        let value = store::load(tx, id).await.map_err(db)?
-                .ok_or_else(|| RpcError::not_found("Call unavailable"))?;
-        serde_json::from_value(value).map_err(|_| RpcError::internal("Invalid stored call"))
-    }
-    async fn save(
-        tx: &mut Transaction<'_, Postgres>,
-        stored: &StoredCall,
-        notify: bool,
-    ) -> RpcResult<()> {
-        store::save(tx, stored, notify).await.map_err(db)
-    }
-    async fn expire(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        stored: &mut StoredCall,
-    ) -> RpcResult<bool> {
-        store::expire(tx, stored).await.map_err(Self::membership_error)
     }
     pub async fn invite(
         &self,
@@ -309,13 +278,13 @@ impl CallService {
     }
 
     pub async fn active(&self, actor: u64) -> RpcResult<CallActiveResponse> {
-        self.enabled()?;
         if let Some(answer) = self.remote_read(actor, None).await? {
             let Lookup::Active(calls) = answer else {
                 return Err(RpcError::internal("Unexpected call snapshot"));
             };
             return Ok(CallActiveResponse { calls });
         }
+        self.runtime().await?.enabled()?;
         let ids = store::active(&self.pool, actor).await.map_err(db)?;
         let mut calls = Vec::new();
         for id in ids {

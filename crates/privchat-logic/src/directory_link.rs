@@ -152,6 +152,8 @@ pub async fn verify_application_pools(
         for (role, pool) in [
             ("planner", service.planner.as_ref()),
             ("call sweep", service.sweep.as_ref()),
+            ("call mutations", service.mutations.as_ref().map(|(pool, _)| pool)),
+            ("call peer", service.peer.as_ref()),
             ("call invites", service.invites.as_ref()),
             ("history", service.history.as_ref()),
             ("admin reads", service.admin_reads.as_ref()),
@@ -162,7 +164,7 @@ pub async fn verify_application_pools(
                 pools.push((role, pool));
             }
         }
-        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() {
+        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() || service.mutations.is_some() || service.peer.is_some() {
             pools.push(("directory", directory.database()));
         }
     }
@@ -182,6 +184,7 @@ pub struct ModerationService {
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
     sweep: Option<sqlx::PgPool>,
+    peer: Option<sqlx::PgPool>,
     mutations: Option<(sqlx::PgPool, crate::call_store::config::CallConfig)>,
     invites: Option<sqlx::PgPool>,
     sweep_permit: tokio::sync::Semaphore,
@@ -206,6 +209,7 @@ impl ModerationService {
         Ok(Self {
             call_provider: None,
             sweep: None,
+            peer: None,
             mutations: None,
             invites: None,
             sweep_permit: tokio::sync::Semaphore::new(1),
@@ -218,6 +222,19 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub async fn with_call_peers(mut self, url: &str) -> Result<Self> {
+        ensure!(self.mutations.is_some(), "peer signalling requires call mutation configuration");
+        let pool = primary::connect(url, primary::Access::Write, 4).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('privchat_calls','document','UPDATE')
+             AND has_column_privilege('privchat_call_peer_commands','fingerprint','INSERT')
+             AND has_column_privilege('privchat_call_peer_events','payload','INSERT')
+             AND has_column_privilege('privchat_call_peer_rates','count','UPDATE')",
+        ).fetch_one(&pool).await?;
+        ensure!(ready, "missing call peer privileges");
+        self.peer = Some(pool);
+        Ok(self)
     }
     pub async fn with_call_mutations(mut self, url: &str, config: crate::call_store::config::CallConfig) -> Result<Self> {
         config.validate()?;
@@ -522,6 +539,12 @@ impl ModerationService {
                 // Older Msg versions perform a separate privacy read.
                 if channel.is_some() { data.pop(); }
                 data
+            }
+            Query::CallPeer(data, regional) => {
+                let pool = self.peer.as_ref().ok_or_else(|| anyhow::anyhow!("call peer disabled"))?;
+                let (_, config) = self.mutations.as_ref().ok_or_else(|| anyhow::anyhow!("call configuration missing"))?;
+                login_writer::commit_command(pool,d,who,token,
+                    login_writer::Command::CallPeer(data,regional,config)).await?
             }
             Query::CallMutation(data, regional) => {
                 let (pool, config) = self.mutations.as_ref().ok_or_else(|| anyhow::anyhow!("call mutations disabled"))?;
@@ -1146,6 +1169,8 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
+                } else if moderation.as_ref().is_some_and(|m| m.peer.is_some()) {
+                    privchat_internal::directory_link::moderation::MAX_PEER + 73
                 } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some() || m.mutations.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {

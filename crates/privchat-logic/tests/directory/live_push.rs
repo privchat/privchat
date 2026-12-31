@@ -75,11 +75,18 @@ pub(super) async fn exercise(
     let mut config = privchat_logic::call_store::config::CallConfig::default();
     config.enabled = true;
     config.peer.enabled = true;
+    let signaller = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
+        std::env::var("PRIVCHAT_TEST_CALL_PEER_URL")?
+    } else {
+        db.to_owned()
+    };
     let service = ModerationService::connect(db)
         .await?
         .with_channels(&writer)
         .await?
         .with_call_mutations(&mutator, config)
+        .await?
+        .with_call_peers(&signaller)
         .await?
         .with_call_invites(&inviter)
         .await?
@@ -436,7 +443,19 @@ pub(super) async fn check_invites(
     ));
     let reject = command("reject", member, "decline", second.id);
     assert!(matches!(mutate(link,regional,&reject).await?,Change::Changed(r) if r.call.version==2));
-    cleanup_ended(pool, second.id).await
+    cleanup_ended(pool, second.id).await?;
+    anyhow::Context::context(
+        Box::pin(check_peer(
+            pool,
+            link,
+            regional,
+            channel + 100,
+            owner,
+            member,
+        ))
+        .await,
+        "remote peer round trip",
+    )
 }
 
 async fn cleanup_ended(pool: &PgPool, id: u64) -> Result<()> {
@@ -519,5 +538,130 @@ async fn check_mutations(
         mutate(link, true, &winner).await?,
         Change::Denied(_)
     ));
+    Ok(())
+}
+
+use privchat_logic::call_store::peer::{
+    remote as send_peer, Fault, Operation, Request as PeerRequest,
+};
+use privchat_protocol::rpc::call::{
+    CallPeerEventsRequest, CallPeerSignalKind, CallPeerSignalRequest,
+};
+pub(super) fn events(user: i64, device: &str, id: u64, after_seq: u64) -> PeerRequest {
+    PeerRequest {
+        actor: user as u64,
+        device: device.into(),
+        op: Operation::Events(CallPeerEventsRequest {
+            call_id: id,
+            after_seq,
+        }),
+    }
+}
+async fn check_peer(
+    pool: &PgPool,
+    link: &Remote<'_>,
+    regional: bool,
+    channel: i64,
+    owner: i64,
+    member: i64,
+) -> Result<()> {
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id) VALUES($1,0,$2,$3)")
+ .bind(channel).bind(owner).bind(member).execute(pool).await?;
+    let invitation = invitation(channel, owner, member);
+    let id = invitation.id;
+    assert!(matches!(
+        send_invite(link, regional, &invitation).await?,
+        Outcome::Accepted(_)
+    ));
+    let join = command("join", member, "joined", id);
+    assert!(matches!(mutate(link,regional,&join).await?,Change::Joined(r) if r.peer.is_some()));
+    let signal = |actor: i64, device: &str, kind, payload: String| PeerRequest {
+        actor: actor as u64,
+        device: device.into(),
+        op: Operation::Signal(CallPeerSignalRequest {
+            command_id: Uuid::new_v4().to_string(),
+            call_id: id,
+            revision: 1,
+            kind,
+            payload,
+        }),
+    };
+    let offer = signal(
+        owner,
+        &invitation.device,
+        CallPeerSignalKind::Offer,
+        "s".repeat(65536),
+    );
+    let (a, b) = tokio::join!(
+        send_peer(link, regional, &offer),
+        send_peer(link, regional, &offer)
+    );
+    for result in [a?, b?] {
+        assert!(matches!(result,Ok(r) if r.next_seq==1));
+    }
+    let wrong = events(member, "other", id, 0);
+    assert!(matches!(
+        send_peer(link, regional, &wrong).await?,
+        Err(Fault::Denied(_))
+    ));
+    let read = events(member, "joined", id, 0);
+    assert!(
+        matches!(send_peer(link,regional,&read).await?,Ok(r) if r.events.len()==1 && r.events[0].payload.len()==65536)
+    );
+    let mut answer = signal(
+        member,
+        "joined",
+        CallPeerSignalKind::Answer,
+        "answer".into(),
+    );
+    if let Operation::Signal(r) = &mut answer.op {
+        r.command_id = join.req.command_id.clone();
+    }
+    assert!(matches!(
+        send_peer(link, regional, &answer).await?,
+        Err(Fault::Invalid(_))
+    ));
+    let answer = signal(
+        member,
+        "joined",
+        CallPeerSignalKind::Answer,
+        "answer".into(),
+    );
+    assert!(matches!(send_peer(link,regional,&answer).await?,Ok(r) if r.next_seq==2));
+    let ice = signal(
+        owner,
+        &invitation.device,
+        CallPeerSignalKind::Ice,
+        r#"{"candidate":"candidate","sdpMLineIndex":0}"#.into(),
+    );
+    assert!(matches!(send_peer(link,regional,&ice).await?,Ok(r) if r.next_seq==3));
+    let delta = events(member, "joined", id, 1);
+    assert!(
+        matches!(send_peer(link,regional,&delta).await?,Ok(r) if r.next_seq==3 && r.events.len()==1 && r.events[0].seq==3)
+    );
+    // A legal full journal may exceed the directory's ordinary 1 MiB response size.
+    let candidate = serde_json::json!({"candidate":"x".repeat(8100),"sdpMLineIndex":0}).to_string();
+    sqlx::query("INSERT INTO privchat_call_peer_events(call_id,seq,revision,kind,payload,from_user_id,expires_at) SELECT $1,n,1,'ice',$2,$3,$4 FROM generate_series(4,512) n")
+ .bind(channel).bind(candidate).bind(owner).bind(chrono::Utc::now().timestamp_millis()+60000).execute(pool).await?;
+    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{peer_seq}','512') WHERE call_id=$1").bind(channel).execute(pool).await?;
+    assert!(
+        matches!(anyhow::Context::context(send_peer(link,regional,&read).await,"full peer journal")?,Ok(r) if r.next_seq==512 && r.events.len()==511)
+    );
+    let end = command("end", owner, &invitation.device, id);
+    assert!(matches!(
+        mutate(link, regional, &end).await?,
+        Change::Changed(_)
+    ));
+    assert!(matches!(
+        send_peer(link, regional, &read).await?,
+        Err(Fault::Denied(_))
+    ));
+    let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM privchat_call_peer_events WHERE call_id=$1) AND NOT EXISTS(SELECT FROM privchat_call_peer_commands WHERE call_id=$1) AND NOT EXISTS(SELECT FROM privchat_call_peer_rates WHERE call_id=$1)").bind(channel).fetch_one(pool).await?;
+    assert!(empty);
+    cleanup_ended(pool, id).await?;
+    sqlx::query("DELETE FROM privchat_channels WHERE channel_id=$1")
+        .bind(channel)
+        .execute(pool)
+        .await?;
     Ok(())
 }

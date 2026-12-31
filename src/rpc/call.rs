@@ -127,11 +127,11 @@ async fn handle(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcError::unauthorized("Authenticated device required"))?;
-    let runtime = service.runtime().await?;
-    let service = &runtime;
     let invalid = |_| RpcError::validation("Invalid call request");
     match route {
         CALL_PUSH_REGISTER | CALL_PUSH_UNREGISTER => {
+            let runtime = service.runtime().await?;
+            let service = &runtime;
             let raw = ctx
                 .session_id
                 .as_deref()
@@ -195,7 +195,7 @@ async fn handle(
                 )
                 .await?
         )),
-        routes::CAPABILITIES => Ok(json!(service.capabilities())),
+        routes::CAPABILITIES => Ok(json!(service.runtime().await?.capabilities())),
         routes::INVITE => {
             service
                 .invite(

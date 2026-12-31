@@ -414,4 +414,4 @@ mod wire;
 #[cfg(feature = "directory-link")]
 pub use wire::remote;
 #[cfg(feature = "directory-link")]
-pub(crate) use wire::serve;
+pub(crate) use wire::{runtime, serve};

@@ -105,16 +105,6 @@ fn state_name(state: &CallState) -> &'static str {
     }
 }
 
-pub async fn save(
-    tx: &mut Transaction<'_, Postgres>,
-    stored: &StoredCall,
-    notify: bool,
-) -> Result<()> {
-    let state = state_name(&stored.call.state);
-    sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(call_id) DO UPDATE SET state=EXCLUDED.state,document=EXCLUDED.document,updated_at=EXCLUDED.updated_at")
-            .bind(stored.call.call_id as i64).bind(stored.call.channel_id as i64).bind(state).bind(sqlx::types::Json(stored)).bind(now()).execute(&mut **tx).await?;
-    save_effects(tx, stored, notify).await
-}
 async fn save_effects(tx: &mut Tx<'_>, stored: &StoredCall, notify: bool) -> Result<()> {
     crate::call_push::reconcile(tx, stored).await?;
     if notify {
@@ -158,27 +148,27 @@ pub async fn sweep_peer(tx: &mut Tx<'_>) -> Result<()> {
     Ok(())
 }
 
-pub async fn peer_count(tx: &mut Tx<'_>, call: u64, actor: u64, op: &str) -> Result<i32> {
+async fn peer_count(tx: &mut Tx<'_>, call: u64, actor: u64, op: &str) -> Result<i32> {
     sqlx::query_scalar("INSERT INTO privchat_call_peer_rates(call_id,user_id,operation,bucket,count) VALUES($1,$2,$3,$4,1) ON CONFLICT(call_id,user_id,operation) DO UPDATE SET bucket=EXCLUDED.bucket,count=CASE WHEN privchat_call_peer_rates.bucket=EXCLUDED.bucket THEN privchat_call_peer_rates.count+1 ELSE 1 END RETURNING count")
         .bind(call as i64).bind(actor as i64).bind(op).bind(now()/10000).fetch_one(&mut **tx).await
 }
 
 #[derive(sqlx::FromRow)]
-pub struct PeerCommand {
+struct PeerCommand {
     pub call_id: i64,
     pub fingerprint: String,
     pub seq: i64,
     pub expires_at: i64,
 }
 #[derive(sqlx::FromRow)]
-pub struct PeerEvent {
+struct PeerEvent {
     pub seq: i64,
     pub revision: i64,
     pub kind: String,
     pub payload: String,
     pub from_user_id: i64,
 }
-pub async fn peer_command(
+async fn peer_command(
     tx: &mut Tx<'_>,
     actor: u64,
     device: &str,
@@ -187,19 +177,19 @@ pub async fn peer_command(
     sqlx::query_as("SELECT call_id,fingerprint,seq,expires_at FROM privchat_call_peer_commands WHERE user_id=$1 AND device_id=$2 AND command_id=$3")
         .bind(actor as i64).bind(device).bind(id).fetch_optional(&mut **tx).await
 }
-pub async fn control_exists(tx: &mut Tx<'_>, actor: u64, device: &str, id: &str) -> Result<bool> {
+async fn control_exists(tx: &mut Tx<'_>, actor: u64, device: &str, id: &str) -> Result<bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_call_commands WHERE user_id=$1 AND device_id=$2 AND command_id=$3)")
         .bind(actor as i64).bind(device).bind(id).fetch_one(&mut **tx).await
 }
-pub async fn peer_event(tx: &mut Tx<'_>, call: u64, seq: i64) -> Result<Option<PeerEvent>> {
+async fn peer_event(tx: &mut Tx<'_>, call: u64, seq: i64) -> Result<Option<PeerEvent>> {
     sqlx::query_as("SELECT seq,revision,kind,payload,from_user_id FROM privchat_call_peer_events WHERE call_id=$1 AND seq=$2 AND expires_at>$3")
         .bind(call as i64).bind(seq).bind(now()).fetch_optional(&mut **tx).await
 }
-pub async fn peer_events(tx: &mut Tx<'_>, call: u64) -> Result<Vec<PeerEvent>> {
+async fn peer_events(tx: &mut Tx<'_>, call: u64) -> Result<Vec<PeerEvent>> {
     sqlx::query_as("SELECT seq,revision,kind,payload,from_user_id FROM privchat_call_peer_events WHERE call_id=$1 AND expires_at>$2 ORDER BY seq LIMIT 512")
         .bind(call as i64).bind(now()).fetch_all(&mut **tx).await
 }
-pub async fn peer_capacity(tx: &mut Tx<'_>, call: u64) -> Result<bool> {
+async fn peer_capacity(tx: &mut Tx<'_>, call: u64) -> Result<bool> {
     sqlx::query("DELETE FROM privchat_call_peer_events WHERE call_id=$1 AND expires_at<=$2")
         .bind(call as i64)
         .bind(now())
@@ -210,7 +200,7 @@ pub async fn peer_capacity(tx: &mut Tx<'_>, call: u64) -> Result<bool> {
         .fetch_one(&mut **tx)
         .await
 }
-pub async fn append_peer(
+async fn append_peer(
     tx: &mut Tx<'_>,
     actor: u64,
     device: &str,
@@ -448,3 +438,4 @@ pub mod reads;
 pub mod invite;
 pub mod config;
 pub mod mutation;
+pub mod peer;

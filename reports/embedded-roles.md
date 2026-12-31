@@ -3836,8 +3836,8 @@ claim and discards the history link, so retries must retain the existing
 call-summary deduplication key.
 
 Independent Logic can handle expiry, reads, invitations and transitions
-using the options below. Signalling and RTC administration still need
-service contracts that keep transactions inside independent Logic.
+using the options below. Signalling can use the same writer. RTC
+administration still uses the embedded adapter.
 The separate remote device binding and push delivery options are unchanged.
 
 ## Independent Logic call expiry
@@ -3960,7 +3960,7 @@ cannot take over the claim. Heartbeats and same-device SFU renewals
 preserve the call version. Expiry can still commit when admission fails.
 The state, effects and reply journal share a PostgreSQL transaction
 fenced against writer changes. These commands do not enter the Raft log.
-Peer signalling and the media cleanup worker still use the root adapter.
+The media cleanup worker still uses the root adapter.
 
 ## Writer lock diagnostics during soak
 
@@ -3972,3 +3972,42 @@ allowlisted category for session contention, missing session, ownership
 loss, I/O failure, query error or query timeout, without retaining database
 error text. Session access and the query share the existing five-second
 deadline. Any failed check still terminates the writer.
+
+## Remote peer signalling
+
+Configure the call mutation writer first. Set
+`PRIVCHAT_CALL_PEER_DATABASE_URL` on Logic and enable `peer.enabled` in
+its call configuration. Both pools must identify the same PostgreSQL
+database as the directory and business writers. For the standalone role
+see `CALL_PEER_GRANTS` in `scripts/directory_fixture.py`. Upgrade Logic
+before setting `PRIVCHAT_REMOTE_CALL_PEER=1` on a registered standalone
+Msg or regional planner. This switch covers both signal and events RPCs.
+It is independent of the invitation and mutation switches. A failed
+request never falls back to the local database.
+
+Msg forwards the authenticated user and device over mTLS msgtrans with
+the trace in metadata. Operations 61 (regional) and 62 (standalone)
+carry an offer, answer, candidate or cursor query. Allow 64 KiB of SDP
+plus 1 KiB for the internal envelope. ICE remains limited to 8 KiB.
+The reply has a separate 5 MiB bound for the current negotiation, up to
+512 journal entries. The directory snapshot size and other command
+limits are unchanged.
+
+Logic checks the active writer, RTC policy, direct membership, winning
+device, lease and block list before replay or delivery. Control and peer
+commands serialize on the same command identity. A retry of the original
+signal returns its original sequence while its revision is live.
+Authorized attempts consume the rate budget even on a rejected revision.
+Reads exclude the caller's own events and return the journal head, which
+can exceed the last visible event. Ending a peer call clears the events,
+command records and rate counters in the terminal transaction. Keep SDP
+and ICE out of logs, traces, timeline events and Raft. Do not enable
+PostgreSQL bind parameter logging for these roles.
+
+The directory fixture checks a 65,536-byte offer, concurrent replay,
+device rejection, shared command IDs, cursor filtering, a 512-entry
+journal and terminal cleanup on standalone and regional paths. The
+first local integration execution returned "Logic deadline elapsed"
+without identifying the operation. A rerun with additional test error
+context passed without changing the RPC deadline. The original timeout
+remains unattributed and is not evidence of a passed soak.

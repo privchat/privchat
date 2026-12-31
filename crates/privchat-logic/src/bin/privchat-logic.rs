@@ -90,6 +90,8 @@ async fn main() -> Result<()> {
     let call_settings = std::env::var_os("PRIVCHAT_CALL_PUSH_CONFIG");
     ensure!(call_settings.is_none() || args[0] == "--reads", "call push requires --reads");
     let mutations = std::env::var_os("PRIVCHAT_CALL_MUTATION_DATABASE_URL");
+    let peers = std::env::var_os("PRIVCHAT_CALL_PEER_DATABASE_URL");
+    ensure!(peers.is_none() || mutations.is_some(), "call peers require call mutations");
     let rtc = std::env::var_os("PRIVCHAT_CALL_CONFIG");
     ensure!(mutations.is_some() == rtc.is_some() && (mutations.is_none() || args[0] == "--reads"),
         "call mutations require --reads, PRIVCHAT_CALL_CONFIG and PRIVCHAT_CALL_MUTATION_DATABASE_URL");
@@ -120,6 +122,9 @@ async fn main() -> Result<()> {
         if let Some(path) = rtc {
             let config = serde_json::from_slice(&std::fs::read(path)?)?;
             service = service.with_call_mutations(&std::env::var("PRIVCHAT_CALL_MUTATION_DATABASE_URL")?, config).await?;
+        }
+        if peers.is_some() {
+            service = service.with_call_peers(&std::env::var("PRIVCHAT_CALL_PEER_DATABASE_URL")?).await?;
         }
         if invites.is_some() {
             service = service.with_call_invites(&std::env::var("PRIVCHAT_CALL_INVITE_DATABASE_URL")?).await?;

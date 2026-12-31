@@ -41,29 +41,7 @@ pub(crate) async fn serve(
 ) -> Result<Vec<u8>> {
     let (nonce, mode, input): (Uuid, bool, Mutation) = codec().deserialize(data)?;
     ensure!(mode == regional, "invalid mutation mode");
-    lock_runtime(tx).await?;
-    let mut config = local.clone();
-    if let Some((_, row)) = rtc_settings(tx).await? {
-        let settings: Settings = serde_json::from_value(row)?;
-        ensure!(
-            settings.livekit_url.is_empty() || valid_managed_url(&settings.livekit_url),
-            "invalid managed RTC URL"
-        );
-        for (name, pinned) in [
-            (&settings.api_key_env, &local.api_key_env),
-            (&settings.api_secret_env, &local.api_secret_env),
-        ] {
-            ensure!(
-                (name.is_empty() && settings.livekit_url.is_empty())
-                    || (name == pinned && valid_env_name(name)),
-                "managed RTC credential reference rejected"
-            );
-        }
-        config.enabled = settings.enabled;
-        config.livekit_url = settings.livekit_url;
-    }
-    ensure!(config.enabled, "calls disabled");
-    config.validate()?;
+    let config = runtime(tx, local).await?;
     let credentials = if !config.livekit_url.is_empty() {
         Some((
             required(&config.api_key_env)?,
@@ -115,4 +93,31 @@ pub async fn remote(link: &Remote<'_>, regional: bool, input: &Mutation) -> Resu
         );
     }
     Ok(result)
+}
+
+pub(crate) async fn runtime(tx: &mut Tx<'_>, local: &CallConfig) -> Result<CallConfig> {
+    lock_runtime(tx).await?;
+    let mut config = local.clone();
+    if let Some((_, row)) = rtc_settings(tx).await? {
+        let settings: Settings = serde_json::from_value(row)?;
+        ensure!(
+            settings.livekit_url.is_empty() || valid_managed_url(&settings.livekit_url),
+            "invalid managed RTC URL"
+        );
+        for (name, pinned) in [
+            (&settings.api_key_env, &local.api_key_env),
+            (&settings.api_secret_env, &local.api_secret_env),
+        ] {
+            ensure!(
+                (name.is_empty() && settings.livekit_url.is_empty())
+                    || (name == pinned && valid_env_name(name)),
+                "managed RTC credential reference rejected"
+            );
+        }
+        config.enabled = settings.enabled;
+        config.livekit_url = settings.livekit_url;
+    }
+    ensure!(config.enabled, "calls disabled");
+    config.validate()?;
+    Ok(config)
 }

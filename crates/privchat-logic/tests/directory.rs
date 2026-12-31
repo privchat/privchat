@@ -358,7 +358,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
             "team_id":"test","key_id":"test","private_key_path":path("push.key")}
     }))?)?;
     fs::write(path("rtc.json"), serde_json::to_vec(&json!({
-        "enabled":true, "livekit_url":"wss://media.invalid",
+        "enabled":true, "peer":{"enabled":true}, "livekit_url":"wss://media.invalid",
         "api_key_env":"PC_FIXTURE_RTC_KEY", "api_secret_env":"PC_FIXTURE_RTC_SECRET"
     }))?)?;
     let launch = |i: usize| -> Result<Server> {
@@ -372,6 +372,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_CALL_PEER_DATABASE_URL")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_PEER_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_MUTATION_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_MUTATION_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_CONFIG")
@@ -2716,6 +2718,8 @@ async fn check_push_handoff(
         .execute(pool)
         .await?;
     assert!(read(push_link, true, member as u64, None).await.is_err());
+    let stale_peer = live_push::events(owner, "stale", g as u64, 0);
+    assert!(privchat_logic::call_store::peer::remote(push_link,true,&stale_peer).await.is_err());
     let stale_command = live_push::command("heartbeat", owner, "stale", g as u64);
     assert!(privchat_logic::call_store::mutation::remote(push_link, true, &stale_command).await.is_err());
     let stale_invite = live_push::invitation(g, owner, member);
