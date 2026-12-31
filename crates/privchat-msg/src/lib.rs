@@ -10,6 +10,8 @@ pub mod config;
 pub mod forward;
 pub mod log_context;
 pub mod storage;
+use crate as kernel;
+pub mod runtime;
 pub mod projector;
 #[path = "region/pressure.rs"]
 pub mod pressure;
@@ -166,3 +168,6 @@ mod storage_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod runtime_test;

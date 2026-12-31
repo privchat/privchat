@@ -379,11 +379,6 @@ impl<C: Inspect> Disk<C> {
         *self.view.write().unwrap() = View::rebuild::<C>(index)?;
         self.publish(state)
     }
-    pub fn ordinary_entry(e: &Entry) -> bool {
-        e.get_entry_type() == EntryType::EntryNormal
-            && !e.data.is_empty()
-            && shard::Ticket::unpack(&e.context).is_ok_and(|(_, ctx)| shard::epoch(ctx).is_ok())
-    }
     pub fn save_ready(
         &mut self,
         must_sync: bool,
@@ -399,7 +394,7 @@ impl<C: Inspect> Disk<C> {
                 .as_ref()
                 .is_none_or(|h| h.term == self.hard.term && h.vote == self.hard.vote)
             && !applied.is_empty()
-            && applied.iter().all(Self::ordinary_entry);
+            && applied.iter().all(shard::ordinary_entry);
         self.commit(entries, hs, applied, configs, !replayable)?;
         Ok(replayable)
     }

@@ -6,6 +6,7 @@ use privchat_internal::ports::{SequenceRepair, RouteWrite};
 use privchat_msg::projector::Decode;
 #[cfg(test)]
 use privchat_msg::projector::{run_projector, verify_initial_prefix, log_term};
+#[cfg(test)]
 pub(super) use privchat_msg::projector::Stats;
 use privchat_msg::bootstrap::{self, Bound, Projector, Workers};
 #[cfg(test)]

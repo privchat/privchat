@@ -6,46 +6,8 @@ use std::{fmt::Write as _, io::Write as _, path::Path, time::SystemTime};
 use std::sync::atomic::Ordering::Relaxed;
 pub(super) use privchat_msg::metrics::{Flush, Waits};
 
-// Break down successful FULL saves by the entries actually appended on
-// this voter. This is independent of coordinator admission batches. Read
-// only the native external JSON tag, never deserialize message bodies here.
-// New encodings, control records and metadata-only saves fall into "other".
-#[derive(Default)]
-pub(super) struct AppendMix {
-    timeline: Flush,
-    receipt: Flush,
-    mixed: Flush,
-    other: Flush,
-}
-impl AppendMix {
-    pub(super) fn record(&mut self, entries: &[Entry], us: u64) {
-        let mut tags = 0;
-        for e in entries {
-            if e.get_entry_type() != EntryType::EntryNormal {
-                return self.other.record(us);
-            }
-            if e.data.starts_with(br#"{"V1":"#) {
-                tags |= 1;
-            } else if e.data.starts_with(br#"{"Delivered":"#) {
-                tags |= 2;
-            } else {
-                return self.other.record(us);
-            }
-        }
-        match tags {
-            1 => self.timeline.record(us),
-            2 => self.receipt.record(us),
-            3 => self.mixed.record(us),
-            _ => self.other.record(us),
-        }
-    }
-    fn publish(&self, gauge: &mut impl FnMut(&str, u64)) {
-        self.timeline.publish("append_v1", gauge);
-        self.receipt.publish("append_receipt", gauge);
-        self.mixed.publish("append_mixed", gauge);
-        self.other.publish("append_other", gauge);
-    }
-}
+#[cfg(test)]
+use privchat_msg::metrics::AppendMix;
 
 #[test]
 fn full_save_mix_counts_each_local_append_once() -> Result<()> {

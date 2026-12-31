@@ -4,16 +4,15 @@
 //! completes a waiting client proposal.
 use super::*;
 
-pub(super) use privchat_msg::log_context::{BIND, Binding, Ticket, encode};
-#[cfg(test)]
-pub(super) use privchat_msg::log_context::proposal_bytes;
-pub(super) use privchat_msg::forward::Forward;
+pub(super) use kernel::forward::Forward;
+pub(super) use kernel::log_context::{encode, Binding, Ticket, BIND};
 
-impl Node {
-    pub(super) fn ticket(&mut self) -> Ticket {
-        self.forward.ticket(self.raw.store().owner, self.raw.raft.term)
+impl<C: Inspect + 'static> Node<C> {
+    pub fn ticket(&mut self) -> Ticket {
+        self.forward
+            .ticket(self.raw.store().owner, self.raw.raft.term)
     }
-    pub(super) fn bind_owner(&mut self, owner: Binding) -> Result<()> {
+    pub fn bind_owner(&mut self, owner: Binding) -> Result<()> {
         let disk = self.raw.store();
         if self.raw.raft.state != StateRole::Leader
             || self.raw.raft.term != self.forward.leader_term
@@ -43,15 +42,17 @@ impl Node {
     // A refusal is narrowly scoped to the authenticated leader and the
     // exact outstanding tickets. It never advances a cursor or returns ACK.
     fn receive_refusal(&mut self, m: &Message, owner: Binding) -> Result<()> {
-        if self.config.group == 0 || m.to != self.config.node_id || owner != self.raw.store().owner {
+        if self.config.group == 0 || m.to != self.config.node_id || owner != self.raw.store().owner
+        {
             return Ok(());
         }
-        self.forward.receive_refusal(m, owner, self.raw.raft.leader_id, self.raw.raft.term)
+        self.forward
+            .receive_refusal(m, owner, self.raw.raft.leader_id, self.raw.raft.term)
     }
 
     // TTL is unnecessary for admission. Both elections are encoded and
     // duplicate serial numbers are rejected even after reconnects.
-    pub(super) fn receive_shard(&mut self, m: Message, owner: Binding) -> Result<()> {
+    pub fn receive_shard(&mut self, m: Message, owner: Binding) -> Result<()> {
         if m.reject {
             return self.receive_refusal(&m, owner);
         }
@@ -87,13 +88,13 @@ impl Node {
         if m.get_msg_type() != MessageType::MsgPropose {
             return Ok(());
         }
-        let latest = privchat_msg::log_context::forwarded_batch(
+        let latest = kernel::log_context::forwarded_batch(
             &self.config,
             owner,
             self.raw.raft.term,
             self.forward.last,
             &m.entries,
-            |bytes| serde_json::from_slice::<regional::Image>(bytes)?.validate(),
+            |bytes| C::inspect(bytes).map(|_| ()),
         )?;
         if latest.is_none() {
             return Ok(());
@@ -138,26 +139,33 @@ impl Node {
         }
         Ok(())
     }
-    pub(super) fn forward_batch(
-        &mut self,
-        mut msg: Message,
-        replies: Vec<WriteAnswer>,
-    ) -> Result<()> {
+    pub fn forward_batch(&mut self, mut msg: Message, replies: Vec<WriteAnswer>) -> Result<()> {
         let to = self.raw.raft.leader_id;
         if to == 0 {
             return Ok(());
         }
         msg.to = to;
         let local = to == self.config.node_id;
-        self.forward.submit(&mut msg, replies, self.raw.store().owner, self.raw.raft.term, |frame| {
-            if local { Ok(true) } else { self.send_budget.enqueue(self.config.group, &self.outbound, frame) }
-        })?;
+        self.forward.submit(
+            &mut msg,
+            replies,
+            self.raw.store().owner,
+            self.raw.raft.term,
+            |frame| {
+                if local {
+                    Ok(true)
+                } else {
+                    self.send_budget
+                        .enqueue(self.config.group, &self.outbound, frame)
+                }
+            },
+        )?;
         if local {
             self.receive_shard(msg, self.raw.store().owner)?;
         }
         Ok(())
     }
-    pub(super) fn send_progress(&mut self, owner: Binding, pos: u64) -> Result<()> {
+    pub fn send_progress(&mut self, owner: Binding, pos: u64) -> Result<()> {
         let leader = self.raw.raft.leader_id;
         if leader != 0 && leader != self.config.node_id {
             let mut m = Message {

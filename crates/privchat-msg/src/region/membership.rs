@@ -34,7 +34,7 @@ fn change(node_id: u64, ty: ConfChangeType) -> ConfChangeSingle {
     }
 }
 
-impl Node {
+impl<C: Inspect + 'static> Node<C> {
     fn checkpoint(&mut self, end: u64) -> Result<()> {
         let disk = self.raw.store();
         ensure!(
@@ -48,7 +48,7 @@ impl Node {
         Ok(())
     }
 
-    pub(super) async fn maintain(&mut self, c: &Config, persisted: u64) -> Result<()> {
+    pub async fn maintain(&mut self, c: &Config, persisted: u64) -> Result<()> {
         let disk = self.raw.store();
         if let Some(job) = &self.archive {
             if !job.is_finished() {

@@ -1,7 +1,12 @@
 //! Stable log context used by the coordinator, shard followers and WAL replay.
 use anyhow::{ensure, Context, Result};
 use prost::Message as _;
-use raft::prelude::Entry;
+use raft::prelude::{Entry, EntryType};
+pub fn ordinary_entry(e: &Entry) -> bool {
+    e.get_entry_type() == EntryType::EntryNormal
+        && !e.data.is_empty()
+        && Ticket::unpack(&e.context).is_ok_and(|(_, ctx)| epoch(ctx).is_ok())
+}
 
 pub const MOVE: &[u8] = b"partition-move-v1:";
 pub const DATA: &[u8] = b"partition-data-v1:";

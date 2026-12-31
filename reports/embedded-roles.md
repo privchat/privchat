@@ -4632,3 +4632,34 @@ The binary passed 107 tests. Across both suites all 185 passing test
 names from ca95110 were retained, with two new admission tests. Six
 fixture or benchmark tests were skipped. End-to-end performance still
 requires release acceptance.
+
+### Raft voter runtime
+
+The Msg library now constructs voters and runs the Ready loop, bounded
+parallel WAL workers, membership changes, archive publication and shard
+forwarding. Its image inspector is supplied by the caller. The compatibility
+executable still supplies the production business image, RPC runtime and
+startup wiring. The instrumented executable uses the same voter source
+with the fault-enabled WAL.
+
+The standalone three-voter test uses in-process transport and real WAL
+files. It verifies that a local append alone cannot advance apply. After
+replication it closes all three stores before the deferred marker flush,
+checks the raw record in each reopened log, elects a different voter and
+checks the recovered timeline and applied prefix on all three. The first
+test draft expected apply to recover immediately on open. That assumption
+failed because replayable markers can lag durable records.
+
+The standalone library suite passed 82 tests with one ignored. The Msg
+executable suite passed 107 with five ignored. The production code path
+also linked in the dev profile without test instrumentation.
+
+### Directory preflight on 2c2e3cc
+
+Profile phase3-20261231224710 passed monolith and split metadata integration.
+The first directory run exceeded the Logic deadline while reading a full
+peer event journal. Three diagnostic reruns of the same frozen executable
+passed both directory cases in 15.35, 15.66 and 16.34 seconds respectively.
+These times cover both cases, not the individual RPC. The 500 ms RPC budget
+was unchanged. The original preflight remains failed and the cause of the
+intermittent timeout remains open.
