@@ -4852,3 +4852,20 @@ with the same public session number and preservation of the replacement
 delivery token. The server dependency check passed. This checks isolation,
 not a throughput or tail latency improvement. The running soak uses an
 earlier revision.
+
+### Standalone regional authority
+
+The Msg library now implements Authority, including submission, read
+barriers, journal reads, generation reuse, projection waits and partition
+handoff. The binary provides the business image classifier and read timing
+hook. Application assembly and the embedded projector still link the root
+package. The handoff test moves ownership after apply and verifies that a
+new owner at 999 cannot release a write awaiting 42 on the original group.
+
+After correcting fixture access to the WAL window, the final pass ran 97
+standalone tests, 105 binary tests (including the same authority fixture),
+three explicit PostgreSQL recovery cases and the two-Logic directory test.
+The dev binary linked. The first directory run timed out on the full peer
+journal. An isolated timed rerun measured 26.9 and 19.9 ms for 4,222,182
+byte responses. The intermittent failure remains open. No timeout changed.
+Release and soak results for prior revisions do not cover this change.

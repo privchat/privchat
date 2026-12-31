@@ -1,38 +1,7 @@
-//! Bind the standalone WAL reader to the coordinator's observation hook.
-use super::*;
+//! Recovery fixtures for the coordinator WAL reader.
 pub(super) use privchat_msg::hot_pages::HotPages;
 #[cfg(test)]
-#[path = "../window.rs"]
-mod window;
-#[cfg(not(test))]
-use privchat_msg::window;
-#[cfg(test)]
-use super::kernel;
-
-impl Client {
-    fn window(&self) -> window::Window<'_> {
-        window::Window {
-            reads: self.reads(),
-            readers: &self.readers,
-            paths: &self.paths,
-            hot_pages: &self.hot_pages,
-            routes: &self.routes,
-            reached: regional::submit_read_index_reached,
-        }
-    }
-
-    pub(super) async fn batch_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
-        self.window().batch_heads(ids).await
-    }
-
-    pub(super) async fn tail(&self, channel: u64, after: u64) -> Result<Option<authority::DifferenceTail>> {
-        self.window().tail(channel, after).await
-    }
-
-    pub(super) async fn wait_message(&self, channel: u64, sender: u64) -> Result<(authority::SubmitRead, Option<(i64, i64)>)> {
-        self.window().wait_message(channel, sender).await
-    }
-}
+use super::*;
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -174,6 +143,7 @@ pub(super) mod tests {
         let (_a, first) = watch::channel(2);
         let (b, second) = watch::channel(1);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: (0..2).map(|_| metrics::Waits::default()).collect(),
             paths: vec![PathBuf::new(), path.clone()],
@@ -322,6 +292,7 @@ pub(super) mod tests {
         let (_first, first) = watch::channel(9);
         let (second_tx, second) = watch::channel(7);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: (0..2).map(|_| metrics::Waits::default()).collect(),
             paths: vec![PathBuf::new(); 2],
@@ -387,6 +358,7 @@ pub(super) mod tests {
         let (a, first) = watch::channel(8);
         let (b, second) = watch::channel(7);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: (0..2).map(|_| metrics::Waits::default()).collect(),
             paths: vec![PathBuf::new(); 2],
@@ -495,6 +467,7 @@ pub(super) mod tests {
         let (_primary, first) = watch::channel(1);
         let (progress, second) = watch::channel(1);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: vec![metrics::Waits::default(), metrics::Waits::default()],
             paths: vec![dir.path().join("unused"), path],
@@ -546,6 +519,7 @@ pub(super) mod tests {
         let (calls, mut queue) = mpsc::channel(4);
         let (progress, rx) = watch::channel(1);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: vec![metrics::Waits::default()],
             paths: vec![path.clone()],
@@ -839,6 +813,7 @@ pub(super) mod tests {
         let (calls, mut queue) = mpsc::channel(4);
         let (progress, rx) = watch::channel(1);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: vec![metrics::Waits::default()],
             paths: vec![path.clone()],

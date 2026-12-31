@@ -2,6 +2,7 @@
 //! the compatibility binary and its embedded application dependencies.
 pub const FRAME_LIMIT: usize = 2 * 1024 * 1024;
 pub mod admission;
+pub mod client;
 pub mod image;
 pub mod archive;
 pub mod batching;

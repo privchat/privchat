@@ -2,11 +2,10 @@
 //! as its PG cursor. Until that transaction completes the partition stays frozen.
 use super::*;
 use privchat_internal::ports::RouteWrite;
-pub(super) use privchat_msg::log_context::MOVE;
+#[cfg(test)]
+use privchat_msg::log_context::MOVE;
 #[cfg(test)]
 use privchat_msg::log_context::epoch;
-pub(super) use privchat_msg::routing::Plan;
-pub(super) use privchat_msg::series::Routes;
 #[cfg(test)]
 pub(super) use privchat_msg::series::series_outcome;
 #[cfg(test)]
@@ -40,131 +39,23 @@ pub(super) fn message_scope(image: &regional::Image) -> Option<(u64, u64)> {
     e.message_scope()
 }
 
+#[cfg(test)]
 impl Client {
-    #[cfg(test)]
     pub(super) async fn read_route(
         &self,
         partition: usize,
     ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<Route>>> {
         route_guard(&self.routes[partition], ROUTE_WAIT).await
     }
+}
 
-    pub(super) async fn submit(
-        &self,
-        group: usize,
-        data: Vec<u8>,
-        context: Vec<u8>,
-    ) -> Result<u64> {
-        self.enqueue(group, data, context, false).await
-    }
-
-    fn proposals(&self) -> privchat_msg::proposals::Proposals<'_> {
-        privchat_msg::proposals::Proposals {
-            budget: &self.budget,
-            waits: &self.waits,
-            calls: &self.calls,
-            routes: &self.routes,
-        }
-    }
-
-    async fn enqueue(&self, group: usize, data: Vec<u8>, context: Vec<u8>, delivery: bool) -> Result<u64> {
-        self.proposals().enqueue(group, data, context, delivery).await
-    }
-
-    pub(super) async fn route_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
-        self.proposals().route_series(entries).await
-    }
-
-    pub(super) async fn route_message(&self, proposal: authority::MessageProposal) -> Result<(usize, u64)> {
-        self.proposals().route_message(proposal).await
-    }
-
-    pub(super) async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
-        ensure!(
-            bytes.len() <= FRAME_LIMIT / 2,
-            "event exceeds regional entry budget"
-        );
-        if self.persisted.len() == 1 {
-            return Ok((0, self.submit(0, bytes, vec![]).await?));
-        }
-        let image = serde_json::from_slice(&bytes)?;
-        let p = partition(&image)?;
-        let delivery = matches!(image, regional::Image::Delivered(_));
-        let keys = message_scope(&image);
-        drop(image);
-        self.proposals().route_partition(p, bytes, delivery, keys).await
-    }
-
-    pub(super) async fn monitor(&self, path: PathBuf) -> Result<()> {
-        if self.persisted.len() == 1 {
-            return std::future::pending().await;
-        }
-        let mut previous = String::new();
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let file = path.clone();
-            let input =
-                match tokio::task::spawn_blocking(move || super::plan_file::read(&file)).await? {
-                    Ok(Some(input)) => input,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        eprintln!("partition plan read failed: {e}");
-                        continue;
-                    }
-                };
-            if previous == input {
-                continue;
-            }
-            let parsed: Result<Plan> = (|| {
-                let p: Plan = toml::from_str(&input)?;
-                p.validate(self.persisted.len())?;
-                Ok(p)
-            })();
-            let plan = match parsed {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("partition plan rejected: {e}");
-                    previous = input;
-                    continue;
-                }
-            };
-            let start = std::time::Instant::now();
-            let mut guard = self.routes[plan.partition].write().await;
-            let locked = start.elapsed();
-            if *guard != Some((plan.from, plan.epoch)) {
-                eprintln!("partition plan stale or already applied: {plan:?}");
-                previous = input;
-                continue;
-            }
-            if self.barrier().await.is_err() {
-                continue;
-            }
-            let drained = start.elapsed();
-            // Never unlock on ambiguous submission. Terminate the serving
-            // process and rebuild the directory after replay instead.
-            let ctx = [MOVE, &serde_json::to_vec(&plan)?].concat();
-            *guard = None;
-            let index = match self.submit(plan.from, vec![], ctx).await {
-                Ok(index) => index,
-                Err(e) if e.is::<authority::AdmissionRejected>() => {
-                    *guard = Some((plan.from, plan.epoch));
-                    eprintln!("partition handoff deferred: {e}");
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let applied = start.elapsed();
-            let mut pos = self.persisted[plan.from].clone();
-            pos.wait_for(|n| *n >= index).await?;
-            *guard = Some((plan.to, plan.epoch + 1));
-            drop(guard);
-            let visible = start.elapsed();
-            eprintln!("partition migrated {plan:?} source_index={index} lock_us={} drain_us={} apply_us={} projection_us={} frozen_us={}",
-                locked.as_micros(), (drained-locked).as_micros(), (applied-drained).as_micros(),
-                (visible-applied).as_micros(), (visible-locked).as_micros());
-            previous = input;
-        }
-    }
+pub(super) fn classify(bytes: &[u8]) -> Result<client::Placement> {
+    let image = serde_json::from_slice(bytes)?;
+    Ok(client::Placement {
+        partition: partition(&image)?,
+        delivery: matches!(image, regional::Image::Delivered(_)),
+        scope: message_scope(&image),
+    })
 }
 
 #[test]
@@ -188,6 +79,7 @@ async fn handoff_retries_refusal_but_fences_unknown_outcome() -> Result<()> {
     let (calls, mut queue) = mpsc::channel(8);
     let (_progress, rx) = watch::channel(9);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
@@ -240,6 +132,7 @@ async fn missing_shard_reads_retry_before_coordinator_receipt() -> Result<()> {
     let (calls, mut queue) = mpsc::channel(16);
     let (_progress, rx) = watch::channel(1);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: (0..4).map(|_| metrics::Waits::default()).collect(),
         paths: vec![],
@@ -325,6 +218,7 @@ async fn frozen_ingress_waits_for_publication_and_resamples_election() -> Result
     let (calls, mut queue) = mpsc::channel(8);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
@@ -372,6 +266,7 @@ async fn channel_series_rejects_gaps_and_pins_epoch_until_final_apply() -> Resul
     let (calls, mut queue) = mpsc::channel(8);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
@@ -510,6 +405,7 @@ async fn single_group_limits_receipts_without_bypassing_write_fences() -> Result
     let (calls, mut queue) = mpsc::channel(8);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: vec![metrics::Waits::default()],
         paths: vec![],
@@ -577,6 +473,7 @@ async fn receipt_burst_leaves_foreground_and_other_groups_available() -> Result<
     let (calls, mut queue) = mpsc::channel(8);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
@@ -626,6 +523,7 @@ async fn ingress_generation_invalidated_at_queue_handoff_even_if_caller_drops() 
     let (calls, mut queue) = mpsc::channel(1);
     let (_tx, pos) = watch::channel(1);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: vec![metrics::Waits::default(), metrics::Waits::default()],
         paths: vec![],
@@ -683,6 +581,7 @@ async fn typed_message_proposal_preserves_v1_and_fences_both_topologies() -> Res
         let (calls, mut queue) = mpsc::channel(8);
         let (_tx, pos) = watch::channel(1);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: (0..groups).map(|_| metrics::Waits::default()).collect(),
             paths: vec![],

@@ -32,7 +32,9 @@ use privchat_msg::{config, log_context, projector, archive::validate_snapshot};
 use privchat_msg::storage;
 #[cfg(test)]
 use privchat_msg::local_file;
-use privchat_msg::{net, plan_file, FRAME_LIMIT};
+use privchat_msg::net;
+#[cfg(test)]
+use privchat_msg::FRAME_LIMIT;
 #[cfg(test)]
 use privchat_msg::wire;
 use privchat_msg::config::Config;
@@ -59,6 +61,7 @@ use privchat::{
     regional,
     ChatServer,
 };
+#[cfg(test)]
 use privchat_internal::authority::{self, Authority};
 #[cfg(test)]
 use prost::Message as _;
@@ -77,10 +80,9 @@ use std::{
 };
 #[cfg(test)]
 use tokio::sync::oneshot;
-use tokio::{
-    sync::{mpsc, watch},
-    time::timeout,
-};
+use tokio::sync::{mpsc, watch};
+#[cfg(test)]
+use tokio::time::timeout;
 
 #[cfg(test)]
 fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> {
@@ -97,7 +99,7 @@ fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> 
 }
 
 
-use privchat_msg::admission::Budget;
+
 #[cfg(test)]
 use privchat_msg::admission::byte_budget;
 #[cfg(test)]
@@ -105,165 +107,27 @@ use privchat_msg::routing::ReadPosition;
 
 #[cfg(test)]
 use privchat_msg::batching::Answer;
-use privchat_msg::{batching::{Call, Batches}, quorum::{Reads, wait_committed_projection}};
+use privchat_msg::batching::Batches;
+#[cfg(test)]
+use privchat_msg::batching::Call;
 
-struct Client {
-    leaders: directory::Leaders,
-    waits: Vec<metrics::Waits>,
-    paths: Vec<PathBuf>,
-    readers: Budget,
-    hot_pages: Vec<Arc<difference::HotPages>>,
-    routes: routes::Routes,
-    budget: pressure::Admission,
-    calls: mpsc::Sender<(usize, Call)>,
-    persisted: Vec<watch::Receiver<u64>>,
-}
-#[async_trait::async_trait]
-impl Authority for Client {
-    fn ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
-        self.leaders.ingress(channel, self.persisted.len(), &self.routes)
-    }
+#[cfg(test)]
+#[path = "../window.rs"]
+mod window;
+#[cfg(test)]
+#[path = "../client.rs"]
+mod client;
+#[cfg(not(test))]
+use privchat_msg::client;
+use client::Client;
 
-    async fn wait_ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
-        self.leaders.wait_ingress(channel, self.persisted.len(), &self.routes).await
-    }
+const HOOKS: client::Hooks = client::Hooks {
+    reached: regional::submit_read_index_reached,
+    classify: routes::classify,
+};
 
-    fn quiet_generation(&self) -> Option<u64> {
-        self.budget.generation.quiet()
-    }
-    fn submit_generation(&self) -> Option<u64> {
-        self.budget.generation.snapshot()
-    }
-    fn reuse_message_generation(&self, n: u64, channel: u64, sender: u64) -> bool {
-        if !self.budget.generation.valid(n, (channel, sender)) {
-            return false;
-        }
-        self.waits[0]
-            .reused
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        true
-    }
-    fn reuse_caught_up(&self, n: u64, channel: u64, sender: u64, indexes: &[u64]) -> bool {
-        // Projection advances monotonically for this authority's lifetime.
-        // Recheck generation last, after observing all durable prefixes.
-        if channel == 0
-            || sender == 0
-            || indexes.is_empty()
-            || indexes.len() != self.persisted.len()
-            || self
-                .persisted
-                .iter()
-                .zip(indexes)
-                .any(|(pos, index)| pos.has_changed().is_err() || *pos.borrow() < *index)
-            || !self.reuse_message_generation(n, channel, sender)
-        {
-            return false;
-        }
-        self.waits[0]
-            .caught_up
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        true
-    }
-    fn reuse_generation(&self, n: u64) -> bool {
-        if self.quiet_generation() != Some(n) {
-            return false;
-        }
-        self.waits[0]
-            .reused
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        true
-    }
-    async fn replicate(&self, bytes: Vec<u8>) -> Result<()> {
-        self.route(bytes).await.map(|_| ())
-    }
-    async fn replicate_message(&self, proposal: authority::MessageProposal) -> Result<()> {
-        self.route_message(proposal).await.map(|_| ())
-    }
-    async fn replicate_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
-        self.route_series(entries).await
-    }
-    async fn replicate_moderation(
-        &self,
-        bytes: Vec<u8>,
-        applied: Box<dyn FnOnce(watch::Receiver<u64>, u64) + Send>,
-    ) -> Result<()> {
-        let (group, index) = self.route(bytes).await?;
-        applied(self.persisted[group].clone(), index);
-        self.waits[group]
-            .projection
-            .measure(wait_committed_projection(&self.persisted, group, index))
-            .await
-    }
-    async fn replicate_projected(&self, bytes: Vec<u8>) -> Result<()> {
-        // Keep the original owner even when the route changes after apply.
-        let (group, index) = self.route(bytes).await?;
-        self.waits[group]
-            .projection
-            .measure(wait_committed_projection(&self.persisted, group, index))
-            .await
-    }
-    async fn barrier(&self) -> Result<()> {
-        self.reads().barrier(regional::submit_read_index_reached).await
-    }
-    async fn submit_ingress(&self, sender: Option<u64>) -> Result<authority::SubmitRead> {
-        let Some(sender) = sender.filter(|s| *s > 0) else {
-            self.barrier().await?;
-            return Ok(authority::SubmitRead::Projected);
-        };
-        // No channel has been authenticated yet. Only a fully projected
-        // result can be reused. Otherwise recheck both keys under locks.
-        timeout(Duration::from_secs(6), self.wait_message(0, sender))
-            .await
-            .context("submit policy barrier timed out")?
-            .map(|(view, _)| view)
-    }
-    async fn receipt_policy(&self) -> Result<()> {
-        self.reads().receipt_policy().await
-    }
-    async fn message_barrier(
-        &self,
-        channel: u64,
-        sender: u64,
-        device: &str,
-        local: u64,
-    ) -> Result<Option<(i64, i64)>> {
-        ensure!(
-            channel > 0 && sender > 0 && local != 0 && !device.is_empty(),
-            "invalid write key"
-        );
-        let (view, prefix) = timeout(Duration::from_secs(6), self.wait_message(channel, sender))
-            .await
-            .context("message read barrier timed out")??;
-        if let authority::SubmitRead::Tail(receipts) = view {
-            // Another request could have claimed this key between ingress
-            // and lock acquisition. Never turn a lost race into a new PTS.
-            ensure!(
-                !receipts
-                    .iter()
-                    .any(|r| r.device == device && r.local == local),
-                "pending registry claim"
-            );
-        }
-        Ok(prefix)
-    }
-    async fn delivery_barrier(&self, channel: u64) -> Result<()> {
-        self.reads().delivery_barrier(channel, &self.routes, regional::submit_read_index_reached).await
-    }
-    async fn pending_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
-        self.batch_heads(ids).await
-    }
-    async fn difference_tail(
-        &self,
-        channel: u64,
-        after: u64,
-    ) -> Result<Option<authority::DifferenceTail>> {
-        self.tail(channel, after).await
-    }
-}
+#[cfg(test)]
 impl Client {
-    fn reads(&self) -> Reads<'_> {
-        Reads { calls: &self.calls, waits: &self.waits, persisted: &self.persisted }
-    }
     #[cfg(test)]
     async fn read_group(&self, group: usize) -> Result<ReadPosition> {
         self.reads().read_group(group).await
@@ -369,6 +233,7 @@ pub async fn run(
         nodes.push(Node::open(config, disk, outbound.clone(), send_budget.clone())?);
     }
     let client = Arc::new(Client {
+        hooks: HOOKS,
         leaders,
         waits: nodes.iter().map(|_| metrics::Waits::default()).collect(),
         paths: nodes.iter().map(|n| n.config.path()).collect(),
@@ -2610,6 +2475,7 @@ mod tests {
 async fn shard_read_accepts_only_one_previous_quorum_window() -> Result<()> {
     let (calls, mut queue) = mpsc::channel(8);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: (0..2).map(|_| metrics::Waits::default()).collect(),
         paths: vec![],
@@ -2709,6 +2575,7 @@ async fn delivery_read_pins_route_waits_for_owner_and_coordinator() -> Result<()
     let ch = 77;
     let p = channel_partition(ch);
     let client = Client {
+        hooks: HOOKS,
         leaders: Default::default(),
         waits: (0..3).map(|_| metrics::Waits::default()).collect(),
         paths: vec![],

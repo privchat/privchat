@@ -6,6 +6,7 @@ mod tests {
     fn fixture() -> (Client, mpsc::Receiver<(usize, Call)>) {
         let (calls, queue) = mpsc::channel(2);
         let client = Client {
+            hooks: HOOKS,
             leaders: Default::default(),
             waits: vec![metrics::Waits::default()],
             paths: vec![],
