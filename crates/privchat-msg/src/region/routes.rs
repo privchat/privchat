@@ -6,9 +6,10 @@ use privchat_internal::ports::RouteWrite;
 pub(super) use privchat_msg::log_context::MOVE;
 #[cfg(test)]
 use privchat_msg::log_context::epoch;
-pub(super) use privchat_msg::log_context::DATA;
 pub(super) use privchat_msg::routing::Plan;
-pub(super) use privchat_msg::series::{series_outcome, Routes};
+pub(super) use privchat_msg::series::Routes;
+#[cfg(test)]
+pub(super) use privchat_msg::series::series_outcome;
 use privchat_msg::series::{route_guard, Route, ROUTE_WAIT};
 #[cfg(test)]
 use tokio::sync::RwLock;
@@ -56,169 +57,25 @@ impl Client {
         self.enqueue(group, data, context, false).await
     }
 
-    async fn enqueue(
-        &self,
-        group: usize,
-        data: Vec<u8>,
-        context: Vec<u8>,
-        delivery: bool,
-    ) -> Result<u64> {
-        self.enqueue_scoped(group, data, context, delivery, None)
-            .await
-    }
-    async fn enqueue_scoped(
-        &self,
-        group: usize,
-        data: Vec<u8>,
-        context: Vec<u8>,
-        delivery: bool,
-        keys: Option<(u64, u64)>,
-    ) -> Result<u64> {
-        let (tx, rx) = oneshot::channel();
-        let permit = self
-            .budget
-            .reserve(group, data.len() + context.len())
-            .context(authority::AdmissionRejected("proposal budget"))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-        // Bound waiters with the existing byte and slot reservations. Only
-        // background work waits here. Keep the original end-to-end deadline.
-        // Single-group writes carry the canonical tagged Image directly.
-        // Use its tag only to impose an extra limit, never to bypass the
-        // normal write generation, batching, or validation of an opaque entry.
-        let single_receipt = self.persisted.len() == 1
-            && context.is_empty()
-            && data.starts_with(br#"{"Delivered":"#);
-        let _delivery_slot = if delivery || single_receipt {
-            Some(
-                self.waits[group]
-                    .receipt_admission
-                    .measure(async {
-                        Ok(tokio::time::timeout_at(deadline, self.budget.receipts[group].acquire())
-                            .await
-                            .context(authority::AdmissionRejected("receipt backlog"))??)
-                    })
-                    .await?,
-            )
-        } else {
-            None
-        };
-        let slot = self
-            .calls
-            .try_reserve()
-            .map_err(|_| authority::AdmissionRejected("proposal queue unavailable"))?;
-        // Only the multi-group route for Image::Delivered sets delivery.
-        // Its projection inserts a receipt and cannot affect authorization,
-        // claims, PTS or ownership. Never exempt a generic/system write.
-        let pending = (!delivery).then(|| self.budget.generation.begin(keys));
-        let mut queued = permit.clone();
-        queued.queued_at = Some(tokio::time::Instant::now());
-        slot.send((
-            group,
-            if delivery {
-                Call::Delivery(data, context, tx, queued)
-            } else {
-                Call::Write(data, context, tx, queued)
-            },
-        ));
-        let lane = if delivery {
-            &self.waits[group].delivery
-        } else {
-            &self.waits[group].proposal
-        };
-        let result = lane
-            .measure(async {
-                tokio::time::timeout_at(deadline, rx)
-                    .await
-                    .context(authority::ProposalUnconfirmed)?
-                    .context(authority::ProposalUnconfirmed)?
-            })
-            .await;
-        if result.is_ok()
-            || result.as_ref().is_err_and(|e| e.is::<authority::AdmissionRejected>())
-        {
-            if let Some(pending) = pending {
-                pending.resolve();
-            }
+    fn proposals(&self) -> privchat_msg::proposals::Proposals<'_> {
+        privchat_msg::proposals::Proposals {
+            budget: &self.budget,
+            waits: &self.waits,
+            calls: &self.calls,
+            routes: &self.routes,
         }
-        result
     }
+
+    async fn enqueue(&self, group: usize, data: Vec<u8>, context: Vec<u8>, delivery: bool) -> Result<u64> {
+        self.proposals().enqueue(group, data, context, delivery).await
+    }
+
     pub(super) async fn route_series(&self, entries: Vec<Vec<u8>>) -> Result<()> {
-        let batch = privchat_msg::series::validate(&entries)?;
-        let channel = batch.channel();
-        let guard = if self.persisted.len() == 1 {
-            None
-        } else {
-            Some(self.read_route(channel_partition(channel)).await?)
-        };
-        let (group, context) = match &guard {
-            None => (0, vec![]),
-            Some(lock) => {
-                let (g, epoch) = (**lock).context("directory not ready")?;
-                (g, [DATA, &epoch.to_be_bytes()].concat())
-            }
-        };
-        let mut rows = Vec::with_capacity(entries.len());
-        let mut answers = Vec::with_capacity(entries.len());
-        let mut permits = Vec::with_capacity(entries.len());
-        for data in entries {
-            let permit = self
-                .budget
-                .reserve(group, data.len() + context.len())
-                .context(authority::AdmissionRejected("channel batch queue budget"))?;
-            let (tx, rx) = oneshot::channel();
-            rows.push((
-                Entry {
-                    data,
-                    context: context.clone(),
-                    ..Default::default()
-                },
-                tx,
-                permit.clone(),
-            ));
-            answers.push(rx);
-            permits.push(permit);
-        }
-        let slot = self
-            .calls
-            .try_reserve()
-            .map_err(|_| authority::AdmissionRejected("channel batch queue unavailable"))?;
-        let pending = batch.begin(&self.budget.generation);
-        let queued_at = tokio::time::Instant::now();
-        for (_, _, permit) in &mut rows {
-            permit.queued_at = Some(queued_at);
-        }
-        slot.send((group, Call::Series(rows)));
-        let result = self.waits[group]
-            .proposal
-            .measure(async {
-                timeout(Duration::from_secs(6), series_outcome(answers))
-                    .await
-                    .context(authority::ProposalUnconfirmed)?
-            })
-            .await;
-        if result.is_ok()
-            || result
-                .as_ref()
-                .is_err_and(|e| e.is::<authority::AdmissionRejected>())
-        {
-            pending.resolve();
-        }
-        drop(permits);
-        drop(guard);
-        result
+        self.proposals().route_series(entries).await
     }
-    pub(super) async fn route_message(
-        &self,
-        proposal: authority::MessageProposal,
-    ) -> Result<(usize, u64)> {
-        let (channel, sender, bytes) = proposal.into_parts();
-        ensure!(bytes.len() <= FRAME_LIMIT / 2, "event exceeds regional entry budget");
-        let keys = sender.map(|sender| (channel, sender));
-        if self.persisted.len() == 1 {
-            let index = self.enqueue_scoped(0, bytes, vec![], false, keys).await?;
-            return Ok((0, index));
-        }
-        self.route_partition(channel_partition(channel), bytes, false, keys).await
+
+    pub(super) async fn route_message(&self, proposal: authority::MessageProposal) -> Result<(usize, u64)> {
+        self.proposals().route_message(proposal).await
     }
 
     pub(super) async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
@@ -234,30 +91,9 @@ impl Client {
         let delivery = matches!(image, regional::Image::Delivered(_));
         let keys = message_scope(&image);
         drop(image);
-        self.route_partition(p, bytes, delivery, keys).await
+        self.proposals().route_partition(p, bytes, delivery, keys).await
     }
 
-    async fn route_partition(
-        &self,
-        p: usize,
-        bytes: Vec<u8>,
-        delivery: bool,
-        keys: Option<(u64, u64)>,
-    ) -> Result<(usize, u64)> {
-        let lock = self.read_route(p).await?;
-        let (group, version) = lock.context("directory not ready")?;
-        let index = self
-            .enqueue_scoped(
-                group,
-                bytes,
-                [DATA, &version.to_be_bytes()].concat(),
-                delivery,
-                keys,
-            )
-            .await?;
-        drop(lock);
-        Ok((group, index))
-    }
     pub(super) async fn load(&self, pool: &impl RouteDirectory) -> Result<()> {
         if self.persisted.len() == 1 {
             return Ok(());

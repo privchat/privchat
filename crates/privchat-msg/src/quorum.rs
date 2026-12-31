@@ -123,6 +123,14 @@ impl Reads<'_> {
         }
     }
 
+    async fn single_position(&self, waits: &Waits) -> Result<ReadPosition> {
+        let read = waits.read.measure(self.read_group(0));
+        let result = timeout(Duration::from_secs(6), read).await;
+        if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
+            eprintln!("msg_quorum_timeout 0");
+        }
+        result.context("quorum read timed out")?
+    }
     pub async fn read_indexes(&self) -> Result<Vec<u64>> {
         Ok(self
             .read_positions()
@@ -142,12 +150,7 @@ impl Reads<'_> {
         );
         // A single group needs no join set or confirmation bitmap.
         if let [waits] = self.waits {
-            let read = waits.read.measure(self.read_group(0));
-            let result = timeout(Duration::from_secs(6), read).await;
-            if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
-                eprintln!("msg_quorum_timeout 0");
-            }
-            return Ok(vec![result.context("quorum read timed out")??]);
+            return Ok(vec![self.single_position(waits).await?]);
         }
         let confirmed = AtomicU16::new(0);
         let reads = self.waits.iter().enumerate().map(|(group, waits)| {
@@ -171,6 +174,10 @@ impl Reads<'_> {
     }
 
     pub async fn wait_projection(&self, indexes: Vec<u64>) -> Result<()> {
+        self.wait_prefixes(&indexes).await
+    }
+
+    async fn wait_prefixes(&self, indexes: &[u64]) -> Result<()> {
         ensure!(
             (1..=16).contains(&indexes.len())
                 && indexes.len() == self.persisted.len()
@@ -200,7 +207,7 @@ impl Reads<'_> {
         })
         .await;
         if result.is_err() && std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some() {
-            for (group, (pos, target)) in self.persisted.iter().zip(&indexes).enumerate() {
+            for (group, (pos, target)) in self.persisted.iter().zip(indexes).enumerate() {
                 if *pos.borrow() < *target {
                     eprintln!("msg_projection_timeout {group}");
                 }
@@ -278,4 +285,114 @@ async fn single_group_requires_fresh_quorum_and_exact_projection() -> Result<()>
     view.wait_projection(vec![4]).await?;
     assert!(view.wait_projection(vec![5]).await.is_err());
     Ok(())
+}
+
+impl Reads<'_> {
+    pub async fn barrier(&self, reached: impl FnOnce()) -> Result<()> {
+        timeout(Duration::from_secs(6), async {
+            if let [waits] = self.waits {
+                let position = self.single_position(waits).await?;
+                reached();
+                return self.wait_prefixes(&[position.index]).await;
+            }
+            let indexes = self.read_indexes().await?;
+            reached();
+            self.wait_projection(indexes).await
+        })
+        .await
+        .context("read barrier timed out")?
+    }
+    pub async fn receipt_policy(&self) -> Result<()> {
+        timeout(Duration::from_secs(6), async {
+            if let [waits] = self.waits {
+                let position = self.single_position(waits).await?;
+                return self.wait_prefixes(&[position.required]).await;
+            }
+            let positions = self.read_positions().await?;
+            self.wait_projection(positions.into_iter().map(|p| p.required).collect())
+                .await
+        })
+        .await
+        .context("receipt policy barrier timed out")?
+    }
+    pub async fn delivery_barrier(
+        &self,
+        channel: u64,
+        routes: &crate::series::Routes,
+        reached: impl FnOnce(),
+    ) -> Result<()> {
+        ensure!(
+            (1..=i64::MAX as u64).contains(&channel),
+            "invalid dispatch channel"
+        );
+        if self.persisted.len() == 1 {
+            return self.barrier(reached).await;
+        }
+        // The dispatch and its immutable direct peer pair have already been
+        // projected. Only the channel group can order competing receipts.
+        // Pin that route through ReadIndex and projection. A later migration
+        // drains the old prefix, and submit independently resolves its epoch.
+        timeout(Duration::from_secs(6), async {
+            let route = crate::series::route_guard(
+                routes
+                    .get(crate::config::channel_partition(channel))
+                    .context("missing delivery partition")?,
+                crate::series::ROUTE_WAIT,
+            )
+            .await?;
+            let (group, _) = route.context("directory not ready")?;
+            ensure!(group < self.persisted.len(), "invalid delivery group");
+            let wait = |g: usize| async move {
+                let index = self.waits[g].read.measure(self.read_group(g)).await?.index;
+                self.waits[g]
+                    .projection
+                    .measure(wait_committed_projection(self.persisted, g, index))
+                    .await
+            };
+            if group == 0 {
+                wait(0).await?;
+            } else {
+                tokio::try_join!(wait(0), wait(group))?;
+            }
+            drop(route);
+            Ok(())
+        })
+        .await
+        .context("delivery barrier timed out")?
+    }
+}
+
+#[tokio::test]
+async fn single_group_policy_and_full_barrier_use_distinct_prefixes() -> Result<()> {
+    let (calls, mut queue) = mpsc::channel(2);
+    let (progress, rx) = watch::channel(4);
+    let reads = Reads {
+        calls: &calls,
+        waits: &[Waits::default()],
+        persisted: &[rx],
+    };
+    let respond = |call| {
+        let (0, Call::Read(reply)) = call else {
+            panic!("expected coordinator read")
+        };
+        assert!(reply
+            .send(ReadPosition {
+                index: 9,
+                required: 4
+            })
+            .is_ok());
+    };
+    let (policy, ()) = tokio::join!(reads.receipt_policy(), async {
+        respond(queue.recv().await.unwrap())
+    });
+    policy?;
+    let (notify, observed) = oneshot::channel();
+    let mut full = Box::pin(reads.barrier(|| notify.send(()).unwrap()));
+    tokio::select! {
+        result = &mut full => panic!("full barrier finished before projection: {result:?}"),
+        () = async { respond(queue.recv().await.unwrap()); observed.await.unwrap(); } => {}
+    }
+    assert!(futures::poll!(&mut full).is_pending());
+    progress.send_replace(9);
+    full.await
 }

@@ -1,18 +1,21 @@
 //! Bounded ingress directory. The only source of election state is this
 //! voter's Raft loop. A coordinator can correct partition placement, never
 //! grant local write permission or alter this voter's election state.
-use super::Route;
-use crate::region::channel_partition;
+use crate::{
+    config::channel_partition,
+    series::{route_guard, Routes, ROUTE_WAIT},
+};
 use anyhow::{ensure, Result};
+use privchat_internal::ingress::Route;
 use std::sync::{Arc, RwLock};
 
 type Election = (u64, u64);
 
 #[derive(Clone, Default)]
-pub(crate) struct Leaders(Arc<RwLock<[Election; 16]>>);
+pub struct Leaders(Arc<RwLock<[Election; 16]>>);
 
 impl Leaders {
-    pub(crate) fn update(&self, entries: impl Iterator<Item = Election>) {
+    pub fn update(&self, entries: impl Iterator<Item = Election>) {
         let mut next = [(0, 0); 16];
         for (slot, election) in next.iter_mut().zip(entries) {
             *slot = election;
@@ -22,7 +25,39 @@ impl Leaders {
         }
     }
 
-    pub(crate) fn route(&self, channel: u64, group: usize, epoch: i64) -> Route {
+    fn active(&self, channel: u64, groups: usize, (group, epoch): (usize, i64)) -> Option<Route> {
+        if group >= groups || groups > 16 {
+            return None;
+        }
+        let current = self.route(channel, group, epoch);
+        (current.leader != 0 && current.term != 0).then_some(current)
+    }
+
+    pub fn ingress(&self, channel: u64, groups: usize, routes: &Routes) -> Option<Route> {
+        if groups == 1 {
+            return self.active(channel, groups, (0, 0));
+        }
+        let guard = routes.get(channel_partition(channel))?.try_read().ok()?;
+        self.active(channel, groups, (*guard)?)
+    }
+
+    pub async fn wait_ingress(
+        &self,
+        channel: u64,
+        groups: usize,
+        routes: &Routes,
+    ) -> Option<Route> {
+        if groups == 1 {
+            return self.active(channel, groups, (0, 0));
+        }
+        let guard = route_guard(routes.get(channel_partition(channel))?, ROUTE_WAIT)
+            .await
+            .ok()?;
+        // Resample the election after obtaining the published placement.
+        self.active(channel, groups, (*guard)?)
+    }
+
+    pub fn route(&self, channel: u64, group: usize, epoch: i64) -> Route {
         let (term, leader) = self.0.read().unwrap()[group];
         Route {
             channel,
@@ -34,14 +69,14 @@ impl Leaders {
     }
 }
 
-pub(super) struct Directory {
+pub struct Directory {
     leaders: Leaders,
     groups: usize,
     placement: Vec<RwLock<(usize, i64)>>,
 }
 
 impl Directory {
-    pub(super) fn new(leaders: Leaders, groups: usize) -> Self {
+    pub fn new(leaders: Leaders, groups: usize) -> Self {
         Self {
             leaders,
             groups,
@@ -49,12 +84,12 @@ impl Directory {
         }
     }
 
-    pub(super) fn resolve(&self, channel: u64) -> Route {
+    pub fn resolve(&self, channel: u64) -> Route {
         let (group, epoch) = *self.placement[channel_partition(channel)].read().unwrap();
         self.leaders.route(channel, group, epoch)
     }
 
-    pub(super) fn refresh(&self, previous: Route, next: Route) -> Result<()> {
+    pub fn refresh(&self, previous: Route, next: Route) -> Result<()> {
         ensure!(
             next.channel == previous.channel
                 && next.group < self.groups

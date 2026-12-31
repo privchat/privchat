@@ -4703,3 +4703,24 @@ These tests do not establish a throughput gain.
 With default features disabled, the Msg library passed 83 tests with one
 ignored. The compatibility executable passed 107 with five ignored and
 linked without test instrumentation in the dev profile.
+
+### Proposal routing and read barriers
+
+The Msg library now owns voter election lookup, ingress route correction,
+proposal reservation, typed message routing, channel series admission and
+the projection barriers for reads, receipt policy and delivery. The binary
+still decodes generic business images and supplies the read observation hook.
+Single-group full and policy barriers pass the target as a stack slice,
+avoiding the temporary position vector. Multi-group reads retain concurrent
+ReadIndex requests and the original ordered projection checks.
+
+A library test admits writes to two partitions, confirms the second first
+and drops the first reply. It checks each epoch, route lock lifetime and the
+remaining generation fence for the unconfirmed write. Another test supplies
+ReadIndex 9 with a policy prefix of 4. At projection 4 the policy read
+completes while the full barrier remains pending until projection 9.
+
+The standalone suite passed 86 cases with one ignored. The executable
+passed 106 with five ignored. The directory correction test moved from
+the executable to the standalone suite. The dev executable linked before
+the final test-only import cleanup.

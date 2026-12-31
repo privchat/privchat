@@ -1,7 +1,7 @@
 //! Gate-facing msgtrans endpoint. Only the group-zero coordinator owns the
 //! application session and may dispatch authenticated commands to shard leaders.
 //! Never redial or retry a request on a replacement application session.
-pub(super) mod directory;
+pub(super) use privchat_msg::directory;
 use super::{Config, ServerConfig};
 use directory::{Directory, Leaders};
 use privchat_internal::ingress::{ingress_channel, Route, FROZEN};

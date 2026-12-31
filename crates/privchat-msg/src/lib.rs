@@ -5,6 +5,9 @@ pub mod admission;
 pub mod archive;
 pub mod batching;
 pub mod quorum;
+pub mod proposals;
+#[path = "region/router/directory.rs"]
+pub mod directory;
 pub mod bootstrap;
 pub mod config;
 pub mod forward;

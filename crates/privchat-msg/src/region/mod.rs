@@ -69,8 +69,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+#[cfg(test)]
+use tokio::sync::oneshot;
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     time::timeout,
 };
 
@@ -110,26 +112,11 @@ struct Client {
 #[async_trait::async_trait]
 impl Authority for Client {
     fn ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
-        let (group, epoch) = if self.persisted.len() == 1 {
-            (0, 0)
-        } else {
-            (*self.routes[channel_partition(channel)].try_read().ok()?)?
-        };
-        if group >= self.persisted.len() { return None; }
-        let current = self.leaders.route(channel, group, epoch);
-        (current.leader != 0 && current.term != 0).then_some(current)
+        self.leaders.ingress(channel, self.persisted.len(), &self.routes)
     }
 
     async fn wait_ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
-        if self.persisted.len() == 1 {
-            return self.ingress_route(channel);
-        }
-        let guard = self.read_route(channel_partition(channel)).await.ok()?;
-        let (group, epoch) = (*guard)?;
-        if group >= self.persisted.len() { return None; }
-        // Sample the election after obtaining the published placement.
-        let current = self.leaders.route(channel, group, epoch);
-        (current.leader != 0 && current.term != 0).then_some(current)
+        self.leaders.wait_ingress(channel, self.persisted.len(), &self.routes).await
     }
 
     fn quiet_generation(&self) -> Option<u64> {
@@ -207,13 +194,7 @@ impl Authority for Client {
             .await
     }
     async fn barrier(&self) -> Result<()> {
-        timeout(Duration::from_secs(6), async {
-            let indexes = self.read_indexes().await?;
-            regional::submit_read_index_reached();
-            self.wait_projection(indexes).await
-        })
-        .await
-        .context("read barrier timed out")?
+        self.reads().barrier(regional::submit_read_index_reached).await
     }
     async fn submit_ingress(&self, sender: Option<u64>) -> Result<authority::SubmitRead> {
         let Some(sender) = sender.filter(|s| *s > 0) else {
@@ -228,13 +209,7 @@ impl Authority for Client {
             .map(|(view, _)| view)
     }
     async fn receipt_policy(&self) -> Result<()> {
-        timeout(Duration::from_secs(6), async {
-            let positions = self.read_positions().await?;
-            self.wait_projection(positions.into_iter().map(|p| p.required).collect())
-                .await
-        })
-        .await
-        .context("receipt policy barrier timed out")?
+        self.reads().receipt_policy().await
     }
     async fn message_barrier(
         &self,
@@ -263,38 +238,7 @@ impl Authority for Client {
         Ok(prefix)
     }
     async fn delivery_barrier(&self, channel: u64) -> Result<()> {
-        ensure!(
-            (1..=i64::MAX as u64).contains(&channel),
-            "invalid dispatch channel"
-        );
-        if self.persisted.len() == 1 {
-            return self.barrier().await;
-        }
-        // The dispatch and its immutable direct peer pair have already been
-        // projected. Only the channel group can order competing receipts.
-        // Pin that route through ReadIndex and projection. A later migration
-        // drains the old prefix, and submit independently resolves its epoch.
-        timeout(Duration::from_secs(6), async {
-            let route = self.read_route(channel_partition(channel)).await?;
-            let (group, _) = route.context("directory not ready")?;
-            ensure!(group < self.persisted.len(), "invalid delivery group");
-            let wait = |g: usize| async move {
-                let index = self.waits[g].read.measure(self.read_group(g)).await?.index;
-                self.waits[g]
-                    .projection
-                    .measure(wait_committed_projection(&self.persisted, g, index))
-                    .await
-            };
-            if group == 0 {
-                wait(0).await?;
-            } else {
-                tokio::try_join!(wait(0), wait(group))?;
-            }
-            drop(route);
-            Ok(())
-        })
-        .await
-        .context("delivery barrier timed out")?
+        self.reads().delivery_barrier(channel, &self.routes, regional::submit_read_index_reached).await
     }
     async fn pending_heads(&self, ids: &[u64]) -> Result<HashMap<u64, u64>> {
         self.batch_heads(ids).await
@@ -311,12 +255,14 @@ impl Client {
     fn reads(&self) -> Reads<'_> {
         Reads { calls: &self.calls, waits: &self.waits, persisted: &self.persisted }
     }
+    #[cfg(test)]
     async fn read_group(&self, group: usize) -> Result<ReadPosition> {
         self.reads().read_group(group).await
     }
     async fn read_positions(&self) -> Result<Vec<ReadPosition>> {
         self.reads().read_positions().await
     }
+    #[cfg(test)]
     async fn read_indexes(&self) -> Result<Vec<u64>> {
         self.reads().read_indexes().await
     }
