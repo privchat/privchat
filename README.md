@@ -111,7 +111,7 @@ using a migration account. Run `target/monolith/release/privchat migrate` for
 the monolith or `target/split/release/privchat-logic migrate` for split deployments.
 Both commands use the same embedded migrations and ledger. The Logic command
 reads the environment directly and exits without starting a listener.
-Apply [migration 018](migrations/README.md#database-identity-for-logic-pools)
+Apply [migration 018](crates/privchat-logic/migrations/README.md#database-identity-for-logic-pools)
 on the application database and any separate directory database before
 starting the upgraded monolith, Msg or Logic. Use the individual service credentials
 for normal operation.
@@ -197,8 +197,8 @@ createdb --maintenance-db="$PG_BASE/postgres" privchat
 BUILD_DATABASE_URL="$PG_BASE/privchat_build"
 (
   set -e
-  for migration in migrations/*.sql; do
-    case "$migration" in migrations/000_*) continue ;; esac
+  for migration in crates/privchat-logic/migrations/*.sql; do
+    case "$migration" in crates/privchat-logic/migrations/000_*) continue ;; esac
     psql "$BUILD_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f "$migration"
   done
   DATABASE_URL="$BUILD_DATABASE_URL" cargo build --bin privchat
@@ -209,8 +209,10 @@ The SQL loop is only for the disposable build database. For an optimized
 binary, add `--release` to the same Cargo command and use `target/release/privchat`
 instead of `target/debug/privchat` below.
 
-> **Migrations are embedded into the binary at build time.** `build.rs`
-> scans `migrations/*.sql` (skipping `000_`-prefixed reset scripts), sorts
+Logic owns the SQL files in `crates/privchat-logic/migrations/`. The root `migrations` symlink keeps older scripts working on systems that support symlinks.
+
+> **Migrations are embedded into the binary at build time.** `crates/privchat-logic/build.rs`
+> scans `crates/privchat-logic/migrations/*.sql` (skipping `000_`-prefixed reset scripts), sorts
 > them by filename, and bakes them into a `MIGRATIONS` constant. Adding a
 > new migration therefore requires a rebuild before `privchat migrate` can
 > apply it — there is no runtime SQL-directory read.
@@ -261,7 +263,7 @@ For 1.0.0-beta the pre-release migration history is consolidated into
 state). This is a **fresh-database baseline**, not an in-place upgrade from a
 pre-beta database. Back up anything needed, recreate the test database, rebuild
 the binary, then run `privchat migrate`. Never clear just the ledger or bypass
-a checksum mismatch. `migrations/baseline.json` records the replaced files.
+a checksum mismatch. `crates/privchat-logic/migrations/baseline.json` records the replaced files.
 After this release, keep both files immutable and add migrations from `003`.
 Both helper shell scripts delegate to the same binary migration runner.
 
@@ -269,7 +271,7 @@ Both helper shell scripts delegate to the same binary migration runner.
 
 ```bash
 set -a && source .env && set +a                              # load DATABASE_URL for psql
-psql "$DATABASE_URL" -f migrations/000_drop_all_tables.sql   # 000_ is skipped by migrate; dev reset only
+psql "$DATABASE_URL" -f crates/privchat-logic/migrations/000_drop_all_tables.sql   # 000_ is skipped by migrate; dev reset only
 psql "$DATABASE_URL" -c "DROP TABLE IF EXISTS privchat_migrations;"
 ./target/debug/privchat --config-file config.toml migrate
 ```

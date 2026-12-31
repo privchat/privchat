@@ -92,7 +92,7 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 | `bash scripts/build-server.sh split` | `target/split/release/` → `privchat-gate`, `privchat-msg`, `privchat-logic`, `privchat-file` |
 
 
-升级单体、Msg 或 Logic 前，请先在业务库和独立目录库应用[迁移 018](migrations/README.md#database-identity-for-logic-pools)。每个数据库使用独立标识，物理备库通过主库复制获取标识。单写模式的应用池和内嵌投影池还会在新连接上核验当前写锁会话。数据库代理需要支持会话级连接。
+升级单体、Msg 或 Logic 前，请先在业务库和独立目录库应用[迁移 018](crates/privchat-logic/migrations/README.md#database-identity-for-logic-pools)。每个数据库使用独立标识，物理备库通过主库复制获取标识。单写模式的应用池和内嵌投影池还会在新连接上核验当前写锁会话。数据库代理需要支持会话级连接。
 
 1. [拆分部署](docs/GATE_MSG.md)使用 [Gate 配置样例](gate.example.toml)。Msg 设置 `PRIVCHAT_MSG_BIND` 和 `PRIVCHAT_GATE_KEYS`，各 Gate 只接收自己的 `PRIVCHAT_GATE_SECRET`。配置多个种子和对应指纹，可选 `discovery_dir` 保存发现地址。验证注册后再切流。
 2. [单区域 Raft 手册](docs/REGIONAL_RAFT.md)配合 [Raft 样例](raft.example.toml)说明 `PRIVCHAT_RAFT_CONFIG`、`PRIVCHAT_RAFT_KEYS`、在线换票、快照、归档和恢复。仅全新集群首次初始化使用 `PRIVCHAT_RAFT_BOOTSTRAP=1`。禁止直接在已有生产库试启，绑定后的库不能直接退回普通模式。不要用 Redis multi 模式代替 Raft。
@@ -172,8 +172,8 @@ createdb --maintenance-db="$PG_BASE/postgres" privchat
 BUILD_DATABASE_URL="$PG_BASE/privchat_build"
 (
   set -e
-  for migration in migrations/*.sql; do
-    case "$migration" in migrations/000_*) continue ;; esac
+  for migration in crates/privchat-logic/migrations/*.sql; do
+    case "$migration" in crates/privchat-logic/migrations/000_*) continue ;; esac
     psql "$BUILD_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f "$migration"
   done
   DATABASE_URL="$BUILD_DATABASE_URL" cargo build --bin privchat
@@ -183,7 +183,9 @@ BUILD_DATABASE_URL="$PG_BASE/privchat_build"
 SQL 循环仅用于临时编译库。如需优化构建，给同一条 Cargo 命令加 `--release`，
 并把后续的 `target/debug/privchat` 换为 `target/release/privchat`。
 
-> **迁移在构建期被编译进二进制。** `build.rs` 扫描 `migrations/*.sql`
+迁移 SQL 统一存放在 `crates/privchat-logic/migrations/`。支持符号链接的系统仍可通过根目录的 `migrations` 运行旧脚本。
+
+> **迁移在构建期被编译进二进制。** `crates/privchat-logic/build.rs` 扫描 `crates/privchat-logic/migrations/*.sql`
 > （跳过 `000_` 前缀的重置脚本），按文件名排序后生成 `MIGRATIONS` 常量。
 > 新增迁移文件后必须重新 `cargo build`，`privchat migrate` 才能应用它——
 > 运行期不会读取 SQL 目录。
@@ -230,14 +232,14 @@ awk '{gsub(/0\.0\.0\.0/, "127.0.0.1"); print}
 `002_data.sql`（初始数据、序列状态）。这是一套**空库初始化基线**，不是旧库
 原地升级脚本。需要保留的数据先备份，重新创建测试数据库、重新编译二进制后，
 再执行 `privchat migrate`。不能只删除迁移记录或绕过校验和错误。
-`migrations/baseline.json` 记录被替代文件。发布后这两个文件不可修改，新增迁移
+`crates/privchat-logic/migrations/baseline.json` 记录被替代文件。发布后这两个文件不可修改，新增迁移
 从 `003` 开始。两个迁移辅助脚本也统一调用二进制的正式迁移器。
 
 **可选：开发环境整库重置**（仅限开发）：
 
 ```bash
 set -a && source .env && set +a                              # 为 psql 加载 DATABASE_URL
-psql "$DATABASE_URL" -f migrations/000_drop_all_tables.sql   # 000_ 被 migrate 跳过，仅供开发重置
+psql "$DATABASE_URL" -f crates/privchat-logic/migrations/000_drop_all_tables.sql   # 000_ 被 migrate 跳过，仅供开发重置
 psql "$DATABASE_URL" -c "DROP TABLE IF EXISTS privchat_migrations;"
 ./target/debug/privchat --config-file config.toml migrate
 ```
@@ -939,7 +941,7 @@ privchat/
 #### 数据持久化
 - ✅ PostgreSQL 数据库：已实现完整持久化层
 - ✅ Repository 层：user_repo, message_repo, channel_repo, device_repo
-- ✅ 数据库迁移：migrations/001_create_tables.sql
+- ✅ 数据库迁移：crates/privchat-logic/migrations/001_baseline.sql
 - ✅ **所有业务逻辑已使用数据库**：
   - ✅ 消息存储：所有消息通过 `message_repository.create()` 保存到数据库
   - ✅ 会话管理：所有会话通过 `channel_repository.create()` 保存到数据库

@@ -14,6 +14,6 @@
 /src/service/read_state_service.rs @zoujiaqing
 /src/rpc/entity/sync_entities.rs @zoujiaqing
 
-# Read cursor migration(s)
-/migrations/003_channel_read_cursor.sql @zoujiaqing
-/migrations/*channel_read_cursor*.sql @zoujiaqing
+# Read cursor migrations
+/crates/privchat-logic/migrations/001_baseline.sql @zoujiaqing
+/crates/privchat-logic/migrations/*read_cursor*.sql @zoujiaqing

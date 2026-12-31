@@ -70,3 +70,28 @@ async fn interrupted_notice_upgrade_preserves_legacy_audits() -> anyhow::Result<
     assert!(upgraded);
     Ok(())
 }
+
+#[test]
+fn embedded_sequence_matches_logic_sql_files() -> anyhow::Result<()> {
+    use privchat_logic::migrate::MIGRATIONS;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut expected = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("sql") {
+            continue;
+        }
+        let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
+        if !name.starts_with("000_") {
+            expected.push((name, std::fs::read_to_string(path)?));
+        }
+    }
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(MIGRATIONS.len(), expected.len());
+    assert_eq!(MIGRATIONS.first().unwrap().0, "001_baseline");
+    for ((name, sql), (embedded_name, embedded_sql)) in expected.iter().zip(MIGRATIONS) {
+        assert_eq!(name.as_str(), *embedded_name);
+        assert!(sql.as_str() == *embedded_sql, "embedded migration changed: {name}");
+    }
+    Ok(())
+}

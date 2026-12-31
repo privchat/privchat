@@ -15,7 +15,7 @@ on:
       - "crates/privchat-logic/**"
       - "scripts/check-server-deps.sh"
       - "scripts/test_gate_server_deps.py"
-      - "migrations/**"
+      - "crates/privchat-logic/migrations/**"
       - "tests/channel_read_cursor_gate_test.rs"
       - "tests/protocol_non_db_gate_test.rs"
       - "Cargo.toml"
@@ -38,7 +38,7 @@ on:
       - "crates/privchat-logic/**"
       - "scripts/check-server-deps.sh"
       - "scripts/test_gate_server_deps.py"
-      - "migrations/**"
+      - "crates/privchat-logic/migrations/**"
       - "tests/channel_read_cursor_gate_test.rs"
       - "tests/protocol_non_db_gate_test.rs"
       - "Cargo.toml"
@@ -133,7 +133,7 @@ jobs:
           # stopped existing when the migrations were squashed and renumbered, and
           # this gate had been failing on a missing file ever since.
           shopt -s nullglob
-          for f in migrations/*.sql; do
+          for f in crates/privchat-logic/migrations/*.sql; do
             case "$(basename "$f")" in 000_*) continue ;; esac
             echo "apply $f"
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"

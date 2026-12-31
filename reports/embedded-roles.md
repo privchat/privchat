@@ -2588,7 +2588,7 @@ writes are enabled. Those writes check the directory lease in the same
 transaction. This cross-pool check runs once at startup.
 
 Each dedicated Logic pool also pins the non-secret UUID from
-[migration 018](../migrations/README.md#database-identity-for-logic-pools)
+[migration 018](../crates/privchat-logic/migrations/README.md#database-identity-for-logic-pools)
 on its first valid physical connection. A replacement connection must
 present that UUID and pass the primary and transaction mode checks. The
 identity lookup shares the existing connection check query. It adds no
