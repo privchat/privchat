@@ -366,6 +366,8 @@ impl ChatServer {
                 "duplicate standalone Direct writer");
             anyhow::ensure!(self.friend_service.writer.0.set((view.clone(), false)).is_ok(),
                 "duplicate standalone relationship writer");
+            anyhow::ensure!(self.device_manager_db.session_reader.set(view.clone()).is_ok(),
+                "duplicate standalone session reader");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -412,6 +414,7 @@ impl ChatServer {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.login_log_repository.planner.set(view.clone()).is_ok(), "duplicate login planner configuration");
+            assert!(self.device_manager_db.session_reader.set(view.clone()).is_ok(), "duplicate session reader");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.friend_service.writer.0.set((view.clone(), true)).is_ok(), "duplicate relationship planner");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");

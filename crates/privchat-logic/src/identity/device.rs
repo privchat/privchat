@@ -130,3 +130,23 @@ impl Pending {
         }))
     }
 }
+
+/// Read only the device session fence. Missing is distinct from an
+/// unavailable database or an invalid version.
+pub async fn session(
+    pool: &sqlx::PgPool,
+    user: i64,
+    device: Uuid,
+) -> Result<Option<(i64, i16)>> {
+    ensure!(user > 0 && !device.is_nil(), "invalid device identity");
+    let row: Option<(i64, i16)> = sqlx::query_as(
+        "SELECT /* device session fence */ session_version,session_state
+         FROM privchat_devices WHERE user_id=$1 AND device_id=$2",
+    )
+    .bind(user)
+    .bind(device)
+    .fetch_optional(pool)
+    .await?;
+    ensure!(row.is_none_or(|(v, _)| v > 0), "invalid session version");
+    Ok(row)
+}

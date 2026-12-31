@@ -967,6 +967,8 @@ class Acceptance:
             if self.args.remote_projection:
                 from directory_fixture import verify_position_session, verify_direct_policy_session
                 verify_direct_policy_session(d/"postgres.log", b"logic-planner")
+                from directory_fixture import verify_device_session_reader
+                verify_device_session_reader(d/"postgres.log", b"logic-planner")
                 verify_position_session(d/"postgres.log", position_offset)
                 print("remote timeline position verified", flush=True)
             print("quorum applied, PostgreSQL projection pending",flush=True)

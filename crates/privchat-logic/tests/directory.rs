@@ -1473,19 +1473,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .execute(&pool)
         .await?;
         Box::pin(check_device_list(&pool, &pages, &local_pages, device, member, owner)).await?;
-        assert!(remote.receipt_session(member, 1, device).await?);
-        assert!(!remote.receipt_session(owner, 1, device).await?);
-        sqlx::query("UPDATE privchat_devices SET session_version=2 WHERE device_id=$1")
-            .bind(device)
-            .execute(&pool)
-            .await?;
-        assert!(!remote.receipt_session(member, 1, device).await?);
-        assert!(remote.receipt_session(member, 2, device).await?);
-        sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
-            .bind(device)
-            .execute(&pool)
-            .await?;
-        assert!(!remote.receipt_session(member, 2, device).await?);
+        Box::pin(check_session_fences(&pool, &remote, device, member, owner)).await?;
         let plan = remote.plan(g, member, action).await?.unwrap();
         let command = Membership::from_moderation(g, member, action, plan)?;
         assert_eq!(remote.ordinary_until(g, member).await?, Some(0));
@@ -1681,6 +1669,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         assert!(index::remote(&wrong, owner, 0).await.is_err());
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         let history = privchat_logic::identity::login::history::Request::Detail(1).encode()?;
+        assert!(wrong.device_session(member, receipt_uuid).await.is_err());
         assert!(wrong.device_list(member).await.is_err());
         assert!(wrong.login_history(&history).await.is_err());
         assert!(wrong.login_plan(&login_request).await.is_err());
@@ -1702,6 +1691,7 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.device_session(member, receipt_uuid).await.is_err());
         assert!(pages.device_list(member).await.is_err());
         assert!(remote.login_history(&history).await.is_err());
         assert!(remote.login_plan(&login_request).await.is_err());
@@ -2468,5 +2458,34 @@ async fn check_send_confirmation(
     assert!(!remote.confirm_send(proof).await?);
     sqlx::query("DELETE FROM privchat_devices WHERE user_id=$1 AND device_id=$2")
         .bind(sender).bind(device).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_session_fences(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    device: Uuid,
+    member: i64,
+    owner: i64,
+) -> Result<()> {
+    assert_eq!(remote.device_session(member, device).await?, Some((1, 0)));
+    assert_eq!(remote.device_session(owner, device).await?, None);
+    assert!(remote.receipt_session(member, 1, device).await?);
+    assert!(!remote.receipt_session(owner, 1, device).await?);
+    sqlx::query("UPDATE privchat_devices SET session_version=2 WHERE device_id=$1")
+        .bind(device)
+        .execute(pool)
+        .await?;
+    assert!(!remote.receipt_session(member, 1, device).await?);
+    assert!(remote.receipt_session(member, 2, device).await?);
+    sqlx::query("UPDATE privchat_devices SET session_state=1 WHERE user_id=$1 AND device_id=$2")
+        .bind(member).bind(device).execute(pool).await?;
+    assert_eq!(remote.device_session(member, device).await?, Some((2, 1)));
+    sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
+        .bind(device)
+        .execute(pool)
+        .await?;
+    assert!(!remote.receipt_session(member, 2, device).await?);
     Ok(())
 }

@@ -117,6 +117,18 @@ pub fn submit_read_index_reached() {
     mark(Stage::Quorum);
 }
 
+// A device session read must include every projected policy change. An
+// ordinary timeline suffix alone must not hold up reconnecting clients.
+pub(crate) async fn device_session_view(
+) -> Result<Option<tokio::sync::RwLockReadGuard<'static, ()>>> {
+    let Some(authority) = ACTIVE.get() else {
+        return Ok(None);
+    };
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(6), ORDER.read()).await?;
+    authority.receipt_policy().await?;
+    Ok(Some(guard))
+}
+
 pub async fn barrier() -> Result<()> {
     if let Some(a) = ACTIVE.get() {
         a.barrier().await?

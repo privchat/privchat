@@ -3585,3 +3585,28 @@ Both reports agreed on 12 reconciled channels, the assistant check and
 the two 200-message smoke runs (direct P99 226.185 ms, routed 217.737 ms).
 The original verifier failure remains part of that run's history.
 The separate preflight report is not a release or 24-hour certification.
+
+## Device session reads in split deployments
+
+Deploy Logic before enabling the updated Msg readers. Operation 45 on the
+existing msgtrans moderation link reads the device session version and state
+for connection authentication, token refresh and login version lookup.
+The reply binds the user and device UUID. A missing row is distinct from a
+failed request. With a remote reader configured, loss of its lease or an
+unsupported operation fails the request without retrying against local SQL.
+The monolith uses the same Logic query in process.
+
+Standalone channel writers use the Logic channels connection. Regional
+readers wait for the policy projection floor under the ordering guard and
+use the Logic planner connection. An unrelated message suffix can remain
+unprojected. Both split fixtures require the tagged session SELECT in the
+PostgreSQL log and reject any unexpected reader. This check covers the
+session lookup only. Device mutations and administrative queries still
+require a separate audit before revoking Msg database access.
+
+Local debug validation passed ten SDK phases each in monolith and
+two-Gate standalone directory mode, including separate SQL attribution in
+the latter. The routed two-group crash fixture replaced Logic, promoted
+PostgreSQL and confirmed matching applied prefixes [52, 17] on three
+voters. Recovery took 22.613 seconds in this run. These functional tests
+do not establish release capacity or 24-hour stability.

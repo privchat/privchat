@@ -479,6 +479,12 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("account search disabled"))?;
                 crate::channel::account_search::serve(pool, viewer, query).await?
             }
+            Query::DeviceSession(user, device) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("device session reads disabled"))?;
+                let row = crate::identity::device::session(pool, user, device).await?;
+                privchat_internal::directory_link::moderation::device_session_reply(user, device, row)
+            }
             Query::DeviceList(user) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("device reads disabled"))?;

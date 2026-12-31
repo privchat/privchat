@@ -32,12 +32,30 @@ use uuid::Uuid;
 /// 设备管理服务（数据库版本）
 pub struct DeviceManagerDb {
     db_pool: Arc<PgPool>,
+    pub(crate) session_reader: std::sync::OnceLock<privchat_internal::directory_agent::View>,
 }
 
 impl DeviceManagerDb {
     /// 创建新的设备管理器
     pub fn new(db_pool: Arc<PgPool>) -> Self {
-        Self { db_pool }
+        Self { db_pool, session_reader: Default::default() }
+    }
+
+    async fn session(&self, user_id: u64, device: Uuid) -> Result<Option<(i64, i16)>> {
+        let user = i64::try_from(user_id).ok().filter(|id| *id > 0)
+            .ok_or_else(|| ServerError::BadRequest("invalid session owner".into()))?;
+        let unavailable = || ServerError::ServiceUnavailable("device session unavailable".into());
+        let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+        let result = if let Some(view) = self.session_reader.get() {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
+            };
+            remote.device_session(user, device).await
+        } else {
+            privchat_logic::identity::device::session(self.pool(), user, device).await
+        };
+        result.map_err(|_| unavailable())
     }
 
     /// 获取数据库连接池（用于管理 API）
@@ -63,24 +81,8 @@ impl DeviceManagerDb {
     ) -> Result<SessionVerifyResult> {
         let device_uuid = parse_device_id(device_id)?;
 
-        // 查询设备状态和版本
-        let device = sqlx::query!(
-            r#"
-            SELECT 
-                session_version,
-                session_state as "session_state: i16"
-            FROM privchat_devices
-            WHERE user_id = $1 AND device_id = $2
-            "#,
-            user_id as i64,
-            device_uuid,
-        )
-        .fetch_optional(&*self.db_pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询设备失败: {}", e)))?;
-
-        let device = match device {
-            Some(d) => d,
+        let (version, state) = match self.session(user_id, device_uuid).await? {
+            Some(row) => row,
             None => {
                 debug!("设备不存在: user={}, device={}", user_id, device_id);
                 return Ok(SessionVerifyResult::DeviceNotFound);
@@ -88,7 +90,7 @@ impl DeviceManagerDb {
         };
 
         // 转换会话状态：DB 中的非法 smallint 必须显式拒绝，不能 transmute 成 enum。
-        let session_state = match SessionState::try_from(device.session_state) {
+        let session_state = match SessionState::try_from(state) {
             Ok(state) => state,
             Err(raw_state) => {
                 warn!(
@@ -115,25 +117,25 @@ impl DeviceManagerDb {
         }
 
         // 检查会话版本（注意：是 < 而不是 !=）
-        if token_session_version < device.session_version {
+        if token_session_version < version {
             warn!(
                 "Token 版本过期: user={}, device={}, token_v={}, current_v={}",
-                user_id, device_id, token_session_version, device.session_version
+                user_id, device_id, token_session_version, version
             );
             return Ok(SessionVerifyResult::VersionMismatch {
                 token_version: token_session_version,
-                current_version: device.session_version,
+                current_version: version,
             });
         }
 
         // ✅ 验证通过
         debug!(
             "✅ 设备会话验证通过: user={}, device={}, version={}",
-            user_id, device_id, device.session_version
+            user_id, device_id, version
         );
 
         Ok(SessionVerifyResult::Valid {
-            session_version: device.session_version,
+            session_version: version,
         })
     }
 
@@ -606,20 +608,8 @@ impl DeviceManagerDb {
     ) -> Result<Option<(String, i64)>> {
         let device_uuid = parse_device_id(device_id)?;
 
-        let result = sqlx::query!(
-            r#"
-            SELECT device_id, session_version
-            FROM privchat_devices
-            WHERE user_id = $1 AND device_id = $2
-            "#,
-            user_id as i64,
-            device_uuid,
-        )
-        .fetch_optional(&*self.db_pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询设备失败: {}", e)))?;
-
-        Ok(result.map(|r| (r.device_id.to_string(), r.session_version)))
+        Ok(self.session(user_id, device_uuid).await?
+            .map(|(version, _)| (device_uuid.to_string(), version)))
     }
 
     /// 获取用户的所有设备

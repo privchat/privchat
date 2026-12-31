@@ -305,6 +305,14 @@ def verify_preference_session(log, offset):
         raise ValueError("invalid preference planning or projection sequence")
 
 
+def verify_device_session_reader(log, role):
+    readers = re.findall(
+        rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* device session fence \*/ session_version,session_state"
+        rb"\s+FROM privchat_devices WHERE user_id=\$1 AND device_id=\$2[ \t]*$", log.read_bytes())
+    if not readers or set(readers) != {role}:
+        raise ValueError("device session query missing or read outside Logic")
+
+
 def verify_direct_policy_session(log, role):
     queries = log.read_bytes()
     readers = re.findall(

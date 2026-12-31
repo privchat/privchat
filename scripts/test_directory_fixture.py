@@ -379,6 +379,21 @@ class ProjectionEvidence(unittest.TestCase):
                 verify_projection_log([s.replace(old, new) for s in lines])
 
 
+class DeviceSessionReader(unittest.TestCase):
+    def test_device_read_attribution(self):
+        from directory_fixture import verify_device_session_reader
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"postgres.log"
+            row = (b"logic-channels LOG: execute s1: SELECT /* device session fence */ session_version,session_state\n"
+                   b"  FROM privchat_devices WHERE user_id=$1 AND device_id=$2\n")
+            log.write_bytes(row)
+            verify_device_session_reader(log, b"logic-channels")
+            for invalid in [b"", row.replace(b"=$2", b"=$1"), row + row.replace(b"logic-channels", b"msg")]:
+                log.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    verify_device_session_reader(log, b"logic-channels")
+
+
 class DirectSendPolicy(unittest.TestCase):
     def test_logic_only(self):
         from directory_fixture import verify_direct_policy_session

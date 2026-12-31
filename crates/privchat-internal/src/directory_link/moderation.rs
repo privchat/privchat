@@ -31,6 +31,7 @@ pub enum Query<'a> {
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
+    DeviceSession(i64, Uuid),
     ConfirmSend(SendProof),
     AccountDetail(AccountDetailQuery),
     Entities(EntityQuery),
@@ -178,6 +179,11 @@ impl<'a> Query<'a> {
             Self::ConfirmSend(proof) => {
                 b.put_u8(44);
                 b.put_slice(&proof.frame());
+            }
+            Self::DeviceSession(user, device) => {
+                b.put_u8(45);
+                b.put_i64(user);
+                b.extend_from_slice(device.as_bytes());
             }
             Self::DeviceList(user) => {
                 b.put_u8(43);
@@ -423,6 +429,10 @@ impl<'a> Query<'a> {
             return Ok((token, Self::Approval(r.0)));
         }
         let a = r.number()?;
+        if kind == 45 {
+            ensure!(a > 0 && r.0.len() == 16, "invalid session query");
+            return Ok((token, Self::DeviceSession(a, r.id()?)));
+        }
         if kind == 43 {
             ensure!(a > 0 && r.0.is_empty(), "invalid device owner");
             return Ok((token, Self::DeviceList(a)));
@@ -842,6 +852,11 @@ impl Remote<'_> {
     pub async fn account_search(&self, viewer: i64, query: &str) -> Result<Bytes> {
         self.view.moderation_call(Query::AccountSearch(viewer, query), self.trace).await
     }
+    pub async fn device_session(&self, user: i64, device: Uuid) -> Result<Option<(i64, i16)>> {
+        let data = self.view.moderation_call(Query::DeviceSession(user, device), self.trace).await?;
+        decode_device_session(&data, user, device)
+    }
+
     pub async fn device_list(&self, user: i64) -> Result<Bytes> {
         let data = self.view.moderation_call(Query::DeviceList(user), self.trace).await?;
         // Fixed-width owner plus row count. Refusals have no device frame.
@@ -1754,5 +1769,58 @@ fn legacy_receipt_is_bound_to_wire_identity() -> Result<()> {
     assert!(decode_wire(&b, 7, "phone", 1).is_err());
     b.push(0);
     assert!(decode_wire(&b, 7, "phone", u64::MAX).is_err());
+    Ok(())
+}
+
+// Missing is an authenticated answer. A refusal or truncated frame must
+// never look like a first login that may create a new device.
+pub fn device_session_reply(user: i64, device: Uuid, row: Option<(i64, i16)>) -> Vec<u8> {
+    let mut data = Vec::with_capacity(35);
+    data.push(u8::from(row.is_some()));
+    data.extend_from_slice(&user.to_be_bytes());
+    data.extend_from_slice(device.as_bytes());
+    if let Some((version, state)) = row {
+        data.extend_from_slice(&version.to_be_bytes());
+        data.extend_from_slice(&state.to_be_bytes());
+    }
+    data
+}
+
+fn decode_device_session(data: &[u8], user: i64, device: Uuid) -> Result<Option<(i64, i16)>> {
+    let mut r = Reader(data);
+    let present = r.byte()?;
+    ensure!(r.number()? == user && r.id()? == device, "session identity mismatch");
+    match (present, r.0.len()) {
+        (0, 0) => Ok(None),
+        (1, 10) => {
+            let version = r.number()?;
+            ensure!(version > 0, "invalid session version");
+            Ok(Some((version, i16::from_be_bytes(r.take(2)?.try_into()?))))
+        }
+        _ => bail!("invalid session response"),
+    }
+}
+
+#[test]
+fn device_session_binds_owner_device_and_presence() -> Result<()> {
+    let device = Uuid::new_v4();
+    let t = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    let mut query = Query::DeviceSession(7, device).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&query)?.1, Query::DeviceSession(7, d) if d == device));
+    query.push(0);
+    assert!(Query::decode(&query).is_err());
+    assert!(Query::DeviceSession(0, device).encode(t).is_err());
+    assert!(Query::DeviceSession(7, Uuid::nil()).encode(t).is_err());
+    for row in [None, Some((9, 0)), Some((11, 4))] {
+        let mut data = device_session_reply(7, device, row);
+        assert_eq!(decode_device_session(&data, 7, device)?, row);
+        assert!(decode_device_session(&data, 8, device).is_err());
+        assert!(decode_device_session(&data, 7, Uuid::new_v4()).is_err());
+        for end in 0..data.len() {
+            assert!(decode_device_session(&data[..end], 7, device).is_err());
+        }
+        data.push(0);
+        assert!(decode_device_session(&data, 7, device).is_err());
+    }
     Ok(())
 }

@@ -2424,6 +2424,8 @@ with ExitStack() as stack:
             verify_issuer_queries(log.read().decode(errors="replace").splitlines())
         from directory_fixture import verify_direct_policy_session
         verify_direct_policy_session(pg_log, b"logic-channels")
+        from directory_fixture import verify_device_session_reader
+        verify_device_session_reader(pg_log, b"logic-channels")
         print("PASS Logic executed four SDK existence checks", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
