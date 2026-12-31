@@ -3183,3 +3183,28 @@ the primary writer from node 1 term 1 to node 3 term 2. Voters agreed
 through [52, 17]. This local run does not measure throughput or certify
 24-hour availability. Non-friend privacy settings still use a separate
 read.
+
+### Recipient privacy in the direct policy snapshot
+
+Development fixture phase3-20261231083316 passed 98 selected Rust tests
+including 16 authorization cases and two migration checks. The final
+Python suite passed 111 tests. With frozen SDK clients, the two-Gate,
+single-Msg, single-Logic and two-File fixture passed ten SDK phases.
+PostgreSQL logs in both split deployments showed the recipient privacy
+subquery in the Logic statement. The 26-byte direct reply carries the
+decision. No privacy document crosses this link. Old Msg clients can
+still request the 25-byte reply during a Logic-first upgrade.
+
+The first joint failover hit the 30-second coordinator listener timeout
+after synchronous standby promotion. The truncated logs did not isolate
+the cause. A second attempt failed the withdrawal assertion even though
+both completed Gate logs recorded directory withdrawal on slot zero.
+The verifier now uses actual registration slots and newline-terminated
+records. Listener timeouts report bounded per-voter stage counts and
+positions without raw log tails.
+
+Three consecutive reruns with unchanged deadlines reconciled reads in
+22.519, 17.080 and 13.336 seconds. Nodes 2, 2 and 3 respectively took
+over from node 1. All three voters agreed through [52, 17] each time.
+These local runs shared a host with capacity tests. The initial timeout
+remains unexplained and the reruns do not establish 24-hour stability.

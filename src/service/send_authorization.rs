@@ -256,17 +256,7 @@ async fn evaluate_send_policy(
                 return Err(SendRefusal::FriendshipRemoved);
             }
 
-            // 🔴 隐私设置取不到同样按拒绝：原来的「默认允许」会让「仅接收好友消息」
-            // 在数据库抖动时形同虚设。
-            let settings = deps
-                .privacy_service
-                .get_or_create_privacy_settings(peer_id)
-                .await
-                .map_err(|e| {
-                    tracing::error!("获取用户 {peer_id} 隐私设置失败: {e}");
-                    SendRefusal::PolicyUnavailable
-                })?;
-            if !settings.allow_receive_message_from_non_friend {
+            if !pair.allow_stranger {
                 return Err(SendRefusal::PeerRejectsNonFriends);
             }
         }

@@ -385,10 +385,12 @@ class DirectSendPolicy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp)/"postgres.log"
             role = b"logic-planner"
-            row = role + b" LOG: execute s1: SELECT /* relationship direct policy */\n"
+            old = role + b" LOG: execute s1: SELECT /* relationship direct policy */"
+            row = (old + b" p.*,\n  CASE WHEN NOT (p.assistant OR p.incoming OR p.outgoing OR p.friends OR p.removed)"
+                   b"\n  THEN (SELECT privacy_settings FROM privchat_users WHERE user_id=$2)\n")
             log.write_bytes(row)
             verify_direct_policy_session(log, role)
-            for data in (b"", row + row.replace(role, b"msg"),
+            for data in (b"", old, row + old, row.replace(b"$2", b"$1"), row + row.replace(role, b"msg"),
                          row + b"SELECT user_type FROM privchat_users WHERE user_id IN ($1,$2)"):
                 log.write_bytes(data)
                 with self.assertRaises(ValueError):
@@ -396,6 +398,44 @@ class DirectSendPolicy(unittest.TestCase):
 
 
 class RoutedHandoff(unittest.TestCase):
+    def test_withdrawal_uses_recorded_slot_and_complete_lines(self):
+        from directory_fixture import withdraw_follower, gate_routes
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def register(gate, addr, count, slot):
+                with (root/f"gate-{gate}.log").open("a") as f:
+                    print(f"Msg topology term=1\nGate gate-{gate} registered at {addr}\n"
+                          f"Gate pool active={count} slot={slot}", file=f)
+            for gate in range(2):
+                register(gate, "b", 1, 1-gate)
+                register(gate, "c", 2, gate)
+            def sql(statement):
+                if "SELECT count" in statement:
+                    for gate in range(2):
+                        with (root/f"gate-{gate}.log").open("a") as f:
+                            f.write(f"Gate link ended slot={1-gate} reason=directory_with")
+                            f.flush()
+                            self.assertEqual(gate_routes(root, gate)[1], [])
+                            f.write("drawal\n")
+                    return "1"
+                if statement.startswith("DROP TRIGGER"):
+                    for gate in range(2):
+                        register(gate, "b", 2, 1-gate)
+            self.assertEqual(withdraw_follower(root, sql, ["a","b","c"], 1, lambda: True), 1)
+
+    def test_timeout_reports_positions_without_raw_logs(self):
+        from gate_msg_acceptance import coordinator_progress
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"raft-2.log").write_bytes(
+                b"regional leader node=2 terms=[3]\nwaiting for durable prefix: private data\n"
+                b"raft node=2 group=0 term=3 committed=18 applied=17 persisted=16 checkpoint=5\n")
+            proc = Mock()
+            proc.poll.return_value = None
+            self.assertEqual(coordinator_progress(root, {2: proc}), {
+                2: dict(exit=None, stages=dict(elected=1, prefix_wait=1),
+                        positions={0: (3, 18, 17, 16)}, projection={})})
+
     def test_sequence(self):
         from directory_fixture import verify_routed_handoff
         lines = ["Raft leader 1", "directory follower restored 1 2 5", "Raft leader 3",

@@ -444,10 +444,18 @@ impl ModerationService {
                 let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
                 crate::relationship::read::serve(pool, data).await?
             }
+            Query::DirectPolicy(a, b, regional, id) => {
+                let pool = if regional { &self.planner } else { &self.channels };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
+                crate::relationship::policy::load(pool, a, b, Some(id)).await?.encode(a, b, Some(id))
+            }
             Query::PairPolicy(a, b, regional, channel) => {
                 let pool = if regional { &self.planner } else { &self.channels };
                 let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("relationship reads disabled"))?;
-                crate::relationship::policy::load(pool, a, b, channel).await?.encode(a, b, channel)
+                let mut data = crate::relationship::policy::load(pool, a, b, channel).await?.encode(a, b, channel);
+                // Older Msg versions perform a separate privacy read.
+                if channel.is_some() { data.pop(); }
+                data
             }
             Query::Relationship(data, true) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("relationship planner disabled"))?;

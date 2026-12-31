@@ -312,6 +312,12 @@ def verify_direct_policy_session(log, role):
         queries)
     if not readers or set(readers) != {role}:
         raise ValueError("direct send policy missing or read outside Logic")
+    combined = re.findall(
+        rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* relationship direct policy \*/ p\.\*,"
+        rb"\s+CASE WHEN NOT \(p\.assistant OR p\.incoming OR p\.outgoing OR p\.friends OR p\.removed\)"
+        rb"\s+THEN \(SELECT privacy_settings FROM privchat_users WHERE user_id=\$2\)", queries)
+    if combined != readers:
+        raise ValueError("direct policy missing recipient privacy decision")
     if b"SELECT user_type FROM privchat_users WHERE user_id IN ($1,$2)" in queries:
         raise ValueError("separate direct send user type lookup")
 
@@ -611,13 +617,33 @@ class SoakHA:
 
 
 def gate_routes(root, gate):
-    """Pair registration terms with endpoints without retaining gate secrets."""
-    lines = (root/f"gate-{gate}.log").read_text().splitlines()
-    terms = [int(line.split("=")[1]) for line in lines
-             if re.fullmatch(r"Msg topology term=[1-9][0-9]*", line)]
+    """Only a complete pool line commits a registration. Slot order can change."""
+    data = (root/f"gate-{gate}.log").read_bytes()
+    lines = data.rpartition(b"\n")[0].decode(errors="replace").splitlines()
     prefix = f"Gate gate-{gate} registered at "
-    addresses = [line[len(prefix):] for line in lines if line.startswith(prefix)]
-    return list(zip(terms, addresses)), [line for line in lines if line.startswith("Gate link ended ")]
+    routes, ended, live = [], [], {}
+    term = addr = None
+    count = 0
+    for line in lines:
+        if re.fullmatch(r"Msg topology term=[1-9][0-9]*", line):
+            term, addr = int(line.split("=")[1]), None
+        elif line.startswith(prefix):
+            addr = line[len(prefix):]
+        elif match := re.fullmatch(r"Gate pool active=([12]) slot=([01])", line):
+            if not term or not addr:
+                raise ValueError("missing registration identity")
+            count, slot = int(match[1]), int(match[2])
+            live[slot] = (term, addr)
+            routes.append((term, addr, slot))
+            term = addr = None
+        elif line.startswith("Gate link ended "):
+            match = re.fullmatch(r"Gate link ended slot=([01]) reason=([a-z_]+)", line)
+            if not match:
+                raise ValueError("malformed Gate link event")
+            slot = int(match[1])
+            ended.append((slot, match[2]))
+            live.pop(slot, None)
+    return routes, ended, live, count
 
 
 def withdraw_follower(root, sql, endpoints, leader, registered):
@@ -627,12 +653,13 @@ def withdraw_follower(root, sql, endpoints, leader, registered):
     removed = followers[0]
     selected = endpoints[removed - 1]
     expected = {endpoints[i - 1] for i in followers}
-    terms = set()
+    terms, slots = set(), {}
     for gate in range(2):
-        routes, ended = gate_routes(root, gate)
-        if ended or len(routes) != 2 or {addr for _, addr in routes} != expected:
+        routes, ended, live, count = gate_routes(root, gate)
+        if ended or len(routes) != 2 or count != 2 or {addr for _, addr in live.values()} != expected:
             raise ValueError("missing initial follower pool")
-        terms.update(term for term, _ in routes)
+        slots[gate] = next(slot for _, addr, slot in routes if addr == selected)
+        terms.update(term for term, _, _ in routes)
     if len(terms) != 1:
         raise ValueError("initial Gate terms disagree")
     term, = terms
@@ -649,13 +676,12 @@ def withdraw_follower(root, sql, endpoints, leader, registered):
               AND NOT draining AND NOT retired AND expires_at>clock_timestamp()""") == "1")
         def withdrawn():
             for gate in range(2):
-                routes, ended = gate_routes(root, gate)
+                routes, ended, live, count = gate_routes(root, gate)
                 if len(routes) != 2 or len(ended) > 1:
                     raise ValueError("unexpected reconnection while follower withdrawn")
                 if not ended:
                     return False
-                slot = sorted(expected).index(selected)
-                if ended != [f"Gate link ended slot={slot} reason=directory_withdrawal"]:
+                if ended != [(slots[gate], "directory_withdrawal")] or len(live) != 1:
                     raise ValueError("wrong slot withdrawn or unrelated transport failure")
             return True
         until(withdrawn)
@@ -664,12 +690,12 @@ def withdraw_follower(root, sql, endpoints, leader, registered):
     until(registered)
     def restored():
         for gate in range(2):
-            routes, ended = gate_routes(root, gate)
+            routes, ended, live, count = gate_routes(root, gate)
             if len(ended) != 1 or len(routes) > 3:
                 raise ValueError("surviving Gate slot replaced")
             if len(routes) < 3:
                 return False
-            if routes[-1] != (term, selected):
+            if routes[-1] != (term, selected, slots[gate]) or count != 2 or len(live) != 2:
                 raise ValueError("wrong restored follower or term")
         return True
     until(restored)
@@ -681,24 +707,9 @@ def replacement_routes(root, endpoints, leader, previous_term, *, complete):
     expected = {addr for i, addr in enumerate(endpoints, 1) if i != leader}
     terms = set()
     for gate in range(2):
-        live = {}
-        term = addr = None
-        prefix = f"Gate gate-{gate} registered at "
-        for line in (root/f"gate-{gate}.log").read_text().splitlines():
-            if re.fullmatch(r"Msg topology term=[1-9][0-9]*", line):
-                term, addr = int(line.split("=")[1]), None
-            elif line.startswith(prefix):
-                addr = line[len(prefix):]
-            elif match := re.fullmatch(r"Gate pool active=([12]) slot=([01])", line):
-                if not term or not addr:
-                    return False
-                if term > previous_term and addr not in expected:
-                    raise ValueError("direct or stale endpoint after routed handoff")
-                live[match[2]] = (term, addr)
-                count = int(match[1])
-                addr = None
-            elif match := re.match(r"Gate link ended slot=([01]) ", line):
-                live.pop(match[1], None)
+        routes, _, live, count = gate_routes(root, gate)
+        if any(term > previous_term and addr not in expected for term, addr, _ in routes):
+            raise ValueError("direct or stale endpoint after routed handoff")
         if not live:
             return False
         latest = max(t for t, _ in live.values())

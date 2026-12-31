@@ -866,7 +866,8 @@ with ExitStack() as stack:
                             print("Raft leader",i,flush=True)
                             return v
                     time.sleep(.1)
-                raise RuntimeError("election failed "+str([(tmp/f"raft-{i}.log").read_text()[-850:] for i in voters]))
+                from gate_msg_acceptance import coordinator_progress
+                raise RuntimeError(f"coordinator listener timeout {coordinator_progress(tmp, voters)}")
         server=start_msg()
         if routed_split:
             from gate_msg_acceptance import until
@@ -912,7 +913,8 @@ with ExitStack() as stack:
                         **({"PRIVCHAT_GATE_TIMING":"1"} if args.verify_gate_traces else {})})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
             if args.pool:
-                wait(gate,node+".log",lambda: "Gate pool active=2" in (tmp/(node+".log")).read_text())
+                wait(gate, node+".log", lambda: re.search(
+                    rb"(?m)^Gate pool active=2 slot=[01]\n", (tmp/(node+".log")).read_bytes()))
             targets.append(w if args.transport=="websocket" else t)
             children.append(gate)
         if routed_crash:

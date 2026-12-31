@@ -420,6 +420,42 @@ async fn both_directions_of_blocking_are_reported_distinctly() {
     cleanup(&pool).await;
 }
 
+#[tokio::test]
+async fn only_strangers_depend_on_the_recipient_privacy_document() -> anyhow::Result<()> {
+    let _guard = fixture_lock().lock().await;
+    let Some((deps, pool)) = deps().await else {
+        return Ok(());
+    };
+    cleanup(&pool).await;
+    ensure_user(&pool, OWNER, "sa_owner").await;
+    ensure_user(&pool, MEMBER, "sa_member").await;
+    seed_dm(&pool).await;
+    let channel = deps.channel_service.get_channel_opt(DM_CHANNEL as u64).await.expect("dm");
+    let send = |sender: i64| authorize_send_to_channel(&deps, &channel, sender as u64);
+    // Missing subjects and SQL NULL are distinct from a stored empty object.
+    assert!(privchat_logic::relationship::policy::load(
+        &pool, OWNER, i64::MAX, Some(DM_CHANNEL),
+    ).await.is_err());
+    sqlx::query("UPDATE privchat_users SET privacy_settings=NULL WHERE user_id=$1")
+        .bind(MEMBER).execute(&*pool).await?;
+    assert_eq!(send(OWNER).await, Err(SendRefusal::PolicyUnavailable));
+    assert_eq!(send(MEMBER).await, Ok(()));
+    sqlx::query(r#"UPDATE privchat_users SET privacy_settings='{"allow_search_by_phone":42}' WHERE user_id=$1"#)
+        .bind(MEMBER).execute(&*pool).await?;
+    assert_eq!(send(OWNER).await, Err(SendRefusal::PolicyUnavailable));
+    sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status,created_at,updated_at)
+        VALUES($1,$2,1,now_millis(),now_millis())")
+        .bind(OWNER).bind(MEMBER).execute(&*pool).await?;
+    assert_eq!(send(OWNER).await, Ok(()));
+    sqlx::query("UPDATE privchat_friendships SET status=2 WHERE user_id=$1 AND friend_id=$2")
+        .bind(OWNER).bind(MEMBER).execute(&*pool).await?;
+    assert_eq!(send(OWNER).await, Err(SendRefusal::FriendshipRemoved));
+    deps.blacklist_service.add_to_blacklist(MEMBER as u64, OWNER as u64, None).await?;
+    assert_eq!(send(OWNER).await, Err(SendRefusal::BlockedByPeer));
+    cleanup(&pool).await;
+    Ok(())
+}
+
 /// 非好友 + 对方「仅接收好友消息」→ 拒绝。
 #[tokio::test]
 async fn a_stranger_is_refused_when_the_peer_only_accepts_friends() {

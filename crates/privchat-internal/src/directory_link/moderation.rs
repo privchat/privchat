@@ -54,6 +54,7 @@ pub enum Query<'a> {
     SystemSender(&'a [u8]),
     RelationshipRead(&'a [u8], bool),
     PairPolicy(i64, i64, bool, Option<i64>),
+    DirectPolicy(i64, i64, bool, i64),
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
@@ -146,6 +147,14 @@ impl<'a> Query<'a> {
                 b.put_u8(42);
                 b.put_u8(regional as u8);
                 b.put_slice(data);
+            }
+            Self::DirectPolicy(a, peer, regional, id) => {
+                b.put_u8(41);
+                b.put_i64(a);
+                b.put_i64(peer);
+                // Bits 1 and 2 request the channel binding and privacy decision.
+                b.put_u8(regional as u8 | 6);
+                b.put_i64(id);
             }
             Self::PairPolicy(a, peer, regional, channel) => {
                 b.put_u8(41);
@@ -407,6 +416,11 @@ impl<'a> Query<'a> {
         if kind == 41 {
             let b = r.number()?;
             let mode = r.byte()?;
+            if matches!(mode, 6 | 7) {
+                let id = r.number()?;
+                ensure!(a > 0 && b > 0 && a != b && id > 0 && r.0.is_empty(), "invalid direct policy request");
+                return Ok((token, Self::DirectPolicy(a, b, mode == 7, id)));
+            }
             let channel = if mode & 2 != 0 { Some(r.number()?) } else { None };
             ensure!(a > 0 && b > 0 && mode <= 3 && channel.is_none_or(|id| id > 0)
                 && r.0.is_empty(), "invalid pair policy request");
@@ -793,7 +807,11 @@ impl Remote<'_> {
         self.view.moderation_call(Query::RelationshipRead(data, regional), self.trace).await
     }
     pub async fn pair_policy(&self, a: i64, b: i64, regional: bool, channel: Option<i64>) -> Result<Bytes> {
-        self.view.moderation_call(Query::PairPolicy(a, b, regional, channel), self.trace).await
+        let request = match channel {
+            Some(id) => Query::DirectPolicy(a, b, regional, id),
+            None => Query::PairPolicy(a, b, regional, None),
+        };
+        self.view.moderation_call(request, self.trace).await
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
@@ -1182,6 +1200,11 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         let wire = Query::RelationshipRead(&key, regional).encode(t)?;
         assert!(matches!(Query::decode(&wire)?.1, Query::RelationshipRead(k, mode) if k == key && mode == regional));
         assert!(Query::RelationshipRead(&key[..19], regional).encode(t).is_err());
+        let full = Query::DirectPolicy(1, 2, regional, 7).encode(t)?;
+        assert!(matches!(Query::decode(&full)?.1, Query::DirectPolicy(1, 2, mode, 7) if mode == regional));
+        assert!(Query::decode(&full[..full.len()-1]).is_err());
+        assert!(Query::DirectPolicy(1, 1, regional, 7).encode(t).is_err());
+        assert!(Query::DirectPolicy(1, 2, regional, 0).encode(t).is_err());
         let direct = Query::PairPolicy(1, 2, regional, Some(7)).encode(t)?;
         assert!(matches!(Query::decode(&direct)?.1, Query::PairPolicy(1, 2, mode, Some(7)) if mode == regional));
         assert!(Query::decode(&direct[..direct.len()-1]).is_err());

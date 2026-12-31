@@ -135,6 +135,33 @@ def failure_tail(path):
         return b""
 
 
+def coordinator_progress(directory, voters):
+    """Keep voter progress and failure stages without exposing arbitrary log text."""
+    result = {}
+    for node, process in voters.items():
+        data = failure_tail(directory/f"raft-{node}.log")
+        markers = {}
+        for marker, label in (
+            (b"regional leader node=", "elected"),
+            (b"waiting for previous PostgreSQL writer:", "writer_busy"),
+            (b"waiting for durable prefix:", "prefix_wait"),
+            (b"regional projection unavailable:", "projection_failed"),
+            (b"cannot restart voter:", "restart_failed"),
+            (b"Msg internal TLS listener ", "listener"),
+            (b"panicked at ", "panic"),
+        ):
+            if marker in data:
+                markers[label] = data.count(marker)
+        positions = {}
+        for group, term, commit, apply, persist in re.findall(
+                rb"(?m)^raft node=[0-9]+ group=([0-9]+) term=([0-9]+) committed=([0-9]+)"
+                rb" applied=([0-9]+) persisted=([0-9]+) checkpoint=[0-9]+$", data):
+            positions[int(group)] = tuple(map(int, (term, commit, apply, persist)))
+        result[node] = dict(exit=process.poll(), stages=markers, positions=positions,
+                            projection=dict(projection_stages(data)))
+    return result
+
+
 def crash_progress(directory):
     completed = [name for name in ("sender-ready", "sender-pending", "restart-server",
                  "committed-pts", "server-restarted", "cross-gate-retry", "notice-received",
