@@ -5,12 +5,9 @@ use crate::{
     single_instance_guard::{SingleInstanceGuard, SINGLE_INSTANCE_ADVISORY_LOCK_KEY},
     startup::ProjectionStartup,
 };
-use privchat_internal::{
-    directory_link::bootstrap::{Proof, Request},
-    ports::ProjectionBootstrap,
-};
+use privchat_internal::directory_link::bootstrap::Request;
 use sha2::{Digest, Sha256};
-use std::future::Future;
+
 
 pub(crate) fn marker(cluster: &str, node: &str, boot: Uuid, term: i64) -> i64 {
     let mut h = Sha256::new();
@@ -161,123 +158,10 @@ impl Service {
     }
 }
 
-impl Remote {
-    pub async fn mark_writer(&self, guard: &SingleInstanceGuard, term: u64) -> Result<()> {
-        guard
-            .mark_writer(marker(
-                &self.channel.cluster,
-                &self.channel.node,
-                self.view.boot_id(),
-                term.try_into()?,
-            ))
-            .await
-    }
-    async fn handshake(&self, q: &Request, trace: Uuid) -> Result<(bool, Vec<(i64, i64)>)> {
-        let run = async {
-            let mut attempts = self.channel.seeds.len().max(2);
-            loop {
-                // Directory renewal starts independently of Raft elections.
-                // Never publish readiness just to get a bootstrap lease.
-                let Ok(token) = self.view.projection_grant() else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                let result = match self.client(0).await {
-                    Err(e) => Err(e),
-                    Ok(c) => {
-                        let result = c.bootstrap(q, token, trace).await;
-                        if result.is_err() {
-                            self.invalidate(0, &c).await;
-                        }
-                        result
-                    }
-                };
-                attempts -= 1;
-                if result.as_ref().is_err_and(|e| !e.is::<FenceLost>()) && attempts > 0 {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                }
-                ensure!(
-                    self.view.projection_grant()? == token,
-                    "bootstrap lease changed"
-                );
-                return result;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(65), run)
-            .await
-            .context("bootstrap timeout")?
-    }
-}
-
-pub struct RemoteStartup {
-    remote: Remote,
-    trace: Uuid,
-    q: Request,
-    slots: Vec<(i64, i64)>,
-}
-impl ProjectionBootstrap for RemoteStartup {
-    type Source = (Remote, i64);
-    type Store = Remote;
-    async fn open(
-        source: &Self::Source,
-        groups: usize,
-        verify_empty: impl Future<Output = Result<()>> + Send,
-    ) -> Result<Self> {
-        let (remote, term) = source;
-        let trace = Uuid::new_v4();
-        let mut q = Request {
-            term: *term,
-            groups,
-            fresh: false,
-            proofs: Vec::new(),
-        };
-        let (fresh, slots) = remote.handshake(&q, trace).await?;
-        if fresh {
-            verify_empty.await?;
-        }
-        q.fresh = fresh;
-        Ok(Self {
-            remote: remote.clone(),
-            trace,
-            q,
-            slots,
-        })
-    }
-    async fn fence<T: Send, F>(
-        mut self,
-        group: usize,
-        identity: String,
-        term: i64,
-        applied: i64,
-        verify: impl FnOnce(i64) -> F + Send,
-    ) -> Result<(Self, i64, T)>
-    where
-        F: Future<Output = Result<(i64, T)>> + Send,
-    {
-        ensure!(
-            group == self.q.proofs.len() && term == self.q.term,
-            "invalid bootstrap order"
-        );
-        let (position, writer_term) = *self.slots.get(group).context("unknown projection slot")?;
-        ensure!(
-            position <= applied,
-            FenceLost("database ahead of applied WAL")
-        );
-        let (log_term, value) = verify(position).await?;
-        self.q.proofs.push(Proof {
-            identity,
-            applied,
-            position,
-            log_term,
-            writer_term,
-        });
-        Ok((self, writer_term, value))
-    }
-    async fn finish(self) -> Result<Remote> {
-        ensure!(self.q.proofs.len() == self.q.groups, "incomplete bootstrap");
-        self.remote.handshake(&self.q, self.trace).await?;
-        self.remote.seed_workers(self.q.groups).await;
-        Ok(self.remote)
+impl privchat_internal::remote_projection::WriterSession for SingleInstanceGuard {
+    async fn mark_projection(&self, remote: &Remote, term: i64) -> Result<()> {
+        ensure!(term >= 0, "invalid projection term");
+        let (cluster, node, boot) = remote.writer_identity();
+        self.mark_writer(marker(cluster, node, boot, term)).await
     }
 }

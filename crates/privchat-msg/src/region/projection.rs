@@ -32,10 +32,10 @@ pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Resul
 
 pub(super) async fn start_remote(
     projects: Vec<Projector>,
-    remote: privchat::regional::RemoteProjection,
+    remote: privchat_internal::remote_projection::Remote,
 ) -> Result<Workers> {
     let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
-    let (_, workers) = bootstrap::start::<privchat::regional::RemoteStartup, storage::Reader, _>(
+    let (_, workers) = bootstrap::start::<privchat_internal::remote_projection::RemoteStartup, storage::Reader, _>(
         projects, &(remote, term), Bound::run::<BusinessImage>,
     ).await?;
     Ok(workers)

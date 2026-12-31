@@ -7,6 +7,8 @@ pub mod trace_header;
 pub mod directory_link;
 #[cfg(feature = "directory-link")]
 pub mod directory_agent;
+#[cfg(feature = "directory-link")]
+pub mod remote_projection;
 #[cfg(feature = "msg-ingress")]
 pub mod ingress;
 #[cfg(feature = "msg-ingress")]

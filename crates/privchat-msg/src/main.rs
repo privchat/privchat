@@ -165,7 +165,7 @@ async fn main() -> Result<()> {
                     &raw.into_string()
                         .map_err(|_| anyhow::anyhow!("invalid projection seeds"))?,
                 )?;
-                projection = Some(privchat::regional::RemoteProjection::new(
+                projection = Some(privchat_internal::remote_projection::Remote::new(
                     view.clone(),
                     &settings,
                     seeds,

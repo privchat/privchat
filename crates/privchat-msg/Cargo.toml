@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 default = ["embedded-server"]
-embedded-server = ["dep:privchat", "privchat/projection-link"]
+embedded-server = ["dep:privchat", "privchat/projection-link", "privchat-internal/directory-link"]
 
 [[bin]]
 name = "privchat-msg"

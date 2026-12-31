@@ -4342,3 +4342,20 @@ accepts two through eight. The standalone library tests cover reverse
 completion across that range. With eight replies and the first index
 delayed, a counting waker observed zero wakes for the seven later replies
 and one for the first. This is a scheduler check, not a throughput measurement.
+
+### Remote projection client boundary
+
+The Msg binary now uses the internal directory-link client and remote
+bootstrap directly. The projection client accepts a serializable journal
+image. Logic decodes the concrete Image and retains the PG writer marker,
+binding checks, transaction and recovery SQL. The writer adapter derives
+the identity from Remote. Existing Rust import paths remain re-exported.
+The normal internal directory-link dependency tree contains no application
+crate or SQL driver. This does not remove the binary's embedded ChatServer,
+local projection or business image dependencies.
+
+Isolated checks passed for the internal library (49), Msg projection (4
+regular and both opt-in PostgreSQL cases), and the two-process Logic
+directory fixture including bootstrap, cursor probes and writer changes.
+A separate, earlier frozen build failed during owner download after File
+restart. Its coarse error category does not identify the failed operation.

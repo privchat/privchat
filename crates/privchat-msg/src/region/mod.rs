@@ -1748,7 +1748,7 @@ pub async fn run(
     bind: String,
     keys: HashMap<String, String>,
     registration: Option<privchat_internal::directory_agent::View>,
-    projection_peer: Option<privchat::regional::RemoteProjection>,
+    projection_peer: Option<privchat_internal::remote_projection::Remote>,
 ) -> Result<()> {
     let mut c: Config = toml::from_str(&std::fs::read_to_string(file)?)?;
     c.validate(&bind)?;
