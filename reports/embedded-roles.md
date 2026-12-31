@@ -4497,3 +4497,19 @@ tests and the directory role and lease integration test. The latter compares
 local and remote snippets, checks a cursor and membership withdrawal, and
 rejects malformed input and a Gate caller. This does not exercise a full SDK
 search during failover or establish a throughput ratio.
+
+### Phase 3 history pages and context
+
+Msg and Logic need selector 74 together. The leased history connection
+serves both older pages and anchor windows. One SQL snapshot covers active
+membership, the channel-bound cursor, both windows and the channel head.
+The legacy message ID cursor uses strict (created_at, message_id) order.
+A missing cursor fails closed. Replies above 1 MiB fail instead of claiming
+the end of history. The typed PTS cursor rollout is still separate.
+
+The isolated run passed 51 internal tests, 6 history/search tests and the
+directory role and lease integration case. A separate transactional SQL
+check generated 100,000 IDs with timestamps grouped by integer division
+by 37. All 1,000 descending pages matched the expected IDs and lookahead
+at page size 100. This check bypassed SDK and transport. The earlier
+release soak does not cover this revision.

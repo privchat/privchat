@@ -15,9 +15,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::repository::MessageRepository;
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
+use privchat_logic::history_page::Request;
 use serde_json::{json, Value};
 
 /// 处理 获取历史消息 请求
@@ -41,68 +41,22 @@ pub async fn handle(
     crate::rpc::ensure_channel_visible(services.channel_service.as_ref(), channel_id, user_id)
         .await?;
 
-    let limit = body.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as i64;
-
-    let before_message_id = body
-        .get("before_server_message_id")
-        .and_then(|v| v.as_u64());
-
-    tracing::debug!(
-        "🔧 从数据库获取历史消息: channel_id={}, limit={}, before_server_message_id={:?}",
-        channel_id,
-        limit,
-        before_message_id
-    );
-
-    // ✨ 从数据库查询消息（channel_id 就是 channel_id）
-    let before_created_at = if let Some(before_id) = before_message_id {
-        // 如果提供了 before_message_id，先查询该消息的创建时间
-        match MessageRepository::find_by_id(services.message_repository.as_ref(), before_id).await {
-            Ok(Some(msg)) => Some(msg.created_at.timestamp_millis()),
-            Ok(None) => {
-                tracing::warn!("⚠️ before_message_id {} 不存在，忽略分页参数", before_id);
-                None
-            }
-            Err(e) => {
-                tracing::warn!("⚠️ 查询 before_message_id 失败: {}，忽略分页参数", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    // 从数据库查询消息列表（仓库返回 DESC 最新在先，此处反转为 ASC 便于客户端按 1→2→3 展示）
-    match MessageRepository::list_by_channel(
-        services.message_repository.as_ref(),
-        channel_id,
-        limit,
-        before_created_at,
+    let limit = body
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(20)
+        .clamp(1, 100) as u8;
+    let cursor = body.get("before_server_message_id").and_then(Value::as_u64);
+    let page = super::read_page(
+        &services,
+        Request::older(user_id, channel_id, cursor, limit),
     )
-    .await
-    {
-        Ok(messages) => {
-            // 统一 JSON 视图（与 around 共用，见 history/mod.rs::message_view_json）。
-            // message_seq = per-channel pts；clients project read-by-peer (sent vs ✓✓)
-            // by comparing it to ChannelRecord.peer_read_pts.
-            let mut message_list: Vec<Value> =
-                messages.iter().map(super::message_view_json).collect();
-            message_list.reverse();
-
-            tracing::debug!(
-                "✅ 从数据库获取到 {} 条历史消息（已按时间升序返回）",
-                message_list.len()
-            );
-
-            Ok(json!({
-                "messages": message_list,
-                "total": message_list.len(),
-                "has_more": message_list.len() == limit as usize
-            }))
-        }
-        Err(e) => {
-            tracing::error!("❌ 从数据库获取历史消息失败: {}", e);
-            Err(RpcError::internal(format!("获取历史消息失败: {}", e)))
-        }
-    }
+    .await?;
+    Ok(json!({
+        "total": page.before.len(),
+        "has_more": page.more_before,
+        "snapshot_latest_message_pts": page.head.map(|h|h.0),
+        "snapshot_latest_message_id": page.head.map(|h|h.1),
+        "messages": page.before,
+    }))
 }

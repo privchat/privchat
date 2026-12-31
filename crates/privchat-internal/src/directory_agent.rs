@@ -936,7 +936,7 @@ where
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
     let position = matches!(query, Query::Position(..));
-    let dial_only = matches!(query, Query::MessageStats | Query::HistorySearch(_) | Query::ExpireClientKeys(_));
+    let dial_only = matches!(query, Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::ExpireClientKeys(_));
     let mut retry = seeds > 1
         && (dial_only || snapshot || position || matches!(query, Query::Heads(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
@@ -1032,7 +1032,7 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_)) {
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_)) {
             Duration::from_millis(4500)
         } else {
             Duration::from_millis(500)
@@ -1076,7 +1076,7 @@ impl View {
         };
         let connection = if delivery.is_some() {
             &link.delivery_slot
-        } else if matches!(&query, Query::MessageStats | Query::HistorySearch(_)) {
+        } else if matches!(&query, Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_)) {
             // A slow historical scan cannot invalidate the authorization socket.
             &link.stats_slot
         } else if matches!(&query, Query::Position(..)) {

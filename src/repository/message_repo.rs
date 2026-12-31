@@ -2502,6 +2502,46 @@ mod client_search_tests {
             vec![MSG_BASE + 19, MSG_BASE + 14, MSG_BASE + 15]
         );
 
+        use privchat_logic::history_page::Request;
+        let reads = privchat_logic::channel::entities::Reads {
+            pool: repo.pool(),
+            remote: None,
+        };
+        let anchor = anchor_id as u64;
+        let window = Request::around(USER_D, CH_AROUND, anchor, 2, 2);
+        sqlx::query("UPDATE privchat_channels SET server_latest_message_pts=1,
+            server_latest_message_id=$2 WHERE channel_id=$1").bind(CH_AROUND as i64)
+            .bind(MSG_BASE + 15).execute(repo.pool()).await.unwrap();
+        let page = reads.history_page(window).await.unwrap().unwrap();
+        assert_eq!(page.head, Some((1, MSG_BASE + 15)));
+        assert!(!page.more_before && page.more_after);
+        let full = reads.history_page(Request::older(USER_D, CH_AROUND, None, 6))
+            .await.unwrap().unwrap();
+        assert!(!full.more_before);
+        assert_eq!(full.before.len(), 6);
+        assert_eq!(page.before[0]["message_id"], MSG_BASE + 11);
+        assert_eq!(page.anchor.unwrap()["message_id"], anchor);
+        assert_eq!(page.after[0]["message_id"], MSG_BASE + 19);
+        let zero = reads.history_page(Request::around(USER_D, CH_AROUND, anchor, 0, 0))
+            .await.unwrap().unwrap();
+        assert!(zero.before.is_empty() && zero.after.is_empty());
+        assert!(reads.history_page(Request::older(USER_B, CH_AROUND, None, 5))
+            .await.unwrap().is_none());
+        let older = |id| Request::older(USER_D, CH_AROUND, Some(id), 1);
+        let tie = reads.history_page(older((MSG_BASE + 19) as u64)).await.unwrap().unwrap();
+        assert!(tie.more_before);
+        assert_eq!(tie.before[0]["message_id"], anchor);
+        assert!(reads.history_page(older((MSG_BASE + 11) as u64)).await.unwrap().unwrap().before.is_empty());
+        assert!(reads.history_page(older((MSG_BASE + 99) as u64)).await.unwrap().is_none());
+        sqlx::query(r#"UPDATE privchat_messages SET revoked=true, metadata='{"private":1}'
+                     WHERE channel_id=$1 AND message_id=$2"#)
+            .bind(CH_AROUND as i64).bind(anchor_id).execute(repo.pool()).await.unwrap();
+        assert!(reads.history_page(window).await.unwrap().is_none());
+        let redacted = reads.history_page(older((MSG_BASE + 19) as u64)).await.unwrap().unwrap();
+        assert_eq!(redacted.before[0]["content"], "");
+        assert_eq!(redacted.before[0]["metadata"], serde_json::json!({}));
+        assert_eq!(reads.history_page(older(anchor)).await.unwrap().unwrap().before.len(), 1);
+
         cleanup_around(&repo).await;
     }
 }

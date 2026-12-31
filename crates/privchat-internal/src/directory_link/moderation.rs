@@ -60,6 +60,7 @@ pub enum Query<'a> {
     Membership(i64, i64, &'a [u8]),
     LoginHistory(&'a [u8]),
     LoginClaim,
+    HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     MessageStats,
     SystemSender(&'a [u8]),
@@ -186,6 +187,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::HistoryPage(data) => {
+                ensure!(data.len() == 27, "invalid history page size");
+                b.put_u8(74);
+                b.put_slice(data);
             }
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
@@ -478,6 +484,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 71 | 72) {
             ensure!(r.0.is_empty(), "unexpected retention parameters");
             return Ok((token, Self::ExpireClientKeys(kind == 72)));
+        }
+        if kind == 74 {
+            ensure!(r.0.len() == 27, "invalid history page size");
+            return Ok((token, Self::HistoryPage(r.0)));
         }
         if kind == 73 {
             ensure!((1..=512).contains(&r.0.len()), "invalid history search size");
@@ -1056,6 +1066,11 @@ impl Remote<'_> {
     }
     pub async fn relationship(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Relationship(data, plan), self.trace).await
+    }
+    pub async fn history_page(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::HistoryPage(data), self.trace).await?;
+        ensure!((27..=MAX_COMMIT).contains(&reply.len()), "history page refused");
+        Ok(reply)
     }
     pub async fn history_search(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::HistorySearch(data), self.trace).await?;
@@ -2120,6 +2135,9 @@ fn device_session_binds_owner_device_and_presence() -> Result<()> {
 #[test]
 fn message_stats_frame() -> Result<()> {
     let token = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    let page = Query::HistoryPage(&[1; 27]).encode(token)?;
+    assert!(matches!(Query::decode(&page)?, (_, Query::HistoryPage(data)) if data == [1; 27]));
+    assert!(Query::decode(&page[..page.len()-1]).is_err());
     let frame = Query::HistorySearch(b"search").encode(token)?;
     assert!(matches!(Query::decode(&frame)?, (_, Query::HistorySearch(b"search"))));
     assert!(Query::decode(&frame[..frame.len()-6]).is_err());

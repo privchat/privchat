@@ -22,29 +22,28 @@ pub mod search;
 use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
 
-/// 历史消息的统一 JSON 视图（get / around 共用，保证 SDK 回填时字段一致）。
-/// 撤回消息清空 content（客户端按 revoked 显示本地化占位符）；
-/// `message_seq` = per-channel pts，命名与 SendMessageResponse.message_seq 对齐。
-pub(crate) fn message_view_json(msg: &crate::model::Message) -> serde_json::Value {
-    let content = if msg.revoked {
-        String::new()
-    } else {
-        msg.content.clone()
-    };
-    serde_json::json!({
-        "message_id": msg.message_id,
-        "channel_id": msg.channel_id,
-        "sender_id": msg.sender_id,
-        "content": content,
-        "message_type": msg.message_type.as_str(),
-        "timestamp": msg.created_at.timestamp_millis(),
-        "message_seq": msg.pts,
-        "reply_to_message_id": msg.reply_to_message_id,
-        "metadata": msg.metadata,
-        "revoked": msg.revoked,
-        "revoked_at": msg.revoked_at.map(|dt| dt.timestamp_millis()),
-        "revoked_by": msg.revoked_by
+async fn read_page(
+    services: &RpcServiceContext,
+    request: privchat_logic::history_page::Request,
+) -> crate::rpc::error::RpcResult<privchat_logic::history_page::Page> {
+    use crate::rpc::error::RpcError;
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        crate::regional::barrier().await?;
+        services
+            .channel_service
+            .entity_reads()
+            .history_page(request)
+            .await
     })
+    .await
+    .map_err(|_| {
+        RpcError::from_code(
+            privchat_protocol::ErrorCode::SystemBusy,
+            "history timed out".to_string(),
+        )
+    })?
+    .map_err(|_| RpcError::internal("history unavailable".to_string()))?
+    .ok_or_else(|| RpcError::not_found("消息不存在".to_string()))
 }
 
 /// 注册 history 模块的所有路由

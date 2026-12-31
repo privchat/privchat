@@ -27,9 +27,9 @@
 //! - 返回的是**完整消息**（与 message/history/get 同一 JSON 视图）——SDK 允许
 //!   回填本地缓存；search 的 snippet 投影则不允许（边界见 spec §6）。
 
-use crate::repository::MessageRepository;
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
+use privchat_logic::history_page::Request;
 use serde_json::{json, Value};
 
 const DEFAULT_SIDE_LIMIT: u64 = 20;
@@ -54,59 +54,30 @@ pub async fn handle(
         .get("before_limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_SIDE_LIMIT)
-        .clamp(0, MAX_SIDE_LIMIT) as i64;
+        .clamp(0, MAX_SIDE_LIMIT) as u8;
     let after_limit = body
         .get("after_limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(DEFAULT_SIDE_LIMIT)
-        .clamp(0, MAX_SIDE_LIMIT) as i64;
+        .clamp(0, MAX_SIDE_LIMIT) as u8;
 
     // 成员鉴权（spec §3：读路径统一 not_found）
     crate::rpc::ensure_channel_visible(services.channel_service.as_ref(), channel_id, user_id)
         .await?;
 
-    // anchor 加载与可见性：不存在/跨频道/软删/撤回 → 统一 not_found
-    let anchor = MessageRepository::find_by_id(services.message_repository.as_ref(), message_id)
-        .await
-        .map_err(|e| RpcError::internal(format!("load anchor failed: {}", e)))?
-        .filter(|m| m.channel_id == channel_id && !m.deleted && !m.revoked)
-        .ok_or_else(|| RpcError::not_found(format!("消息不存在: {}", message_id)))?;
-
-    let anchor_ts = anchor.created_at.timestamp_millis();
-    let repo = services.message_repository.as_ref();
-
-    let (before, after) = tokio::try_join!(
-        repo.list_context_before(
-            channel_id,
-            anchor_ts,
-            anchor.message_id as i64,
-            before_limit
-        ),
-        repo.list_context_after(channel_id, anchor_ts, anchor.message_id as i64, after_limit),
+    if message_id == 0 || message_id > i64::MAX as u64 {
+        return Err(RpcError::not_found("消息不存在".to_string()));
+    }
+    let page = super::read_page(
+        &services,
+        Request::around(user_id, channel_id, message_id, before_limit, after_limit),
     )
-    .map_err(|e| RpcError::internal(format!("load context failed: {}", e)))?;
-
-    let has_more_before = before.len() as i64 == before_limit && before_limit > 0;
-    let has_more_after = after.len() as i64 == after_limit && after_limit > 0;
-
-    // before 由 DESC 反转为 ASC，整体时间线 = before(ASC) + anchor + after(ASC)
-    let before_views: Vec<Value> = before.iter().rev().map(super::message_view_json).collect();
-    let after_views: Vec<Value> = after.iter().map(super::message_view_json).collect();
-
-    tracing::debug!(
-        "🎯 message/history/around: user={}, channel={}, anchor={}, before={}, after={}",
-        user_id,
-        channel_id,
-        message_id,
-        before_views.len(),
-        after_views.len()
-    );
-
+    .await?;
     Ok(json!({
-        "before_messages": before_views,
-        "anchor_message": super::message_view_json(&anchor),
-        "after_messages": after_views,
-        "has_more_before": has_more_before,
-        "has_more_after": has_more_after,
+        "before_messages": page.before,
+        "anchor_message": page.anchor,
+        "after_messages": page.after,
+        "has_more_before": page.more_before,
+        "has_more_after": page.more_after,
     }))
 }
