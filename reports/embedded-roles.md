@@ -3779,3 +3779,13 @@ an exact token and session version comparison to preserve rotations.
 The worker needs the binding grants above plus ordinary APNs token reads,
 contact policy and membership reads and the column grants required by
 PostgreSQL row locks. See scripts/gate_msg_e2e.py for the standalone grants.
+
+The directory integration test also starts a standalone Logic listener
+inside the test process. A registered Msg uses mTLS and msgtrans to bind
+an iOS device and request delivery of a live incoming call. A loopback
+HTTP receiver verifies the normalized device path, VoIP header, call ID
+and recipient. The test requires a single sent attempt in PostgreSQL and
+an empty subsequent dispatch. This listener uses the fixture provider
+with proxies and redirects disabled. The separate regional Logic process
+exercises expired notifications and rejection of stale writers. Neither
+test establishes delivery to a real device through APNs or FCM.

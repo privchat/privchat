@@ -1,0 +1,172 @@
+//! Independent mTLS Logic endpoint with an HTTP receiver confined to loopback.
+use super::*;
+use privchat_internal::{
+    directory_agent::{Agent, Settings},
+    directory_link::moderation::Remote,
+};
+use privchat_logic::{
+    call_push::{provider::CallHttpPushProvider, remote, Binding, Status},
+    directory_link::{listener_with_reads, mark_login_writer, ModerationService},
+    single_instance_guard::SingleInstanceGuard,
+};
+use privchat_protocol::rpc::call::{CallPushPlatform, CallPushRegisterRequest};
+
+use std::{fs, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+pub(super) async fn exercise(
+    pool: &PgPool,
+    db: &str,
+    mut cfg: Settings,
+    cert: &Path,
+    key: &Path,
+    msg_pin: &str,
+    channel: i64,
+    owner: i64,
+    member: i64,
+) -> Result<()> {
+    let http = TcpListener::bind("127.0.0.1:0").await?;
+    let provider =
+        CallHttpPushProvider::loopback_fixture(&format!("http://{}", http.local_addr()?))?;
+    let service = ModerationService::connect(db)
+        .await?
+        .with_channels(db)
+        .await?
+        .with_call_provider(Arc::new(provider))?;
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    cfg.seeds = vec![addr];
+    cfg.cluster = Uuid::new_v4().to_string();
+    let directory = Directory::open(pool.clone(), cfg.cluster.clone()).await?;
+    let msg = Principal {
+        capabilities: 1,
+        ..peer(Role::Msg, "msg", 9311)
+    };
+    let mut pin = [0; 32];
+    hex::decode_to_slice(msg_pin, &mut pin)?;
+    let server = listener_with_reads(
+        directory,
+        addr,
+        &fs::read_to_string(cert)?,
+        &fs::read_to_string(key)?,
+        &fs::read_to_string(&cfg.ca)?,
+        [(pin, msg.clone())].into_iter().collect(),
+        8,
+        None,
+        Some(service),
+    )
+    .await?;
+    let srv = server.clone();
+    let task = tokio::spawn(async move { srv.serve().await });
+    let guard = SingleInstanceGuard::acquire(db).await?;
+    let cluster = cfg.cluster.clone();
+    let agent = Agent::start(cfg.clone(), Role::Msg, Some(msg.address))?;
+    let mut view = agent.view();
+    view.enable_moderation(&cfg)?;
+    mark_login_writer(&guard, &cluster, "msg", view.boot_id()).await?;
+    view.set_ready(true);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !view.locally_ready() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let link = Remote {
+        view: &view,
+        trace: Uuid::new_v4(),
+    };
+    assert_eq!(link.call_delivery(false, 0).await?, 3);
+    let device = Uuid::new_v4();
+    sqlx::query("INSERT INTO privchat_devices(user_id,device_id,device_type) VALUES($1,$2,'ios')")
+        .bind(member)
+        .bind(device)
+        .execute(pool)
+        .await?;
+    let binding = |registration| Binding {
+        actor: member,
+        device,
+        version: 1,
+        registration,
+    };
+    let registration = CallPushRegisterRequest {
+        platform: CallPushPlatform::ApnsVoip,
+        token: "AB".repeat(32),
+    };
+    assert!(remote(&link, binding(Some(registration)), false).await? == Status::Registered);
+    let expiry = chrono::Utc::now().timestamp_millis() + 60000;
+    let document = serde_json::json!({
+        "channel_type":1, "claims":{}, "call":{
+            "call_id":channel, "channel_id":channel, "initiator_id":owner,
+            "media_kind":"audio", "state":"ringing", "version":1,
+            "created_at_ms":expiry-60000, "expires_at_ms":expiry,
+            "participants":[{"user_id":member,"state":"invited"}]
+        }
+    });
+    sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES($1,$1,'ringing',$2,1)")
+        .bind(channel).bind(document).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_call_push_outbox(call_id,user_id,device_id,kind,call_version,expires_at) VALUES($1,$2,$3,'incoming',1,$4)")
+        .bind(channel).bind(member).bind(device).bind(expiry).execute(pool).await?;
+    let (worked, ()) = tokio::try_join!(
+        link.call_delivery(false, 3),
+        receive(&http, channel, member)
+    )?;
+    assert_eq!(worked, 1);
+    assert_eq!(link.call_delivery(false, 3).await?, 0);
+    let row: (String, i32) =
+        sqlx::query_as("SELECT status,attempts FROM privchat_call_push_outbox WHERE call_id=$1")
+            .bind(channel)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(row, ("sent".into(), 1));
+    assert!(remote(&link, binding(None), false).await? == Status::Removed);
+    sqlx::query("DELETE FROM privchat_call_push_outbox WHERE call_id=$1")
+        .bind(channel)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_calls WHERE call_id=$1")
+        .bind(channel)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
+        .bind(device)
+        .execute(pool)
+        .await?;
+    agent.shutdown().await;
+    server.shutdown().await;
+    task.await??;
+    Ok(())
+}
+
+async fn receive(http: &TcpListener, channel: i64, member: i64) -> Result<()> {
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), http.accept()).await??;
+    let mut reader = BufReader::new(stream);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        anyhow::ensure!(
+            headers.len() < 8192 && reader.read_line(&mut headers).await? > 0,
+            "missing HTTP headers"
+        );
+    }
+    assert!(headers.starts_with(&format!("POST /3/device/{} HTTP/1.1\r\n", "ab".repeat(32))));
+    let fields = headers.to_ascii_lowercase();
+    assert!(fields.contains("\r\napns-push-type: voip\r\n"));
+    let length: usize = fields
+        .lines()
+        .find_map(|s| s.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()?;
+    assert!(length < 8192);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await?;
+    let data = &serde_json::from_slice::<serde_json::Value>(&body)?["data"];
+    assert_eq!(data["type"], "call.incoming");
+    assert_eq!(data["call_id"], channel.to_string());
+    assert_eq!(data["recipient_user_id"], member.to_string());
+    reader
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
+    Ok(())
+}

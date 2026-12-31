@@ -341,9 +341,10 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
     };
     leaf("server")?;
     let cluster = Uuid::new_v4().to_string();
+    let msg_pin = leaf("msg")?;
     let peers = json!([
  {"role":"gate","node":"gate","address":"127.0.0.1:9211","fingerprint":leaf("gate")?,"capabilities":1},
- {"role":"msg","node":"msg","address":"127.0.0.1:9311","fingerprint":leaf("msg")?,"capabilities":1}]);
+ {"role":"msg","node":"msg","address":"127.0.0.1:9311","fingerprint":msg_pin,"capabilities":1}]);
     let bind = || std::net::TcpListener::bind("127.0.0.1:0");
     let sockets = [bind()?, bind()?, bind()?];
     let addr = sockets[2].local_addr()?;
@@ -424,6 +425,9 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
         .bind(member)
         .execute(&pool)
         .await?;
+        Box::pin(live_push::exercise(
+            &pool, &db, settings("msg"), &path("server"), &path("server.key"), &msg_pin, g, owner, member,
+        )).await?;
         // A separate listener admits a leased Msg before it becomes routable.
         wait(|| lease.live()).await?;
         assert!(!lease.locally_ready());
@@ -2700,3 +2704,7 @@ async fn check_push_handoff(
     assert!(privchat_logic::call_push::remote(push_link, stale, true).await.is_err());
     Ok(())
 }
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[path = "directory/live_push.rs"]
+mod live_push;

@@ -178,9 +178,15 @@ impl CallHttpPushProvider {
                 && url.fragment().is_none(),
             "Only a loopback provider fixture is permitted"
         );
+        // Fixture traffic must stay local even with proxy environment variables.
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(3))
+            .build()?;
         Ok(Self {
-            apns_client: http_client(None)?,
-            fcm_client: http_client(None)?,
+            apns_client: client.clone(),
+            fcm_client: client,
             apns_endpoint: endpoint.trim_end_matches('/').into(),
             fcm_endpoint: format!(
                 "{}/v1/projects/fixture/messages:send",
