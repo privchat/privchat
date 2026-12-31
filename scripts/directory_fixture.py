@@ -932,3 +932,82 @@ def verify_call_effects(log):
         log.read_bytes())
     if not roles or set(roles) != {b"logic-effects"}:
         raise ValueError("missing or unexpected call effect polling role")
+
+
+class HistoryHandoff:
+    """Lose the first Logic completion after Msg commits a real call summary."""
+
+    def __init__(self, sql):
+        self.sql = sql
+        self.channel, left, right = map(int, sql("""
+            SELECT channel_id,direct_user1_id,direct_user2_id FROM privchat_channels
+            WHERE channel_type=0 AND direct_user1_id>0 AND direct_user2_id>0
+            ORDER BY message_count DESC,channel_id LIMIT 1""").split("|"))
+        sql(f"""
+            CREATE SEQUENCE history_attempt;
+            GRANT USAGE ON SEQUENCE history_attempt TO call_effect_writer;
+            CREATE TABLE history_claims(boot uuid, due bigint, claimed bigint);
+            GRANT INSERT ON history_claims TO call_effect_writer;
+            CREATE FUNCTION record_history_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO history_claims VALUES(NEW.lease_boot,OLD.next_attempt_at,(extract(epoch from clock_timestamp())*1000)::bigint);
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER record_history AFTER UPDATE OF lease_id ON privchat_call_effects
+                FOR EACH ROW WHEN (NEW.call_id=880077 AND NEW.lease_id IS NOT NULL)
+                EXECUTE FUNCTION record_history_claim();
+            CREATE FUNCTION fail_history_link() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('history_attempt')=1 THEN
+                    RAISE EXCEPTION 'fixture lost call history completion';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER lose_history BEFORE UPDATE OF history_message_id ON privchat_calls
+                FOR EACH ROW WHEN (NEW.call_id=880077) EXECUTE FUNCTION fail_history_link();
+            INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at)
+            VALUES(880077,{self.channel},'ended','{{
+                "channel_type":0,"claims":{{}},"call":{{
+                    "call_id":880077,"channel_id":{self.channel},"initiator_id":{left},
+                    "media_kind":"audio","state":"ended","version":2,
+                    "created_at_ms":1000,"expires_at_ms":46000,"ended_at_ms":2000,
+                    "participants":[{{"user_id":{left},"state":"left"}},
+                                    {{"user_id":{right},"state":"left"}}]
+                }}
+            }}',(extract(epoch from clock_timestamp())*1000)::bigint);
+            INSERT INTO privchat_call_effects(call_id,version,kind) VALUES(880077,2,'history')""")
+
+    def message(self):
+        return self.sql(f"""
+            SELECT m.message_id,m.pts FROM privchat_messages m
+            JOIN privchat_message_dedup d ON d.message_id=m.message_id
+            JOIN privchat_commit_log l ON l.server_msg_id=m.message_id
+                AND l.channel_id=m.channel_id AND l.pts=m.pts
+            WHERE d.dedup_key='call-summary:880077' AND m.channel_id={self.channel}
+              AND m.metadata->>'event'='call.ended' AND m.metadata->>'call_id'='880077'
+              AND (SELECT count(*) FROM privchat_messages
+                   WHERE metadata->>'call_id'='880077' AND metadata->>'event'='call.ended')=1""")
+
+    def pending(self):
+        if self.sql("""SELECT is_called AND last_value=1 AND NOT completed
+                AND history_message_id IS NULL AND lease_id IS NOT NULL AND lease_boot IS NOT NULL
+                AND next_attempt_at>(extract(epoch from clock_timestamp())*1000)::bigint
+            FROM history_attempt,privchat_call_effects JOIN privchat_calls USING(call_id)
+            WHERE call_id=880077 AND kind='history'""") != "t":
+            return False
+        self.original = self.message()
+        if not re.fullmatch(r"[1-9]\d*\|[1-9]\d*", self.original):
+            raise ValueError("missing or duplicate committed call summary")
+        return True
+
+    def completed(self):
+        if self.sql("""SELECT completed AND lease_id IS NULL AND lease_boot IS NULL
+            FROM privchat_call_effects WHERE call_id=880077 AND kind='history'""") != "t":
+            return False
+        if self.message() != self.original or self.sql(f"""
+            SELECT history_message_id={self.original.split('|')[0]} AND last_value=2
+              AND (SELECT count(*)=2 AND count(DISTINCT boot)=2 AND min(due)=0
+                   AND max(due)>0 AND bool_and(claimed>=due) FROM history_claims)
+            FROM privchat_calls,history_attempt WHERE call_id=880077""") != "t":
+            raise ValueError("call summary changed or invalid lease takeover")
+        return True

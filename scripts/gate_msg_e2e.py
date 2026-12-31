@@ -659,7 +659,7 @@ with ExitStack() as stack:
                 sql("CREATE ROLE call_mutator LOGIN; CREATE ROLE call_effect_writer LOGIN; "
                     "ALTER ROLE call_effect_writer SET log_statement='all'; "
                     + CALL_MUTATION_GRANTS + CALL_EFFECT_GRANTS)
-                (tmp / "rtc.json").write_text(json.dumps({"enabled": False}))
+                (tmp / "rtc.json").write_text(json.dumps({"enabled": True, "peer": {"enabled": True}}))
                 logic_env["PRIVCHAT_CALL_CONFIG"] = str(tmp / "rtc.json")
                 logic_env["PRIVCHAT_CALL_MUTATION_DATABASE_URL"] = (
                     db["DATABASE_URL"].replace("fixture@", "call_mutator@") + "?application_name=logic-mutation")
@@ -2281,6 +2281,9 @@ with ExitStack() as stack:
         def writer_generation():
             return int(sql("""SELECT generation FROM privchat_service_slots
                               WHERE cluster='fixture' AND role=2 AND node='1'"""))
+        from directory_fixture import HistoryHandoff
+        call_history = HistoryHandoff(sql)
+        until(call_history.pending, 15)
         previous = writer_generation()
         assert server.poll() is None and server is children[0]
         server.kill()
@@ -2436,6 +2439,8 @@ with ExitStack() as stack:
         verify_device_session_reader(pg_log, b"logic-channels")
         verify_device_writer(pg_log, b"logic-channels")
         from directory_fixture import verify_call_sweep, verify_call_effects
+        until(call_history.completed, 60)
+        print("PASS call summary retained ID and PTS across Msg restart", flush=True)
         verify_call_effects(pg_log)
         print("PASS standalone Logic call effect poll with dedicated role", flush=True)
         verify_call_sweep(pg_log)

@@ -4088,5 +4088,11 @@ state notifications by call version.
 The directory fixture exercises concurrent polling, forced lease expiry,
 reclaim, stale completion, retry, history linking and cleanup through
 a loopback Twirp receiver. The history acknowledgement fixture uses a
-synthetic message ID. A full Msg restart during a real timeline send
-still requires end-to-end acceptance.
+synthetic message ID. The separate standalone
+directory preflight seeds an ended peer call on an existing direct channel.
+It rejects the first history link in PostgreSQL after the real summary
+commits, then kills Msg. The replacement must reclaim after lease expiry
+with a different boot ID, link the same message and clear the lease.
+The audit requires exactly one summary and an unchanged message ID and
+PTS in the timeline and commit log. This tests the history worker, not
+media negotiation. Full release acceptance remains pending.

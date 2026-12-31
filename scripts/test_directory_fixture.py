@@ -551,3 +551,27 @@ class RoutedHandoff(unittest.TestCase):
             register(1, 6, "c", 0)
             with self.assertRaises(ValueError):
                 check()
+
+
+class HistoryEvidence(unittest.TestCase):
+    def test_summary_must_survive_with_exact_identity_and_new_boot(self):
+        from directory_fixture import HistoryHandoff
+        for message, evidence in [("101|9", "t"), ("102|9", "t"), ("101|10", "t"),
+                                  ("", "t"), ("101|9", "f")]:
+            sql = Mock(side_effect=["77|1|2", "", "f", "t", "101|9", "f", "t", message, evidence])
+            history = HistoryHandoff(sql)
+            self.assertFalse(history.pending())
+            self.assertTrue(history.pending())
+            self.assertFalse(history.completed())
+            if (message, evidence) == ("101|9", "t"):
+                self.assertTrue(history.completed())
+            else:
+                with self.assertRaises(ValueError):
+                    history.completed()
+
+    def test_first_attempt_requires_one_committed_message(self):
+        from directory_fixture import HistoryHandoff
+        for message in ("", "0|9", "101|0", "101|9\n102|10"):
+            history = HistoryHandoff(Mock(side_effect=["77|1|2", "", "t", message]))
+            with self.assertRaises(ValueError):
+                history.pending()
