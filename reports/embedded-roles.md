@@ -4376,3 +4376,26 @@ after SIGKILL, published and claimed three objects, and verified signed HTTPS
 and range reads. The drills used current debug Msg, File and issuer with
 earlier release Gate, Logic and SDK. They do not prove the historical failure
 was solely discovery lag or qualify a same-revision release.
+
+### Single-region WAL page reads under concurrent catch-up
+
+The standalone Msg library owns the per-group cache. Only identical
+(channel, route epoch, projected start, applied end, after) pages can share
+a fill. The blocking reader retains its permit while waiting up to 10 ms
+within the existing page timeout. Signal handles per fill are bounded by
+the group reader limit. The shared object is the byte-charged page. Each
+request keeps its own quorum and permission checks. On timeout, failed
+fill or bypass the follower can perform its own bounded read. The Raft
+pressure path still only tries the lock.
+
+Local comparison against f19ff66 used eight synchronized threads and 100
+successive cold keys, one channel per round, with a synthetic 2 ms read
+returning one channel-tagged row. Both runs per version verified all 800
+responses. The previous cache invoked the loader 800 times per run and the
+new cache 100 times. This measures duplicate calls only. Real disk latency,
+sender throughput and client tail latency require the release workload.
+
+Final no-default-features Msg library run passed 52 tests. The binary's
+difference, disk and route filters passed 38, including checkpoint eviction,
+index rebuild and the legacy WAL fixture. The release-only wire benchmark
+and the separate disposable-volume ENOSPC drill were not run in these suites.

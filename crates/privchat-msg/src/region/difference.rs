@@ -3,150 +3,8 @@
 use super::*;
 
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-// The key identifies an immutable applied prefix, not just a channel.
-// Never reuse an authorization decision: the RPC checks membership after
-// each quorum read. Keep serialized rows so the storage charge is exact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PageKey {
-    channel: u64,
-    epoch: i64,
-    from: u64,
-    end: u64,
-    after: u64,
-}
-type Page = (u64, Vec<Value>);
-// A reader can outlive eviction. Release the byte charge only after the
-// last reference drops its payload, even across pressure and recovery.
-struct CachedPage {
-    data: Box<[u8]>,
-    _charge: tokio::sync::OwnedSemaphorePermit,
-}
-
-#[derive(Default)]
-struct Pages {
-    bytes: usize,
-    rows: std::collections::VecDeque<(PageKey, Arc<CachedPage>)>,
-}
-pub(super) struct HotPages {
-    limit: usize,
-    retained: Arc<tokio::sync::Semaphore>,
-    pinned_bypasses: AtomicU64,
-    constrained: AtomicBool,
-    readers: tokio::sync::Semaphore,
-    reader_limit: usize,
-    inner: std::sync::Mutex<Pages>,
-}
-impl HotPages {
-    pub(super) fn new(groups: usize) -> Self {
-        Self::with_limit(groups, (16usize << 20) / groups)
-    }
-    fn with_limit(groups: usize, limit: usize) -> Self {
-        let reader_limit = 8usize.div_ceil(groups).max(2);
-        Self {
-            limit,
-            retained: Arc::new(tokio::sync::Semaphore::new(limit)),
-            pinned_bypasses: AtomicU64::new(0),
-            constrained: AtomicBool::new(false),
-            readers: tokio::sync::Semaphore::new(reader_limit),
-            reader_limit,
-            inner: Default::default(),
-        }
-    }
-    // Never block the consensus loop on a page decode or a reader lock.
-    pub(super) fn set_pressure(&self, active: bool) {
-        self.constrained.store(active, Ordering::Release);
-        if active {
-            if let Ok(mut pages) = self.inner.try_lock() {
-                *pages = Pages::default();
-            }
-        }
-    }
-    pub(super) fn usage(&self) -> (usize, Option<usize>) {
-        (
-            self.reader_limit - self.readers.available_permits(),
-            self.inner.try_lock().ok().map(|p| p.bytes),
-        )
-    }
-    pub(super) fn retention(&self) -> (usize, usize, u64) {
-        (
-            self.limit - self.retained.available_permits(),
-            self.limit,
-            self.pinned_bypasses.load(Ordering::Relaxed),
-        )
-    }
-    fn reserve(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let n = if self.constrained.load(Ordering::Acquire) {
-            self.reader_limit
-        } else {
-            1
-        };
-        Ok(self.readers.try_acquire_many(n as u32)?)
-    }
-    fn load(
-        &self,
-        key: PageKey,
-        read: impl FnOnce() -> Result<Option<Page>>,
-    ) -> Result<Option<Page>> {
-        let _read = self.reserve()?;
-        if self.constrained.load(Ordering::Acquire) {
-            return read();
-        }
-        let hit = self.inner.try_lock().ok().and_then(|cache| {
-            cache
-                .rows
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, data)| data.clone())
-        });
-        if let Some(cached) = hit {
-            return Ok(Some(serde_json::from_slice(&cached.data)?));
-        }
-        let page = read()?;
-        if let Some(ref p) = page {
-            if self.constrained.load(Ordering::Acquire) {
-                return Ok(page);
-            }
-            let data = serde_json::to_vec(p)?.into_boxed_slice();
-            if data.len() <= self.limit {
-                if let Ok(mut cache) = self.inner.try_lock() {
-                    if self.constrained.load(Ordering::Acquire) {
-                        *cache = Pages::default();
-                        return Ok(page);
-                    }
-                    if !cache.rows.iter().any(|(k, _)| *k == key) {
-                        while cache.bytes + data.len() > self.limit || cache.rows.len() >= 64 {
-                            let Some((_, old)) = cache.rows.pop_front() else {
-                                break;
-                            };
-                            cache.bytes -= old.data.len();
-                        }
-                        // Never wait on another reader or turn a successful WAL
-                        // read into a retry just because cache admission failed.
-                        let Ok(charge) = self
-                            .retained
-                            .clone()
-                            .try_acquire_many_owned(data.len() as u32)
-                        else {
-                            self.pinned_bypasses.fetch_add(1, Ordering::Relaxed);
-                            return Ok(page);
-                        };
-                        cache.bytes += data.len();
-                        cache.rows.push_back((
-                            key,
-                            Arc::new(CachedPage {
-                                data,
-                                _charge: charge,
-                            }),
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(page)
-    }
-}
+pub(super) use privchat_msg::hot_pages::HotPages;
+use privchat_msg::hot_pages::PageKey;
 
 impl Client {
     // A transient collision must not turn into a six-second PostgreSQL
@@ -1608,38 +1466,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn pressure_evicts_cache_and_limits_only_the_affected_group() -> Result<()> {
-        let cache = HotPages::new(2);
-        let other = HotPages::new(2);
-        let key = PageKey {
-            channel: 7,
-            epoch: 1,
-            from: 1,
-            end: 5,
-            after: 1,
-        };
-        let read = || Ok(Some((5, vec![json!({"pts":2})])));
-        cache.load(key, read)?;
-        assert!(cache.usage().1.unwrap() > 0);
-        let held = cache.reserve()?;
-        cache.set_pressure(true);
-        assert_eq!(cache.usage().1, Some(0));
-        assert!(cache.reserve().is_err());
-        assert!(other.load(key, read)?.is_some());
-        drop(held);
-        assert!(cache.load(key, read)?.is_some());
-        assert_eq!(cache.usage().1, Some(0));
-        let scan = cache.reserve()?;
-        assert!(cache.reserve().is_err());
-        drop(scan);
-        cache.set_pressure(false);
-        cache.load(key, read)?;
-        assert!(cache
-            .load(key, || panic!("expected restored cache"))?
-            .is_some());
-        Ok(())
-    }
-    #[test]
     fn hot_journal_eviction_survives_checkpoint_and_index_rebuild() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut cfg = super::super::tests::fixture();
@@ -1690,8 +1516,9 @@ pub(super) mod tests {
             let (target, rows) = read(0, 96, after)?.unwrap();
             assert_eq!((target, rows.len()), (96, 32));
             let used = cache.usage().1.unwrap();
-            assert!(used > cache.limit / 2 && used <= cache.limit);
-            assert_eq!(cache.inner.lock().unwrap().rows.len(), 1);
+            let (_, limit, _) = cache.retention();
+            assert!(used > limit / 2 && used <= limit);
+            assert_eq!(cache.resident_pages(), Some(1));
             for row in rows {
                 ids.push(row["server_msg_id"].as_u64().unwrap());
             }
@@ -1739,80 +1566,6 @@ pub(super) mod tests {
         assert_eq!(recovered.floor(), 48);
         let (head, first) = read(48, 97, 48)?.unwrap();
         assert_eq!((head, first[0]["pts"].as_u64()), (96, Some(49)));
-        Ok(())
-    }
-
-    #[test]
-    fn evicted_page_stays_charged_until_last_reader_releases_it() -> Result<()> {
-        let key = PageKey {
-            channel: 7,
-            epoch: 1,
-            from: 1,
-            end: 5,
-            after: 1,
-        };
-        let next = PageKey { channel: 8, ..key };
-        let page: Page = (5, vec![json!({"pts": 2})]);
-        let limit = serde_json::to_vec(&page)?.len();
-        for pressure in [false, true] {
-            let cache = HotPages::with_limit(2, limit);
-            let read = || Ok(Some(page.clone()));
-            cache.load(key, read)?;
-            // Exercise the same Arc lifetime as a cache hit decoding outside the mutex.
-            let held = cache.inner.lock().unwrap().rows[0].1.clone();
-            let second = held.clone();
-            if pressure {
-                cache.set_pressure(true);
-                cache.set_pressure(false);
-            }
-            assert_eq!(cache.load(next, read)?, Some(page.clone()));
-            assert_eq!(cache.usage(), (0, Some(0)));
-            assert_eq!(cache.retention(), (limit, limit, 1));
-            drop(held);
-            assert_eq!(cache.retention(), (limit, limit, 1));
-            drop(second);
-            assert_eq!(cache.retention(), (0, limit, 1));
-            cache.load(next, read)?;
-            assert_eq!(
-                cache.load(next, || panic!("expected cache hit"))?,
-                Some(page.clone())
-            );
-            assert_eq!(cache.retention(), (limit, limit, 1));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn hot_pages_are_bounded_and_never_cross_views() -> Result<()> {
-        let cache = HotPages::with_limit(16, 80);
-        let k = PageKey {
-            channel: 7,
-            epoch: 1,
-            from: 1,
-            end: 5,
-            after: 1,
-        };
-        let load = || Ok(Some((5, vec![json!({"pts":2})])));
-        cache.load(k, load)?;
-        assert_eq!(cache.load(k, || panic!("cache missed"))?.unwrap().0, 5);
-        for different in [
-            PageKey { channel: 8, ..k },
-            PageKey { epoch: 2, ..k },
-            PageKey { from: 2, ..k },
-            PageKey { end: 6, ..k },
-            PageKey { after: 2, ..k },
-        ] {
-            assert!(cache.load(different, || Ok(None))?.is_none());
-        }
-        for after in 2..100 {
-            cache.load(PageKey { after, ..k }, load)?;
-        }
-        assert!(cache.inner.lock().unwrap().bytes <= 80);
-        assert!(cache.load(k, || Ok(None))?.is_none());
-        assert!(cache
-            .load(k, || Ok(Some((5, vec![json!("x".repeat(81))]))))?
-            .is_some());
-        assert!(cache.load(k, || Ok(None))?.is_none());
         Ok(())
     }
 }

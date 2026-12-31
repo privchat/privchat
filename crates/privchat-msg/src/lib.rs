@@ -10,6 +10,7 @@ pub mod storage;
 pub mod projector;
 pub mod routing;
 pub mod series;
+pub mod hot_pages;
 use archive::{validate_snapshot, CHECKPOINT};
 #[path = "region/local_file.rs"]
 pub mod local_file;
