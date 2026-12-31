@@ -62,9 +62,16 @@ pub(super) async fn exercise(
     } else {
         db.to_owned()
     };
+    let inviter = if std::env::var_os("PRIVCHAT_TEST_BIN_DIR").is_some() {
+        std::env::var("PRIVCHAT_TEST_CALL_INVITE_URL")?
+    } else {
+        db.to_owned()
+    };
     let service = ModerationService::connect(db)
         .await?
         .with_channels(&writer)
+        .await?
+        .with_call_invites(&inviter)
         .await?
         .with_call_sweep(&sweeper)
         .await?
@@ -284,6 +291,7 @@ pub(super) async fn exercise(
         .bind(device)
         .execute(pool)
         .await?;
+    Box::pin(check_invites(pool, &link, false, channel, owner, member)).await?;
     agent.shutdown().await;
     server.shutdown().await;
     task.await??;
@@ -319,5 +327,89 @@ async fn receive(http: &TcpListener, channel: i64, member: i64) -> Result<()> {
         .get_mut()
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         .await?;
+    Ok(())
+}
+
+use privchat_logic::call_store::invite::{remote as send_invite, Invite, Outcome};
+
+pub(super) fn invitation(channel: i64, owner: i64, member: i64) -> Invite {
+    use privchat_protocol::rpc::call::{CallInviteRequest, CallMediaKind};
+    Invite {
+        actor: owner as u64,
+        device: Uuid::new_v4().to_string(),
+        id: channel as u64,
+        revision: None,
+        peer: true,
+        livekit: true,
+        limit: 8,
+        ringing: 45,
+        lease: 60,
+        req: CallInviteRequest {
+            command_id: Uuid::new_v4().to_string(),
+            channel_id: channel as u64,
+            media_kind: CallMediaKind::Audio,
+            supports_peer: true,
+            invitee_ids: vec![member as u64],
+        },
+    }
+}
+pub(super) async fn check_invites(
+    pool: &PgPool,
+    link: &Remote<'_>,
+    regional: bool,
+    channel: i64,
+    owner: i64,
+    member: i64,
+) -> Result<()> {
+    let mut a = invitation(channel, owner, member);
+    a.revision = Some("stale".into());
+    assert!(send_invite(link, regional, &a).await.is_err());
+    a.revision = None;
+    let mut b = invitation(channel, owner, member);
+    b.id += 1;
+    let (x, y) = tokio::join!(
+        send_invite(link, regional, &a),
+        send_invite(link, regional, &b)
+    );
+    let (mut winner, id) = match (x?, y?) {
+        (Outcome::Accepted(r), Outcome::Invalid(m)) if m.contains("busy") => (a, r.call.call_id),
+        (Outcome::Invalid(m), Outcome::Accepted(r)) if m.contains("busy") => (b, r.call.call_id),
+        _ => anyhow::bail!("concurrent invitations must admit exactly one caller"),
+    };
+    assert_eq!(winner.id, id);
+    winner.id += 2;
+    assert!(
+        matches!(send_invite(link,regional,&winner).await?,Outcome::Accepted(r) if r.call.call_id==id)
+    );
+    winner.req.invitee_ids.clear();
+    assert!(
+        matches!(send_invite(link,regional,&winner).await?,Outcome::Invalid(m) if m.contains("reused"))
+    );
+    assert_eq!(
+        sqlx::query("DELETE FROM privchat_call_commands WHERE user_id=$1 AND device_id=$2")
+            .bind(owner)
+            .bind(&winner.device)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+        1
+    );
+    sqlx::query("DELETE FROM privchat_call_push_outbox WHERE call_id=$1")
+        .bind(id as i64)
+        .execute(pool)
+        .await?;
+    for sql in [
+        "DELETE FROM privchat_call_effects WHERE call_id=$1",
+        "DELETE FROM privchat_calls WHERE call_id=$1",
+    ] {
+        assert_eq!(
+            sqlx::query(sql)
+                .bind(id as i64)
+                .execute(pool)
+                .await?
+                .rows_affected(),
+            1
+        );
+    }
     Ok(())
 }

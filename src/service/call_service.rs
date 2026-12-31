@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use privchat_logic::call_store::{self as store, reads::Lookup};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 pub mod components;
 mod peer;
 mod push;
@@ -144,12 +144,7 @@ impl CallService {
             ));
         }
         store::lock_command(tx, actor, device, id).await.map_err(db)?;
-        // Preserve fingerprints of pre-peer commands when the additive flag is absent/false.
-        let mut body = body.clone();
-        if body.get("supports_peer").and_then(Value::as_bool) == Some(false) {
-            body.as_object_mut().unwrap().remove("supports_peer");
-        }
-        let fingerprint = hex::encode(Sha256::digest(format!("{route}:{body}")));
+        let fingerprint = store::invite::fingerprint(route, body);
         use store::Replay;
         match store::replay(tx, actor, device, id).await.map_err(db)? {
             Replay::Peer => Err(RpcError::validation("command_id already used by peer signalling")),
@@ -222,127 +217,53 @@ impl CallService {
         req: CallInviteRequest,
     ) -> RpcResult<Value> {
         let mut tx = self.pool.begin().await.map_err(db)?;
-        let runtime = self.runtime_in(&mut tx).await?;
-        let service = &runtime;
-        service.enabled()?;
-        let (fingerprint, replay) = service
-            .command(
-                &mut tx,
-                actor,
-                device,
-                &req.command_id,
-                "invite",
-                &encode(&req)?,
-            )
-            .await?;
-        let (kind, members) = Self::members(&mut tx, req.channel_id).await?;
-        let (_, muted) = members
-            .get(&actor)
-            .ok_or_else(|| RpcError::forbidden("Not a channel member"))?;
-        if *muted {
-            return Err(RpcError::forbidden("Member cannot initiate calls"));
-        }
-        if let Some(value) = replay {
-            return Ok(value);
-        }
-        if kind == 0 && !service.config.peer.enabled {
-            return Err(RpcError::from_code(
+        use store::invite::{self, Invite, Outcome};
+        let (runtime, revision) = self.runtime_revision_in(&mut tx).await?;
+        runtime.enabled()?;
+        let input = Invite {
+            actor, device: device.into(), id: crate::infra::next_message_id(),
+            revision,
+            peer: runtime.config.peer.enabled, livekit: !runtime.config.livekit_url.is_empty(),
+            limit: runtime.limit(req.media_kind) as u32,
+            ringing: runtime.config.ringing_timeout_seconds,
+            lease: runtime.config.heartbeat_lease_seconds,
+            req,
+        };
+        let unavailable = || RpcError::from_code(
+            privchat_protocol::ErrorCode::ServiceUnavailable,
+            "Call invitation unavailable".into(),
+        );
+        let answer = match std::env::var("PRIVCHAT_REMOTE_CALL_INVITES") {
+            Ok(v) if v == "1" => {
+                tx.commit().await.map_err(db)?;
+                let view = self.push_directory.as_ref()
+                    .and_then(|manager| manager.session_reader.get())
+                    .ok_or_else(unavailable)?;
+                let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+                let link = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                };
+                invite::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
+            }
+            Ok(v) if v != "0" => return Err(unavailable()),
+            Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
+            _ => {
+                let answer = invite::execute(&mut tx,&input).await.map_err(|_| unavailable())?;
+                tx.commit().await.map_err(db)?;
+                answer
+            }
+        };
+        match answer {
+            Outcome::Accepted(value) => encode(value),
+            Outcome::Invalid(msg) => Err(RpcError::validation(msg)),
+            Outcome::Denied(msg) => Err(RpcError::forbidden(msg)),
+            Outcome::Missing => Err(RpcError::not_found("Channel unavailable")),
+            Outcome::PeerDisabled => Err(RpcError::from_code(
                 privchat_protocol::ErrorCode::ServiceUnavailable,
                 "Direct peer calls unavailable; peer transport must be enabled".into(),
-            ));
+            )),
         }
-        let transport = if kind == 0 {
-            CallTransport::Webrtc
-        } else {
-            CallTransport::Livekit
-        };
-        if transport == CallTransport::Webrtc && !req.supports_peer {
-            return Err(RpcError::validation(
-                "This direct call requires a peer-capable client",
-            ));
-        }
-        if transport == CallTransport::Livekit && service.config.livekit_url.is_empty() {
-            return Err(RpcError::validation("LiveKit is unavailable for this call"));
-        }
-        let mut targets: BTreeSet<u64> = if req.invitee_ids.is_empty() {
-            members.keys().copied().collect()
-        } else {
-            req.invitee_ids.iter().copied().collect()
-        };
-        targets.remove(&actor);
-        if targets.is_empty() || targets.len() + 1 > service.limit(req.media_kind) {
-            return Err(RpcError::validation(
-                "Invitee count exceeds call limit or is empty",
-            ));
-        }
-        for &target in &targets {
-            if !members.contains_key(&target) {
-                return Err(RpcError::forbidden("Invitee is not a channel member"));
-            }
-            Self::not_blocked(&mut tx, actor, target).await?;
-        }
-        // Cross-call busy arbitration uses a deterministic per-user lock order.
-        let all: BTreeSet<_> = targets.iter().copied().chain([actor]).collect();
-        for user in &all {
-            let busy = store::busy(&mut tx, *user, None).await.map_err(db)?;
-            if busy {
-                return Err(RpcError::validation("User is busy in another call"));
-            }
-        }
-        let id = crate::infra::next_message_id();
-        let timestamp = now();
-        let participants = all
-            .iter()
-            .map(|&user_id| CallParticipant {
-                user_id,
-                state: if user_id == actor {
-                    CallParticipantState::Joined
-                } else {
-                    CallParticipantState::Invited
-                },
-            })
-            .collect();
-        let stored = StoredCall {
-            peer_revision: 0,
-            peer_answered: false,
-            peer_seq: 0,
-            call: CallSnapshot {
-                transport,
-                call_id: id,
-                channel_id: req.channel_id,
-                initiator_id: actor,
-                media_kind: req.media_kind,
-                state: CallState::Ringing,
-                end_reason: None,
-                version: 1,
-                created_at_ms: timestamp,
-                answered_at_ms: None,
-                ended_at_ms: None,
-                expires_at_ms: timestamp + i64::from(service.config.ringing_timeout_seconds) * 1000,
-                participants,
-            },
-            channel_type: kind,
-            claims: BTreeMap::from([(
-                actor,
-                DeviceClaim {
-                    device: device.into(),
-                    lease_until: timestamp + i64::from(service.config.heartbeat_lease_seconds) * 1000,
-                },
-            )]),
-        };
-        Self::save(&mut tx, &stored, true).await?;
-        let response = encode(CallResponse { call: stored.call })?;
-        Self::record(
-            &mut tx,
-            actor,
-            device,
-            &req.command_id,
-            &fingerprint,
-            &response,
-        )
-        .await?;
-        tx.commit().await.map_err(db)?;
-        Ok(response)
     }
     pub async fn mutate(
         &self,

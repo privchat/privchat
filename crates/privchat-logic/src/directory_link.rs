@@ -152,6 +152,7 @@ pub async fn verify_application_pools(
         for (role, pool) in [
             ("planner", service.planner.as_ref()),
             ("call sweep", service.sweep.as_ref()),
+            ("call invites", service.invites.as_ref()),
             ("history", service.history.as_ref()),
             ("admin reads", service.admin_reads.as_ref()),
             ("standalone channels", service.channels.as_ref()),
@@ -161,7 +162,7 @@ pub async fn verify_application_pools(
                 pools.push((role, pool));
             }
         }
-        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() {
+        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() {
             pools.push(("directory", directory.database()));
         }
     }
@@ -181,6 +182,7 @@ pub struct ModerationService {
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
     sweep: Option<sqlx::PgPool>,
+    invites: Option<sqlx::PgPool>,
     sweep_permit: tokio::sync::Semaphore,
     channels: Option<sqlx::PgPool>,
     login_writer: Option<sqlx::PgPool>,
@@ -203,6 +205,7 @@ impl ModerationService {
         Ok(Self {
             call_provider: None,
             sweep: None,
+            invites: None,
             sweep_permit: tokio::sync::Semaphore::new(1),
             call_permit: tokio::sync::Semaphore::new(1),
             channels: None,
@@ -213,6 +216,18 @@ impl ModerationService {
             pool,
             admission: admission::Admission::new(),
         })
+    }
+    pub async fn with_call_invites(mut self, url: &str) -> Result<Self> {
+        let pool = primary::connect(url, primary::Access::Write, 4).await?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT has_column_privilege('privchat_calls','document','INSERT')
+             AND has_column_privilege('privchat_call_commands','response','INSERT')
+             AND has_table_privilege('privchat_call_effects','INSERT')
+             AND has_sequence_privilege('privchat_call_effects_id_seq','USAGE')",
+        ).fetch_one(&pool).await?;
+        ensure!(ready, "missing call invitation privileges");
+        self.invites = Some(pool);
+        Ok(self)
     }
     pub async fn with_call_sweep(mut self, url: &str) -> Result<Self> {
         let pool = primary::connect(url, primary::Access::Write, 2).await?;
@@ -492,6 +507,11 @@ impl ModerationService {
                 // Older Msg versions perform a separate privacy read.
                 if channel.is_some() { data.pop(); }
                 data
+            }
+            Query::CallInvite(data, regional) => {
+                let pool = self.invites.as_ref().ok_or_else(|| anyhow::anyhow!("call invitations disabled"))?;
+                login_writer::commit_command(pool,d,who,token,
+                    login_writer::Command::CallInvite(data,regional)).await?
             }
             Query::CallRead(regional, actor, call) => {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call writer disabled"))?;
@@ -1106,7 +1126,7 @@ pub async fn build_listener(
             msgtrans::ServerLimits::new()
                 .max_payload_size(if projection.is_some() {
                     privchat_internal::directory_link::projection::MAX
-                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some()) {
+                } else if moderation.as_ref().is_some_and(|m| m.planner.is_some() || m.login_writer.is_some() || m.channels.is_some() || m.invites.is_some()) {
                     privchat_internal::directory_link::moderation::MAX_CHANGE + 73
                 } else {
                     let base = if publication.as_ref().is_some_and(|p| p.writer.is_some()) {

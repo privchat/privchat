@@ -368,6 +368,8 @@ async fn exercise_agents(moderation: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_CALL_INVITE_DATABASE_URL")
+                .envs(moderation.then(|| ("PRIVCHAT_CALL_INVITE_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_SWEEP_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_SWEEP_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_PUSH_CONFIG")
@@ -2691,6 +2693,7 @@ async fn check_push_handoff(
     assert!(matches!(read(push_link, true, member as u64, None).await?, Lookup::Active(c) if c.is_empty()));
     assert_eq!(push_link.call_sweep(true).await?, 0);
     assert_eq!(push_link.call_delivery(true, 0).await?, 1);
+    Box::pin(live_push::check_invites(pool, push_link, true, g, owner, member)).await?;
     Box::pin(check_expired_delivery(pool, push_link, g, owner, member)).await?;
     assert_eq!(push_link.call_delivery(true, 3).await?, 0);
     assert!(push_link.call_delivery(false, 3).await.is_err());
@@ -2703,6 +2706,8 @@ async fn check_push_handoff(
         .execute(pool)
         .await?;
     assert!(read(push_link, true, member as u64, None).await.is_err());
+    let stale_invite = live_push::invitation(g, owner, member);
+    assert!(privchat_logic::call_store::invite::remote(push_link, true, &stale_invite).await.is_err());
     assert!(push_link.call_sweep(true).await.is_err());
     assert!(push_link.call_delivery(true, 3).await.is_err());
     let stale = privchat_logic::call_push::Binding {

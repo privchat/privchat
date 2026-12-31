@@ -105,10 +105,13 @@ def main(profile, download=False, directory=False):
                 verify_download([header, *output.splitlines()], profile)
                 return
             if directory:
-                from directory_fixture import CHANNEL_WRITER_GRANTS, CALL_SWEEP_GRANTS
+                from directory_fixture import CHANNEL_WRITER_GRANTS, CALL_SWEEP_GRANTS, CALL_INVITE_GRANTS
                 run("psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "directory_test",
                     input="CREATE ROLE channel_writer LOGIN;\n" + CHANNEL_WRITER_GRANTS
-                          + "CREATE ROLE call_sweeper LOGIN;\n" + CALL_SWEEP_GRANTS, text=True)
+                          + "CREATE ROLE call_sweeper LOGIN;\n" + CALL_SWEEP_GRANTS
+                          + "CREATE ROLE call_inviter LOGIN;\n" + CALL_INVITE_GRANTS, text=True)
+                env["PRIVCHAT_TEST_CALL_INVITE_URL"] = (
+                    "postgres://call_inviter@" + quote(tmp, safe="") + "/directory_test")
                 env["PRIVCHAT_TEST_CALL_SWEEP_URL"] = (
                     "postgres://call_sweeper@" + quote(tmp, safe="") + "/directory_test")
                 env["PRIVCHAT_TEST_CHANNEL_WRITER_URL"] = (

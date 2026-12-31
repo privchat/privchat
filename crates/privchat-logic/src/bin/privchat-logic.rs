@@ -89,6 +89,8 @@ async fn main() -> Result<()> {
     ensure!(login_writer.is_none() || history.is_some(), "login writer requires dedicated history");
     let call_settings = std::env::var_os("PRIVCHAT_CALL_PUSH_CONFIG");
     ensure!(call_settings.is_none() || args[0] == "--reads", "call push requires --reads");
+    let invites = std::env::var_os("PRIVCHAT_CALL_INVITE_DATABASE_URL");
+    ensure!(invites.is_none() || args[0] == "--reads", "call invitations require --reads");
     let sweep = std::env::var_os("PRIVCHAT_CALL_SWEEP_DATABASE_URL");
     ensure!(sweep.is_none() || args[0] == "--reads", "call sweep requires --reads");
     let moderation = if args[0] == "--reads" {
@@ -110,6 +112,9 @@ async fn main() -> Result<()> {
         }
         if login_writer.is_some() {
             service = service.with_login_writer(&std::env::var("PRIVCHAT_LOGIN_WRITE_DATABASE_URL")?).await?;
+        }
+        if invites.is_some() {
+            service = service.with_call_invites(&std::env::var("PRIVCHAT_CALL_INVITE_DATABASE_URL")?).await?;
         }
         if sweep.is_some() {
             service = service.with_call_sweep(&std::env::var("PRIVCHAT_CALL_SWEEP_DATABASE_URL")?).await?;

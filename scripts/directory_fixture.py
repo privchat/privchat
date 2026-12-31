@@ -837,3 +837,25 @@ def verify_call_sweep(log):
         rb"WHERE state <> 'ended' ORDER BY updated_at,call_id LIMIT 100[ \t]*$", log.read_bytes())
     if not roles or set(roles) != {b"logic-sweep"}:
         raise ValueError("missing or unexpected call sweep role")
+
+
+CALL_INVITE_GRANTS = """
+GRANT SELECT(component,revision,settings) ON privchat_component_config TO call_inviter;
+GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_service_registrations TO call_inviter;
+GRANT UPDATE(revision) ON privchat_service_directory TO call_inviter;
+GRANT UPDATE(ready) ON privchat_service_slots TO call_inviter;
+GRANT SELECT(call_id,document,state),INSERT(call_id,channel_id,document,state,updated_at) ON privchat_calls TO call_inviter;
+GRANT INSERT ON privchat_call_effects TO call_inviter;
+GRANT USAGE ON SEQUENCE privchat_call_effects_id_seq,privchat_call_push_outbox_id_seq TO call_inviter;
+GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id),UPDATE(updated_at) ON privchat_channels TO call_inviter;
+GRANT SELECT(group_id,user_id,role,mute_until,permissions,left_at),UPDATE(updated_at) ON privchat_group_members TO call_inviter;
+GRANT SELECT(group_id,status,all_muted,allow_member_post),UPDATE(updated_at) ON privchat_groups TO call_inviter;
+GRANT SELECT(user_id,device_id,session_version,session_state) ON privchat_devices TO call_inviter;
+GRANT SELECT(user_id,device_id,session_version) ON privchat_call_push_devices TO call_inviter;
+GRANT SELECT(call_id,user_id,device_id,kind,status,call_version),
+      INSERT(call_id,user_id,device_id,kind,call_version,expires_at),
+      UPDATE(status,last_error,call_version) ON privchat_call_push_outbox TO call_inviter;
+GRANT SELECT,INSERT ON privchat_call_commands TO call_inviter;
+GRANT SELECT(user_id,device_id,command_id) ON privchat_call_peer_commands TO call_inviter;
+GRANT SELECT(user_id,blocked_user_id) ON privchat_blacklist TO call_inviter;
+"""

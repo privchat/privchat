@@ -62,6 +62,7 @@ pub enum Query<'a> {
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
+    CallInvite(&'a [u8], bool),
     CallSweep(bool),
     CallRead(bool, i64, Option<i64>),
     Relationship(&'a [u8], bool),
@@ -171,6 +172,11 @@ impl<'a> Query<'a> {
                 b.put_i64(peer);
                 b.put_u8(regional as u8 | ((channel.is_some() as u8) << 1));
                 if let Some(id) = channel { b.put_i64(id); }
+            }
+            Self::CallInvite(data, regional) => {
+                ensure!((1..=MAX_CHANGE).contains(&data.len()), "invalid call invite");
+                b.put_u8(if regional { 57 } else { 58 });
+                b.put_slice(data);
             }
             Self::CallRead(regional, actor, call) => {
                 ensure!(actor > 0 && call.is_none_or(|id| id > 0), "invalid call subject");
@@ -415,6 +421,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 57 | 58) {
+            ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid call invite");
+            return Ok((token, Self::CallInvite(r.0, kind == 57)));
         }
         if matches!(kind, 55 | 56) {
             let actor = r.number()?;
@@ -906,6 +916,9 @@ impl Remote<'_> {
         };
         self.view.moderation_call(request, self.trace).await
     }
+    pub async fn call_invite(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::CallInvite(data, regional), self.trace).await
+    }
     pub async fn call_read(&self, regional: bool, actor: i64, call: Option<i64>) -> Result<Bytes> {
         self.view.moderation_call(Query::CallRead(regional, actor, call), self.trace).await
     }
@@ -1352,6 +1365,10 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::PairPolicy(0, 2, regional, None).encode(t).is_err());
     }
     for mode in [true, false] {
+        let invite = Query::CallInvite(&[1, 2],mode).encode(t)?;
+        assert!(matches!(Query::decode(&invite)?.1, Query::CallInvite([1,2],m) if m == mode));
+        assert!(Query::CallInvite(&[],mode).encode(t).is_err());
+        assert!(Query::CallInvite(&vec![1; MAX_CHANGE+1],mode).encode(t).is_err());
         for call in [None, Some(7)] {
             let mut wire = Query::CallRead(mode, 1, call).encode(t)?.to_vec();
             assert!(matches!(Query::decode(&wire)?.1, Query::CallRead(m, 1, id) if m == mode && id == call));

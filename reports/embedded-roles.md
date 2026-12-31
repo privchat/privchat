@@ -3897,3 +3897,33 @@ The compatibility runtime still resolves deployment credentials and
 loads managed RTC settings on Msg. This option covers call state lookups,
 including recipient checks for state notifications. It does not relocate
 invite, mutation or signalling commands.
+
+## Remote call invitations
+
+Start Logic with `--reads` and `PRIVCHAT_CALL_INVITE_DATABASE_URL` pointing
+to the same business database as the active writer. The restricted
+`CALL_INVITE_GRANTS` fixture in `scripts/directory_fixture.py` shows the
+required permissions. Enable `PRIVCHAT_REMOTE_CALL_INVITES=1` on a registered
+standalone channel writer or a regional planner after upgrading Logic.
+The default embedded path uses the same admission code.
+
+Msg resolves RTC credentials locally under the settings lock and releases
+the transaction before contacting Logic. Only the effective transport
+availability, participant limit, timeouts and managed revision travel
+with the authenticated request and proposed call ID. Logic checks the
+revision under the same lock. Deployments without managed settings must
+keep local policy consistent across Msg nodes.
+
+Operations 57 (regional) and 58 (standalone) use msgtrans with trace
+metadata. Logic checks writer ownership and the caller lease, serializes
+commands by actor, device and command ID, checks membership even on
+replay, then locks participants in user ID order for new calls. Creation
+is insert-only. State, effects, push reconciliation and the reply journal
+commit together. Retry an ambiguous response with the original command ID.
+A new proposed call ID does not change the fingerprint. A missing endpoint
+or stale writer fails the request without a local retry.
+
+The directory fixture races two invites, replays the winner, changes its
+payload and checks rejection after a writer change. These are PostgreSQL
+transactions outside the Raft message log. Call mutations and peer
+signalling still use the embedded adapter.

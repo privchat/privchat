@@ -112,10 +112,16 @@ impl CallService {
         }
     }
     pub async fn runtime_in(&self, tx: &mut Transaction<'_, Postgres>) -> RpcResult<Self> {
+        self.runtime_revision_in(tx).await.map(|(runtime, _)| runtime)
+    }
+
+    pub(super) async fn runtime_revision_in(
+        &self, tx: &mut Transaction<'_, Postgres>,
+    ) -> RpcResult<(Self, Option<String>)> {
         store::lock_runtime(tx).await.map_err(db)?;
-        let (_, settings, managed) = self.settings_in(tx).await.map_err(RpcError::from)?;
+        let (revision, settings, managed) = self.settings_in(tx).await.map_err(RpcError::from)?;
         if !managed {
-            return Ok(self.clone());
+            return Ok((self.clone(), None));
         }
         // Enforce the deploy-owned boundary on old persisted rows too, before resolving any value.
         settings.validate_references(&self.config).map_err(|_| {
@@ -128,7 +134,7 @@ impl CallService {
         settings.apply(&mut config);
         Self::from_environment(self.pool.clone(), config).map(|mut runtime| {
             runtime.push_directory = self.push_directory.clone();
-            runtime
+            (runtime, Some(revision))
         }).map_err(|_| {
             RpcError::from_code(
                 privchat_protocol::ErrorCode::ServiceUnavailable,
