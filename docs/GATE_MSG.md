@@ -397,3 +397,23 @@ local settings and restore the fence budget before the final lease check.
 Keep the existing four-second Logic request deadline across all phases.
 A failed statement must abort the transaction. Never replay a write on an
 ambiguous commit. Non-message commands retain their existing lock budget.
+
+### Group posting policy for sync/submit
+
+Logic reads active sender membership, per-user restrictions and the group
+flags all_muted and allow_member_post in one PostgreSQL statement. Apply
+this contract to the independent Logic writer and both embedded and remote
+Raft planners. Check group read privileges at startup. The submit handler
+must consume that exact snapshot and must not query group settings again
+on Msg. Preserve owner/admin exemptions, individual restrictions and
+ordered confirmation of regional refusals. Membership or policy changes
+after this read remain subject to the existing commit checks.
+
+For sender-scoped channel replies only, append an optional pair of booleans
+(all_muted, allow_member_post) after the existing correlated snapshot.
+Require the pair for a group and reject it for Direct or absent channels.
+A missing group row, missing field, malformed or mixed-version response
+fails closed. Upgrade Msg and Logic together. Full reads, client packets,
+Raft log and WAL retain their existing formats. Never persist the pair in
+a channel cache. Legacy full-channel send authorization continues to read
+fresh policy through Logic storage. Regional mutations remain ordered.
