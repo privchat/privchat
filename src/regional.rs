@@ -699,7 +699,7 @@ impl PgMessageRepository {
         let ch = m.channel_id as i64;
         let (mut tx, ty, version, recipients) =
             authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence, prefix.is_some()).await?;
-        for file in crate::service::legacy_media_refs::unique_file_ids_of(&r.attachment_refs) {
+        for file in privchat_logic::legacy_media_refs::unique_file_ids_of(&r.attachment_refs) {
             if file == 0 || file > i64::MAX as u64 || !privchat_logic::file_upload::lock_bindable(
                 &mut tx, file as i64, m.sender_id as i64, m.message_id as i64,
             ).await.map_err(failure)? {

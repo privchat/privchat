@@ -128,6 +128,18 @@ using a migration account. Run `target/monolith/release/privchat migrate` for
 the monolith or `target/split/release/privchat-logic migrate` for split deployments.
 Both commands use the same embedded migrations and ledger. The Logic command
 reads the environment directly and exits without starting a listener.
+
+Run offline maintenance on a stopped standalone database with `DATABASE_URL`
+set in the Logic environment. Both binaries accept the same job options.
+Regional databases allow only verification and dry runs for these jobs.
+A failed reference audit exits nonzero even if the insert phase succeeded.
+
+```sh
+target/split/release/privchat-logic backfill-media-refs --verify-only
+target/split/release/privchat-logic backfill-media-refs --batch-size 1000 --since 0
+target/split/release/privchat-logic backfill-privacy-settings --input privacy.jsonl --dry-run
+```
+
 Apply [migration 018](crates/privchat-logic/migrations/README.md#database-identity-for-logic-pools)
 on the application database and any separate directory database before
 starting the upgraded monolith, Msg or Logic. Use the individual service credentials

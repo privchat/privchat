@@ -52,3 +52,7 @@ pub mod remote_projection;
 pub mod file_grant;
 
 pub mod file_access;
+pub mod legacy_media_refs;
+pub mod media_ref_backfill;
+pub mod privacy_backfill;
+pub mod maintenance;

@@ -25,7 +25,7 @@ fn main() {
         let metadata = &row["m"];
         total += 1;
 
-        let report = privchat::service::legacy_media_refs::parse_legacy_media_refs_by_code(
+        let report = privchat_logic::legacy_media_refs::parse_legacy_media_refs_by_code(
             content_type,
             metadata,
         );

@@ -1694,7 +1694,7 @@ impl SendMessageHandler {
 
     /// 从消息 metadata 提取所有附件 file_id，用于 file→message 绑定授权。
     ///
-    /// 解析收敛到 [`crate::service::legacy_media_refs`] → 协议层的类型化
+    /// 解析收敛到 [`privchat_logic::legacy_media_refs`] → 协议层的类型化
     /// `MessageMetadata::attachment_refs`。**类型决定哪些字段算附件**——
     /// 这里曾经是一份在任意 JSON 上找 `file_id` / `thumbnail_file_id` 的裸解析，
     /// 文本消息伪造这两个字段也会被当成附件；而 `sync/submit` 走的一直是协议层
@@ -1706,7 +1706,7 @@ impl SendMessageHandler {
         message_type: privchat_protocol::ContentMessageType,
         metadata: &serde_json::Value,
     ) -> Vec<privchat_protocol::MediaRef> {
-        crate::service::legacy_media_refs::parse_legacy_media_refs(message_type, metadata).refs
+        privchat_logic::legacy_media_refs::parse_legacy_media_refs(message_type, metadata).refs
     }
 
     /// 去重后的 file_id 视图（绑定守卫口径），测试与日志用。
@@ -1715,7 +1715,7 @@ impl SendMessageHandler {
         message_type: privchat_protocol::ContentMessageType,
         metadata: &serde_json::Value,
     ) -> Vec<u64> {
-        crate::service::legacy_media_refs::unique_file_ids_of(&Self::extract_attachment_refs(
+        privchat_logic::legacy_media_refs::unique_file_ids_of(&Self::extract_attachment_refs(
             message_type,
             metadata,
         ))
@@ -2101,7 +2101,7 @@ mod attachment_bind_tests {
     /// 文本伪造 file_id 那一条立刻会红。
     #[test]
     fn the_send_path_matches_the_shared_fixture() {
-        for (name, kind, meta, expected) in crate::service::legacy_media_refs::shared_cases() {
+        for (name, kind, meta, expected) in privchat_logic::legacy_media_refs::shared_cases() {
             assert_eq!(
                 SendMessageHandler::extract_attachment_file_ids(kind, &meta),
                 expected,

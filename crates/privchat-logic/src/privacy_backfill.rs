@@ -66,11 +66,7 @@ pub async fn backfill_from_entries(
 ) -> Result<PrivacyBackfillReport> {
     // The offline CLI has no authority. Out-of-band updates would advance
     // sync_version without a matching predecessor in the account log.
-    if !dry_run && sqlx::query_scalar::<_, bool>(
-        "SELECT to_regclass('public.privchat_raft_cursor') IS NOT NULL
-            OR to_regclass('public.privchat_raft_routes') IS NOT NULL
-            OR to_regclass('public.privchat_raft_retired') IS NOT NULL"
-    ).fetch_one(pool).await? {
+    if !dry_run && crate::maintenance::is_regional(pool).await? {
         anyhow::bail!("regional database requires privacy updates through Msg");
     }
     let mut report = PrivacyBackfillReport {
@@ -80,7 +76,7 @@ pub async fn backfill_from_entries(
 
     for (user_id, value) in entries {
         // 解不出来的不猜、不写，计入审计。
-        if serde_json::from_value::<crate::model::privacy::UserPrivacySettings>(value.clone())
+        if serde_json::from_value::<crate::privacy::UserPrivacySettings>(value.clone())
             .is_err()
         {
             report.undecodable += 1;

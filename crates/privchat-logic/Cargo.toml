@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 url = "2.5"
 base64 = "0.22"
 hmac = "0.12"
@@ -29,6 +30,7 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", optional = true, default-features = false, features = ["tcp-tls"] }
 
 [features]
+test-fixtures = []
 directory-link = ["dep:msgtrans", "privchat-internal/directory-link", "tokio/signal"]
 
 [dev-dependencies]

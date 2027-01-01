@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use sqlx::{PgPool, Row};
 
-use crate::service::legacy_media_refs::{parse_legacy_media_refs_by_code, LegacyAudit};
+use crate::legacy_media_refs::{parse_legacy_media_refs_by_code, LegacyAudit};
 
 /// 一次回填的结果。**审计计数与写入计数同等重要**——只报「写了多少」而不报
 /// 「多少条没解析出来」，等于把问题埋进成功日志里。
@@ -93,6 +93,9 @@ pub async fn backfill_from(
     batch_size: i64,
     since_created_at: i64,
 ) -> Result<BackfillReport> {
+    anyhow::ensure!(batch_size > 0, "batch size must be positive");
+    anyhow::ensure!(!crate::maintenance::is_regional(pool).await?,
+        "regional database requires media reference updates through Msg");
     let mut report = BackfillReport::default();
     let mut cursor = Cursor {
         created_at: since_created_at,
@@ -221,6 +224,7 @@ pub async fn verify_no_gaps(
     pool: &PgPool,
     batch_size: i64,
 ) -> Result<VerificationReport, anyhow::Error> {
+    anyhow::ensure!(batch_size > 0, "batch size must be positive");
     let mut report = VerificationReport::default();
     let mut mismatches = Vec::new();
     let mut cursor = Cursor {

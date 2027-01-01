@@ -357,7 +357,7 @@ impl SyncService {
     fn attachment_refs(
         metadata: Option<&MessageMetadata>,
     ) -> Vec<privchat_protocol::MediaRef> {
-        crate::service::legacy_media_refs::typed_media_refs(metadata)
+        privchat_logic::legacy_media_refs::typed_media_refs(metadata)
     }
 
     fn message_from_submit(

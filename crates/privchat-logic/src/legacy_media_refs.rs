@@ -161,15 +161,15 @@ pub fn typed_media_file_ids(metadata: Option<&MessageMetadata>) -> Vec<u64> {
     metadata.map(MessageMetadata::unique_file_ids).unwrap_or_default()
 }
 
-pub use privchat_logic::message_commit::unique_file_ids_of;
+pub use crate::message_commit::unique_file_ids_of;
 
 /// 三条写入路径共享的用例表（spec §12 门禁 1）。
 ///
 /// 每条是 `(用例名, content_type, metadata JSON, 期望绑定的 file_id)`。
 /// **任何一条写入路径的结果与这里不一致就是分叉**——分叉的后果是：
 /// 同一张图片，正常发送能下载、`sync/submit` 补投的下不动。
-#[cfg(test)]
-pub(crate) fn shared_cases() -> Vec<(&'static str, ContentMessageType, Value, Vec<u64>)> {
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn shared_cases() -> Vec<(&'static str, ContentMessageType, Value, Vec<u64>)> {
     use serde_json::json;
     vec![
         (

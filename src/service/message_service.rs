@@ -205,7 +205,7 @@ impl MessageService {
         let message_id = crate::infra::next_message_id();
         let typed_metadata = MessageMetadata::from_json_value(req.message_type, &req.metadata);
         let attachment_refs = req.attachment_refs_override.clone().unwrap_or_else(|| {
-            crate::service::legacy_media_refs::typed_media_refs(typed_metadata.as_ref())
+            privchat_logic::legacy_media_refs::typed_media_refs(typed_metadata.as_ref())
         });
         let canonical_event = CanonicalTimelineEvent::NewMessage(NewMessageEvent {
             message_type: req.message_type,

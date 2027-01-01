@@ -93,14 +93,14 @@ async fn ordered_creation_update_reuse_and_disable() -> Result<()> {
         sqlx::query(&format!("CREATE TABLE {table}(slot int)"))
             .execute(&restore)
             .await?;
-        assert!(privchat::service::privacy_backfill::backfill_from_entries(
+        assert!(privchat_logic::privacy_backfill::backfill_from_entries(
             &restore,
             vec![],
             false
         )
         .await
         .is_err());
-        privchat::service::privacy_backfill::backfill_from_entries(&restore, vec![], true).await?;
+        privchat_logic::privacy_backfill::backfill_from_entries(&restore, vec![], true).await?;
         sqlx::query(&format!("DROP TABLE {table}"))
             .execute(&restore)
             .await?;

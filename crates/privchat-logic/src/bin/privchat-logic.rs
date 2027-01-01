@@ -32,6 +32,10 @@ struct Peer {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|v| v == "backfill-media-refs" || v == "backfill-privacy-settings") {
+        use clap::Parser;
+        return privchat_logic::maintenance::Job::parse().run(None).await;
+    }
     if args.len() == 1 && args[0] == "migrate" {
         use sqlx::Connection;
         let url = std::env::var("DATABASE_URL").context("migrate requires DATABASE_URL")?;
@@ -48,7 +52,7 @@ async fn main() -> Result<()> {
                 || args[0] == "--publication"
                 || args[0] == "--reads")
             && args[1] == "--config-file",
-        "usage: privchat-logic migrate | privchat-logic (--directory-only | --publication | --reads) --config-file PATH"
+        "usage: privchat-logic migrate | backfill-media-refs | backfill-privacy-settings | privchat-logic (--directory-only | --publication | --reads) --config-file PATH"
     );
     let cfg: Config = serde_json::from_slice(&std::fs::read(&args[2])?)?;
     let mut allowed = HashMap::new();

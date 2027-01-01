@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use sqlx::postgres::PgPoolOptions;
 
-use privchat::service::privacy_backfill::backfill_from_entries;
+use privchat_logic::privacy_backfill::backfill_from_entries;
 
 const USER: i64 = 9_990_001;
 const MISSING_USER: i64 = 9_990_099;

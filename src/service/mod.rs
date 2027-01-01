@@ -30,8 +30,6 @@ pub mod entity_invalidation_publisher;
 pub mod user_profile_invalidation;
 pub mod friend_service;
 pub mod group_service;
-pub mod legacy_media_refs;
-pub mod media_ref_backfill;
 pub mod message_service;
 pub mod notification_service;
 pub mod presence_service;
@@ -46,7 +44,6 @@ pub mod user_service;
 // 新增消息历史服务
 pub mod message_history_service;
 // 新增隐私服务
-pub mod privacy_backfill;
 pub mod privacy_service;
 // 新增已读回执服务
 pub mod read_receipt_service;

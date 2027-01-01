@@ -2662,6 +2662,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "chrono",
+ "clap",
  "hex",
  "hmac",
  "jsonwebtoken",
