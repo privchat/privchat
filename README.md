@@ -99,7 +99,19 @@ below focuses on Gate and Msg.
 
 [Embedded Logic and File responsibilities and test commands](reports/embedded-roles.md)
 
-**Deployment paths.** Complete the sibling checkout and database preparation below first. Use `flatc` for the application protocol. Raft compiles [checked-in Rust bindings](vendor/raft-proto/README.md) directly. Choose one server build with the build schema in `DATABASE_URL`. The default `cargo build --release` selects only the monolith. Building the split executables does not certify independent business operation. See [Phase 3 status](reports/embedded-roles.md).
+### Deployment targets
+
+| Target | Topology | Scope |
+|---|---|---|
+| Monolith | One `privchat` process embedding all four roles | Single-host use |
+| Distributed test | Multiple Gate, one Msg, one Logic and multiple File processes | Single Region integration without Raft |
+| Single Region Raft production target | Multiple Gate, three Msg voters by default, redundant Logic and File, PostgreSQL HA | Pending joint acceptance and storage isolation |
+| Multi Region | Deferred | Implementation has not started |
+
+Gate and Msg alone are an internal link fixture. Distributed releases require
+all four services. Older results from link fixtures cover only their tested paths.
+
+**Build paths.** Complete the sibling checkout and database preparation below first. Use `flatc` for the application protocol. Raft compiles [checked-in Rust bindings](vendor/raft-proto/README.md) directly. Choose one server build with the build schema in `DATABASE_URL`. The default `cargo build --release` selects only the monolith. Building the split executables does not certify independent business operation. See [Phase 3 status](reports/embedded-roles.md).
 
 | Build | Release binaries |
 | --- | --- |
@@ -122,11 +134,11 @@ starting the upgraded monolith, Msg or Logic. Use the individual service credent
 for normal operation. Apply [migration 019](crates/privchat-logic/migrations/README.md#call-effect-leases)
 before enabling the independent Logic call effect worker.
 
-1. Follow the [split deployment guide](docs/GATE_MSG.md) and [Gate example](gate.example.toml). Set `PRIVCHAT_MSG_BIND` and `PRIVCHAT_GATE_KEYS` on Msg. Give each Gate only its own `PRIVCHAT_GATE_SECRET`. Provision multiple seeds and matching pins. Optional `discovery_dir` retains discovered addresses across restarts. Verify registration before routing traffic.
+1. Follow the [split deployment guide](docs/GATE_MSG.md) and [Gate example](gate.example.toml). Set `PRIVCHAT_MSG_BIND` and `PRIVCHAT_GATE_KEYS` on Msg. Give each Gate only its own `PRIVCHAT_GATE_SECRET`. Start the Logic directory and provision separate identities for Msg, File and Gate. Discover Msg from Logic, verify pins and confirm registration before routing traffic. The static Msg seeds in the Gate example are for isolated link tests.
 2. The [regional Raft runbook](docs/REGIONAL_RAFT.md) and [sample configuration](raft.example.toml) cover `PRIVCHAT_RAFT_CONFIG`, `PRIVCHAT_RAFT_KEYS`, online voter replacement, snapshots, archives and restore. Set `PRIVCHAT_RAFT_BOOTSTRAP=1` only when initializing a new cluster. Use a separate database for trials. Ordinary mode refuses a Raft-bound database. Leave Redis multi mode disabled.
 3. Provide independent HA and backups for PostgreSQL, Redis and object storage. The Raft log covers only part of the business state. Keep a matching consistent database backup, logs and archives. Measure WAN latency, reconnects, slow consumers and recovery time on your own topology.
 
-**Test evidence** — [standalone and dual Gate](reports/gate-msg-acceptance.md) · [capacity](reports/gate-msg-capacity.md) · [Raft fault tests](reports/regional-raft.md) · [native WAL reruns](docs/REGIONAL_RAFT.md#本机复验). Loopback tests cannot establish global capacity. Older SQLite results apply only to that storage engine.
+**Test evidence** — [historical monolith and Gate link checks](reports/gate-msg-acceptance.md) · [capacity](reports/gate-msg-capacity.md) · [Raft fault tests](reports/regional-raft.md) · [native WAL reruns](docs/REGIONAL_RAFT.md#本机复验). Loopback tests cannot establish global capacity. Older SQLite results apply only to that storage engine.
 
 **Related services.** [Call control](docs/CALL_SERVER.md) supports configured WebRTC direct calls and LiveKit SFU groups. [Offline ringing](docs/CALL_PUSH_DELIVERY.md) requires provider setup and device acceptance. Message-body E2EE, cross-region disaster recovery and production soak tests remain open.
 
@@ -152,7 +164,7 @@ Rust SDK's full-table offer remains on the compatible Msg path.
 
 To exercise the three-method offer, public RTC field checks, configuration reload,
 invalid configuration rejection and full-offer fallback after building the split binaries, native probe and SDK
-fixtures, run `PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh multi --directory`.
+fixtures, run `PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh split`.
 Unset the catalog switches and restart Gate and Logic to disable the pilot.
 The separate `remote_moderation_checks_claim_role_and_lease` integration test
 checks the Logic listener against a disposable PostgreSQL database.

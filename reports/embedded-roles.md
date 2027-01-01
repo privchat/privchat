@@ -3,11 +3,11 @@
 ## Phase 3 delivery status
 
 Regional Raft, independent Logic business handling and File transfer ship
-together. The original monolith and Gate + Msg remain compatibility targets.
+together. The monolith remains supported. Distributed targets require all four roles.
 The standalone Logic directory and publication lookup and the File proxy
 are partial implementations.
 
-Phase 3 preflight runs `bash scripts/gate-msg-e2e.sh multi --directory`
+Phase 3 preflight runs `bash scripts/gate-msg-e2e.sh split`
 with the frozen release. Two Gates start without static Msg seeds and
 serve ten SDK phases through one standalone Msg. One Logic handles
 discovery and publication for two File workers. Msg loads
@@ -75,7 +75,7 @@ Msg still uses PostgreSQL directly. The following checks remain open.
 - [ ] Run the four services together for 24 hours with regional Raft,
   redundant Logic and PostgreSQL HA. Reconcile messages, cursors and file
   records after failures and verify the backlog drains.
-- [ ] Recheck the monolith and Gate + Msg against the same release.
+- [ ] Recheck the monolith and both single-region four-service profiles against the same release.
 
 The first extraction used libraries inside the existing processes.
 
@@ -4225,7 +4225,7 @@ Msg 使用 msgtrans 命令 67，traceId 由 metadata 传输。请求与回复各
 
 本机以两个 Gate、一个 Msg、一个 Logic 和两个 File 跑通 SDK 联调。测试用 PostgreSQL 触发器约束客户端幂等登记的写入角色与应用名。撤销 Logic 的 outbox 插入权限后，发送失败，消息、频道头、PTS、提交日志和幂等记录均无残留。恢复权限并用原键重试，返回同一条消息。该演练覆盖单 Msg，不能证明 Raft 切主安全。
 
-四服务短压测可运行 `bash scripts/gate-msg-e2e.sh multi --directory --capacity group --groups 2 --group-rounds 2`。每批按频道与 PTS 范围比对消息、提交、投递和已接受的幂等记录。开发构建混用 Debug Msg/Logic 和 Release Gate/File 期间，有一次两组共 400 条消息、3,200 条接收记录核对成功，但其中一组 P99 达 1,118.523 ms，超出门槛。另一次有发送进程在第一批完成前退出。容量和长稳验收均未通过，不能据此估算生产吞吐。
+四服务短压测可运行 `bash scripts/gate-msg-e2e.sh split --capacity group --groups 2 --group-rounds 2`。每批按频道与 PTS 范围比对消息、提交、投递和已接受的幂等记录。开发构建混用 Debug Msg/Logic 和 Release Gate/File 期间，有一次两组共 400 条消息、3,200 条接收记录核对成功，但其中一组 P99 达 1,118.523 ms，超出门槛。另一次有发送进程在第一批完成前退出。容量和长稳验收均未通过，不能据此估算生产吞吐。
 
 移除测试角色的全量 SQL 记录后，一次相同规模的复测通过。两个群 P99 分别为 669.882 和 593.298 ms，共 28.19 条消息/秒，逐条核对 400 条幂等记录和 3,200 条接收记录。同机内嵌对照为 47.17 条消息/秒。两轮串行运行，共享主机负载波动，拆分组还有专用角色、触发器和额外校验，不能把差异全归因于服务间通信。此次成功未复现首批退出，原因仍待定位。正式验收还需要同版本 Release、可比的审计开销、重复采样与 24 小时长稳。
 

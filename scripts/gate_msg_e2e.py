@@ -7,7 +7,8 @@ from pathlib import Path
 from contextlib import ExitStack, closing, contextmanager
 
 parser = argparse.ArgumentParser()
-parser.add_argument("mode", choices=["monolith", "multi"])
+parser.add_argument("mode", choices=["monolith", "split", "regional", "multi"],
+                    help="monolith, four-service non-Raft split, regional Raft handoff, or internal multi-link fixture")
 parser.add_argument("--routed-ingress", action="store_true", help="terminate msgtrans on each follower and relay application requests")
 parser.add_argument("--pool-cut", action="store_true", help="drop one active link per Gate before coordinator loss")
 parser.add_argument("--pool", action="store_true", help="two registered links per Gate with live topology updates")
@@ -62,6 +63,16 @@ parser.add_argument("--remote-projection", action="store_true",
 parser.add_argument("--expire-soak", action="store_true",
                     help="expire all twelve SDK credentials and cut client TCP between two batches")
 args = parser.parse_args()
+# The internal multi-Gate harness is shared by link probes and both split profiles.
+if args.mode == "split":
+    if args.raft or args.raft_release or args.raft_groups != 1 or args.replace_voter or args.remote_projection:
+        parser.error("split requires a single non-Raft Msg")
+    args.mode, args.directory = "multi", True
+elif args.mode == "regional":
+    if (not args.raft_release or args.raft_groups != 2 or args.acceptance != "crash"
+            or not args.pg_failover or not args.pool or not args.routed_ingress):
+        parser.error("regional requires the complete two-group routed Raft handoff fixture")
+    args.mode, args.remote_projection = "multi", True
 if args.expire_soak and (not __debug__ or args.mode != "multi" or args.capacity != "soak"
                          or args.seconds != 60 or args.groups != 1 or args.transport != "tcp"
                          or args.proxy or args.acceptance or args.reconnect_gates):

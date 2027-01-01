@@ -1,6 +1,22 @@
-# Gate / Msg 单区部署
+# 单 Region 四服务部署
 
-保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。单区可选 [Msg Raft 实验模式](REGIONAL_RAFT.md)，由一个 Leader 对外服务。未配置时沿用单 Msg。跨区复制尚未实现。
+单体沿用 `privchat`，在进程内装配四角色。分布式部署只交付完整的 Gate、Msg、Logic、File 组合。
+
+| 交付目标 | 部署与验收 |
+|---|---|
+| 单体版本 | 一个进程，保留现有客户端协议、配置、数据库迁移和 CLI |
+| 四服务分布式测试版本 | 多 Gate、单 Msg、单 Logic、多 File，单 Region 无 Raft |
+| 单 Region Raft 生产版本 | 多 Gate、默认三个 Msg 投票节点、冗余 Logic、多 File、PostgreSQL HA。仍须完成联合长稳与数据库隔离验收 |
+| 多 Region | 暂未启动 |
+
+以下命令使用 Phase 3 冻结产物和隔离测试库，先按 [Raft 验收说明](REGIONAL_RAFT.md) 设置 `PRIVCHAT_CAPACITY_BUILD`。两条命令分别测试无 Raft 的四服务联调、区域 Raft 的切主与恢复。故障注入只用于隔离环境。
+
+```sh
+PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh split
+PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-release --raft-groups 2 --acceptance crash --pg-failover --pool --routed-ingress
+```
+
+仅运行 Gate 和 Msg 的 `multi` 链路夹具用于定位问题，不能作为独立部署版本验收。下文的单 Msg 描述四服务测试环境中的消息角色。现有实现仍有部分业务依赖 Msg 直接访问 PostgreSQL，迁移状态见[拆分记录](../reports/embedded-roles.md)。
 
 ## 单区 Msg 启动与装配
 

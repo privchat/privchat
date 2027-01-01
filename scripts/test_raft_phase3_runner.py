@@ -8,6 +8,23 @@ import tempfile
 import unittest
 
 
+class DeploymentProfiles(unittest.TestCase):
+    def test_reject_partial_or_mixed_profiles_before_startup(self):
+        script = Path(__file__).with_name("gate_msg_e2e.py")
+        for flags, error in [
+            (["split", "--raft-release"], "single non-Raft Msg"),
+            (["split", "--remote-projection"], "single non-Raft Msg"),
+            (["regional"], "complete two-group"),
+            (["regional", "--raft-release", "--raft-groups", "2", "--acceptance", "crash",
+              "--pg-failover", "--pool"], "complete two-group"),
+        ]:
+            with self.subTest(flags=flags):
+                run = subprocess.run([sys.executable, script, *flags], text=True,
+                                     capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn(error, run.stderr)
+
+
 class Phase3Runner(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -124,7 +141,7 @@ class Phase3Runner(unittest.TestCase):
     def test_catalog_is_required_for_standalone_and_routed_crash_only(self):
         self.env["PRIVCHAT_TEST_GATE_CATALOG"] = "0"
         (self.repo/"scripts/gate-msg-e2e.sh").write_text(
-            'if [[ "$*" == "multi --directory" || "$*" == *"--pg-failover --pool --routed-ingress" ]]; then echo "$PRIVCHAT_TEST_GATE_CATALOG"; '
+            'if [[ "$*" == "split" || "$*" == "regional --raft-release --raft-groups 2 --acceptance crash --pg-failover --pool --routed-ingress" ]]; then echo "$PRIVCHAT_TEST_GATE_CATALOG"; '
             'else [[ "$PRIVCHAT_TEST_GATE_CATALOG" == 0 ]]; fi\n')
         result = self.invoke("preflight")
         self.assertEqual(result.returncode, 0, result.stderr)

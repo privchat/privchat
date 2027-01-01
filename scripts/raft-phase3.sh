@@ -176,7 +176,7 @@ done
 step directory python3 scripts/phase3_file.py "$profile" --directory
 step file python3 scripts/phase3_file.py "$profile"
 step download python3 scripts/phase3_file.py "$profile" --download
-step standalone env PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh multi --directory
+step standalone env PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh split
 step frozen python3 scripts/raft_frozen_ingress.py --raft-release
 step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
 step native python3 scripts/raft_native_ingress.py --raft-release
@@ -187,7 +187,7 @@ step archive "${base[@]}" --acceptance migrate --archive-restore
 step migrate "${base[@]}" --acceptance migrate --routed-ingress
 step remote-projection "${base[@]}" --acceptance crash --remote-projection
 step remote-pg "${base[@]}" --acceptance crash --remote-projection --pg-failover
-step remote-routed env PRIVCHAT_TEST_GATE_CATALOG=1 "${base[@]}" --acceptance crash --remote-projection --pg-failover --pool --routed-ingress
+step remote-routed env PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-release --raft-groups 2 --acceptance crash --pg-failover --pool --routed-ingress
 step remote-burst bash scripts/gate-msg-capacity.sh raft-remote-burst 3
 step capacity python3 scripts/raft_capacity_release.py "$profile" "$dir/capacity"
 step pool "${base[@]}" --reconnect-gates 16 --pool-cut --routed-ingress
