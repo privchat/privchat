@@ -2001,6 +2001,7 @@ with ExitStack() as stack:
     if check_history:
         sdk_env["PRIVCHAT_VERIFY_HISTORY"] = "1"
         history_offset = (tmp/"postgres.log").stat().st_size
+        logic_offset = (tmp/"logic.log").stat().st_size
     result=subprocess.run([sdk],env={**env,**sdk_env},cwd=tmp,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
     output=result.stdout.decode(errors="replace")
     count = len(args.phases.split(","))
@@ -2016,6 +2017,8 @@ with ExitStack() as stack:
             with (tmp/"postgres.log").open("rb") as stream:
                 stream.seek(history_offset)
                 summary["permission_denials"] = stream.read().count(b"permission denied")
+            from gate_msg_acceptance import logic_failures
+            summary["logic_stages"] = logic_failures(tmp/"logic.log", logic_offset)
             raise RuntimeError(f"standalone SDK failed, exit={result.returncode}, diagnostics={summary}")
         for log in tmp.glob("*.log"):
             print(log.name,log.read_text()[-700:])
@@ -2589,6 +2592,8 @@ with ExitStack() as stack:
                     summary[log.name] = {term.decode(): chunk.count(term) for term in (
                         b"permission denied", b"timeout", b"deadline", b"unavailable",
                         b"device registration", b"insert into privchat_channels", b"restore")}
+                from gate_msg_acceptance import logic_failures
+                summary["logic_stages"] = logic_failures(tmp/"logic.log", offsets.get(tmp/"logic.log", 0))
                 mode = "restore-denied" if restore else "denied" if denied else "normal"
                 raise RuntimeError(f"channel probe {mode} {type(exc).__name__} {summary}") from None
             match = re.fullmatch(("denied" if denied else "preferences") + r" ([1-9][0-9]*) ([1-9][0-9]*)", out.strip())

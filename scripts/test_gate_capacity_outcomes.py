@@ -353,6 +353,21 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(logic_failures(path), {"snapshot admission refused": 2, "notice grant timeout": 1,
                 "snapshot grant_pool timeout": 1, "heads grant_query refused": 1})
 
+    def test_standalone_logic_failure_counts_only_complete_probe_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"logic.log"
+            before = b"logic_read_failure direct_lookup lookup refused\n"
+            path.write_bytes(before + b"logic_read_failure open_direct grant_pool timeout\n"
+                             b"logic_read_failure write_preference lookup refused\n"
+                             b"logic_read_failure legacy_receipt grant timeout\n"
+                             b"logic_read_failure submit_receipt lookup timeout private\n"
+                             b"logic_read_failure receipt_session grant_query refused")
+            self.assertEqual(logic_failures(path, len(before)), {
+                "open_direct grant_pool timeout": 1, "write_preference lookup refused": 1,
+                "legacy_receipt grant timeout": 1})
+            self.assertNotIn("open_direct grant_pool timeout", logic_failures(path, len(before)+1))
+            self.assertEqual(logic_failures(path, path.stat().st_size+1), {})
+
     def test_snapshot_failure_diagnostics_sum_voters_and_ignore_unknowns(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

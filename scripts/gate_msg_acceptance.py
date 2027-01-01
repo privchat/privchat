@@ -130,13 +130,15 @@ def burst_failure(directory):
     return "other"
 
 
-def failure_tail(path):
+def failure_tail(path, offset=0):
     """Read at most the last MiB, excluding any cut line at the start."""
     try:
         with path.open("rb") as f:
-            if f.seek(0, 2) > 1048576:
-                f.seek(-1048576, 2)
-                f.readline(1048576)
+            start = max(offset, f.seek(0, 2) - 1048576)
+            if start:
+                f.seek(start - 1)
+                if f.read(1) != b"\n":
+                    f.readline(1048576)
             else:
                 f.seek(0)
             return f.read(1048576)
@@ -236,9 +238,12 @@ def crash_progress(directory):
     return f"crash progress {completed} driver categories {errors}"
 
 
-def logic_failures(path):
-    rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|position|receipt|wire_receipt|heads|difference|other) "
-                      rb"(?:decode|admission|grant|grant_pool|grant_query|lookup) (?:refused|timeout))\n", failure_tail(path))
+def logic_failures(path, offset=0):
+    rows = re.findall(rb"(?m)^logic_read_failure ((?:delivery|notice|snapshot|position|receipt|wire_receipt|heads|difference|"
+                      rb"submit_receipt|legacy_receipt|receipt_session|system_sender|account_detail|direct_policy|"
+                      rb"direct_lookup|open_direct|write_preference|message_commit|history_page|history_search|"
+                      rb"message_stats|stickers|call_peer|other) "
+                      rb"(?:decode|admission|grant|grant_pool|grant_query|lookup) (?:refused|timeout))\n", failure_tail(path, offset))
     return dict(Counter(row.decode("ascii") for row in rows))
 
 
