@@ -1,5 +1,7 @@
 from ipaddress import ip_address
 import json
+from check_split_ports import tomllib
+from urllib.parse import urlsplit
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -16,8 +18,18 @@ class SplitPorts(unittest.TestCase):
         self.assertEqual([p[2:] for p in validate(listeners(args))],
                          [(9001, "tcp"), (9001, "udp"), (9080, "tcp"), (9201, "tcp")])
 
+    def test_file_defaults_match_advertised_url(self):
+        for name in ("config.toml", "config.example.toml"):
+            config = tomllib.loads((Path(__file__).resolve().parents[1] / name).read_text())
+            self.assertEqual(config["file"]["server_port"], 9880)
+            self.assertEqual(urlsplit(config["file"]["server_api_base_url"]).port, 9880)
+
+    def test_gate_can_use_unreserved_ports(self):
+        for port in (9081, 9083, 9099):
+            validate([("gate.tcp", f"127.0.0.1:{port}")])
+
     def test_reserved_ports_and_wrong_ranges(self):
-        for label, port in (("gate.tcp", 9080), ("gate.quic", 9090), ("gate.ws", 9083),
+        for label, port in (("gate.tcp", 9080), ("gate.quic", 9090),
                             ("file.control", 9880), ("logic.directory", 9100),
                             ("msg.addr", 9300), ("api", 9091), ("file.http", 9900)):
             with self.subTest(label=label), self.assertRaises(ValueError):

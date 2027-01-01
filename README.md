@@ -281,7 +281,7 @@ awk '{gsub(/0\.0\.0\.0/, "127.0.0.1"); print}
 ```
 
 This is for a fresh development checkout. The example binds to loopback and
-uses the default ports (9001, 9080, 9083, 9090); leave them free or edit
+uses the default ports (9001, 9080, 9880, 9090); leave them free or edit
 `config.toml` and update the smoke check below.
 
 Hard-required (startup aborts if any is empty — see `Config::validate`):
@@ -334,7 +334,7 @@ the metrics listener:
 (set -a; . ./.env; set +a
  curl --fail --silent --show-error -H "X-Service-Key: $SERVICE_MASTER_KEY" \
    http://127.0.0.1:9090/api/service/system/ready)
-curl --fail --silent --show-error http://127.0.0.1:9083/metrics
+curl --fail --silent --show-error http://127.0.0.1:9880/metrics
 ```
 
 Graceful shutdown: `SIGINT` (Ctrl-C) or `SIGTERM` stops accepting new
@@ -390,7 +390,7 @@ TOML, nested. **Recommendation**: non-sensitive in config, secrets in env.
 |------|----------|---------|
 | **9001** | TCP/UDP | Gateway (msgtrans/QUIC); same port for TCP and QUIC |
 | **9080** | TCP | WebSocket Gateway (dev); prod may use 9443/wss |
-| **9083** | TCP | File HTTP (upload/download) |
+| **9880** | TCP | File HTTP (upload/download) |
 | **9090** | TCP | Service API (admin.port), private access only |
 
 Design: **900x** = core gateway, **908x** = HTTP/web, **909x** = admin; avoid 8080-style web semantics.
@@ -427,8 +427,8 @@ compression = true
 
 # File: storage + HTTP file service (upload/download)
 [file]
-server_port = 9083
-server_api_base_url = "http://localhost:9083/api/app"
+server_port = 9880
+server_api_base_url = "http://localhost:9880/api/app"
 default_storage_source_id = 0
 # [[file.storage_sources]] ...
 
@@ -446,7 +446,7 @@ l1_ttl_secs = 3600
 id = 0
 storage_type = "local"
 storage_root = "./storage/files"
-base_url = "http://localhost:9083/files"
+base_url = "http://localhost:9880/files"
 
 [logging]
 level = "info"
@@ -518,10 +518,10 @@ privchat --dev
 ## 📊 Monitoring
 
 - **Health**: RPC `system/health` (no auth); no dedicated HTTP endpoint.
-- **Prometheus**: GET `/metrics` on the file server port (default **9083**), exposing:
+- **Prometheus**: GET `/metrics` on the file server port (default **9880**), exposing:
   - `privchat_connections_current`, `privchat_rpc_total{route}`, `privchat_rpc_duration_seconds{route}`, `privchat_messages_sent_total`.
-- Scrape example: `curl http://localhost:9083/metrics`; configure Prometheus and Grafana as needed.
-- For HTTP health, extend routes on port 9083.
+- Scrape example: `curl http://localhost:9880/metrics`; configure Prometheus and Grafana as needed.
+- For HTTP health, extend routes on port 9880.
 
 ### Admin API
 
@@ -550,7 +550,7 @@ This standalone runtime image uses a release binary built with the quick start o
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates
 COPY target/release/privchat /usr/local/bin/privchat
-EXPOSE 9001/tcp 9001/udp 9080/tcp 9083/tcp
+EXPOSE 9001/tcp 9001/udp 9080/tcp 9880/tcp
 CMD ["privchat", "--config-file", "/etc/privchat/config.toml"]
 ```
 
@@ -568,7 +568,7 @@ services:
       - "9001:9001/tcp"
       - "9001:9001/udp"   # QUIC
       - "9080:9080"   # WebSocket Gateway
-      - "9083:9083"   # HTTP file service (upload/download)
+      - "9880:9880"   # HTTP file service (upload/download)
     environment:
       - DATABASE_URL=postgresql://user:pass@postgres/privchat
       - REDIS_URL=redis://redis:6379
@@ -723,7 +723,7 @@ kept conservative and reflects the current server code rather than the older
 - `account/search/query`, `by-qrcode`, `account/user/detail`, share_card; `account/privacy/get`, `update`; source verification
 
 #### File upload/download
-- `file/request_upload_token`, `upload_callback`, `validate_token`; HTTP file server (port **9083**); **multi-backend** (local FS + S3/OSS/COS/MinIO/Garage via OpenDAL, `default_storage_source_id`); token and URL validation
+- `file/request_upload_token`, `upload_callback`, `validate_token`; HTTP file server (port **9880**); **multi-backend** (local FS + S3/OSS/COS/MinIO/Garage via OpenDAL, `default_storage_source_id`); token and URL validation
 
 #### Devices
 - list, revoke, revoke_all, update_name, kick_device, kick_other_devices

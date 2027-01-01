@@ -18,6 +18,6 @@ scrape_configs:
         action: keep
   - job_name: privchat-coordinator
     static_configs:
-      - targets: ['msg-1.example.invalid:9083', 'msg-2.example.invalid:9083', 'msg-3.example.invalid:9083']
+      - targets: ['msg-1.example.invalid:9880', 'msg-2.example.invalid:9880', 'msg-3.example.invalid:9880']
         # Opt in only where continuous traffic is expected.
         labels: {cluster: chat, region: local, expect_traffic: 'false'}

@@ -1,6 +1,6 @@
 # P1-14 reconnect-storm 压测专用配置。
 # 与 config.toml 相同的 DB/Redis/JWT，但所有监听端口 +500，
-# 可与常驻 dev server(9001/9080/9090/9083)并存，压测进程独立起停。
+# 可与常驻 dev server(9001/9080/9090/9880)并存，压测进程独立起停。
 # 由 examples/reconnect_storm.rs 以 `--config-file config.storm.toml` 拉起。
 
 [database]

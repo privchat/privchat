@@ -71,8 +71,8 @@ awk -v tcp="$tcp" -v ws="$ws" -v admin="$admin" -v file="$file" -v redis="$REDIS
     /^port = 9080$/ { $0="port = " ws }
     /^port = 9090$/ { print "host = \"127.0.0.1\""; $0="port = " admin }
     /^url = "redis:/ { $0="url = \"" redis "\"" }
-    /^server_port = 9083$/ { $0="server_port = " file }
-    /server_api_base_url/ { sub(/:9083/, ":" file) }
+    /^server_port = 9880$/ { $0="server_port = " file }
+    /server_api_base_url/ { sub(/:9880/, ":" file) }
     /^storage_type = "local"$/ {
         print "storage_type = \"s3\""
         print "endpoint = \"http://127.0.0.1:" s3 "\""

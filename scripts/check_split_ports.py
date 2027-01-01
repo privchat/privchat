@@ -18,7 +18,7 @@ except ImportError:
 
 RANGES = {"gate": (9001, 9099), "logic": (9101, 9199), "msg": (9201, 9299),
           "file": (9801, 9899), "api": (9090, 9090)}
-RESERVED = {9080: "gate.ws", 9083: "legacy.file", 9090: "api", 9880: "file.http"}
+RESERVED = {9080: "gate.ws", 9090: "api", 9880: "file.http"}
 
 
 def endpoint(text):

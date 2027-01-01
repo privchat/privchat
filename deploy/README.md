@@ -37,7 +37,7 @@ endpoint.
 | Plane | Public (nginx, TLS) | Backend (loopback) | Config |
 |---|---|---|---|
 | Platform API | 8080 | 8081 | `privchat-application/config/application.conf`: `port = 8081`
-| File control | 9083 | 9084 | `privchat-server` `config.toml`: `server_port = 9084`, `server_host = "127.0.0.1"`, `server_api_base_url = "https://<ip>:9083/api/app"`
+| File control | 9880 | 9084 | `privchat-server` `config.toml`: `server_port = 9084`, `server_host = "127.0.0.1"`, `server_api_base_url = "https://<ip>:9880/api/app"`
 
 Copy the matching file from `deploy/nginx/` into `/etc/nginx/conf.d/`, then
 `nginx -t && systemctl reload nginx`.
@@ -48,7 +48,7 @@ Copy the matching file from `deploy/nginx/` into `/etc/nginx/conf.d/`, then
 
 The Rust SDK used a plain `reqwest::Client` for the file control plane. That
 trusts system roots and cannot verify a self-signed certificate, so enabling
-TLS on 9083 first broke every upload in production on 2026-08-31 and had to be
+TLS on 9880 first broke every upload in production on 2026-08-31 and had to be
 rolled back. The platform API had the same shape and was safe only because its
 client had already shipped with pinning.
 

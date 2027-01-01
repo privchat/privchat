@@ -548,7 +548,7 @@ with ExitStack() as stack:
             print(run_test.stdout.split("test result:")[-1].strip())
     cfg = tmp/"config.toml"
     text = cfg.read_text().replace('0.0.0.0',host).replace('# host = "127.0.0.1"', 'host = "127.0.0.1"')
-    for before,after in [(9001,tcp),(9080,ws),(9090,admin),(9083,http),(6379,redis)]:
+    for before,after in [(9001,tcp),(9080,ws),(9090,admin),(9880,http),(6379,redis)]:
         text = text.replace("port = "+str(before)+"\n","port = "+str(after)+"\n").replace(":"+str(before),":"+str(after))
     if media_restart:
         import sys

@@ -213,7 +213,7 @@ awk '{gsub(/0\.0\.0\.0/, "127.0.0.1"); print}
 ```
 
 以上命令适用于新检出的开发目录。示例仅监听回环地址，使用默认端口
-（9001、9080、9083、9090）；请保证端口可用，或修改 `config.toml` 和下方检查命令。
+（9001、9080、9880、9090）；请保证端口可用，或修改 `config.toml` 和下方检查命令。
 
 强制必填（任一为空则启动中止，见 `Config::validate`）：`DATABASE_URL`、
 `SERVICE_MASTER_KEY`、`REDIS_URL`。此外鉴权需要 JWT 签名配置——HS256 用
@@ -260,7 +260,7 @@ psql "$DATABASE_URL" -c "DROP TABLE IF EXISTS privchat_migrations;"
 (set -a; . ./.env; set +a
  curl --fail --silent --show-error -H "X-Service-Key: $SERVICE_MASTER_KEY" \
    http://127.0.0.1:9090/api/service/system/ready)
-curl --fail --silent --show-error http://127.0.0.1:9083/metrics
+curl --fail --silent --show-error http://127.0.0.1:9880/metrics
 ```
 
 > 优雅关闭：`SIGINT`（Ctrl-C）或 `SIGTERM` 会停止接受新连接、刷写待落盘的
@@ -338,7 +338,7 @@ cp config.example.toml config.toml
 |------|------|------|
 | **9001** | TCP/UDP | Gateway（msgtrans / QUIC）— TCP 与 QUIC 同端口，客户端只记 `gateway:9001`，QUIC 优先、TCP fallback |
 | **9080** | TCP | WebSocket Gateway（开发环境）；生产可走 9443/wss |
-| **9083** | TCP | File HTTP（上传/下载及指标） |
+| **9880** | TCP | File HTTP（上传/下载及指标） |
 | **9090** | TCP | Service API 独立端口（admin.port），仅供内网访问 |
 
 设计哲学：**900x** = 核心网关/长连，**908x** = HTTP/Web，**909x** = 管理；避免 8080 等 Web 语义，减少与 nginx/ingress 混淆。
@@ -374,8 +374,8 @@ compression = true
 
 # 文件：存储 + HTTP 文件服务（上传/下载）
 [file]
-server_port = 9083
-server_api_base_url = "http://localhost:9083/api/app"
+server_port = 9880
+server_api_base_url = "http://localhost:9880/api/app"
 default_storage_source_id = 0
 # [[file.storage_sources]] ...
 
@@ -393,7 +393,7 @@ l1_ttl_secs = 3600
 id = 0
 storage_type = "local"
 storage_root = "./storage/files"
-base_url = "http://localhost:9083/files"
+base_url = "http://localhost:9880/files"
 
 [logging]
 level = "info"
@@ -502,13 +502,13 @@ privchat --dev
 ## 📊 监控
 
 - **健康检查**：通过 RPC 调用 `system/health`（无需认证），无独立 HTTP 端点。
-- **Prometheus 指标**：已实现 HTTP GET `/metrics`（与文件服务同端口，默认 9083），暴露：
+- **Prometheus 指标**：已实现 HTTP GET `/metrics`（与文件服务同端口，默认 9880），暴露：
   - `privchat_connections_current`：当前连接数（Gauge）
   - `privchat_rpc_total{route="..."}`：RPC 调用次数（Counter）
   - `privchat_rpc_duration_seconds{route="..."}`：RPC 耗时（Histogram）
   - `privchat_messages_sent_total`：发送消息总数（Counter）
-- 抓取示例：`curl http://localhost:9083/metrics`；生产可配置 Prometheus scrape 与 Grafana 面板。
-- 若需 HTTP 健康检查，可考虑在同一端口 9083 上扩展路由。
+- 抓取示例：`curl http://localhost:9880/metrics`；生产可配置 Prometheus scrape 与 Grafana 面板。
+- 若需 HTTP 健康检查，可考虑在同一端口 9880 上扩展路由。
 
 ### Admin API（管理接口）
 
@@ -574,7 +574,7 @@ PRIVCHAT_LOG_FORMAT=json
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates
 COPY target/release/privchat /usr/local/bin/privchat
-EXPOSE 9001/tcp 9001/udp 9080/tcp 9083/tcp
+EXPOSE 9001/tcp 9001/udp 9080/tcp 9880/tcp
 CMD ["privchat", "--config-file", "/etc/privchat/config.toml"]
 ```
 
@@ -592,7 +592,7 @@ services:
       - "9001:9001/tcp"
       - "9001:9001/udp"   # QUIC
       - "9080:9080"  # WebSocket Gateway
-      - "9083:9083"  # HTTP 文件服务（上传/下载）
+      - "9880:9880"  # HTTP 文件服务（上传/下载）
     environment:
       # 敏感信息通过环境变量提供
       - DATABASE_URL=postgresql://user:pass@postgres/privchat
@@ -876,7 +876,7 @@ privchat/
 - ✅ `file/request_upload_token` - 请求上传令牌（RPC 控制面）
 - ✅ `file/upload_callback` - 上传回调（RPC 控制面）
 - ✅ `file/validate_token` - 验证令牌（内部 RPC）
-- ✅ HTTP 文件服务器 - 文件上传/下载（数据面，端口 9083）
+- ✅ HTTP 文件服务器 - 文件上传/下载（数据面，端口 9880）
 - ✅ **多存储源** - 本地 FS + S3/OSS/COS/MinIO/Garage（OpenDAL 统一 API，按 `default_storage_source_id` 选择）
 - ✅ Token 管理 - 上传令牌生成和验证
 - ✅ URL 验证 - 文件 URL 安全验证
