@@ -13,7 +13,10 @@ import subprocess
 import threading
 import time
 
-from gate_msg_acceptance import actor_sample, report_lookup_failures, report_submit_waits, until
+from gate_msg_acceptance import (
+    actor_sample, collect_journal_phases, read_wait_samples, report_journal_phases,
+    report_lookup_failures, report_submit_waits, report_wait_deltas, until,
+)
 from gate_soak_status import check_native_wal, check_hot_pages, check_proposal_lanes, resource_stop
 
 
@@ -286,6 +289,16 @@ class Capacity:
         # Keep the OS ephemeral pool free for the SDK, database and other apps.
         self.ports = itertools.cycle(range(18000, 45000))
 
+    def group_timings(self):
+        # Read only at workload boundaries. Dispatch is measured from enqueue
+        # and includes queue time. The two durations must not be added.
+        phases = {}
+        for voter in self.voter_ids:
+            path = self.tmp/"metrics"/f"privchat_raft.fixture.local.{voter}.prom"
+            if path.is_file():
+                collect_journal_phases(phases, path.name, path.read_text())
+        return phases, read_wait_samples(self.tmp, self.leader)
+
     def raft_sample(self):
         # Correlate latency with each projection without reading application data.
         path=self.tmp/"metrics"/f"privchat_raft.fixture.local.{self.leader}.prom"
@@ -555,9 +568,16 @@ class Capacity:
                 elif kind == "link":
                     self.pressure(pool)
                 else:
+                    measured = self.raft and kind == "group"
+                    if measured:
+                        phases, waits = self.group_timings()
                     jobs = [pool.submit(self.groups, seconds if kind=="soak" else 0, j, group_rounds)
                             for j in range(groups)]
                     concurrent.futures.wait(jobs)
+                    if measured:
+                        latest_phases, latest_waits = self.group_timings()
+                        report_wait_deltas(waits, latest_waits)
+                        report_journal_phases(phases, latest_phases)
                     failures = [(i, job.exception()) for i, job in enumerate(jobs) if job.exception()]
                     if failures:
                         for i, error in failures:

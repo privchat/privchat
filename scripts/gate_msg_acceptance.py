@@ -376,6 +376,47 @@ def verify_wal_phases(snapshot):
     return len(groups)
 
 
+def read_wait_samples(root, leader):
+    # The coordinator owns the local client. Capture only fixed stage
+    # names and group numbers, never channel or session identifiers.
+    path=root/"metrics"/f"privchat_raft.fixture.local.{leader}.prom"
+    if not path.is_file():
+        return {}
+    result={}
+    for stage, key, group, value in re.findall(
+            r'^privchat_raft_(read_index|projection_wait|receipt_admission|proposal|proposal_regular|proposal_delivery)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)\{[^}]*group="(\d+)"\} (\d+)$',
+            path.read_text(), re.M):
+        result.setdefault((group,stage),{})[key]=int(value)
+    return result
+
+
+def report_wait_deltas(baseline, latest):
+    required = {"completed_total", "microseconds_total", "slow_total",
+                "incomplete_total", "max_microseconds"}
+    for key, current in sorted(latest.items()):
+        previous = baseline.get(key)
+        if not previous or current.keys() != previous.keys() or not required <= current.keys():
+            continue
+        delta = {k: n - previous[k] for k, n in current.items() if k.endswith("_total")}
+        if min(delta.values()) < 0 or not any(delta.values()):
+            continue
+        group, stage = key
+        count = delta["completed_total"]
+        print("barrier delta", group, stage, "samples", count,
+              "avg_us", delta["microseconds_total"] // count if count else "unavailable",
+              "slow", delta["slow_total"], "incomplete", delta["incomplete_total"],
+              "retries", delta.get("retries_total", 0),
+              "late_confirmations", delta.get("late_confirmations_total", 0),
+              "process_max_us", current["max_microseconds"], flush=True)
+
+
+def collect_journal_phases(phases, name, report):
+    for kind, field, group, value in re.findall(
+            r'^privchat_raft_journal_(foreground_queue|foreground_dispatch|replay|full|apply|wal_write|wal_sync|wal_replace|append_v1|append_receipt|append_mixed|append_other)_(completed_total|microseconds_total|slow_total|max_microseconds)'
+            r'\{[^}]*group="(\d+)"[^}]*\} (\d+)$', report, re.M):
+        phases.setdefault((name, int(group), kind), {})[field] = int(value)
+
+
 def report_journal_phases(before, after):
     for label, snapshot in (("before", before), ("after", after)):
         native = verify_wal_phases(snapshot)
@@ -1645,27 +1686,14 @@ class Acceptance:
         return channel
 
     def wait_samples(self):
-        # The coordinator owns the local client. Capture only fixed stage
-        # names and group numbers, never channel or session identifiers.
-        path=self.tmp/"metrics"/f"privchat_raft.fixture.local.{self.args.leader}.prom"
-        if not path.is_file():
-            return {}
-        result={}
-        for stage, key, group, value in re.findall(
-                r'^privchat_raft_(read_index|projection_wait|receipt_admission|proposal|proposal_regular|proposal_delivery)_(active|completed_total|microseconds_total|slow_total|incomplete_total|max_microseconds|retries_total|late_confirmations_total)\{[^}]*group="(\d+)"\} (\d+)$',
-                path.read_text(), re.M):
-            result.setdefault((group,stage),{})[key]=int(value)
-        return result
+        return read_wait_samples(self.tmp, self.args.leader)
 
     def journal_samples(self, phases=None):
         samples = {}
         for sample in sorted((self.tmp/"metrics").glob("*.prom")):
             report = sample.read_text()
             if phases is not None:
-                for kind, field, group, value in re.findall(
-                        r'^privchat_raft_journal_(full|apply|wal_write|wal_sync|wal_replace|append_v1|append_receipt|append_mixed|append_other)_(completed_total|microseconds_total|slow_total|max_microseconds)'
-                        r'\{[^}]*group="(\d+)"[^}]*\} (\d+)$', report, re.M):
-                    phases.setdefault((sample.name, int(group), kind), {})[field] = int(value)
+                collect_journal_phases(phases, sample.name, report)
             def total(key):
                 return sum(map(int, re.findall(
                     r"^privchat_raft_journal_"+key+r"_total\{[^}]+\} (\d+)$", report, re.M)))
@@ -1732,23 +1760,7 @@ class Acceptance:
         print("receipt admission drained", completed, "durable", durable, flush=True)
 
     def report_barriers(self, baseline):
-        required = {"completed_total", "microseconds_total", "slow_total",
-                    "incomplete_total", "max_microseconds"}
-        for key, current in sorted(self.wait_samples().items()):
-            previous = baseline.get(key)
-            if not previous or current.keys() != previous.keys() or not required <= current.keys():
-                continue
-            delta = {k: n - previous[k] for k, n in current.items() if k.endswith("_total")}
-            if min(delta.values()) < 0 or not any(delta.values()):
-                continue
-            group, stage = key
-            count = delta["completed_total"]
-            print("barrier delta", group, stage, "samples", count,
-                  "avg_us", delta["microseconds_total"] // count if count else "unavailable",
-                  "slow", delta["slow_total"], "incomplete", delta["incomplete_total"],
-                  "retries", delta.get("retries_total", 0),
-                  "late_confirmations", delta.get("late_confirmations_total", 0),
-                  "process_max_us", current["max_microseconds"], flush=True)
+        report_wait_deltas(baseline, self.wait_samples())
 
     def report_burst_journals(self, before, phases_before):
         phases_after = {}

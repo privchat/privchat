@@ -514,6 +514,43 @@ class CapacityOutcomes(unittest.TestCase):
             self.assertEqual(Acceptance.wait_samples(fixture),
                              {k: {"completed_total": v} for k, v in expected.items()})
 
+    def test_group_timings_keep_queue_dispatch_and_replay_separate(self):
+        from gate_msg_acceptance import report_wait_deltas
+
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Mock(tmp=Path(directory), leader=2, voter_ids=[1, 2])
+            root = fixture.tmp / "metrics"
+            root.mkdir()
+            fields = ("completed_total", "microseconds_total", "slow_total", "max_microseconds")
+
+            def snapshot(n):
+                for voter in fixture.voter_ids:
+                    lines = []
+                    for stage, us in (("journal_foreground_queue", 8), ("journal_foreground_dispatch", 11),
+                                      ("journal_replay", 2), ("proposal_regular", 80 * voter)):
+                        prefix = f'privchat_raft_{stage}_'
+                        suffix = f'{{node="{voter}",group="0"}}'
+                        for field, value in zip(fields, (n, n * us, 0, us)):
+                            lines.append(f"{prefix}{field}{suffix} {value}")
+                        if stage == "proposal_regular":
+                            lines.append(f"{prefix}incomplete_total{suffix} 0")
+                    (root / f"privchat_raft.fixture.local.{voter}.prom").write_text("\n".join(lines))
+                return Capacity.group_timings(fixture)
+
+            phases, waits = snapshot(13)
+            latest, current = snapshot(16)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_journal_phases(phases, latest)
+                report_wait_deltas(waits, current)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(len(lines), 7)
+            for voter in fixture.voter_ids:
+                for phase, us in (("foreground_queue", 8), ("foreground_dispatch", 11), ("replay", 2)):
+                    self.assertIn(f"journal phase delta privchat_raft.fixture.local.{voter}.prom 0 "
+                                  f"{phase} samples 3 avg_us {us} slow 0 process_max_us {us}", lines)
+            self.assertIn("barrier delta 0 proposal_regular samples 3 avg_us 160 ", lines[-1])
+
     def test_journal_phases_separate_group_and_voter_and_ignore_counter_reset(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = Mock(tmp=Path(directory))
