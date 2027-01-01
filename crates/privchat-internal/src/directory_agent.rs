@@ -1686,7 +1686,11 @@ impl CatalogLink {
         &self.routes
     }
 
-    fn live(&self) -> bool {
+    pub async fn connected(&self) -> bool {
+        self.live() && self.client.connected().await
+    }
+
+    pub fn live(&self) -> bool {
         let state = self.view.state.read().unwrap();
         state.grant == Some(self.token) && state.renewed_at == Some(self.addr)
             && Instant::now() < state.deadline

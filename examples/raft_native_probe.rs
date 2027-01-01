@@ -64,6 +64,93 @@ async fn main() -> Result<()> {
     auth.auth_token = account.token;
     auth.properties
         .insert("user_id".into(), account.user_id.to_string());
+    let full = std::env::args().nth(3).as_deref() == Some("--catalog-full");
+    if full || std::env::args().nth(3).as_deref() == Some("--catalog") {
+        use privchat_protocol::rpc::routing::{Offer, REQUEST_IDS};
+        let offer = Offer::new(1, if full { REQUEST_IDS } else { &[94, 95] })
+            .map_err(|_| anyhow::anyhow!("catalog offer"))?;
+        let send = |kind: MessageType, metadata: Vec<u8>, data: Vec<u8>| {
+            client.request_packet_with_options(
+                data.into(),
+                RequestOptions::new()
+                    .biz_type(kind as u8)
+                    .metadata(metadata.into())
+                    .timeout(Duration::from_secs(5)),
+            )
+        };
+        let auth = send(
+            MessageType::AuthorizationRequest,
+            offer.metadata(),
+            encode_message(&auth)?,
+        )
+        .await?;
+        let bound: AuthorizationResponse = decode_message(auth.payload())?;
+        ensure!(
+            bound.success && bound.user_id == Some(account.user_id),
+            "catalog auth failed"
+        );
+        let session = offer
+            .confirm(1, auth.metadata())
+            .map_err(|_| anyhow::anyhow!("invalid catalog confirmation"))?;
+        let list = "sticker/package/list";
+        let detail = "sticker/package/detail";
+        let rpc = |route: &str| {
+            encode_message(&RpcRequest {
+                route: route.into(),
+                body: br#"{"package_id":"animals"}"#.to_vec(),
+            })
+        };
+        if full {
+            ensure!(session.is_none(), "partial confirmation of full offer");
+            let raw = request(MessageType::RpcRequest, rpc(list)?).await?;
+            let reply: RpcResponse = decode_message(&raw)?;
+            ensure!(reply.code == 0, "unconfirmed session lost compatibility");
+            client.shutdown().await?;
+            return Ok(());
+        }
+        let session = session.ok_or_else(|| anyhow::anyhow!("missing catalog confirmation"))?;
+        for (route, tag) in [(list, list), (detail, detail), (detail, list)] {
+            let metadata = session
+                .request_metadata(1, tag)
+                .map_err(|_| anyhow::anyhow!("missing route"))?;
+            let reply = send(MessageType::RpcRequest, metadata.to_vec(), rpc(route)?).await?;
+            ensure!(reply.metadata().is_empty(), "internal metadata leaked");
+            let result: RpcResponse = decode_message(reply.payload())?;
+            if tag != route {
+                ensure!(
+                    result.code == ErrorCode::ResourceNotFound.code() as i32
+                        && result.data.is_none(),
+                    "mismatch dispatched"
+                );
+            } else {
+                ensure!(result.code == 0, "catalog read failed {}", result.code);
+                let value: serde_json::Value =
+                    serde_json::from_slice(&result.data.unwrap_or_default())?;
+                ensure!(
+                    if route == list {
+                        value["packages"].is_array()
+                    } else {
+                        value["package"]["package_id"] == "animals"
+                    },
+                    "wrong catalog data"
+                );
+            }
+        }
+        ensure!(
+            send(MessageType::RpcRequest, vec![], rpc(list)?)
+                .await
+                .is_err(),
+            "unmarked RPC accepted"
+        );
+        timeout(Duration::from_secs(2), async {
+            while client.is_connected().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        client.shutdown().await?;
+        return Ok(());
+    }
     let raw = request(MessageType::AuthorizationRequest, encode_message(&auth)?)
         .await
         .map_err(|_| anyhow::anyhow!("auth transport failure"))?;

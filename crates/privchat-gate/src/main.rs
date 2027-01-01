@@ -1,3 +1,4 @@
+mod catalog;
 mod dial;
 mod discovery;
 mod lease;
@@ -95,7 +96,8 @@ struct RemoteMsgBackend {
     instance: [u8; 16],
     pool: RwLock<Pool>,
     next: std::sync::atomic::AtomicUsize,
-    sessions: DashMap<SessionId, (Origin, ConnectionInfo)>,
+    catalog: Option<catalog::Channel>,
+    sessions: DashMap<SessionId, (Origin, ConnectionInfo, Option<Arc<catalog::Session>>)>,
     requests: Arc<Semaphore>,
     deliveries: Arc<Semaphore>,
 }
@@ -121,7 +123,7 @@ impl RemoteMsgBackend {
         deadline: tokio::time::Instant,
         trace: uuid::Uuid,
     ) -> Result<()> {
-        let (mut origin, info) = self.sessions.get(&sid).context("missing session")?.clone();
+        let (mut origin, info, pinned) = self.sessions.get(&sid).context("missing session")?.clone();
         if origin.transport == 2 {
             origin.client = info.current_peer_addr();
             origin.peer = origin.client;
@@ -134,8 +136,17 @@ impl RemoteMsgBackend {
             .context("retired link")?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         ensure!(remaining.as_millis() > 0, "expired Gate request");
-        let ext = origin.encode_request(Some(trace.into_bytes()), Some(remaining))?;
         let _permit = self.requests.clone().try_acquire_owned()?;
+        if let Some(session) = &pinned {
+            ensure!(p.biz_type() != catalog::AUTH, "reauthorization requires reconnect");
+            if p.biz_type() == catalog::RPC {
+                let reply = r.context("one-way catalog RPC")?;
+                let body = self.catalog_rpc(sid, session, &link, &origin, p, trace, remaining).await?;
+                reply.respond(body).await?;
+                return Ok(());
+            }
+        }
+        let ext = origin.encode_request(Some(trace.into_bytes()), Some(remaining))?;
         if let Some(reply) = r {
             let started =
                 (origin.binding.is_some() && timing::enabled()).then(std::time::Instant::now);
@@ -163,15 +174,32 @@ impl RemoteMsgBackend {
                 data.metadata(),
             )?;
             let (binding, body) = split_response(data.into_payload())?;
+            let mut accepted = None;
+            if let Some(channel) = &self.catalog {
+                if p.biz_type() == catalog::AUTH && link.verify_trace && origin.binding.is_none()
+                    && binding.as_ref().is_some_and(|b| b.user > 0 && b.epoch > 0 && b.generation > 0)
+                    && !p.metadata().is_empty() && link.authorized()
+                {
+                    accepted = catalog::negotiate(channel, p.metadata())?;
+                }
+            }
+            let mut options = SendOptions::new();
             {
                 let mut target = self.sessions.get_mut(&sid).context("retired session")?;
                 ensure!(
                     target.0.generation == origin.generation && target.0.binding == origin.binding,
                     "stale response"
                 );
+                if target.2.is_some() {
+                    ensure!(binding == origin.binding, "catalog binding changed");
+                }
+                if let Some((session, ack)) = accepted {
+                    target.2 = Some(session);
+                    options = options.metadata(ack);
+                }
                 target.0.binding = binding;
             }
-            reply.respond(body).await?;
+            reply.respond_with_options(body, options).await?;
         } else {
             link.client
                 .send_with_options(
@@ -456,7 +484,7 @@ impl RemoteMsgBackend {
         for id in ids {
             if self
                 .sessions
-                .remove_if(&id, |_, (origin, _)| origin.generation == generation)
+                .remove_if(&id, |_, (origin, _, _)| origin.generation == generation)
                 .is_some()
             {
                 let _ = self.server().force_close_session(id).await;
@@ -532,7 +560,7 @@ impl SessionHandler for RemoteMsgBackend {
             let _ = self.server().force_close_session(sid).await;
             return;
         };
-        self.sessions.insert(sid, (origin, info));
+        self.sessions.insert(sid, (origin, info, None));
         drop(active);
         let result = control(&link.client, OPEN, header).await;
         if !matches!(result,Ok(x) if x.as_ref()==b"ok") || !self.pool.read().await.current(&link) {
@@ -559,7 +587,7 @@ impl SessionHandler for RemoteMsgBackend {
         }
     }
     async fn on_disconnected(&self, sid: SessionId, _: CloseReason) {
-        if let Some((_, (o, _))) = self.sessions.remove(&sid) {
+        if let Some((_, (o, _, _))) = self.sessions.remove(&sid) {
             let link = self.pool.read().await.find(o.generation);
             if let Some(l) = link {
                 let close = l.client.send_with_options(
@@ -628,6 +656,11 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let catalog_settings = match std::env::var_os("PRIVCHAT_GATE_CATALOG_RPC") {
+        None => None,
+        Some(v) if v == "1" => Some(settings.clone().context("Gate catalog requires directory")?),
+        Some(_) => anyhow::bail!("invalid PRIVCHAT_GATE_CATALOG_RPC"),
+    };
     let agent = settings
         .map(|c| directory_agent::Agent::start(c, directory::Role::Gate, None))
         .transpose()?;
@@ -660,6 +693,7 @@ async fn main() -> Result<()> {
             revision: 0,
         }),
         next: Default::default(),
+        catalog: catalog_settings.zip(agent.as_ref()).map(|(cfg,a)| catalog::start(a.view(),cfg)),
         sessions: DashMap::new(),
         requests: Arc::new(Semaphore::new(MAX_INFLIGHT)),
         deliveries: Arc::new(Semaphore::new(MAX_INFLIGHT)),

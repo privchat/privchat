@@ -80,6 +80,7 @@ if args.remote_projection:
 single_directory = args.directory and not (args.raft or args.raft_release or args.raft_groups > 1 or args.replace_voter)
 if single_directory and (not __debug__ or args.mode != "multi" or args.transport != "tcp" or args.proxy or args.capacity not in (None,"group") or args.acceptance or args.restart or args.pool or args.remote_projection):
     parser.error("standalone discovery requires multi SDK smoke or group capacity without restart")
+catalog_test = single_directory and os.environ.get("PRIVCHAT_TEST_GATE_CATALOG") == "1"
 if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate")
                        or ((args.follower_ingress or args.routed_ingress or args.pool) and not routed_split)
                        or args.single_seed or args.archive_restore):
@@ -812,6 +813,8 @@ with ExitStack() as stack:
                 from directory_fixture import SoakHA
                 ha = SoakHA(sql, direct)
                 logic_env["DATABASE_URL"] = db["DATABASE_URL"] + "?application_name=directory-a"
+            if catalog_test:
+                logic_env["PRIVCHAT_LOGIC_CATALOG_RPC"] = "1"
             logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection or single_directory else "--directory-only",
                                          "--config-file", "logic.json"], logic_env)
             if args.remote_projection:
@@ -937,6 +940,7 @@ with ExitStack() as stack:
             (tmp/(node+".toml")).write_text("".join(f"{k} = {json.dumps(v)}\n" for k,v in config.items()))
             gate=start(node+".log",[binary/"privchat-gate","--config-file",node+".toml"],
                        {**proxy_env,**discovery_env.get(node, {}),"PRIVCHAT_GATE_SECRET":key,
+                        **({"PRIVCHAT_GATE_CATALOG_RPC":"1"} if catalog_test else {}),
                         **({"PRIVCHAT_GATE_RPC_PROBE":"1"} if single_directory else {}),
                         **({"PRIVCHAT_GATE_TIMING":"1"} if args.verify_gate_traces else {})})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
@@ -944,8 +948,13 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=0 digest=[a-f0-9]{64}$", (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (2 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
+                if catalog_test:
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=2" in (tmp/(node+".log")).read_text())
+                    run(binary/"examples/raft_native_probe",str(t),pin,"--catalog")
+                    run(binary/"examples/raft_native_probe",str(t),pin,"--catalog-full")
+                    print("PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback",node,flush=True)
             if args.pool:
                 wait(gate, node+".log", lambda: re.search(
                     rb"(?m)^Gate pool active=2 slot=[01]\n", (tmp/(node+".log")).read_bytes()))

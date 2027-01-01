@@ -140,12 +140,19 @@ and set `PRIVCHAT_GATE_RPC_PROBE=1` on Gate. The startup probe reports two metho
 (94 and 95) on an enabled instance and zero by default. Unset both variables and
 restart to restore the defaults.
 
-The probe checks discovery only. The internal client must negotiate again on
-its own mTLS connection. Only public sticker catalog reads are supported on
-this link. Client traffic continues through Msg until the complete SDK route
-offer and live Msg session checks are wired into Gate dispatch. The integration
-test `remote_moderation_checks_claim_role_and_lease` exercises the internal
-connection against a separate Logic process and a disposable PostgreSQL database.
+The probe checks discovery only. Set `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate to
+open a separate mTLS business connection. Gate can confirm a fresh login only
+when Msg has returned a traced session binding and Logic covers the **entire**
+client offer. A client offering just 94 and 95 can then send marked sticker
+catalog RPCs directly through Gate to Logic. An unmarked RPC on a confirmed
+connection closes that session. Reconnect before reauthorizing. The standard
+Rust SDK's full-table offer remains on the compatible Msg path.
+
+To exercise both offers after building the split binaries, native probe and SDK
+fixtures, run `PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh multi --directory`.
+Unset the catalog switches and restart Gate and Logic to disable the pilot.
+The separate `remote_moderation_checks_claim_role_and_lease` integration test
+checks the Logic listener against a disposable PostgreSQL database.
 
 ## ✨ Features
 
