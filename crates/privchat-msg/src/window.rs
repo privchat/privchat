@@ -169,6 +169,15 @@ impl Window<'_> {
         if groups.is_empty() {
             return Ok(HashMap::new());
         }
+        // A contended single-channel probe already missed above. Do not
+        // retry it, or mix partial inline answers with a worker snapshot.
+        if (2..=INLINE_HEAD_LIMIT).contains(&ids.len()) && groups.len() == 1 {
+            let (_, (path, pages, start, end, channels)) = groups.first_key_value().unwrap();
+            let _group_slot = pages.reserve()?;
+            if let HeadProbe::Ready(heads) = try_heads(path, channels, *start, *end)? {
+                return Ok(heads);
+            }
+        }
         let deadline = std::time::Instant::now() + Duration::from_millis(250);
         let job = tokio::task::spawn_blocking(move || -> Result<_> {
             let _permit = permit;
@@ -270,7 +279,7 @@ impl Window<'_> {
 // locks the second check also covers the actual channel. A remote group
 // can still contain the same sender's claim on a different channel. Check
 // every lagging group, never just the currently routed channel owner.
-use storage::journal::{check_read_prefix, pending_head, try_head, HeadProbe};
+use storage::journal::{check_read_prefix, pending_head, try_head, try_heads, HeadProbe, INLINE_HEAD_LIMIT};
 use storage::suffix::{check_writes, journal, MovingTip, MAX_WRITE_CHECK, WRITE_CHECK_BYTES};
 
 impl Window<'_> {

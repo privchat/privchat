@@ -37,16 +37,24 @@ impl super::entities::Reads<'_> {
             ids.first().is_none_or(|&id| id > 0) && ids.windows(2).all(|w| w[0] < w[1]),
             "invalid heads sequence"
         );
-        let mut heads = std::collections::HashMap::new();
+        // Reuse the first result map for single-channel and single-page
+        // requests. A failure on any later page still drops the whole result.
+        let mut heads: Option<std::collections::HashMap<i64, i64>> = None;
         for page in ids.chunks(PAGE) {
             #[cfg(feature = "directory-link")]
-            if let Some(remote) = &self.remote {
-                heads.extend(remote.visible_heads(viewer, page).await?);
-                continue;
+            let rows = if let Some(remote) = &self.remote {
+                remote.visible_heads(viewer, page).await?
+            } else {
+                visible(self.pool, page, viewer).await?
+            };
+            #[cfg(not(feature = "directory-link"))]
+            let rows = visible(self.pool, page, viewer).await?;
+            match &mut heads {
+                Some(previous) => previous.extend(rows),
+                None => heads = Some(rows),
             }
-            heads.extend(visible(self.pool, page, viewer).await?);
         }
-        Ok(heads)
+        Ok(heads.unwrap_or_default())
     }
 }
 

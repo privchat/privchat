@@ -60,12 +60,49 @@ fn pending_channel(
 
 /// A busy index is distinct from a channel with no pending work. Neither
 /// registry contention nor a WAL rebuild may block an async executor.
-pub enum HeadProbe {
+pub enum HeadProbe<T = Option<u64>> {
     Busy,
-    Ready(Option<u64>),
+    Ready(T),
 }
 
+pub const INLINE_HEAD_LIMIT: usize = 16;
+
 pub fn try_head(path: &Path, channel: u64, epoch: i64, from: u64, end: u64) -> Result<HeadProbe> {
+    try_index(path, from, end, |tx| pending_head(tx, channel, epoch, from, end))
+}
+
+pub fn try_heads(
+    path: &Path,
+    channels: &std::collections::BTreeMap<u64, i64>,
+    from: u64,
+    end: u64,
+) -> Result<HeadProbe<std::collections::HashMap<u64, u64>>> {
+    ensure!(channels.len() <= INLINE_HEAD_LIMIT, "oversize inline head probe");
+    // Do not allocate or rehash under the journal lock. Only publish
+    // the captured positions once the entire prefix has been validated.
+    let mut rows = [(0, 0); INLINE_HEAD_LIMIT];
+    let probe = try_index(path, from, end, |tx| {
+        let mut count = 0;
+        for (&channel, &epoch) in channels {
+            if let Some(pts) = pending_head(tx, channel, epoch, from, end)? {
+                rows[count] = (channel, pts);
+                count += 1;
+            }
+        }
+        Ok(count)
+    })?;
+    Ok(match probe {
+        HeadProbe::Busy => HeadProbe::Busy,
+        HeadProbe::Ready(n) => HeadProbe::Ready(rows[..n].iter().copied().collect()),
+    })
+}
+
+fn try_index<T>(
+    path: &Path,
+    from: u64,
+    end: u64,
+    read: impl FnOnce(&View) -> Result<T>,
+) -> Result<HeadProbe<T>> {
     let handle = {
         let Ok(open) = super::OPEN.try_lock() else {
             return Ok(HeadProbe::Busy);
@@ -78,9 +115,7 @@ pub fn try_head(path: &Path, channel: u64, epoch: i64, from: u64, end: u64) -> R
         return Ok(HeadProbe::Busy);
     };
     check_read_prefix(&tx, from, end)?;
-    Ok(HeadProbe::Ready(pending_head(
-        &tx, channel, epoch, from, end,
-    )?))
+    Ok(HeadProbe::Ready(read(&tx)?))
 }
 
 pub fn pending_range(

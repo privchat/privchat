@@ -585,31 +585,61 @@ pub(super) mod tests {
         let handle = disk::view(&path)?;
         // Prove the uncontended path can complete on the first poll. Other
         // parallel tests may briefly own the process-wide WAL registry.
-        let mut inline = false;
-        for _ in 0..16 {
-            let probe = window.read_pending_heads(&[7], &positions, &[1]);
-            tokio::pin!(probe);
-            match futures::poll!(&mut probe) {
-                std::task::Poll::Ready(result) => {
-                    assert_eq!(result?[&7], 100);
-                    inline = true;
+        for len in [1, 2, storage::journal::INLINE_HEAD_LIMIT] {
+            let ids: Vec<_> = (7..7 + len as u64).collect();
+            let mut inline = false;
+            for _ in 0..16 {
+                let probe = window.read_pending_heads(&ids, &positions, &[1]);
+                tokio::pin!(probe);
+                let result = match futures::poll!(&mut probe) {
+                    std::task::Poll::Ready(result) => {
+                        inline = true;
+                        result?
+                    }
+                    std::task::Poll::Pending => probe.await?,
+                };
+                assert_eq!(result, HashMap::from([(7, 100)]));
+                if inline {
                     break;
                 }
-                std::task::Poll::Pending => assert_eq!(probe.await?[&7], 100),
             }
+            assert!(inline, "head count {len}");
+            assert_eq!(cache.usage().0, 0);
+            assert_eq!(client.readers.available_permits(), 1);
         }
-        assert!(inline);
+        let oversized: Vec<_> = (7..=7 + storage::journal::INLINE_HEAD_LIMIT as u64).collect();
+        assert!(storage::journal::try_heads(
+            &path, &oversized.iter().map(|&id| (id, 0)).collect(), 1, 2,
+        ).is_err());
+        assert_eq!(
+            window.read_pending_heads(&oversized, &positions, &[1]).await?,
+            HashMap::from([(7, 100)])
+        );
+        // A later invalid channel must invalidate the whole snapshot.
+        {
+            let mut tx = handle.write().unwrap();
+            tx.timeline.entry(8).or_default().positions.insert(50, 2);
+        }
+        assert_eq!(
+            window.read_pending_heads(&[7, 8], &positions, &[1]).await?,
+            HashMap::from([(7, 100), (8, 50)])
+        );
+        handle.write().unwrap().timeline.get_mut(&8).unwrap().epoch = 1;
+        assert!(window.read_pending_heads(&[7, 8], &positions, &[1]).await.is_err());
+        handle.write().unwrap().timeline.remove(&8);
         // Index contention must move the wait to a blocking job. It cannot
         // manufacture an empty head or release the global reservation early.
-        let contended = window.read_pending_heads(&[7], &positions, &[1]);
-        tokio::pin!(contended);
-        {
-            let _writer = handle.write().unwrap();
-            assert!(futures::poll!(&mut contended).is_pending());
-            assert_eq!(client.readers.available_permits(), 0);
+        for ids in [&[7][..], &[7, 8][..]] {
+            let contended = window.read_pending_heads(ids, &positions, &[1]);
+            tokio::pin!(contended);
+            {
+                let _writer = handle.write().unwrap();
+                assert!(futures::poll!(&mut contended).is_pending());
+                assert_eq!(client.readers.available_permits(), 0);
+            }
+            assert_eq!(timeout(Duration::from_secs(1), contended).await??[&7], 100);
+            assert_eq!(client.readers.available_permits(), 1);
         }
-        assert_eq!(timeout(Duration::from_secs(1), contended).await??[&7], 100);
-        assert_eq!(client.readers.available_permits(), 1);
         {
             let tx = handle.read().unwrap();
             assert_eq!(pending_head(&tx, 7, 0, 1, 2)?, Some(100));
