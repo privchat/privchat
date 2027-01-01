@@ -20,6 +20,8 @@ use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
 mod link;
+#[cfg(feature = "projection-link")]
+mod msg_application;
 use privchat_internal::gate_sessions;
 pub use gate_sessions::GateDelivery;
 

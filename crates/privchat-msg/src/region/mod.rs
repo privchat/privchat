@@ -8,9 +8,7 @@ use privchat_msg as kernel;
 mod runtime;
 #[cfg(test)]
 #[path = "../voter.rs"]
-mod voter;
-#[cfg(not(test))]
-use privchat_msg::voter;
+pub(super) mod voter;
 #[cfg(test)]
 use runtime::{coordinator, drive_groups};
 #[cfg(test)]
@@ -54,7 +52,6 @@ use privchat_msg::config::channel_partition;
 use privchat_msg::config::Peer;
 #[cfg(test)]
 use privchat_msg::archive::CHECKPOINT;
-use privchat_msg::ingress;
 #[cfg(test)]
 use privchat_msg::pressure;
 #[cfg(test)]
@@ -71,11 +68,7 @@ use anyhow::{bail, ensure};
 use bytes::Bytes;
 #[cfg(test)]
 use disk::Disk;
-use privchat::{
-    config::ServerConfig,
-    regional,
-    ChatServer,
-};
+use privchat::regional;
 #[cfg(test)]
 use privchat_internal::authority::{self, Authority};
 #[cfg(test)]
@@ -144,71 +137,6 @@ impl Client {
     #[cfg(test)]
     async fn wait_projection(&self, indexes: Vec<u64>) -> Result<()> {
         self.reads().wait_projection(indexes).await
-    }
-}
-
-// Drop all serving sockets, pooled connections and background jobs on a lost
-// term. A fresh process reopens the same durable journal as a follower.
-fn retire() -> ! {
-    eprintln!("retiring regional writer");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let error = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(std::env::args_os().skip(1))
-            .env_remove("PRIVCHAT_RAFT_BOOTSTRAP")
-            .exec();
-        eprintln!("cannot restart voter: {error}");
-    }
-    std::process::exit(75)
-}
-
-pub async fn run(
-    deployment: privchat_msg::deployment::Regional,
-    cfg: ServerConfig,
-    bind: String,
-    keys: HashMap<String, String>,
-    registration: Option<privchat_internal::directory_agent::View>,
-) -> Result<()> {
-    let privchat_msg::deployment::Regional { config: c, routed, projection: projection_peer } = deployment;
-    let tls = ingress::Tls {
-        certificate: cfg.tls_cert_path.as_deref().context("missing TLS certificate")?,
-        key: cfg.tls_key_path.as_deref().context("missing TLS key")?,
-    };
-    let options = voter::Options {
-        tls, keys: &keys, routed_registration: registration.as_ref().filter(|_| routed), hooks: HOOKS,
-        application_metrics: publish_application_metrics, retire,
-    };
-    voter::run(c, &bind, options, |leadership| {
-        regional::install(leadership.client.clone())?;
-        let listener = privchat_msg::gate::Listener::regional(leadership.client.clone());
-        let (cfg, bind, keys) = (cfg.clone(), bind.clone(), keys.clone());
-        let registration = registration.clone();
-        Ok(async move {
-            let app = ChatServer::new_coordinator(cfg).await?
-                .with_msg_listener(listener)
-                .with_msg_directory(registration);
-            eprintln!("coordinator startup runtime_ready");
-            let ingress = &app;
-            let service = leadership.bind(|endpoints, term, ingress_keys| async move {
-                ingress.run_msg_with_routes(bind, keys, endpoints, term, ingress_keys).await?;
-                Ok(())
-            });
-            match projection_peer {
-                Some(remote) => service.remote(remote, app.projection_writer()?).await,
-                None => service.local(app.projection_source()).await,
-            }
-        })
-    }).await
-}
-
-fn publish_application_metrics(body: &mut String, labels: &str) {
-    use std::fmt::Write as _;
-    regional::order_wait::publish(|stage, key, value| {
-        writeln!(body, "privchat_raft_order_wait_{stage}_{key}{{{labels}}} {value}").unwrap();
-    });
-    for (key, value) in privchat_msg::gate::route_wait_metrics() {
-        writeln!(body, "privchat_raft_route_wait_{key}{{{labels}}} {value}").unwrap();
     }
 }
 

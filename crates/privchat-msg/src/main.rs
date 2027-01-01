@@ -1,9 +1,16 @@
+#[cfg(test)]
 mod region;
-use anyhow::Result;
 #[cfg(test)]
 use anyhow::ensure;
-use privchat::{cli::Cli, config::ServerConfig, logging, ChatServer};
-use privchat_msg::deployment::{Deployment, Mode, Startup};
+use anyhow::Result;
+use privchat::{cli::Cli, config::ServerConfig, logging};
+use privchat_msg::deployment::Deployment;
+#[cfg(test)]
+use privchat_msg::deployment::{Mode, Startup};
+#[cfg(not(test))]
+use privchat_msg::voter;
+#[cfg(test)]
+use region::voter;
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -35,33 +42,7 @@ async fn main() -> Result<()> {
         .then(privchat_internal::timing::start);
     let cfg = ServerConfig::load(&cli)?;
     Deployment::load(file.as_deref())?
-        .run(
-            |Startup {
-                 bind,
-                 gates,
-                 directory,
-                 mode,
-             }| async move {
-                match mode {
-                    Mode::Regional(regional) => {
-                        region::run(regional, cfg, bind, gates, directory).await
-                    }
-                    Mode::Standalone(single) => ChatServer::new(cfg)
-                        .await?
-                        .with_msg_listener(privchat_msg::gate::Listener::default())
-                        .with_standalone_login(single.history, single.login_writer)
-                        .await?
-                        .with_standalone_message_writer(single.message_writer)?
-                        .with_standalone_channels(single.channels)
-                        .await?
-                        .with_standalone_admin_reads(single.admin)?
-                        .with_msg_directory(directory)
-                        .run_msg(bind, gates)
-                        .await
-                        .map_err(Into::into),
-                }
-            },
-        )
+        .run(|startup| voter::application::launch(startup, cfg))
         .await
 }
 
@@ -82,18 +63,20 @@ async fn partition_fixture_node() -> Result<()> {
             .starts_with("postgres://fixture@127.0.0.1:"),
         "expected local fixture database"
     );
-    region::run(
-        privchat_msg::deployment::Regional {
-            config: toml::from_str(&std::fs::read_to_string(std::env::var(
-                "PRIVCHAT_RAFT_CONFIG",
-            )?)?)?,
-            projection: None,
-            routed: false,
+    voter::application::launch(
+        Startup {
+            mode: Mode::Regional(privchat_msg::deployment::Regional {
+                config: toml::from_str(&std::fs::read_to_string(std::env::var(
+                    "PRIVCHAT_RAFT_CONFIG",
+                )?)?)?,
+                projection: None,
+                routed: false,
+            }),
+            bind: std::env::var("PRIVCHAT_MSG_BIND")?,
+            gates: serde_json::from_str(&std::env::var("PRIVCHAT_GATE_KEYS")?)?,
+            directory: None,
         },
         config,
-        std::env::var("PRIVCHAT_MSG_BIND")?,
-        serde_json::from_str(&std::env::var("PRIVCHAT_GATE_KEYS")?)?,
-        None,
     )
     .await
 }

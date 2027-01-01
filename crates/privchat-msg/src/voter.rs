@@ -32,6 +32,9 @@ pub struct Leadership {
     retire: fn() -> !,
 }
 
+#[path = "voter/application.rs"]
+pub mod application;
+
 #[path = "voter/service.rs"]
 pub mod service;
 

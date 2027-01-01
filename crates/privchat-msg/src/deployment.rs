@@ -15,14 +15,7 @@ pub struct Regional {
     pub projection: Option<Remote>,
 }
 
-#[derive(Default)]
-pub struct Standalone {
-    pub history: Option<View>,
-    pub login_writer: Option<(String, String)>,
-    pub message_writer: Option<View>,
-    pub channels: Option<(View, String, String)>,
-    pub admin: Option<View>,
-}
+pub use privchat_internal::msg_application::Standalone;
 
 pub enum Mode {
     Standalone(Standalone),

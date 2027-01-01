@@ -5454,3 +5454,39 @@ the lost ACK and SIGKILL in 10.801 s with embedded projection and 15.357 s
 with routed remote projection, Logic replacement and PostgreSQL promotion.
 Both recovered the original ID with a single commit. All voters agreed at
 [31, 15] and [54, 17] respectively. These are recovery checks on one host.
+
+### Single-region application launch
+
+The Msg library now selects standalone or voter startup from the validated
+deployment. For a serving coordinator it installs the elected authority
+before constructing a business application, binds the same authority to
+the Gate listener, and selects the projection source. Only a recovered
+coordinator opens the application entrance. Retirement still re-execs
+without the bootstrap flag. The binary region module is test-only.
+The production binary continues to use the root CLI, logging, ServerConfig
+and its business application adapter.
+
+With default features disabled, the Msg kernel passed 126 tests. The split
+CLI passed one and the Msg binary passed 113 plus three isolated PostgreSQL
+tests. The script suites passed 99 tests. The test-only voter launched
+through the same source as production. Stopping a projector moved both
+groups to term 2. The test checked the original commits and new writes,
+then found the three voters aligned through [61, 28].
+
+The replacement test dropped the first snapshot to learner 4 in both
+groups, verified both sender timeouts and subsequent checkpoint installs,
+then completed joint consensus with voters [2, 3, 4]. Two Gates registered
+on the replacement leader. After a full restart, the voters agreed at
+[73, 42]. The stale PostgreSQL fixture was rejected without a partial
+cursor change.
+
+Both two-group SIGKILL fixtures recovered the original message ID with
+one commit. Direct ingress reconciled in 9.837 s with voters at [31, 15].
+The pooled routed run replaced Logic and promoted PostgreSQL, reconciled
+in 13.232 s and reached [54, 17]. These local recovery checks used dev
+binaries and release SDK helpers.
+
+The standalone Msg discovery run passed with two Gates, remote Logic and
+two File owners. It checked signed HTTPS range downloads on three objects,
+resumed the original upload session after killing its owner and reconciled
+13 messages. A stalled stats request did not block an authorized send.

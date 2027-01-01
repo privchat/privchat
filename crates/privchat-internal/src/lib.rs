@@ -15,6 +15,8 @@ pub mod ingress;
 pub mod ingress_peer;
 #[cfg(all(feature = "link", feature = "msg-ingress", feature = "directory-link"))]
 pub mod gate_sessions;
+#[cfg(all(feature = "link", feature = "msg-ingress", feature = "directory-link"))]
+pub mod msg_application;
 
 use anyhow::{ensure, Result};
 use bytes::{BufMut, Bytes, BytesMut};
