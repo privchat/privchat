@@ -35,6 +35,8 @@ pub enum Query<'a> {
     Position(i64, i64),
     Notices(&'a [u8]),
     Delivery(DeliveryCheck),
+    RecordDelivery(DeliveryCheck, Option<u64>),
+    StandaloneNotices(&'a [u8]),
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
@@ -136,16 +138,22 @@ impl<'a> Query<'a> {
                 b.put_i64(channel);
                 b.put_i64(version);
             }
-            Self::Notices(data) => {
-                b.put_u8(19);
+            Self::Notices(data) | Self::StandaloneNotices(data) => {
+                b.put_u8(if matches!(self, Self::Notices(_)) { 19 } else { 85 });
                 b.extend_from_slice(data);
             }
-            Self::Delivery(q) => {
-                b.put_u8(if q.expected.is_some() { 18 } else { 17 });
+            Self::Delivery(q) | Self::RecordDelivery(q, _) => {
+                let write = matches!(self, Self::RecordDelivery(..));
+                ensure!(!write || q.expected.is_none(), "write cannot confirm a Raft winner");
+                b.put_u8(if write { 84 } else if q.expected.is_some() { 18 } else { 17 });
                 b.put_i64(q.message);
                 b.put_i64(q.peer);
                 b.put_u64(q.session);
                 b.put_i64(q.at);
+                if let Self::RecordDelivery(_, channel) = self {
+                    ensure!(channel.is_none_or(|n| n > 0 && n <= i64::MAX as u64), "invalid delivery channel");
+                    b.put_u64(channel.unwrap_or_default());
+                }
                 if let Some((channel, sender)) = q.expected {
                     b.put_i64(channel);
                     b.put_i64(sender);
@@ -608,12 +616,12 @@ impl<'a> Query<'a> {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
             return Ok((token, Self::Relationship(r.0, kind == 39)));
         }
-        if kind == 19 {
+        if matches!(kind, 19 | 85) {
             ensure!(
                 (4..=300).contains(&r.0.len()),
                 "invalid notification request"
             );
-            return Ok((token, Self::Notices(r.0)));
+            return Ok((token, if kind == 19 { Self::Notices(r.0) } else { Self::StandaloneNotices(r.0) }));
         }
         if kind == 10 {
             ensure!(
@@ -758,7 +766,7 @@ impl<'a> Query<'a> {
                     }
                 }
                 20 if b >= 0 && r.0.is_empty() => Self::Position(a, b),
-                17 | 18 => {
+                17 | 18 | 84 => {
                     let session = r.number()? as u64;
                     let at = r.number()?;
                     let expected = if kind == 18 {
@@ -774,8 +782,14 @@ impl<'a> Query<'a> {
                         expected,
                     };
                     q.check()?;
-                    ensure!(r.0.is_empty(), "trailing delivery bytes");
-                    Self::Delivery(q)
+                    if kind == 84 {
+                        let channel = u64::try_from(r.number()?)?;
+                        ensure!(r.0.is_empty(), "trailing standalone delivery bytes");
+                        Self::RecordDelivery(q, (channel != 0).then_some(channel))
+                    } else {
+                        ensure!(r.0.is_empty(), "trailing delivery bytes");
+                        Self::Delivery(q)
+                    }
                 }
                 15 | 16 => {
                     let task = match kind {
@@ -1115,6 +1129,14 @@ impl Remote<'_> {
             .moderation_call(Query::Position(channel, version), self.trace)
             .await?;
         decode_position(&reply, channel, version)
+    }
+
+    pub async fn standalone_notices(&self, data: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::StandaloneNotices(data), self.trace).await
+    }
+
+    pub async fn record_delivery(&self, q: DeliveryCheck, channel: Option<u64>) -> Result<Bytes> {
+        self.view.moderation_call(Query::RecordDelivery(q, channel), self.trace).await
     }
 
     pub async fn notices(&self, data: &[u8]) -> Result<Bytes> {
@@ -1644,6 +1666,21 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         at: 90,
         expected: None,
     };
+    for channel in [None, Some(5)] {
+        let mut frame = Query::RecordDelivery(delivery, channel).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&frame)?.1, Query::RecordDelivery(q, ch) if q == delivery && ch == channel));
+        assert!(Query::decode(&frame[..frame.len()-1]).is_err());
+        frame.push(0);
+        assert!(Query::decode(&frame).is_err());
+    }
+    for bad in [0, u64::MAX] {
+        assert!(Query::RecordDelivery(delivery, Some(bad)).encode(t).is_err());
+    }
+    let winner = DeliveryCheck { expected: Some((3, 1)), ..delivery };
+    assert!(Query::RecordDelivery(winner, None).encode(t).is_err());
+    let frame = Query::StandaloneNotices(&[0; 4]).encode(t)?;
+    assert!(matches!(Query::decode(&frame)?.1, Query::StandaloneNotices(_)));
+    assert!(Query::StandaloneNotices(&[0; 301]).encode(t).is_err());
     for expected in [None, Some((4, 1))] {
         let req = DeliveryCheck {
             expected,

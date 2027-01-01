@@ -39,7 +39,33 @@ fn codec() -> impl Options {
 pub async fn remote(link: &Remote<'_>, request: Request) -> Result<Batch> {
     let reply = link.notices(&codec().serialize(&request)?).await?;
     ensure!(reply.first() == Some(&1), "notification queue unavailable");
-    let batch: Batch = codec().deserialize(&reply[1..])?;
+    decode_batch(&reply[1..], request)
+}
+
+pub async fn remote_standalone(link: &Remote<'_>, request: Request) -> Result<Batch> {
+    let reply = link
+        .standalone_notices(&codec().serialize(&request)?)
+        .await?;
+    ensure!(
+        reply.starts_with(&[1, 85]),
+        "standalone notification queue unavailable"
+    );
+    decode_batch(&reply[2..], request)
+}
+
+pub(crate) async fn serve_standalone(
+    conn: &mut sqlx::PgConnection,
+    owner: Uuid,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let batch = execute_in(conn, owner, codec().deserialize(data)?).await?;
+    let mut reply = vec![1, 85];
+    codec().serialize_into(&mut reply, &batch)?;
+    Ok(reply)
+}
+
+fn decode_batch(data: &[u8], request: Request) -> Result<Batch> {
+    let batch: Batch = codec().deserialize(data)?;
     ensure!(
         !batch.id.is_nil() && batch.rows.len() <= 32,
         "invalid notification batch"
@@ -61,6 +87,10 @@ pub(crate) async fn serve(pool: &PgPool, owner: Uuid, data: &[u8]) -> Result<Vec
 }
 
 pub async fn execute(pool: &PgPool, owner: Uuid, request: Request) -> Result<Batch> {
+    execute_in(&mut *pool.acquire().await?, owner, request).await
+}
+
+async fn execute_in(pool: &mut sqlx::PgConnection, owner: Uuid, request: Request) -> Result<Batch> {
     match request {
         Request::Claim => {
             let id = Uuid::new_v4();

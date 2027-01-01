@@ -1062,7 +1062,7 @@ impl LookupPools {
             // A complete signaling journal can exceed 4 MiB. Its frame and
             // timeout must not block or evict the authorization connection.
             Query::CallPeer(..) => &self.peer,
-            Query::Delivery(_) | Query::Notices(_) => &self.delivery,
+            Query::Delivery(_) | Query::RecordDelivery(..) | Query::Notices(_) | Query::StandaloneNotices(_) => &self.delivery,
             Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) => &self.stats,
             Query::Position(..) => &self.position,
             Query::Heads(..) => &self.heads,
@@ -1133,8 +1133,8 @@ impl View {
         // separate slot for completing a leased notification batch. Neither
         // path may bridge re-registration or reset its deadline while waiting.
         let delivery = match &query {
-            Query::Delivery(_) => Some(link.delivery.enter(false, deadline).await?),
-            Query::Notices(_) => Some(link.delivery.enter(true, deadline).await?),
+            Query::Delivery(_) | Query::RecordDelivery(..) => Some(link.delivery.enter(false, deadline).await?),
+            Query::Notices(_) | Query::StandaloneNotices(_) => Some(link.delivery.enter(true, deadline).await?),
             _ => None,
         };
         // Delivery, notices and statistics have separate Logic admission budgets.

@@ -250,6 +250,10 @@ impl ModerationService {
              AND has_table_privilege('privchat_commit_log','INSERT')
              AND has_table_privilege('privchat_client_msg_registry','INSERT')
              AND has_table_privilege('privchat_message_dispatch_outbox','INSERT')
+             AND has_table_privilege('privchat_message_delivery_receipts','SELECT')
+             AND has_table_privilege('privchat_message_delivery_receipts','INSERT')
+             AND (SELECT bool_and(has_column_privilege('privchat_message_delivery_receipts',col,'UPDATE'))
+                  FROM unnest(ARRAY['notify_batch','notify_owner','notify_due','notify_attempts','notify_sent']) AS col)
              AND has_table_privilege('privchat_message_dispatch_recipient','INSERT')
              AND has_table_privilege('privchat_channel_pts','UPDATE')
              AND has_column_privilege('privchat_groups','member_count','UPDATE')
@@ -534,8 +538,8 @@ impl ModerationService {
                 Query::MessageStats => "message_stats",
                 Query::CallPeer(..) => "call_peer",
                 Query::Position(..) => "position",
-                Query::Delivery(_) => "delivery",
-                Query::Notices(_) => "notice",
+                Query::Delivery(_) | Query::RecordDelivery(..) => "delivery",
+                Query::Notices(_) | Query::StandaloneNotices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
                 Query::SystemSender(_) => "system_sender",
@@ -650,6 +654,16 @@ impl ModerationService {
                 crate::membership::join_notice::subject_reply(
                     login_writer::commit_command(pool, d, who, token, login_writer::Command::GroupJoin(ids)).await
                 )?
+            }
+            Query::RecordDelivery(q, channel) => {
+                let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::RecordDelivery(q, channel)).await?
+            }
+            Query::StandaloneNotices(data) => {
+                let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::StandaloneNotices(data)).await?
             }
             Query::MessageCommit(data) => {
                 let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;

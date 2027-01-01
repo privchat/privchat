@@ -11,6 +11,15 @@ pub async fn standalone(
     q: DeliveryCheck,
     channel: Option<u64>,
 ) -> Result<Option<Receipt>> {
+    insert(&mut *pool.acquire().await?, q, channel).await
+}
+
+async fn insert(
+    pool: &mut sqlx::PgConnection,
+    q: DeliveryCheck,
+    channel: Option<u64>,
+) -> Result<Option<Receipt>> {
+    ensure!(channel != Some(0), "invalid channel");
     q.check()?;
     ensure!(q.expected.is_none(), "unexpected delivery confirmation");
     let inserted=sqlx::query_as::<_,(i64,i64)>(r#"
@@ -116,4 +125,42 @@ fn moderation_delivery_binds_reply_to_session_timestamp_and_participants() -> Re
     codec().serialize_into(&mut wrong, &(q, Some((3_i64, 5_i64))))?;
     assert!(decode(&wrong, q).is_err());
     Ok(())
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn serve_standalone(
+    conn: &mut sqlx::PgConnection,
+    q: DeliveryCheck,
+    channel: Option<u64>,
+) -> Result<Vec<u8>> {
+    let row = insert(conn, q, channel)
+        .await?
+        .map(|r| (r.channel_id as i64, r.sender_id as i64));
+    let mut data = vec![1, 84];
+    codec().serialize_into(&mut data, &(q, channel, row))?;
+    Ok(data)
+}
+
+#[cfg(feature = "directory-link")]
+pub async fn remote_standalone(
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    q: DeliveryCheck,
+    channel: Option<u64>,
+) -> Result<Option<Receipt>> {
+    let data = link.record_delivery(q, channel).await?;
+    ensure!(
+        data.starts_with(&[1, 84]) && data.len() <= 98,
+        "delivery write unavailable"
+    );
+    let (echo, target, row): (DeliveryCheck, Option<u64>, Option<(i64, i64)>) =
+        codec().deserialize(&data[2..])?;
+    ensure!(echo == q && target == channel, "delivery write mismatch");
+    row.map(|(ch, sender)| {
+        ensure!(
+            channel.is_none_or(|v| v == ch as u64),
+            "wrong delivery channel"
+        );
+        q.receipt(ch, sender)
+    })
+    .transpose()
 }

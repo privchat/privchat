@@ -151,8 +151,16 @@ impl PgMessageRepository {
             return crate::regional::delivery::record(self, channel, request)
                 .await.map_err(crate::regional::failure);
         }
-        privchat_logic::delivery::standalone(self.pool(), request, channel)
-            .await.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
+        let result = if let Some(view) = self.commit_view.get() {
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            privchat_logic::delivery::remote_standalone(&link, request, channel).await
+        } else {
+            privchat_logic::delivery::standalone(self.pool(), request, channel).await
+        };
+        result.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
     }
 
     pub async fn find_message_by_dedup_key(&self, key: &str) -> Result<Option<Message>, DatabaseError> {

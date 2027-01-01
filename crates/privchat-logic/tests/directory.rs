@@ -488,6 +488,10 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let remote = privchat_internal::directory_link::moderation::Remote {
             view: &lease, trace: Uuid::new_v4(),
         };
+        use privchat_logic::notices::{remote_standalone, Request};
+        assert!(remote_standalone(&remote, Request::Claim).await.is_err());
+        let guard = privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
+        privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", lease.boot_id()).await?;
         Box::pin(check_standalone_receipts(&pool, &remote)).await?;
         msg.shutdown().await;
         gate.shutdown().await;
@@ -2747,6 +2751,7 @@ async fn check_standalone_receipts(
     sqlx::query("UPDATE privchat_messages SET local_message_id=1 WHERE message_id=$1")
         .bind(id).execute(pool).await?;
     assert!(legacy().await.is_err());
+    Box::pin(check_delivery_queue(pool, remote, sender)).await?;
     check_session_fences(pool, remote, device, sender, id).await
 }
 
@@ -3023,5 +3028,45 @@ async fn check_group_writes(pool: &sqlx::PgPool, remote: Option<privchat_interna
     assert_eq!(after.description.as_deref(), Some("intro"));
     sqlx::query("UPDATE privchat_groups SET description=DEFAULT,settings=DEFAULT,max_members=DEFAULT,join_policy=DEFAULT,all_muted=DEFAULT WHERE group_id=$1")
         .bind(group as i64).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_delivery_queue(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    sender: i64,
+) -> Result<()> {
+    use privchat_internal::timeline::DeliveryCheck;
+    use privchat_logic::{delivery::remote_standalone as record, notices::{remote_standalone as queue, Request::*}};
+    let peer = sender + 1;
+    let message = sender + 2;
+    sqlx::query("INSERT INTO privchat_users(user_id,username,display_name,qr_key) VALUES ($1,$2,$2,$3)")
+        .bind(peer).bind(format!("test{peer}")).bind(&Uuid::new_v4().simple().to_string()[..16])
+        .execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id)
+        VALUES ($1,0,$2,$3)").bind(message).bind(sender).bind(peer).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content,local_message_id)
+        VALUES ($1,$1,$2,9,1,'direct',2)").bind(message).bind(sender).execute(pool).await?;
+    let at = sqlx::query_scalar("SELECT (extract(epoch from now())*1000)::bigint").fetch_one(pool).await?;
+    let q = DeliveryCheck { message, peer, session: 42, at, expected: None };
+    let channel = Some(message as u64);
+    assert!(record(remote, q, Some(sender as u64)).await?.is_none());
+    assert!(record(remote, DeliveryCheck { peer: sender, ..q }, None).await?.is_none());
+    assert_eq!(record(remote, q, channel).await?.unwrap().sender_id, sender as u64);
+    assert!(record(remote, q, None).await?.is_none());
+    let first = queue(remote, Claim).await?;
+    assert!(first.rows.iter().any(|r| r.server_message_id == message && r.notify_pts == 9));
+    assert!(queue(remote, Finish(Uuid::new_v4(), vec![message])).await.is_err());
+    sqlx::query("UPDATE privchat_message_delivery_receipts SET notify_due=0 WHERE server_message_id=$1")
+        .bind(message).execute(pool).await?;
+    let next = queue(remote, Claim).await?;
+    assert!(next.rows.iter().any(|r| r.server_message_id == message));
+    assert_ne!(first.id, next.id);
+    assert!(queue(remote, Finish(first.id, vec![message])).await.is_err());
+    queue(remote, Finish(next.id, vec![message])).await?;
+    assert!(sqlx::query_scalar::<_, bool>("SELECT notify_sent IS NOT NULL AND notify_owner IS NULL
+        AND notify_due IS NULL AND notify_attempts=2 FROM privchat_message_delivery_receipts WHERE server_message_id=$1")
+        .bind(message).fetch_one(pool).await?);
     Ok(())
 }

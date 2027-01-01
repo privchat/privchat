@@ -35,6 +35,8 @@ pub(super) enum Command<'a> {
     Presence(crate::presence::link::Request, bool),
     ExpireClientKeys(bool),
     Sweep(bool, Option<i64>),
+    RecordDelivery(privchat_internal::timeline::DeliveryCheck, Option<u64>),
+    StandaloneNotices(&'a [u8]),
     MessageCommit(&'a [u8]),
     GroupJoin([i64; 3]),
     CallEffect(&'a [u8], bool, &'a crate::call_store::config::CallConfig),
@@ -151,6 +153,8 @@ pub(super) async fn commit_command(
             };
             reply
         }
+        Command::RecordDelivery(q, channel) => crate::delivery::serve_standalone(&mut tx, q, channel).await?,
+        Command::StandaloneNotices(data) => crate::notices::serve_standalone(&mut tx, token.lease, data).await?,
         Command::MessageCommit(data) => {
             let limits = message_locks.ok_or_else(|| anyhow::anyhow!("missing lock limits"))?;
             limits.switch(&mut tx, true).await?;

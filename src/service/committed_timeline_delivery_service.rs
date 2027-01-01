@@ -684,7 +684,13 @@ impl CommittedTimelineDeliveryService {
     }
 
     async fn notice_batch(&self) -> anyhow::Result<usize> {
-        let link = self.message_repository.receipt_view.get().map(|view| {
+        let regional = crate::regional::enabled();
+        let view = if regional {
+            self.message_repository.receipt_view.get()
+        } else {
+            self.message_repository.commit_view.get()
+        };
+        let link = view.map(|view| {
             privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: uuid::Uuid::new_v4(),
@@ -692,7 +698,8 @@ impl CommittedTimelineDeliveryService {
         });
         let queue = async |request| -> anyhow::Result<Batch> {
             match &link {
-                Some(remote) => notices::remote(remote, request).await,
+                Some(remote) if regional => notices::remote(remote, request).await,
+                Some(remote) => notices::remote_standalone(remote, request).await,
                 None => notices::execute(&self.store.pool, uuid::Uuid::nil(), request).await,
             }
         };
