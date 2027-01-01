@@ -203,17 +203,47 @@ fn classify_transport_error(error: &msgtrans::TransportError) -> DeliveryFailure
     }
 }
 
+// Only the immutable application payload is shared. Each session still
+// gets its own transport metadata, request ID, deadline and ACK tracker.
+pub(crate) struct FanoutPush {
+    message: privchat_protocol::PushMessageRequest,
+    encoded: std::sync::OnceLock<Result<bytes::Bytes, String>>,
+}
+
+impl FanoutPush {
+    pub(crate) fn new(message: privchat_protocol::PushMessageRequest) -> Self {
+        Self { message, encoded: Default::default() }
+    }
+
+    pub(crate) fn message(&self) -> &privchat_protocol::PushMessageRequest {
+        &self.message
+    }
+
+    fn payload(&self) -> Result<bytes::Bytes> {
+        self.encoded
+            .get_or_init(|| encode_push(&self.message))
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+}
+
+fn encode_push(message: &privchat_protocol::PushMessageRequest) -> Result<bytes::Bytes, String> {
+    privchat_protocol::encode_message(message)
+        .map(bytes::Bytes::from)
+        .map_err(|e| format!("encode PushMessageRequest failed: {e}"))
+}
+
 async fn deliver_sessions_concurrently<F, Fut>(
     sessions: Vec<SessionId>,
     route_timeout: Duration,
-    payload: Vec<u8>,
+    payload: impl Into<bytes::Bytes>,
     send: F,
 ) -> Vec<(SessionId, SessionAttemptOutcome)>
 where
     F: Fn(SessionId, bytes::Bytes) -> Fut,
     Fut: Future<Output = std::result::Result<bool, SessionSendFailure>>,
 {
-    let payload = bytes::Bytes::from(payload);
+    let payload = payload.into();
     let attempt = |session_id, payload| {
         let send = &send;
         async move {
@@ -1063,6 +1093,19 @@ impl ConnectionManager {
         user_id: u64,
         message: &privchat_protocol::protocol::PushMessageRequest,
     ) -> Result<DeliveryReport> {
+        self.deliver_to_user(user_id, message, || encode_push(message).map_err(anyhow::Error::msg)).await
+    }
+
+    pub(crate) async fn send_fanout_to_user(&self, user_id: u64, push: &FanoutPush) -> Result<DeliveryReport> {
+        self.deliver_to_user(user_id, push.message(), || push.payload()).await
+    }
+
+    async fn deliver_to_user(
+        &self,
+        user_id: u64,
+        message: &privchat_protocol::PushMessageRequest,
+        payload: impl FnOnce() -> Result<bytes::Bytes> + Send,
+    ) -> Result<DeliveryReport> {
         crate::infra::metrics::increment_delivery_attempt(1);
 
         // Step 1 + 2：A 快照 + B 二次过滤
@@ -1195,8 +1238,8 @@ impl ConnectionManager {
             return Ok(report);
         };
 
-        let payload = privchat_protocol::encode_message(message)
-            .map_err(|e| anyhow::anyhow!("encode PushMessageRequest failed: {}", e))?;
+        // An offline or fully filtered batch never needs a wire encoding.
+        let payload = payload()?;
         let receipt_required = message.setting.need_receipt;
         let attempts = deliver_sessions_concurrently(
             local_sessions,
@@ -1545,6 +1588,26 @@ mod tests {
 
     fn push_fixture() -> PushMessageRequest {
         PushMessageRequest::new()
+    }
+
+    #[tokio::test]
+    async fn fanout_encodes_only_for_online_delivery_and_reuses_one_buffer() {
+        let manager = ConnectionManager::new();
+        let mut message = push_fixture();
+        message.payload = vec![7; 65536];
+        let expected = privchat_protocol::encode_message(&message).unwrap();
+        let push = FanoutPush::new(message);
+        assert_eq!(manager.send_fanout_to_user(99, &push).await.unwrap().attempted, 0);
+        assert!(push.encoded.get().is_none());
+
+        let packets = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| push.payload().unwrap())).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(packets[0].as_ref(), expected.as_slice());
+        assert!(packets.iter().all(|p| p.as_ptr() == packets[0].as_ptr()));
+        let other = FanoutPush::new(push_fixture());
+        assert_ne!(other.payload().unwrap(), packets[0]);
     }
 
     // ---- 基础路径 ----

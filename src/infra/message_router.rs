@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::warn;
 
-use crate::infra::connection_manager::DeliveryReport;
+use crate::infra::connection_manager::{DeliveryReport, FanoutPush};
 use privchat_protocol::protocol::PushMessageRequest;
 
 fn parse_session_id(raw: &str) -> Result<msgtrans::SessionId> {
@@ -208,22 +208,22 @@ impl MessageRouter {
         user_id: &UserId,
         message: PushMessageRequest,
     ) -> Result<RouteResult> {
-        self.route_borrowed_to_user(user_id, &message).await
+        self.route_fanout_to_user(user_id, &FanoutPush::new(message)).await
     }
 
-    pub(crate) async fn route_borrowed_to_user(
+    pub(crate) async fn route_fanout_to_user(
         &self,
         user_id: &UserId,
-        message: &PushMessageRequest,
+        push: &FanoutPush,
     ) -> Result<RouteResult> {
         let start_time = SystemTime::now();
         let mut delivery_report = self
             .connection_manager
-            .send_push_to_user(*user_id, message)
+            .send_fanout_to_user(*user_id, push)
             .await?;
         let mut remote_failed_count = 0;
         if let Some(bus) = self.cross_node_bus.read().await.clone() {
-            for remote in bus.dispatch_remote_owners(*user_id, message).await? {
+            for remote in bus.dispatch_remote_owners(*user_id, push.message()).await? {
                 delivery_report.attempted += remote.attempted;
                 delivery_report.successful_sessions.extend(
                     remote
@@ -320,15 +320,10 @@ impl MessageRouter {
     ) -> Result<HashMap<UserId, RouteResult>> {
         let mut results = HashMap::new();
 
-        // 并发路由到所有用户
+        let push = FanoutPush::new(message);
         let futures = user_ids.iter().map(|user_id| {
-            let router = self;
-            let message = message.clone();
-            let user_id = user_id.clone();
-            async move {
-                let result = router.route_message_to_user(&user_id, message).await;
-                (user_id, result)
-            }
+            let push = &push;
+            async move { (*user_id, self.route_fanout_to_user(user_id, push).await) }
         });
 
         let route_results = futures::future::join_all(futures).await;

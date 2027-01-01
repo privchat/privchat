@@ -7,6 +7,7 @@
 //! `CommittedTimelineDeliveryService` owns mapping and online/offline handoff.
 
 use crate::error::{Result, ServerError};
+use crate::infra::connection_manager::FanoutPush;
 use crate::infra::MessageRouter;
 use crate::repository::PgMessageRepository;
 use crate::service::OfflineQueueService;
@@ -121,11 +122,11 @@ enum DispatchResolution {
     Completion(DispatchCompletion),
     OfflineCandidate {
         claim: Lease,
-        push: Arc<PushMessageRequest>,
+        push: Arc<FanoutPush>,
     },
 }
 
-type OfflineDispatchBatches = BTreeMap<i64, (Arc<PushMessageRequest>, Vec<Lease>)>;
+type OfflineDispatchBatches = BTreeMap<i64, (Arc<FanoutPush>, Vec<Lease>)>;
 
 fn partition_dispatch_resolutions(
     resolutions: Vec<DispatchResolution>,
@@ -527,7 +528,7 @@ impl CommittedTimelineDeliveryService {
         };
         match self
             .message_router
-            .route_borrowed_to_user(&(claim.user_id as u64), &push)
+            .route_fanout_to_user(&(claim.user_id as u64), &push)
             .await
         {
             Ok(route) if route.success_count > 0 => {
@@ -591,7 +592,7 @@ impl CommittedTimelineDeliveryService {
 
     async fn resolve_offline_batch(
         &self,
-        push: Arc<PushMessageRequest>,
+        push: Arc<FanoutPush>,
         claims: Vec<Lease>,
     ) -> Vec<DispatchCompletion> {
         let _permit = match self.global_fanout.acquire().await {
@@ -610,7 +611,7 @@ impl CommittedTimelineDeliveryService {
             }
         };
         let user_ids: Vec<u64> = claims.iter().map(|claim| claim.user_id as u64).collect();
-        let result = self.offline_queue.add_batch_users(&user_ids, &push).await;
+        let result = self.offline_queue.add_batch_users(&user_ids, push.message()).await;
         claims
             .into_iter()
             .map(|claim| match &result {
@@ -822,11 +823,12 @@ fn completion_values(
     }
 }
 
-type SharedPush = std::result::Result<Arc<PushMessageRequest>, Arc<str>>;
+type SharedPush = std::result::Result<Arc<FanoutPush>, Arc<str>>;
 
 fn dispatch_jobs(event: ClaimedEvent) -> impl Iterator<Item = (Lease, SharedPush)> {
     let (payload, leases) = event.into_parts();
     let push = push_from_claim(&payload)
+        .map(FanoutPush::new)
         .map(Arc::new)
         .map_err(|error| Arc::<str>::from(error.to_string()));
     leases.map(move |lease| (lease, push.clone()))
@@ -988,7 +990,7 @@ mod tests {
         let first = lease_fixture();
         let mut second = first.clone();
         second.user_id += 1;
-        let push = Arc::new(push_from_claim(&claim_fixture()).expect("claim maps to push"));
+        let push = Arc::new(FanoutPush::new(push_from_claim(&claim_fixture()).unwrap()));
         let (completions, batches) = partition_dispatch_resolutions(vec![
             DispatchResolution::OfflineCandidate {
                 claim: first,
