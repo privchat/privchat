@@ -16,9 +16,10 @@
 // limitations under the License.
 
 use parking_lot::RwLock;
-use privchat_internal::gate_routes::{Method, Publication, Service};
+use privchat_internal::gate_routes::{
+    slot_by_id, slot_by_path, Method, Publication, Service, HANDLER_METHODS,
+};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -44,14 +45,18 @@ struct Binding {
 /// RPC 路由器
 #[derive(Clone)]
 pub struct RpcRouter {
-    routes: Arc<RwLock<HashMap<&'static str, Binding>>>,
+    routes: Arc<RwLock<Box<[Option<Binding>]>>>,
 }
 
 impl RpcRouter {
+    fn empty_slots() -> Box<[Option<Binding>]> {
+        HANDLER_METHODS.iter().map(|_| None).collect()
+    }
+
     /// 创建新的路由器
     pub fn new() -> Self {
         Self {
-            routes: Arc::new(RwLock::new(HashMap::new())),
+            routes: Arc::new(RwLock::new(Self::empty_slots())),
         }
     }
 
@@ -62,22 +67,20 @@ impl RpcRouter {
         Fut: Future<Output = RpcResult<Value>> + Send + 'static,
     {
         let handler: RpcHandler = Arc::new(move |body, ctx| Box::pin(handler(body, ctx)));
-        use std::collections::hash_map::Entry;
+        let index = slot_by_id(method.id()).expect("generated method has a slot");
         let mut routes = self.routes.write();
-        match routes.entry(method.path()) {
-            Entry::Vacant(slot) => {
-                slot.insert(Binding {
-                    method,
-                    handler,
-                    direct: false,
-                });
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(crate::error::ServerError::Internal(format!(
+        if routes[index].is_some() {
+            return Err(crate::error::ServerError::Internal(format!(
                 "duplicate RPC registration {}",
                 method.path()
-            ))),
+            )));
         }
+        routes[index] = Some(Binding {
+            method,
+            handler,
+            direct: false,
+        });
+        Ok(())
     }
 
     /// Replace the complete set in one step. Drop retired services outside the lock.
@@ -95,8 +98,9 @@ impl RpcRouter {
             !Arc::ptr_eq(&self.routes, &staged.routes),
             "cannot stage the live RPC registry"
         );
-        let mut next = std::mem::take(&mut *staged.routes.write());
-        for binding in next.values_mut() {
+        let empty = Self::empty_slots();
+        let mut next = std::mem::replace(&mut *staged.routes.write(), empty);
+        for binding in next.iter_mut().flatten() {
             let method = binding.method;
             binding.direct = policy.is_some_and(|(role, allow)| {
                 method.protocol() && method.service() == role && allow.contains(&method)
@@ -111,7 +115,8 @@ impl RpcRouter {
         let mut methods: Vec<_> = self
             .routes
             .read()
-            .values()
+            .iter()
+            .flatten()
             .map(|b| b.method)
             .filter(|m| m.protocol() && m.service() == service)
             .collect();
@@ -124,7 +129,8 @@ impl RpcRouter {
         let bound: Vec<_> = self
             .routes
             .read()
-            .values()
+            .iter()
+            .flatten()
             .filter(|b| b.direct)
             .map(|b| b.method)
             .collect();
@@ -139,12 +145,14 @@ impl RpcRouter {
         request: RPCMessageRequest,
         ctx: super::RpcContext,
     ) -> RPCMessageResponse {
-        let handler = self
-            .routes
-            .read()
-            .get(request.route.as_str())
-            .filter(|b| b.direct && b.method.service() == role && b.method.id() == id)
-            .map(|b| b.handler.clone());
+        let handler = slot_by_id(id).and_then(|slot| {
+            self.routes.read()[slot]
+                .as_ref()
+                .filter(|b| {
+                    b.direct && b.method.service() == role && b.method.path() == request.route
+                })
+                .map(|b| b.handler.clone())
+        });
         match handler {
             Some(handler) => Self::invoke(handler, request.body, ctx).await,
             None => RPCMessageResponse::error(
@@ -180,11 +188,11 @@ impl RpcRouter {
         body: Value,
         ctx: super::RpcContext,
     ) -> RPCMessageResponse {
-        let handler = self
-            .routes
-            .read()
-            .get(route)
-            .map(|binding| binding.handler.clone());
+        let handler = slot_by_path(route).and_then(|slot| {
+            self.routes.read()[slot]
+                .as_ref()
+                .map(|binding| binding.handler.clone())
+        });
         if let Some(handler) = handler {
             Self::invoke(handler, body, ctx).await
         } else {
@@ -197,7 +205,12 @@ impl RpcRouter {
 
     /// 获取所有注册的路由
     pub async fn list_routes(&self) -> Vec<String> {
-        self.routes.read().keys().map(|s| (*s).to_owned()).collect()
+        self.routes
+            .read()
+            .iter()
+            .flatten()
+            .map(|b| b.method.path().to_owned())
+            .collect()
     }
 }
 

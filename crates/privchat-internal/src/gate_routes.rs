@@ -120,6 +120,23 @@ impl Table {
 mod tests {
     use super::*;
     #[test]
+    fn handler_slots_cover_only_declared_requests() {
+        let mut slots = vec![None; 65536];
+        for (i, method) in HANDLER_METHODS.iter().enumerate() {
+            assert!(slots[usize::from(method.id())].replace(i).is_none());
+            assert_eq!(slot_by_path(method.path()), Some(i));
+            assert_eq!(lookup(method.id()), method.protocol().then_some(*method));
+            assert_eq!(slot_by_path(&format!("{}/", method.path())), None);
+        }
+        for id in 0..=u16::MAX {
+            assert_eq!(slot_by_id(id), slots[usize::from(id)]);
+        }
+        for key in ["", "call/state", "Sync/submit", "sync/submit\0", "同步/提交"] {
+            assert_eq!(slot_by_path(key), None);
+        }
+    }
+
+    #[test]
     fn contract_vectors_and_receiver_checks() {
         assert_eq!(Table::pin(""), Err(Error::Version));
         let t = Table::pin(TABLE_SHA256).unwrap();

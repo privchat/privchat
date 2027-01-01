@@ -56,6 +56,7 @@ def render(directory, client=False):
             lines.append(f"        {kind} => Action::{row['ingress'].title()},")
     lines.extend(['        _ => Action::Reject,', '    }', '}',
                   'pub mod methods {', '    use super::{Method, Service};'])
+    slots = []
     public = []
     symbols = set()
     for row in routes:
@@ -70,12 +71,23 @@ def render(directory, client=False):
         code = int(row['route_id'])
         direct = row['source'] == 'protocol'
         lines.append(f'    pub const {symbol}: Method = Method {{ id: {code}, path: {path}, domain: {domain}, service: Service::{service}, protocol: {str(direct).lower()} }};')
+        slots.append((code, path, symbol))
         if direct:
             public.append((code, symbol))
     lines.extend(['}', f'pub const REQUEST_COUNT: usize = {len(public)};', 'fn lookup(id: u16) -> Option<Method> {', '    match id {'])
     for code, symbol in public:
         lines.append(f'        {code} => Some(methods::{symbol}),')
     lines.extend(['        _ => None,', '    }', '}'])
+    # Keep dense dispatch slots local to this build. Legacy methods have
+    # slots for registration. Wire eligibility still requires publication.
+    lines.append('pub const HANDLER_METHODS: &[Method] = &[')
+    lines.extend(f'    methods::{symbol},' for _, _, symbol in slots)
+    lines.append('];')
+    for name, kind, index in [('id', 'u16', 0), ('path', '&str', 1)]:
+        lines.extend(['#[inline]', f'pub fn slot_by_{name}(key: {kind}) -> Option<usize> {{', '    match key {'])
+        lines.extend(f'        {row[index]} => Some({slot}),'
+                     for slot, row in enumerate(slots))
+        lines.extend(['        _ => None,', '    }', '}'])
     return '\n'.join(lines) + '\n'
 
 
