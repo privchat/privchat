@@ -252,6 +252,7 @@ impl Store<'_> {
             errors.push(entry.error);
             retry_times.push(entry.retry_at);
         }
+        let mut tx = self.begin_completion().await?;
         let rows = sqlx::query(
             r#"
             WITH input AS (
@@ -283,12 +284,18 @@ impl Store<'_> {
                 FROM locked i
                 WHERE r.event_id = i.event_id AND r.user_id = i.user_id
                   AND i.lease_until >= (extract(epoch FROM clock_timestamp()) * 1000)::bigint
-                RETURNING r.event_id, r.user_id
+                RETURNING r.event_id, r.user_id, r.state
+            ), parents AS MATERIALIZED (
+                SELECT o.event_id
+                FROM privchat_message_dispatch_outbox o
+                WHERE o.event_id IN (SELECT event_id FROM updated WHERE state <> 0)
+                ORDER BY o.event_id FOR NO KEY UPDATE OF o
             )
-            SELECT i.ordinal, (u.event_id IS NOT NULL) AS updated
+            SELECT i.ordinal, (u.event_id IS NOT NULL) AS updated, p.event_id AS parent
             FROM input i
             LEFT JOIN updated u
               ON u.event_id = i.event_id AND u.user_id = i.user_id
+            LEFT JOIN parents p ON p.event_id = u.event_id
             ORDER BY i.ordinal
             "#,
         )
@@ -299,17 +306,23 @@ impl Store<'_> {
         .bind(&errors)
         .bind(&retry_times)
         .bind(&attempts)
-        .fetch_all(self.0)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| Error::Database(format!("complete dispatch recipients failed: {e}")))?;
 
+        let parents = rows
+            .iter()
+            .filter_map(|row| row.get::<Option<i64>, _>("parent"))
+            .collect();
+        Self::finish_completion(tx, parents).await?;
         Ok(rows.iter().map(|row| row.get("updated")).collect())
     }
 
     /// A dead worker cannot finish its final attempt, and another worker
     /// must not claim attempt nine. Expire only after the lease is gone.
     pub async fn expire_exhausted_leases(&self, limit: i64) -> Result<u64> {
-        let result = sqlx::query(
+        let mut tx = self.begin_completion().await?;
+        let events = sqlx::query_scalar::<_, i64>(
             r#"
             WITH expired AS (
                 SELECT event_id, user_id
@@ -319,21 +332,31 @@ impl Store<'_> {
                 ORDER BY event_id, user_id
                 FOR UPDATE SKIP LOCKED
                 LIMIT $2
+            ), updated AS (
+                UPDATE privchat_message_dispatch_recipient r
+                SET state = 3, lease_owner = NULL, lease_until = NULL,
+                    last_error = 'final delivery lease expired',
+                    next_attempt_at = 0
+                FROM expired e
+                WHERE r.event_id = e.event_id AND r.user_id = e.user_id
+                RETURNING r.event_id
+            ), parents AS MATERIALIZED (
+                SELECT o.event_id
+                FROM privchat_message_dispatch_outbox o
+                WHERE o.event_id IN (SELECT event_id FROM updated)
+                ORDER BY o.event_id FOR NO KEY UPDATE OF o
             )
-            UPDATE privchat_message_dispatch_recipient r
-            SET state = 3, lease_owner = NULL, lease_until = NULL,
-                last_error = 'final delivery lease expired',
-                next_attempt_at = 0
-            FROM expired e
-            WHERE r.event_id = e.event_id AND r.user_id = e.user_id
+            SELECT p.event_id FROM updated JOIN parents p USING (event_id)
             "#,
         )
         .bind(MAX_ATTEMPTS)
         .bind(limit.clamp(1, 1_000))
-        .execute(self.0)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|e| Error::Database(format!("expire final dispatch leases failed: {e}")))?;
-        Ok(result.rows_affected())
+        let count = events.len() as u64;
+        Self::finish_completion(tx, events).await?;
+        Ok(count)
     }
 
     pub async fn reconcile_terminal_parents(&self, limit: i64) -> Result<u64> {
@@ -373,36 +396,52 @@ impl Store<'_> {
         Ok(result.rows_affected())
     }
 
-    pub async fn reconcile_events(&self, event_ids: &[i64]) -> Result<u64> {
-        if event_ids.is_empty() {
-            return Ok(0);
+    async fn begin_completion(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+        self.0
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .map_err(|e| Error::Database(format!("begin dispatch completion failed: {e}")))
+    }
+
+    // The first statement locks affected parents in event order, once per
+    // batch. This second statement needs a fresh snapshot after the lock wait
+    // to see sibling completions committed by the previous parent holder.
+    async fn finish_completion(
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        mut event_ids: Vec<i64>,
+    ) -> Result<()> {
+        if !event_ids.is_empty() {
+            event_ids.sort_unstable();
+            event_ids.dedup();
+            let now = chrono::Utc::now().timestamp_millis();
+            sqlx::query(
+                r#"
+                UPDATE privchat_message_dispatch_outbox o
+                SET status = CASE WHEN EXISTS (
+                        SELECT 1 FROM privchat_message_dispatch_recipient r
+                        WHERE r.event_id = o.event_id AND r.state = 3
+                    ) THEN 2 ELSE 1 END,
+                    dispatched_at = CASE WHEN NOT EXISTS (
+                        SELECT 1 FROM privchat_message_dispatch_recipient r
+                        WHERE r.event_id = o.event_id AND r.state = 3
+                    ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
+                WHERE o.event_id = ANY($1::BIGINT[])
+                  AND o.status = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM privchat_message_dispatch_recipient r
+                      WHERE r.event_id = o.event_id AND r.state = 0
+                  )
+                "#,
+            )
+            .bind(&event_ids)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Error::Database(format!("reconcile dispatch events failed: {e}")))?;
         }
-        let now = chrono::Utc::now().timestamp_millis();
-        let result = sqlx::query(
-            r#"
-            UPDATE privchat_message_dispatch_outbox o
-            SET status = CASE WHEN EXISTS (
-                    SELECT 1 FROM privchat_message_dispatch_recipient r
-                    WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN 2 ELSE 1 END,
-                dispatched_at = CASE WHEN NOT EXISTS (
-                    SELECT 1 FROM privchat_message_dispatch_recipient r
-                    WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
-            WHERE o.event_id = ANY($1::BIGINT[])
-              AND o.status = 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM privchat_message_dispatch_recipient r
-                  WHERE r.event_id = o.event_id AND r.state = 0
-              )
-            "#,
-        )
-        .bind(event_ids)
-        .bind(now)
-        .execute(self.0)
-        .await
-        .map_err(|e| Error::Database(format!("reconcile dispatch events failed: {e}")))?;
-        Ok(result.rows_affected())
+        tx.commit()
+            .await
+            .map_err(|e| Error::Database(format!("commit dispatch completion failed: {e}")))
     }
 
     pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {

@@ -268,7 +268,6 @@ impl DispatchOutboxStore {
             error_message.map(str::to_string),
         );
         let mut outcomes = self.complete_many(&[completion]).await?;
-        self.reconcile_events(&[claim.event_id]).await?;
         Ok(outcomes.pop().expect("single completion has one outcome"))
     }
 
@@ -332,11 +331,6 @@ impl DispatchOutboxStore {
     pub async fn reconcile_terminal_parents(&self, limit: i64) -> Result<u64> {
         Ok(dispatch::Store(&self.pool)
             .reconcile_terminal_parents(limit)
-            .await?)
-    }
-    async fn reconcile_events(&self, event_ids: &[i64]) -> Result<u64> {
-        Ok(dispatch::Store(&self.pool)
-            .reconcile_events(event_ids)
             .await?)
     }
     pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {
@@ -466,12 +460,6 @@ impl CommittedTimelineDeliveryService {
         completions.extend(offline_completions.into_iter().flatten());
 
         let delivery_outcomes = self.store.complete_many(&completions).await?;
-        let mut event_ids: Vec<i64> = completions
-            .iter()
-            .map(|completion| completion.claim.event_id)
-            .collect();
-        event_ids.sort_unstable();
-        event_ids.dedup();
         let outcomes = completions
             .into_iter()
             .zip(delivery_outcomes)
@@ -496,10 +484,6 @@ impl CommittedTimelineDeliveryService {
             })
             .collect();
 
-        // Recipient completions are independent fenced writes. Aggregate parent
-        // state once per dispatch batch instead of making every recipient race
-        // for the same parent tuple (100 recipients used to mean 100 contenders).
-        self.store.reconcile_events(&event_ids).await?;
         Ok(outcomes)
     }
 
@@ -1577,8 +1561,12 @@ mod tests {
             [3, 0],
             "maintenance must be bounded"
         );
-        store.maintain_outbox(1).await.unwrap();
+        assert_eq!(store.expire_exhausted_leases(1).await.unwrap(), 1);
         assert_eq!(states().await.unwrap(), [3, 3]);
+        let status: i16 = sqlx::query_scalar(
+            "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
+        ).bind(EVENT_ID).fetch_one(&*store.pool).await.unwrap();
+        assert_eq!(status, 2, "expiry must finalize the parent before the repair sweep");
         store.maintain_outbox(100).await.unwrap();
         assert!(store
             .claim_event("replacement", EVENT_ID as u64)
@@ -1677,6 +1665,33 @@ mod tests {
         let results = [a.unwrap(), b.unwrap()];
         assert_eq!(results.iter().filter(|r| matches!(r, RecipientDeliveryOutcome::Fenced)).count(), 1);
         assert_eq!(results.iter().filter(|r| matches!(r, RecipientDeliveryOutcome::RetryScheduled { .. })).count(), 1);
+        cleanup(&store).await;
+    }
+
+    #[tokio::test]
+    async fn rejected_parent_rolls_back_the_last_recipient_and_its_lease() {
+        let _fixture_guard = crate::database_fixture_lock().lock().await;
+        let Some(store) = open_store().await else { return };
+        seed_outbox(&store).await;
+        let claims = store.claim_event("atomic-worker", EVENT_ID as u64).await.unwrap();
+        assert_eq!(claims.len(), 2);
+        let sent = Some(DispatchRecipientState::OnlineSent);
+        store.complete(&claims[0], sent, None).await.unwrap();
+        let constraint = format!("test_dispatch_reject_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!(
+            "ALTER TABLE privchat_message_dispatch_outbox ADD CONSTRAINT {constraint}
+             CHECK (event_id <> {EVENT_ID} OR status = 0) NOT VALID"
+        )).execute(&*store.pool).await.unwrap();
+        let rejected = store.complete(&claims[1], sent, None).await;
+        sqlx::query(&format!(
+            "ALTER TABLE privchat_message_dispatch_outbox DROP CONSTRAINT {constraint}"
+        )).execute(&*store.pool).await.unwrap();
+        assert!(rejected.is_err());
+        assert_eq!(
+            store.complete(&claims[1], sent, None).await.unwrap(),
+            RecipientDeliveryOutcome::OnlineSent,
+            "failed parent update must leave the original lease usable"
+        );
         cleanup(&store).await;
     }
 
