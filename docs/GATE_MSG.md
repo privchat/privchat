@@ -385,3 +385,15 @@ retain the canonical pair. Only a successful authoritative lookup with
 no channel may produce the missing-channel validation error. Propagate
 snapshot failures as service unavailable before committing anything.
 Do not substitute a cached group or retry a write on a read failure.
+
+### Standalone message lock budgets
+
+For independent Logic, keep the writer-drain lock, initial writer check,
+final lease check and writer recheck bounded by 200 ms per lock. Only
+inside the authorized MessageCommit body, allow at most 1 s per lock,
+including PostgreSQL relation extension during dispatch insertion. Honor
+a stricter nonzero session lock_timeout in both phases. Use transaction
+local settings and restore the fence budget before the final lease check.
+Keep the existing four-second Logic request deadline across all phases.
+A failed statement must abort the transaction. Never replay a write on an
+ambiguous commit. Non-message commands retain their existing lock budget.
