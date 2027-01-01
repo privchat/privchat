@@ -5393,3 +5393,33 @@ The development monolith and four-service directory run both passed
 TCP client phases 1–5, 8 and 11–14. The latter verified 13 committed
 heads/counts, two File publications, signed ranges and resumption of the
 original upload session following SIGKILL.
+
+### Published WAL terms on each voter
+
+The RawNode writer keeps the applied and last (index, term) pairs from
+the published native WAL index. The pair at the same tail index is
+replaced on suffix conflict. Opening the WAL, replacing a checkpoint
+and installing a snapshot derive both pairs from the new index. No
+additional journal record or protocol field is involved. Arbitrary
+intermediate terms still use the shared index. Quorum and projection
+checks are unchanged.
+
+The kernel test held the shared view's write lock while another thread
+queried last_index, term(applied) and term(last). All queries completed
+before lock release, including after truncation, same-length replacement,
+failed overwrite, apply-only advancement, recovery and snapshot install.
+The test also verified the intermediate term and both range errors.
+This establishes lock independence for those calls. End-to-end latency
+requires separate measurement.
+
+The development kernel passed 125 tests, the split CLI passed one and
+the Msg binary passed 113. Six opt-in fixtures were excluded. Passing
+tests include process exit during checkpoint publication and snapshot
+installation, a committed prefix ahead of apply, and quorum replies
+during a neighboring group's blocked journal.
+
+Both local two-group crash fixtures with dev service binaries and release
+SDK helpers recovered the original ID exactly once. Direct ingress
+reconciled in 10.290 s, with all voters at [31, 15]. Pooled routed ingress
+with remote Logic replacement and PostgreSQL promotion reconciled in
+15.673 s, with all voters at [54, 17].

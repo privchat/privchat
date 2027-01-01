@@ -134,6 +134,87 @@ mod storage_tests {
     }
 
     #[test]
+    fn published_terms_follow_suffix_apply_restart_and_snapshot() -> Result<()> {
+        use raft::{
+            prelude::{Snapshot, SnapshotMetadata},
+            Storage, StorageError,
+        };
+        use std::{sync::mpsc, time::Duration};
+
+        // Release the lock before joining even if an accidental index read
+        // blocks the worker. A regression must fail without hanging the suite.
+        fn check(d: &Disk<Timeline>, expected: (u64, u64, u64)) {
+            std::thread::scope(|scope| {
+                let guard = d.test_view().write().unwrap();
+                let (tx, rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let last = d.last_index().unwrap();
+                    let result = (d.term(d.applied).unwrap(), last, d.term(last).unwrap());
+                    let _ = tx.send(result);
+                });
+                let result = rx.recv_timeout(Duration::from_secs(2));
+                drop(guard);
+                assert_eq!(result.unwrap(), expected);
+            });
+        }
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("raft.wal");
+        let open = || Disk::<Timeline>::open(&path, "group/1", vec![1, 2, 3]);
+        let mut d = open()?;
+        let entry = |index, term| Entry {
+            index,
+            term,
+            ..Default::default()
+        };
+        let hard = |term, commit| {
+            Some(HardState {
+                term,
+                commit,
+                vote: 0,
+            })
+        };
+        let configs = BTreeMap::new();
+        check(&d, (0, 0, 0));
+        let initial = [entry(1, 1), entry(2, 1), entry(3, 1)];
+        d.save(&initial, hard(1, 1), &initial[..1], &configs)?;
+        check(&d, (1, 3, 1));
+        d.save(&[entry(3, 2)], hard(2, 1), &[], &configs)?;
+        check(&d, (1, 3, 2));
+        assert_eq!(d.term(2)?, 1);
+        assert!(d.save(&[entry(1, 3)], hard(3, 1), &[], &configs).is_err());
+        check(&d, (1, 3, 2));
+        d.save(&[entry(2, 3)], hard(3, 1), &[], &configs)?;
+        check(&d, (1, 2, 3));
+        assert!(matches!(
+            d.term(3),
+            Err(raft::Error::Store(StorageError::Unavailable))
+        ));
+        drop(d);
+        let mut d = open()?;
+        check(&d, (1, 2, 3));
+        d.save(&[], hard(4, 2), &[entry(2, 3)], &configs)?;
+        check(&d, (3, 2, 3));
+        let snapshot = Snapshot {
+            data: [b"group".as_slice(), &[0; 32]].concat(),
+            metadata: Some(SnapshotMetadata {
+                index: 8,
+                term: 5,
+                conf_state: Some(d.members.clone()),
+            }),
+        };
+        d.install(snapshot, hard(6, 8).unwrap())?;
+        check(&d, (5, 8, 5));
+        assert!(matches!(
+            d.term(7),
+            Err(raft::Error::Store(StorageError::Compacted))
+        ));
+        drop(d);
+        check(&open()?, (5, 8, 5));
+        Ok(())
+    }
+
+    #[test]
     fn previous_wal_rejects_bad_tail_before_advancing_the_index() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("raft.wal");

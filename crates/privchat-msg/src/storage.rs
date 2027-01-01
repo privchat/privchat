@@ -179,7 +179,36 @@ impl Drop for OwnerLock {
         let _ = fs2::FileExt::unlock(&self.0);
     }
 }
+// Owned by the RawNode writer, never shared with the asynchronous projector.
+// Capture under the existing publication guard. Same-length replacements
+// can change the tail term without changing either index.
+struct PublishedTerms {
+    applied: u64,
+    applied_term: u64,
+    last: u64,
+    last_term: u64,
+}
+
+impl PublishedTerms {
+    fn read(log: &wal::Index) -> Result<Self> {
+        let applied_term = log.term(log.state.applied)?;
+        let last = log.state.last;
+        let last_term = if last == log.state.applied {
+            applied_term
+        } else {
+            log.term(last)?
+        };
+        Ok(Self {
+            applied: log.state.applied,
+            applied_term,
+            last,
+            last_term,
+        })
+    }
+}
+
 pub struct Disk<C: Inspect> {
+    terms: PublishedTerms,
     decoder: std::marker::PhantomData<C>,
     pub owner: shard::Binding,
     pub members: ConfState,
@@ -298,11 +327,13 @@ impl<C: Inspect> Disk<C> {
             validate_snapshot(&s.anchor, &cluster)?;
         }
         let owner = shard::decode(&s.owner)?;
+        let terms = PublishedTerms::read(&index)?;
         let view = Arc::new(RwLock::new(View::rebuild::<C>(index)?));
         OPEN.lock()
             .unwrap()
             .insert(path.into(), Arc::downgrade(&view));
         Ok(Self {
+            terms,
             decoder: std::marker::PhantomData,
             owner,
             members: s.members,
@@ -375,8 +406,13 @@ impl<C: Inspect> Disk<C> {
         }
         Ok(true)
     }
-    fn publish(&mut self, s: wal::State) -> Result<()> {
+    fn publish(&mut self, s: wal::State, terms: PublishedTerms) -> Result<()> {
+        ensure!(
+            terms.applied == s.applied && terms.last == s.last,
+            "WAL coordinates changed during publication"
+        );
         self.owner = shard::decode(&s.owner)?;
+        self.terms = terms;
         self.hard = s.hard;
         self.members = s.members;
         self.anchor = s.anchor;
@@ -413,8 +449,9 @@ impl<C: Inspect> Disk<C> {
             anchor: snapshot,
         };
         let index = self.writer.compact(state.clone(), None, &[])?;
+        let terms = PublishedTerms::read(&index)?;
         *self.view.write().unwrap() = View::rebuild::<C>(index)?;
-        self.publish(state)
+        self.publish(state, terms)
     }
     pub fn save_ready(
         &mut self,
@@ -600,12 +637,14 @@ impl<C: Inspect> Disk<C> {
             state.last.saturating_sub(state.anchor.get_metadata().index) <= self.index_slots,
             "WAL index reserve exhausted; increase pressure.wal_index_bytes before recovery"
         );
-        if state.anchor != self.anchor {
+        let terms = if state.anchor != self.anchor {
             let index = self
                 .writer
                 .compact(state.clone(), Some(&view.log), entries)?;
             drop(view);
+            let terms = PublishedTerms::read(&index)?;
             *self.view.write().unwrap() = View::rebuild::<C>(index)?;
+            terms
         } else {
             drop(view);
             let delta = if sync {
@@ -619,8 +658,9 @@ impl<C: Inspect> Disk<C> {
             for (id, pts, epoch, i) in updates {
                 View::add(&mut current.timeline, id, pts, epoch, i)?;
             }
-        }
-        self.publish(state)
+            PublishedTerms::read(&current.log)?
+        };
+        self.publish(state, terms)
     }
 }
 impl<C: Inspect> Storage for Disk<C> {
@@ -631,13 +671,19 @@ impl<C: Inspect> Storage for Disk<C> {
         Ok(self.floor() + 1)
     }
     fn last_index(&self) -> raft::Result<u64> {
-        Ok(self.view.read().unwrap().log.state.last)
+        Ok(self.terms.last)
     }
     fn term(&self, i: u64) -> raft::Result<u64> {
         if i < self.floor() {
             return Err(StorageError::Compacted.into());
         }
-        if i > self.last_index()? {
+        if i == self.terms.applied {
+            return Ok(self.terms.applied_term);
+        }
+        if i == self.terms.last {
+            return Ok(self.terms.last_term);
+        }
+        if i > self.terms.last {
             return Err(StorageError::Unavailable.into());
         }
         self.view.read().unwrap().log.term(i).map_err(error)
