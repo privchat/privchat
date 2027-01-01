@@ -8,8 +8,8 @@ use crate::{
     storage::{suffix::Timeline, Effects},
 };
 use anyhow::{Context, Result};
-use privchat_internal::channel_record;
 use privchat_internal::ports::{ProjectionWire, RouteWrite};
+use privchat_internal::{channel_record, group_record};
 use std::marker::PhantomData;
 
 pub struct Placement {
@@ -50,7 +50,7 @@ pub fn placement(
             scope,
         });
     }
-    if let Some(metadata) = barrier(bytes)? {
+    if let Some((_, metadata)) = barrier(bytes)? {
         return Ok(Placement {
             partition: metadata.partition.unwrap_or(0),
             delivery: false,
@@ -110,10 +110,13 @@ pub fn timeline(bytes: &[u8]) -> Result<Option<(Effects, u64)>> {
     }))
 }
 
-// These commands advance the policy floor without producing timeline
-// positions. Never accept them in the speculative suffix decoder.
+// These commands advance the policy floor. A bundled system notice also
+// advances the timeline, but must never bypass the membership projection.
 #[derive(serde::Deserialize)]
 enum Barrier {
+    Membership(Box<group_record::Membership>),
+    GroupProfile(Box<group_record::GroupProfile>),
+    GroupJoinNotice(Box<group_record::GroupJoinNotice>),
     CreateGroup(Box<channel_record::CreateGroup>),
     CreateDirect(channel_record::CreateDirect),
     RepairDirect(channel_record::RepairDirect),
@@ -127,18 +130,36 @@ enum Barrier {
     Rejected,
 }
 
-pub fn barrier(bytes: &[u8]) -> Result<Option<Metadata>> {
+fn barrier(bytes: &[u8]) -> Result<Option<(Effects, Metadata)>> {
     if !bytes.starts_with(br#"{"ReadCursor":"#)
         && !bytes.starts_with(br#"{"SendDenied":"#)
         && !bytes.starts_with(br#"{"CreateGroup":"#)
         && !bytes.starts_with(br#"{"CreateDirect":"#)
         && !bytes.starts_with(br#"{"RepairDirect":"#)
         && !bytes.starts_with(br#"{"Preference":"#)
+        && !bytes.starts_with(br#"{"Membership":"#)
+        && !bytes.starts_with(br#"{"GroupProfile":"#)
+        && !bytes.starts_with(br#"{"GroupJoinNotice":"#)
         && bytes != br#""Rejected""#
     {
         return Ok(None);
     }
+    let mut position = None;
     let channel = match serde_json::from_slice(bytes)? {
+        Barrier::Membership(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
+        Barrier::GroupProfile(profile) => {
+            profile.validate()?;
+            position = profile.position();
+            Some(profile.channel as u64)
+        }
+        Barrier::GroupJoinNotice(joined) => {
+            joined.validate()?;
+            position = joined.notice.position();
+            Some(joined.membership.channel as u64)
+        }
         Barrier::CreateGroup(change) => {
             change.validate()?;
             Some(change.channel as u64)
@@ -169,10 +190,16 @@ pub fn barrier(bytes: &[u8]) -> Result<Option<Metadata>> {
         }
         Barrier::Rejected => None,
     };
-    Ok(Some(Metadata {
-        partition: channel.map(channel_partition),
-        boundary: false,
-    }))
+    Ok(Some((
+        Effects {
+            position,
+            requires_projection: true,
+        },
+        Metadata {
+            partition: channel.map(channel_partition),
+            boundary: false,
+        },
+    )))
 }
 
 pub fn common(bytes: &[u8]) -> Result<Option<(Effects, Metadata)>> {
@@ -185,15 +212,7 @@ pub fn common(bytes: &[u8]) -> Result<Option<(Effects, Metadata)>> {
             },
         )));
     }
-    Ok(barrier(bytes)?.map(|metadata| {
-        (
-            Effects {
-                position: None,
-                requires_projection: true,
-            },
-            metadata,
-        )
-    }))
+    barrier(bytes)
 }
 
 pub struct Record {
@@ -273,6 +292,21 @@ mod tests {
         ] {
             assert!(common(bytes).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn membership_legacy_versions_and_role_fences() -> Result<()> {
+        let old = br#"{"Membership":{"channel":17,"user":22,"ts":1000,"version":5,"pts":8,"owner":11,"prior_role":2,"change":"Leave"}}"#;
+        let (effects, metadata) = common(old)?.unwrap();
+        assert_eq!(metadata.partition, Some(channel_partition(17)));
+        assert!(effects.requires_projection && effects.position.is_none());
+        assert_eq!(Decoder::decode(old.to_vec())?.into_wire()?, old);
+        let mut value: serde_json::Value = serde_json::from_slice(old)?;
+        value["Membership"]["prior_role"] = 0.into();
+        let invalid = serde_json::to_vec(&value)?;
+        assert!(placement(&invalid, |_| panic!("unexpected fallback")).is_err());
+        assert!(Decoder::decode(invalid).is_err());
         Ok(())
     }
 

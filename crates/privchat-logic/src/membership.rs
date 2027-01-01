@@ -7,103 +7,40 @@ use sqlx::{Postgres, Transaction};
 
 use chrono::{DateTime, Utc};
 
-#[derive(Clone, Serialize, Deserialize)]
-pub enum Change {
-    AdminDissolve,
-    Application(application::Application),
-    RotateQr {
-        previous: String,
-        next: String,
-    },
-    QrJoin {
-        key: String,
-    },
-    Moderate {
-        operator: i64,
-        until: Option<i64>,
-    },
-    ExpireMute {
-        expected: i64,
-    },
-    Policy {
-        allow_search: Option<bool>,
-        join_policy: Option<i16>,
-        allow_member_invite: Option<bool>,
-        allow_member_add_friend: Option<bool>,
-        all_muted: Option<bool>,
-        allow_member_post: Option<bool>,
-        forbid_forward: Option<bool>,
-        mute_only: bool,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default)]
-        announcement: Option<String>,
-        #[serde(default)]
-        max_members: Option<i32>,
-    },
-    Join {
-        role: i16,
-        inviter: Option<i64>,
-    },
-    Approve {
-        request: String,
-        handler: i64,
-        at: DateTime<Utc>,
-    },
-    Leave,
-    Role {
-        role: i16,
-        operator: Option<i64>,
-    },
-    Transfer {
-        previous: i64,
-    },
-}
+use privchat_internal::group_record as record;
+pub use record::{Change, RetiredVersions};
 
 #[derive(Serialize, Deserialize)]
-pub struct Membership {
-    pub channel: i64,
-    user: i64,
-    ts: i64,
-    version: i64,
-    pts: i64,
-    owner: i64,
-    prior_role: Option<i16>,
-    // Freeze the visible group version before proposing. Older entries
-    // without a version retain the original sequence-driven projection.
-    #[serde(default)]
-    group_version: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retired: Option<RetiredVersions>,
-    change: Change,
-}
-// Versions observed by clients can exceed those assigned by triggers when
-// replaying a different interleaving of groups on an older database.
-#[derive(Serialize, Deserialize)]
-pub struct RetiredVersions {
-    pub group: i64,
-    pub member: i64,
-    pub entity: i64,
-}
-
-impl RetiredVersions {
-    async fn load(tx: &mut Transaction<'_, Postgres>, channel: i64) -> Result<Self> {
-        let (group, member, entity) = sqlx::query_as(
-            "SELECT g.sync_version,
-                COALESCE((SELECT max(sync_version) FROM privchat_group_members WHERE group_id=$1),0),
-                GREATEST(c.sync_version,(SELECT max(sync_version) FROM privchat_user_channels WHERE channel_id=$1))
-             FROM privchat_groups g JOIN privchat_channels c ON c.channel_id=g.group_id
-             WHERE g.group_id=$1",
-        )
-        .bind(channel)
-        .fetch_one(&mut **tx)
-        .await?;
-        Ok(Self {
-            group,
-            member,
-            entity,
-        })
+#[serde(transparent)]
+pub struct Membership(record::Membership);
+impl std::ops::Deref for Membership {
+    type Target = record::Membership;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
+}
+impl std::borrow::Borrow<record::Membership> for Membership {
+    fn borrow(&self) -> &record::Membership {
+        &self.0
+    }
+}
+
+async fn load_retired(tx: &mut Transaction<'_, Postgres>, channel: i64) -> Result<RetiredVersions> {
+    let (group, member, entity) = sqlx::query_as(
+        "SELECT g.sync_version,
+            COALESCE((SELECT max(sync_version) FROM privchat_group_members WHERE group_id=$1),0),
+            GREATEST(c.sync_version,(SELECT max(sync_version) FROM privchat_user_channels WHERE channel_id=$1))
+         FROM privchat_groups g JOIN privchat_channels c ON c.channel_id=g.group_id
+         WHERE g.group_id=$1",
+    )
+    .bind(channel)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(RetiredVersions {
+        group,
+        member,
+        entity,
+    })
 }
 
 impl Membership {
@@ -116,7 +53,7 @@ impl Membership {
         }
         // Legacy entries have no captured ceilings. Include surviving row
         // values before the cascade even for newer entries.
-        let mut versions = RetiredVersions::load(tx, self.channel).await?;
+        let mut versions = load_retired(tx, self.channel).await?;
         if let Some(original) = &self.retired {
             versions.group = versions.group.max(original.group);
             versions.member = versions.member.max(original.member);
@@ -140,131 +77,6 @@ impl Membership {
             _ => return None,
         };
         Some((self.channel, self.version, target))
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.channel > 0
-                && self.user > 0
-                && self.ts > 0
-                && self.version >= 0
-                && self.pts >= 0
-                && self.owner > 0
-                && self.group_version.is_none_or(|v| v > 0),
-            "invalid membership key"
-        );
-        if let Some(v) = &self.retired {
-            ensure!(
-                matches!(self.change, Change::AdminDissolve)
-                    && v.group >= 0
-                    && v.member >= 0
-                    && v.entity >= 0,
-                "invalid retired group versions"
-            );
-        }
-        match &self.change {
-            Change::AdminDissolve => ensure!(
-                self.user == self.owner && self.prior_role == Some(0),
-                "dissolution owner mismatch"
-            ),
-            Change::RotateQr { previous, next } => ensure!(
-                matches!(self.prior_role, Some(0 | 1))
-                    && !previous.is_empty()
-                    && !next.is_empty()
-                    && previous != next,
-                "invalid QR replacement"
-            ),
-            Change::Application(command) => command.validate(self.channel, self.user)?,
-            Change::QrJoin { key } => ensure!(
-                !key.is_empty() && self.prior_role.is_none(),
-                "invalid QR join"
-            ),
-            Change::Moderate { operator, until } => ensure!(
-                *operator > 0
-                    && *operator != self.user
-                    && self.user != self.owner
-                    && matches!(self.prior_role, Some(1 | 2))
-                    && until.is_none_or(|deadline| deadline > self.ts),
-                "invalid mute target or deadline"
-            ),
-            Change::ExpireMute { expected } => ensure!(
-                self.prior_role.is_some() && *expected > 0 && *expected <= self.ts,
-                "mute has not expired"
-            ),
-            Change::Policy {
-                allow_search,
-                join_policy,
-                allow_member_invite,
-                allow_member_add_friend,
-                all_muted,
-                allow_member_post,
-                forbid_forward,
-                mute_only,
-                description,
-                announcement,
-                max_members,
-            } => {
-                let metadata =
-                    description.is_some() || announcement.is_some() || max_members.is_some();
-                ensure!(
-                    max_members.is_none_or(|n| n > 0)
-                        && join_policy.is_none_or(|p| (0..=2).contains(&p))
-                        && (!metadata || self.group_version.is_some()),
-                    "invalid group settings"
-                );
-                let other = metadata
-                    || allow_search.is_some()
-                    || join_policy.is_some()
-                    || allow_member_invite.is_some()
-                    || allow_member_add_friend.is_some()
-                    || allow_member_post.is_some()
-                    || forbid_forward.is_some();
-                ensure!(other || all_muted.is_some(), "empty group policy");
-                if *mute_only {
-                    ensure!(
-                        !other && matches!(self.prior_role, Some(0 | 1)),
-                        "mute requires admin"
-                    );
-                } else {
-                    ensure!(
-                        self.user == self.owner && self.prior_role == Some(0),
-                        "group policy requires owner"
-                    );
-                }
-            }
-            Change::Join { role, inviter } => ensure!(
-                self.prior_role.is_none()
-                    && matches!(role, 1 | 2)
-                    && inviter.is_none_or(|id| id > 0 && (*role == 2 || id == self.owner)),
-                "invalid invitation"
-            ),
-            Change::Approve {
-                handler,
-                request,
-                at,
-            } => ensure!(
-                *handler > 0 && !request.is_empty() && at.timestamp_millis() == self.ts,
-                "invalid approval"
-            ),
-            Change::Leave => ensure!(
-                matches!(self.prior_role, Some(1 | 2)) && self.user != self.owner,
-                "invalid departure"
-            ),
-            Change::Role { role, operator } => ensure!(
-                matches!(role, 1 | 2)
-                    && matches!(self.prior_role, Some(1 | 2))
-                    && self.user != self.owner
-                    && operator.is_none_or(|id| id == self.owner),
-                "invalid role transition"
-            ),
-            Change::Transfer { previous } => ensure!(
-                *previous == self.owner
-                    && self.user != self.owner
-                    && matches!(self.prior_role, Some(1 | 2)),
-                "invalid ownership transition"
-            ),
-        }
-        Ok(())
     }
 
     pub fn timestamp_ms(&self) -> i64 {
@@ -386,11 +198,11 @@ impl Membership {
             _ => None,
         };
         let retired = if matches!(change, Change::AdminDissolve) {
-            Some(RetiredVersions::load(tx, channel).await?)
+            Some(load_retired(tx, channel).await?)
         } else {
             None
         };
-        let value = Self {
+        let value = Self(record::Membership {
             retired,
             group_version,
             channel,
@@ -401,7 +213,7 @@ impl Membership {
             owner,
             prior_role,
             change,
-        };
+        });
         value.validate()?;
         Ok(Some(value))
     }
@@ -484,7 +296,9 @@ impl Membership {
                 );
                 return Ok(());
             }
-            Change::Application(ref command) => return command.persist(tx, ch, uid).await,
+            Change::Application(ref command) => {
+                return application::persist(command, tx, ch, uid).await
+            }
             Change::Moderate { operator, until } => {
                 let actor: i16 = sqlx::query_scalar("SELECT role FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL FOR SHARE")
                     .bind(ch).bind(operator).fetch_one(&mut **tx).await?;
@@ -751,67 +565,6 @@ pub async fn mark_one_member_left_in_tx(
 
 use privchat_internal::moderation::{Action, Predecessor};
 
-impl Change {
-    pub fn moderation_action(&self) -> Option<Action> {
-        match self {
-            Self::Join { role, inviter } => Some(Action::Join {
-                role: *role,
-                inviter: *inviter,
-            }),
-            Self::Leave => Some(Action::Leave),
-            Self::Role { role, operator } => Some(Action::Role {
-                role: *role,
-                operator: *operator,
-            }),
-            Self::Transfer { previous } => Some(Action::Transfer {
-                previous: *previous,
-            }),
-            Self::Moderate { operator, until } => Some(Action::Member {
-                operator: *operator,
-                until: *until,
-            }),
-            Self::ExpireMute { expected } => Some(Action::Expire(*expected)),
-            Self::Policy {
-                all_muted: Some(enabled),
-                mute_only: true,
-                allow_search: None,
-                join_policy: None,
-                allow_member_invite: None,
-                allow_member_add_friend: None,
-                allow_member_post: None,
-                forbid_forward: None,
-                description: None,
-                announcement: None,
-                max_members: None,
-            } => Some(Action::Group(*enabled)),
-            _ => None,
-        }
-    }
-    fn from_action(action: Action) -> Self {
-        match action {
-            Action::Join { role, inviter } => Self::Join { role, inviter },
-            Action::Leave => Self::Leave,
-            Action::Role { role, operator } => Self::Role { role, operator },
-            Action::Transfer { previous } => Self::Transfer { previous },
-            Action::Member { operator, until } => Self::Moderate { operator, until },
-            Action::Expire(expected) => Self::ExpireMute { expected },
-            Action::Group(enabled) => Self::Policy {
-                all_muted: Some(enabled),
-                mute_only: true,
-                allow_search: None,
-                join_policy: None,
-                allow_member_invite: None,
-                allow_member_add_friend: None,
-                allow_member_post: None,
-                forbid_forward: None,
-                description: None,
-                announcement: None,
-                max_members: None,
-            },
-        }
-    }
-}
-
 impl Membership {
     /// Reconstruct using the caller's intent. The reply cannot substitute another command.
     pub fn from_moderation(
@@ -825,7 +578,7 @@ impl Membership {
                 && action.accepts_prior_role(p.role),
             "invalid membership predecessor"
         );
-        let command = Self {
+        let command = Self(record::Membership {
             channel,
             user,
             ts: p.ts,
@@ -836,7 +589,7 @@ impl Membership {
             group_version: p.group_version,
             retired: None,
             change: Change::from_action(action),
-        };
+        });
         command.validate()?;
         Ok(command)
     }
@@ -867,43 +620,6 @@ impl Membership {
     }
 }
 
-// The change is request-only. Never deserialize a peer-supplied WAL image.
-// New enum variants must be appended, or the request version must change.
-fn membership_codec() -> impl bincode::Options {
-    use bincode::Options;
-    bincode::DefaultOptions::new()
-        .with_big_endian()
-        .with_fixint_encoding()
-        .with_limit(65535)
-        .reject_trailing_bytes()
-}
-
-impl Change {
-    pub fn encode_extended(&self) -> Result<Vec<u8>> {
-        use bincode::Options;
-        ensure!(
-            self.moderation_action().is_none(),
-            "expected extended change"
-        );
-        let mut data = vec![1];
-        membership_codec().serialize_into(&mut data, self)?;
-        Ok(data)
-    }
-    fn decode_extended(data: &[u8]) -> Result<Self> {
-        use bincode::Options;
-        ensure!(
-            data.first() == Some(&1) && data.len() <= 65536,
-            "invalid membership format"
-        );
-        let change: Self = membership_codec().deserialize(&data[1..])?;
-        ensure!(
-            change.encode_extended()? == data,
-            "noncanonical membership change"
-        );
-        Ok(change)
-    }
-}
-
 impl Membership {
     pub async fn extended_preflight(
         pool: &sqlx::PgPool,
@@ -927,7 +643,7 @@ impl Membership {
             role: command.prior_role,
             group_version: command.group_version,
         }));
-        if let Some(v) = command.retired {
+        if let Some(v) = &command.retired {
             for value in [v.group, v.member, v.entity] {
                 reply.extend_from_slice(&value.to_be_bytes());
             }
@@ -974,7 +690,7 @@ impl Membership {
         } else {
             None
         };
-        let command = Self {
+        let command = Self(record::Membership {
             channel,
             user,
             ts: p.ts,
@@ -985,7 +701,7 @@ impl Membership {
             group_version: p.group_version,
             retired,
             change,
-        };
+        });
         command.validate()?;
         Ok(Some(command))
     }
@@ -1039,7 +755,7 @@ mod moderation_codec {
             assert!(Membership::from_extended(1, 2, Change::AdminDissolve, &reply[..n]).is_err());
         }
         let m = Membership::from_extended(1, 2, Change::AdminDissolve, &reply)?.unwrap();
-        let v = m.retired.unwrap();
+        let v = m.retired.as_ref().unwrap();
         assert_eq!((v.group, v.member, v.entity), (11, 22, 33));
         reply[43] = 255;
         assert!(Membership::from_extended(1, 2, Change::AdminDissolve, &reply).is_err());

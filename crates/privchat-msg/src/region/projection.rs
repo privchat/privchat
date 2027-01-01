@@ -84,6 +84,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profile_notice_preserves_pts_but_never_bypasses_projection() -> Result<()> {
+        use privchat_internal::ports::ProjectionWire;
+        use privchat_msg::image::{common, placement};
+        let event: serde_json::Value = serde_json::from_slice(&super::super::difference::tests::entry(3, 9).data)?;
+        let mut profile = serde_json::json!({"GroupProfile":{
+            "channel":7, "operator":1, "previous_name":"old", "previous_description":null,
+            "name":"new", "description":null, "updated_at":10, "sync_version":12, "notice":event
+        }});
+        let raw = serde_json::to_vec(&profile)?;
+        let image: Image = serde_json::from_slice(&raw)?;
+        image.validate()?;
+        assert_eq!(image.position(), Some((7, 9)));
+        assert_eq!(serde_json::to_value(&image)?, profile);
+        let (effects, meta) = common(&raw)?.unwrap();
+        assert_eq!(effects.position, image.position());
+        assert!(effects.requires_projection && !meta.boundary);
+        let route = placement(&raw, |_| panic!("unexpected fallback"))?;
+        assert_eq!(route.partition, image.partition()?);
+        assert!(!route.delivery && route.scope.is_none());
+        assert_eq!(RemoteDecoder::decode(raw.clone())?.into_wire()?, raw);
+        profile["GroupProfile"]["channel"] = 8.into();
+        assert!(common(&serde_json::to_vec(&profile)?).is_err());
+        profile["GroupProfile"]["notice"] = serde_json::Value::Null;
+        assert!(common(&serde_json::to_vec(&profile)?).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn archived_channel_records_and_live_placement_match_logic() -> Result<()> {
         use privchat_msg::image::placement;
         for line in include_str!("../../tests/fixtures/channel-records.jsonl").lines() {

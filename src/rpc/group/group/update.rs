@@ -94,11 +94,10 @@ async fn update_profile_with_rename(
         .await
         .map_err(|error| RpcError::internal(format!("Group rename notice failed: {error}")))?;
         if crate::regional::enabled() {
-            Some(Box::new(
-                crate::regional::Image::capture(&mut tx, id as i64, None, None)
-                    .await
-                    .map_err(regional_error)?,
-            ))
+            let event = privchat_logic::timeline::capture(&mut tx, id as i64, None, None)
+                .await
+                .map_err(regional_error)?;
+            Some(Box::new(privchat_logic::image::ProfileNotice::V1(Box::new(event))))
         } else {
             None
         }

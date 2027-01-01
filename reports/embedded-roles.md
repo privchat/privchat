@@ -5095,3 +5095,26 @@ routed run replaced Logic, promoted PostgreSQL and switched from leader 1
 to 2. Preferences recovered and Direct repair replicated. ACK loss resulted
 in one commit and identical voter prefixes [54, 17]. The full recovery
 check took 23.077 s. These are functional results with the older SDK.
+
+### Single-region group replay and projection boundaries
+
+Msg validates canonical Membership, GroupJoinNotice and GroupProfile WAL
+records using the shared group-records feature. Membership alone has no
+timeline position. Join and rename notices preserve their event position
+and require projection. Logic checks the actual audience inside the write
+transaction. Legacy records with omitted versions remain readable.
+
+Local checks passed for Msg library (113), Msg binary (112), Logic (40),
+three PostgreSQL recovery tests and the remote moderation directory test.
+The two-group archive run recovered four groups and eight membership
+projections with voter prefixes [116, 792]. Routed ingress passed Logic
+replacement, PostgreSQL promotion and leader 1 to 2 with projection pending.
+A lost ACK produced one commit with the original ID. Recovery took 22.293 s
+including 15.592 s for SDK retry and history. Admin join verified the notice,
+PTS and recipients after joining. All voters reached [54, 17].
+
+Both runs used freshly compiled dev Msg and Logic with release Gate/File
+3507a9e and SDK 162e366. The runtime fixture had a stale source copy from
+parallel setup. It used the same scripts and prebuilt binaries copied from
+the verified build tree. These checks establish local functional behavior
+only. Release latency and 24-hour stability remain separate gates.

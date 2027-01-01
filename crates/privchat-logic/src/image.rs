@@ -5,13 +5,13 @@ use crate::{
     identity::{account, device, login, push, refresh},
     membership, relationship,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use privchat_internal::timeline::{MessageDeliveryReceiptRecord as Receipt, ReadCursor};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 
 /// Persisted protocol discriminator, checked against the protocol in privchat.
-pub const SYSTEM_MESSAGE_TYPE: u32 = 5;
+pub use privchat_internal::group_record::SYSTEM_MESSAGE_TYPE;
 
 impl privchat_internal::ports::ProjectionWire for Image {
     fn into_wire(self) -> Result<Vec<u8>> {
@@ -150,7 +150,9 @@ impl Image {
         if let Self::Relationship(r) = self {
             return r.validate();
         }
-        if let Self::Preference(c) = self { return c.validate(); }
+        if let Self::Preference(c) = self {
+            return c.validate();
+        }
         if let Self::RepairDirect(direct) = self {
             return direct.validate();
         }
@@ -173,7 +175,9 @@ impl Image {
         } = self
         {
             return privchat_internal::timeline::validate_send_denied(
-                *channel, *sender, *membership_version,
+                *channel,
+                *sender,
+                *membership_version,
             );
         }
         if let Self::Membership(change) = self {
@@ -191,10 +195,10 @@ impl Image {
             Self::Membership(change) => change.persist(tx).await,
             Self::GroupJoinNotice(j) => {
                 j.membership.persist(tx).await?;
-                j.check_audience(tx).await?;
+                membership::join_notice::check_audience(j, tx).await?;
                 persist_event(&j.notice, tx).await
             }
-            Self::GroupProfile(p) => p.persist(tx).await,
+            Self::GroupProfile(p) => persist_profile(p, tx).await,
             Self::Push(p) => p.persist(tx).await,
             Self::Account(a) => a.persist(tx).await,
             Self::Refresh(r) => r.persist(tx).await,
@@ -205,7 +209,9 @@ impl Image {
                 if let login::LoginAudit::Notified { id, method, .. } = log {
                     if method == "system" {
                         sqlx::query("DELETE FROM public.privchat_login_notices WHERE log_id=$1")
-                            .bind(id).execute(&mut **tx).await?;
+                            .bind(id)
+                            .execute(&mut **tx)
+                            .await?;
                     }
                 }
                 Ok(())
@@ -243,71 +249,25 @@ async fn persist_event(event: &Event, tx: &mut Transaction<'_, Postgres>) -> Res
     crate::timeline::persist(event, tx, SYSTEM_MESSAGE_TYPE).await
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct GroupProfile {
-    pub channel: i64,
-    pub operator: i64,
-    pub previous_name: String,
-    pub previous_description: Option<String>,
-    pub name: String,
-    pub description: Option<String>,
-    pub updated_at: i64,
-    pub sync_version: i64,
-    pub notice: Option<Box<Image>>,
-}
-impl GroupProfile {
-    fn position(&self) -> Option<(i64, i64)> {
-        match self.notice.as_deref() {
-            Some(i @ Image::V1(_)) => i.position(),
-            _ => None,
-        }
+pub use privchat_internal::group_record::{GroupProfile, ProfileNotice};
+
+async fn persist_profile(profile: &GroupProfile, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    crate::profile::ProfileUpdate {
+        channel: profile.channel,
+        operator: profile.operator,
+        previous_name: profile.previous_name.as_str(),
+        previous_description: profile.previous_description.as_deref(),
+        name: profile.name.as_str(),
+        description: profile.description.as_deref(),
+        updated_at: profile.updated_at,
+        sync_version: profile.sync_version,
     }
-    fn validate(&self) -> Result<()> {
-        let renamed = self.name != self.previous_name;
-        ensure!(
-            self.channel > 0
-                && self.operator > 0
-                && self.updated_at > 0
-                && self.sync_version > 0
-                && (renamed || self.description != self.previous_description),
-            "invalid group profile change"
-        );
-        ensure!(
-            renamed == self.notice.is_some(),
-            "missing or unexpected group notice"
-        );
-        if let Some(image) = self.notice.as_deref() {
-            let Image::V1(event) = image else {
-                anyhow::bail!("unexpected group notice type")
-            };
-            ensure!(
-                event.rename.is_none()
-                    && event.revoke.is_none()
-                    && event.commit["channel_id"].as_i64() == Some(self.channel),
-                "invalid group notice"
-            );
-            image.validate()?;
-        }
-        Ok(())
+    .persist(tx)
+    .await?;
+    if let Some(ProfileNotice::V1(event)) = profile.notice.as_deref() {
+        persist_event(event, tx).await?;
     }
-    async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-        crate::profile::ProfileUpdate {
-            channel: self.channel,
-            operator: self.operator,
-            previous_name: self.previous_name.as_str(),
-            previous_description: self.previous_description.as_deref(),
-            name: self.name.as_str(),
-            description: self.description.as_deref(),
-            updated_at: self.updated_at,
-            sync_version: self.sync_version,
-        }
-        .persist(tx)
-        .await?;
-        if let Some(Image::V1(event)) = self.notice.as_deref() {
-            persist_event(event, tx).await?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
+bincode = { version = "1.3", optional = true }
 hex = "0.4"
 url = { version = "2.5", optional = true }
 privchat-core = { path = "../privchat-core" }
@@ -25,6 +27,7 @@ tokio = { version = "1", features = ["sync"], optional = true }
 thiserror = { version = "1", optional = true }
 
 [features]
+group-records = ["dep:chrono", "dep:bincode", "dep:privchat-protocol"]
 directory-link = ["dep:url", "dep:msgtrans", "dep:tokio", "tokio/time", "tokio/rt", "tokio/macros"]
 msg-ingress = ["dep:tokio", "dep:thiserror", "dep:privchat-protocol", "dep:flatbuffers", "dep:hmac", "dep:sha2"]
 link = ["dep:msgtrans"]

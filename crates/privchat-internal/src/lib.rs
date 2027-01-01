@@ -571,6 +571,8 @@ pub fn split_response(b: Bytes) -> Result<(Option<Binding>, Bytes)> {
 }
 
 pub mod channel_record;
+#[cfg(feature = "group-records")]
+pub mod group_record;
 pub mod timeline;
 /// Opt-in diagnostics shared by the Gate and Msg binaries.
 pub mod timing;
