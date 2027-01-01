@@ -21,7 +21,7 @@ use tracing::{debug, error, info, trace, warn};
 
 mod link;
 use privchat_internal::gate_sessions;
-pub use link::GateDelivery;
+pub use gate_sessions::GateDelivery;
 
 use privchat_protocol::protocol::MessageType;
 use serde_json::Value;
@@ -2007,7 +2007,7 @@ impl ChatServer {
                 }
             });
         }
-        let (transport, routes) = if let Some((bind, keys)) = remote {
+        let (transport, delivery) = if let Some((bind, keys)) = remote {
             let (cert, key) = self.load_server_tls_material()?;
             let listener = self
                 .msg_listener
@@ -2023,15 +2023,16 @@ impl ChatServer {
                 ingress_keys,
                 directory: self.msg_directory.clone(),
             };
-            let (server, routes) = listener
+            listener
                 .build(backend, settings)
                 .await
-                .map_err(|e| ServerError::Internal(e.to_string()))?;
-            (server, Some(routes))
+                .map_err(|e| ServerError::Internal(e.to_string()))?
         } else {
-            (self.create_transport_server(backend).await?, None)
+            let server = self.create_transport_server(backend).await?;
+            let delivery = GateDelivery::local(&server);
+            (server, delivery)
         };
-        let delivery = Arc::new(GateDelivery::new(&transport, routes));
+        let delivery = Arc::new(delivery);
         self.notification_service
             .set_transport(delivery.clone())
             .await;

@@ -39,7 +39,7 @@ impl<B: port::Sessions> port::Listener<B> for Listener {
         &self,
         backend: Arc<B>,
         settings: port::Settings,
-    ) -> Result<(Arc<TransportServer>, Arc<dyn port::Routes>)> {
+    ) -> Result<(Arc<TransportServer>, port::GateDelivery)> {
         let port::Settings {
             bind,
             certificate: cert,
@@ -103,7 +103,8 @@ impl<B: port::Sessions> port::Listener<B> for Listener {
         ingress.server.set(Arc::downgrade(&server)).unwrap();
         ingress.watch();
         tracing::info!("Msg internal TLS listener {bind}");
-        Ok((server, routes))
+        let delivery = port::GateDelivery::new(&server, Some(routes));
+        Ok((server, delivery))
     }
 }
 // Only the link actor enqueues, including during its final disconnect.
@@ -187,7 +188,7 @@ struct Node {
 struct Routes {
     nodes: DashMap<SessionId, Node>,
     owners: DashMap<String, GateOwner>,
-    reverse: DashMap<SessionId, (SessionId, Origin, CancellationToken)>,
+    reverse: DashMap<SessionId, (SessionId, Arc<Origin>, CancellationToken)>,
     next: AtomicU64,
 }
 struct GateOwner {
@@ -268,7 +269,7 @@ impl Routes {
 }
 
 impl port::Routes for Routes {
-    fn resolve(&self, id: SessionId) -> Option<(SessionId, Origin, CancellationToken)> {
+    fn resolve(&self, id: SessionId) -> Option<(SessionId, Arc<Origin>, CancellationToken)> {
         self.reverse.get(&id).map(|entry| entry.value().clone())
     }
     fn delivery_live(
@@ -280,6 +281,29 @@ impl port::Routes for Routes {
     ) -> bool {
         Routes::delivery_live(self, id, link, origin, closing_ack)
     }
+}
+
+// The immutable OPEN origin can be shared by both directions. Compare
+// every field except the binding, which comes from the live application.
+fn matches_session(open: &Origin, incoming: &Origin, binding: Option<&Binding>) -> bool {
+    let Origin {
+        gate,
+        generation,
+        session,
+        client,
+        peer,
+        transport,
+        source,
+        binding: claimed,
+    } = incoming;
+    let direct_migration = *transport == 2 && client == peer && *source == 1;
+    gate == &open.gate
+        && *generation == open.generation
+        && *session == open.session
+        && *transport == open.transport
+        && *source == open.source
+        && claimed.as_ref() == binding
+        && (direct_migration || (*client == open.client && *peer == open.peer))
 }
 
 struct Ingress<B> {
@@ -502,9 +526,6 @@ impl<B: port::Sessions> Ingress<B> {
                 r.respond(Bytes::new()).await?;
                 return Ok(());
             };
-            self.routes
-                .reverse
-                .insert(id, (link, o.clone(), CancellationToken::new()));
             let mut info = ConnectionInfo::default();
             info.peer_addr = o.peer;
             info.session_id = id;
@@ -520,6 +541,9 @@ impl<B: port::Sessions> Ingress<B> {
                 _ => "tcp",
             }
             .into();
+            self.routes
+                .reverse
+                .insert(id, (link, Arc::new(o), CancellationToken::new()));
             self.backend.on_connected(id, info).await;
             r.respond(Bytes::from_static(b"ok")).await?;
             return Ok(());
@@ -530,19 +554,14 @@ impl<B: port::Sessions> Ingress<B> {
             }
             return Ok(());
         };
-        let (_, mut expected, retired) = self
+        let (opened_on, expected, retired) = self
             .routes
             .reverse
             .get(&id)
             .context("retired connection")?
             .clone();
         let (binding, current) = self.backend.current(id).await;
-        expected.binding = binding;
-        if expected.transport == 2 && o.transport == 2 && o.client == o.peer && o.source == 1 {
-            expected.client = o.client;
-            expected.peer = o.peer;
-        }
-        if expected != o || !current {
+        if opened_on != link || !current || !matches_session(&expected, &o, binding.as_ref()) {
             // A stale user session must not bring down every other user on this link.
             if let Some(r) = reply {
                 r.respond(Bytes::new()).await?;
@@ -721,6 +740,42 @@ mod retirement_tests {
     }
 
     #[test]
+    fn only_direct_quic_can_change_address_with_the_same_live_binding() {
+        let open = Origin {
+            gate: "east".into(),
+            generation: 3,
+            session: 7,
+            client: "127.0.0.1:1".parse().unwrap(),
+            peer: "127.0.0.1:1".parse().unwrap(),
+            transport: 2,
+            source: 1,
+            binding: None,
+        };
+        let binding = Binding {
+            generation: 4,
+            user: 9,
+            device: "a".into(),
+            epoch: 5,
+        };
+        let mut frame = open.clone();
+        frame.binding = Some(binding.clone());
+        frame.client.set_port(2);
+        assert!(!matches_session(&open, &frame, Some(&binding)));
+        frame.peer = frame.client;
+        assert!(matches_session(&open, &frame, Some(&binding)));
+        assert!(!matches_session(&open, &frame, None));
+        let mut other = open.clone();
+        other.source = 2;
+        frame.source = 2;
+        assert!(!matches_session(&other, &frame, Some(&binding)));
+        other.transport = 1;
+        frame.transport = 1;
+        other.source = 1;
+        frame.source = 1;
+        assert!(!matches_session(&other, &frame, Some(&binding)));
+    }
+
+    #[test]
     fn reverse_delivery_fences_late_receipts_and_expired_leases() {
         let routes = Routes::default();
         let link = SessionId::new(1);
@@ -768,17 +823,19 @@ mod retirement_tests {
             previous,
             (
                 other,
-                Origin {
+                Arc::new(Origin {
                     generation: 2,
                     ..origin.clone()
-                },
+                }),
                 retired.clone(),
             ),
         );
-        routes
-            .reverse
-            .insert(id, (link, origin.clone(), CancellationToken::new()));
+        routes.reverse.insert(
+            id,
+            (link, Arc::new(origin.clone()), CancellationToken::new()),
+        );
         let (original_link, original, cancellation) = view.resolve(previous).unwrap();
+        assert!(Arc::ptr_eq(&original, &view.resolve(previous).unwrap().1));
         assert_eq!(original_link, other);
         assert_eq!(original.generation, 2);
         assert!(!cancellation.is_cancelled());
@@ -834,10 +891,10 @@ mod retirement_tests {
         let replacement = CancellationToken::new();
         routes
             .reverse
-            .insert(old, (link, origin.clone(), token.clone()));
+            .insert(old, (link, Arc::new(origin.clone()), token.clone()));
         routes
             .reverse
-            .insert(current, (link, origin, replacement.clone()));
+            .insert(current, (link, Arc::new(origin), replacement.clone()));
         routes.retire(old);
         routes.retire(old);
         assert!(token.is_cancelled());

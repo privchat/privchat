@@ -1,13 +1,10 @@
 use super::PrivchatSessionHandler;
 use anyhow::{ensure, Context, Result};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use msgtrans::*;
 use privchat_internal::gate_sessions::{self as port, Routes};
 use privchat_internal::*;
-use std::{
-    sync::{Arc, Weak},
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Only for RPCs rejected before dispatch. Never send a synthetic success
@@ -421,119 +418,6 @@ impl Preflight {
             .connection_manager
             .force_close_session(id)
             .await;
-    }
-}
-
-fn dead() -> TransportError {
-    TransportError::connection_error("Gate session unavailable", true)
-}
-pub struct GateDelivery {
-    server: Weak<TransportServer>,
-    routes: Option<Arc<dyn Routes>>,
-}
-impl GateDelivery {
-    pub(crate) fn local(server: &Arc<TransportServer>) -> Self {
-        Self::new(server, None)
-    }
-    pub(super) fn new(server: &Arc<TransportServer>, routes: Option<Arc<dyn Routes>>) -> Self {
-        Self {
-            server: Arc::downgrade(server),
-            routes,
-        }
-    }
-    async fn remote(
-        &self,
-        id: SessionId,
-        op: u8,
-        biz: u8,
-        data: Bytes,
-    ) -> Result<Bytes, TransportError> {
-        let routes = self.routes.as_ref().unwrap();
-        let (link, origin, retired) = routes.resolve(id).ok_or_else(dead)?;
-        if retired.is_cancelled() || !routes.delivery_live(id, link, &origin, false) {
-            return Err(dead());
-        }
-        let mut buf = BytesMut::with_capacity(10 + data.len());
-        buf.put_u8(op);
-        buf.put_u64(origin.session);
-        buf.put_u8(biz);
-        buf.extend_from_slice(&data);
-        let server = self.server.upgrade().ok_or_else(dead)?;
-        let pending = server.request_with_options(
-            link,
-            buf.freeze(),
-            RequestOptions::new().timeout(Duration::from_secs(12)),
-        );
-        let result = tokio::select! {
-            biased;
-            _ = retired.cancelled(), if op != DROP_SESSION => return Err(dead()),
-            reply = tokio::time::timeout(Duration::from_secs(12), pending) => {
-                reply.map_err(|_| dead())??
-            },
-        };
-        if result.first() != Some(&1)
-            || !routes.delivery_live(id, link, &origin, op == DROP_SESSION)
-        {
-            return Err(dead());
-        }
-        Ok(result.slice(1..))
-    }
-    pub async fn send_with_options(
-        &self,
-        id: SessionId,
-        data: Bytes,
-        biz: u8,
-    ) -> Result<(), TransportError> {
-        if self.routes.is_none() {
-            self.server
-                .upgrade()
-                .ok_or_else(dead)?
-                .send_with_options(id, data, SendOptions::new().biz_type(biz))
-                .await?;
-        } else {
-            self.remote(id, WRITE, biz, data).await?;
-        }
-        Ok(())
-    }
-    pub async fn request_with_options(
-        &self,
-        id: SessionId,
-        data: Bytes,
-        biz: u8,
-    ) -> Result<Bytes, TransportError> {
-        if self.routes.is_none() {
-            self.server
-                .upgrade()
-                .ok_or_else(dead)?
-                .request_with_options(id, data, RequestOptions::new().biz_type(biz))
-                .await
-        } else {
-            self.remote(id, REQUEST, biz, data).await
-        }
-    }
-    pub async fn close_session(&self, id: SessionId) -> Result<(), TransportError> {
-        if self.routes.is_none() {
-            return self
-                .server
-                .upgrade()
-                .ok_or_else(dead)?
-                .close_session(id)
-                .await;
-        }
-        self.remote(id, DROP_SESSION, 0, Bytes::new())
-            .await
-            .map(|_| ())
-    }
-    pub async fn force_close_session(&self, id: SessionId) -> Result<(), TransportError> {
-        if self.routes.is_none() {
-            return self
-                .server
-                .upgrade()
-                .ok_or_else(dead)?
-                .force_close_session(id)
-                .await;
-        }
-        self.close_session(id).await
     }
 }
 

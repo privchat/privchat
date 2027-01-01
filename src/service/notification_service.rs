@@ -21,6 +21,7 @@
 //! UI 通过 get_channels / get_messages 从 SQLite 读取。
 //! 未来可扩展：其他联系用户的功能（如系统通知、提醒等）均可通过本服务下发。
 
+use privchat_internal::gate_sessions::GateDelivery;
 use msgtrans::SessionId;
 use privchat_protocol::protocol::{MessageType, PushMessageRequest};
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use crate::error::{Result, ServerError};
 /// 通知服务：向指定会话/用户推送消息等
 pub struct NotificationService {
     /// 传输层（运行时由 server 设置）
-    transport: Arc<RwLock<Option<Arc<crate::server::GateDelivery>>>>,
+    transport: Arc<RwLock<Option<Arc<GateDelivery>>>>,
 }
 
 impl NotificationService {
@@ -43,7 +44,7 @@ impl NotificationService {
     }
 
     /// 设置传输层（由 server 在启动时调用）
-    pub async fn set_transport(&self, transport: Arc<crate::server::GateDelivery>) {
+    pub async fn set_transport(&self, transport: Arc<GateDelivery>) {
         *self.transport.write().await = Some(transport);
     }
 
@@ -53,7 +54,7 @@ impl NotificationService {
         session_id: &SessionId,
         message: &PushMessageRequest,
     ) -> Result<()> {
-        let guard = self.transport.read().await;
+        let guard = self.transport.read().await.clone();
         let transport = guard
             .as_ref()
             .ok_or_else(|| ServerError::Internal("TransportServer 未初始化".to_string()))?;

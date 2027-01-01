@@ -26,6 +26,7 @@
 use anyhow::Result;
 use dashmap::DashMap;
 use futures::{stream, StreamExt};
+use privchat_internal::gate_sessions::GateDelivery;
 use msgtrans::SessionId;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -205,40 +206,47 @@ fn classify_transport_error(error: &msgtrans::TransportError) -> DeliveryFailure
 async fn deliver_sessions_concurrently<F, Fut>(
     sessions: Vec<SessionId>,
     route_timeout: Duration,
+    payload: Vec<u8>,
     send: F,
 ) -> Vec<(SessionId, SessionAttemptOutcome)>
 where
-    F: Fn(SessionId) -> Fut + Clone,
+    F: Fn(SessionId, bytes::Bytes) -> Fut,
     Fut: Future<Output = std::result::Result<bool, SessionSendFailure>>,
 {
+    let payload = bytes::Bytes::from(payload);
+    let attempt = |session_id, payload| {
+        let send = &send;
+        async move {
+            let pending = send(session_id, payload);
+            let outcome = match tokio::time::timeout(route_timeout, pending).await {
+                Ok(Ok(acknowledged)) => SessionAttemptOutcome::Success { acknowledged },
+                Ok(Err(SessionSendFailure::Transport(error))) => {
+                    SessionAttemptOutcome::Failure {
+                        classification: classify_transport_error(&error),
+                        detail: error.to_string(),
+                    }
+                }
+                Ok(Err(SessionSendFailure::Classified {
+                    classification,
+                    detail,
+                })) => SessionAttemptOutcome::Failure {
+                    classification,
+                    detail,
+                },
+                Err(_) => SessionAttemptOutcome::Failure {
+                    classification: DeliveryFailureClassification::RouteTimeout,
+                    detail: format!("route timeout after {}ms", route_timeout.as_millis()),
+                },
+            };
+            (session_id, outcome)
+        }
+    };
+    if let [id] = sessions.as_slice() {
+        return vec![attempt(*id, payload).await];
+    }
     let concurrency = sessions.len().max(1);
     stream::iter(sessions)
-        .map(|session_id| {
-            let send = send.clone();
-            async move {
-                let outcome = match tokio::time::timeout(route_timeout, send(session_id)).await {
-                    Ok(Ok(acknowledged)) => SessionAttemptOutcome::Success { acknowledged },
-                    Ok(Err(SessionSendFailure::Transport(error))) => {
-                        SessionAttemptOutcome::Failure {
-                            classification: classify_transport_error(&error),
-                            detail: error.to_string(),
-                        }
-                    }
-                    Ok(Err(SessionSendFailure::Classified {
-                        classification,
-                        detail,
-                    })) => SessionAttemptOutcome::Failure {
-                        classification,
-                        detail,
-                    },
-                    Err(_) => SessionAttemptOutcome::Failure {
-                        classification: DeliveryFailureClassification::RouteTimeout,
-                        detail: format!("route timeout after {}ms", route_timeout.as_millis()),
-                    },
-                };
-                (session_id, outcome)
-            }
-        })
+        .map(|session_id| attempt(session_id, payload.clone()))
         .buffer_unordered(concurrency)
         .collect()
         .await
@@ -287,7 +295,7 @@ pub struct ConnectionManager {
     ownership_registry: Arc<RwLock<Option<Arc<crate::infra::SessionOwnershipRegistry>>>>,
 
     /// TransportServer 引用（用于主动关闭连接）
-    pub transport_server: Arc<RwLock<Option<Arc<crate::server::GateDelivery>>>>,
+    pub transport_server: Arc<RwLock<Option<Arc<GateDelivery>>>>,
 }
 
 impl Default for ConnectionManager {
@@ -321,11 +329,11 @@ impl ConnectionManager {
     }
 
     pub async fn set_transport_server(&self, server: Arc<msgtrans::TransportServer>) {
-        self.set_delivery(Arc::new(crate::server::GateDelivery::local(&server)))
+        self.set_delivery(Arc::new(GateDelivery::local(&server)))
             .await;
     }
 
-    pub(crate) async fn set_delivery(&self, server: Arc<crate::server::GateDelivery>) {
+    pub(crate) async fn set_delivery(&self, server: Arc<GateDelivery>) {
         let mut transport = self.transport_server.write().await;
         *transport = Some(server);
         info!("✅ ConnectionManager: TransportServer 已设置");
@@ -521,7 +529,7 @@ impl ConnectionManager {
             // 异步关闭旧连接（§4.2 Step 4），不阻塞本路径
             let transport = self.transport_server.clone();
             tokio::spawn(async move {
-                let guard = transport.read().await;
+                let guard = transport.read().await.clone();
                 if let Some(server) = guard.as_ref() {
                     if let Err(e) = server.close_session(old_sid).await {
                         warn!(
@@ -789,7 +797,7 @@ impl ConnectionManager {
             // 这里调 transport.close_session 而不复用 force_close_session()，
             // 因为后者会再做一次 state mutation（Authenticated → Closing），
             // 而我们已经在 guard 内完成状态切换；保持单一职责更清晰。
-            let transport = self.transport_server.read().await;
+            let transport = self.transport_server.read().await.clone();
             if let Some(server) = transport.as_ref() {
                 match server.close_session(sid).await {
                     Ok(_) => {
@@ -839,7 +847,7 @@ impl ConnectionManager {
             }
         }
 
-        let transport = self.transport_server.read().await;
+        let transport = self.transport_server.read().await.clone();
         if let Some(server) = transport.as_ref() {
             if let Err(e) = server.force_close_session(session_id).await {
                 warn!(
@@ -960,11 +968,10 @@ impl ConnectionManager {
     // spec §6：消息投递热路径
     // ---------------------------------------------------------------------
 
-    async fn apply_delivery_attempts(
+    async fn apply_local_delivery_attempts(
         &self,
         user_id: u64,
         server_message_id: u64,
-        owner_by_session: &HashMap<SessionId, String>,
         attempts: Vec<(SessionId, SessionAttemptOutcome)>,
         report: &mut DeliveryReport,
     ) {
@@ -1033,10 +1040,7 @@ impl ConnectionManager {
                     );
                     report.push_failure(FailedSessionDelivery {
                         session_id,
-                        owner_node_id: owner_by_session
-                            .get(&session_id)
-                            .cloned()
-                            .unwrap_or_else(|| self.local_node_id.clone()),
+                        owner_node_id: self.local_node_id.clone(),
                         classification,
                         detail,
                         cleaned_up,
@@ -1065,7 +1069,8 @@ impl ConnectionManager {
         let mut filtered_not_auth = 0u64;
         let mut filtered_superseded = 0u64;
         let mut filtered_missing_b = 0u64;
-        let live_sessions: Vec<(SessionId, String)> = {
+        let mut remote_sessions = Vec::new();
+        let local_sessions: Vec<SessionId> = {
             let Some(a_entry) = self.index_a.get(&user_id) else {
                 crate::infra::metrics::increment_delivery_zero_success(1);
                 return Ok(DeliveryReport::default());
@@ -1090,7 +1095,12 @@ impl ConnectionManager {
                             filtered_superseded += 1;
                             None
                         } else {
-                            Some((*sid, b.owner_node_id.clone()))
+                            if b.owner_node_id == self.local_node_id {
+                                Some(*sid)
+                            } else {
+                                remote_sessions.push((*sid, b.owner_node_id.clone()));
+                                None
+                            }
                         }
                     }
                 })
@@ -1112,7 +1122,8 @@ impl ConnectionManager {
 
         // [DIAG: PUSH_ROUTE_TARGET] 逐 session 投递诊断（排查 stale session / 收不到消息）。
         // 打印该 user 在 Index A 的全部设备条目（含被过滤的）+ 本次实际投递目标集合。
-        {
+        let attempted = local_sessions.len() + remote_sessions.len();
+        if tracing::enabled!(target: "diag.push_route", tracing::Level::TRACE) {
             let snapshot: Vec<String> = match self.index_a.get(&user_id) {
                 Some(a) => a
                     .value()
@@ -1135,28 +1146,25 @@ impl ConnectionManager {
                 user_id = user_id,
                 server_message_id = message.server_message_id,
                 index_a_entries = snapshot.len(),
-                live_targets = live_sessions.len(),
+                live_targets = attempted,
                 filtered_not_auth = filtered_not_auth,
                 filtered_superseded = filtered_superseded,
                 filtered_missing_b = filtered_missing_b,
                 "[PUSH_ROUTE_TARGET] index_a=[{}] live_targets={:?}",
                 snapshot.join(" | "),
-                live_sessions.iter().map(|(s, _)| s.to_string()).collect::<Vec<_>>().join(",")
+                local_sessions.iter().chain(remote_sessions.iter().map(|(s, _)| s)).map(|s| s.to_string()).collect::<Vec<_>>().join(",")
             );
         }
 
-        if live_sessions.is_empty() {
+        if attempted == 0 {
             crate::infra::metrics::increment_delivery_zero_success(1);
             return Ok(DeliveryReport::default());
         }
 
         let mut report = DeliveryReport {
-            attempted: live_sessions.len(),
+            attempted,
             ..DeliveryReport::default()
         };
-        let (local_sessions, remote_sessions): (Vec<_>, Vec<_>) = live_sessions
-            .into_iter()
-            .partition(|(_, owner_node_id)| owner_node_id == &self.local_node_id);
         for (session_id, owner_node_id) in remote_sessions {
             report.push_failure(FailedSessionDelivery {
                 session_id,
@@ -1167,13 +1175,17 @@ impl ConnectionManager {
             });
         }
 
+        if local_sessions.is_empty() {
+            crate::infra::metrics::increment_delivery_zero_success(1);
+            return Ok(report);
+        }
         let server = self.transport_server.read().await.clone();
         let Some(server) = server else {
             warn!("⚠️ ConnectionManager: TransportServer 未设置，无法投递");
-            for (session_id, owner_node_id) in local_sessions {
+            for session_id in local_sessions {
                 report.push_failure(FailedSessionDelivery {
                     session_id,
-                    owner_node_id,
+                    owner_node_id: self.local_node_id.clone(),
                     classification: DeliveryFailureClassification::TransportUnavailable,
                     detail: "TransportServer is not configured".to_string(),
                     cleaned_up: false,
@@ -1185,23 +1197,19 @@ impl ConnectionManager {
 
         let payload = privchat_protocol::encode_message(message)
             .map_err(|e| anyhow::anyhow!("encode PushMessageRequest failed: {}", e))?;
-        let owner_by_session: HashMap<SessionId, String> = local_sessions.iter().cloned().collect();
         let receipt_required = message.setting.need_receipt;
         let attempts = deliver_sessions_concurrently(
-            local_sessions
-                .into_iter()
-                .map(|(session_id, _)| session_id)
-                .collect(),
+            local_sessions,
             ROUTE_TIMEOUT,
-            move |session_id| {
+            payload,
+            move |session_id, payload| {
                 let server = server.clone();
-                let payload = payload.clone();
                 async move {
                     let biz_type =
                         privchat_protocol::protocol::MessageType::PushMessageRequest as u8;
                     if !receipt_required {
                         return server
-                            .send_with_options(session_id, payload.into(), biz_type)
+                            .send_with_options(session_id, payload, biz_type)
                             .await
                             .map(|_| false)
                             .map_err(SessionSendFailure::Transport);
@@ -1217,7 +1225,7 @@ impl ConnectionManager {
                     // expire without cancelling and leaking the tracker entry.
                     let request = tokio::spawn(async move {
                         server
-                            .request_with_options(session_id, payload.into(), options)
+                            .request_with_options(session_id, payload, options)
                             .await
                     });
                     let response = request
@@ -1248,10 +1256,9 @@ impl ConnectionManager {
         )
         .await;
 
-        self.apply_delivery_attempts(
+        self.apply_local_delivery_attempts(
             user_id,
             message.server_message_id,
-            &owner_by_session,
             attempts,
             &mut report,
         )
@@ -1374,7 +1381,7 @@ impl ConnectionManager {
         session_id: SessionId,
         message: &privchat_protocol::protocol::PushMessageRequest,
     ) -> Result<usize> {
-        let transport = self.transport_server.read().await;
+        let transport = self.transport_server.read().await.clone();
         let Some(server) = transport.as_ref() else {
             warn!("⚠️ ConnectionManager: TransportServer 未设置，无法投递");
             return Ok(0);
@@ -1924,6 +1931,8 @@ mod tests {
     async fn delivery_attempts_run_concurrently() {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
+        let data = vec![7u8; 65536];
+        let address = data.as_ptr() as usize;
         let attempts = deliver_sessions_concurrently(
             vec![
                 SessionId::new(8101),
@@ -1931,13 +1940,15 @@ mod tests {
                 SessionId::new(8103),
             ],
             Duration::from_secs(1),
+            data,
             {
                 let active = active.clone();
                 let max_active = max_active.clone();
-                move |_| {
+                move |_, payload| {
                     let active = active.clone();
                     let max_active = max_active.clone();
                     async move {
+                        assert_eq!(payload.as_ptr() as usize, address);
                         let current = active.fetch_add(1, Ordering::SeqCst) + 1;
                         max_active.fetch_max(current, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1960,11 +1971,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_payload_preserves_device_ack_when_a_peer_times_out() {
+        let fast = SessionId::new(8151);
+        let stalled = SessionId::new(8152);
+        let attempts = deliver_sessions_concurrently(
+            vec![stalled, fast],
+            Duration::from_millis(10),
+            vec![7; 128],
+            |id, bytes| async move {
+                if id == stalled {
+                    std::future::pending::<()>().await;
+                }
+                Ok(bytes.len() == 128)
+            },
+        )
+        .await;
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().any(|(id, result)| {
+            *id == fast && matches!(result, SessionAttemptOutcome::Success { acknowledged: true })
+        }));
+        assert!(attempts.iter().any(|(id, result)| {
+            *id == stalled && matches!(result, SessionAttemptOutcome::Failure {
+                classification: DeliveryFailureClassification::RouteTimeout, ..
+            })
+        }));
+    }
+
+    #[tokio::test]
     async fn route_timeout_is_classified_without_dead_cleanup() {
         let attempts = deliver_sessions_concurrently(
             vec![SessionId::new(8201)],
             Duration::from_millis(5),
-            |_| async {
+            Vec::new(),
+            |_, _| async {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok(false)
             },
@@ -2000,7 +2039,6 @@ mod tests {
             .register_connection(82, "slow-device".to_string(), session_id)
             .await
             .unwrap();
-        let owners = HashMap::from([(session_id, "node-a".to_string())]);
         let attempts = vec![(
             session_id,
             SessionAttemptOutcome::Failure {
@@ -2014,7 +2052,7 @@ mod tests {
         };
 
         manager
-            .apply_delivery_attempts(82, 456, &owners, attempts, &mut report)
+            .apply_local_delivery_attempts(82, 456, attempts, &mut report)
             .await;
 
         assert!(report.failed_sessions[0].cleaned_up);
@@ -2030,7 +2068,6 @@ mod tests {
             .await
             .unwrap();
 
-        let owners = HashMap::from([(session_id, "node-a".to_string())]);
         let attempts = vec![(
             session_id,
             SessionAttemptOutcome::Failure {
@@ -2043,7 +2080,7 @@ mod tests {
             ..DeliveryReport::default()
         };
         manager
-            .apply_delivery_attempts(83, 123, &owners, attempts, &mut report)
+            .apply_local_delivery_attempts(83, 123, attempts, &mut report)
             .await;
 
         assert_eq!(report.failed_count(), 1);
@@ -2062,7 +2099,6 @@ mod tests {
             .await
             .unwrap();
 
-        let owners = HashMap::from([(session_id, "node-a".to_string())]);
         let attempts = vec![(
             session_id,
             SessionAttemptOutcome::Success { acknowledged: true },
@@ -2072,7 +2108,7 @@ mod tests {
             ..DeliveryReport::default()
         };
         manager
-            .apply_delivery_attempts(835, 456, &owners, attempts, &mut report)
+            .apply_local_delivery_attempts(835, 456, attempts, &mut report)
             .await;
 
         assert_eq!(report.successful_sessions, vec![session_id]);
@@ -2094,10 +2130,6 @@ mod tests {
             .await
             .unwrap();
 
-        let owners = HashMap::from([
-            (successful, "node-a".to_string()),
-            (half_open, "node-a".to_string()),
-        ]);
         let attempts = vec![
             (
                 successful,
@@ -2118,7 +2150,7 @@ mod tests {
             ..DeliveryReport::default()
         };
         manager
-            .apply_delivery_attempts(837, 789, &owners, attempts, &mut report)
+            .apply_local_delivery_attempts(837, 789, attempts, &mut report)
             .await;
 
         assert_eq!(report.successful_sessions, vec![successful]);

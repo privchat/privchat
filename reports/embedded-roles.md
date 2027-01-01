@@ -5336,3 +5336,60 @@ signed byte ranges, original upload session recovery after SIGKILL and
 13 committed heads/counts. It also admitted an authorized send during
 a stalled stats request. The monolith then passed the same TCP client
 phases (1–5, 8 and 11–14).
+
+### Device fanout and reverse delivery
+
+Msg now binds the Gate delivery handle to its own listener and route table.
+The monolith binds a local transport. The application no longer constructs
+Gate control frames or holds the transport handle read lock during a send
+or a disconnect. The internal adapter still copies the body into each
+contiguous Gate frame. No wire or protocol changes are required.
+
+The previous dispatcher cloned a closure containing an encoded Vec for
+each device and cloned that Vec again inside the closure. The new path
+shares Bytes across devices and moves it directly for a single target.
+It builds no per-message local owner map. Detailed device diagnostics
+only take a second index snapshot when the trace target is enabled.
+
+Run `bash scripts/bench_device_payload.sh` with the locked bytes crate
+cached. Three local release runs on a shared host produced these ranges
+of nine-sample medians, in ns per fanout to three devices.
+
+| Payload | Previous copy pattern | Shared bytes |
+| --- | ---: | ---: |
+| 256 B | 227.6–524.1 | 83.1–128.2 |
+| 4 KiB | 690.3–1050.1 | 188.5–191.2 |
+| 64 KiB | 21348.1–38926.8 | 1135.9–1188.9 |
+
+The microbenchmark models allocation and cloning with the same fresh
+input copy on both sides. It excludes scheduling, encoding, network I/O,
+Raft and projection. Use the release load tests for throughput and p99.
+
+On the development build, the concurrent fanout test checked that three
+device futures use the original 64 KiB allocation. A peer timeout did not
+discard another device's ACK. Direct QUIC migration, rejection of changed
+proxy addresses, duplicate slots and late receipts passed. Tests passed
+for the Msg kernel (124), split CLI (1), Msg binary (113) and application
+(624), with 32 opt-in tests ignored. The four script suites passed 99 tests.
+In local two-group SIGKILL tests with release SDK helpers, the original
+ID survived lost ACKs with a single commit. Direct and routed read
+reconciliation took 10.370 s and 15.262 s respectively, with matching
+three-voter applied prefixes [31, 15] and [54, 17]. The routed run included
+Logic replacement and PostgreSQL promotion.
+
+Separately, the earlier release candidate abe10f6 with SDK ae6b22a
+failed 1/6 remote burst trials (phase3-20270101163421). Round 2 with four
+groups recorded sender p99 1497.227 ms against the 1000 ms limit. None
+of the three unaffected workers completed in 12 s. All 400 IDs, PTS and
+dispatch rows persisted. The host reported one-minute load 24.13. SDK
+head actor queue wait reached 872 ms on worker 1, group 1 ReadIndex
+process maximum was 1004 ms and group 2 delivery proposal maximum was
+1131 ms. These values cover different scopes and cannot be added or
+used to attribute the failure to a single component. This candidate did
+not qualify for long testing. The new dispatcher still needs release
+burst and soak results.
+
+The development monolith and four-service directory run both passed
+TCP client phases 1–5, 8 and 11–14. The latter verified 13 committed
+heads/counts, two File publications, signed ranges and resumption of the
+original upload session following SIGKILL.
