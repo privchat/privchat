@@ -142,6 +142,16 @@ jobs:
       - name: Server compile check (sqlx online)
         run: RUSTC_WRAPPER= cargo check
 
+      - name: Raft coordinator WAL and PTS reads
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/raft-coordinator-reads.log"
+          RUSTC_WRAPPER= cargo test --locked -p privchat-msg --bin privchat-msg \
+            region::difference::tests:: -- --test-threads=1 --format=pretty | tee "$log"
+          # Cargo succeeds even when a stale filter selects no tests.
+          grep -Fx 'test region::difference::tests::batch_heads_reuse_one_view_and_require_consistent_journal_indexes ... ok' "$log"
+          grep -Fx 'test region::difference::tests::routed_head_needs_all_quorums_and_an_exact_epoch ... ok' "$log"
+
       - name: Channel read cursor gate tests
         run: RUSTC_WRAPPER= cargo test --test channel_read_cursor_gate_test -- --nocapture
 
