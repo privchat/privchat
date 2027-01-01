@@ -174,6 +174,10 @@ impl DispatchOutboxStore {
         Self { pool, repository: None }
     }
 
+    pub(crate) fn for_repository(repo: Arc<PgMessageRepository>) -> Self {
+        Self { pool: Arc::new(repo.pool().clone()), repository: Some(repo) }
+    }
+
     pub(crate) async fn claim_recovery_hint(
         &self,
         request_id: uuid::Uuid,
@@ -181,6 +185,9 @@ impl DispatchOutboxStore {
         user_id: i64,
         key_fingerprint: &str,
     ) -> Result<(RecoveryAudit, bool)> {
+        if let Some((remote, regional)) = self.remote_writer() {
+            return Ok(dispatch::recovery::claim(&remote, regional, request_id, event_id, user_id, key_fingerprint).await?);
+        }
         Ok(dispatch::Store(&self.pool)
             .claim_recovery_hint(request_id, event_id, user_id, key_fingerprint)
             .await?)
@@ -189,10 +196,15 @@ impl DispatchOutboxStore {
     pub(crate) async fn record_recovery_result(
         &self,
         request_id: uuid::Uuid,
+        event_id: i64,
+        user_id: i64,
         notified_sessions: i32,
     ) -> Result<()> {
+        if let Some((remote, regional)) = self.remote_writer() {
+            return Ok(dispatch::recovery::finish(&remote, regional, request_id, event_id, user_id, notified_sessions).await?);
+        }
         Ok(dispatch::Store(&self.pool)
-            .record_recovery_result(request_id, notified_sessions)
+            .record_recovery_result(request_id, event_id, user_id, notified_sessions)
             .await?)
     }
 
@@ -1500,7 +1512,11 @@ mod tests {
         assert_ne!(first_a, first_b);
         assert_eq!((row.channel_id, row.wire_channel_type), (CHANNEL_ID, 1));
         assert_eq!(row.notified_sessions, None);
-        store.record_recovery_result(id, 0).await.unwrap();
+        store.record_recovery_result(id, EVENT_ID, RECIPIENT_ID, 0).await.unwrap();
+        store.record_recovery_result(id, EVENT_ID, RECIPIENT_ID, 0).await.unwrap();
+        assert!(matches!(store.record_recovery_result(id, EVENT_ID, RECIPIENT_ID, 1).await, Err(ServerError::Duplicate(_))));
+        assert!(matches!(store.record_recovery_result(id, EVENT_ID, SENDER_ID, 0).await, Err(ServerError::Duplicate(_))));
+        assert!(matches!(store.record_recovery_result(uuid::Uuid::new_v4(), EVENT_ID, RECIPIENT_ID, 0).await, Err(ServerError::NotFound(_))));
         assert_eq!(claim().await.unwrap().0.notified_sessions, Some(0));
         assert!(matches!(
             store

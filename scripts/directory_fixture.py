@@ -1159,6 +1159,7 @@ GRANT SELECT,INSERT ON privchat_messages,privchat_message_dedup,privchat_client_
 GRANT USAGE ON SEQUENCE privchat_channel_entity_sync_version_seq,privchat_commit_log_id_seq TO message_writer;
 GRANT SELECT,INSERT,UPDATE(notify_batch,notify_owner,notify_due,notify_attempts,notify_sent)
     ON privchat_message_delivery_receipts TO message_writer;
+GRANT SELECT,INSERT,UPDATE(notified_sessions) ON privchat_timeline_recovery_audit TO message_writer;
 GRANT UPDATE(state,last_error,next_attempt_at,lease_owner,lease_until,attempts,lease_token)
     ON privchat_message_dispatch_recipient TO message_writer;
 GRANT DELETE,UPDATE(status,dispatched_at) ON privchat_message_dispatch_outbox TO message_writer;

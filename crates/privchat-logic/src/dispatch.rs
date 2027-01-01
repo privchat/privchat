@@ -20,6 +20,8 @@ pub const DEAD_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
 #[cfg(feature = "directory-link")]
 pub mod claim;
+#[cfg(feature = "directory-link")]
+pub mod recovery;
 
 #[derive(Debug, Clone, FromRow)]
 #[cfg_attr(
@@ -123,6 +125,21 @@ impl Store<'_> {
         user_id: i64,
         key_fingerprint: &str,
     ) -> Result<(RecoveryAudit, bool)> {
+        let mut conn = self
+            .0
+            .acquire()
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        Self::claim_hint_in(&mut conn, request_id, event_id, user_id, key_fingerprint).await
+    }
+
+    async fn claim_hint_in(
+        conn: &mut sqlx::PgConnection,
+        request_id: uuid::Uuid,
+        event_id: i64,
+        user_id: i64,
+        key_fingerprint: &str,
+    ) -> Result<(RecoveryAudit, bool)> {
         let inserted = sqlx::query_as::<_, RecoveryAudit>(
             r#"
             INSERT INTO privchat_timeline_recovery_audit
@@ -146,7 +163,7 @@ impl Store<'_> {
         .bind(user_id)
         .bind(key_fingerprint)
         .bind(chrono::Utc::now().timestamp_millis())
-        .fetch_optional(self.0)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| Error::Database(format!("record timeline recovery: {e}")))?;
         if let Some(audit) = inserted {
@@ -157,7 +174,7 @@ impl Store<'_> {
              FROM privchat_timeline_recovery_audit WHERE request_id = $1",
         )
         .bind(request_id)
-        .fetch_optional(self.0)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| Error::Database(format!("read timeline recovery audit: {e}")))?
         .ok_or_else(|| Error::NotFound("Eligible dead recipient not found".into()))?;
@@ -170,17 +187,46 @@ impl Store<'_> {
     pub async fn record_recovery_result(
         &self,
         request_id: uuid::Uuid,
+        event_id: i64,
+        user_id: i64,
         notified_sessions: i32,
     ) -> Result<()> {
-        sqlx::query(
+        let mut conn = self
+            .0
+            .acquire()
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        Self::finish_hint_in(&mut conn, request_id, event_id, user_id, notified_sessions).await
+    }
+
+    async fn finish_hint_in(
+        conn: &mut sqlx::PgConnection,
+        request_id: uuid::Uuid,
+        event_id: i64,
+        user_id: i64,
+        notified_sessions: i32,
+    ) -> Result<()> {
+        let updated = sqlx::query(
             "UPDATE privchat_timeline_recovery_audit SET notified_sessions = $2
-             WHERE request_id = $1 AND notified_sessions IS NULL",
+             WHERE request_id = $1 AND event_id=$3 AND user_id=$4 AND notified_sessions IS NULL",
         )
         .bind(request_id)
         .bind(notified_sessions)
-        .execute(self.0)
+        .bind(event_id)
+        .bind(user_id)
+        .execute(&mut *conn)
         .await
         .map_err(|e| Error::Database(format!("complete timeline recovery audit: {e}")))?;
+        if updated.rows_affected() == 1 {
+            return Ok(());
+        }
+        let prior=sqlx::query_as::<_, (i64,i64,Option<i32>)>(
+            "SELECT event_id,user_id,notified_sessions FROM privchat_timeline_recovery_audit WHERE request_id=$1"
+        ).bind(request_id).fetch_optional(conn).await.map_err(|e|Error::Database(e.to_string()))?
+        .ok_or_else(||Error::NotFound("Recovery request not found".into()))?;
+        if prior != (event_id, user_id, Some(notified_sessions)) {
+            return Err(Error::Duplicate("Recovery request ID already used".into()));
+        }
         Ok(())
     }
 

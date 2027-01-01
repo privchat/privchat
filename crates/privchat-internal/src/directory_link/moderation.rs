@@ -40,6 +40,7 @@ pub enum Query<'a> {
     DispatchComplete(bool, &'a [u8]),
     DispatchMaintenance(bool, u8, u16),
     DispatchClaim(bool, i64, u8, Uuid),
+    DispatchRecovery(bool, &'a [u8]),
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
@@ -140,6 +141,10 @@ impl<'a> Query<'a> {
                 b.put_u8(20);
                 b.put_i64(channel);
                 b.put_i64(version);
+            }
+            Self::DispatchRecovery(regional, data) => {
+                b.put_u8(if regional { 93 } else { 92 });
+                b.extend_from_slice(data);
             }
             Self::DispatchClaim(regional, event, limit, id) => {
                 b.put_u8(if regional { 91 } else { 90 });
@@ -633,6 +638,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 39 | 40) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
             return Ok((token, Self::Relationship(r.0, kind == 39)));
+        }
+        if matches!(kind, 92 | 93) {
+            ensure!(matches!((r.0.first(), r.0.len()), (Some(1), 56) | (Some(2), 37)), "invalid recovery request");
+            return Ok((token, Self::DispatchRecovery(kind == 93, r.0)));
         }
         if matches!(kind, 90 | 91) {
             let event = r.number()?;
@@ -1165,6 +1174,10 @@ impl Remote<'_> {
             .moderation_call(Query::Position(channel, version), self.trace)
             .await?;
         decode_position(&reply, channel, version)
+    }
+
+    pub async fn dispatch_recovery(&self, regional: bool, data: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::DispatchRecovery(regional, data), self.trace).await
     }
 
     pub async fn dispatch_claim(&self, regional: bool, event: i64, limit: u8, id: Uuid) -> Result<Bytes> {

@@ -3161,6 +3161,7 @@ async fn check_dispatch_complete(
     assert_eq!(status().await?, 0);
     assert_eq!(maintain(link, regional, Expire, 1).await?, 1);
     assert_eq!(status().await?, 2);
+    Box::pin(check_recovery_audit(link, regional, event, peer, sender)).await?;
     // A two-day-old DEAD event still needs its recovery window.
     sqlx::query("UPDATE privchat_message_dispatch_outbox SET created_at=(extract(epoch FROM now())*1000)::bigint-172800000 WHERE event_id=$1")
         .bind(event).execute(pool).await?;
@@ -3175,5 +3176,32 @@ async fn check_dispatch_complete(
          AND NOT EXISTS(SELECT FROM privchat_message_dispatch_recipient WHERE event_id=$1)"
     ).bind(event).fetch_one(pool).await?);
     sqlx::query("DELETE FROM privchat_commit_log WHERE id=$1").bind(event).execute(pool).await?;
+    Ok(())
+}
+
+async fn check_recovery_audit(
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    regional: bool,
+    event: i64,
+    user: i64,
+    other: i64,
+) -> Result<()> {
+    use privchat_logic::dispatch::{recovery::{claim, finish}, Error};
+    let id = uuid::Uuid::new_v4();
+    let fp = "sha256:0123456789abcdef";
+    let request = || claim(link, regional, id, event, user, fp);
+    let (a, b) = tokio::join!(request(), request());
+    let (row, first) = a?;
+    assert_ne!(first, b?.1);
+    assert_eq!(row.notified_sessions, None);
+    assert_eq!(row.wire_channel_type, if regional { 2 } else { 1 });
+    for _ in 0..2 {
+        finish(link, regional, id, event, user, 2).await?;
+    }
+    assert!(matches!(finish(link, regional, id, event, user, 3).await, Err(Error::Duplicate(_))));
+    assert!(matches!(claim(link, regional, id, event, other, fp).await, Err(Error::Duplicate(_))));
+    let (row, first) = request().await?;
+    assert!(!first);
+    assert_eq!(row.notified_sessions, Some(2));
     Ok(())
 }

@@ -2384,9 +2384,7 @@ async fn recover_timeline_recipient(
         headers.get("X-Service-Key").and_then(|key| key.to_str().ok())
             .ok_or_else(|| ServerError::Unauthorized("Missing service key".into()))?,
     );
-    let store = crate::service::committed_timeline_delivery_service::DispatchOutboxStore::new(
-        std::sync::Arc::new(state.readiness_db.clone()),
-    );
+    let store = &state.dispatch_store;
     let (audit, fresh) = store.claim_recovery_hint(
         request.request_id, event_id, user_id, &key_fingerprint,
     ).await?;
@@ -2400,7 +2398,7 @@ async fn recover_timeline_recipient(
         ).await?;
         let count = i32::try_from(count)
             .map_err(|_| ServerError::Internal("Notification count exceeds range".into()))?;
-        store.record_recovery_result(request.request_id, count).await?;
+        store.record_recovery_result(request.request_id, event_id, user_id, count).await?;
         notified = Some(count);
     }
     Ok(ApiEnvelope::ok(json!({
