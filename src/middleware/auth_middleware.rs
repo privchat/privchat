@@ -74,45 +74,15 @@ impl AuthMiddleware {
             return Ok(None);
         }
 
-        // 2. 检查会话是否已认证
-        match self.session_manager.get_session_info(session_id).await {
-            Some(info) => {
-                let user_id = info.user_id.clone();
-
-                // 3. 按 token scope 授权（认证之后、分发之前）
-                if !token_capability::allows_message_type(&info.jwt_claims.scope, msg_type) {
-                    tracing::warn!(
-                        "⛔ 消息类型 {:?} 超出 token 能力: session={}, user={}, scope={:?}",
-                        msg_type,
-                        session_id,
-                        user_id,
-                        info.jwt_claims.scope
-                    );
-                    return Err(ErrorCode::PermissionDenied);
-                }
-
-                // 更新活跃时间
-                self.session_manager.update_active_time(session_id).await;
-
-                tracing::debug!(
-                    "✅ 消息类型认证成功: type={:?}, session={}, user={}",
-                    msg_type,
-                    session_id,
-                    user_id
-                );
-
-                Ok(Some(user_id))
-            }
-            None => {
-                tracing::warn!(
-                    "❌ 消息类型 {:?} 需要认证: session={} (未认证)",
-                    msg_type,
-                    session_id
-                );
-
-                Err(ErrorCode::AuthRequired)
-            }
-        }
+        self.session_manager
+            .authorize_and_touch(session_id, |scopes| {
+                token_capability::allows_message_type(scopes, msg_type)
+            })
+            .await
+            .inspect_err(|code| {
+                tracing::warn!(?code, ?session_id, ?msg_type, "session admission rejected")
+            })
+            .map(Some)
     }
 
     /// 检查 RPC 路由是否有权限访问
@@ -140,45 +110,15 @@ impl AuthMiddleware {
             return Ok(None);
         }
 
-        // 2. 检查会话是否已认证
-        match self.session_manager.get_session_info(session_id).await {
-            Some(info) => {
-                let user_id = info.user_id.clone();
-
-                // 3. 按 token scope 授权（认证之后、分发之前）
-                if !token_capability::allows_rpc_route(&info.jwt_claims.scope, route) {
-                    tracing::warn!(
-                        "⛔ RPC '{}' 超出 token 能力: session={}, user={}, scope={:?}",
-                        route,
-                        session_id,
-                        user_id,
-                        info.jwt_claims.scope
-                    );
-                    return Err(ErrorCode::PermissionDenied);
-                }
-
-                // 更新活跃时间
-                self.session_manager.update_active_time(session_id).await;
-
-                tracing::debug!(
-                    "✅ RPC 认证成功: route={}, session={}, user={}",
-                    route,
-                    session_id,
-                    user_id
-                );
-
-                Ok(Some(user_id))
-            }
-            None => {
-                tracing::warn!(
-                    "❌ RPC '{}' 需要认证: session={} (未认证)",
-                    route,
-                    session_id
-                );
-
-                Err(ErrorCode::AuthRequired)
-            }
-        }
+        self.session_manager
+            .authorize_and_touch(session_id, |scopes| {
+                token_capability::allows_rpc_route(scopes, route)
+            })
+            .await
+            .inspect_err(|code| {
+                tracing::warn!(?code, ?session_id, ?route, "session admission rejected")
+            })
+            .map(Some)
     }
 
     /// 获取会话的用户信息

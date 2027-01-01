@@ -192,14 +192,14 @@ impl Preflight {
         else {
             return barrier().await.map(|_| None);
         };
-        let info = self
+        let (uid, device_id, version) = self
             .backend
             .auth_session_manager
-            .get_session_info(&id)
+            .sender_binding(&id)
             .await
             .context("missing send session")?;
         let (user, device) = super::SendMessageHandler::resolve_authenticated_sender(
-            Some((info.user_id, info.device_id)),
+            Some((uid, device_id)),
             from,
         )
         .map_err(|_| anyhow::anyhow!("invalid direct sender"))?;
@@ -210,7 +210,7 @@ impl Preflight {
         submit_view::fence_receipt(
             user,
             &device,
-            info.jwt_claims.session_version,
+            version,
             &self.backend.message_repository,
         )
         .await?;
@@ -230,13 +230,13 @@ impl Preflight {
         if !pending.matches_channel(request.channel_id) {
             return None;
         }
-        let info = self
+        let (uid, device_id, _) = self
             .backend
             .auth_session_manager
-            .get_session_info(&id)
+            .sender_binding(&id)
             .await?;
         let (user, device) = SendMessageHandler::resolve_authenticated_sender(
-            Some((info.user_id, info.device_id)),
+            Some((uid, device_id)),
             request.from_uid,
         )
         .ok()?;

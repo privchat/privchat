@@ -255,10 +255,10 @@ impl MessageHandler for SendMessageHandler {
         // 或所有异常会话落入同一空 device 幂等命名空间）。
         let session = self
             .auth_session_manager
-            .get_session_info(&context.session_id)
+            .sender_binding(&context.session_id)
             .await;
-        let version = session.as_ref().map(|s| s.jwt_claims.session_version);
-        let session = session.map(|s| (s.user_id, s.device_id));
+        let version = session.as_ref().map(|s| s.2);
+        let session = session.map(|(user, device, _)| (user, device));
         let (from_uid, sender_device_id) =
             match Self::resolve_authenticated_sender(session, send_message_request.from_uid) {
                 Ok(v) => v,

@@ -91,3 +91,21 @@ The single hot session case showed a small regression. This benchmark alone cann
 The same revision holds the exact Msg connection selected at admission. The pool still coordinates discovery, registration and topology changes. Ordinary frames borrow the pinned connection and check its deadline before dispatch and again on reply. A newer term retires previous leases before publishing a replacement. A zero deadline is permanent. Heartbeat renewal uses compare-and-exchange so it cannot overwrite concurrent retirement. Inbound delivery, close and removal use object identity, including when the new upstream reports the same numeric generation.
 
 Run `cargo test --locked --release -p privchat-gate --bin privchat-gate upstream_lookup_cost -- --ignored --nocapture`. This isolates an upstream lookup and reply check in a stable single-link pool, starting with a session already resolved. One local run measured 100.97 to 53.01 ns per pair with one reader and 287.46 to 14.64 ns per pair with four readers. The latter divides wall time by aggregate operations. Both variants sample the lease clock twice. The comparison excludes session lookup, network traffic, control-plane writes and handler execution. The separate four-reader hot-session benchmark still showed contention (267.80 vs 290.58 ns per operation).
+
+## Msg session lookup and offline delivery
+
+The Msg session manager evaluates the token scope and refreshes activity
+under one write guard. Rejected requests do not extend the session.
+Inbound dispatch reads the scope and sender from the same revision. The
+send and submit paths project the necessary identity or version without
+cloning the full token. They retain the device and version checks at the
+existing authorization boundaries. No guard spans network or storage IO.
+
+The user index stores session IDs only. Binding, replacement, logout and
+expiry update it under the primary table lock. Offline delivery snapshots
+each matching session ID and its own client PTS from the primary rows.
+Lookup work scales with the user's sessions. The index adds one entry per
+numeric user and one ID per indexed connection. Global expiry still scans
+the primary table. The concurrency regression exercises eight tasks binding
+and removing shared session IDs and compares every indexed user with the
+primary table after the tasks finish.

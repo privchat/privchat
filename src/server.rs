@@ -2849,22 +2849,22 @@ pub struct PrivchatSessionHandler {
 }
 
 fn binding_from(
-    info: crate::infra::session_manager::SessionInfo,
+    info: &crate::infra::session_manager::SessionInfo,
     id: msgtrans::SessionId,
 ) -> Option<privchat_internal::Binding> {
     Some(privchat_internal::Binding {
         generation: id.as_u64(),
         user: info.user_id.parse().ok()?,
-        device: info.device_id,
+        device: info.device_id.clone(),
         epoch: info.jwt_claims.session_version.try_into().ok()?,
     })
 }
 impl PrivchatSessionHandler {
     async fn binding(&self, id: msgtrans::SessionId) -> Option<privchat_internal::Binding> {
         self.auth_session_manager
-            .get_session_info(&id)
+            .inspect_session(&id, |info| binding_from(info, id))
             .await
-            .and_then(|info| binding_from(info, id))
+            .flatten()
     }
     /// 入站包统一处理：msgtrans 2.0 把请求路由到 on_request(带 Responder 回响应)、
     /// 单向消息路由到 on_message(无响应)；1.x 时都进 on_message。此处合并两条路径，
@@ -2952,20 +2952,21 @@ impl PrivchatSessionHandler {
             .received
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let dispatch_session_info = self
-            .auth_session_manager
-            .get_session_info(&session_id)
-            .await;
-        // Token scope is enforced here, after authentication and before any handler (the capability
-        // matrix used to be declared but never applied to inbound message types).
-        if !crate::middleware::auth_middleware::inbound_allowed(dispatch_session_info.as_ref(), &msg_type) {
+        // Check scope and project the sender from the same revision. Anonymous
+        // requests continue through the existing handler whitelist.
+        let identity = self.auth_session_manager.inspect_session(&session_id, |info| {
+            crate::middleware::auth_middleware::inbound_allowed(Some(info), &msg_type)
+                .then(|| (info.user_id.clone(), info.device_id.clone()))
+                .ok_or(())
+        }).await.transpose();
+        let Ok(dispatch_identity) = identity else {
             warn!(
                 traceId = %trace_id.simple(),
                 "⛔ inbound {:?} outside the token scope: session={}; dropped",
                 msg_type, session_id
             );
             return;
-        }
+        };
         let message_dispatcher = self.message_dispatcher.clone();
 
         // try_acquire: 非阻塞获取 permit，不阻塞连接层 read loop
@@ -3000,10 +3001,10 @@ impl PrivchatSessionHandler {
                         .with_attribute("peer_addr".into(), direct.to_string())
                         .with_attribute("address_source".into(), source.to_string())
                         .with_attribute("transport".into(), connection.protocol);
-                    if let Some(info) = dispatch_session_info {
+                    if let Some((user, device)) = dispatch_identity {
                         request_context = request_context
-                            .with_user_id(info.user_id)
-                            .with_device_id(info.device_id);
+                            .with_user_id(user)
+                            .with_device_id(device);
                     }
 
                     let dispatch = message_dispatcher.dispatch(msg_type, request_context);
@@ -3017,8 +3018,8 @@ impl PrivchatSessionHandler {
                                 // 丢弃了写失败信号，客户端收不到响应也无从观测。
                                 let response: bytes::Bytes = response.into();
                                 let response = if remote {
-                                    let binding = auth.get_session_info(&session_id).await
-                                        .and_then(|info| binding_from(info, session_id));
+                                    let binding = auth.inspect_session(&session_id, |info| binding_from(info, session_id))
+                                        .await.flatten();
                                     let Ok(data) = privchat_internal::response(&binding, response) else {
                                         return;
                                     };

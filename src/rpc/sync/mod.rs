@@ -258,11 +258,9 @@ async fn handle_submit_rpc(
         let raw = ctx.session_id.as_deref().ok_or_else(required)?;
         let id = raw.strip_prefix("session-").unwrap_or(raw)
             .parse::<u64>().map_err(|_| required())?;
-        let info = services.auth_session_manager
-            .get_session_info(&msgtrans::SessionId::from(id)).await
-            .filter(|s| s.user_id == sender_id.to_string() && s.device_id == device_id)
-            .ok_or_else(required)?;
-        info.jwt_claims.session_version
+        services.auth_session_manager
+            .bound_version(&msgtrans::SessionId::from(id), sender_id, &device_id).await
+            .ok_or_else(required)?
     };
     if crate::regional::enabled() {
         if let Some(receipt) = crate::regional::submit_view::pending_retry(

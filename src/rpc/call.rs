@@ -140,17 +140,16 @@ async fn handle(
                 .unwrap_or(raw)
                 .parse::<u64>()
                 .map_err(|_| RpcError::unauthorized("Authenticated session required"))?;
-            let session = sessions
-                .get_session_info(&msgtrans::SessionId::from(id))
+            let version = sessions
+                .bound_version(&msgtrans::SessionId::from(id), actor, device)
                 .await
-                .filter(|s| s.user_id == actor.to_string() && s.device_id == device)
                 .ok_or_else(|| RpcError::unauthorized("Authenticated session required"))?;
             if route == CALL_PUSH_UNREGISTER {
                 if params != json!({}) {
                     return Err(RpcError::validation("Empty call push unregister body required"));
                 }
                 return Ok(json!(service.unregister_push_session(
-                    actor, device, session.jwt_claims.session_version
+                    actor, device, version
                 ).await?));
             }
             let request: CallPushRegisterRequest =
@@ -170,7 +169,7 @@ async fn handle(
                     .register_current_push_device(
                         actor,
                         device,
-                        session.jwt_claims.session_version,
+                        version,
                         request
                     )
                     .await?

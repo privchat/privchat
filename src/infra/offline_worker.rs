@@ -356,7 +356,7 @@ impl OfflineMessageWorker {
 
         // ✨ 1. 获取用户所有 session 的 client_pts
         // 注意：每个 session 独立维护 client_pts，需要为每个 session 单独推送
-        let sessions = self.session_manager.list_user_sessions(*user_id).await;
+        let sessions = self.session_manager.delivery_cursors(*user_id).await;
         if sessions.is_empty() {
             warn!("⚠️ 用户 {} 没有活跃的 session，跳过推送", user_id);
             return Ok(0);
@@ -370,8 +370,7 @@ impl OfflineMessageWorker {
 
         // 为每个 session 单独推送离线消息
         let mut total_pushed = 0;
-        for (session_id, session_info) in sessions {
-            let client_pts = session_info.client_pts;
+        for (session_id, client_pts) in sessions {
             info!("📊 Session {} 的 client_pts: {}", session_id, client_pts);
             match self
                 .deliver_messages_for_session(user_id, &session_id, client_pts)
