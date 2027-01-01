@@ -99,23 +99,71 @@ pub async fn refusal_version(
     Ok(membership_version)
 }
 
+pub struct ProposalSession {
+    pub sender: i64,
+    pub device: uuid::Uuid,
+    pub version: i64,
+}
+
+// Lock the device before the channel. A rejected session emits no outer
+// row. An authorized session with a missing channel emits one NULL row.
+// The lateral dependency prevents locking a channel on a stale session.
+macro_rules! fenced_channel {
+    ($lock:literal) => {
+        concat!(
+            "WITH actor AS MATERIALIZED (
+               SELECT user_id FROM privchat_devices
+               WHERE user_id=$2 AND device_id=$3 AND session_state=0 AND session_version=$4
+               FOR SHARE
+             )
+             SELECT c.channel_type,c.membership_version,c.direct_user1_id,c.direct_user2_id
+             FROM actor LEFT JOIN LATERAL (
+                SELECT channel_type,membership_version,direct_user1_id,direct_user2_id
+                FROM privchat_channels WHERE channel_id=$1 AND actor.user_id=$2 ",
+            $lock,
+            ") c ON true"
+        )
+    };
+}
+
+/// None means a rejected device session. Database and channel errors fail
+/// separately so they cannot be mistaken for a revoked credential.
 pub async fn lock_recipients(
     tx: &mut Transaction<'_, Postgres>,
     ch: i64,
     expected_type: Option<i16>,
     pending_head: bool,
-) -> Result<(i16, i64, Vec<i64>)> {
+    session: Option<ProposalSession>,
+) -> Result<Option<(i16, i64, Vec<i64>)>> {
     // The projection may already be updating non-key channel head columns.
     // ORDER excludes policy changes and the channel guard serializes sends.
-    let channel_sql = if pending_head {
-        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR KEY SHARE"
+    let (ty, version, a, b): (i16, i64, Option<i64>, Option<i64>) = if let Some(session) = session {
+        let sql = if pending_head {
+            fenced_channel!("FOR KEY SHARE")
+        } else {
+            fenced_channel!("FOR UPDATE")
+        };
+        let row = sqlx::query_as::<_, (Option<i16>, Option<i64>, Option<i64>, Option<i64>)>(sql)
+            .bind(ch)
+            .bind(session.sender)
+            .bind(session.device)
+            .bind(session.version)
+            .fetch_optional(&mut **tx)
+            .await?;
+        match row {
+            None => return Ok(None),
+            Some((Some(ty), Some(version), a, b)) => (ty, version, a, b),
+            _ => anyhow::bail!("missing proposal channel"),
+        }
     } else {
-        "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE"
+        let sql = if pending_head {
+            "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR KEY SHARE"
+        } else {
+            "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE"
+        };
+        sqlx::query_as(sql).bind(ch).fetch_one(&mut **tx).await?
     };
-    let (ty, version, a, b): (i16, i64, Option<i64>, Option<i64>) = sqlx::query_as(channel_sql)
-        .bind(ch)
-        .fetch_one(&mut **tx)
-        .await?;
+    // Use a fresh statement snapshot after acquiring the channel lock.
     if expected_type != Some(ty) {
         anyhow::bail!("channel type mismatch");
     }
@@ -127,7 +175,7 @@ pub async fn lock_recipients(
                 .bind(ch).fetch_all(&mut **tx).await?,
         };
     recipients.dedup();
-    Ok((ty, version, recipients))
+    Ok(Some((ty, version, recipients)))
 }
 
 pub async fn next_position(tx: &mut Transaction<'_, Postgres>, ch: i64) -> Result<(i64, i64)> {

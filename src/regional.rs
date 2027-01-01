@@ -393,13 +393,21 @@ pub(crate) async fn authorize_proposal<'db>(
     fence: Option<DeviceFence<'_>>,
     pending_head: bool,
 ) -> crate::error::Result<(Transaction<'db, Postgres>, i16, i64, Vec<i64>)> {
-    if let Some(fence) = fence {
-        fence.check(&mut tx, sender_id).await?;
-    }
+    let denied = || crate::error::ServerError::Unauthorized("Device session changed".into());
+    let session = match fence {
+        Some(fence) => Some(proposal::ProposalSession {
+            sender: sender_id as i64,
+            device: crate::auth::parse_device_id(fence.device).map_err(|_| denied())?,
+            version: fence.version,
+        }),
+        None => None,
+    };
     let expected_type = crate::model::channel::ChannelType::from_wire_u8(wire_type).map(|t| t.to_i16());
-    let (ty, version, recipients) = proposal::lock_recipients(&mut tx, ch, expected_type, pending_head)
-        .await
-        .map_err(failure)?;
+    let (ty, version, recipients) =
+        proposal::lock_recipients(&mut tx, ch, expected_type, pending_head, session)
+            .await
+            .map_err(failure)?
+            .ok_or_else(denied)?;
     if !crate::config::is_system_user(sender_id) {
         let sender = sender_id as i64;
         if !proposal::send_allowed(&mut tx, ch, sender, ty, &recipients)

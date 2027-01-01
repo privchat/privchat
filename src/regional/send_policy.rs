@@ -11,6 +11,7 @@ mod tests {
     #[ignore = "requires migrated isolated PostgreSQL"]
     async fn regional_proposal_rechecks_policy_in_postgres() -> Result<()> {
         let pool = sqlx::PgPool::connect(&std::env::var("PRIVCHAT_TEST_DATABASE_URL")?).await?;
+        super::proposal_lock_tests::verify(&pool).await?;
         let mut tx = pool.begin().await?;
         let ids = [99334001_i64, 99334002];
         let [a, b] = ids;
@@ -54,6 +55,32 @@ mod tests {
         let ch = 99334003_i64;
         sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id,created_at,updated_at) VALUES($1,0,$2,$3,1,1)")
             .bind(ch).bind(a).bind(b).execute(&mut *tx).await?;
+        let uuid = crate::auth::parse_device_id(&device)?;
+        let session = |sender, version| Some(proposal::ProposalSession {
+            sender, device: uuid, version,
+        });
+        for pending in [false, true] {
+            assert!(proposal::lock_recipients(&mut tx, ch, Some(0), pending, session(a, 2))
+                .await?.is_none());
+        }
+        sqlx::query("UPDATE privchat_devices SET session_state=0 WHERE user_id=$1")
+            .bind(a).execute(&mut *tx).await?;
+        for pending in [false, true] {
+            for rejected in [session(a, 1), session(b, 2)] {
+                assert!(proposal::lock_recipients(&mut tx, ch, Some(0), pending, rejected)
+                    .await?.is_none());
+            }
+            let expected = proposal::lock_recipients(&mut tx, ch, Some(0), pending, None)
+                .await?.unwrap();
+            assert_eq!(expected.2, ids);
+            let actual = proposal::lock_recipients(&mut tx, ch, Some(0), pending, session(a, 2))
+                .await?.unwrap();
+            assert_eq!(actual, expected);
+            assert!(proposal::lock_recipients(&mut tx, -1, Some(0), pending, session(a, 2))
+                .await.is_err());
+            assert!(proposal::lock_recipients(&mut tx, ch, Some(1), pending, session(a, 2))
+                .await.is_err());
+        }
         assert!(allowed(&mut tx, ch, a, 0, &ids).await?);
         sqlx::query("UPDATE privchat_users SET privacy_settings=$2 WHERE user_id=$1")
             .bind(b)
@@ -154,3 +181,8 @@ impl DeviceFence<'_> {
         Ok(())
     }
 }
+
+
+#[cfg(test)]
+#[path = "proposal_lock_tests.rs"]
+mod proposal_lock_tests;
