@@ -121,14 +121,16 @@ class Phase3Runner(unittest.TestCase):
         worker.write_text("edit")
         self.assertNotEqual(self.invoke("verify-inputs").returncode, 0)
 
-    def test_catalog_is_required_only_for_standalone(self):
+    def test_catalog_is_required_for_standalone_and_routed_crash_only(self):
         self.env["PRIVCHAT_TEST_GATE_CATALOG"] = "0"
         (self.repo/"scripts/gate-msg-e2e.sh").write_text(
-            'if [[ "$*" == "multi --directory" ]]; then echo "$PRIVCHAT_TEST_GATE_CATALOG"; '
+            'if [[ "$*" == "multi --directory" || "$*" == *"--pg-failover --pool --routed-ingress" ]]; then echo "$PRIVCHAT_TEST_GATE_CATALOG"; '
             'else [[ "$PRIVCHAT_TEST_GATE_CATALOG" == 0 ]]; fi\n')
         result = self.invoke("preflight")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.out/"standalone.log").read_text(), "1\n")
+
+        self.assertEqual((self.out/"remote-routed.log").read_text(), "1\n")
 
     def test_success_and_tampered_sdk(self):
         result = self.invoke("preflight")

@@ -433,6 +433,11 @@ class ProjectionEvidence(unittest.TestCase):
         idx = lines.index("quorum applied, PostgreSQL projection pending") + 1
         promoted = lines[:idx] + [PG_PROMOTED] + lines[idx:]
         self.assertTrue(verify_projection_log(promoted, promotion=True)["pg_failover"])
+        advanced = promoted + [lines[-1].replace("[9, 5]", "[10, 6]")]
+        self.assertTrue(verify_projection_log(advanced, promotion=True, catalog=True)["pg_failover"])
+        for bad in [promoted, promoted + [lines[-1]], advanced + [advanced[-1]]]:
+            with self.assertRaises(ValueError):
+                verify_projection_log(bad, promotion=True, catalog=True)
         with self.assertRaises(ValueError):
             verify_projection_log(promoted)
         for invalid in (lines, promoted + [PG_PROMOTED], [PG_PROMOTED] + lines):

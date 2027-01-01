@@ -510,7 +510,7 @@ def verify_receipt_session(log, offset):
 PG_PROMOTED = "promoted PostgreSQL preserved leases grants and receipt before replay"
 
 
-def verify_projection_log(lines, *, promotion=False):
+def verify_projection_log(lines, *, promotion=False, catalog=False):
     """Cross-check elected nodes, both writer terms and the SDK recovery budget."""
     marker = "remote projection verified "
     recovery = "lost ACK, SIGKILL, recovered same ID, one commit, read reconciled "
@@ -543,9 +543,13 @@ def verify_projection_log(lines, *, promotion=False):
         raise ValueError("invalid File recovery evidence")
     from raft_recovery_release import positions, PREFIX
     vectors = positions(lines, 2)
-    if len(vectors) != 2 or vectors[0] == vectors[1]:
+    if catalog:
+        expected.append(PREFIX)
+        if len(vectors) != 3 or vectors[1] == vectors[2]:
+            raise ValueError("missing voter progress after catalog probes")
+    if len(vectors) != (3 if catalog else 2) or vectors[0] == vectors[1]:
         raise ValueError("missing voter progress after the administrative join")
-    # One comparison after recovery, one after the new commit. Match each
+    # Compare after recovery, administrative join and any catalog probes. Match each
     # occurrence in order even though both use the same log prefix.
     actual = [line for line in lines if line.startswith(tuple(expected))]
     if len(actual) != len(expected) or any(

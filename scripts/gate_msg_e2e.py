@@ -80,7 +80,7 @@ if args.remote_projection:
 single_directory = args.directory and not (args.raft or args.raft_release or args.raft_groups > 1 or args.replace_voter)
 if single_directory and (not __debug__ or args.mode != "multi" or args.transport != "tcp" or args.proxy or args.capacity not in (None,"group") or args.acceptance or args.restart or args.pool or args.remote_projection):
     parser.error("standalone discovery requires multi SDK smoke or group capacity without restart")
-catalog_test = single_directory and os.environ.get("PRIVCHAT_TEST_GATE_CATALOG") == "1"
+catalog_test = (single_directory or routed_crash) and os.environ.get("PRIVCHAT_TEST_GATE_CATALOG") == "1"
 if args.directory and not single_directory and (not args.raft_release or (not args.remote_projection and args.acceptance != "migrate")
                        or ((args.follower_ingress or args.routed_ingress or args.pool) and not routed_split)
                        or args.single_seed or args.archive_restore):
@@ -1524,6 +1524,14 @@ with ExitStack() as stack:
             print("cold restart preserved mapping, missing directory refused")
         if capacity_error:
             raise SystemExit(capacity_error)
+        if routed_crash and catalog_test:
+            # Use fresh sessions after the projection audit so probe accounts
+            # cannot affect the crash workload's exact row counts.
+            for node, port_number in gate_ports.items():
+                run(binary/"examples/raft_native_probe",str(port_number),pin,"--catalog")
+                run(binary/"examples/raft_native_probe",str(port_number),pin,"--catalog-full")
+                print("PASS recovered Gate catalog and full offer fallback", node, flush=True)
+            verify_voters()
         print("PASS", flush=True)
         raise SystemExit(0)
     if args.replace_voter:

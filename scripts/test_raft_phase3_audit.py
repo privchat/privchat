@@ -8,6 +8,20 @@ from unittest.mock import patch
 import raft_phase3_audit as audit
 
 
+class CatalogRecovery(unittest.TestCase):
+    def test_requires_distinct_gates_between_voter_comparisons_after_projection(self):
+        projection = "remote projection verified [[1, [1, 1]], [2, [2, 2]]]"
+        voters = "identical applied prefixes across all voters through [54, 17]"
+        a, b = [f"PASS recovered Gate catalog and full offer fallback gate-{n}" for n in range(2)]
+        lines = [projection, voters, a, b, voters]
+        self.assertEqual(audit.verify_recovered_catalog(lines)["catalog_gates"], 2)
+        for bad in ([projection, voters, a, a, voters], [a] + lines, lines[:-1],
+                    [voters, a, b, projection, voters], [projection, a, b, voters],
+                    [projection, voters, a, b + " stale", voters]):
+            with self.assertRaises(ValueError):
+                audit.verify_recovered_catalog(bad)
+
+
 class FileEvidence(unittest.TestCase):
     def test_directory_requires_exact_frozen_case_and_success(self):
         from phase3_file import DIRECTORY_CASE, DIRECTORY_CASES, verify_directory

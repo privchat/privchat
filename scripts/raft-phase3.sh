@@ -187,7 +187,7 @@ step archive "${base[@]}" --acceptance migrate --archive-restore
 step migrate "${base[@]}" --acceptance migrate --routed-ingress
 step remote-projection "${base[@]}" --acceptance crash --remote-projection
 step remote-pg "${base[@]}" --acceptance crash --remote-projection --pg-failover
-step remote-routed "${base[@]}" --acceptance crash --remote-projection --pg-failover --pool --routed-ingress
+step remote-routed env PRIVCHAT_TEST_GATE_CATALOG=1 "${base[@]}" --acceptance crash --remote-projection --pg-failover --pool --routed-ingress
 step remote-burst bash scripts/gate-msg-capacity.sh raft-remote-burst 3
 step capacity python3 scripts/raft_capacity_release.py "$profile" "$dir/capacity"
 step pool "${base[@]}" --reconnect-gates 16 --pool-cut --routed-ingress

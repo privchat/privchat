@@ -202,6 +202,19 @@ def verify_standalone(lines, profile):
                 login_retry_ms=[int(match[1]), int(match[2])])
 
 
+def verify_recovered_catalog(lines):
+    prefix = "PASS recovered Gate catalog"
+    expected = [f"{prefix} and full offer fallback gate-{n}" for n in range(2)]
+    evidence = [line for line in lines if line.startswith((prefix, "remote projection verified ", recovery.PREFIX))]
+    if ([line for line in evidence if line.startswith(prefix)] != expected
+            or len(evidence) < 5 or evidence[-3:-1] != expected
+            or not evidence[-1].startswith(recovery.PREFIX)
+            or not evidence[-4].startswith(recovery.PREFIX)
+            or not any(line.startswith("remote projection verified ") for line in evidence[:-4])):
+        raise ValueError("missing post-handoff catalog checks or final voter comparison")
+    return dict(catalog_gates=2, catalog_full_offer_fallback=True)
+
+
 def check_preflight(root):
     if (root/"acceptance.status").read_text().splitlines() != STAGES:
         raise ValueError("incomplete preflight")
@@ -237,11 +250,13 @@ def check_preflight(root):
             raise ValueError(f"incomplete {step}")
         if step in ("remote-projection", "remote-pg", "remote-routed"):
             from directory_fixture import verify_projection_log
-            timings[step.replace("-", "_")] = verify_projection_log(lines, promotion=step != "remote-projection")
+            timings[step.replace("-", "_")] = verify_projection_log(
+                lines, promotion=step != "remote-projection", catalog=step == "remote-routed")
             if step == "remote-routed":
                 from directory_fixture import verify_routed_handoff
                 routed = timings["remote_routed"]
                 routed.update(verify_routed_handoff(lines, routed["owners"]))
+                routed.update(verify_recovered_catalog(lines))
         if step == "pool":
             timings["reconnect"] = reconnect(lines)
         if step in ("timeout", "native"):
