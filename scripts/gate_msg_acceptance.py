@@ -193,6 +193,25 @@ def coordinator_progress(directory, voters):
     return result
 
 
+def sdk_recovery_spans(data):
+    """Publish only a contiguous prefix of the child's fixed monotonic markers."""
+    names = (b"connect", b"login", b"authenticate", b"bootstrap", b"outbox",
+             b"submit", b"difference", b"head", b"history")
+    previous = 0
+    for expected, (name, value) in zip(names, re.findall(
+            rb"^restart_sdk ([a-z]{1,12}) elapsed_us ([0-9]{1,12})$", data, re.MULTILINE)):
+        elapsed = int(value)
+        if name != expected or elapsed < previous:
+            return
+        yield name.decode("ascii"), elapsed - previous, elapsed
+        previous = elapsed
+
+
+def report_sdk_recovery(directory):
+    for name, duration, total in sdk_recovery_spans(failure_tail(directory/"driver.log")):
+        print("sdk_span", name, "duration_us", duration, "total_us", total, flush=True)
+
+
 def crash_progress(directory):
     completed = [name for name in ("sender-ready", "sender-pending", "restart-server",
                  "committed-pts", "server-restarted", "verify-recovered-history", "verified-recovered-history", "cross-gate-retry", "notice-received",
@@ -1168,6 +1187,7 @@ class Acceptance:
             try:
                 until(lambda: marker(name), seconds)
             except TimeoutError as error:
+                report_sdk_recovery(d)
                 report_lookup_failures(d, "crash")
                 raise TimeoutError(f"waiting for {name}, {crash_progress(d)}") from error
         if self.args.remote_projection:
@@ -1357,6 +1377,7 @@ class Acceptance:
         assert (d/"passed").read_text() == mid and self.sql(query) == result
         assert self.sql(f"SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='{tag}'") == "1"
         elapsed = checkpoint("final_checks")-start
+        report_sdk_recovery(d)
         if paused:
             assert (d/"recovery-gate").read_text() == str(self.targets[1])
             assert (d/"cross-gate-retry").read_text().strip() == result

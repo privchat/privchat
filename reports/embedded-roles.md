@@ -4991,3 +4991,30 @@ GetDifference and history RPCs. In the second run the harness observed the
 successor listener by 4.810 s, routed ingress by 5.129 s and released the
 SDK at 6.025 s. These are fixture observations. Isolating the long interval
 requires timing the client steps and their corresponding server calls.
+
+### Pending SDK messages after a lost ACK
+
+The recovery child emits monotonic stage markers. The harness reports
+only fixed names and numeric times from the ordered prefix. The outbox
+span starts after explicit bootstrap and ends when the local message has
+a server ID, is sent and has left the queue. It includes polling. A message
+may already have converged during synchronization.
+
+Four local release trials alternated SDK 162e366 with timing enabled and
+ae6b22a against 3507a9e servers. Each killed the leader after losing an ACK,
+promoted PostgreSQL and checked pooled Gate recovery with remote Logic.
+
+| SDK | Outbox wait (ms) | Retry and history (s) | Whole check (s) |
+| --- | ---: | ---: | ---: |
+| Baseline | 0.657 | 2.513 | 14.191 |
+| Recovery wake | 0.238 | 2.351 | 14.547 |
+| Baseline | 14714.024 | 15.305 | 21.254 |
+| Recovery wake | 10.613 | 3.416 | 16.713 |
+
+The slow baseline spent 14.714 s waiting for local confirmation and
+7.178 ms in the explicit duplicate submit. After successful sync the SDK
+now schedules one check of due work per session and inbound epoch. The
+15 s health check remains a fallback. All four trials preserved one commit
+and equal voter prefixes [54, 17]. The two patched reader checks took 5.495
+and 5.809 s. Concurrent capacity tests shared the host. These samples
+cannot establish a tail percentile or a server throughput change.
