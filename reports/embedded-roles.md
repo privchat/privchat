@@ -5241,3 +5241,42 @@ leases, grants and the receipt before replay. Leadership changed from
 voter 1 to 3. After SIGKILL and a lost ACK, the SDK recovered the same ID,
 one commit and reconciled reads. Only logic-planner wrote presence rows.
 All voters agreed through [52, 17] and finally [54, 17].
+
+### Split initialization and the Msg serving barrier (6686b5c, 7b0de30)
+
+The split test directory contained just four server executables and an
+examples link for the test harness. Msg generated the initial configuration
+without loading the supplied invalid database URL or missing Raft file.
+A second generation refreshed the configuration while preserving the key.
+Msg refused migration. Logic performed the migrations. This verifies the
+executable layout, not removal of the embedded ChatServer dependency.
+
+The kernel now owns the production WAL inspector and consumes the elected
+term to supervise route recovery, projection and delayed ingress. The
+isolated TLS election fixture deliberately swaps a cursor after committing a
+command. The mismatched cursor is rejected before either factory can open.
+
+An intermediate dev build timed out waiting for login notification recovery.
+Five claimed notices had no message or dedup row. Two successive leaders
+logged fatal Tokio worker stack overflows in one run. The fix pins the
+deferred listeners and login notice futures on the heap. No stack size,
+claim lease or test deadline was increased. The crash fixture now checks
+voter logs during the wait and fails on an abort even after another election.
+
+Using the same four dev binaries with SDK ae6b22a and the earlier release
+test helpers, the two-group pooled routed run with remote Logic projection,
+PostgreSQL promotion and a killed leader passed twice on fresh databases.
+Both runs advanced from voter 1 to 2, completed login notices, reconciled a
+lost ACK with one commit and ended with identical prefixes [54, 17].
+The corresponding local-projection crash run passed with [31, 15].
+These are recovery checks on one host, not latency targets or a soak result.
+
+The final build passed 118 kernel tests, 113 Msg binary tests, one split CLI
+test, 628 root library tests and 54 capacity harness tests. The kernel wire
+benchmark, five binary fixtures and 26 opt-in root tests were excluded from
+these counts.
+
+The same binaries also passed multi-Gate standalone discovery with independent
+Logic and two File owners. The original upload resumed after SIGKILL. The
+SDK exercised published objects and HTTP ranges, and the acceptance checks
+observed 13 committed heads and matching message counts.
