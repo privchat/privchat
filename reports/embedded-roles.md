@@ -5234,3 +5234,10 @@ directory runs passed, including the PostgreSQL log assertion that only
 logic-channels wrote last-seen data, plus two File owners and resume after
 SIGKILL. These checks do not establish full Msg database isolation,
 release throughput or 24-hour endurance.
+
+The same binaries passed the two-group routed Raft crash scenario with
+pooled connections and remote projection. PostgreSQL promotion retained
+leases, grants and the receipt before replay. Leadership changed from
+voter 1 to 3. After SIGKILL and a lost ACK, the SDK recovered the same ID,
+one commit and reconciled reads. Only logic-planner wrote presence rows.
+All voters agreed through [52, 17] and finally [54, 17].
