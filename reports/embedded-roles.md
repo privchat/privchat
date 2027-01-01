@@ -5168,3 +5168,21 @@ and two-group routed failure injection used dev Msg and Logic with release
 Gate/File 3507a9e and SDK 162e366. Logic replacement, PostgreSQL promotion,
 leader loss and a lost ACK recovered one commit in 15.524 s, with matching
 prefixes [54, 17]. This does not measure release throughput.
+
+### Last activity under concurrent heartbeat, flush and timeout
+
+Logic owns the PostgreSQL last-seen repository. The root package re-exports
+it for embedded callers. Batch reads and writes use arrays. Writes keep
+the newest timestamp, including duplicate IDs across chunk boundaries.
+A successful flush only removes pending observations matching that snapshot.
+Timeout selection rechecks the observed timestamp. Reading historical data
+does not add an offline user to live heartbeat tracking. ConnectionManager
+continues to determine online status. This change moves SQL ownership and
+does not yet implement a remote-only presence store.
+
+Root tests passed 628 default plus 25 opt-in with private PostgreSQL and
+Redis. The formerly empty last-seen test now exercises real writes and
+cleanup. Dev monolith, Msg and Logic with release Gate/File 39ade14 and
+SDK ae6b22a passed monolith TCP, standalone directory with two File owners,
+and two-group routed failover with PostgreSQL promotion. One commit survived
+ACK loss in 15.309 s, with matching voter prefixes [54, 17].

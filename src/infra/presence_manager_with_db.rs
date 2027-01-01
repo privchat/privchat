@@ -30,10 +30,7 @@ use privchat_protocol::presence::{OnlineStatus, OnlineStatusInfo};
 
 /// Presence 运行态状态存储（带数据库持久化）
 ///
-/// 三层存储架构：
-/// 1. L1: 内存 (DashMap) - 实时数据，最快
-/// 2. L2: Redis (可选) - 热数据，7天TTL
-/// 3. L3: 数据库 (MySQL) - 冷数据，30天保留
+/// 内存跟踪当前心跳，Logic 通过 PostgreSQL 保存最后活动时间。
 ///
 /// 该类型是 Presence v1 的低层 runtime store：
 /// - 维护 user_id -> last_seen / status 的底层状态
@@ -145,49 +142,51 @@ impl PresenceManagerWithDb {
 
     // ==================== 状态管理 ====================
 
-    /// 获取用户的在线状态（三层查询）
-    ///
-    /// 查询顺序：
-    /// 1. L1: 内存 (DashMap) - 最快
-    /// 2. L2: Redis (TODO) - 快
-    /// 3. L3: 数据库 (MySQL) - 慢但完整
+    /// 查询缓存和心跳表，缺失时读取持久化的最后活动时间。
     pub async fn get_status_with_db(&self, user_id: u64) -> OnlineStatusInfo {
-        // 先查缓存
-        if let Some(cached) = self.status_cache.get(&user_id).await {
-            return cached;
+        if let Some(info) = self.local_status(user_id).await {
+            return info;
         }
+        let stored = match &self.db_repo {
+            Some(repo) => repo.get_last_seen(user_id).await.ok().flatten(),
+            None => None,
+        };
+        self.after_lookup(user_id, stored).await
+    }
 
-        let now = Utc::now().timestamp();
-
-        // 1. 查询内存
-        if let Some(last_seen) = self.last_seen.get(&user_id) {
-            return self.calculate_status(user_id, *last_seen, now).await;
+    async fn local_status(&self, user_id: u64) -> Option<OnlineStatusInfo> {
+        if let Some(info) = self.status_cache.get(&user_id).await {
+            return Some(info);
         }
+        // Release the DashMap guard before awaiting a cache operation.
+        let seen = *self.last_seen.get(&user_id)?;
+        Some(
+            self.calculate_status(user_id, seen, Utc::now().timestamp())
+                .await,
+        )
+    }
 
-        // 2. TODO: 查询 Redis（可选）
-
-        // 3. 查询数据库
-        if let Some(ref db_repo) = self.db_repo {
-            if let Ok(Some(last_seen)) = db_repo.get_last_seen(user_id).await {
-                // 回填内存缓存
-                self.last_seen.insert(user_id, last_seen);
-                return self.calculate_status(user_id, last_seen, now).await;
-            }
+    async fn after_lookup(&self, user_id: u64, stored: Option<i64>) -> OnlineStatusInfo {
+        // A heartbeat or disconnect can arrive during the database round trip.
+        if let Some(info) = self.local_status(user_id).await {
+            return info;
         }
-
-        // 没有任何记录
+        if let Some(at) = stored {
+            // Historical reads must never enroll offline users in timeout tracking.
+            return self
+                .calculate_status(user_id, at, Utc::now().timestamp())
+                .await;
+        }
         let info = OnlineStatusInfo {
             user_id,
             status: OnlineStatus::LongTimeAgo,
             last_seen: 0,
             online_devices: vec![],
         };
-
         self.status_cache.insert(user_id, info.clone()).await;
         info
     }
 
-    /// 计算并缓存在线状态
     async fn calculate_status(&self, user_id: u64, last_seen: i64, now: i64) -> OnlineStatusInfo {
         let elapsed = now - last_seen;
         let status = if elapsed <= self.config.online_threshold_secs {
@@ -214,11 +213,23 @@ impl PresenceManagerWithDb {
     ) -> std::collections::HashMap<u64, OnlineStatusInfo> {
         let mut results = std::collections::HashMap::new();
 
+        let mut missing = Vec::new();
         for user_id in user_ids {
-            let status = self.get_status_with_db(user_id).await;
-            results.insert(user_id, status);
+            if let Some(status) = self.local_status(user_id).await {
+                results.insert(user_id, status);
+            } else {
+                missing.push(user_id);
+            }
         }
-
+        missing.sort_unstable();
+        missing.dedup();
+        let stored = match &self.db_repo {
+            Some(repo) => repo.batch_get_last_seen(&missing).await.unwrap_or_default(),
+            None => Default::default(),
+        };
+        for id in missing {
+            results.insert(id, self.after_lookup(id, stored.get(&id).copied()).await);
+        }
         results
     }
 
@@ -232,25 +243,29 @@ impl PresenceManagerWithDb {
     /// （内存心跳值），调用方据此落库，避免把 last_seen 覆盖成「巡检当下」。
     pub fn drain_timeout_candidates(&self, threshold_secs: i64) -> Vec<(u64, i64)> {
         let now = Utc::now().timestamp();
-        let expired: Vec<(u64, i64)> = self
+        let mut expired: Vec<(u64, i64)> = self
             .last_seen
             .iter()
             .filter(|entry| now - *entry.value() > threshold_secs)
             .map(|entry| (*entry.key(), *entry.value()))
             .collect();
-        for (user_id, _) in &expired {
-            self.last_seen.remove(user_id);
-        }
+        expired.retain(|&(id, at)| self.claim_expired(id, at));
         expired
+    }
+
+    fn claim_expired(&self, id: u64, observed: i64) -> bool {
+        self.last_seen
+            .remove_if(&id, |_, current| *current == observed)
+            .is_some()
     }
 
     pub async fn user_online(&self, user_id: u64) -> Result<(), ServerError> {
         let now = Utc::now().timestamp();
 
         // 获取旧状态
-        let old_status = self.get_status_with_db(user_id).await.status;
+        let old_status = self.local_status(user_id).await.map(|info| info.status);
 
-        // 检查是否是首次上线（内存和数据库中都没有）
+        // 当前进程是否首次跟踪该用户
         let is_first_time = !self.last_seen.contains_key(&user_id);
 
         // 更新内存
@@ -299,7 +314,7 @@ impl PresenceManagerWithDb {
         };
         self.status_cache.insert(user_id, new_info.clone()).await;
 
-        if old_status != OnlineStatus::Online {
+        if old_status != Some(OnlineStatus::Online) {
             debug!(
                 "🟢 PresenceStateStore: user {} is now online (first_time={})",
                 user_id, is_first_time
@@ -319,11 +334,7 @@ impl PresenceManagerWithDb {
     /// 超时巡检必须走这里并传入**真实最后活跃时间**（心跳表里的旧值），否则
     /// 会把 last_seen 覆盖成「巡检当下」，导致所有超时用户统一显示「刚刚/几分钟前
     /// 在线」。主动断开可用 now（见 [`user_offline`]）。
-    pub async fn user_offline_at(
-        &self,
-        user_id: u64,
-        last_seen: i64,
-    ) -> Result<(), ServerError> {
+    pub async fn user_offline_at(&self, user_id: u64, last_seen: i64) -> Result<(), ServerError> {
         // P1-13：离线 = 移出在线追踪表（last_seen DashMap 只追踪「可能在线」的
         // 用户，供超时巡检 drain）。此前 insert 会把已离线用户留在表里，被巡检
         // 每轮重复 timeout。查询侧不受影响：内存 miss 回源 DB（下面已持久化）。
@@ -339,7 +350,10 @@ impl PresenceManagerWithDb {
             }
         }
 
-        // 更新缓存
+        // A reconnect may have completed while the offline write was pending.
+        if self.last_seen.contains_key(&user_id) {
+            return Ok(());
+        }
         let new_info = OnlineStatusInfo {
             user_id,
             status: OnlineStatus::Recently,
@@ -423,17 +437,23 @@ impl PresenceManagerWithDb {
 
         // 批量更新
         if let Some(ref db_repo) = self.db_repo {
-            db_repo.batch_update_last_seen(&updates).await?;
-
-            // 清空已更新的记录
-            for (user_id, _) in &updates {
-                self.pending_updates.remove(user_id);
-            }
+            db_repo
+                .batch_update_last_seen(&updates)
+                .await
+                .map_err(|e| ServerError::Internal(format!("last_seen flush failed: {e}")))?;
+            self.acknowledge_flush(&updates);
 
             debug!("✅ Batch updated {} last_seen records", updates.len());
         }
 
         Ok(())
+    }
+
+    fn acknowledge_flush(&self, updates: &[(u64, i64)]) {
+        for (id, at) in updates {
+            self.pending_updates
+                .remove_if(id, |_, current| current == at);
+        }
     }
 
     /// 启动清理任务
@@ -462,7 +482,10 @@ impl PresenceManagerWithDb {
     /// 清理过期数据
     async fn cleanup_expired_data(&self, retention_days: u32) -> Result<(), ServerError> {
         if let Some(ref db_repo) = self.db_repo {
-            let deleted = db_repo.cleanup_expired(retention_days, 10000).await?;
+            let deleted = db_repo
+                .cleanup_expired(retention_days, 10000)
+                .await
+                .map_err(|e| ServerError::Internal(format!("last_seen cleanup failed: {e}")))?;
             if deleted > 0 {
                 info!("🧹 Cleaned up {} expired last_seen records", deleted);
             }
@@ -484,6 +507,26 @@ impl PresenceManagerWithDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_survives_a_late_flush_and_expired_timeout() {
+        let manager = PresenceManagerWithDb::with_default_config(None);
+        manager.pending_updates.insert(9, 10);
+        manager.pending_updates.insert(10, 10);
+        let flushed = [(9, 10), (10, 10)];
+        manager.update_heartbeat(9).await.unwrap();
+        manager.acknowledge_flush(&flushed);
+        assert!(!manager.pending_updates.contains_key(&10));
+        assert!(*manager.pending_updates.get(&9).unwrap() > 10);
+        assert!(!manager.claim_expired(9, 10));
+        assert_eq!(
+            manager.after_lookup(9, Some(10)).await.status,
+            OnlineStatus::Online
+        );
+        assert!(manager.last_seen.contains_key(&9));
+        assert_eq!(manager.after_lookup(20, Some(12)).await.last_seen, 12);
+        assert!(!manager.last_seen.contains_key(&20));
+    }
 
     #[tokio::test]
     async fn test_user_online_offline_without_db() {

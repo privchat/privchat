@@ -22,6 +22,7 @@ pub mod difference;
 pub mod message_retention;
 pub mod migrate;
 pub mod prefix;
+pub mod presence;
 pub mod profile;
 pub mod projection;
 pub mod file_upload;
