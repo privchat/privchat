@@ -118,18 +118,25 @@ impl Authority for Client {
     ) -> Result<()> {
         let (group, index) = self.route(bytes).await?;
         applied(self.persisted[group].clone(), index);
-        self.waits[group]
-            .projection
-            .measure(wait_committed_projection(&self.persisted, group, index))
-            .await
+        self.await_projection((group, index)).await
+    }
+    async fn replicate_timeline(&self, proposal: authority::ProjectedTimeline) -> Result<()> {
+        let (channel, delivery, bytes) = proposal.into_parts();
+        let owner = self
+            .route_with(bytes, |_| {
+                Ok(Placement {
+                    partition: kernel::config::channel_partition(channel),
+                    delivery,
+                    scope: None,
+                })
+            })
+            .await?;
+        self.await_projection(owner).await
     }
     async fn replicate_projected(&self, bytes: Vec<u8>) -> Result<()> {
         // Keep the original owner even when the route changes after apply.
         let (group, index) = self.route(bytes).await?;
-        self.waits[group]
-            .projection
-            .measure(wait_committed_projection(&self.persisted, group, index))
-            .await
+        self.await_projection((group, index)).await
     }
     async fn barrier(&self) -> Result<()> {
         self.reads().barrier(self.hooks.reached).await
@@ -265,7 +272,22 @@ impl Client {
         self.proposals().route_message(proposal).await
     }
 
+    async fn await_projection(&self, (group, index): (usize, u64)) -> Result<()> {
+        self.waits[group]
+            .projection
+            .measure(wait_committed_projection(&self.persisted, group, index))
+            .await
+    }
+
     pub async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
+        self.route_with(bytes, self.hooks.classify).await
+    }
+
+    async fn route_with(
+        &self,
+        bytes: Vec<u8>,
+        classify: impl FnOnce(&[u8]) -> Result<Placement>,
+    ) -> Result<(usize, u64)> {
         ensure!(
             bytes.len() <= FRAME_LIMIT / 2,
             "event exceeds regional entry budget"
@@ -273,7 +295,7 @@ impl Client {
         if self.persisted.len() == 1 {
             return Ok((0, self.submit(0, bytes, vec![]).await?));
         }
-        let placement = (self.hooks.classify)(&bytes)?;
+        let placement = classify(&bytes)?;
         self.proposals()
             .route_partition(
                 placement.partition,
@@ -358,6 +380,47 @@ impl Client {
 
 #[tokio::test]
 async fn projected_write_keeps_original_group_across_handoff() -> Result<()> {
+    check_projected_write(None, false, 0).await
+}
+
+#[tokio::test]
+async fn typed_receipts_and_cursors_bypass_application_classification() -> Result<()> {
+    use privchat_internal::timeline::{MessageDeliveryReceiptRecord, ReadCursor};
+    let partition = kernel::config::channel_partition(7);
+    let mut receipt = MessageDeliveryReceiptRecord {
+        server_message_id: 5,
+        channel_id: 7,
+        sender_id: 1,
+        recipient_user_id: 2,
+        ack_session_id: u64::MAX,
+        delivered_at: 6,
+    };
+    let mut cursor = ReadCursor {
+        channel: 7,
+        reader: 2,
+        previous: 1,
+        pts: 2,
+        head: 3,
+        unread: 1,
+        version: 2,
+        ts: 4,
+    };
+    let delivery = authority::ProjectedTimeline::receipt(&receipt)?;
+    let read = authority::ProjectedTimeline::cursor(&cursor)?;
+    receipt.sender_id = 2;
+    cursor.channel = -1;
+    assert!(authority::ProjectedTimeline::receipt(&receipt).is_err());
+    assert!(authority::ProjectedTimeline::cursor(&cursor).is_err());
+    check_projected_write(Some(delivery), true, partition).await?;
+    check_projected_write(Some(read), false, partition).await
+}
+
+#[cfg(test)]
+async fn check_projected_write(
+    proposal: Option<authority::ProjectedTimeline>,
+    delivery: bool,
+    partition: usize,
+) -> Result<()> {
     let (calls, mut queue) = mpsc::channel(1);
     let (_ahead, other) = watch::channel(999);
     let (projector, original) = watch::channel(40);
@@ -378,21 +441,41 @@ async fn projected_write_keeps_original_group_across_handoff() -> Result<()> {
         paths: vec![],
         readers: Arc::new(tokio::sync::Semaphore::new(1)),
         hot_pages: vec![],
-        routes: vec![tokio::sync::RwLock::new(Some((1, 7)))],
+        routes: (0..=partition)
+            .map(|p| tokio::sync::RwLock::new((p == partition).then_some((1, 7))))
+            .collect(),
         budget: Admission::new(2),
         calls,
         persisted: vec![other, original],
     };
-    let mut write = client.replicate_projected(b"opaque".to_vec());
-    assert!(futures::poll!(&mut write).is_pending());
-    let (1, Call::Write(data, _, answer, _)) = queue.try_recv()? else {
-        panic!("wrong proposal group")
+    let typed = proposal.is_some();
+    let mut write = match proposal {
+        Some(proposal) => client.replicate_timeline(proposal),
+        None => client.replicate_projected(b"opaque".to_vec()),
     };
-    assert_eq!(data, b"opaque");
-    assert!(client.routes[0].try_write().is_err());
+    assert!(futures::poll!(&mut write).is_pending());
+    let (data, context, answer) = match queue.try_recv()? {
+        (1, Call::Write(data, ctx, tx, _)) if !delivery => (data, ctx, tx),
+        (1, Call::Delivery(data, ctx, tx, _)) if delivery => (data, ctx, tx),
+        _ => panic!("wrong proposal group or lane"),
+    };
+    if typed {
+        assert_eq!(
+            kernel::image::common(&data)?.unwrap().1.partition,
+            Some(partition)
+        );
+    } else {
+        assert_eq!(data, b"opaque");
+    }
+    assert_eq!(
+        context,
+        [kernel::log_context::DATA, &7i64.to_be_bytes()].concat()
+    );
+    assert_eq!(client.quiet_generation().is_some(), delivery);
+    assert!(client.routes[partition].try_write().is_err());
     answer.send(Ok(42)).unwrap();
     assert!(futures::poll!(&mut write).is_pending());
-    *client.routes[0].try_write().unwrap() = Some((0, 8));
+    *client.routes[partition].try_write().unwrap() = Some((0, 8));
     projector.send(41)?;
     assert!(futures::poll!(&mut write).is_pending());
     projector.send(42)?;

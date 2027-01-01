@@ -23,10 +23,14 @@ async fn plan(
 
 // Caller holds the exclusive regional order guard through cache refresh.
 pub(crate) async fn advance(action: ReadCursor) -> Result<(u64, Option<u64>)> {
-    action.validate()?;
+    let proposal = ProjectedTimeline::cursor(&action)?;
     let previous = action.previous as u64;
     let unread = action.unread as u64;
-    Image::ReadCursor(action).submit_projected().await?;
+    ACTIVE
+        .get()
+        .context("no authority")?
+        .replicate_timeline(proposal)
+        .await?;
     Ok((previous, Some(unread)))
 }
 

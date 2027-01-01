@@ -84,6 +84,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_timeline_bytes_match_archived_images() -> Result<()> {
+        use privchat_internal::authority::ProjectedTimeline;
+        use privchat_internal::timeline::{MessageDeliveryReceiptRecord, ReadCursor};
+        let receipt = MessageDeliveryReceiptRecord {
+            server_message_id: 4, channel_id: 7, sender_id: 1, recipient_user_id: 2,
+            ack_session_id: u64::MAX, delivered_at: 5,
+        };
+        let cursor = ReadCursor {
+            channel: 7, reader: 2, previous: 1, pts: 2, head: 3, unread: 1, version: 2, ts: 4,
+        };
+        assert_eq!(ProjectedTimeline::receipt(&receipt)?.into_parts(),
+            (7, true, serde_json::to_vec(&Image::Delivered(receipt))?));
+        assert_eq!(ProjectedTimeline::cursor(&cursor)?.into_parts(),
+            (7, false, serde_json::to_vec(&Image::ReadCursor(cursor))?));
+        Ok(())
+    }
+
+    #[test]
     fn remote_wire_matches_local_timeline_and_domain_routing() -> Result<()> {
         use privchat_internal::ports::ProjectionWire;
         let mut config = super::super::tests::fixture();

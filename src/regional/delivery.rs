@@ -72,7 +72,11 @@ pub(crate) async fn record(
         channel.is_none_or(|ch| ch == r.channel_id),
         "dispatch channel mismatch"
     );
-    Image::Delivered(r.clone()).submit_projected().await?;
+    ACTIVE
+        .get()
+        .context("no authority")?
+        .replicate_timeline(ProjectedTimeline::receipt(&r)?)
+        .await?;
     // A previous proposal may have completed after an ambiguous timeout.
     lookup(DeliveryCheck {
         expected: Some((r.channel_id.try_into()?, r.sender_id.try_into()?)),

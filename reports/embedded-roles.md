@@ -5045,3 +5045,26 @@ companions, the four-group remote Logic run verified 400 durable messages,
 routed run verified a single commit after ACK loss, leader termination and
 PostgreSQL promotion. All voters matched at [54, 17]. These local checks
 do not measure a release throughput improvement.
+
+### Typed receipt and read cursor admission
+
+The internal authority accepts a validated receipt or read cursor with
+its channel and serialized record bound together. The root adapter no
+longer clones receipts into Logic's domain enum. Multi-group Msg computes
+the partition from the validated channel without parsing the JSON again.
+Single-group Msg still uses its original foreground path. Multi-group
+receipts alone use the delivery lane. Cursors retain the global generation
+fence. A route handoff after apply still waits for the original group's
+projection index. The encoding, stored log and inter-service wire are
+unchanged. Other domain records still use the application classifier.
+
+Tests compared both records byte for byte with the existing Logic images,
+including a receipt with the maximum unsigned session ID. Invalid cursors
+and self-receipts failed before admission. The Msg library passed 111
+tests, the executable passed 110, and three PostgreSQL cases passed
+separately. Local integration paired dev Msg with 3507a9e companions and
+SDK 162e366. Four groups persisted 400 messages with 349 first receipts
+observed. Voters agreed through [201, 238, 224, 226]. In the two-group
+routed test, promotion and leader loss preserved the message ID, one
+commit and equal prefixes [54, 17]. The whole check took 23.166 s with
+the older SDK. Release capacity and soak results remain separate.

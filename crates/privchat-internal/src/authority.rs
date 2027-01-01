@@ -80,6 +80,44 @@ impl MessageProposal {
     }
 }
 
+/// Validated in-process command. The WAL payload and its routing identity
+/// are derived from the same borrowed record. Neither can be overridden.
+pub struct ProjectedTimeline {
+    channel: u64,
+    delivery: bool,
+    bytes: Vec<u8>,
+}
+
+#[derive(serde::Serialize)]
+enum ProjectedRecord<'a> {
+    Delivered(&'a crate::timeline::MessageDeliveryReceiptRecord),
+    ReadCursor(&'a crate::timeline::ReadCursor),
+}
+
+impl ProjectedTimeline {
+    pub fn receipt(record: &crate::timeline::MessageDeliveryReceiptRecord) -> Result<Self> {
+        record.validate()?;
+        Ok(Self {
+            channel: record.channel_id,
+            delivery: true,
+            bytes: serde_json::to_vec(&ProjectedRecord::Delivered(record))?,
+        })
+    }
+
+    pub fn cursor(record: &crate::timeline::ReadCursor) -> Result<Self> {
+        record.validate()?;
+        Ok(Self {
+            channel: record.channel as u64,
+            delivery: false,
+            bytes: serde_json::to_vec(&ProjectedRecord::ReadCursor(record))?,
+        })
+    }
+
+    pub fn into_parts(self) -> (u64, bool, Vec<u8>) {
+        (self.channel, self.delivery, self.bytes)
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Authority: Send + Sync {
     fn ingress_route(&self, _channel: u64) -> Option<ingress::Route> {
@@ -153,6 +191,9 @@ pub trait Authority: Send + Sync {
     }
     // Implementations with a durable proposal index can wait directly on that
     // group. Test and alternate authorities can use the full barrier.
+    async fn replicate_timeline(&self, proposal: ProjectedTimeline) -> Result<()> {
+        self.replicate_projected(proposal.bytes).await
+    }
     async fn replicate_projected(&self, data: Vec<u8>) -> Result<()> {
         self.replicate(data).await?;
         self.barrier().await
