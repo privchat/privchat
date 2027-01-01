@@ -540,7 +540,7 @@ impl ModerationService {
                 Query::MessageStats => "message_stats",
                 Query::CallPeer(..) => "call_peer",
                 Query::Position(..) => "position",
-                Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) => "delivery",
+                Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) => "delivery",
                 Query::Notices(_) | Query::StandaloneNotices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
@@ -661,6 +661,12 @@ impl ModerationService {
                 let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::RecordDelivery(q, channel)).await?
+            }
+            Query::DispatchMaintenance(regional, op, limit) => {
+                let pool = if regional { &self.planner } else { &self.commits };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("dispatch writer disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::DispatchMaintenance(regional, op, limit)).await?
             }
             Query::DispatchComplete(regional, data) => {
                 let pool = if regional { &self.planner } else { &self.commits };

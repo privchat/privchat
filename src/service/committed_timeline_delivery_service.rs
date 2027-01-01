@@ -15,6 +15,7 @@ use futures::stream::{self, StreamExt};
 use privchat_logic::dispatch::{self, ClaimedEvent, Lease, Payload, RecoveryAudit, MAX_ATTEMPTS};
 #[cfg(test)]
 use privchat_logic::dispatch::{DEAD_RETENTION_MS, DISPATCHED_RETENTION_MS};
+use privchat_logic::dispatch::wire::Maintenance;
 use privchat_logic::notices::{self, Batch, Notice, Request};
 use privchat_protocol::{
     CanonicalTimelineEvent, ContentMessageType, FlatBufferMessage, MessageSetting,
@@ -301,15 +302,7 @@ impl DispatchOutboxStore {
             });
             planned_outcomes.push(outcome);
         }
-        let regional = crate::regional::enabled();
-        let view = self.repository.as_ref().and_then(|repo| {
-            if regional { repo.receipt_view.get() } else { repo.commit_view.get() }
-        });
-        let updated = if let Some(view) = view {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
+        let updated = if let Some((remote, regional)) = self.remote_writer() {
             dispatch::wire::remote(&remote, regional, &mut updates).await
                 .map_err(|e| ServerError::Database(format!("dispatch completion failed: {e}")))?
         } else {
@@ -328,10 +321,32 @@ impl DispatchOutboxStore {
             .collect())
     }
 
+    fn remote_writer(&self) -> Option<(privchat_internal::directory_link::moderation::Remote<'_>, bool)> {
+        let repo = self.repository.as_ref()?;
+        let regional = crate::regional::enabled();
+        let view = if regional { repo.receipt_view.get() } else { repo.commit_view.get() }?;
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        };
+        Some((remote, regional))
+    }
+
+    async fn maintenance(&self, task: Maintenance, limit: i64, now_ms: i64) -> Result<u64> {
+        if let Some((remote, regional)) = self.remote_writer() {
+            return dispatch::wire::maintain(&remote, regional, task, limit).await
+                .map_err(|e| ServerError::Database(format!("dispatch maintenance failed: {e}")));
+        }
+        let store = dispatch::Store(&self.pool);
+        Ok(match task {
+            Maintenance::Expire => store.expire_exhausted_leases(limit).await?,
+            Maintenance::Reconcile => store.reconcile_terminal_parents(limit).await?,
+            Maintenance::Cleanup => store.cleanup_retained(now_ms, limit).await?,
+        })
+    }
+
     async fn expire_exhausted_leases(&self, limit: i64) -> Result<u64> {
-        let expired = dispatch::Store(&self.pool)
-            .expire_exhausted_leases(limit)
-            .await?;
+        let expired = self.maintenance(Maintenance::Expire, limit, 0).await?;
         if expired != 0 {
             crate::infra::metrics::record_dispatch_dead("lease_expired", expired);
             warn!(expired, "exhausted dispatch leases marked DEAD");
@@ -346,14 +361,10 @@ impl DispatchOutboxStore {
     }
 
     pub async fn reconcile_terminal_parents(&self, limit: i64) -> Result<u64> {
-        Ok(dispatch::Store(&self.pool)
-            .reconcile_terminal_parents(limit)
-            .await?)
+        self.maintenance(Maintenance::Reconcile, limit, 0).await
     }
     pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {
-        Ok(dispatch::Store(&self.pool)
-            .cleanup_retained(now_ms, limit)
-            .await?)
+        self.maintenance(Maintenance::Cleanup, limit, now_ms).await
     }
 }
 

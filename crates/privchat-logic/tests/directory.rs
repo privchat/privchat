@@ -3119,6 +3119,33 @@ async fn check_dispatch_complete(
     assert_eq!(status().await?, 0);
     assert_eq!(remote(link, regional, &mut [row(peer, 101)]).await?, [true]);
     assert_eq!(status().await?, 1);
+    use privchat_logic::dispatch::wire::{maintain, Maintenance::*};
+    assert!(maintain(link, !regional, Expire, 1).await.is_err());
+    sqlx::query("UPDATE privchat_message_dispatch_outbox SET status=0, dispatched_at=NULL WHERE event_id=$1")
+        .bind(event).execute(pool).await?;
+    assert!(maintain(link, regional, Reconcile, 100).await? >= 1);
+    assert_eq!(status().await?, 1);
+    sqlx::query("UPDATE privchat_message_dispatch_outbox SET status=0, dispatched_at=NULL WHERE event_id=$1")
+        .bind(event).execute(pool).await?;
+    sqlx::query("UPDATE privchat_message_dispatch_recipient SET state=0,attempts=8,lease_until=0 WHERE event_id=$1")
+        .bind(event).execute(pool).await?;
+    assert_eq!(maintain(link, regional, Expire, 1).await?, 1);
+    assert_eq!(status().await?, 0);
+    assert_eq!(maintain(link, regional, Expire, 1).await?, 1);
+    assert_eq!(status().await?, 2);
+    // A two-day-old DEAD event still needs its recovery window.
+    sqlx::query("UPDATE privchat_message_dispatch_outbox SET created_at=(extract(epoch FROM now())*1000)::bigint-172800000 WHERE event_id=$1")
+        .bind(event).execute(pool).await?;
+    maintain(link, regional, Cleanup, 1000).await?;
+    assert_eq!(status().await?, 2);
+    sqlx::query("UPDATE privchat_message_dispatch_outbox SET created_at=0 WHERE event_id=$1")
+        .bind(event).execute(pool).await?;
+    assert!(maintain(link, regional, Cleanup, 1000).await? >= 1);
+    assert!(sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT FROM privchat_commit_log WHERE id=$1)
+         AND NOT EXISTS(SELECT FROM privchat_message_dispatch_outbox WHERE event_id=$1)
+         AND NOT EXISTS(SELECT FROM privchat_message_dispatch_recipient WHERE event_id=$1)"
+    ).bind(event).fetch_one(pool).await?);
     sqlx::query("DELETE FROM privchat_commit_log WHERE id=$1").bind(event).execute(pool).await?;
     Ok(())
 }

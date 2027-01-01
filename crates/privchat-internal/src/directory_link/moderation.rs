@@ -38,6 +38,7 @@ pub enum Query<'a> {
     RecordDelivery(DeliveryCheck, Option<u64>),
     StandaloneNotices(&'a [u8]),
     DispatchComplete(bool, &'a [u8]),
+    DispatchMaintenance(bool, u8, u16),
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
@@ -138,6 +139,11 @@ impl<'a> Query<'a> {
                 b.put_u8(20);
                 b.put_i64(channel);
                 b.put_i64(version);
+            }
+            Self::DispatchMaintenance(regional, op, limit) => {
+                b.put_u8(if regional { 89 } else { 88 });
+                b.put_u8(op);
+                b.put_u16(limit);
             }
             Self::DispatchComplete(regional, data) => {
                 b.put_u8(if regional { 87 } else { 86 });
@@ -620,6 +626,13 @@ impl<'a> Query<'a> {
         if matches!(kind, 39 | 40) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
             return Ok((token, Self::Relationship(r.0, kind == 39)));
+        }
+        if matches!(kind, 88 | 89) {
+            ensure!(r.0.len() == 3, "invalid maintenance frame");
+            let op = r.0[0];
+            let limit = u16::from_be_bytes([r.0[1], r.0[2]]);
+            ensure!((1..=3).contains(&op) && (1..=1000).contains(&limit), "invalid maintenance request");
+            return Ok((token, Self::DispatchMaintenance(kind == 89, op, limit)));
         }
         if matches!(kind, 86 | 87) {
             ensure!((63..=108000).contains(&r.0.len()), "invalid dispatch batch");
@@ -1138,6 +1151,10 @@ impl Remote<'_> {
             .moderation_call(Query::Position(channel, version), self.trace)
             .await?;
         decode_position(&reply, channel, version)
+    }
+
+    pub async fn dispatch_maintenance(&self, regional: bool, op: u8, limit: u16) -> Result<Bytes> {
+        self.view.moderation_call(Query::DispatchMaintenance(regional, op, limit), self.trace).await
     }
 
     pub async fn dispatch_complete(&self, regional: bool, data: &[u8]) -> Result<Bytes> {
@@ -1691,6 +1708,16 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     }
     let winner = DeliveryCheck { expected: Some((3, 1)), ..delivery };
     assert!(Query::RecordDelivery(winner, None).encode(t).is_err());
+    for mode in [false, true] {
+        let mut frame = Query::DispatchMaintenance(mode, 3, 1000).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&frame)?.1, Query::DispatchMaintenance(m, 3, 1000) if m == mode));
+        assert!(Query::decode(&frame[..frame.len()-1]).is_err());
+        frame.push(0);
+        assert!(Query::decode(&frame).is_err());
+        for (op, limit) in [(0,1), (4,1), (1,0), (2,1001)] {
+            assert!(Query::DispatchMaintenance(mode, op, limit).encode(t).is_err());
+        }
+    }
     let frame = Query::StandaloneNotices(&[0; 4]).encode(t)?;
     assert!(matches!(Query::decode(&frame)?.1, Query::StandaloneNotices(_)));
     assert!(Query::StandaloneNotices(&[0; 301]).encode(t).is_err());

@@ -9,6 +9,7 @@ pub(crate) async fn verify(pool: &sqlx::PgPool) -> Result<()> {
     let allowed:bool=sqlx::query_scalar("SELECT
         has_table_privilege('privchat_message_dispatch_recipient','SELECT')
         AND has_table_privilege('privchat_message_dispatch_outbox','SELECT')
+        AND has_table_privilege('privchat_message_dispatch_outbox','DELETE')
         AND (SELECT bool_and(has_column_privilege('privchat_message_dispatch_recipient',col,'UPDATE'))
              FROM unnest(ARRAY['state','last_error','next_attempt_at','lease_owner','lease_until']) AS cols(col))
         AND (SELECT bool_and(has_column_privilege('privchat_message_dispatch_outbox',col,'UPDATE'))
@@ -119,5 +120,84 @@ fn bounded_dispatch_frames_bind_mode_batch_and_result_count() -> Result<()> {
     assert!(results(&reply, true, id, 1).is_err());
     reply[19] = 2;
     assert!(results(&reply, true, id, 2).is_err());
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Maintenance {
+    Expire = 1,
+    Reconcile = 2,
+    Cleanup = 3,
+}
+
+fn header(regional: bool, op: u8, limit: u16) -> [u8; 5] {
+    let [hi, lo] = limit.to_be_bytes();
+    [1, if regional { 89 } else { 88 }, op, hi, lo]
+}
+
+pub(crate) async fn maintain_in(
+    tx: &mut sqlx::PgConnection,
+    regional: bool,
+    op: u8,
+    limit: u16,
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=1000).contains(&limit),
+        "invalid dispatch maintenance limit"
+    );
+    let count = match op {
+        1 => Store::expire_in(tx, limit.into()).await?,
+        2 => Store::reconcile_in(tx, limit.into()).await?,
+        3 => {
+            let now = sqlx::query_scalar(
+                "SELECT (extract(epoch FROM statement_timestamp())*1000)::bigint",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            Store::cleanup_in(tx, now, limit.into()).await?
+        }
+        _ => anyhow::bail!("invalid dispatch maintenance operation"),
+    };
+    ensure!(
+        count <= u64::from(limit),
+        "dispatch maintenance exceeded limit"
+    );
+    let mut reply = header(regional, op, limit).to_vec();
+    reply.extend_from_slice(&(count as u16).to_be_bytes());
+    Ok(reply)
+}
+
+fn maintenance_count(data: &[u8], regional: bool, op: u8, limit: u16) -> Result<u64> {
+    ensure!(
+        data.len() == 7 && data[..5] == header(regional, op, limit),
+        "invalid dispatch maintenance confirmation"
+    );
+    let count = u16::from_be_bytes([data[5], data[6]]);
+    ensure!(count <= limit, "dispatch maintenance count mismatch");
+    Ok(count.into())
+}
+
+pub async fn maintain(
+    link: &Remote<'_>,
+    regional: bool,
+    task: Maintenance,
+    limit: i64,
+) -> Result<u64> {
+    let op = task as u8;
+    let limit = u16::try_from(limit)?;
+    let data = link.dispatch_maintenance(regional, op, limit).await?;
+    maintenance_count(&data, regional, op, limit)
+}
+
+#[test]
+fn maintenance_is_bound_to_operation_mode_and_limit() -> Result<()> {
+    let reply = [1, 89, 2, 0, 100, 0, 99];
+    assert_eq!(maintenance_count(&reply, true, 2, 100)?, 99);
+    for (mode, op, limit) in [(false, 2, 100), (true, 1, 100), (true, 2, 101)] {
+        assert!(maintenance_count(&reply, mode, op, limit).is_err());
+    }
+    assert!(maintenance_count(&reply[..6], true, 2, 100).is_err());
+    assert!(maintenance_count(&[1, 89, 2, 0, 100, 0, 101], true, 2, 100).is_err());
     Ok(())
 }

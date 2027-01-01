@@ -341,6 +341,14 @@ impl Store<'_> {
     /// must not claim attempt nine. Expire only after the lease is gone.
     pub async fn expire_exhausted_leases(&self, limit: i64) -> Result<u64> {
         let mut tx = self.begin_completion().await?;
+        let count = Self::expire_in(&mut tx, limit).await?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::Database(format!("commit dispatch expiry failed: {e}")))?;
+        Ok(count)
+    }
+
+    async fn expire_in(tx: &mut sqlx::PgConnection, limit: i64) -> Result<u64> {
         let events = sqlx::query_scalar::<_, i64>(
             r#"
             WITH expired AS (
@@ -374,15 +382,23 @@ impl Store<'_> {
         .await
         .map_err(|e| Error::Database(format!("expire final dispatch leases failed: {e}")))?;
         let count = events.len() as u64;
-        Self::finish_completion(&mut tx, events).await?;
-        tx.commit()
-            .await
-            .map_err(|e| Error::Database(format!("commit dispatch expiry failed: {e}")))?;
+        Self::finish_completion(tx, events).await?;
         Ok(count)
     }
 
     pub async fn reconcile_terminal_parents(&self, limit: i64) -> Result<u64> {
-        let now = chrono::Utc::now().timestamp_millis();
+        Self::reconcile_in(
+            &mut *self
+                .0
+                .acquire()
+                .await
+                .map_err(|e| Error::Database(e.to_string()))?,
+            limit,
+        )
+        .await
+    }
+
+    async fn reconcile_in(tx: &mut sqlx::PgConnection, limit: i64) -> Result<u64> {
         let result = sqlx::query(
             r#"
             WITH candidates AS (
@@ -405,14 +421,13 @@ impl Store<'_> {
                 dispatched_at = CASE WHEN NOT EXISTS (
                     SELECT 1 FROM privchat_message_dispatch_recipient r
                     WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
+                ) THEN COALESCE(o.dispatched_at, (extract(epoch FROM statement_timestamp()) * 1000)::bigint) ELSE o.dispatched_at END
             FROM candidates c
             WHERE o.event_id = c.event_id
             "#,
         )
         .bind(limit.clamp(1, 1_000))
-        .bind(now)
-        .execute(self.0)
+        .execute(tx)
         .await
         .map_err(|e| Error::Database(format!("reconcile dispatch parents failed: {e}")))?;
         Ok(result.rows_affected())
@@ -462,6 +477,19 @@ impl Store<'_> {
     }
 
     pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {
+        Self::cleanup_in(
+            &mut *self
+                .0
+                .acquire()
+                .await
+                .map_err(|e| Error::Database(e.to_string()))?,
+            now_ms,
+            limit,
+        )
+        .await
+    }
+
+    async fn cleanup_in(tx: &mut sqlx::PgConnection, now_ms: i64, limit: i64) -> Result<u64> {
         let result = sqlx::query(
             r#"
             WITH expired AS (
@@ -481,7 +509,7 @@ impl Store<'_> {
         .bind(now_ms - DISPATCHED_RETENTION_MS)
         .bind(now_ms - DEAD_RETENTION_MS)
         .bind(limit.clamp(1, 10_000))
-        .execute(self.0)
+        .execute(tx)
         .await
         .map_err(|e| Error::Database(format!("cleanup dispatch outbox failed: {e}")))?;
         Ok(result.rows_affected())
