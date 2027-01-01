@@ -10,8 +10,9 @@ pub(crate) async fn verify(pool: &sqlx::PgPool) -> Result<()> {
         has_table_privilege('privchat_message_dispatch_recipient','SELECT')
         AND has_table_privilege('privchat_message_dispatch_outbox','SELECT')
         AND has_table_privilege('privchat_message_dispatch_outbox','DELETE')
+        AND has_table_privilege('privchat_commit_log','SELECT')
         AND (SELECT bool_and(has_column_privilege('privchat_message_dispatch_recipient',col,'UPDATE'))
-             FROM unnest(ARRAY['state','last_error','next_attempt_at','lease_owner','lease_until']) AS cols(col))
+             FROM unnest(ARRAY['state','last_error','next_attempt_at','lease_owner','lease_until','attempts','lease_token']) AS cols(col))
         AND (SELECT bool_and(has_column_privilege('privchat_message_dispatch_outbox',col,'UPDATE'))
              FROM unnest(ARRAY['status','dispatched_at']) AS cols(col))").fetch_one(pool).await?;
     ensure!(allowed, "missing dispatch completion privileges");

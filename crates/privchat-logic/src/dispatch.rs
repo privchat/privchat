@@ -18,7 +18,14 @@ const LEASE_DURATION_MS: i64 = 30_000;
 pub const DISPATCHED_RETENTION_MS: i64 = 24 * 60 * 60 * 1_000;
 pub const DEAD_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
+#[cfg(feature = "directory-link")]
+pub mod claim;
+
 #[derive(Debug, Clone, FromRow)]
+#[cfg_attr(
+    feature = "directory-link",
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub struct Payload {
     pub event_id: i64,
     pub pts: i64,
@@ -28,6 +35,7 @@ pub struct Payload {
     /// Wire channel type from commit_log (Direct=1, Group=2, Room=3).
     pub channel_type: i16,
     pub message_type: String,
+    #[cfg_attr(feature = "directory-link", serde(with = "claim::json"))]
     pub content: serde_json::Value,
     pub server_timestamp: i64,
     pub sender_id: i64,
@@ -183,6 +191,22 @@ impl Store<'_> {
         event_id: Option<i64>,
         lease_token: i64,
     ) -> Result<Vec<ClaimedEvent>> {
+        let mut conn = self
+            .0
+            .acquire()
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        Self::claim_in(&mut conn, owner, limit, event_id, lease_token, None).await
+    }
+
+    async fn claim_in(
+        tx: &mut sqlx::PgConnection,
+        owner: &str,
+        limit: i64,
+        event_id: Option<i64>,
+        lease_token: i64,
+        budget: Option<i64>,
+    ) -> Result<Vec<ClaimedEvent>> {
         let rows = sqlx::query_as::<_, ClaimedEvent>(
             r#"
             WITH candidates AS (
@@ -198,6 +222,26 @@ impl Store<'_> {
                 ORDER BY r.event_id, r.user_id
                 FOR UPDATE OF r SKIP LOCKED
                 LIMIT $2
+            ), sizes AS MATERIALIZED (
+                -- Charge each event once, not once per team member. Embedded
+                -- claims skip the payload sizing join via the NULL budget.
+                SELECT c.id, 128::bigint + octet_length(c.message_type)
+                       + octet_length(c.content::text)
+                       + coalesce(octet_length(c.canonical_event),0) AS cost
+                FROM (SELECT DISTINCT event_id FROM candidates) d
+                JOIN privchat_commit_log c ON c.id=d.event_id
+                WHERE $7::bigint IS NOT NULL
+            ), fitting AS (
+                SELECT id, sum(cost) OVER (ORDER BY id) AS bytes
+                FROM sizes WHERE cost <= $7
+            ), oversized AS (
+                -- Do not consume a delivery attempt for an event that cannot
+                -- fit even on its own. Defer it so later events can progress.
+                UPDATE privchat_message_dispatch_recipient r
+                SET next_attempt_at=(extract(epoch FROM statement_timestamp())*1000)::bigint+60000,
+                    last_error='dispatch event exceeds transport budget'
+                FROM candidates c JOIN sizes s ON s.id=c.event_id
+                WHERE r.event_id=c.event_id AND r.user_id=c.user_id AND s.cost > $7
             ), claimed AS (
                 UPDATE privchat_message_dispatch_recipient r
                 SET lease_owner = $3,
@@ -206,6 +250,7 @@ impl Store<'_> {
                     attempts = r.attempts + 1
                 FROM candidates c
                 WHERE r.event_id = c.event_id AND r.user_id = c.user_id
+                  AND ($7 IS NULL OR c.event_id IN (SELECT id FROM fitting WHERE bytes <= $7))
                 RETURNING r.event_id, r.user_id, r.attempts, r.lease_token
             ), batches AS (
                 SELECT event_id, lease_token,
@@ -227,7 +272,8 @@ impl Store<'_> {
         .bind(LEASE_DURATION_MS)
         .bind(event_id)
         .bind(lease_token)
-        .fetch_all(self.0)
+        .bind(budget)
+        .fetch_all(tx)
         .await
         .map_err(|e| Error::Database(format!("claim dispatch recipients failed: {e}")))?;
         Ok(rows)

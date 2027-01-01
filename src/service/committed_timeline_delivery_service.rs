@@ -252,6 +252,10 @@ impl DispatchOutboxStore {
         limit: i64,
         event_id: Option<i64>,
     ) -> Result<Vec<ClaimedEvent>> {
+        if let Some((remote, regional)) = self.remote_writer() {
+            return dispatch::claim::remote(&remote, regional, event_id, limit).await
+                .map_err(|e| ServerError::Database(format!("dispatch claim failed: {e}")));
+        }
         let token = (rand::random::<u64>() & i64::MAX as u64) as i64;
         Ok(dispatch::Store(&self.pool)
             .claim(owner, limit, event_id, token)

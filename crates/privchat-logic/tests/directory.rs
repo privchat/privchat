@@ -3101,23 +3101,51 @@ async fn check_dispatch_complete(
         .bind(event).bind(sender).bind(now).bind(message).bind(i16::from(regional)).execute(pool).await?;
     for user in [sender, peer] {
         sqlx::query("INSERT INTO privchat_message_dispatch_recipient
-            (event_id,user_id,lease_owner,lease_until,lease_token,attempts)
-            VALUES ($1,$2,'worker',(extract(epoch from now())*1000)::bigint+30000,101,1)")
+            (event_id,user_id) VALUES ($1,$2)")
             .bind(event).bind(user).execute(pool).await?;
     }
+    use privchat_logic::dispatch::claim::remote as claim;
+    assert!(claim(link, !regional, Some(event), 2).await.is_err());
+    assert!(claim(link, regional, Some(0), 2).await.is_err());
+    sqlx::query("UPDATE privchat_commit_log SET canonical_event=decode(repeat('ab',3145728),'hex') WHERE id=$1")
+        .bind(event).execute(pool).await?;
+    assert!(claim(link, regional, Some(event), 2).await?.is_empty());
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM privchat_message_dispatch_recipient
+        WHERE event_id=$1 AND attempts=0 AND lease_owner IS NULL AND next_attempt_at>0 AND last_error IS NOT NULL")
+        .bind(event).fetch_one(pool).await?, 2);
+    sqlx::query("UPDATE privchat_commit_log SET canonical_event=NULL WHERE id=$1").bind(event).execute(pool).await?;
+    sqlx::query("UPDATE privchat_message_dispatch_recipient SET next_attempt_at=0 WHERE event_id=$1")
+        .bind(event).execute(pool).await?;
+    let first = claim(link, regional, Some(event), 1).await?.pop().unwrap();
+    let (_, leases) = first.into_parts();
+    assert_eq!(leases.len(), 1);
+    let old = leases.into_iter().next().unwrap();
+    assert_eq!(old.user_id, sender);
+    sqlx::query("UPDATE privchat_message_dispatch_recipient SET lease_until=0 WHERE event_id=$1 AND user_id=$2")
+        .bind(event).bind(sender).execute(pool).await?;
+    let mut events = claim(link, regional, Some(event), 2).await?;
+    assert_eq!(events.len(), 1);
+    let (payload, leases) = events.pop().unwrap().into_parts();
+    assert_eq!(payload.event_id, event);
+    let leases: Vec<_> = leases.collect();
+    assert_eq!(leases.len(), 2);
+    assert_eq!((leases[0].attempts, leases[1].attempts), (2, 1));
+    let token = leases[0].lease_token;
+    assert_ne!(old.lease_token, token);
+    assert!(claim(link, regional, Some(event), 2).await?.is_empty());
     let row = |user_id, lease_token| Completion {
-        event_id: event, user_id, lease_token, attempts: 1, state: 1, retry_at: now, error: None,
+        event_id: event, user_id, lease_token, attempts: if user_id == sender { 2 } else { 1 }, state: 1, retry_at: now, error: None,
     };
-    assert!(remote(link, !regional, &mut [row(peer, 101)]).await.is_err());
-    assert!(remote(link, regional, &mut [row(peer, 101), row(peer, 101)]).await.is_err());
-    let mut batch = [row(peer, 100), row(sender, 101)];
+    assert!(remote(link, !regional, &mut [row(peer, token)]).await.is_err());
+    assert!(remote(link, regional, &mut [row(peer, token), row(peer, token)]).await.is_err());
+    let mut batch = [row(peer, old.lease_token), row(sender, token)];
     assert_eq!(remote(link, regional, &mut batch).await?, [false, true]);
     assert_eq!(remote(link, regional, &mut batch).await?, [false, false]);
     let status = || sqlx::query_scalar::<_,i16>(
         "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id=$1"
     ).bind(event).fetch_one(pool);
     assert_eq!(status().await?, 0);
-    assert_eq!(remote(link, regional, &mut [row(peer, 101)]).await?, [true]);
+    assert_eq!(remote(link, regional, &mut [row(peer, token)]).await?, [true]);
     assert_eq!(status().await?, 1);
     use privchat_logic::dispatch::wire::{maintain, Maintenance::*};
     assert!(maintain(link, !regional, Expire, 1).await.is_err());
