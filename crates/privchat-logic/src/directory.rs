@@ -526,6 +526,11 @@ impl Directory {
         self.check_grant(who, t, mask, phase).await
     }
     #[cfg(feature = "directory-link")]
+    pub(crate) async fn require_gate(&self, who: &Principal, t: Token) -> Result<()> {
+        ensure!(who.role == Role::Gate, "wrong discovery role");
+        self.require_grant(who, t, 0).await
+    }
+    #[cfg(feature = "directory-link")]
     pub(crate) async fn require_projector(&self, who: &Principal, t: Token) -> Result<()> {
         ensure!(who.role == Role::Msg, "wrong projection role");
         // Catch-up precedes readiness. Writer ownership is checked separately.

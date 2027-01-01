@@ -607,9 +607,30 @@ async fn main() -> Result<()> {
     }
     let secret = std::env::var("PRIVCHAT_GATE_SECRET")?;
     ensure!(secret.len() >= 32, "gate secret too short");
+    let probe = if std::env::var("PRIVCHAT_GATE_RPC_PROBE").as_deref() == Ok("1") {
+        Some(settings.clone().context("RPC probe requires a directory")?)
+    } else {
+        None
+    };
     let agent = settings
         .map(|c| directory_agent::Agent::start(c, directory::Role::Gate, None))
         .transpose()?;
+    if let (Some(cfg), Some(agent)) = (probe, &agent) {
+        let view = agent.view();
+        tokio::spawn(async move {
+            for _ in 0..300 {
+                if view.live() {
+                    match view.probe_logic_routes(&cfg).await {
+                        Ok(ids) => eprintln!("Logic RPC probe methods={} digest={}", ids.len(), gate_routes::TABLE_SHA256),
+                        Err(err) => eprintln!("Logic RPC probe failed: {err}"),
+                    }
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            eprintln!("Logic RPC probe skipped: no Gate lease");
+        });
+    }
     let gate = Arc::new(RemoteMsgBackend {
         directory: agent.as_ref().map(directory_agent::Agent::view),
         id: cfg.node_id.clone(),

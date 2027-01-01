@@ -451,10 +451,25 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         return Ok(());
     }
     if moderation {
+        assert!(view.probe_logic_routes(&settings("gate")).await?.is_empty());
+        assert!(view.probe_logic_routes(&settings("msg")).await.is_err());
         use privchat_internal::{directory_link::moderation::Remote, moderation::Moderation};
         let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
         let mut lease = msg.view();
         lease.enable_moderation_plans(&settings("msg"))?;
+        {
+            use privchat_internal::directory_link::{Answer, Call, Client, Request};
+            wait(|| lease.live()).await?;
+            let cfg = settings("msg");
+            let voter = Client::connect(seeds[0], &cfg.server_name,
+                &std::fs::read_to_string(&cfg.ca)?, &std::fs::read_to_string(&cfg.certificate)?,
+                &std::fs::read_to_string(&cfg.key)?).await?;
+            for token in [lease.projection_grant()?, view.projection_grant()?] {
+                let request = Request::new(Call::LogicRoutes(token));
+                assert!(matches!(voter.call(&request, Uuid::new_v4()).await?, Answer::Denied));
+            }
+            voter.shutdown().await?;
+        }
         let g = (Uuid::new_v4().as_u128() % 1_000_000_000_000) as i64 + 100;
         let (owner, member) = (g + 1, g + 2);
         for user in [owner, member] {

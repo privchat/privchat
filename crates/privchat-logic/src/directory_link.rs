@@ -989,6 +989,12 @@ impl Handler {
                 node: who.node.clone(),
                 address: who.address,
             },
+            Call::LogicRoutes(token) => {
+                use privchat_internal::gate_routes::{Publication, Service};
+                d.require_gate(who, token).await?;
+                // This listener has no client RPC bindings. Private Msg operations never qualify.
+                Answer::LogicRoutes(Publication::local(Service::Logic, &[], &[]))
+            }
             Call::Version => Answer::Version(d.version().await?),
             Call::Register {
                 epoch,

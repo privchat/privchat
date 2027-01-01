@@ -1,6 +1,7 @@
 //! Binary service-directory control channel. The peer identity and permitted
 //! endpoint come from the authenticated session, never from a wire field.
 use crate::directory::*;
+use crate::gate_routes::{Publication as RoutePublication, Service, REQUEST_COUNT, TABLE_SHA256};
 use anyhow::{bail, ensure, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use msgtrans::{RequestOptions, TcpClientConfig, TransportClient, TransportClientBuilder};
@@ -32,9 +33,11 @@ pub enum Call {
     },
     Drain(Token),
     Unregister(Token),
+    LogicRoutes(Token),
 }
 
 pub enum Answer {
+    LogicRoutes(RoutePublication),
     Identity {
         version: Version,
         cluster: String,
@@ -159,6 +162,10 @@ impl Request {
         let mut b = BytesMut::with_capacity(160);
         b.put_slice(self.id.as_bytes());
         match self.call {
+            Call::LogicRoutes(token) => {
+                b.put_u8(8);
+                put_token(&mut b, token);
+            }
             Call::Identity => b.put_u8(7),
             Call::Version => b.put_u8(1),
             Call::Register {
@@ -203,6 +210,7 @@ impl Request {
         let mut r = Reader(data);
         let id = r.id()?;
         let call = match r.byte()? {
+            8 => Call::LogicRoutes(r.token()?),
             7 => Call::Identity,
             1 => Call::Version,
             2 => Call::Register {
@@ -232,6 +240,16 @@ impl Request {
         let mut b = BytesMut::with_capacity(160);
         b.put_slice(self.id.as_bytes());
         match answer {
+            Answer::LogicRoutes(routes) => {
+                ensure!(matches!(self.call, Call::LogicRoutes(_)) && routes.role() == Service::Logic,
+                    "invalid Logic publication");
+                b.put_u8(7);
+                b.put_slice(&hex::decode(TABLE_SHA256)?);
+                b.put_u16(routes.ids().len().try_into()?);
+                for &id in routes.ids() {
+                    b.put_u16(id);
+                }
+            }
             Answer::Identity {
                 version,
                 cluster,
@@ -302,6 +320,15 @@ impl Request {
         let mut r = Reader(data);
         ensure!(r.id()? == self.id, "mismatched directory response");
         let answer = match (r.byte()?, self.call) {
+            (7, Call::LogicRoutes(_)) => {
+                let digest = hex::encode(r.take(32)?);
+                let count = u16::from_be_bytes(r.take(2)?.try_into()?) as usize;
+                ensure!(count <= REQUEST_COUNT && r.0.len() == count * 2, "invalid method count");
+                let ids: Vec<_> = r.take(count * 2)?.chunks_exact(2)
+                    .map(|v| u16::from_be_bytes([v[0], v[1]])).collect();
+                Answer::LogicRoutes(RoutePublication::peer(Service::Logic, &digest, &ids)
+                    .map_err(|_| anyhow::anyhow!("incompatible Logic methods"))?)
+            }
             (0, _) => Answer::Denied,
             (255, _) => Answer::Busy,
             (5, Call::Identity) => Answer::Identity {
@@ -442,6 +469,35 @@ impl Client {
 mod tests {
     use super::*;
     use crate::trace_header;
+
+    #[test]
+    fn logic_routes_are_correlated_bounded_and_role_scoped() -> Result<()> {
+        let token = Token {
+            epoch: Uuid::new_v4(), boot: Uuid::new_v4(), generation: 3, lease: Uuid::new_v4(),
+        };
+        let req = Request::new(Call::LogicRoutes(token));
+        let bytes = req.encode()?;
+        assert_eq!(bytes.len(), 73);
+        assert_eq!(bytes[16], 8);
+        let decoded = Request::decode(&bytes)?;
+        assert!(matches!(decoded.call, Call::LogicRoutes(t) if t == token));
+        let routes = RoutePublication::peer(Service::Logic, TABLE_SHA256, &[37, 88]).unwrap();
+        let reply = decoded.reply(Answer::LogicRoutes(routes))?;
+        assert_eq!(reply[16], 7);
+        assert_eq!(&reply[49..], &[0, 2, 0, 37, 0, 88]);
+        assert!(matches!(req.answer(&reply)?, Answer::LogicRoutes(p) if p.ids() == [37, 88]));
+        assert!(Request::new(req.call).answer(&reply).is_err());
+        assert!(req.answer(&[reply.as_ref(), &[0]].concat()).is_err());
+        for n in 0..reply.len() {
+            assert!(req.answer(&reply[..n]).is_err());
+        }
+        for (offset, value) in [(17, reply[17] ^ 1), (49, 255), (54, 37), (54, 104)] {
+            let mut bad = reply.to_vec();
+            bad[offset] = value;
+            assert!(req.answer(&bad).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn expired_proof_is_scoped_to_a_newer_registration() -> Result<()> {

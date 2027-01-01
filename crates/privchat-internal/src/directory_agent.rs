@@ -152,6 +152,40 @@ impl View {
     pub fn boot_id(&self) -> Uuid {
         self.boot
     }
+    /// Diagnostic only. Never carry these methods to another connection.
+    pub async fn probe_logic_routes(&self, cfg: &Settings) -> Result<Vec<u16>> {
+        let current = || -> Result<_> {
+            let state = self.state.read().unwrap();
+            let token = state.grant.context("missing Gate lease")?;
+            let addr = state.renewed_at.context("no confirmed Logic endpoint")?;
+            ensure!(token.boot == self.boot && Instant::now() < state.deadline
+                    && cfg.seeds.contains(&addr), "inactive Gate registration");
+            Ok((token, addr))
+        };
+        let (token, addr) = current()?;
+        let ca = std::fs::read_to_string(&cfg.ca)?;
+        let cert = std::fs::read_to_string(&cfg.certificate)?;
+        let key = private_key(&cfg.key)?;
+        timeout(crate::directory_link::DEADLINE, async {
+            let client = Client::connect(addr, &cfg.server_name, &ca, &cert, &key).await?;
+            let trace = Uuid::new_v4();
+            let result: Result<Vec<u16>> = async {
+                let identity = client.call(&Request::new(Call::Identity), trace).await?;
+                ensure!(matches!(identity, Answer::Identity { version, cluster, node, role: Role::Gate, .. }
+                    if version.epoch == token.epoch && cluster == cfg.cluster && node == cfg.node),
+                    "unexpected directory identity");
+                ensure!(current()? == (token, addr), "Gate lease changed");
+                match client.call(&Request::new(Call::LogicRoutes(token)), trace).await? {
+                    Answer::LogicRoutes(p) => Ok(p.ids().to_vec()),
+                    _ => anyhow::bail!("Logic publication unavailable"),
+                }
+            }.await;
+            client.shutdown().await?;
+            ensure!(current()? == (token, addr), "Gate lease changed");
+            result
+        }).await?
+    }
+
     pub fn projection_grant(&self) -> Result<Token> {
         let state = self.state.read().unwrap();
         ensure!(Instant::now() < state.deadline, "inactive projection lease");
