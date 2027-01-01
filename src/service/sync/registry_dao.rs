@@ -17,7 +17,7 @@
 
 use crate::error::Result;
 use crate::infra::database::Database;
-use privchat_protocol::rpc::sync::{ClientSubmitResponse, ServerDecision};
+use privchat_protocol::rpc::sync::ClientSubmitResponse;
 /// 客户端消息号注册表操作
 ///
 /// 负责 privchat_client_msg_registry 表的操作（幂等性保证）
@@ -46,7 +46,7 @@ impl ClientMsgRegistryDao {
         local_message_id: u64,
     ) -> Result<Option<ClientSubmitResponse>> {
         Ok(self
-            .lookup_claim(sender_id, device_id, local_message_id)
+            .lookup_claim(sender_id, device_id, local_message_id, None)
             .await?
             .map(|(_, _, receipt)| receipt))
     }
@@ -58,84 +58,35 @@ impl ClientMsgRegistryDao {
         sender_id: u64,
         device_id: &str,
         local_message_id: u64,
+        view: Option<&privchat_internal::directory_agent::View>,
     ) -> Result<Option<(i64, i16, ClientSubmitResponse)>> {
         debug!(
             "检查重复提交: sender_id={}, device_id={}, local_message_id={}",
             sender_id, device_id, local_message_id
         );
 
-        #[derive(sqlx::FromRow)]
-        struct RegistryRow {
-            server_msg_id: i64,
-            pts: i64,
-            channel_id: i64,
-            channel_type: i16,
-            decision: String,
-            receipt_timestamp: i64,
+        if local_message_id == 0 {
+            return Ok(None);
         }
-
-        // Registry creation time controls retention. It can be later than
-        // the ACK timestamp, especially after waiting for a Raft barrier.
-        // Probe the timeline only on a claim hit. Older installations can
-        // retain claims after pruning the commit or even the message.
-        let row = sqlx::query_as::<_, RegistryRow>(
-            r#"
-            SELECT r.server_msg_id, r.pts, r.channel_id, r.channel_type, r.decision,
-                COALESCE(
-                    (SELECT c.server_timestamp FROM privchat_commit_log c
-                     WHERE c.channel_id = r.channel_id AND c.pts = r.pts
-                       AND c.server_msg_id = r.server_msg_id AND c.sender_id = r.sender_id),
-                    (SELECT m.created_at FROM privchat_messages m
-                     WHERE m.message_id = r.server_msg_id AND m.channel_id = r.channel_id
-                       AND m.pts = r.pts AND m.sender_id = r.sender_id),
-                    r.created_at
-                ) AS receipt_timestamp
-            FROM privchat_client_msg_registry r
-            WHERE r.sender_id = $1 AND r.device_id = $2 AND r.local_message_id = $3
-            "#,
-        )
-        .bind(sender_id as i64)
-        .bind(device_id)
-        .bind(local_message_id as i64)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(|e| {
-            error!(
-                "检查重复提交失败: sender_id={}, local_message_id={}, error={}",
-                sender_id, local_message_id, e
-            );
-            crate::error::ServerError::Database(format!("Failed to check duplicate: {}", e))
-        })?;
-
-        if let Some(row) = row {
-            // 重复提交，返回之前的响应
-            let decision = match row.decision.as_str() {
-                "accepted" => ServerDecision::Accepted,
-                "transformed" => ServerDecision::Transformed {
-                    reason: "Server transformed the message".to_string(),
-                },
-                "rejected" => ServerDecision::Rejected {
-                    reason: "Message was rejected".to_string(),
-                },
-                _ => ServerDecision::Accepted,
+        let row = if let Some(view) = view {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
             };
-
-            return Ok(Some((
-                row.channel_id,
-                row.channel_type,
-                ClientSubmitResponse {
-                    decision,
-                    pts: Some(row.pts as u64),
-                    server_msg_id: Some(row.server_msg_id as u64),
-                    server_timestamp: row.receipt_timestamp,
-                    local_message_id,
-                    has_gap: false,
-                    current_pts: row.pts as u64,
-                },
-            )));
-        }
-
-        Ok(None)
+            remote.submit_receipt(sender_id as i64, device_id, local_message_id).await
+        } else {
+            privchat_logic::projected_receipt::standalone(
+                self.db.pool(), sender_id as i64, device_id, local_message_id,
+            ).await
+        }.map_err(|e| {
+            error!(sender_id, local_message_id, error = %e, "submit receipt unavailable");
+            crate::error::ServerError::ServiceUnavailable("submit receipt unavailable".into())
+        })?;
+        Ok(row.map(|r| (
+            r.channel,
+            i16::from(r.kind),
+            super::sync_service::SyncService::replay_response(r, local_message_id),
+        )))
     }
 
     /// 注册 local_message_id（幂等占位，命名空间 = sender+device+lmid，见 [check_duplicate]）。
@@ -293,5 +244,11 @@ async fn projected_receipt_retains_canonical_timestamp() -> anyhow::Result<()> {
             sqlx::query("DELETE FROM pg_temp.privchat_messages").execute(db.pool()).await?;
         }
     }
+    // A retained standalone ACK must never satisfy a Raft projection read.
+    assert!(privchat_logic::projected_receipt::lookup(db.pool(), 55, "phone", 11).await.is_err());
+    sqlx::query("UPDATE pg_temp.privchat_client_msg_registry SET decision='unknown'")
+        .execute(db.pool()).await?;
+    assert!(dao.check_duplicate(55, "phone", 11).await.is_err());
+    assert!(dao.check_duplicate(55, "phone", 0).await?.is_none());
     Ok(())
 }

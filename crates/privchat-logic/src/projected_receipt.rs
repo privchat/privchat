@@ -2,6 +2,72 @@
 use anyhow::{bail, ensure, Result};
 use privchat_internal::timeline::{ProjectedReceipt, ReceiptDecision};
 
+/// Standalone ACKs survive pruning. Never use this lookup as proof of
+/// a live message or as a Raft projection barrier.
+pub async fn standalone(
+    pool: &sqlx::PgPool,
+    sender: i64,
+    device: &str,
+    local: u64,
+) -> Result<Option<ProjectedReceipt>> {
+    ensure!(sender > 0 && local != 0 && !device.is_empty(), "invalid submit key");
+    #[derive(sqlx::FromRow)]
+    struct RegistryRow {
+        server_msg_id: i64,
+        pts: i64,
+        channel_id: i64,
+        channel_type: i16,
+        decision: String,
+        receipt_timestamp: i64,
+    }
+
+    // Registry creation time controls retention. It can be later than
+    // the ACK timestamp, especially after waiting for a Raft barrier.
+    // Probe the timeline only on a claim hit. Older installations can
+    // retain claims after pruning the commit or even the message.
+    let row = sqlx::query_as::<_, RegistryRow>(
+        r#"
+        SELECT r.server_msg_id, r.pts, r.channel_id, r.channel_type, r.decision,
+        COALESCE(
+            (SELECT c.server_timestamp FROM privchat_commit_log c
+             WHERE c.channel_id = r.channel_id AND c.pts = r.pts
+               AND c.server_msg_id = r.server_msg_id AND c.sender_id = r.sender_id),
+            (SELECT m.created_at FROM privchat_messages m
+             WHERE m.message_id = r.server_msg_id AND m.channel_id = r.channel_id
+               AND m.pts = r.pts AND m.sender_id = r.sender_id),
+            r.created_at
+        ) AS receipt_timestamp
+        FROM privchat_client_msg_registry r
+        WHERE r.sender_id = $1 AND r.device_id = $2 AND r.local_message_id = $3
+        "#,
+    )
+    .bind(sender)
+    .bind(device)
+    .bind(local as i64)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    ensure!(row.channel_id > 0 && row.server_msg_id > 0 && row.pts > 0, "invalid submit receipt");
+    Ok(Some(ProjectedReceipt {
+        channel: row.channel_id,
+        kind: row.channel_type.try_into()?,
+        message: row.server_msg_id,
+        pts: row.pts,
+        timestamp: row.receipt_timestamp,
+        decision: parse_decision(&row.decision)?,
+        live: false,
+    }))
+}
+
+fn parse_decision(decision: &str) -> Result<ReceiptDecision> {
+    Ok(match decision {
+        "accepted" => ReceiptDecision::Accepted,
+        "transformed" => ReceiptDecision::Transformed,
+        "rejected" => ReceiptDecision::Rejected,
+        _ => bail!("unknown receipt decision"),
+    })
+}
+
 pub async fn lookup(
     pool: &sqlx::PgPool,
     sender: i64,
@@ -41,12 +107,7 @@ pub async fn lookup(
     let Some(live) = live else {
         bail!("missing projected message")
     };
-    let decision = match decision.as_str() {
-        "accepted" => ReceiptDecision::Accepted,
-        "transformed" => ReceiptDecision::Transformed,
-        "rejected" => ReceiptDecision::Rejected,
-        _ => bail!("unknown receipt decision"),
-    };
+    let decision = parse_decision(&decision)?;
     ensure!(
         channel > 0 && message > 0 && pts > 0,
         "invalid projected receipt"

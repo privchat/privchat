@@ -474,7 +474,7 @@ impl SyncService {
         }
         if !crate::regional::enabled() {
             let Some((channel, kind, receipt)) = self.registry_dao
-                .lookup_claim(sender_id, device_id, req.local_message_id).await? else {
+                .lookup_claim(sender_id, device_id, req.local_message_id, self.message_repository.commit_view.get()).await? else {
                 return Ok(None);
             };
             if let Some(version) = version {
@@ -514,7 +514,7 @@ impl SyncService {
         Ok(Some(Self::replay_response(row, req.local_message_id)))
     }
 
-    fn replay_response(
+    pub(super) fn replay_response(
         row: privchat_internal::timeline::ProjectedReceipt,
         local_message_id: u64,
     ) -> ClientSubmitResponse {

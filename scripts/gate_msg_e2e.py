@@ -695,6 +695,8 @@ with ExitStack() as stack:
                 discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
                 from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS, MESSAGE_COMMIT_GRANTS
                 sql(MESSAGE_COMMIT_GRANTS)
+                if not args.capacity:
+                    sql("ALTER ROLE message_writer SET log_statement='all'")
                 # The fixture audits participant and user-channel inserts for group joins too.
                 sql("GRANT INSERT ON direct_changes TO message_writer")
                 logic_env["PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL"] = (
@@ -2691,6 +2693,9 @@ with ExitStack() as stack:
         print("PASS call summary retained ID and PTS across Msg restart", flush=True)
         verify_call_effects(pg_log)
         assert sql("SELECT count(*)>0 FROM privchat_client_msg_registry") == "t"
+        from directory_fixture import verify_submit_receipt_reader
+        verify_submit_receipt_reader(pg_log)
+        print("PASS standalone submit receipt lookup via Logic", flush=True)
         print("PASS independent Logic message writer enforced by PostgreSQL", flush=True)
         print("PASS standalone Logic call effect poll with dedicated role", flush=True)
         verify_call_sweep(pg_log)

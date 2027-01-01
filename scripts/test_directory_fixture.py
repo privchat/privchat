@@ -7,6 +7,20 @@ from unittest.mock import Mock, patch
 
 
 class LoginEvidence(unittest.TestCase):
+    def test_submit_receipt_requires_single_statement_and_logic_writer(self):
+        from directory_fixture import verify_submit_receipt_reader
+        log = Mock()
+        query = (b"logic-messages LOG: execute s1: SELECT r.server_msg_id, r.pts, r.channel_id, r.channel_type, r.decision,\n"
+                 b"    r.created_at AS receipt_timestamp\n    FROM privchat_client_msg_registry r\n"
+                 b"    WHERE r.sender_id = $1 AND r.device_id = $2 AND r.local_message_id = $3\n")
+        log.read_bytes.return_value = query + query.replace(b": SELECT", b": \n\t    SELECT")
+        verify_submit_receipt_reader(log)
+        for invalid in [b"", query.replace(b"$3", b"$1"), query + query.replace(b"logic-messages", b"msg"),
+                        query.replace(b"    FROM", b"msg LOG: execute s2: SELECT 1\n    FROM")]:
+            log.read_bytes.return_value = invalid
+            with self.assertRaises(ValueError):
+                verify_submit_receipt_reader(log)
+
     def test_effect_poll_requires_dedicated_role_and_complete_lock_query(self):
         from directory_fixture import verify_call_effects
         line = (b"logic-effects LOG: execute sqlx_s_2: SELECT id,call_id,kind,payload FROM privchat_call_effects\n"

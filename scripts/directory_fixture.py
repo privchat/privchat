@@ -431,6 +431,18 @@ SESSION_FENCE = (rb"(?m)^logic-planner LOG:\s+execute [^:\n]+: SELECT session_st
 CLAIM_VERIFIED = "remote claim rechecked across device fence"
 
 
+def verify_submit_receipt_reader(log):
+    # Match a single prepared execution, never a startup probe or a SQL parameter.
+    executions = re.findall(
+        rb"(?m)^([^ \t\n]*) LOG:[ \t]+execute [^:\n]+:[ \t]*(?:\n[ \t]+)?SELECT r\.server_msg_id, r\.pts, r\.channel_id, r\.channel_type, r\.decision,"
+        rb"(?:\n[ \t]+[^\n]*){1,14}?\n[ \t]+FROM privchat_client_msg_registry r"
+        rb"\n[ \t]+WHERE r\.sender_id = \$1 AND r\.device_id = \$2 AND r\.local_message_id = \$3[ \t]*$",
+        log.read_bytes(),
+    )
+    if not executions or set(executions) != {b"logic-messages"}:
+        raise ValueError("missing or misrouted standalone submit receipt read")
+
+
 def verify_claim_session(log, offset):
     with log.open("rb") as stream:
         stream.seek(offset)

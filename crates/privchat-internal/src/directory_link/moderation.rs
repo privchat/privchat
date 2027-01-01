@@ -26,6 +26,7 @@ use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
     WireReceipt(i64, &'a str, u64),
+    SubmitReceipt(i64, &'a str, u64),
     Receipt(i64, &'a str, u64),
     Heads(i64, Vec<i64>),
     PrivacyPlan(i64, u8, u8),
@@ -97,8 +98,12 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
-            Self::Receipt(sender, device, local) | Self::WireReceipt(sender, device, local) => {
-                b.put_u8(if matches!(self, Self::Receipt(..)) { 24 } else { 25 });
+            Self::SubmitReceipt(sender, device, local) | Self::Receipt(sender, device, local) | Self::WireReceipt(sender, device, local) => {
+                b.put_u8(match self {
+                    Self::SubmitReceipt(..) => 82,
+                    Self::Receipt(..) => 24,
+                    _ => 25,
+                });
                 b.put_i64(sender);
                 b.put_u64(local);
                 b.put_slice(device.as_bytes());
@@ -738,9 +743,13 @@ impl<'a> Query<'a> {
                     proof.check()?;
                     Self::ConfirmSend(proof)
                 }
-                24 | 25 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
+                24 | 25 | 82 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
                     let device = std::str::from_utf8(r.0)?;
-                    if kind == 24 { Self::Receipt(a, device, b as u64) } else { Self::WireReceipt(a, device, b as u64) }
+                    match kind {
+                        82 => Self::SubmitReceipt(a, device, b as u64),
+                        24 => Self::Receipt(a, device, b as u64),
+                        _ => Self::WireReceipt(a, device, b as u64),
+                    }
                 }
                 20 if b >= 0 && r.0.is_empty() => Self::Position(a, b),
                 17 | 18 => {
@@ -2102,6 +2111,21 @@ impl Remote<'_> {
         }
     }
 
+    pub async fn submit_receipt(
+        &self,
+        sender: i64,
+        device: &str,
+        local: u64,
+    ) -> Result<Option<ProjectedReceipt>> {
+        let reply = self
+            .view
+            .moderation_call(Query::SubmitReceipt(sender, device, local), self.trace)
+            .await?;
+        let result = decode_receipt(&reply, sender, device, local)?;
+        ensure!(result.is_none_or(|row| !row.live), "unexpected live submit receipt");
+        Ok(result)
+    }
+
     pub async fn projected_receipt(
         &self,
         sender: i64,
@@ -2134,6 +2158,11 @@ fn receipt_identity_and_framing() -> Result<()> {
     data.push(0);
     assert!(Query::decode(&data).is_err());
     assert!(Query::ConfirmSend(SendProof { event: 0, ..proof }).encode(t).is_err());
+    let standalone = Query::SubmitReceipt(7, "phone", u64::MAX).encode(t)?;
+    assert!(matches!(Query::decode(&standalone)?.1, Query::SubmitReceipt(7, "phone", u64::MAX)));
+    assert!(Query::SubmitReceipt(7, "phone", 0).encode(t).is_err());
+    assert!(Query::SubmitReceipt(7, "", 1).encode(t).is_err());
+    assert!(Query::SubmitReceipt(7, "a\0b", 1).encode(t).is_err());
     let q = Query::Receipt(7, "phone", u64::MAX).encode(t)?;
     assert!(matches!(
         Query::decode(&q)?.1,

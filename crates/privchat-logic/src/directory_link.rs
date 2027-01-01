@@ -268,6 +268,14 @@ impl ModerationService {
              AND has_sequence_privilege('privchat_channel_membership_interval_id_seq','USAGE')",
         ).fetch_one(&pool).await?;
         ensure!(ready, "missing message commit privileges");
+        // Check the standalone receipt read set before accepting traffic.
+        for query in [
+            "SELECT sender_id,device_id,local_message_id,server_msg_id,pts,channel_id,channel_type,decision,created_at FROM privchat_client_msg_registry LIMIT 0",
+            "SELECT channel_id,pts,server_msg_id,sender_id,server_timestamp FROM privchat_commit_log LIMIT 0",
+            "SELECT channel_id,pts,message_id,sender_id,created_at FROM privchat_messages LIMIT 0",
+        ] {
+            sqlx::query(query).execute(&pool).await?;
+        }
         self.commits = Some(pool);
         Ok(self)
     }
@@ -528,6 +536,7 @@ impl ModerationService {
                 Query::Notices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
+                Query::SubmitReceipt(..) => "submit_receipt",
                 Query::Receipt(..) | Query::ConfirmSend(_) => "receipt",
                 Query::WireReceipt(..) => "wire_receipt",
                 _ => "other",
@@ -553,6 +562,11 @@ impl ModerationService {
                     reply.extend_from_slice(&proof.frame());
                 }
                 reply
+            }
+            Query::SubmitReceipt(sender, device, local) => {
+                let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
+                let row = crate::projected_receipt::standalone(pool, sender, device, local).await?;
+                privchat_internal::directory_link::moderation::receipt_reply(sender, device, local, row)
             }
             Query::Receipt(sender, device, local) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
