@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/ad02a053d0f05f63969a82dfaf52634f75d5d4f2/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. The split Gate currently sends client requests through Msg. This module alone does not enable direct Logic traffic.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/321e7df3687cbe3e8c479b92b3a7247f93819034/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot covers only `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a fully supported client offer. A full-table offer stays on the compatibility path without a partial acknowledgement.
 
 Run `python3 scripts/generate_gate_routes.py --check` with the docs and protocol repositories alongside the server. After reviewing any registry change, run the same command without `--check` and commit the generated table. Ordinary Cargo builds only read the checked-in Rust source.
 
@@ -10,7 +10,16 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare the domain and owner in the registry. Only a registered request has a generated constant. Use one of these constants at each binding site.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/321e7df3687cbe3e8c479b92b3a7247f93819034/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+
+| Stable ID | Route | Domain | Service | Direction |
+|---|---|---|---|---|
+| 46 | `message/pin` | message | logic | request |
+| 48 | `message/history/get` | message | msg | request |
+
+From the docs checkout, run `python3 governance/gate-routing/check.py --add group/example --domain group` to preview a row. Review the suggested owner before appending it. Pass `--service msg` for a Msg method. Keep IDs stable and retain retired rows. Validate with `python3 governance/gate-routing/check.py --base origin/main` before merging and regenerate the server table as described above.
+
+The generator emits method constants for request declarations. Use one of these constants at each binding site.
 
 ```rust
 router.register(methods::SYNC_SUBMIT, submit_handler).await?;
