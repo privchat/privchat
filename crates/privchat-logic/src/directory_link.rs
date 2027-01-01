@@ -168,7 +168,7 @@ pub async fn verify_application_pools(
                 pools.push((role, pool));
             }
         }
-        if service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() || service.mutations.is_some() || service.peer.is_some() || service.rtc.is_some() || service.effects.is_some() {
+        if service.catalog.is_some() || service.login_writer.is_some() || service.channels.is_some() || service.sweep.is_some() || service.invites.is_some() || service.mutations.is_some() || service.peer.is_some() || service.rtc.is_some() || service.effects.is_some() {
             pools.push(("directory", directory.database()));
         }
     }
@@ -184,7 +184,9 @@ pub async fn verify_application_pools(
     primary::verify(&pools).await
 }
 
+mod catalog;
 pub struct ModerationService {
+    catalog: Option<crate::catalog_rpc::CatalogEndpoint>,
     call_provider: Option<std::sync::Arc<dyn crate::call_push::CallPushProvider>>,
     call_permit: tokio::sync::Semaphore,
     sweep: Option<sqlx::PgPool>,
@@ -216,6 +218,7 @@ impl ModerationService {
             sqlx::query(sql).execute(&pool).await?;
         }
         Ok(Self {
+            catalog: None,
             call_provider: None,
             sweep: None,
             commits: None,
@@ -970,6 +973,8 @@ impl ModerationService {
 }
 
 struct Handler {
+    catalog_links: catalog::Links,
+    catalog_tasks: Arc<Semaphore>,
     projection: Option<crate::remote_projection::Service>,
     moderation: Option<Arc<ModerationService>>,
     lookup_tasks: Arc<Semaphore>,
@@ -992,10 +997,8 @@ impl Handler {
                 address: who.address,
             },
             Call::LogicRoutes(token) => {
-                use privchat_internal::gate_routes::{Publication, Service};
                 d.require_gate(who, token).await?;
-                // This listener has no client RPC bindings. Private Msg operations never qualify.
-                Answer::LogicRoutes(Publication::local(Service::Logic, &[], &[]))
+                Answer::LogicRoutes(self.catalog_publication())
             }
             Call::Version => Answer::Version(d.version().await?),
             Call::Register {
@@ -1034,6 +1037,7 @@ impl SessionHandler for Handler {
     }
     async fn on_disconnected(&self, id: SessionId, _: CloseReason) {
         self.peers.lock().unwrap().remove(&id);
+        self.catalog_links.clear(id);
     }
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, packet: Packet, reply: Responder) {
@@ -1105,6 +1109,9 @@ impl SessionHandler for Handler {
         }
         use privchat_internal::directory_link::moderation::HEADER as MODERATION;
         use privchat_internal::{directory_link::PUBLICATION, trace_header};
+        if packet.metadata().starts_with(privchat_internal::directory_link::catalog::HEADER) {
+            return self.catalog_call(id, packet, reply).await;
+        }
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
@@ -1247,6 +1254,9 @@ impl SessionHandler for Handler {
             return;
         };
         let who = self.peers.lock().unwrap().get(&id).cloned();
+        if matches!(request.call, Call::LogicRoutes(_)) {
+            self.catalog_links.clear(id);
+        }
         let answer = match (who, self.permits.try_acquire()) {
             (None, _) => Answer::Denied,
             (_, Err(_)) => Answer::Busy,
@@ -1273,6 +1283,11 @@ impl SessionHandler for Handler {
                 answer
             }
         };
+        if let (Call::LogicRoutes(token), Answer::LogicRoutes(routes)) = (request.call, &answer) {
+            if !routes.ids().is_empty() {
+                self.catalog_links.bind(id, token);
+            }
+        }
         if let Ok(frame) = request.reply(answer) {
             let Ok(header) = privchat_internal::trace_header::encode(HEADER, trace) else {
                 return;
@@ -1357,6 +1372,7 @@ pub async fn build_listener(
         .cert_pem(cert)
         .key_pem(key)
         .require_client_ca_pem(ca);
+    let catalog_enabled = moderation.as_ref().is_some_and(|s| s.catalog.is_some());
     Ok(TransportServerBuilder::new()
         .protocol(tcp)
         .limits(
@@ -1384,10 +1400,12 @@ pub async fn build_listener(
                         base
                     }
                 })
-                .max_metadata_size(64),
+                .max_metadata_size(if catalog_enabled { 1024 } else { 64 }),
         )
         .max_connections(allowed.len().saturating_mul(4).max(16))
         .build(Arc::new(Handler {
+            catalog_links: catalog::Links::default(),
+            catalog_tasks: Arc::new(Semaphore::new(max_inflight.min(16))),
             projection,
             publication,
             moderation: moderation.map(Arc::new),

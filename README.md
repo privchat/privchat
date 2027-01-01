@@ -130,6 +130,23 @@ before enabling the independent Logic call effect worker.
 
 **Related services.** [Call control](docs/CALL_SERVER.md) supports configured WebRTC direct calls and LiveKit SFU groups. [Offline ringing](docs/CALL_PUSH_DELIVERY.md) requires provider setup and device acceptance. Message-body E2EE, cross-region disaster recovery and production soak tests remain open.
 
+### Optional Gate to Logic catalog check
+
+On an isolated single-region deployment, set `PRIVCHAT_LOGIC_CATALOG_RPC=1` on
+`privchat-logic --reads` with a configured planner or channel pool that can read
+device sessions on the primary. The directory and application pools must pass the
+database identity check. Use a registered Gate with a directory client certificate
+and set `PRIVCHAT_GATE_RPC_PROBE=1` on Gate. The startup probe reports two methods
+(94 and 95) on an enabled instance and zero by default. Unset both variables and
+restart to restore the defaults.
+
+The probe checks discovery only. The internal client must negotiate again on
+its own mTLS connection. Only public sticker catalog reads are supported on
+this link. Client traffic continues through Msg until the complete SDK route
+offer and live Msg session checks are wired into Gate dispatch. The integration
+test `remote_moderation_checks_claim_role_and_lease` exercises the internal
+connection against a separate Logic process and a disposable PostgreSQL database.
+
 ## ✨ Features
 
 ### Core

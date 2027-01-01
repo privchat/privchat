@@ -1,0 +1,121 @@
+//! Read-only RPC on a dedicated authenticated Gate connection.
+use super::{put_token, Client, Reader, Token, TABLE_SHA256};
+use crate::{trace_header, Origin};
+use anyhow::{ensure, Context, Result};
+use bytes::{BufMut, Bytes, BytesMut};
+use std::time::Duration;
+use uuid::Uuid;
+pub const HEADER: &[u8] = b"PC/gate/catalog/1";
+pub const LIMIT: usize = 4096;
+pub const BIZ: u8 = 17;
+
+pub struct Request {
+    pub token: Token,
+    pub method: u16,
+    pub origin: Origin,
+    pub trace: Uuid,
+    pub budget: Duration,
+}
+impl Request {
+    pub fn encode(&self) -> Result<Bytes> {
+        let context = self
+            .origin
+            .encode_request(Some(self.trace.into_bytes()), Some(self.budget))?;
+        let mut out = BytesMut::with_capacity(HEADER.len() + 90 + context.len());
+        out.extend_from_slice(HEADER);
+        out.extend_from_slice(&hex::decode(TABLE_SHA256)?);
+        out.put_u16(self.method);
+        put_token(&mut out, self.token);
+        out.extend_from_slice(&context);
+        ensure!(out.len() <= 1024, "oversized Gate metadata");
+        Ok(out.freeze())
+    }
+    pub fn decode(header: &[u8]) -> Result<Self> {
+        ensure!(header.len() <= 1024, "oversized Gate metadata");
+        let mut r = Reader(
+            header
+                .strip_prefix(HEADER)
+                .context("missing catalog selector")?,
+        );
+        ensure!(
+            r.take(32)? == hex::decode(TABLE_SHA256)?,
+            "wrong catalog table"
+        );
+        let method = u16::from_be_bytes(r.take(2)?.try_into()?);
+        let token = r.token()?;
+        let (origin, trace, budget) = Origin::decode_request(r.0)?;
+        let trace = Uuid::from_bytes(trace.context("missing trace")?);
+        let budget = budget.context("missing budget")?.remaining;
+        ensure!(
+            !budget.is_zero() && origin.session != 0,
+            "invalid Gate request"
+        );
+        Ok(Self {
+            token,
+            method,
+            origin,
+            trace,
+            budget,
+        })
+    }
+}
+
+impl Client {
+    /// The caller must negotiate LogicRoutes on this client first.
+    pub async fn catalog_rpc(&self, request: &Request, payload: Bytes) -> Result<Bytes> {
+        ensure!(
+            (1..=LIMIT).contains(&payload.len()),
+            "invalid catalog frame"
+        );
+        let opts = msgtrans::RequestOptions::new()
+            .biz_type(BIZ)
+            .metadata(request.encode()?)
+            .timeout(request.budget);
+        let reply = tokio::time::timeout(
+            request.budget,
+            self.0.request_packet_with_options(payload, opts),
+        )
+        .await??;
+        let body =
+            trace_header::checked_payload(reply, &trace_header::encode(HEADER, request.trace)?)?;
+        ensure!((1..=65536).contains(&body.len()), "catalog call refused");
+        Ok(body)
+    }
+}
+
+#[test]
+fn require_exact_table_and_traced_zero_hop_context() {
+    let request = Request {
+        token: Token {
+            epoch: Uuid::new_v4(),
+            lease: Uuid::new_v4(),
+            boot: Uuid::new_v4(),
+            generation: 1,
+        },
+        method: 94,
+        trace: Uuid::new_v4(),
+        budget: Duration::from_secs(1),
+        origin: Origin {
+            gate: "gate".into(),
+            session: 1,
+            generation: 2,
+            client: "127.0.0.1:42".parse().unwrap(),
+            peer: "127.0.0.1:42".parse().unwrap(),
+            transport: 1,
+            source: 1,
+            binding: None,
+        },
+    };
+    let mut bytes = request.encode().unwrap().to_vec();
+    let decoded = Request::decode(&bytes).unwrap();
+    assert_eq!(decoded.origin, request.origin);
+    assert_eq!(decoded.trace, request.trace);
+    for i in 0..bytes.len() {
+        assert!(Request::decode(&bytes[..i]).is_err());
+    }
+    for offset in [HEADER.len(), HEADER.len() + 90 + 6] {
+        bytes[offset] ^= 1;
+        assert!(Request::decode(&bytes).is_err());
+        bytes[offset] ^= 1;
+    }
+}

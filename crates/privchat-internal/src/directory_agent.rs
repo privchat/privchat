@@ -154,6 +154,13 @@ impl View {
     }
     /// Diagnostic only. Never carry these methods to another connection.
     pub async fn probe_logic_routes(&self, cfg: &Settings) -> Result<Vec<u16>> {
+        let link = self.connect_catalog(cfg).await?;
+        let ids = link.routes.ids().to_vec();
+        link.shutdown().await?;
+        Ok(ids)
+    }
+
+    pub async fn connect_catalog(&self, cfg: &Settings) -> Result<CatalogLink> {
         let current = || -> Result<_> {
             let state = self.state.read().unwrap();
             let token = state.grant.context("missing Gate lease")?;
@@ -169,20 +176,27 @@ impl View {
         timeout(crate::directory_link::DEADLINE, async {
             let client = Client::connect(addr, &cfg.server_name, &ca, &cert, &key).await?;
             let trace = Uuid::new_v4();
-            let result: Result<Vec<u16>> = async {
+            let result: Result<crate::gate_routes::Publication> = async {
                 let identity = client.call(&Request::new(Call::Identity), trace).await?;
                 ensure!(matches!(identity, Answer::Identity { version, cluster, node, role: Role::Gate, .. }
                     if version.epoch == token.epoch && cluster == cfg.cluster && node == cfg.node),
                     "unexpected directory identity");
                 ensure!(current()? == (token, addr), "Gate lease changed");
                 match client.call(&Request::new(Call::LogicRoutes(token)), trace).await? {
-                    Answer::LogicRoutes(p) => Ok(p.ids().to_vec()),
+                    Answer::LogicRoutes(p) => Ok(p),
                     _ => anyhow::bail!("Logic publication unavailable"),
                 }
             }.await;
-            client.shutdown().await?;
-            ensure!(current()? == (token, addr), "Gate lease changed");
-            result
+            match result {
+                Ok(routes) if current().ok() == Some((token,addr)) => Ok(CatalogLink {
+                    client, routes, token, addr, view: self.clone(), node: cfg.node.clone(),
+                }),
+                other => {
+                    client.shutdown().await?;
+                    other?;
+                    anyhow::bail!("Gate lease changed")
+                }
+            }
         }).await?
     }
 
@@ -1655,4 +1669,51 @@ async fn peer_failure_rotates_only_signaling_and_never_replays() {
         Ok(bytes::Bytes::from_static(b"late"))
     }).await;
     assert!(stale.unwrap_err().to_string().contains("lease changed"));
+}
+
+/// Authenticated Gate channel. Never move its publication to another transport.
+pub struct CatalogLink {
+    client: Client,
+    routes: crate::gate_routes::Publication,
+    token: Token,
+    addr: SocketAddr,
+    node: String,
+    view: View,
+}
+
+impl CatalogLink {
+    pub fn publication(&self) -> &crate::gate_routes::Publication {
+        &self.routes
+    }
+
+    fn live(&self) -> bool {
+        let state = self.view.state.read().unwrap();
+        state.grant == Some(self.token) && state.renewed_at == Some(self.addr)
+            && Instant::now() < state.deadline
+    }
+
+    /// Gate owns the live Msg link and must check its session at both boundaries.
+    pub async fn forward(
+        &self,
+        method: u16,
+        origin: &crate::Origin,
+        trace: Uuid,
+        budget: Duration,
+        body: bytes::Bytes,
+        current: impl Fn() -> bool,
+    ) -> Result<bytes::Bytes> {
+        ensure!(origin.gate == self.node && origin.binding.is_some()
+            && self.routes.ids().binary_search(&method).is_ok()
+            && self.live() && current(), "inactive Gate RPC binding");
+        let req = crate::directory_link::catalog::Request {
+            token: self.token, method, origin: origin.clone(), trace, budget,
+        };
+        let result = self.client.catalog_rpc(&req, body).await?;
+        ensure!(self.live() && current(), "retired Gate RPC response");
+        Ok(result)
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.client.shutdown().await
+    }
 }

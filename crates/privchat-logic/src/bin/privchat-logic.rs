@@ -105,6 +105,9 @@ async fn main() -> Result<()> {
     ensure!(invites.is_none() || args[0] == "--reads", "call invitations require --reads");
     let sweep = std::env::var_os("PRIVCHAT_CALL_SWEEP_DATABASE_URL");
     ensure!(sweep.is_none() || args[0] == "--reads", "call sweep requires --reads");
+    let catalog = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_RPC");
+    ensure!(catalog.as_ref().is_none_or(|v| v == "1" && args[0] == "--reads"),
+        "PRIVCHAT_LOGIC_CATALOG_RPC requires 1 and --reads");
     let moderation = if args[0] == "--reads" {
         let mut service =
             ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?;
@@ -152,6 +155,7 @@ async fn main() -> Result<()> {
             let cfg: PushConfig = serde_json::from_slice(&std::fs::read(path)?)?;
             service = service.with_call_provider(std::sync::Arc::new(CallHttpPushProvider::from_config(&cfg)?))?;
         }
+        if catalog.is_some() { service = service.with_catalog()?; }
         Some(service)
     } else {
         None

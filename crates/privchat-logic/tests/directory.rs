@@ -2,6 +2,9 @@
 #[cfg(all(unix, feature = "directory-link"))]
 #[path = "directory/difference.rs"]
 mod difference;
+#[cfg(all(unix, feature = "directory-link"))]
+#[path = "directory/catalog.rs"]
+mod catalog;
 use anyhow::Result;
 use privchat_internal::directory::{Role, Token};
 use privchat_logic::{
@@ -396,6 +399,8 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
                     .unwrap_or_else(|| env!("CARGO_BIN_EXE_privchat-logic").into()),
             )
                 .env("DATABASE_URL", &directory_db)
+                .env_remove("PRIVCHAT_LOGIC_CATALOG_RPC")
+                .envs(moderation.then_some(("PRIVCHAT_LOGIC_CATALOG_RPC","1")))
                 .env_remove("PRIVCHAT_CALL_EFFECT_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_EFFECT_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_RTC_DATABASE_URL")
@@ -451,7 +456,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         return Ok(());
     }
     if moderation {
-        assert!(view.probe_logic_routes(&settings("gate")).await?.is_empty());
+        assert_eq!(view.probe_logic_routes(&settings("gate")).await?, [94,95]);
         assert!(view.probe_logic_routes(&settings("msg")).await.is_err());
         use privchat_internal::{directory_link::moderation::Remote, moderation::Moderation};
         let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
@@ -1659,6 +1664,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         .bind(member)
         .execute(&pool)
         .await?;
+        Box::pin(catalog::exercise(&pool, settings("gate"), &view, member, device)).await?;
         Box::pin(check_device_list(&pool, &pages, &local_pages, device, member, owner)).await?;
         Box::pin(check_session_fences(&pool, &remote, device, member, owner)).await?;
         Box::pin(check_device_commands(&pool, &remote, member)).await?;
