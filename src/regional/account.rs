@@ -60,3 +60,30 @@ pub(crate) async fn update_privacy(
     Image::Account(Box::new(change)).submit_projected().await?;
     Ok(Some(settings))
 }
+
+pub(crate) async fn rotate_qr(
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    user: u64,
+    key: &str,
+) -> Result<privchat_logic::channel::user_qr::Reply> {
+    use privchat_logic::channel::user_qr::{Reply, Request};
+    let Some(_guard) = order().await? else {
+        return reads.user_qr(Request::Rotate(user, key.into())).await;
+    };
+    match reads.user_qr(Request::Plan(user, key.into())).await? {
+        Reply::Planned(old, previous, next, at) => {
+            anyhow::ensure!(old != key, "unchanged QR plan");
+            let change = privchat_logic::identity::account::Account::qr_change(
+                user as i64,
+                previous,
+                next,
+                at,
+                key.into(),
+            )?;
+            Image::Account(Box::new(change)).submit_projected().await?;
+            Ok(Reply::Rotated(old))
+        }
+        reply @ (Reply::Missing | Reply::Conflict) => Ok(reply),
+        _ => anyhow::bail!("unexpected account QR plan"),
+    }
+}

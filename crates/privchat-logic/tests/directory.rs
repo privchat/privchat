@@ -494,6 +494,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             pool: &pool,
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
+        assert!(inactive.user_qr(privchat_logic::channel::user_qr::Request::Rotate(1, "A".repeat(16))).await.is_err());
         assert!(inactive.group_qr(privchat_logic::channel::qr::Request::Rotate(1, 1, "A".repeat(16))).await.is_err());
         use privchat_logic::identity::refresh::store::{self, Command as RefreshCommand, Selector};
         let revoke = RefreshCommand::Revoke {
@@ -822,6 +823,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         };
         {
             use privchat_logic::image::Image;
+            Box::pin(check_qr_plan(&pool, &remote, subject)).await?;
             let plan = || privacy::plan::remote(&remote, subject, &patch);
             let (delta, predicted) = plan().await?.unwrap();
             let (stale, _) = plan().await?.unwrap();
@@ -3362,6 +3364,7 @@ async fn check_group_qr(
             .execute(pool)
             .await?;
     }
+    Box::pin(check_personal_qr(pool, &reads, owner, member)).await?;
     sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key,join_policy) VALUES ($1,'qr',$2,$3,2)")
         .bind(group as i64).bind(owner as i64).bind(&old).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)")
@@ -3491,5 +3494,113 @@ async fn check_group_qr(
         reads.group_qr(join(other, current, true)).await?,
         R::Missing
     ));
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_personal_qr(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    owner: u64,
+    member: u64,
+) -> Result<()> {
+    use privchat_logic::channel::user_qr::{Reply as R, Request as Q};
+    let R::Key(old) = reads.user_qr(Q::Get(owner)).await? else {
+        panic!("no user key")
+    };
+    let R::Key(taken) = reads.user_qr(Q::Get(member)).await? else {
+        panic!("no user key")
+    };
+    for k in [old.clone(), taken] {
+        assert!(matches!(
+            reads.user_qr(Q::Rotate(owner, k)).await?,
+            R::Conflict
+        ));
+    }
+    let key = || Uuid::new_v4().simple().to_string()[..16].to_owned();
+    let (a, b) = (key(), key());
+    let (first, second) = tokio::join!(
+        reads.user_qr(Q::Rotate(owner, a.clone())),
+        reads.user_qr(Q::Rotate(owner, b.clone()))
+    );
+    let (R::Rotated(x), R::Rotated(y)) = (first?, second?) else {
+        panic!("rotation failed")
+    };
+    let current = if x == old {
+        assert!(y == a);
+        b
+    } else {
+        assert!(y == old && x == b);
+        a
+    };
+    assert!(matches!(reads.user_qr(Q::Get(owner)).await?,R::Key(k) if k==current));
+    // The restricted write role deliberately cannot read avatars.
+    if reads.remote.is_some() {
+        assert!(matches!(
+            reads.user_qr(Q::Resolve(member, old)).await?,
+            R::Missing
+        ));
+        assert!(
+            matches!(reads.user_qr(Q::Resolve(member,current.clone())).await?,R::Card(id,..) if id==owner)
+        );
+        sqlx::query("UPDATE privchat_users SET user_type=3 WHERE user_id=$1")
+            .bind(owner as i64)
+            .execute(pool)
+            .await?;
+        assert!(matches!(
+            reads.user_qr(Q::Resolve(member, current.clone())).await?,
+            R::Missing
+        ));
+        assert!(
+            matches!(reads.user_qr(Q::Resolve(owner,current)).await?,R::Card(id,..) if id==owner)
+        );
+        sqlx::query("UPDATE privchat_users SET user_type=0 WHERE user_id=$1")
+            .bind(owner as i64)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_qr_plan(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    user: u64,
+) -> Result<()> {
+    use privchat_logic::channel::{
+        entities::Reads,
+        user_qr::{Reply as R, Request as Q},
+    };
+    let reads = Reads {
+        pool,
+        remote: Some(privchat_internal::directory_link::moderation::Remote {
+            view: remote.view,
+            trace: remote.trace,
+        }),
+    };
+    let candidate = Uuid::new_v4().simple().to_string()[..16].to_owned();
+    let R::Planned(old, previous, next, at) =
+        reads.user_qr(Q::Plan(user, candidate.clone())).await?
+    else {
+        panic!("no QR plan")
+    };
+    assert!(matches!(reads.user_qr(Q::Get(user)).await?,R::Key(k) if k==old));
+    let change = privchat_logic::identity::account::Account::qr_change(
+        user as i64,
+        previous,
+        next,
+        at,
+        candidate.clone(),
+    )?;
+    let mut tx = pool.begin().await?;
+    change.persist(&mut tx).await?;
+    change.persist(&mut tx).await?;
+    let key: String = sqlx::query_scalar("SELECT qr_key FROM privchat_users WHERE user_id=$1")
+        .bind(user as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert!(key == candidate);
+    tx.rollback().await?;
     Ok(())
 }

@@ -18,15 +18,36 @@
 
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::qr::{
-    build_qr_url, generate_qr_key, is_qr_key_unique_violation, QrAction, QrEntity,
-    QR_KEY_MAX_GENERATION_RETRIES,
+    build_qr_url, generate_qr_key, QrAction, QrEntity, QR_KEY_MAX_GENERATION_RETRIES,
 };
 use crate::rpc::RpcServiceContext;
+use privchat_logic::channel::user_qr::{valid_key, Reply, Request};
 use privchat_protocol::rpc::user_qrcode::{
     UserQRCodeGetResponse, UserQRCodeRefreshResponse, UserQRCodeResolveRequest,
     UserQRCodeResolveResponse,
 };
 use serde_json::{json, Value};
+
+fn unavailable() -> RpcError {
+    RpcError::internal("名片码服务暂不可用")
+}
+async fn read(services: &RpcServiceContext, q: Request) -> RpcResult<Reply> {
+    let _view = if crate::regional::enabled() {
+        Some(
+            crate::regional::projected_view()
+                .await
+                .map_err(|_| unavailable())?,
+        )
+    } else {
+        None
+    };
+    services
+        .channel_service
+        .entity_reads()
+        .user_qr(q)
+        .await
+        .map_err(|_| unavailable())
+}
 
 /// `user/qrcode/get` — 读自己的 qr_key。
 pub async fn get(
@@ -36,14 +57,11 @@ pub async fn get(
 ) -> RpcResult<Value> {
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
 
-    let qr_key: String =
-        sqlx::query_scalar::<_, String>("SELECT qr_key FROM privchat_users WHERE user_id = $1")
-            .bind(user_id as i64)
-            .fetch_optional(services.channel_service.pool())
-            .await
-            .map_err(|e| RpcError::internal(format!("读取 qr_key 失败: {}", e)))?
-            .ok_or_else(|| RpcError::not_found("用户不存在".to_string()))?;
-
+    let qr_key = match read(&services, Request::Get(user_id)).await? {
+        Reply::Key(k) => k,
+        Reply::Missing => return Err(RpcError::not_found("用户不存在")),
+        _ => return Err(unavailable()),
+    };
     let qr_code = build_qr_url(
         &services.config.qr_base_url,
         QrEntity::User,
@@ -67,61 +85,24 @@ pub async fn refresh(
 ) -> RpcResult<Value> {
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
 
-    let mut last_err: Option<sqlx::Error> = None;
     let mut rotated = None;
+    let reads = services.channel_service.entity_reads();
     for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
         let candidate = generate_qr_key();
-        let mut write = crate::regional::account::Write::begin(
-            services.channel_service.pool(),
-            Some(user_id as i64),
-        )
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
-        let previous: String =
-            sqlx::query_scalar("SELECT qr_key FROM privchat_users WHERE user_id=$1 FOR UPDATE")
-                .bind(user_id as i64)
-                .fetch_optional(&mut *write.tx)
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?
-                .ok_or_else(|| RpcError::not_found("用户不存在".to_string()))?;
-        let attempt = sqlx::query(
-            "UPDATE privchat_users SET qr_key = $1, updated_at = $2 WHERE user_id = $3",
-        )
-        .bind(&candidate)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .bind(user_id as i64)
-        .execute(&mut *write.tx)
-        .await;
-
-        match attempt {
-            Ok(result) => {
-                if result.rows_affected() != 1 {
-                    return Err(RpcError::not_found("用户不存在".to_string()));
-                }
-                write
-                    .commit(user_id as i64)
-                    .await
-                    .map_err(|e| RpcError::internal(e.to_string()))?;
-                rotated = Some((previous, candidate));
+        match crate::regional::account::rotate_qr(&reads, user_id, &candidate)
+            .await
+            .map_err(|_| unavailable())?
+        {
+            Reply::Rotated(old) => {
+                rotated = Some((old, candidate));
                 break;
             }
-            Err(e) if is_qr_key_unique_violation(&e) => {
-                last_err = Some(e);
-                continue;
-            }
-            Err(e) => {
-                return Err(RpcError::internal(format!("UPDATE qr_key failed: {}", e)));
-            }
+            Reply::Conflict => continue,
+            Reply::Missing => return Err(RpcError::not_found("用户不存在")),
+            _ => return Err(unavailable()),
         }
     }
-
-    let (old_qr_key, new_qr_key) = rotated.ok_or_else(|| {
-        RpcError::internal(format!(
-            "qr_key UNIQUE 冲突重试 {} 次仍失败: {:?}",
-            QR_KEY_MAX_GENERATION_RETRIES, last_err
-        ))
-    })?;
-
+    let (old_qr_key, new_qr_key) = rotated.ok_or_else(unavailable)?;
     let qr_code = build_qr_url(
         &services.config.qr_base_url,
         QrEntity::User,
@@ -155,26 +136,20 @@ pub async fn resolve(
         return Err(RpcError::validation("qr_key is required".to_string()));
     }
 
-    let row = sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, i16)>(
-        r#"
-        SELECT user_id, username, display_name, avatar_url, user_type
-          FROM privchat_users
-         WHERE qr_key = $1
-        "#,
-    )
-    .bind(&req.qr_key)
-    .fetch_optional(services.channel_service.pool())
-    .await
-    .map_err(|e| RpcError::internal(format!("解析名片码失败: {}", e)))?
-    .ok_or_else(|| RpcError::not_found("名片码无效或已被旋转".to_string()))?;
-
-    let target_user_id = row.0 as u64;
-    let is_self = target_user_id == operator_id;
-    // 私人助理首版不可经名片码触达（ACCOUNT_IDENTITY_SPEC §6.5），与无效码同形。
-    if !is_self && crate::rpc::helpers::is_unreachable_user_type(row.4) {
-        return Err(RpcError::not_found("名片码无效或已被旋转".to_string()));
+    let missing = || RpcError::not_found("名片码无效或已被旋转");
+    if !valid_key(&req.qr_key) {
+        return Err(missing());
     }
-
+    let (target_user_id, username, display_name, avatar_url, user_type) =
+        match read(&services, Request::Resolve(operator_id, req.qr_key)).await? {
+            Reply::Card(id, name, display, avatar, kind) => (id, name, display, avatar, kind),
+            Reply::Missing => return Err(missing()),
+            _ => return Err(unavailable()),
+        };
+    let is_self = target_user_id == operator_id;
+    if !is_self && crate::rpc::helpers::is_unreachable_user_type(user_type) {
+        return Err(missing());
+    }
     // 调用方与目标是否已经是好友 —— is_friend 本身是 best-effort，无 Result。
     let is_friend = if is_self {
         true
@@ -187,10 +162,10 @@ pub async fn resolve(
 
     let resp = UserQRCodeResolveResponse {
         user_id: target_user_id,
-        username: row.1,
-        display_name: row.2,
-        avatar_url: row.3,
-        user_type: row.4,
+        username,
+        display_name,
+        avatar_url,
+        user_type,
         is_friend,
         is_self,
     };

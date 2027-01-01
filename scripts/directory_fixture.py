@@ -875,7 +875,7 @@ GRANT SELECT(channel_id,current_pts) ON privchat_channel_pts TO channel_writer;
 GRANT SELECT(server_latest_message_pts,server_latest_message_id) ON privchat_channels TO channel_writer;
 GRANT SELECT(message_id,channel_id,sender_id,pts,message_type,content,metadata,reply_to_message_id,
              created_at,deleted,revoked,revoked_at,revoked_by) ON privchat_messages TO channel_writer;
-GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
+GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings,qr_key) ON privchat_users TO channel_writer;
 GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at,kicked_at,kicked_by_device_id,kicked_reason),
       INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),
       UPDATE(device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,kicked_at,kicked_by_device_id,kicked_reason,updated_at)
@@ -1135,7 +1135,7 @@ GRANT SELECT ON privchat_service_directory,privchat_service_slots,privchat_servi
 GRANT UPDATE(revision) ON privchat_service_directory TO message_writer;
 GRANT UPDATE(ready) ON privchat_service_slots TO message_writer;
 GRANT SELECT(user_id,device_id,session_version,session_state),UPDATE(updated_at) ON privchat_devices TO message_writer;
-GRANT SELECT(user_id,user_type,status,display_name,username),UPDATE(updated_at) ON privchat_users TO message_writer;
+GRANT SELECT(user_id,user_type,status,display_name,username,qr_key),UPDATE(updated_at,qr_key) ON privchat_users TO message_writer;
 GRANT UPDATE(membership_version) ON privchat_channels TO message_writer;
 GRANT SELECT,UPDATE(member_count,updated_at,sync_version,qr_key) ON privchat_groups TO message_writer;
 GRANT SELECT,INSERT(request_id,group_id,user_id,method_type,method_ref,status,message,created_at,updated_at,expires_at),
@@ -1149,7 +1149,7 @@ GRANT SELECT(channel_id,user_id,left_pts),INSERT(channel_id,user_id,joined_pts)
 GRANT SELECT(user_id,channel_id,unread_count,updated_at),UPDATE(unread_count,updated_at),
       INSERT(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
       ON privchat_user_channels TO message_writer;
-GRANT USAGE ON SEQUENCE privchat_group_sync_version_seq,privchat_group_member_sync_version_seq,
+GRANT USAGE ON SEQUENCE privchat_user_entity_sync_version_seq,privchat_group_sync_version_seq,privchat_group_member_sync_version_seq,
       privchat_channel_membership_interval_id_seq TO message_writer;
 GRANT SELECT,UPDATE(server_latest_message_pts,server_latest_message_id,last_message_id,last_message_at,message_count,updated_at)
     ON privchat_channels TO message_writer;

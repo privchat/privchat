@@ -256,6 +256,8 @@ impl ModerationService {
                   FROM unnest(ARRAY['notify_batch','notify_owner','notify_due','notify_attempts','notify_sent']) AS col)
              AND has_table_privilege('privchat_message_dispatch_recipient','INSERT')
              AND has_table_privilege('privchat_channel_pts','UPDATE')
+             AND has_column_privilege('privchat_users','qr_key','UPDATE')
+             AND has_column_privilege('privchat_users','qr_key','SELECT')
              AND has_column_privilege('privchat_groups','qr_key','UPDATE')
              AND has_column_privilege('privchat_group_join_requests','request_id','INSERT')
              AND has_column_privilege('privchat_group_join_requests','status','UPDATE')
@@ -271,6 +273,7 @@ impl ModerationService {
                                 AND has_column_privilege('privchat_user_channels',col,'UPDATE'))
                   FROM unnest(ARRAY['unread_count','updated_at']) AS columns(col))
              AND has_column_privilege('privchat_channel_membership_interval','joined_pts','INSERT')
+             AND has_sequence_privilege('privchat_user_entity_sync_version_seq','USAGE')
              AND has_sequence_privilege('privchat_group_sync_version_seq','USAGE')
              AND has_sequence_privilege('privchat_group_member_sync_version_seq','USAGE')
              AND has_sequence_privilege('privchat_channel_membership_interval_id_seq','USAGE')",
@@ -396,6 +399,7 @@ impl ModerationService {
         let pool = primary::connect(url, primary::Access::Write, 8).await?;
         ensure!(!sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
             .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
+        sqlx::query("SELECT qr_key,username,display_name,avatar_url,user_type FROM privchat_users LIMIT 0").execute(&pool).await?;
         sqlx::query("SELECT qr_key FROM privchat_groups LIMIT 0").execute(&pool).await?;
         crate::identity::refresh::store::check_permissions(&pool, false).await?;
         Self::check_profile_reads(&pool).await?;
@@ -495,6 +499,8 @@ impl ModerationService {
         ensure!(self.history.is_none() && self.admin_reads.is_none(), "planner includes login history and administrative reads");
         let pool = primary::connect(url, primary::Access::Write, 4).await?;
         crate::identity::refresh::store::check_permissions(&pool, true).await?;
+        sqlx::query("SELECT qr_key,username,display_name,avatar_url,user_type,sync_version FROM privchat_users LIMIT 0")
+            .execute(&pool).await?;
         Self::check_profile_reads(&pool).await?;
         sqlx::query("SELECT group_id,status,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,allow_member_post,forbid_forward,max_members,settings,description,created_at,updated_at FROM privchat_groups LIMIT 0")
             .execute(&pool)
@@ -908,6 +914,14 @@ impl ModerationService {
                     .or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::index::serve(pool, user, after).await?
+            }
+            Query::UserQr(data, false) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref()).context("user QR reads disabled")?;
+                crate::channel::user_qr::read_reply(pool, data, self.planner.is_some()).await?
+            }
+            Query::UserQr(data, true) => {
+                let pool = self.commits.as_ref().context("user QR writes disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::UserQr(data)).await?
             }
             Query::GroupQr(data, false) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref()).context("group QR reads disabled")?;

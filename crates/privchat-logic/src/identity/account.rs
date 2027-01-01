@@ -114,6 +114,25 @@ impl Pending {
 
 #[cfg(feature = "directory-link")]
 impl Account {
+    /// Construct only the three columns owned by a QR rotation.
+    pub fn qr_change(user: i64, previous: i64, next: i64, at: i64, key: String) -> Result<Self> {
+        ensure!(
+            at > 0 && previous > 0 && next > previous && crate::channel::user_qr::valid_key(&key),
+            "invalid QR delta"
+        );
+        let change = Self(record::Account {
+            user,
+            previous: Some(previous),
+            fields: Map::from_iter([
+                ("qr_key".into(), key.into()),
+                ("sync_version".into(), next.into()),
+                ("updated_at".into(), at.into()),
+            ]),
+        });
+        change.validate()?;
+        Ok(change)
+    }
+
     /// Construct only the three columns owned by a privacy patch.
     pub(crate) fn privacy_change(
         user: i64,

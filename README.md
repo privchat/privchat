@@ -764,6 +764,18 @@ GRANT SELECT, INSERT (request_id, group_id, user_id, method_type, method_ref,
       ON privchat_group_join_requests TO message_writer;
 ```
 
+#### User QR permissions
+
+Logic serves personal card lookups (103) and fenced standalone rotations
+(104). Regional planning uses 103 with the existing account version sequence.
+Grant these additional privileges to the corresponding roles.
+
+```sql
+GRANT SELECT (qr_key) ON privchat_users TO channel_writer, regional_planner;
+GRANT SELECT (qr_key), UPDATE (qr_key) ON privchat_users TO message_writer;
+GRANT USAGE ON SEQUENCE privchat_user_entity_sync_version_seq TO message_writer;
+```
+
 #### File upload/download
 
 Logic owns attachment placement, claim replay and metadata transactions.
