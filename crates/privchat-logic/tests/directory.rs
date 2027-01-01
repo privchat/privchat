@@ -851,6 +851,19 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         assert_eq!(second, local_pages.members(uid, since, gid, 1).await?);
         assert!(!second.1 && second.0.len() == 1 && second.0[0].user_id != first[0].user_id);
         assert!(pages.members(i64::MAX as u64, 0, gid, 200).await?.0.is_empty());
+        // The channel participant still exists when the group membership expires.
+        sqlx::query("UPDATE privchat_group_members SET left_at=now_millis() WHERE group_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        for reads in [&pages, &local_pages] {
+            assert!(reads.history_page(window).await?.is_none());
+            assert!(reads.history_page(first_page).await?.is_none());
+            for scope in [None, Some(gid)] {
+                assert!(reads.history_search(searcher, scope, "needle红包", None, 5).await?.is_empty());
+            }
+        }
+        sqlx::query("UPDATE privchat_group_members SET left_at=NULL WHERE group_id=$1 AND user_id=$2")
+            .bind(group_id).bind(member).execute(&pool).await?;
+        assert!(pages.history_page(window).await?.is_some());
         sqlx::query("UPDATE privchat_channel_participants SET left_at=now_millis() WHERE channel_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
         assert!(pages.members(member as u64, 0, gid, 200).await?.0.is_empty());

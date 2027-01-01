@@ -2482,6 +2482,9 @@ mod client_search_tests {
         sqlx::query("INSERT INTO privchat_channel_participants (channel_id, user_id, role) VALUES ($1, $2, 2)")
             .bind(CH_GROUP as i64).bind(USER_A as i64)
             .execute(repo.pool.as_ref()).await.expect("insert group participant");
+        sqlx::query("INSERT INTO privchat_group_members (group_id, user_id, role) VALUES ($1, $2, 2)")
+            .bind(GID as i64).bind(USER_A as i64)
+            .execute(repo.pool.as_ref()).await.expect("insert active group member");
         let gkw = "groupleavemark测试标记";
         insert_msg(
             &repo,

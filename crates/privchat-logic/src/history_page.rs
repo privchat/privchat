@@ -108,6 +108,8 @@ impl Request {
                     (c.channel_type=0 AND $1 IN (c.direct_user1_id,c.direct_user2_id))
                     OR (c.channel_type<>0 AND EXISTS (
                         SELECT 1 FROM privchat_channel_participants p
+                        JOIN privchat_group_members gm ON gm.group_id=c.group_id
+                            AND gm.user_id=p.user_id AND gm.left_at IS NULL
                         WHERE p.channel_id=$2 AND p.user_id=$1 AND p.left_at IS NULL)))
                 AND ($3=0 OR (a.message_id IS NOT NULL AND (NOT $4 OR (NOT a.revoked AND NOT a.deleted))))
             ), history AS NOT MATERIALIZED (

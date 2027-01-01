@@ -19,7 +19,7 @@
 //! （MESSAGE_HISTORY_AND_SEARCH spec §5，Telegram jump-to-message 体验）。
 //!
 //! 语义：
-//! - 成员鉴权走 `ensure_channel_visible`（非成员/频道不存在统一 not_found）；
+//! - Logic 在分页快照内鉴权（非成员/频道不存在统一 not_found）；
 //! - anchor 不存在 / 不属于该 channel / 已软删 / 已撤回 → 统一 not_found
 //!   （不区分原因，防存在性泄露；用户可能拿旧搜索结果或本地缓存的 id 点击）；
 //! - before/after 两侧严格 (created_at, message_id) 元组 keyset；
@@ -61,9 +61,9 @@ pub async fn handle(
         .unwrap_or(DEFAULT_SIDE_LIMIT)
         .clamp(0, MAX_SIDE_LIMIT) as u8;
 
-    // 成员鉴权（spec §3：读路径统一 not_found）
-    crate::rpc::ensure_channel_visible(services.channel_service.as_ref(), channel_id, user_id)
-        .await?;
+    if channel_id == 0 || channel_id > i64::MAX as u64 {
+        return Err(RpcError::not_found("消息不存在".to_string()));
+    }
 
     if message_id == 0 || message_id > i64::MAX as u64 {
         return Err(RpcError::not_found("消息不存在".to_string()));

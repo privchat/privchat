@@ -21,7 +21,7 @@
 //! 完全独立：这里的一切都以"当前用户可见范围"为边界。
 //!
 //! V1 契约：
-//! - scope GLOBAL（EXISTS semi-join participants）/ CHANNEL（先过 ensure_channel_visible）
+//! - scope GLOBAL（EXISTS semi-join participants）/ CHANNEL（单人快照预检）
 //! - revoked=false AND deleted=false（撤回正文库内未清除，必须显式过滤防 snippet 泄露）
 //! - keyset：created_at DESC, message_id DESC；cursor = "created_at:message_id"
 //! - query 字符数 [2, 64]；limit 上限 50；per-user 限频；statement_timeout + tokio 双超时
@@ -128,13 +128,9 @@ pub async fn handle(
                 .ok_or_else(|| {
                     RpcError::validation("channel_id is required for CHANNEL scope".to_string())
                 })?;
-            // CHANNEL scope：显式可见性守卫（非成员/不存在统一 not_found，spec §3）
-            crate::rpc::ensure_channel_visible(
-                services.channel_service.as_ref(),
-                channel_id,
-                user_id,
-            )
-            .await?;
+            if channel_id == 0 || channel_id > i64::MAX as u64 {
+                return Err(RpcError::not_found(format!("频道不存在: {channel_id}")));
+            }
             Some(channel_id)
         }
         other => {
@@ -160,11 +156,17 @@ pub async fn handle(
 
     let hits = tokio::time::timeout(SEARCH_TIMEOUT, async {
         crate::regional::barrier().await?;
+        if let Some(id) = scope_channel {
+            if !services.channel_service.history_visible(id, user_id).await? {
+                return Ok(None);
+            }
+        }
         services
             .channel_service
             .entity_reads()
             .history_search(user_id, scope_channel, query, cursor, limit as u8)
             .await
+            .map(Some)
     })
     .await
     .map_err(|_| {
@@ -173,7 +175,8 @@ pub async fn handle(
             "search timed out".to_string(),
         )
     })?
-    .map_err(|_| RpcError::internal("history search unavailable".to_string()))?;
+    .map_err(|_| RpcError::internal("history search unavailable".to_string()))?
+    .ok_or_else(|| RpcError::not_found(format!("频道不存在: {}", scope_channel.unwrap_or_default())))?;
 
     let next_cursor = if hits.len() as i64 == limit {
         hits.last()

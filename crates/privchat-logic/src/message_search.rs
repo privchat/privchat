@@ -46,13 +46,15 @@ pub async fn search_visible(
             "#,
     );
     // 两种范围的成员可见严格按 channel_type：Direct 只认 direct_user1/2（权威源，
-    // 冗余 participant 不作旁路）；群/房间只认 participants(left_at IS NULL)。
+    // 冗余 participant 不作旁路）；群成员和频道参与记录须同时有效。
     sql.push_str(
                 " AND EXISTS (SELECT 1 FROM privchat_channels c \
                    WHERE c.channel_id = m.channel_id AND ( \
                      (c.channel_type = 0 AND (c.direct_user1_id = $3 OR c.direct_user2_id = $3)) \
                      OR (c.channel_type <> 0 AND EXISTS ( \
                          SELECT 1 FROM privchat_channel_participants p \
+                         JOIN privchat_group_members gm ON gm.group_id=c.group_id \
+                             AND gm.user_id=p.user_id AND gm.left_at IS NULL \
                          WHERE p.channel_id = m.channel_id AND p.user_id = $3 AND p.left_at IS NULL)) \
                    ))",
             );

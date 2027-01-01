@@ -2,6 +2,12 @@ use super::*;
 use privchat_logic::channel::snapshot;
 
 impl ChannelService {
+    /// Point check only. Never cache a partial roster. Logic rechecks inside search.
+    pub(crate) async fn history_visible(&self, channel: u64, viewer: u64) -> Result<bool> {
+        Ok(self.scoped_snapshot(channel, Some(viewer)).await?
+            .is_some_and(|(ch, _)| ch.is_member(viewer)))
+    }
+
     pub(super) async fn regional_snapshot(
         &self,
         channel_id: u64,
