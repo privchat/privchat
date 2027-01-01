@@ -4,55 +4,7 @@ use super::*;
 use std::{fmt::Write as _, io::Write as _, path::Path, time::SystemTime};
 
 use std::sync::atomic::Ordering::Relaxed;
-pub(super) use privchat_msg::metrics::{Flush, Waits};
-
-#[cfg(test)]
-use privchat_msg::metrics::AppendMix;
-
-#[test]
-fn full_save_mix_counts_each_local_append_once() -> Result<()> {
-    let event = difference::tests::entry(1, 1);
-    let ack = Entry {
-        data: serde_json::to_vec(&regional::Image::Delivered(
-            privchat_internal::timeline::MessageDeliveryReceiptRecord {
-                server_message_id: 1,
-                channel_id: 7,
-                sender_id: 1,
-                recipient_user_id: 2,
-                ack_session_id: 10,
-                delivered_at: 11,
-            },
-        ))?,
-        ..Default::default()
-    };
-    let mut mix = AppendMix::default();
-    mix.record(&[event.clone(), event.clone()], 1);
-    mix.record(std::slice::from_ref(&ack), 2);
-    mix.record(&[ack.clone(), event], 100000);
-    mix.record(&[], 4);
-    mix.record(&[ack, Entry::default()], 5);
-    let mut report = std::collections::HashMap::new();
-    mix.publish(&mut |name, value| {
-        report.insert(name.to_owned(), value);
-    });
-    for (class, count, us) in [
-        ("v1", 1, 1),
-        ("receipt", 1, 2),
-        ("mixed", 1, 100000),
-        ("other", 2, 9),
-    ] {
-        assert_eq!(
-            report[&format!("journal_append_{class}_completed_total")],
-            count
-        );
-        assert_eq!(
-            report[&format!("journal_append_{class}_microseconds_total")],
-            us
-        );
-    }
-    assert_eq!(report["journal_append_mixed_slow_total"], 1);
-    Ok(())
-}
+use kernel::metrics::{Flush, Waits};
 
 #[test]
 fn journal_flush_threshold_and_max_are_per_class() {
@@ -142,6 +94,7 @@ impl Snapshot {
         send: &net::Limits,
         receive: &net::Limits,
         scheduling: &Scheduling,
+        application: fn(&mut String, &str),
     ) -> Self {
         // Config validation restricts both names to ASCII identifiers.
         let labels = format!(
@@ -154,12 +107,7 @@ impl Snapshot {
             .as_secs();
         let mut body = format!("privchat_raft_sample_timestamp_seconds{{{labels}}} {timestamp}\n");
         scheduling.publish(&labels, &mut body);
-        regional::order_wait::publish(|stage, key, value| {
-            writeln!(body, "privchat_raft_order_wait_{stage}_{key}{{{labels}}} {value}").unwrap();
-        });
-        for (key, value) in regional::ingress::route_wait_metrics() {
-            writeln!(body, "privchat_raft_route_wait_{key}{{{labels}}} {value}").unwrap();
-        }
+        application(&mut body, &labels);
         for (direction, lanes) in [("send", send), ("receive", receive)] {
             for group in 0..c.groups {
                 writeln!(body,r#"privchat_raft_transport_refusals_total{{{labels},group="{group}",direction="{direction}"}} {}"#,lanes.refused(group)).unwrap();
@@ -170,11 +118,11 @@ impl Snapshot {
         }
         Self { labels, body }
     }
-    pub(super) fn record(
+    pub(super) fn record<C: Inspect + 'static>(
         &mut self,
-        node: &Node,
+        node: &Node<C>,
         projection: Option<(u64, u64, u64, u64, u64)>,
-        pages: &difference::HotPages,
+        pages: &HotPages,
         waits: &Waits,
     ) {
         let raft = &node.raw.raft;

@@ -4905,3 +4905,26 @@ same ID with a single commit. Embedded read reconciliation took 14.540 s,
 remote 15.471 s. Three voters agreed through [31, 15] and [47, 24]
 respectively. The remote case also replaced Logic, renewed leases and
 verified two File owners. These mixed builds test recovery semantics only.
+
+### Standalone voter event loop and coordinator task ownership
+
+The Msg library now drives the voter lifecycle, TLS peer transport,
+directory eligibility, proposal batches, pressure sampling and voter metrics.
+The application supplies a one-use leadership callback, business inspection,
+application metrics and process retirement. A JoinSet owns the coordinator
+task so early voter exit requests cancellation. The voter observes task
+completion during network waits and between batches under sustained load.
+
+The standalone library passed 104 tests. A child process started three
+voters with separate loopback msgtrans TLS listeners and native WALs,
+elected a coordinator and committed and applied a proposal. This test also
+passed three additional runs. The Msg binary passed 105 tests and three
+explicit PostgreSQL recovery cases. The dependency check passed.
+
+Two local two-group exercises used the dev Msg with frozen f9d873e
+companions. Both killed the leader while projection was pending, recovered
+the same ID after ACK loss and verified one commit. Embedded read
+reconciliation took 18.628 s. Remote projection with PostgreSQL promotion,
+Logic replacement, routed ingress and pooled Gate connections took 16.150 s.
+Final three-voter prefixes matched at [31, 15] and [54, 17]. These exercises
+do not measure release throughput or replace the 24-hour soak.
