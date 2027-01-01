@@ -14,7 +14,7 @@ import threading
 import time
 
 from gate_msg_acceptance import actor_sample, report_lookup_failures, report_submit_waits, until
-from gate_soak_status import check_native_wal, check_hot_pages, check_proposal_lanes
+from gate_soak_status import check_native_wal, check_hot_pages, check_proposal_lanes, resource_stop
 
 
 # print can release the GIL between a large JSON payload and its newline.
@@ -780,11 +780,13 @@ class Capacity:
                         extra["raft_segments"]=sum(1 for _ in (self.tmp/"archive").glob("*.raft"))
                     if seconds and self.raft:
                         extra["driver_elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                    free = shutil.disk_usage(d).free
                     report_line(json.dumps(dict(**extra, worker=worker,round=i+1,ts=time.time(),submit_ms=submit_ms,
                         verified_ms=verify_ms,p99_ms=lat[98],rss_kib=rss,
-                        disk_free_gib=shutil.disk_usage(d).free>>30)),flush=True)
-                    if shutil.disk_usage(d).free < 20<<30 or sum(rss)>8*1024*1024:
-                        raise RuntimeError("local resource safety stop")
+                        disk_free_bytes=free,disk_free_gib=free>>30)),flush=True)
+                    reason = resource_stop(free, rss)
+                    if reason:
+                        raise RuntimeError(f"local resource safety stop {reason}")
                     marker.unlink()
                     if self.expiry_probe is not None and i == 0:
                         # First batch proves all accounts authenticated. Wait beyond

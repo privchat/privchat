@@ -11,6 +11,33 @@ from types import SimpleNamespace
 
 
 class SoakStatus(unittest.TestCase):
+    def test_resource_thresholds_and_reporting(self):
+        from gate_soak_status import resource_stop
+        disk = 20 << 30
+        rss = 8 << 20
+        self.assertIsNone(resource_stop(disk, [rss - 1, 1]))
+        self.assertEqual(resource_stop(disk - 1, [rss]), "disk")
+        self.assertEqual(resource_stop(disk, [rss, 1]), "rss")
+        self.assertEqual(resource_stop(disk - 1, [rss, 1]), "disk_and_rss")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "multi.log"
+            row = dict(worker=0, round=1, rss_kib=[123], p99_ms=1, ts=time.time(),
+                       disk_free_gib=21, disk_free_bytes=disk + (1536 << 20))
+            path.write_text(json.dumps(row) + "\n")
+            message, code = status(path)
+            self.assertEqual(code, 2)
+            self.assertIn("disk headroom +1536.0 MiB", message)
+            row.update(disk_free_bytes=disk - 1, disk_free_gib=19)
+            path.write_text(json.dumps(row) + "\nRuntimeError: local resource safety stop disk\n")
+            message, code = status(path)
+            self.assertEqual(code, 1)
+            self.assertIn("stop (disk)", message)
+            del row["disk_free_bytes"]
+            path.write_text(json.dumps(row) + "\nRuntimeError: local resource safety stop\n")
+            self.assertIn("free 19 GiB (rounded down)", status(path)[0])
+            self.assertEqual(status(path)[1], 1)
+
+
     def test_retained_bytes_include_evicted_pages_and_respect_each_group_limit(self):
         from gate_soak_status import check_hot_pages
         limit = 8 << 20

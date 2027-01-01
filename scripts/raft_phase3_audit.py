@@ -54,6 +54,12 @@ def missing_summary(directory):
     try:
         with (directory/"raft.log").open("rb") as stream:
             while chunk := stream.readline(65536):
+                if chunk.startswith(b"RuntimeError: local resource safety stop"):
+                    reason = chunk.strip().partition(b"stop ")[2]
+                    if reason in (b"disk", b"rss", b"disk_and_rss"):
+                        found.add("resource_stop_" + reason.decode("ascii"))
+                    else:
+                        found.add("resource_stop")
                 samples += chunk.startswith(b'{"')
                 for key, label in markers.items():
                     if key in chunk:

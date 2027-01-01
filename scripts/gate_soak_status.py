@@ -4,6 +4,19 @@ import sys
 import time
 from pathlib import Path
 
+
+MIN_FREE_BYTES = 20 << 30
+MAX_RSS_KIB = 8 << 20
+
+
+def resource_stop(free_bytes, rss_kib):
+    disk = free_bytes < MIN_FREE_BYTES
+    memory = sum(rss_kib) > MAX_RSS_KIB
+    if disk and memory:
+        return "disk_and_rss"
+    return "disk" if disk else "rss" if memory else None
+
+
 def check_hot_pages(sample, count):
     groups = sample["groups"]
     if count not in (1, 2, 4, 8, 16) or set(groups) != {str(g) for g in range(count)}:
@@ -213,6 +226,20 @@ def status(path):
     summary = (f"{len(rows)}/{expected} batches, {len(rows)*100} verified messages, "
                f"RSS MiB {[round(k/1024,1) for k in latest['rss_kib']]}, "
                f"last batch P99 {latest['p99_ms']:.1f} ms")
+    if "disk_free_bytes" in latest:
+        free = latest["disk_free_bytes"]
+        if type(free) is not int or free < 0 or free >> 30 != latest.get("disk_free_gib"):
+            return "INVALID disk sample", 1
+        summary += (f", free {free / (1 << 30):.2f} GiB, "
+                    f"disk headroom {(free - MIN_FREE_BYTES) / (1 << 20):+.1f} MiB")
+    elif type(latest.get("disk_free_gib")) is int:
+        summary += f", free {latest['disk_free_gib']} GiB (rounded down)"
+    for line in lines:
+        if line.startswith("RuntimeError: local resource safety stop"):
+            reason = line.partition("stop ")[2]
+            if reason not in ("disk", "rss", "disk_and_rss"):
+                reason = "unspecified"
+            return f"FAILED local resource safety stop ({reason}) "+summary, 1
     ha_run = raft and (SPLIT_CHECKPOINTS[-2] in lines or any(
         isinstance(row.get("raft_audit"), dict) and "ha" in row["raft_audit"] for row in rows))
     if ha_run:

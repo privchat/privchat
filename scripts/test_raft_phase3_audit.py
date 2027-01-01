@@ -23,6 +23,15 @@ class CatalogRecovery(unittest.TestCase):
 
 
 class FileEvidence(unittest.TestCase):
+    def test_resource_stop_summary_never_echoes_unrecognized_reasons(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "raft.log"
+            for reason in ("disk", "rss", "disk_and_rss", "secret", ""):
+                path.write_text("RuntimeError: local resource safety stop " + reason + "\n")
+                suffix = "_" + reason if reason in ("disk", "rss", "disk_and_rss") else ""
+                self.assertEqual(audit.missing_summary(path.parent), "sample lines=0, markers=resource_stop" + suffix)
+
+
     def test_directory_requires_exact_frozen_case_and_success(self):
         from phase3_file import DIRECTORY_CASE, DIRECTORY_CASES, verify_directory
         profile = "phase3-20261230123456"
