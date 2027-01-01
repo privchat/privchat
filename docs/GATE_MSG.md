@@ -191,7 +191,7 @@ GRANT INSERT(channel_id,user_id,role,joined_at) ON privchat_channel_participants
 GRANT INSERT(unread_count) ON privchat_user_channels TO channel_writer;
 GRANT USAGE ON SEQUENCE privchat_channels_channel_id_seq TO channel_writer;
 GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
-GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,max_members,settings) ON privchat_groups TO channel_writer;
+GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,allow_member_post,forbid_forward,max_members,settings) ON privchat_groups TO channel_writer;
 GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
 GRANT SELECT(channel_id,user_id,left_at,nickname,permissions,mute_until,joined_at) ON privchat_channel_participants TO channel_writer;
 GRANT SELECT(channel_id,user_id,is_pinned,is_muted,is_hidden,unread_count,updated_at,sync_version),
@@ -417,3 +417,26 @@ fails closed. Upgrade Msg and Logic together. Full reads, client packets,
 Raft log and WAL retain their existing formats. Never persist the pair in
 a channel cache. Legacy full-channel send authorization continues to read
 fresh policy through Logic storage. Regional mutations remain ordered.
+
+### Logic group reads
+
+The authenticated Msg-to-Logic moderation link reserves operation 79 for
+group reads. The request carries three signed 64-bit big-endian IDs after
+the grant and opcode. The group must be positive. Viewer and target both
+zero select internal policy, a positive viewer alone selects public
+settings for an active member, and two positive users select the group
+friendship rule. A target without a viewer is invalid. Echo the three
+IDs and validate the response scope and length. Use the existing trace
+metadata and read admission deadline. A failed lookup must not fall back
+to a local database or a permissive default.
+
+Embedded Logic and remote Logic use the same PostgreSQL queries. Settings
+come from one active-group and active-membership snapshot, including
+group timestamps, description, announcement and forwarding restrictions.
+An absent group or inactive membership returns forbidden for public
+settings without disclosing the distinction. The friendship rule checks
+both active group members, permits owner/admin exemptions on either side
+and leaves personal privacy enforcement to the caller. Return only the
+decision for this scope. The generic internal policy read cannot serve
+as proof of membership. The standalone writer and Raft planner need
+SELECT on forbid_forward in addition to existing group columns.
