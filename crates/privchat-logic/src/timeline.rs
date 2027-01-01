@@ -216,13 +216,7 @@ pub async fn persist(
         let n=sqlx::query("UPDATE privchat_messages SET revoked=true,revoked_at=$1,revoked_by=$2,updated_at=$1 WHERE message_id=$3 AND channel_id=$4")
                 .bind(at).bind(by).bind(target).bind(ch).execute(&mut **tx).await?;
         ensure!(n.rows_affected() == 1, "revoke target missing");
-        sqlx::query("UPDATE privchat_user_channels uc SET unread_count=GREATEST(0,uc.unread_count-1),updated_at=$3
-                FROM privchat_messages m WHERE m.message_id=$1 AND m.channel_id=$2 AND uc.channel_id=m.channel_id
-                AND uc.user_id<>m.sender_id AND uc.unread_count>0 AND m.message_type<>$4
-                AND COALESCE((SELECT last_read_pts FROM privchat_channel_read_cursor rc
-                WHERE rc.user_id=uc.user_id AND rc.channel_id=uc.channel_id),0)<m.pts")
-                .bind(target).bind(ch).bind(at).bind(system_type as i16)
-                .execute(&mut **tx).await?;
+        discount_revoked(tx, target, ch, at, system_type as i16).await?;
     }
     insert!("privchat_commit_log", c);
     if let Some(r) = &event.registry {
@@ -281,5 +275,18 @@ pub async fn delivered(tx: &mut Transaction<'_, Postgres>, r: &Receipt) -> Resul
             "delivery receipt missing source or conflicting participants"
         );
     }
+    Ok(())
+}
+
+pub(crate) async fn discount_revoked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, target: i64, ch: i64, at: i64, system_type: i16,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("UPDATE privchat_user_channels uc SET unread_count=GREATEST(0,uc.unread_count-1),updated_at=$3
+                FROM privchat_messages m WHERE m.message_id=$1 AND m.channel_id=$2 AND uc.channel_id=m.channel_id
+                AND uc.user_id<>m.sender_id AND uc.unread_count>0 AND m.message_type<>$4
+                AND COALESCE((SELECT last_read_pts FROM privchat_channel_read_cursor rc
+                WHERE rc.user_id=uc.user_id AND rc.channel_id=uc.channel_id),0)<m.pts")
+                .bind(target).bind(ch).bind(at).bind(system_type)
+                .execute(&mut **tx).await?;
     Ok(())
 }

@@ -243,7 +243,11 @@ impl PgMessageRepository {
             .begin()
             .await
             .map_err(|e| DatabaseError::Database(format!("Failed to begin event tx: {e}")))?;
-        let commit = message_commit::append_event(&mut tx, &request).await?;
+        let commit = if crate::regional::enabled() {
+            message_commit::plan_event(&mut tx, &request).await?
+        } else {
+            message_commit::append_event(&mut tx, &request).await?
+        };
         if crate::regional::enabled() {
             let revoke = match &request.event {
                 CanonicalTimelineEvent::Revoke(r) => Some((r.target_server_message_id as i64, r.revoked_at, r.revoked_by as i64)),
@@ -1073,6 +1077,12 @@ mod atomic_dispatch_tests {
     }
 
     async fn cleanup(repo: &PgMessageRepository) {
+        sqlx::query("DELETE FROM privchat_channel_read_cursor WHERE channel_id=$1")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
+        sqlx::query("DELETE FROM privchat_commit_log WHERE channel_id=$1")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
+        sqlx::query("DELETE FROM privchat_messages WHERE channel_id=$1")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
         let _ = sqlx::query(
             "DELETE FROM privchat_message_delivery_receipts WHERE server_message_id = $1",
         )
@@ -1837,6 +1847,21 @@ mod atomic_dispatch_tests {
             Err(DatabaseError::Unauthorized(_))));
         sqlx::query("DELETE FROM privchat_channel_pts WHERE channel_id=$1")
             .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
+        // An overflowing badge must abort the message savepoint, even
+        // though its dispatch snapshot and PTS have already been allocated.
+        let mut tx = repo.pool().begin().await.unwrap();
+        sqlx::query("INSERT INTO privchat_user_channels(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
+            VALUES($1,$2,2147483647,false,false,0)")
+            .bind(MEMBER_ID).bind(GROUP_ID).execute(&mut *tx).await.unwrap();
+        let failed = repo.create_message_in_transaction(&mut tx, request.clone()).await.err().expect("badge overflow");
+        assert!(failed.to_string().contains("out of range"), "{failed}");
+        let leaked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM privchat_channel_pts WHERE channel_id=$1)
+            OR EXISTS(SELECT FROM privchat_commit_log WHERE channel_id=$1)
+            OR EXISTS(SELECT FROM privchat_message_dispatch_outbox WHERE channel_id=$1)
+            OR EXISTS(SELECT FROM privchat_messages WHERE channel_id=$1)")
+            .bind(GROUP_ID).fetch_one(&mut *tx).await.unwrap();
+        assert!(!leaked);
+        tx.rollback().await.unwrap();
         let mut first = request.clone();
         first.message.pts = Some(899);
         let DeviceCommit::Full(result) = repo.commit_with_device(first, fence(2))
@@ -1883,6 +1908,9 @@ mod atomic_dispatch_tests {
         assert_eq!(count, 1);
         sqlx::query("UPDATE privchat_devices SET session_state=1 WHERE user_id=$1 AND device_id=$2")
             .bind(OWNER_ID).bind(uuid).execute(repo.pool()).await.unwrap();
+        let mut subsequent = request.clone();
+        subsequent.client_registry_claim = None;
+        subsequent.message.local_message_id = None;
         assert!(matches!(repo.commit_with_device(request, fence(2)).await,
             Err(DatabaseError::Unauthorized(_))));
         let head = result.head.expect("standalone committed head");
@@ -1932,6 +1960,10 @@ mod atomic_dispatch_tests {
         .expect("recipient snapshot");
         assert_eq!(recipients, vec![OWNER_ID, MEMBER_ID]);
 
+        let badges: Vec<(i64,i32)> = sqlx::query_as(
+            "SELECT user_id,unread_count FROM privchat_user_channels WHERE channel_id=$1 AND unread_count>0")
+            .bind(GROUP_ID).fetch_all(repo.pool()).await.unwrap();
+        assert_eq!(badges, vec![(MEMBER_ID,1)]);
         let group_ack = repo
             .record_direct_delivery_receipt_first_ack(
                 MESSAGE_ID,
@@ -1946,6 +1978,44 @@ mod atomic_dispatch_tests {
             "group messages have no Delivered in v1"
         );
 
+        let at = Utc::now().timestamp_millis();
+        repo.append_timeline_event_atomic(AtomicTimelineEventRequest {
+            channel_id: GROUP_ID as u64,
+            channel_type: 2,
+            sender_id: OWNER_ID as u64,
+            sender_username: None,
+            server_timestamp: at,
+            server_msg_id: MESSAGE_ID + 10,
+            event: CanonicalTimelineEvent::Revoke(privchat_protocol::RevokeEvent {
+                target_server_message_id: MESSAGE_ID, revoked_by: OWNER_ID as u64, revoked_at: at,
+            }),
+        }).await.unwrap();
+        let remaining: i32 = sqlx::query_scalar(
+            "SELECT unread_count FROM privchat_user_channels WHERE channel_id=$1 AND user_id=$2")
+            .bind(GROUP_ID).bind(MEMBER_ID).fetch_one(repo.pool()).await.unwrap();
+        assert_eq!(remaining, 0);
+        use privchat_logic::read_cursor::{badge_count, standalone_advance};
+        let system = privchat_protocol::ContentMessageType::System.as_u32() as i16;
+        for n in [11, 12] {
+            subsequent.message.message_id = MESSAGE_ID + n;
+            repo.create_message_and_commit_atomic(subsequent.clone()).await.unwrap();
+        }
+        let channel = Some(GROUP_ID);
+        assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), 2);
+        let advance = |pts| standalone_advance(repo.pool(), LATE_MEMBER_ID, GROUP_ID, pts, system);
+        let (partial, count) = advance(3).await.unwrap().unwrap();
+        assert_eq!((partial.last_read_pts, partial.advanced, count), (3, true, 1));
+        let (old, count) = advance(2).await.unwrap().unwrap();
+        assert_eq!((old.last_read_pts, old.advanced, count), (3, false, 1));
+        assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), 1);
+        assert!(advance(5).await.is_err());
+        let (left, right) = tokio::join!(advance(4), advance(4));
+        let (l, r) = (left.unwrap().unwrap(), right.unwrap().unwrap());
+        assert_ne!(l.0.advanced, r.0.advanced);
+        assert_eq!((l.1, r.1), (0, 0));
+        assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), 0);
+        assert!(standalone_advance(repo.pool(), MEMBER_ID, GROUP_ID, 4, system)
+            .await.unwrap().is_none());
         cleanup(&repo).await;
     }
 

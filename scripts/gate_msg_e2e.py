@@ -1163,6 +1163,36 @@ with ExitStack() as stack:
         capacity.verify_logic_registry = single_directory
         capacity.run(args.capacity, args.seconds, args.groups, args.group_rounds or 10,
                      verify=verify_voters if args.raft else None)
+        if args.capacity == "group" and (single_directory or args.mode == "monolith"):
+            # No pending cache worker can repair a missing committed badge.
+            # Derive the expected count independently from dispatch recipients.
+            checked, mismatches = map(int, sql("""
+                WITH groups AS (
+                    SELECT DISTINCT r.channel_id FROM privchat_client_msg_registry r
+                    JOIN privchat_channels c USING(channel_id) WHERE c.channel_type=1
+                ), expected AS (
+                    SELECT l.channel_id, d.user_id, count(*) AS n
+                    FROM groups g JOIN privchat_commit_log l USING(channel_id)
+                    JOIN privchat_messages m ON (m.channel_id,m.message_id,m.pts)=
+                        (l.channel_id,l.server_msg_id,l.pts)
+                    JOIN privchat_message_dispatch_recipient d ON d.event_id=l.id
+                    LEFT JOIN privchat_channel_read_cursor rc
+                        ON (rc.channel_id,rc.user_id)=(l.channel_id,d.user_id)
+                    WHERE d.user_id<>m.sender_id AND m.message_type<>5
+                        AND NOT COALESCE(m.revoked,false) AND NOT COALESCE(m.deleted,false)
+                        AND m.pts>COALESCE(rc.last_read_pts,0)
+                    GROUP BY l.channel_id,d.user_id
+                ), actual AS (
+                    SELECT channel_id,user_id,unread_count FROM privchat_user_channels
+                    JOIN groups USING(channel_id)
+                )
+                SELECT count(*), count(*) FILTER (
+                    WHERE COALESCE(n,0)<>COALESCE(unread_count,0))
+                FROM expected FULL JOIN actual USING(channel_id,user_id)
+            """).split("|"))
+            if checked < args.groups or mismatches:
+                raise ValueError(f"group unread mismatch: {mismatches} of {checked} rows")
+            print("PASS committed group badges", checked, flush=True)
         if single_directory:
             expected = args.groups * (args.group_rounds or 10) * 100
             actual = int(sql("SELECT count(*) FROM privchat_client_msg_registry"))

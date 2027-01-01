@@ -411,34 +411,12 @@ impl MessageService {
             .copied()
             .collect();
 
-        for &uid in &receivers {
-            self.user_message_index
-                .add_message(uid, pts, message_id)
-                .await;
-        }
-
-        if !receivers.is_empty() && req.message_type != ContentMessageType::System {
-            for &uid in &receivers {
-                if let Err(e) = self
-                    .unread_count_service
-                    .increment(uid, req.channel_id, 1)
-                    .await
-                {
-                    warn!(
-                        "⚠️ MessageService: 更新未读计数失败: user_id={}, channel_id={}, error={}",
-                        uid, req.channel_id, e
-                    );
-                }
-            }
-            if let Err(e) = self
-                .channel_service
-                .increment_user_channel_unread(req.channel_id, &receivers, 1)
-                .await
+        self.user_message_index.add_recipients(&receivers, pts, message_id).await;
+        if !receivers.is_empty() && !message.is_system_message() {
+            if let Err(error) = self.unread_count_service
+                .increment_for_channel_members(req.channel_id, &receivers, 1).await
             {
-                warn!(
-                    "⚠️ MessageService: 更新 user_channels 未读失败: channel_id={}, error={}",
-                    req.channel_id, e
-                );
+                warn!(channel_id = req.channel_id, %error, "server message unread cache update failed");
             }
         }
 
@@ -656,23 +634,7 @@ impl MessageService {
             )
             .await?;
 
-        // 撤回的消息不再占未读角标。这里是两个撤回入口（用户撤回 / admin 撤回）的公共
-        // 收口，而两边都先校验过 `message.revoked` 才进来，所以这段每条消息只会跑一次，
-        // 不会重复扣。
-        //
-        // 没有 pts 的消息从未进入过时间线，也就从未被计入谁的未读，跳过。
-        if let Some(pts) = message.pts {
-            if let Err(e) = self
-                .channel_service
-                .discount_unread_for_revoked_message(channel_id, pts, message.sender_id)
-                .await
-            {
-                // 角标没扣成不该让撤回失败：消息已经标成撤回了，硬失败只会让客户端重试
-                // 一个已经完成的撤回。
-                warn!("⚠️ 撤回后扣减未读失败 message_id={}: {}", message_id, e);
-            }
-        }
-
+        // Logic discounts the badge in the same transaction as the revoke.
         // 2. 发布 MessageRevoked 事件
         if let Some(event_bus) = crate::handler::send_message_handler::get_global_event_bus() {
             let event = crate::domain::events::DomainEvent::MessageRevoked {

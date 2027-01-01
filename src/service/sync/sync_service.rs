@@ -112,27 +112,11 @@ impl UnreadIncrementBatcher {
                                 by_count.entry(count).or_default().push(user_id);
                             }
                             for (count, user_ids) in by_count {
-                                match channel_service
-                                    .increment_user_channel_unread(channel_id, &user_ids, count.min(i32::MAX as u64) as i32)
+                                if let Err(error) = unread_count_service
+                                    .increment_for_channel_members(channel_id, &user_ids, count)
                                     .await
                                 {
-                                    Ok(()) => {
-                                        if let Err(error) = unread_count_service
-                                            .increment_for_channel_members(channel_id, &user_ids, count)
-                                            .await
-                                        {
-                                            // Redis/L1 unread state is a rebuildable acceleration layer;
-                                            // the DB projection above remains authoritative.
-                                            warn!(channel_id, %error, "batched unread cache update failed");
-                                        }
-                                    }
-                                    Err(error) => {
-                                        warn!(channel_id, %error, "batched unread DB update failed; retaining batch for retry");
-                                        merge_unread_increment(
-                                            &mut pending,
-                                            UnreadIncrement { channel_id, user_ids, count },
-                                        );
-                                    }
+                                    warn!(channel_id, %error, "batched unread cache update failed");
                                 }
                             }
                         }
@@ -146,12 +130,11 @@ impl UnreadIncrementBatcher {
     async fn enqueue(&self, channel_id: u64, sender_id: u64, count: u64) {
         if let Err(error) = self
             .tx
-            .send(UnreadResolveRequest {
+            .try_send(UnreadResolveRequest {
                 channel_id,
                 sender_id,
                 count,
             })
-            .await
         {
             warn!(channel_id, %error, "post-commit unread queue unavailable");
         }
@@ -292,9 +275,7 @@ impl SyncService {
         }
     }
 
-    /// Queue the shared unread projection pipeline after an authoritative
-    /// message commit. Every message ingress must use this path so the DB
-    /// baseline and the Redis acceleration layer cannot diverge.
+    /// Cache only. Logic owns the durable badge and its frozen recipients.
     pub async fn enqueue_unread_increment(&self, channel_id: u64, sender_id: u64, count: u64) {
         self.unread_increment_batcher
             .enqueue(channel_id, sender_id, count)
@@ -690,10 +671,9 @@ impl SyncService {
             });
         }
 
-        // Unread is a derived projection. Resolve membership and enqueue its
-        // durable-DB-first batch after returning the authoritative commit.
-        self.enqueue_unread_increment(req.channel_id, sender_id, 1)
-            .await;
+        if !message.is_system_message() {
+            self.enqueue_unread_increment(req.channel_id, sender_id, 1).await;
+        }
 
         // (registry 已在步骤 8 的原子事务内 claim —— 不再单独 register，杜绝「commit 后 register 前
         //  崩溃 → 重试产生重复消息」的窗口。)

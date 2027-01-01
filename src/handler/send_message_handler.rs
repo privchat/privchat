@@ -1426,21 +1426,13 @@ impl MessageHandler for SendMessageHandler {
 
         self.channel_service.cache_committed_head(channel_id, head).await;
 
-        // 6. Use the same DB-authoritative unread projection as sync/submit.
-        // The previous Redis-only write made live badges appear, then reset to
-        // zero when a browser refresh rebuilt channels from PostgreSQL.
-        if let Some(sync_service) = get_global_sync_service() {
-            sync_service
-                .enqueue_unread_increment(channel.id, from_uid, 1)
-                .await;
-        } else {
-            // Startup should install the global SyncService before accepting
-            // traffic. Fail visibly instead of recreating a cache-only split.
-            warn!(
-                channel_id = channel.id,
-                sender_id = from_uid,
-                "SyncService unavailable; unread projection was not queued"
-            );
+        // 6. Durable badges use Logic's frozen dispatch recipients.
+        if content_message_type != privchat_protocol::ContentMessageType::System {
+            if let Some(sync_service) = get_global_sync_service() {
+                sync_service.enqueue_unread_increment(channel.id, from_uid, 1).await;
+            } else {
+                warn!(channel_id = channel.id, "unread cache unavailable");
+            }
         }
 
         // 7. 先创建成功响应（不阻塞客户端）

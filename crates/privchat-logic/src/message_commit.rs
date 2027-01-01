@@ -135,6 +135,7 @@ async fn create_dispatch_snapshot_in_tx(
     sender_id: i64,
     event_kind: i16,
     now: i64,
+    badge: bool,
 ) -> Result<(), CommitError> {
     let channel = sqlx::query(
         r#"
@@ -174,7 +175,7 @@ async fn create_dispatch_snapshot_in_tx(
     // insert produces zero recipients and fails the transaction below.
     macro_rules! snapshot {
         ($members:literal) => {
-            sqlx::query(concat!(
+            sqlx::query_as::<_, (i64, i64, i64)>(concat!(
                 r#"
                 WITH pending AS (
                     INSERT INTO privchat_message_dispatch_outbox
@@ -182,7 +183,7 @@ async fn create_dispatch_snapshot_in_tx(
                          membership_version, status, created_at)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
                     RETURNING event_id
-                )
+                ), recipients AS (
                 INSERT INTO privchat_message_dispatch_recipient
                     (event_id, user_id, state, attempts, next_attempt_at)
                 SELECT pending.event_id, members.user_id, 0, 0, $8
@@ -190,6 +191,18 @@ async fn create_dispatch_snapshot_in_tx(
                 $members,
                 r#") AS members
                 ON CONFLICT (event_id, user_id) DO NOTHING
+                RETURNING user_id
+                ), badges AS (
+                    INSERT INTO privchat_user_channels AS uc
+                        (user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
+                    SELECT user_id,$2,1,false,false,$8 FROM recipients
+                    WHERE $9 AND user_id<>$5 ORDER BY user_id
+                    ON CONFLICT (user_id,channel_id) DO UPDATE SET
+                        unread_count=COALESCE(uc.unread_count,0)+1,updated_at=excluded.updated_at
+                    RETURNING user_id
+                )
+                SELECT count(*),count(*) FILTER (WHERE $9 AND user_id<>$5),
+                       (SELECT count(*) FROM badges) FROM recipients
                 "#
             ))
             .bind(event_id)
@@ -200,6 +213,7 @@ async fn create_dispatch_snapshot_in_tx(
             .bind(event_kind)
             .bind(membership_version)
             .bind(now)
+            .bind(badge)
         };
     }
 
@@ -211,7 +225,7 @@ async fn create_dispatch_snapshot_in_tx(
     // 单分支快照，替代原 4 分支 UNION + EXISTS 重扫 channels 的写法——语义
     // 不变（仍是 MESSAGE_SPEC D6 的「同一锁下 commit-time 快照」），但热行锁
     // 内的查询规划与执行开销显著下降（同 channel 高并发发送不再互相等全写集）。
-    let inserted = match channel_type {
+    let (inserted, expected, updated) = match channel_type {
         0 => {
             let mut users = Vec::with_capacity(2);
             if let Some(u) = channel.get::<Option<i64>, _>("direct_user1_id") {
@@ -220,25 +234,28 @@ async fn create_dispatch_snapshot_in_tx(
             if let Some(u) = channel.get::<Option<i64>, _>("direct_user2_id") {
                 users.push(u);
             }
-            snapshot!("SELECT unnest($9::bigint[]) AS user_id")
+            snapshot!("SELECT unnest($10::bigint[]) AS user_id")
                 .bind(&users)
-                .execute(&mut **tx)
+                .fetch_one(&mut **tx)
                 .await
         }
         1 => snapshot!(
             "SELECT user_id FROM privchat_group_members WHERE group_id = $2 AND left_at IS NULL"
         )
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await,
         _ => snapshot!(
             "SELECT user_id FROM privchat_channel_participants WHERE channel_id = $2 AND left_at IS NULL"
         )
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await,
     }
     .map_err(|e| CommitError::Database(format!("Failed to snapshot dispatch recipients: {e}")))?;
 
-    if inserted.rows_affected() == 0 {
+    if updated != expected {
+        return Err(CommitError::Database(format!("incomplete unread projection for channel {channel_id}")));
+    }
+    if inserted == 0 {
         return Err(CommitError::Database(format!(
             "dispatch recipient snapshot is empty for channel {channel_id}"
         )));
@@ -713,6 +730,7 @@ pub async fn create_message_in_transaction(
         message.sender_id as i64,
         1,
         now,
+        !message.is_system_message(),
     )
     .await?;
 
@@ -838,6 +856,23 @@ pub async fn append_event(
     tx: &mut Transaction<'_, Postgres>,
     request: &AtomicTimelineEventRequest,
 ) -> Result<ServerCommit, CommitError> {
+    append_mutation(tx, request, true).await
+}
+
+/// The caller discards this transaction after capturing the Raft command.
+/// Badge changes are applied only by the committed timeline projector.
+pub async fn plan_event(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &AtomicTimelineEventRequest,
+) -> Result<ServerCommit, CommitError> {
+    append_mutation(tx, request, false).await
+}
+
+async fn append_mutation(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &AtomicTimelineEventRequest,
+    persist_badge: bool,
+) -> Result<ServerCommit, CommitError> {
     let event_kind = match &request.event {
         CanonicalTimelineEvent::NewMessage(_) => 1,
         CanonicalTimelineEvent::Revoke(_) => 2,
@@ -870,6 +905,12 @@ pub async fn append_event(
             return Err(CommitError::Validation(
                 "Message no longer available for revocation".to_string(),
             ));
+        }
+        if persist_badge {
+            crate::timeline::discount_revoked(tx, revoke.target_server_message_id as i64,
+                request.channel_id as i64, revoke.revoked_at,
+                privchat_protocol::ContentMessageType::System.as_u32() as i16)
+                .await.map_err(|e| CommitError::Database(format!("Failed to discount revoked badge: {e}")))?;
         }
     }
     let event_id = sqlx::query_scalar::<_, i64>(
@@ -907,6 +948,7 @@ pub async fn append_event(
         request.sender_id as i64,
         event_kind,
         now,
+        false,
     )
     .await?;
     Ok(ServerCommit {

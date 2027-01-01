@@ -212,9 +212,16 @@ impl UserMessageIndex {
 
     /// 添加消息到索引
     pub async fn add_message(&self, user_id: u64, pts: u64, message_id: u64) {
-        let mut index = self.index.write().await;
-        let user_index = index.entry(user_id).or_insert_with(HashMap::new);
-        user_index.insert(pts, message_id);
+        self.add_recipients(&[user_id], pts, message_id).await;
+    }
+
+    pub async fn add_recipients(&self, users: &[u64], pts: u64, message_id: u64) {
+        for chunk in users.chunks(256) {
+            let mut index = self.index.write().await;
+            for &user in chunk {
+                index.entry(user).or_default().insert(pts, message_id);
+            }
+        }
     }
 
     /// 获取 pts 范围内的消息 ID 列表
@@ -398,6 +405,17 @@ mod tests {
         state.update(150);
         assert_eq!(state.server_pts, 150);
         assert_eq!(state.gap, 50);
+    }
+
+    #[tokio::test]
+    async fn concurrent_fanout_keeps_both_messages_across_chunks() {
+        let index = UserMessageIndex::new();
+        let users = (1..=513).collect::<Vec<_>>();
+        tokio::join!(index.add_recipients(&users, 1, 71), index.add_recipients(&users, 2, 72));
+        for id in users {
+            assert_eq!(index.get_message_ids(id, 1, 2).await, vec![71, 72]);
+        }
+        assert!(index.get_message_ids(514, 1, 2).await.is_empty());
     }
 
     #[tokio::test]

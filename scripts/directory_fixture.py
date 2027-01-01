@@ -1116,7 +1116,8 @@ GRANT INSERT(channel_id,user_id,role,joined_at),UPDATE(role,joined_at,left_at)
       ON privchat_channel_participants TO message_writer;
 GRANT SELECT(channel_id,user_id,left_pts),INSERT(channel_id,user_id,joined_pts)
       ON privchat_channel_membership_interval TO message_writer;
-GRANT SELECT(user_id,channel_id),INSERT(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
+GRANT SELECT(user_id,channel_id,unread_count,updated_at),UPDATE(unread_count,updated_at),
+      INSERT(user_id,channel_id,unread_count,is_pinned,is_muted,updated_at)
       ON privchat_user_channels TO message_writer;
 GRANT USAGE ON SEQUENCE privchat_group_sync_version_seq,privchat_group_member_sync_version_seq,
       privchat_channel_membership_interval_id_seq TO message_writer;

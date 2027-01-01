@@ -5533,3 +5533,50 @@ With only this fixture delta, the retained 3d196a2 release passed remote-pg
 on rerun. Development build e25d02c passed pooled routed failover. Both
 finished with identical voter prefixes [54, 17]. These reruns do not
 replace a complete release preflight.
+
+### Atomic standalone badges and bounded cache batches
+
+The standalone Logic transaction consumes the dispatch INSERT's unique
+RETURNING rows in user order. A late registry collision rolls back the
+badge with the savepoint. The standalone revoke and regional projector
+share the cursor-aware discount. The regional planning transaction skips
+that discount. Neither the post-commit cache queue nor server sends write
+a second PostgreSQL increment. The cache queue now drops work on saturation
+without holding a successful submit open. Both count RPC variants query
+the durable projection. The standalone read path locks the PTS row before
+reading membership, cursor and badge in a fresh statement.
+
+Local Rust checks passed 126 kernel, one split CLI, 113 binary and 625
+application library tests. There were 32 ignored entries across the suites.
+The isolated group test forced badge overflow, checked rollback of PTS,
+outbox, message and log, retried overlapping registry claims, changed
+membership and revoked the original. Partial, stale, beyond-head,
+concurrent equal reads and a departed reader were checked. Cache index
+fanout was exercised across 513 users. The script suites passed 99 tests.
+
+The first split run failed on missing SELECT(updated_at) for EXCLUDED.
+An isolated role reproduced the denial. With the additional column grant
+the directory run passed, including temporarily revoking UPDATE(unread_count)
+from Logic, verifying no committed claim, head or message change, then
+checking one increment after retry. The monolith and dual File runs passed.
+In two-group Raft, direct and routed failover each recovered one committed
+ID, with matching final voter prefixes [31, 15] and [54, 17] respectively.
+
+These are local development binaries with release SDK helpers. One four-group
+split attempt after the permission fix lost a driver before its first marker.
+The other three groups completed. The diagnostic classified the exit as
+unknown and recorded no PostgreSQL errors. The failure remains unresolved.
+Two groups then verified 200 messages, 1,600 receiver rows and 24 badges.
+The next four-group runs each verified 400 messages, 3,200 receiver rows
+and 48 badges. Split group P99 ranged from 386.200 to 447.189 ms and
+monolith P99 from 279.374 to 337.688 ms. The runs used a shared machine
+and do not establish the overhead of splitting.
+
+Four groups then completed ten consecutive 100-message batches each
+in both deployments. Each run checked 4,000 message positions, 32,000
+receiver rows, 48 badges and drain. The split run also checked 4,000
+client registry claims. Group P99 ranged from 418.101 to 457.816 ms
+(split) and 338.006 to 396.979 ms (monolith). The local driver reported
+69.10 and 131.21 verified messages/s respectively, including SDK work.
+These runs did not exercise partial reads after dispatch retention,
+the release burst gate or the 24-hour acceptance gate.

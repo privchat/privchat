@@ -908,9 +908,20 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
             finally:
                 sql("GRANT INSERT ON privchat_message_dispatch_outbox TO message_writer")
             print("PASS Logic outbox failure rolled back message and PTS", flush=True)
+            badges = f"""SELECT COALESCE(sum(unread_count),0) FROM privchat_user_channels
+                WHERE channel_id={channel} AND user_id={peer}"""
+            baseline = int(sql(badges))
+            sql("REVOKE UPDATE(unread_count) ON privchat_user_channels FROM message_writer")
+            try:
+                delegated("", 500, payload=payload)
+                assert sql(count) == "0" and sql(state) == before and int(sql(badges)) == baseline
+            finally:
+                sql("GRANT UPDATE(unread_count) ON privchat_user_channels TO message_writer")
+            print("PASS Logic badge failure rolled back message, dedup and PTS", flush=True)
             first = delegated("", payload=payload)
             retry = delegated("", payload=payload)
             assert first["message_id"] == retry["message_id"] and sql(count) == "1"
+            assert int(sql(badges)) == baseline + 1
             print("PASS delegated assistant send uses Logic and deduplicates after recovery", flush=True)
     assert sql(f"SELECT count(*) FROM privchat_messages WHERE content::text LIKE '%{marker}%'") == "0"
 

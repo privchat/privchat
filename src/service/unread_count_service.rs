@@ -249,14 +249,21 @@ impl UnreadCountService {
         if let Some(redis) = &self.redis_client {
             let field = Self::redis_field(channel_id);
             let delta = Self::normalize_count_i64(count);
-            let increments: Vec<_> = user_ids
-                .iter()
-                .map(|user_id| (Self::redis_key(*user_id), field.clone(), delta))
-                .collect();
-            redis
-                .hincrby_multi_keys_expire(&increments, self.ttl_seconds as usize)
-                .await?;
-            return Ok(());
+            // A timed-out pipeline may have applied a prefix. Continue with
+            // untouched chunks only and never retry an uncertain increment.
+            let mut failure = None;
+            for users in user_ids.chunks(256) {
+                let increments: Vec<_> = users.iter()
+                    .map(|user_id| (Self::redis_key(*user_id), field.clone(), delta))
+                    .collect();
+                if let Err(error) = redis
+                    .hincrby_multi_keys_expire(&increments, self.ttl_seconds as usize)
+                    .await
+                {
+                    failure.get_or_insert(error);
+                }
+            }
+            return failure.map_or(Ok(()), Err);
         }
 
         stream::iter(user_ids.iter().copied())

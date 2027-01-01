@@ -182,54 +182,26 @@ impl ReadStateService {
             });
         }
 
-        let upserted = if let Some((previous_pts, unread)) = preview {
-            let last_read_pts = previous_pts.max(effective_read_pts);
-            self.channel_service
-                .mark_read_pts(&reader_id, &channel_id, last_read_pts)
-                .await?;
-            if let Some(count) = unread {
-                self.unread_count_service
-                    .set(reader_id, channel_id, count)
-                    .await
-                    .map_err(|e| {
-                        ServerError::Internal(format!("更新 unread_count cache 失败: {e}"))
-                    })?;
-            }
-            UpsertCursorResult {
+        let (upserted, cache) = if let Some((previous_pts, unread)) = preview {
+            (UpsertCursorResult {
                 previous_pts,
-                last_read_pts,
+                last_read_pts: previous_pts.max(effective_read_pts),
                 advanced: unread.is_some(),
-            }
+            }, unread)
         } else {
-            let new_last_read_pts = self
-                .channel_service
-                .mark_read_pts(&reader_id, &channel_id, effective_read_pts)
-                .await?
+            let (stored, unread) = privchat_logic::read_cursor::standalone_advance(
+                &self.pool, reader, channel, effective_read_pts as i64,
+                privchat_protocol::ContentMessageType::System.as_u32() as i16,
+            ).await.map_err(|e| ServerError::Database(format!("更新已读游标失败: {e}")))?
                 .ok_or_else(|| ServerError::Validation("用户不在该频道".to_string()))?;
-            let upserted = privchat_logic::read_cursor::standalone_upsert(
-                self.pool.as_ref(),
-                reader_id,
-                channel_id,
-                new_last_read_pts,
-                None,
-            )
-            .await
-            .map_err(|e| {
-                ServerError::Database(format!("更新 privchat_channel_read_cursor 失败: {}", e))
-            })?;
-
-            self.channel_service
-                .clear_user_channel_unread(reader_id, channel_id)
-                .await?;
-            self.unread_count_service
-                .clear_channel(reader_id, channel_id)
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("清理 unread_count cache 失败: {}", e))
-                })?;
-
-            upserted
+            (stored, stored.advanced.then_some(unread))
         };
+        self.channel_service.mark_read_pts(&reader_id, &channel_id, upserted.last_read_pts).await?;
+        if let Some(count) = cache {
+            if let Err(error) = self.unread_count_service.set(reader_id, channel_id, count).await {
+                tracing::warn!(channel_id, %error, "committed read cursor cache refresh failed");
+            }
+        }
         drop(guard);
         // 因果对齐：客户端已读 effective_read_pts ⇒ 已收到 effective_read_pts。
         // 若 tracker 因 try_advance gap 落后于真实送达，这里强制对齐。

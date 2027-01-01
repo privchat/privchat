@@ -90,6 +90,11 @@ pub async fn persist(cursor: &ReadCursor, tx: &mut Transaction<'_, Postgres>) ->
         (head, previous) == (cursor.head, cursor.previous),
         "read cursor predecessor changed"
     );
+    persist_locked(cursor, tx).await
+}
+
+async fn persist_locked(cursor: &ReadCursor, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    let previous = cursor.previous;
     let version:i64=sqlx::query_scalar("INSERT INTO privchat_channel_read_cursor
             (user_id,channel_id,last_read_pts,updated_at,sync_version)
             VALUES ($1,$2,$3,$4,$5)
@@ -187,4 +192,47 @@ pub async fn standalone_upsert(
         advanced: upserted.get::<bool, _>("advanced"),
         previous_pts: upserted.get::<i64, _>("previous_pts").max(0) as u64,
     })
+}
+
+/// Serialize with PTS allocation before observing the cursor or its badge.
+/// Under READ COMMITTED the next statement sees writes committed while waiting.
+pub async fn standalone_advance(
+    pool: &PgPool, reader: i64, channel: i64, accepted: i64, system_type: i16,
+) -> Result<Option<(UpsertCursorResult, u64)>> {
+    let mut tx = pool.begin().await?;
+    let head: i64 = sqlx::query_scalar(
+        "SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1 FOR UPDATE")
+        .bind(channel).fetch_one(&mut *tx).await?;
+    let Some((previous, existing)) = sqlx::query_as::<_, (i64, i32)>(
+        "SELECT COALESCE(r.last_read_pts,0),COALESCE(u.unread_count,0)
+         FROM privchat_channels c
+         LEFT JOIN privchat_channel_read_cursor r ON r.channel_id=c.channel_id AND r.user_id=$1
+         LEFT JOIN privchat_user_channels u ON u.channel_id=c.channel_id AND u.user_id=$1
+         WHERE c.channel_id=$2 AND (
+            (c.channel_type=0 AND $1 IN (c.direct_user1_id,c.direct_user2_id))
+            OR (c.channel_type=1 AND EXISTS(SELECT FROM privchat_group_members m
+                WHERE m.group_id=c.group_id AND m.user_id=$1 AND m.left_at IS NULL))
+            OR (c.channel_type NOT IN (0,1) AND EXISTS(SELECT FROM privchat_channel_participants p
+                WHERE p.channel_id=c.channel_id AND p.user_id=$1 AND p.left_at IS NULL))
+         ) FOR SHARE OF c")
+        .bind(reader).bind(channel).fetch_optional(&mut *tx).await?
+    else { return Ok(None); };
+    let (_, change) = plan_locked(&mut tx, reader, channel, accepted, system_type,
+        (head, previous, existing)).await?;
+    let unread = if let Some(cursor) = &change {
+        persist_locked(cursor, &mut tx).await?;
+        cursor.unread
+    } else { existing };
+    tx.commit().await?;
+    Ok(Some((UpsertCursorResult {
+        previous_pts: previous as u64,
+        last_read_pts: previous.max(accepted) as u64,
+        advanced: change.is_some(),
+    }, unread.max(0) as u64)))
+}
+
+pub async fn badge_count(pool: &PgPool, reader: i64, channel: Option<i64>) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(sum(unread_count),0)::bigint
+        FROM privchat_user_channels WHERE user_id=$1 AND ($2::bigint IS NULL OR channel_id=$2)")
+        .bind(reader).bind(channel).fetch_one(pool).await?)
 }
