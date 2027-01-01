@@ -206,6 +206,7 @@ DATABASE_URL=$PG_BASE/privchat
 REDIS_URL=${LOCAL_REDIS_URL:-redis://127.0.0.1:6379}
 PRIVCHAT_JWT_SECRET=$(openssl rand -hex 32)
 SERVICE_MASTER_KEY=$(openssl rand -hex 32)
+PRIVCHAT_METRICS_TOKEN=$(openssl rand -hex 32)
 EOF
 ./target/debug/privchat generate-config quickstart.toml
 awk '{gsub(/0\.0\.0\.0/, "127.0.0.1"); print}
@@ -259,8 +260,8 @@ psql "$DATABASE_URL" -c "DROP TABLE IF EXISTS privchat_migrations;"
 ```bash
 (set -a; . ./.env; set +a
  curl --fail --silent --show-error -H "X-Service-Key: $SERVICE_MASTER_KEY" \
-   http://127.0.0.1:9090/api/service/system/ready)
-curl --fail --silent --show-error http://127.0.0.1:9880/metrics
+   http://127.0.0.1:9090/api/service/system/ready
+ curl --fail --silent --show-error -H "Authorization: Bearer $PRIVCHAT_METRICS_TOKEN" http://127.0.0.1:9090/metrics)
 ```
 
 > 优雅关闭：`SIGINT`（Ctrl-C）或 `SIGTERM` 会停止接受新连接、刷写待落盘的
@@ -338,7 +339,7 @@ cp config.example.toml config.toml
 |------|------|------|
 | **9001** | TCP/UDP | Gateway（msgtrans / QUIC）— TCP 与 QUIC 同端口，客户端只记 `gateway:9001`，QUIC 优先、TCP fallback |
 | **9080** | TCP | WebSocket Gateway（开发环境）；生产可走 9443/wss |
-| **9880** | TCP | File HTTP（上传/下载及指标） |
+| **9880** | TCP | File HTTP（上传/下载） |
 | **9090** | TCP | Service API 独立端口（admin.port），仅供内网访问 |
 
 设计哲学：**900x** = 核心网关/长连，**908x** = HTTP/Web，**909x** = 管理；避免 8080 等 Web 语义，减少与 nginx/ingress 混淆。
@@ -501,14 +502,14 @@ privchat --dev
 
 ## 📊 监控
 
-- **健康检查**：通过 RPC 调用 `system/health`（无需认证），无独立 HTTP 端点。
-- **Prometheus 指标**：已实现 HTTP GET `/metrics`（与文件服务同端口，默认 9880），暴露：
+- **健康检查**：管理端口的 `GET /api/service/system/health` 检查存活，`GET /api/service/system/ready` 检查 PostgreSQL 和已配置的 Logic 写者。两者均要求 `X-Service-Key`。
+- **Prometheus 指标**：已实现 HTTP GET `/metrics`（内网管理端口，默认 9090），暴露：
   - `privchat_connections_current`：当前连接数（Gauge）
   - `privchat_rpc_total{route="..."}`：RPC 调用次数（Counter）
   - `privchat_rpc_duration_seconds{route="..."}`：RPC 耗时（Histogram）
   - `privchat_messages_sent_total`：发送消息总数（Counter）
-- 抓取示例：`curl http://localhost:9880/metrics`；生产可配置 Prometheus scrape 与 Grafana 面板。
-- 若需 HTTP 健康检查，可考虑在同一端口 9880 上扩展路由。
+- 抓取示例：`curl -H "Authorization: Bearer $PRIVCHAT_METRICS_TOKEN" http://localhost:9090/metrics`；生产可配置 Prometheus scrape 与 Grafana 面板。
+- 启动前用 `openssl rand -hex 32` 生成独立的 `PRIVCHAT_METRICS_TOKEN`。缺失、非法或复用管理密钥时关闭抓取接口。管理端口限内网访问，跨机抓取需加密。
 
 ### Admin API（管理接口）
 

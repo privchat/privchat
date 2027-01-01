@@ -288,13 +288,8 @@ impl AdminHttpServer {
     }
 
     pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let app = Router::new()
-            .merge(routes::create_admin_routes())
-            .layer(CorsLayer::permissive())
-            .with_state(self.state.clone());
-
         let listener = self.bind().await?;
-        self.serve_on(listener, app).await
+        self.serve(listener).await
     }
 
     /// P1-11：bind 与 serve 分离（同 FileHttpServer，fail-fast + supervisor 重启）。
@@ -314,7 +309,12 @@ impl AdminHttpServer {
         let app = Router::new()
             .merge(routes::create_admin_routes())
             .layer(CorsLayer::permissive())
-            .with_state(self.state.clone());
+            .with_state(self.state.clone())
+            // Keep scraping available during projection stalls and outside CORS.
+            .merge(routes::metrics::routes(
+                std::env::var("PRIVCHAT_METRICS_TOKEN").ok(),
+                &self.state.service_key_manager,
+            ).await);
         self.serve_on(listener, app).await
     }
 

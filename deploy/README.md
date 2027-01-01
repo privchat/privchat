@@ -78,6 +78,15 @@ binding the same port immediately after fails with `Address already in use`
 even though nothing holds it by the time you look. Wait a few seconds and
 start nginx again; it is a release window, not a configuration error.
 
+### Private coordinator metrics
+
+Set `PRIVCHAT_METRICS_TOKEN` to a separate secret generated with `openssl rand -hex 32`.
+Mount the same value as Prometheus's `authorization.credentials_file`. Restrict
+the management listener to trusted hosts and protect remote scrapes with TLS or
+an encrypted tunnel. Only the management port (default 9090) serves application
+metrics. An absent or malformed token, or one matching the master key, disables scraping.
+Voter monitoring remains independent.
+
 ### Timeline delivery DEAD alert
 
 Load `prometheus/timeline-dispatch.rules.yml` through the monitoring deployment's
@@ -102,8 +111,8 @@ test webhook does not establish delivery to that destination. Use a staging
 target or a scheduled, clearly labeled canary through the actual routing tree.
 Do not suspend production Redis or S3 to test notifications.
 
-The management `/api/service/system/ready` endpoint still tests PostgreSQL
-only. It can return 200 while either dependency is degraded. Scrape `/metrics`
+The management `/api/service/system/ready` endpoint checks PostgreSQL
+and the configured Logic writer. It can return 200 while either dependency is degraded. Scrape `/metrics`
 internally, and monitor Prometheus `up` for lost scrapes separately; a missing
 probe series is not a healthy probe.
 

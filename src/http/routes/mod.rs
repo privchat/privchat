@@ -42,7 +42,6 @@ use axum::{routing::get, Router};
 /// 创建文件服务路由
 pub fn create_file_routes() -> Router<FileServerState> {
     Router::new()
-        .route("/metrics", get(metrics::metrics_handler))
         .merge(upload::create_route())
         .layer(axum::middleware::from_fn(regional_read))
 }

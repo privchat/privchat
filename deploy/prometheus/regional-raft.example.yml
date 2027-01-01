@@ -17,7 +17,10 @@ scrape_configs:
         regex: 'privchat_raft_.*'
         action: keep
   - job_name: privchat-coordinator
+    # Scrape over a private encrypted network or configure TLS termination.
+    authorization:
+      credentials_file: /run/secrets/privchat_metrics_token
     static_configs:
-      - targets: ['msg-1.example.invalid:9880', 'msg-2.example.invalid:9880', 'msg-3.example.invalid:9880']
+      - targets: ['msg-1.example.invalid:9090', 'msg-2.example.invalid:9090', 'msg-3.example.invalid:9090']
         # Opt in only where continuous traffic is expected.
         labels: {cluster: chat, region: local, expect_traffic: 'false'}

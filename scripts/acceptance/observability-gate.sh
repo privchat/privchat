@@ -48,6 +48,9 @@ wait_for() {
 http() { curl --noproxy 127.0.0.1 -fsS --max-time 2 "$@" 2>/dev/null; }
 export REDIS_URL="redis://127.0.0.1:$redis" SERVICE_MASTER_KEY
 SERVICE_MASTER_KEY=$(openssl rand -hex 32)
+export PRIVCHAT_METRICS_TOKEN
+PRIVCHAT_METRICS_TOKEN=$(openssl rand -hex 32)
+printf '%s' "$PRIVCHAT_METRICS_TOKEN" >metrics.token
 redis-server --bind 127.0.0.1 --port "$redis" --save '' --appendonly no >redis.log 2>&1 &
 redis_pid=$!
 wait_for 15 redis-cli -p "$redis" ping >/dev/null
@@ -88,11 +91,16 @@ awk -v tcp="$tcp" -v ws="$ws" -v admin="$admin" -v file="$file" -v redis="$REDIS
 server_pid=$!
 
 ready() { http -o /dev/null -H "X-Service-Key: $SERVICE_MASTER_KEY" "http://127.0.0.1:$admin/api/service/system/ready"; }
-scrape() { http "http://127.0.0.1:$file/metrics" >snapshot; }
+scrape() { http -H "Authorization: Bearer $PRIVCHAT_METRICS_TOKEN" "http://127.0.0.1:$admin/metrics" >snapshot; }
 metric() { awk -v pattern="$1" '$1 ~ pattern { print $NF }' snapshot; }
 dep() { metric "^privchat_dependency_up\\{dependency=\"$1\"\\}$"; }
 healthy_pair() { scrape && [[ "$(dep redis)" = "$1" && "$(dep object_storage)" = "$2" ]]; }
 wait_for 90 ready
+code() { curl --noproxy 127.0.0.1 -sS --max-time 2 -o /dev/null -w '%{http_code}' "$@"; }
+[[ "$(code "http://127.0.0.1:$file/metrics")" = 404 ]]
+[[ "$(code "http://127.0.0.1:$admin/metrics")" = 401 ]]
+[[ "$(code -H "Authorization: Bearer $SERVICE_MASTER_KEY" "http://127.0.0.1:$admin/metrics")" = 401 ]]
+echo '[PASS] file listener has no metrics and management rejects anonymous and master credentials'
 wait_for 25 healthy_pair 1 1
 
 if [[ "$mode" = full ]]; then
@@ -121,8 +129,10 @@ alerting:
         - targets: ["127.0.0.1:$alert"]
 scrape_configs:
   - job_name: privchat-sd06
+    authorization:
+      credentials_file: "$root/metrics.token"
     static_configs:
-      - targets: ["127.0.0.1:$file"]
+      - targets: ["127.0.0.1:$admin"]
 YAML
     python3 "$repo/scripts/acceptance/observability-webhook.py" "$webhook" "$root/events.log" >webhook.log 2>&1 &
     webhook_pid=$!

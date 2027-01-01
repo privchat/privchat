@@ -286,6 +286,7 @@ DATABASE_URL=$PG_BASE/privchat
 REDIS_URL=${LOCAL_REDIS_URL:-redis://127.0.0.1:6379}
 PRIVCHAT_JWT_SECRET=$(openssl rand -hex 32)
 SERVICE_MASTER_KEY=$(openssl rand -hex 32)
+PRIVCHAT_METRICS_TOKEN=$(openssl rand -hex 32)
 EOF
 ./target/debug/privchat generate-config quickstart.toml
 awk '{gsub(/0\.0\.0\.0/, "127.0.0.1"); print}
@@ -345,8 +346,8 @@ the metrics listener:
 ```bash
 (set -a; . ./.env; set +a
  curl --fail --silent --show-error -H "X-Service-Key: $SERVICE_MASTER_KEY" \
-   http://127.0.0.1:9090/api/service/system/ready)
-curl --fail --silent --show-error http://127.0.0.1:9880/metrics
+   http://127.0.0.1:9090/api/service/system/ready
+ curl --fail --silent --show-error -H "Authorization: Bearer $PRIVCHAT_METRICS_TOKEN" http://127.0.0.1:9090/metrics)
 ```
 
 Graceful shutdown: `SIGINT` (Ctrl-C) or `SIGTERM` stops accepting new
@@ -529,11 +530,11 @@ privchat --dev
 
 ## 📊 Monitoring
 
-- **Health**: RPC `system/health` (no auth); no dedicated HTTP endpoint.
-- **Prometheus**: GET `/metrics` on the file server port (default **9880**), exposing:
+- **Health**: use `GET /api/service/system/health` for liveness and `GET /api/service/system/ready` for PostgreSQL and the configured Logic writer. Both require `X-Service-Key` on the management port.
+- **Prometheus**: GET `/metrics` on the private management port (default **9090**), exposing:
   - `privchat_connections_current`, `privchat_rpc_total{route}`, `privchat_rpc_duration_seconds{route}`, `privchat_messages_sent_total`.
-- Scrape example: `curl http://localhost:9880/metrics`; configure Prometheus and Grafana as needed.
-- For HTTP health, extend routes on port 9880.
+- Scrape example: `curl -H "Authorization: Bearer $PRIVCHAT_METRICS_TOKEN" http://localhost:9090/metrics`; configure Prometheus and Grafana as needed.
+- Set a dedicated `PRIVCHAT_METRICS_TOKEN` before startup (e.g. `openssl rand -hex 32`). Scraping is disabled if the token is missing, invalid or equal to the admin key. Keep management private and encrypt remote scrapes.
 
 ### Admin API
 
