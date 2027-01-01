@@ -142,10 +142,7 @@ impl Client {
         token: Token,
         trace: Uuid,
     ) -> Result<(bool, Vec<(i64, i64)>)> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(Duration::from_secs(60));
-        let data = self.0.request_with_options(q.encode(token)?, opts).await?;
+        let data = self.traced_request(HEADER, trace, q.encode(token)?, Duration::from_secs(60)).await?;
         q.answer(&data)
     }
 }

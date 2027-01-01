@@ -78,10 +78,7 @@ pub fn reply(user: u64, result: Access) -> Result<Vec<u8>> {
 
 impl Client {
     pub(crate) async fn download_access(&self, q: Lookup, t: Token, trace: Uuid) -> Result<Access> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(DEADLINE / 2);
-        let bytes = self.0.request_with_options(q.encode(t)?, opts).await?;
+        let bytes = self.traced_request(HEADER, trace, q.encode(t)?, DEADLINE / 2).await?;
         q.read(&bytes)
     }
 }

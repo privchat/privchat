@@ -448,13 +448,17 @@ impl Client {
         connect_rpc(&mut client).await?;
         Ok(Self(client))
     }
+    async fn traced_request(&self, selector: &[u8], trace: Uuid, data: Bytes, timeout: Duration) -> Result<Bytes> {
+        let expected = crate::trace_header::encode(selector, trace)?;
+        let opts = RequestOptions::new().metadata(expected.clone()).timeout(timeout);
+        let reply = self.0.request_packet_with_options(data, opts).await?;
+        crate::trace_header::checked_payload(reply, &expected)
+    }
+
     pub async fn call(&self, request: &Request, trace: Uuid) -> Result<Answer> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(DEADLINE);
         let data = tokio::time::timeout(
             DEADLINE,
-            self.0.request_with_options(request.encode()?, opts),
+            self.traced_request(HEADER, trace, request.encode()?, DEADLINE),
         )
         .await??;
         request.answer(&data)
@@ -672,13 +676,7 @@ impl Client {
         token: Token,
         trace: Uuid,
     ) -> Result<bool> {
-        let options = RequestOptions::new()
-            .metadata(crate::trace_header::encode(PUBLICATION, trace)?)
-            .timeout(DEADLINE / 2);
-        let response = self
-            .0
-            .request_with_options(query.encode(token)?, options)
-            .await?;
+        let response = self.traced_request(PUBLICATION, trace, query.encode(token)?, DEADLINE / 2).await?;
         match response.as_ref() {
             [1] => Ok(true),
             [2] => Ok(false),
@@ -738,7 +736,17 @@ mod rpc_pipe {
     impl SessionHandler for Echo {
         async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
         async fn on_request(&self, _: SessionId, packet: Packet, reply: Responder) {
-            let _ = reply.respond(packet.payload().to_vec()).await;
+            let mut metadata = packet.metadata().to_vec();
+            if !metadata.is_empty() {
+                match packet.payload().as_ref() {
+                    b"wrong" => *metadata.last_mut().unwrap() ^= 1,
+                    b"missing" => metadata.clear(),
+                    b"extra" => metadata.push(0),
+                    _ => {}
+                }
+            }
+            let _ = reply.respond_with_options(packet.into_payload(),
+                msgtrans::SendOptions::new().metadata(metadata.into())).await;
         }
     }
 
@@ -770,6 +778,16 @@ mod rpc_pipe {
                     .await
                     .unwrap_or_else(|_| panic!("RPC stalled at request {i}"))?;
                 assert_eq!(response.as_ref(), &payload);
+            }
+            let client = Client(client);
+            let trace = Uuid::new_v4();
+            for body in ["wrong", "missing", "extra", "valid"] {
+                let result = client.traced_request(HEADER, trace, Bytes::copy_from_slice(body.as_bytes()), DEADLINE).await;
+                if body == "valid" {
+                    assert_eq!(result?.as_ref(), body.as_bytes());
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("response metadata mismatch"));
+                }
             }
             client.shutdown().await?;
         }

@@ -503,15 +503,17 @@ impl Opener {
                 key: key.to_owned(),
             }
             .encode()?;
+            let expected = trace_header::encode(READ, trace)?;
             let opts = RequestOptions::new()
-                .metadata(trace_header::encode(READ, trace)?)
+                .metadata(expected.clone())
                 .timeout(until - now);
             owner.inflight.fetch_add(1, Ordering::Relaxed);
             let _permit = Admission(owner);
             let attempt = async {
                 let c = self.connection(owner, &target).await?;
                 ensure!(self.agent.view().permits(&target), "stale File");
-                let reply = c.request_with_options(wire, opts).await?;
+                let packet = c.request_packet_with_options(wire, opts).await?;
+                let reply = trace_header::checked_payload(packet, &expected)?;
                 ensure!(self.agent.view().permits(&target), "expired File");
                 let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
                 match node_base {
@@ -588,12 +590,14 @@ impl Opener {
                 c = tokio::time::timeout(TIMEOUT, self.connection(owner, &target)).await??;
             }
             ensure!(self.agent.view().permits(&target), "File owner expired");
+            let expected = trace_header::encode(selector, trace)?;
             let opts = RequestOptions::new()
-                .metadata(trace_header::encode(selector, trace)?)
+                .metadata(expected.clone())
                 .timeout(TIMEOUT);
             if let Ok(Ok(reply)) =
-                tokio::time::timeout(TIMEOUT, c.request_with_options(wire.clone(), opts)).await
+                tokio::time::timeout(TIMEOUT, c.request_packet_with_options(wire.clone(), opts)).await
             {
+                let reply = trace_header::checked_payload(reply, &expected)?;
                 ensure!(
                     reply.len() == 24 && reply[..16] == id && self.agent.view().permits(&target),
                     "File refused upload"

@@ -31,6 +31,14 @@ pub fn decode(selector: &[u8], header: &[u8]) -> Result<Uuid> {
     Ok(id)
 }
 
+/// The internal trace header has exactly one canonical encoding. Comparing the
+/// authenticated selector and TLV together also rejects duplicate/trailing fields.
+#[cfg(feature = "directory-link")]
+pub(crate) fn checked_payload(reply: msgtrans::Packet, expected: &[u8]) -> Result<Bytes> {
+    ensure!(reply.metadata() == expected, "response metadata mismatch");
+    Ok(reply.into_payload())
+}
+
 #[test]
 fn trace_tlv_has_one_canonical_encoding() {
     let trace = Uuid::from_bytes(std::array::from_fn(|i| i as u8));

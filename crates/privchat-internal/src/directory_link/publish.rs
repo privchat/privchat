@@ -183,13 +183,7 @@ impl Client {
         token: Token,
         trace: Uuid,
     ) -> Result<Option<Outcome>> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(DEADLINE / 2);
-        let data = self
-            .0
-            .request_with_options(encode(token, q, commit)?, opts)
-            .await?;
+        let data = self.traced_request(HEADER, trace, encode(token, q, commit)?, DEADLINE / 2).await?;
         let result = Outcome::decode(&data)?;
         ensure!(
             result.is_some() || commit.is_none(),

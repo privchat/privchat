@@ -136,13 +136,7 @@ impl Client {
         trace: Uuid,
         deadline: Duration,
     ) -> Result<(u64, i64)> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(deadline);
-        let data = self
-            .0
-            .request_with_options(query.encode(token)?, opts)
-            .await?;
+        let data = self.traced_request(HEADER, trace, query.encode(token)?, deadline).await?;
         match data.as_ref() {
             [2] => Err(FenceLost("remote projection fence lost").into()),
             [1, rest @ ..] if rest.len() == 16 => {
@@ -324,10 +318,7 @@ impl Client {
         trace: Uuid,
         budget: Duration,
     ) -> Result<RecoveredRoutes> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(RECOVER, trace)?)
-            .timeout(budget);
-        let data = self.0.request_with_options(q.encode(token)?, opts).await?;
+        let data = self.traced_request(RECOVER, trace, q.encode(token)?, budget).await?;
         q.answer(&data)
     }
 }

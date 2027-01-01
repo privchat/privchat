@@ -181,7 +181,7 @@ the latest branch heads.
 ```bash
 git clone --depth 1 https://github.com/privchat/privchat.git
 git init -q msgtrans
-git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 77fa68e4dcf946677da2c5ad662a2dcb34c409a0
+git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git f13eefef24dd8403e416d271365e01afd70f6b82
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
 git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 6dd4c12c96daeedd5428a4470fbfa4ec041c72f2

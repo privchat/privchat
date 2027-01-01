@@ -1470,10 +1470,7 @@ fn retention_frames_are_bounded_and_mode_bound() -> Result<()> {
 }
 impl Client {
     pub(crate) async fn moderation_request(&self, data: Bytes, trace: Uuid, budget: Duration) -> Result<Bytes> {
-        let opts = RequestOptions::new()
-            .metadata(crate::trace_header::encode(HEADER, trace)?)
-            .timeout(budget);
-        Ok(self.0.request_with_options(data, opts).await?)
+        self.traced_request(HEADER, trace, data, budget).await
     }
 }
 #[test]

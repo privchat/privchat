@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zoujiaqing/msgtrans
-          ref: bc3f58e79c26f5b31164aa55a0aed323d2d302b7
+          ref: f13eefef24dd8403e416d271365e01afd70f6b82
           path: msgtrans
       - uses: actions/checkout@v4
         with:
