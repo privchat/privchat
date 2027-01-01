@@ -1,7 +1,7 @@
 //! Bounded admission windows shared by Raft groups within one region.
 use crate::{admission as pressure, routing::ReadPosition};
 use raft::prelude::Entry;
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 pub type Answer = oneshot::Sender<ReadPosition>;
 // Err is reserved for admission failures before handoff to Raft. Losing
@@ -22,6 +22,59 @@ impl Call {
         }
     }
 }
+// Group IDs are already bounded by the 16-bit admission masks. Visit
+// occupied slots in ascending order without allocating a tree per round.
+pub struct GroupBatches<T> {
+    // Write-only admission rounds need no reader vectors.
+    slots: Option<[Vec<T>; 16]>,
+    occupied: u16,
+}
+
+impl<T> GroupBatches<T> {
+    fn new() -> Self {
+        Self {
+            slots: None,
+            occupied: 0,
+        }
+    }
+
+    fn push(&mut self, group: usize, item: T) {
+        self.slots.get_or_insert_with(|| [const { Vec::new() }; 16])[group].push(item);
+        self.occupied |= 1 << group;
+    }
+
+    #[cfg(test)]
+    fn rows(&self, group: usize) -> &[T] {
+        &self.slots.as_ref().unwrap()[group]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.occupied == 0
+    }
+}
+
+impl<T> Iterator for GroupBatches<T> {
+    type Item = (usize, Vec<T>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.occupied == 0 {
+            return None;
+        }
+        let group = self.occupied.trailing_zeros() as usize;
+        self.occupied &= self.occupied - 1;
+        Some((
+            group,
+            std::mem::take(&mut self.slots.as_mut().expect("occupied group has slots")[group]),
+        ))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.occupied.count_ones() as usize;
+        (n, Some(n))
+    }
+}
+
+impl<T> ExactSizeIterator for GroupBatches<T> {}
 // A single bounded window across groups. The deadline belongs to the
 // first write and cannot be extended by new arrivals or read traffic.
 pub struct Batches {
@@ -170,8 +223,8 @@ impl Batches {
         commands: &mut mpsc::Receiver<(usize, Call)>,
         now: tokio::time::Instant,
         mut recent_flush: impl FnMut(usize, &Call) -> u64,
-    ) -> BTreeMap<usize, Vec<Answer>> {
-        let mut readers = BTreeMap::new();
+    ) -> GroupBatches<Answer> {
+        let mut readers = GroupBatches::new();
         let available = 32 - self.writes.len();
         for (g, call) in first
             .into_iter()
@@ -179,7 +232,7 @@ impl Batches {
             .take(available)
         {
             match call {
-                Call::Read(tx) => readers.entry(g).or_insert_with(Vec::new).push(tx),
+                Call::Read(tx) => readers.push(g, tx),
                 _ => {
                     let us = recent_flush(g, &call);
                     self.push(g, call, now, us);
@@ -193,14 +246,14 @@ impl Batches {
         self.writes.len() == 32 || (!self.writes.is_empty() && now >= self.deadline)
     }
     #[cfg(test)]
-    fn take(&mut self) -> BTreeMap<usize, Vec<Call>> {
+    fn take(&mut self) -> GroupBatches<Call> {
         self.take_due(self.deadline)
     }
 
     // A disk round can outlast several staggered receipt deadlines. Dispatch
     // every group due at the same admission snapshot, preserving future slots.
-    pub fn take_due(&mut self, now: tokio::time::Instant) -> BTreeMap<usize, Vec<Call>> {
-        let mut batches = BTreeMap::new();
+    pub fn take_due(&mut self, now: tokio::time::Instant) -> GroupBatches<Call> {
+        let mut batches = GroupBatches::new();
         self.paired_dispatch = None;
         self.multiple_writers = 0;
         let mut ready = std::mem::take(&mut self.foreground);
@@ -215,7 +268,7 @@ impl Batches {
             .writes
             .extract_if(.., |(group, _)| ready & (1 << *group) != 0)
         {
-            batches.entry(group).or_insert_with(Vec::new).push(call);
+            batches.push(group, call);
         }
         if let Some(next) = self.receipts.iter().flatten().min() {
             self.deadline = *next;
@@ -241,7 +294,8 @@ fn interleaved_receipts_keep_fifo_across_partial_dispatch() {
     for (group, ids) in [(0, [0, 2]), (1, [1, 3])] {
         let due = batches.take_due(now + Duration::from_millis(60 + group as u64));
         assert_eq!(due.len(), 1);
-        let actual: Vec<_> = due[&group]
+        let actual: Vec<_> = due
+            .rows(group)
             .iter()
             .map(|call| match call {
                 Call::Delivery(bytes, ..) => bytes[0],
@@ -272,14 +326,14 @@ fn stalled_round_dispatches_all_due_receipts_without_flushing_future_groups() {
     assert_eq!(b.expired_background(at(65)), 0b0011);
     let ready = b.take_due(at(65));
     assert_eq!(ready.len(), 2);
-    assert_eq!(ready[&0].len(), 1);
-    assert_eq!(ready[&1].len(), 2);
+    assert_eq!(ready.rows(0).len(), 1);
+    assert_eq!(ready.rows(1).len(), 2);
     assert_eq!(b.deadline, at(66));
     assert!(!b.due(at(65)));
     let next = b.take_due(at(80));
     assert_eq!(next.len(), 2);
-    assert_eq!(next[&2].len(), 1);
-    assert_eq!(next[&3].len(), 1);
+    assert_eq!(next.rows(2).len(), 1);
+    assert_eq!(next.rows(3).len(), 1);
     assert!(b.writes.is_empty());
     assert!(b.receipts.iter().all(Option::is_none));
 }
@@ -306,11 +360,11 @@ fn time_already_queued_counts_toward_the_batch_window() {
     assert_eq!(b.deadline, at(24));
     assert!(!b.due(at(23)));
     assert!(b.due(at(24)));
-    assert_eq!(b.take()[&0].len(), 1);
+    assert_eq!(b.take().rows(0).len(), 1);
     assert_eq!(b.deadline, at(60));
     b.push(1, call(1, 35, false), at(58), 0);
     assert!(b.due(at(58)));
-    assert_eq!(b.take()[&1].len(), 2);
+    assert_eq!(b.take().rows(1).len(), 2);
     let mut permit = budget.reserve(0, 1).unwrap();
     permit.queued_at = Some(at(60));
     b.push(
@@ -350,7 +404,7 @@ fn foreground_saturates_workers_and_collects_only_remaining_slots() {
     assert_eq!(b.deadline, start);
     let round = b.take();
     assert_eq!(round.len(), 4);
-    assert!(round.values().all(|group| group.len() == 8));
+    assert!(round.into_iter().all(|(_, group)| group.len() == 8));
     let next = start + Duration::from_secs(1);
     b.push(0, write(0), next, 0);
     assert_eq!(b.deadline, next + Duration::from_millis(5));
@@ -388,7 +442,8 @@ fn contended_writes_shorten_the_wait_without_losing_queued_work() {
     tx.try_send((0, write(0, 7))).ok().unwrap();
     b.collect_ready(None, &mut rx, at(14), |_, _| 90_000);
     let round = b.take_due(at(14));
-    let ids: Vec<_> = round[&0]
+    let ids: Vec<_> = round
+        .rows(0)
         .iter()
         .map(|call| match call {
             Call::Write(data, ..) => data[0],
@@ -396,7 +451,7 @@ fn contended_writes_shorten_the_wait_without_losing_queued_work() {
         })
         .collect();
     assert_eq!(ids, [3, 5, 6, 7]);
-    assert_eq!(round[&1].len(), 1);
+    assert_eq!(round.rows(1).len(), 1);
 
     // Reset the per-round mask, and charge queue time against the new cap.
     b.push(0, write(0, 8), at(20), 90_000);
@@ -431,8 +486,9 @@ fn batch_deadline_is_bounded_and_preserves_shard_order() {
     assert!(!b.due(late));
     assert!(b.due(start + Duration::from_millis(5)));
     let batches = b.take();
-    assert_eq!(batches[&0].len(), 1);
-    let values: Vec<_> = batches[&1]
+    assert_eq!(batches.rows(0).len(), 1);
+    let values: Vec<_> = batches
+        .rows(1)
         .iter()
         .map(|c| match c {
             Call::Write(v, ..) => v[0],
@@ -492,7 +548,7 @@ fn expired_receipts_merge_queued_writes_without_waiting_or_draining_unbounded_re
             .unwrap();
     }
     let readers = b.collect_ready(None, &mut rx, now, |_, _| 0);
-    assert_eq!(readers[&1].len(), 29);
+    assert_eq!(readers.rows(1).len(), 29);
     assert_eq!(rx.len(), 1);
     assert_eq!(b.deadline, deadline);
     assert_eq!(b.expired_background(now), 0);
@@ -500,17 +556,19 @@ fn expired_receipts_merge_queued_writes_without_waiting_or_draining_unbounded_re
     let batch = b.take();
     assert_eq!(batch.len(), 1);
     assert!(matches!(
-        batch[&0][..],
+        batch.rows(0)[..],
         [Call::Delivery(..), Call::Write(..)]
     ));
     assert_eq!(b.deadline, start + Duration::from_millis(80));
     assert!(!b.due(now));
     assert_eq!(b.expired_background(b.deadline), 2);
     assert_eq!(
-        b.collect_ready(None, &mut rx, b.deadline, |_, _| 0)[&1].len(),
+        b.collect_ready(None, &mut rx, b.deadline, |_, _| 0)
+            .rows(1)
+            .len(),
         1
     );
-    assert_eq!(b.take()[&1].len(), 1);
+    assert_eq!(b.take().rows(1).len(), 1);
 }
 
 #[test]
@@ -546,12 +604,12 @@ fn receipt_deadlines_are_bounded_and_do_not_delay_foreground() {
     let first = b.take();
     assert_eq!(first.len(), 1);
     assert!(matches!(
-        &first[&1][..],
+        &first.rows(1)[..],
         [Call::Delivery(..), Call::Write(..)]
     ));
     assert!(!b.due(at(59)));
     assert!(b.due(at(60)));
-    assert_eq!(b.take()[&0].len(), 2);
+    assert_eq!(b.take().rows(0).len(), 2);
     assert!(b.writes.is_empty());
     drop(first);
     for i in 0..32 {
@@ -592,12 +650,12 @@ fn adaptive_receipt_wait_is_local_capped_and_expires() {
     assert_eq!(b.deadline, at(390));
     b.push(1, receipt(1), at(155), 0);
     assert_eq!(b.deadline, at(215));
-    assert_eq!(b.take()[&1].len(), 1);
+    assert_eq!(b.take().rows(1).len(), 1);
     b.push(0, receipt(0), at(220), 0);
     assert_eq!(b.deadline, at(390));
     b.push(0, write(), at(230), 0);
     assert_eq!(b.deadline, at(230));
-    assert_eq!(b.take()[&0].len(), 3);
+    assert_eq!(b.take().rows(0).len(), 3);
     b.push(0, receipt(0), at(250), 0);
     assert_eq!(b.deadline, at(430));
     b.take();
@@ -647,7 +705,7 @@ fn paired_receipt_skips_only_the_uncontended_warm_group_wait() {
     let round = b.take();
     assert_eq!(round.len(), 1);
     assert!(matches!(
-        &round[&0][..],
+        &round.rows(0)[..],
         [Call::Delivery(..), Call::Write(..), Call::Write(..)]
     ));
     assert_eq!(b.deadline, at(70));
@@ -656,9 +714,27 @@ fn paired_receipt_skips_only_the_uncontended_warm_group_wait() {
     assert_eq!(b.deadline, at(66));
     assert_eq!(b.paired_dispatch, None);
     b.take();
-    assert_eq!(b.take()[&1].len(), 1);
+    assert_eq!(b.take().rows(1).len(), 1);
     b.push(0, receipt(0), at(560), 90000);
     b.push(0, write(0), at(570), 90000);
     assert_eq!(b.deadline, at(575));
     assert_eq!(b.paired_dispatch, None);
+}
+
+#[test]
+fn group_batches_preserve_group_order_and_fifo_for_every_mask() {
+    for mask in 0..=u16::MAX {
+        let mut batches = GroupBatches::new();
+        for g in (0..16).rev().filter(|g| mask & (1 << g) != 0) {
+            batches.push(g, g);
+            batches.push(g, g + 16);
+        }
+        assert_eq!(batches.len(), mask.count_ones() as usize);
+        for g in (0..16).filter(|g| mask & (1 << g) != 0) {
+            let (id, rows) = batches.next().unwrap();
+            assert_eq!(id, g);
+            assert_eq!(rows, [g, g + 16]);
+        }
+        assert!(batches.is_empty() && batches.next().is_none());
+    }
 }
