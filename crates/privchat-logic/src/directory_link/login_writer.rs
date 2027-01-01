@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    GroupQr(&'a [u8]),
     GroupWrite(&'a [u8]),
     Presence(crate::presence::link::Request, bool),
     WriterReady(bool),
@@ -143,6 +144,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::GroupQr(data) => crate::channel::qr::write_reply(&mut tx, data).await?,
         Command::GroupWrite(data) => crate::channel::policy::write_in(&mut tx, data).await?,
         Command::Presence(request, _) => request.write(&mut tx).await?,
         // No business mutation. Both marker checks and the final lease

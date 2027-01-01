@@ -152,6 +152,12 @@ impl Membership {
         let mut ts = Utc::now().timestamp_millis();
         Self::check_admission(tx, channel, prior_role, &change).await?;
         match &change {
+            Change::RotateQr { previous, .. } => {
+                ensure!(matches!(prior_role, Some(0 | 1)) && (prior_role == Some(0)) == (owner == user), "invalid QR moderator");
+                let current: bool = sqlx::query_scalar("SELECT status=0 AND qr_key=$2 FROM privchat_groups WHERE group_id=$1")
+                    .bind(channel).bind(previous).fetch_one(&mut **tx).await?;
+                ensure!(current, "inactive group or stale QR");
+            }
             Change::ExpireMute { expected } => {
                 let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL AND mute_until=$3)")
                     .bind(channel).bind(user).bind(expected).fetch_one(&mut **tx).await?;
@@ -175,10 +181,11 @@ impl Membership {
             _ => (),
         }
         if prior_role.is_none()
-            && matches!(
+            && (matches!(
                 change,
                 Change::QrJoin { .. } | Change::Join { .. } | Change::Approve { .. }
-            )
+            ) || matches!(&change, Change::Application(application::Application::Create(r))
+                if matches!(&r.method, application::JoinMethod::QRCode { .. })))
         {
             let room:bool=sqlx::query_scalar("SELECT status=0 AND (max_members IS NULL OR (SELECT count(*) FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL)<max_members) FROM privchat_groups WHERE group_id=$1").bind(channel).fetch_one(&mut **tx).await?;
             ensure!(room, "inactive or full group");

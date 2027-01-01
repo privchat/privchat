@@ -749,6 +749,21 @@ GRANT SELECT, INSERT (user_id, operation_id), UPDATE (operation_id)
       ON privchat_refresh_heads TO regional_planner;
 ```
 
+#### Group QR permissions
+
+Logic handles group QR lookups (101) and standalone rotation and admission
+(102). Add these grants to the existing standalone roles before startup.
+Regional writes continue through Raft membership commands.
+
+```sql
+GRANT SELECT (qr_key) ON privchat_groups TO channel_writer;
+GRANT UPDATE (qr_key) ON privchat_groups TO message_writer;
+GRANT SELECT, INSERT (request_id, group_id, user_id, method_type, method_ref,
+                      status, message, created_at, updated_at, expires_at),
+      UPDATE (status, updated_at)
+      ON privchat_group_join_requests TO message_writer;
+```
+
 #### File upload/download
 
 Logic owns attachment placement, claim replay and metadata transactions.

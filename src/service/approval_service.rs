@@ -90,7 +90,7 @@ impl ApprovalService {
     ) -> Result<JoinRequest> {
         // #72A.1 幂等去重：同群同人已有 pending 申请 → 直接返回它，不重复建。
         // 快路径查内存缓存；并发竞态由 DB 偏唯一约束 uq_pgjr_active_pending 兜底（第二条 insert 报错）。
-        {
+        if !crate::regional::enabled() {
             let guard = self.join_requests.read().await;
             if let Some(existing) = guard.values().find(|r| {
                 r.group_id == group_id
@@ -135,26 +135,7 @@ impl ApprovalService {
         }
         self.repo.insert(&request).await?;
 
-        // 存储请求（缓存）
-        self.join_requests
-            .write()
-            .await
-            .insert(request_id.clone(), request.clone());
-
-        // 更新索引
-        self.group_requests_index
-            .write()
-            .await
-            .entry(group_id.clone())
-            .or_default()
-            .push(request_id.clone());
-
-        self.user_requests_index
-            .write()
-            .await
-            .entry(user_id.clone())
-            .or_default()
-            .push(request_id.clone());
+        self.cache_committed_request(&request).await;
 
         info!(
             "✅ 创建加群请求: request_id={}, group_id={}, user_id={}",
@@ -162,6 +143,18 @@ impl ApprovalService {
         );
 
         Ok(request)
+    }
+
+    /// Publish only committed applications. A delayed retry cannot replace an
+    /// approved/rejected entry or duplicate either index.
+    pub(crate) async fn cache_committed_request(&self, row: &JoinRequest) {
+        let mut rows = self.join_requests.write().await;
+        if rows.contains_key(&row.request_id) { return; }
+        let mut groups = self.group_requests_index.write().await;
+        let mut users = self.user_requests_index.write().await;
+        groups.entry(row.group_id).or_default().push(row.request_id.clone());
+        users.entry(row.user_id).or_default().push(row.request_id.clone());
+        rows.insert(row.request_id.clone(), row.clone());
     }
 
     /// #72A.1：从 DB 回灌单条申请到内存缓存。approve 的 DB 状态变更在 channel_service 的原子事务内

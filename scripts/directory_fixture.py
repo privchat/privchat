@@ -890,7 +890,7 @@ GRANT SELECT(id,call_id,user_id,device_id,kind,expires_at,status,attempts,next_a
 GRANT USAGE ON SEQUENCE privchat_call_push_outbox_id_seq TO channel_writer;
 GRANT SELECT(user_id,device_id,vendor,apns_armed,push_token) ON privchat_user_devices TO channel_writer;
 GRANT UPDATE(updated_at) ON privchat_channels TO channel_writer;
-GRANT SELECT(allow_member_post,forbid_forward),UPDATE(allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,allow_member_post,forbid_forward,description,settings,max_members,updated_at) ON privchat_groups TO channel_writer;
+GRANT SELECT(qr_key,allow_member_post,forbid_forward),UPDATE(allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,allow_member_post,forbid_forward,description,settings,max_members,updated_at) ON privchat_groups TO channel_writer;
 GRANT USAGE ON SEQUENCE privchat_group_sync_version_seq TO channel_writer;
 GRANT SELECT(permissions),UPDATE(updated_at) ON privchat_group_members TO channel_writer;
 GRANT SELECT(call_id,state,document),UPDATE(updated_at) ON privchat_calls TO channel_writer;
@@ -1137,7 +1137,9 @@ GRANT UPDATE(ready) ON privchat_service_slots TO message_writer;
 GRANT SELECT(user_id,device_id,session_version,session_state),UPDATE(updated_at) ON privchat_devices TO message_writer;
 GRANT SELECT(user_id,user_type,status,display_name,username),UPDATE(updated_at) ON privchat_users TO message_writer;
 GRANT UPDATE(membership_version) ON privchat_channels TO message_writer;
-GRANT SELECT,UPDATE(member_count,updated_at,sync_version) ON privchat_groups TO message_writer;
+GRANT SELECT,UPDATE(member_count,updated_at,sync_version,qr_key) ON privchat_groups TO message_writer;
+GRANT SELECT,INSERT(request_id,group_id,user_id,method_type,method_ref,status,message,created_at,updated_at,expires_at),
+      UPDATE(status,updated_at) ON privchat_group_join_requests TO message_writer;
 GRANT INSERT(group_id,user_id,role,joined_at,nickname,left_at,updated_at),
       UPDATE(role,joined_at,left_at,updated_at) ON privchat_group_members TO message_writer;
 GRANT INSERT(channel_id,user_id,role,joined_at),UPDATE(role,joined_at,left_at)

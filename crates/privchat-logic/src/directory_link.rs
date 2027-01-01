@@ -256,6 +256,10 @@ impl ModerationService {
                   FROM unnest(ARRAY['notify_batch','notify_owner','notify_due','notify_attempts','notify_sent']) AS col)
              AND has_table_privilege('privchat_message_dispatch_recipient','INSERT')
              AND has_table_privilege('privchat_channel_pts','UPDATE')
+             AND has_column_privilege('privchat_groups','qr_key','UPDATE')
+             AND has_column_privilege('privchat_group_join_requests','request_id','INSERT')
+             AND has_column_privilege('privchat_group_join_requests','status','UPDATE')
+             AND has_table_privilege('privchat_group_join_requests','SELECT')
              AND has_column_privilege('privchat_groups','member_count','UPDATE')
              AND has_column_privilege('privchat_group_members','joined_at','INSERT')
              AND has_column_privilege('privchat_group_members','left_at','UPDATE')
@@ -392,6 +396,7 @@ impl ModerationService {
         let pool = primary::connect(url, primary::Access::Write, 8).await?;
         ensure!(!sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
             .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
+        sqlx::query("SELECT qr_key FROM privchat_groups LIMIT 0").execute(&pool).await?;
         crate::identity::refresh::store::check_permissions(&pool, false).await?;
         Self::check_profile_reads(&pool).await?;
         for sql in [
@@ -903,6 +908,14 @@ impl ModerationService {
                     .or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::index::serve(pool, user, after).await?
+            }
+            Query::GroupQr(data, false) => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref()).context("group QR reads disabled")?;
+                crate::channel::qr::read_reply(pool, data).await?
+            }
+            Query::GroupQr(data, true) => {
+                let pool = self.commits.as_ref().context("group QR writes disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::GroupQr(data)).await?
             }
             Query::GroupWrite(data) => {
                 let pool = self.channels.as_ref().ok_or_else(|| anyhow::anyhow!("group writes disabled"))?;

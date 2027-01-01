@@ -30,27 +30,12 @@ pub async fn handle(
     let operator_id = crate::rpc::get_current_user_id(&ctx)?;
     let group_id = request.group_id;
 
-    // 1. 拉群信息（顺便鉴权：必须是群成员）
-    let channel = services
-        .channel_service
-        .get_channel(&group_id)
-        .await
-        .map_err(|e| RpcError::not_found(format!("群组不存在: {}", e)))?;
+    let super::Reply::Key(qr_key) =
+        super::query(&services, super::Request::Get(group_id, operator_id)).await?
+    else {
+        return Err(RpcError::internal("群二维码响应错误"));
+    };
 
-    if !channel.members.contains_key(&operator_id) {
-        return Err(RpcError::forbidden("您不是群组成员".to_string()));
-    }
-
-    // 2. 读 qr_key
-    let qr_key: String =
-        sqlx::query_scalar::<_, String>("SELECT qr_key FROM privchat_groups WHERE group_id = $1")
-            .bind(group_id as i64)
-            .fetch_optional(services.channel_service.pool())
-            .await
-            .map_err(|e| RpcError::internal(format!("读取群 qr_key 失败: {}", e)))?
-            .ok_or_else(|| RpcError::not_found("群组不存在".to_string()))?;
-
-    // 3. 用配置的 qr_base_url 拼 URL（normalize 已在启动期跑过）
     let qr_code = build_qr_url(
         &services.config.qr_base_url,
         QrEntity::Group,

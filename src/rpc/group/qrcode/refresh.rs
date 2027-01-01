@@ -14,8 +14,7 @@
 
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::qr::{
-    build_qr_url, generate_qr_key, is_qr_key_unique_violation, QrAction, QrEntity,
-    QR_KEY_MAX_GENERATION_RETRIES,
+    build_qr_url, generate_qr_key, QrAction, QrEntity, QR_KEY_MAX_GENERATION_RETRIES,
 };
 use crate::rpc::RpcServiceContext;
 use privchat_protocol::rpc::group::qrcode::{
@@ -36,96 +35,42 @@ pub async fn handle(
     let operator_id = crate::rpc::get_current_user_id(&ctx)?;
     let group_id = request.group_id;
 
-    // 1. 鉴权：Owner / Admin only
-    let channel = services
-        .channel_service
-        .get_channel(&group_id)
-        .await
-        .map_err(|e| RpcError::not_found(format!("群组不存在: {}", e)))?;
-
-    let operator_member = channel
-        .members
-        .get(&operator_id)
-        .ok_or_else(|| RpcError::forbidden("您不是群组成员".to_string()))?;
-
-    if !matches!(
-        operator_member.role,
-        crate::model::channel::MemberRole::Owner | crate::model::channel::MemberRole::Admin,
-    ) {
-        return Err(RpcError::forbidden(
-            "只有群主或管理员可以旋转群二维码".to_string(),
-        ));
-    }
-
-    // 2. 取旧 qr_key（仅用于响应回显，让客户端知道哪一张失效了）
-    let old_qr_key: String =
-        sqlx::query_scalar::<_, String>("SELECT qr_key FROM privchat_groups WHERE group_id = $1")
-            .bind(group_id as i64)
-            .fetch_optional(services.channel_service.pool())
-            .await
-            .map_err(|e| RpcError::internal(format!("读取旧 qr_key 失败: {}", e)))?
-            .ok_or_else(|| RpcError::not_found("群组不存在".to_string()))?;
-
-    // 3. UPDATE 新 qr_key，带 UNIQUE 冲突重试
-    let mut last_err: Option<sqlx::Error> = None;
-    let mut new_qr_key: Option<String> = None;
+    let regional = crate::regional::enabled();
+    let mut rotation = None;
     for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
-        let candidate = generate_qr_key();
-        if crate::regional::enabled() {
-            let used: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups WHERE qr_key=$1)")
-                    .bind(&candidate)
-                    .fetch_one(services.channel_service.pool())
-                    .await
-                    .map_err(|_| RpcError::internal("二维码查重失败"))?;
-            if used {
-                continue;
-            }
-            services
+        let next = generate_qr_key();
+        let request = if regional {
+            super::Request::Candidate(group_id, operator_id, next.clone())
+        } else {
+            super::Request::Rotate(group_id, operator_id, next.clone())
+        };
+        let previous = match super::query(&services, request).await? {
+            super::Reply::Conflict => continue,
+            super::Reply::Key(key) => key,
+            _ => return Err(RpcError::internal("群二维码响应错误")),
+        };
+        if regional {
+            let committed = services
                 .channel_service
                 .regional_membership(
                     group_id,
                     operator_id,
                     crate::regional::membership::Change::RotateQr {
-                        previous: old_qr_key.clone(),
-                        next: candidate.clone(),
+                        previous: previous.clone(),
+                        next: next.clone(),
                     },
                 )
                 .await
                 .map_err(|_| RpcError::internal("群二维码更新未确认，请重新读取"))?;
-            new_qr_key = Some(candidate);
-            break;
-        }
-        let attempt = sqlx::query(
-            "UPDATE privchat_groups SET qr_key = $1, updated_at = $2 WHERE group_id = $3",
-        )
-        .bind(&candidate)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .bind(group_id as i64)
-        .execute(services.channel_service.pool())
-        .await;
-
-        match attempt {
-            Ok(_) => {
-                new_qr_key = Some(candidate);
-                break;
-            }
-            Err(e) if is_qr_key_unique_violation(&e) => {
-                last_err = Some(e);
-                continue;
-            }
-            Err(e) => {
-                return Err(RpcError::internal(format!("UPDATE qr_key failed: {}", e)));
+            if !committed {
+                return Err(RpcError::internal("群二维码更新未确认，请重新读取"));
             }
         }
+        rotation = Some((previous, next));
+        break;
     }
-
-    let new_qr_key = new_qr_key.ok_or_else(|| {
-        RpcError::internal(format!(
-            "qr_key UNIQUE 冲突重试 {} 次仍失败: {:?}",
-            QR_KEY_MAX_GENERATION_RETRIES, last_err
-        ))
-    })?;
+    let (old_qr_key, new_qr_key) =
+        rotation.ok_or_else(|| RpcError::internal("群二维码生成失败"))?;
 
     tracing::debug!(group_id, "群二维码已旋转");
 

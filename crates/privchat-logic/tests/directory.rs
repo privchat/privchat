@@ -490,6 +490,11 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         };
         use privchat_logic::notices::{remote_standalone, Request};
         assert!(remote_standalone(&remote, Request::Claim).await.is_err());
+        let inactive = privchat_logic::channel::entities::Reads {
+            pool: &pool,
+            remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
+        };
+        assert!(inactive.group_qr(privchat_logic::channel::qr::Request::Rotate(1, 1, "A".repeat(16))).await.is_err());
         use privchat_logic::identity::refresh::store::{self, Command as RefreshCommand, Selector};
         let revoke = RefreshCommand::Revoke {
             target: Selector::Id("before-writer".into()), reason: "test".into(), at: 100,
@@ -498,6 +503,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let guard = privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
         privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", lease.boot_id()).await?;
         Box::pin(check_standalone_receipts(&pool, &remote)).await?;
+        Box::pin(check_group_qr(&pool, &pool, Some(&remote))).await?;
         msg.shutdown().await;
         gate.shutdown().await;
         return Ok(());
@@ -3310,5 +3316,180 @@ async fn check_refresh_commands(
     let row = store::remote(remote, &lookup, false).await?.row.unwrap();
     assert_eq!(row.last_used_at, Some(200));
     assert_eq!(row.revoked_at, Some(300));
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[tokio::test]
+#[ignore = "requires an isolated migrated database and PRIVCHAT_TEST_QR_WRITER_URL"]
+async fn restricted_group_qr() -> Result<()> {
+    let admin = PgPool::connect(&std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?).await?;
+    let writer = PgPool::connect(&std::env::var("PRIVCHAT_TEST_QR_WRITER_URL")?).await?;
+    check_group_qr(&admin, &writer, None).await
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_group_qr(
+    pool: &PgPool,
+    operations: &PgPool,
+    remote: Option<&privchat_internal::directory_link::moderation::Remote<'_>>,
+) -> Result<()> {
+    use privchat_logic::channel::{
+        entities::Reads,
+        qr::{Reply as R, Request as Q},
+    };
+    let reads = Reads {
+        pool: operations,
+        remote: remote.map(
+            |remote| privchat_internal::directory_link::moderation::Remote {
+                view: remote.view,
+                trace: remote.trace,
+            },
+        ),
+    };
+    let group = 100 + (Uuid::new_v4().as_u128() % 1_000_000_000_000) as u64;
+    let owner = group + 1;
+    let member = group + 2;
+    let applicant = group + 3;
+    let other = group + 4;
+    let key = || Uuid::new_v4().simple().to_string()[..16].to_owned();
+    let old = key();
+    for id in [owner, member, applicant, other] {
+        sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES ($1,$2,$3)")
+            .bind(id as i64)
+            .bind(format!("qr{id}"))
+            .bind(key())
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key,join_policy) VALUES ($1,'qr',$2,$3,2)")
+        .bind(group as i64).bind(owner as i64).bind(&old).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    for (user, role) in [(owner, 0i16), (member, 2i16)] {
+        sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role) VALUES ($1,$2,$3)")
+            .bind(group as i64)
+            .bind(user as i64)
+            .bind(role)
+            .execute(pool)
+            .await?;
+    }
+    assert!(matches!(reads.group_qr(Q::Get(group, member)).await?, R::Key(k) if k==old));
+    assert!(matches!(
+        reads.group_qr(Q::Get(group, applicant)).await?,
+        R::Forbidden
+    ));
+    assert!(matches!(
+        reads.group_qr(Q::Rotate(group, member, key())).await?,
+        R::Forbidden
+    ));
+    assert!(matches!(
+        reads.group_qr(Q::Rotate(group, owner, old.clone())).await?,
+        R::Conflict
+    ));
+    let collision = key();
+    sqlx::query(
+        "INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES ($1,'collision',$2,$3)",
+    )
+    .bind(group as i64 + 9)
+    .bind(owner as i64)
+    .bind(&collision)
+    .execute(pool)
+    .await?;
+    assert!(matches!(
+        reads.group_qr(Q::Rotate(group, owner, collision)).await?,
+        R::Conflict
+    ));
+    assert!(matches!(reads.group_qr(Q::Candidate(group,owner,key())).await?,R::Key(k) if k==old));
+    let (a, b) = (key(), key());
+    let (x, y) = tokio::join!(
+        reads.group_qr(Q::Rotate(group, owner, a.clone())),
+        reads.group_qr(Q::Rotate(group, owner, b.clone()))
+    );
+    let (R::Key(x), R::Key(y)) = (x?, y?) else {
+        anyhow::bail!("missing QR rotation")
+    };
+    let current = if x == old {
+        assert_eq!(y, a);
+        b
+    } else {
+        assert_eq!(y, old);
+        assert_eq!(x, b);
+        a
+    };
+    assert!(matches!(
+        reads.group_qr(Q::Resolve(old.clone())).await?,
+        R::Missing
+    ));
+    let join = |user, key: String, approval| Q::Join {
+        group,
+        user,
+        key,
+        approval,
+        message: None,
+    };
+    assert!(matches!(
+        reads.group_qr(join(applicant, old, false)).await?,
+        R::Missing
+    ));
+    assert!(matches!(
+        reads
+            .group_qr(join(applicant, current.clone(), true))
+            .await?,
+        R::Forbidden
+    ));
+    assert!(matches!(
+        reads
+            .group_qr(join(applicant, current.clone(), false))
+            .await?,
+        R::Joined
+    ));
+    assert!(matches!(
+        reads
+            .group_qr(join(applicant, current.clone(), false))
+            .await?,
+        R::AlreadyMember
+    ));
+    sqlx::query("UPDATE privchat_groups SET join_policy=1 WHERE group_id=$1")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    assert!(matches!(
+        reads.group_qr(join(other, current.clone(), false)).await?,
+        R::Forbidden
+    ));
+    sqlx::query("UPDATE privchat_groups SET max_members=3 WHERE group_id=$1")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    assert!(matches!(
+        reads.group_qr(join(other, current.clone(), true)).await?,
+        R::Full
+    ));
+    sqlx::query("UPDATE privchat_groups SET max_members=500 WHERE group_id=$1")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    let R::Pending(first) = reads.group_qr(join(other, current.clone(), true)).await? else {
+        anyhow::bail!("missing request")
+    };
+    assert!(
+        matches!(reads.group_qr(join(other,current.clone(),true)).await?,R::Pending(r) if r.request_id==first.request_id)
+    );
+    sqlx::query("UPDATE privchat_group_join_requests SET expires_at=now()-interval '1 second' WHERE request_id=$1")
+        .bind(&first.request_id).execute(pool).await?;
+    assert!(
+        matches!(reads.group_qr(join(other,current.clone(),true)).await?,R::Pending(r) if r.request_id!=first.request_id)
+    );
+    sqlx::query("UPDATE privchat_groups SET status=1 WHERE group_id=$1")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    assert!(matches!(
+        reads.group_qr(join(other, current, true)).await?,
+        R::Missing
+    ));
     Ok(())
 }

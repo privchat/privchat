@@ -8,7 +8,7 @@ use sqlx::PgPool;
 
 /// DB 行（原始列），再转成领域模型 `JoinRequest`。
 #[derive(sqlx::FromRow)]
-struct JoinRequestRow {
+pub(crate) struct JoinRequestRow {
     request_id: String,
     group_id: i64,
     user_id: i64,

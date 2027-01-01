@@ -53,6 +53,7 @@ pub enum Query<'a> {
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
+    GroupQr(&'a [u8], bool),
     GroupWrite(&'a [u8]),
     GroupRead([i64; 3]),
     CreateGroup(&'a [u8]),
@@ -382,6 +383,11 @@ impl<'a> Query<'a> {
                 b.put_i64(user);
                 b.put_i64(after);
             }
+            Self::GroupQr(data, write) => {
+                ensure!((1..=16384).contains(&data.len()), "invalid group QR frame");
+                b.put_u8(if write { 102 } else { 101 });
+                b.put_slice(data);
+            }
             Self::GroupWrite(data) => {
                 ensure!((1..=65536).contains(&data.len()), "invalid settings patch");
                 b.put_u8(80);
@@ -648,6 +654,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 49 | 50) {
             ensure!((1..=4096).contains(&r.0.len()), "invalid call binding");
             return Ok((token, Self::CallBinding(r.0, kind == 49)));
+        }
+        if matches!(kind, 101 | 102) {
+            ensure!((1..=16384).contains(&r.0.len()), "invalid group QR frame");
+            return Ok((token, Self::GroupQr(r.0, kind == 102)));
         }
         if (98..=100).contains(&kind) {
             ensure!((1..=16384).contains(&r.0.len()), "invalid refresh request");
@@ -1377,6 +1387,11 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::ChannelIndex(user, after), self.trace)
             .await
+    }
+    pub async fn group_qr(&self, data: &[u8], write: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::GroupQr(data, write), self.trace).await?;
+        ensure!((1..=16384).contains(&reply.len()), "invalid group QR response");
+        Ok(reply)
     }
     pub async fn group_write(&self, data: &[u8]) -> Result<Bytes> {
         self.view.moderation_call(Query::GroupWrite(data), self.trace).await
