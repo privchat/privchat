@@ -5638,3 +5638,38 @@ The successful sample does not resolve the lock timeout.
 The split CLI test, 126 Msg library, 113 Msg binary and 627 root tests
 passed with 32 ignored. Both two-group crash scenarios recovered a single
 committed ID after lost ACK with equal voter prefixes [31, 15] and [54, 17].
+
+## Standalone message lock waits
+
+The standalone Logic command previously inherited the 200 ms writer
+fence timeout throughout dispatch. After the initial guard, only
+MessageCommit can use up to 1 s per lock. Logic restores the short
+limit before the final grant and writer checks. A smaller PostgreSQL
+session setting wins. The extra SET operations are transaction local.
+This changes neither retry semantics nor the four-second RPC deadline.
+
+The directory-link Logic suite passed 43 tests with nine ignored by
+default. Two of those ran separately against a disposable PostgreSQL:
+writer fencing and message lock phases. The latter checked session
+limits 0, 125, 350 and 5,000 ms and cleanup on both commit and rollback.
+The 99 Python tests and dependency checks passed.
+
+With the rebuilt Logic and the previous development Gate, Msg and File,
+two consecutive four-group runs each completed ten 100-message batches
+per group, 4,000 sender reads and registry claims, 32,000 receiver rows,
+48 badge checks and drain. Throughput was 76.26 then 93.94 verified
+messages/s. Group P99 ranged from 624.212 to 669.960 ms then 423.279
+to 457.056 ms. These shared-host results do not prove the storage stall
+is gone, establish production throughput or satisfy the 24-hour gate.
+
+Separately, release preflight a1e9f1c stopped during routed failover.
+After PostgreSQL promotion the new coordinator had group 0 applied to
+39 and persisted to 37 when its listener timed out. Its probe connection
+failed. An isolated replay on the same release binaries finished with
+one committed message and identical prefixes [54, 17]. The original
+preflight remains failed.
+
+The standalone fixture also required the message_writer role and the
+one-second default at dispatch insertion for the delegated send. Outbox
+and unread permission failures rolled back. The subsequent retry
+preserved the receipt and one badge increment.

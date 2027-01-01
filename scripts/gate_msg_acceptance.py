@@ -918,6 +918,18 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
             finally:
                 sql("GRANT UPDATE(unread_count) ON privchat_user_channels TO message_writer")
             print("PASS Logic badge failure rolled back message, dedup and PTS", flush=True)
+            # Verify the actual remote write, including the dispatch CTE,
+            # uses the message budget, not the directory fence timeout.
+            sql(f"""CREATE FUNCTION verify_dispatch_budget() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF current_user <> 'message_writer'
+                           OR current_setting('lock_timeout')::interval <> interval '1 second' THEN
+                            RAISE EXCEPTION 'wrong dispatch writer or lock budget';
+                        END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER verify_dispatch_budget BEFORE INSERT ON privchat_message_dispatch_outbox
+                    FOR EACH ROW WHEN (NEW.channel_id={channel}) EXECUTE FUNCTION verify_dispatch_budget()""")
             first = delegated("", payload=payload)
             retry = delegated("", payload=payload)
             assert first["message_id"] == retry["message_id"] and sql(count) == "1"

@@ -51,6 +51,40 @@ pub(super) enum Command<'a> {
     OpenDirect(i64, i64, Option<&'a str>, Option<&'a str>),
 }
 
+#[derive(Clone, Copy)]
+struct MessageLocks {
+    fence: i32,
+    body: i32,
+}
+
+impl MessageLocks {
+    async fn begin(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Self> {
+        // Read the session limit before installing the short fence. PostgreSQL
+        // reports lock_timeout in milliseconds, including zero for unlimited.
+        let (body, fence, _): (i32, i32, String) = sqlx::query_as(
+            "WITH limits AS MATERIALIZED (
+                 SELECT LEAST(NULLIF((EXTRACT(EPOCH FROM current_setting('lock_timeout')::interval)
+                        * 1000)::bigint,0),1000)::int AS body
+             )
+             SELECT body, LEAST(body,200), set_config('lock_timeout',LEAST(body,200)::text,true)
+             FROM limits",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(Self { body, fence })
+    }
+
+    async fn switch(self, tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, body: bool) -> Result<()> {
+        if self.body != self.fence {
+            sqlx::query("SELECT set_config('lock_timeout',$1::int::text,true)")
+                .bind(if body { self.body } else { self.fence })
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) async fn commit_command(
     pool: &PgPool,
     d: &Directory,
@@ -62,9 +96,14 @@ pub(super) async fn commit_command(
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
-    sqlx::query("SET LOCAL lock_timeout = '200ms'")
-        .execute(&mut *tx)
-        .await?;
+    let message_locks = if matches!(&command, Command::MessageCommit(_)) {
+        Some(MessageLocks::begin(&mut tx).await?)
+    } else {
+        sqlx::query("SET LOCAL lock_timeout = '200ms'")
+            .execute(&mut *tx)
+            .await?;
+        None
+    };
     // A replacement guard waits for this transaction before starting any
     // business services, including the first regional bootstrap.
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
@@ -111,11 +150,14 @@ pub(super) async fn commit_command(
             reply
         }
         Command::MessageCommit(data) => {
+            let limits = message_locks.ok_or_else(|| anyhow::anyhow!("missing lock limits"))?;
+            limits.switch(&mut tx, true).await?;
             let (success, reply) = crate::message_commit::wire::serve(&mut tx, data).await?;
             if !success {
                 tx.rollback().await?;
                 return Ok(reply);
             }
+            limits.switch(&mut tx, false).await?;
             reply
         }
         Command::CallEffect(data, mode, config) => {
@@ -210,6 +252,36 @@ mod tests {
     use super::*;
     use crate::identity::login::{planning::Request, CreateLoginLogRequest};
     use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL for a disposable database"]
+    async fn message_lock_phases() -> Result<()> {
+        use sqlx::Connection;
+        let url = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        for (session, fence, body) in [(0, 200, 1000), (125, 125, 125), (350, 200, 350), (5000, 200, 1000)] {
+            sqlx::query("SELECT set_config('lock_timeout',$1::int::text,false)")
+                .bind(session)
+                .execute(&mut conn)
+                .await?;
+            let mut tx = conn.begin().await?;
+            let limits = MessageLocks::begin(&mut tx).await?;
+            let query = "SELECT setting::int FROM pg_settings WHERE name='lock_timeout'";
+            for (phase, expected) in [(None, fence), (Some(true), body), (Some(false), fence)] {
+                if let Some(body) = phase {
+                    limits.switch(&mut tx, body).await?;
+                }
+                assert_eq!(sqlx::query_scalar::<_, i32>(query).fetch_one(&mut *tx).await?, expected);
+            }
+            if session == 0 {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            assert_eq!(sqlx::query_scalar::<_, i32>(query).fetch_one(&mut conn).await?, session);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires PRIVCHAT_TEST_DIRECTORY_URL pointing at an empty disposable database"]
