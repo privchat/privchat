@@ -209,6 +209,16 @@ class CapacityOutcomes(unittest.TestCase):
         fixture.report_barriers.assert_not_called()
         fixture.report_burst_journals.assert_not_called()
 
+    def test_new_leader_cannot_mask_notice_worker_stack_overflow(self):
+        from gate_msg_acceptance import check_notice_workers
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"raft-1.log").write_bytes(b"coordinator startup routes_ready")
+            check_notice_workers(root)
+            (root/"raft-2.log").write_bytes(b"x" * 8192 + b"secret\nfatal runtime error: stack overflow, aborting\n")
+            with self.assertRaisesRegex(RuntimeError, r"^raft-2\.log: stack overflow during login notice recovery$"):
+                check_notice_workers(root)
+
     def test_crash_diagnostics_exclude_raw_driver_and_marker_contents(self):
         from gate_msg_acceptance import crash_progress
         with tempfile.TemporaryDirectory() as directory:

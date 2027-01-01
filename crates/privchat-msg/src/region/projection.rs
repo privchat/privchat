@@ -1,8 +1,10 @@
 //! Compatibility assembly. Logic owns transactions, Msg verifies every prefix.
 use super::*;
-use super::disk::BusinessImage;
+struct LocalDecoder;
 use privchat::regional::{Image, ProjectionStore};
-use privchat_internal::ports::{SequenceRepair, RouteWrite};
+use privchat_internal::ports::RouteWrite;
+#[cfg(test)]
+use privchat_internal::ports::SequenceRepair;
 use privchat_msg::projector::Decode;
 #[cfg(test)]
 use privchat_msg::projector::{run_projector, verify_initial_prefix, log_term};
@@ -14,9 +16,9 @@ use privchat_internal::ports::FenceLost;
 #[cfg(test)]
 use privchat_msg::projector::project;
 #[cfg(test)]
-type Reader = privchat_msg::projector::Reader<BusinessImage>;
+type Reader = privchat_msg::projector::Reader<LocalDecoder>;
 
-impl Decode for BusinessImage {
+impl Decode for LocalDecoder {
     type Journal = storage::Reader;
     type Image = Image;
     fn noop() -> Image { Image::Rejected }
@@ -30,6 +32,7 @@ impl Decode for BusinessImage {
 #[cfg(test)]
 type RemoteDecoder = privchat_msg::image::RemoteDecoder<storage::Reader>;
 
+#[cfg(test)]
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
 }
@@ -49,7 +52,7 @@ async fn run_local(worker: Bound, db: ProjectionStore) {
     if worker.config().group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
         let marker = worker.config().dir.join("stop-projector");
         tokio::select! {
-            _=worker.run::<BusinessImage>(db)=>{},
+            _=worker.run::<LocalDecoder>(db)=>{},
             _=async {
                 while std::fs::remove_file(&marker).is_err() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -58,7 +61,7 @@ async fn run_local(worker: Bound, db: ProjectionStore) {
         }
         return;
     }
-    worker.run::<BusinessImage>(db).await;
+    worker.run::<LocalDecoder>(db).await;
 }
 
 #[cfg(test)]
@@ -148,7 +151,7 @@ mod tests {
                 channel: 7, reader: 1, previous: 1, pts: 2, head: 3, unread: 1, version: 2, ts: 4,
             }))?,
         ] {
-            let local = BusinessImage::decode(bytes.clone())?;
+            let local = LocalDecoder::decode(bytes.clone())?;
             assert_eq!(privchat_msg::image::placement(&bytes)?.partition, local.partition()?);
             let remote = RemoteDecoder::decode(bytes.clone())?;
             let RouteWrite::Check { partition, epoch } = RemoteDecoder::route(&config, &ctx, &remote)? else {
@@ -589,7 +592,7 @@ mod tests {
             let stats = Arc::new(Stats::default());
             timeout(
                 Duration::from_secs(9),
-                run_projector::<BusinessImage>(
+                run_projector::<LocalDecoder>(
                     store.clone(),
                     c.clone(),
                     7,
@@ -628,7 +631,7 @@ mod tests {
         let (applied, rx) = watch::channel(5);
         let (published, mut cursor) = watch::channel(3);
         let stats = Arc::new(Stats::default());
-        let worker = tokio::spawn(run_projector::<BusinessImage>(
+        let worker = tokio::spawn(run_projector::<LocalDecoder>(
             store.clone(),
             c,
             8,

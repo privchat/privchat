@@ -25,11 +25,15 @@ mod metrics;
 pub struct Leadership {
     pub term: u64,
     pub projects: Vec<Projector>,
-    pub endpoints: Vec<String>,
+    endpoints: Vec<String>,
     pub client: Arc<Client>,
-    pub ingress_keys: PeerKeys,
-    pub plan: PathBuf,
+    ingress_keys: PeerKeys,
+    plan: PathBuf,
+    retire: fn() -> !,
 }
+
+#[path = "voter/service.rs"]
+pub mod service;
 
 pub struct Options<'a> {
     pub tls: ingress::Tls<'a>,
@@ -54,7 +58,30 @@ fn hold_snapshot_slots<T>(queue: &mpsc::Sender<T>) -> Vec<mpsc::OwnedPermit<T>> 
     held
 }
 
-pub async fn run<
+/// Production voters use the same domain inspection on live apply and restart.
+/// Only the kernel test fixture substitutes a synthetic command format.
+pub(crate) struct BusinessImage;
+
+impl Inspect for BusinessImage {
+    fn inspect(bytes: &[u8]) -> Result<super::storage::Effects> {
+        let (effects, _) = kernel::image::common(bytes)?;
+        Ok(super::storage::Effects {
+            position: effects.position,
+            requires_projection: effects.requires_projection,
+        })
+    }
+}
+
+pub async fn run<F: std::future::Future<Output = Result<()>> + Send + 'static>(
+    config: Config,
+    bind: &str,
+    options: Options<'_>,
+    launch: impl FnOnce(Leadership) -> Result<F>,
+) -> Result<()> {
+    run_with::<BusinessImage, _>(config, bind, options, launch).await
+}
+
+pub(crate) async fn run_with<
     C: Inspect + 'static,
     F: std::future::Future<Output = Result<()>> + Send + 'static,
 >(
@@ -203,6 +230,7 @@ pub async fn run<
                 client: client.clone(),
                 ingress_keys: ingress_keys.clone(),
                 plan: c.dir.join("partition.toml"),
+                retire,
             })?);
         }
         // A continuously full proposal queue can bypass select below.

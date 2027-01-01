@@ -212,6 +212,15 @@ def report_sdk_recovery(directory):
         print("sdk_span", name, "duration_us", duration, "total_us", total, flush=True)
 
 
+def check_notice_workers(directory):
+    # An abort ends the process log. A new election must not mask this failure.
+    for voter in sorted(directory.glob("raft-*.log")):
+        with voter.open("rb") as log:
+            log.seek(max(0, log.seek(0, 2) - 4096))
+            if b"fatal runtime error: stack overflow" in log.read(4096):
+                raise RuntimeError(f"{voter.name}: stack overflow during login notice recovery")
+
+
 def crash_progress(directory):
     completed = [name for name in ("sender-ready", "sender-pending", "restart-server",
                  "committed-pts", "server-restarted", "verify-recovered-history", "verified-recovered-history", "cross-gate-retry", "notice-received",
@@ -1402,12 +1411,49 @@ class Acceptance:
             print("remote direct lookup recovered", flush=True)
             print("remote login history recovered", flush=True)
             assert self.sql(f"SELECT count(*) FROM privchat_login_notices WHERE log_id={pending_login}") == "1"
+            claim_offset = planner_log.stat().st_size
             self.sql("UPDATE privchat_login_notices SET due_at=now_millis()")
-            until(lambda: self.sql(f"""SELECT count(*) FROM privchat_login_logs l
-                JOIN privchat_message_dedup d ON d.dedup_key='service-notice:login:'||l.log_id
-                JOIN privchat_messages m ON m.message_id=d.message_id
-                WHERE l.log_id={pending_login} AND l.notification_sent AND l.notification_method='system'
-                AND NOT EXISTS (SELECT 1 FROM privchat_login_notices)""") == "1", 45)
+
+            def login_notices_complete():
+                check_notice_workers(d)
+                return self.sql(f"""SELECT count(*) FROM privchat_login_logs l
+                    JOIN privchat_message_dedup d ON d.dedup_key='service-notice:login:'||l.log_id
+                    JOIN privchat_messages m ON m.message_id=d.message_id
+                    WHERE l.log_id={pending_login} AND l.notification_sent AND l.notification_method='system'
+                    AND NOT EXISTS (SELECT 1 FROM privchat_login_notices)""") == "1"
+
+            try:
+                until(login_notices_complete, 45)
+            except TimeoutError:
+                # Log counts only, never device metadata or message bodies.
+                state = self.sql(f"""SELECT count(*),
+                    count(*) FILTER (WHERE n.due_at<=now_millis()),
+                    count(*) FILTER (WHERE n.log_id={pending_login}),
+                    count(d.message_id),count(m.message_id),
+                    count(*) FILTER (WHERE l.notification_sent)
+                    FROM privchat_login_notices n
+                    JOIN privchat_login_logs l USING(log_id)
+                    LEFT JOIN privchat_message_dedup d ON d.dedup_key='service-notice:login:'||l.log_id
+                    LEFT JOIN privchat_messages m ON m.message_id=d.message_id""")
+                print("login notice timeout pending|due|target|dedup|persisted|sent", state, flush=True)
+                with planner_log.open("rb") as log:
+                    log.seek(max(claim_offset, log.seek(0, 2) - 1048576))
+                    trace = log.read(1048576)
+                stages = {
+                    "claim": b"UPDATE public.privchat_login_notices n SET due_at",
+                    "create": b"INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id",
+                    "read": b"SELECT channel_id,direct_user1_id,direct_user2_id,last_message_id",
+                    "sender": b"SELECT user_type FROM privchat_users WHERE user_id=$1",
+                    "dedup": b"INSERT INTO privchat_message_dedup",
+                }
+                print("login notice SQL tail occurrences",
+                      {name: trace.count(query) for name, query in stages.items()}, flush=True)
+                for voter in sorted(d.glob("raft-*.log")):
+                    data = failure_tail(voter)
+                    print(voter.name, "notice queue unavailable", data.count(b"login notice queue unavailable"),
+                          "pending retry", data.count(b"login notice pending retry"), flush=True)
+                raise
+            check_notice_workers(d)
             print("remote login notice committed after crash", flush=True)
             print("remote privacy recovered", flush=True)
         print("lost ACK, SIGKILL, recovered same ID, one commit, read reconciled", round(elapsed, 3))

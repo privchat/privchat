@@ -1,22 +1,8 @@
-//! Decode the legacy business image for both live apply and cold WAL replay.
-use super::storage;
+//! Binary recovery fixtures exercise the production voter inspector.
+use super::{storage, voter::BusinessImage};
 use anyhow::Result;
-#[cfg(test)]
 pub(super) use storage::view;
-
-pub(super) struct BusinessImage;
-#[cfg(test)]
 pub(super) type Disk = storage::Disk<BusinessImage>;
-
-impl storage::Inspect for BusinessImage {
-    fn inspect(bytes: &[u8]) -> Result<storage::Effects> {
-        let (effects, _) = privchat_msg::image::common(bytes)?;
-        Ok(storage::Effects {
-            position: effects.position,
-            requires_projection: effects.requires_projection,
-        })
-    }
-}
 
 #[cfg(test)]
 use raft::prelude::{Entry, HardState};

@@ -2082,7 +2082,9 @@ impl ChatServer {
         });
         let serve_result = tokio::select! {
             result = serve => result,
-            result = self.run_login_notices() => result,
+            // Keep the coordinator's nested send/commit future off the
+            // transport worker stack. Dropping the select still cancels it.
+            result = Box::pin(self.run_login_notices()) => result,
             result = self.notice_worker.run_notices(self.msg_directory.as_ref()) => result,
             signal = Self::wait_for_shutdown_signal() => {
                 info!("Received shutdown signal: {signal}");
@@ -2275,13 +2277,13 @@ impl ChatServer {
                     }
                     for row in rows {
                         let result = async {
-                            let at = ConnectMessageHandler::send_login_notice_message_bg(
+                            let at = Box::pin(ConnectMessageHandler::send_login_notice_message_bg(
                                 row.user_id as u64,
                                 DeviceType::from_str(&row.device_type),
                                 Some(row.log_id),
                                 self.channel_service.clone(),
                                 self.message_service.clone(),
-                            ).await?;
+                            )).await?;
                             self.login_log_repository.mark_notification_sent(row.log_id, "system", at).await
                         }.await;
                         if result.is_err() {

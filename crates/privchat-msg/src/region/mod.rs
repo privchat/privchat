@@ -14,13 +14,14 @@ use privchat_msg::voter;
 #[cfg(test)]
 use runtime::{coordinator, drive_groups};
 #[cfg(test)]
-type Node = runtime::Node<disk::BusinessImage>;
+type Node = runtime::Node<voter::BusinessImage>;
 #[cfg(test)]
 use runtime::{archive, EagerTail};
 #[cfg(test)]
 use privchat_msg::log_context as shard;
 #[cfg(test)]
 mod difference;
+#[cfg(test)]
 mod disk;
 #[cfg(test)]
 use privchat_msg::metrics;
@@ -175,41 +176,21 @@ pub async fn run(
         tls, keys: &keys, routed_registration: registration.as_ref().filter(|_| routed), hooks: HOOKS,
         application_metrics: publish_application_metrics, retire,
     };
-    voter::run::<disk::BusinessImage, _>(c, &bind, options, |leadership| {
-        let voter::Leadership { term, projects, endpoints, client, ingress_keys, plan } = leadership;
-        regional::install(client.clone())?;
+    voter::run(c, &bind, options, |leadership| {
+        regional::install(leadership.client.clone())?;
         let (cfg, bind, keys) = (cfg.clone(), bind.clone(), keys.clone());
-        let directory = client;
         let registration = registration.clone();
-        let projection_peer = projection_peer.clone();
         Ok(async move {
             let app = ChatServer::new_coordinator(cfg).await?.with_msg_directory(registration);
             eprintln!("coordinator startup runtime_ready");
-            let ingress = async {
-                tokio::select! {
-                    result=app.run_msg_with_routes(bind,keys,endpoints,term,ingress_keys)=>result?,
-                    result=directory.monitor(plan)=>result?,
-                }
-                Ok::<_, anyhow::Error>(())
-            };
-            let serving = privchat_msg::serving::Coordinator {
-                reads: directory.reads(),
-                routes: &directory.routes,
-                reached: directory.hooks.reached,
-                term,
-                retire,
-            };
-            if let Some(remote) = projection_peer {
-                serving.remote::<storage::Reader>(
-                    projects, remote, app.projection_writer()?, ingress,
-                ).await
-            } else {
-                privchat_msg::bootstrap::validate_serving(&projects, term, &directory.persisted)?;
-                let (pool, workers) = projection::start(projects, app.projection_source()).await?;
-                serving.serve(workers, |_| async move {
-                    projection::repair_sequences(&pool, term).await?;
-                    Ok(pool)
-                }, ingress).await
+            let ingress = &app;
+            let service = leadership.bind(|endpoints, term, ingress_keys| async move {
+                ingress.run_msg_with_routes(bind, keys, endpoints, term, ingress_keys).await?;
+                Ok(())
+            });
+            match projection_peer {
+                Some(remote) => service.remote(remote, app.projection_writer()?).await,
+                None => service.local(|projects| projection::start(projects, app.projection_source())).await,
             }
         })
     }).await

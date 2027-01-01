@@ -275,7 +275,7 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
                         application_metrics: |_, _| {},
                         retire: || panic!("unexpected term change"),
                     };
-                    voter::run::<Command, _>(config, &bind, options, |lead| {
+                    voter::run_with::<Command, _>(config, &bind, options, |mut lead| {
                         crate::bootstrap::validate_serving(
                             &lead.projects,
                             lead.term,
@@ -286,6 +286,16 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
                             ensure!(index > 1, "missing leader term entry");
                             let mut applied = lead.projects[0].2.clone();
                             applied.wait_for(|pos| *pos >= index).await?;
+                            // A cursor from another group must reject the whole
+                            // launch before opening either a store or a socket.
+                            lead.projects[0].3 = tokio::sync::watch::channel(0).0;
+                            let service = lead.bind(|_, _, _| -> std::future::Ready<Result<()>> {
+                                panic!("opened ingress with mismatched cursor")
+                            });
+                            let err = service.local::<ForbiddenStore, _>(|_| async {
+                                panic!("opened store with mismatched cursor")
+                            }).await.unwrap_err();
+                            ensure!(err.to_string().contains("projection cursor mismatch"), "{err}");
                             Ok(())
                         })
                     })
@@ -297,4 +307,17 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
                 .unwrap()??;
             Ok(())
         })
+}
+
+struct ForbiddenStore;
+impl privchat_internal::ports::RouteDirectory for ForbiddenStore {
+    async fn directory(&self) -> Result<Vec<privchat_internal::ports::PartitionRoute>> {
+        unreachable!()
+    }
+}
+#[async_trait::async_trait]
+impl privchat_internal::ports::SequenceRepair for ForbiddenStore {
+    async fn repair_sequences(&self, _: u64) -> Result<()> {
+        unreachable!()
+    }
 }
