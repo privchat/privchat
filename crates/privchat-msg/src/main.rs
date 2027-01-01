@@ -1,14 +1,22 @@
 mod region;
-use anyhow::{ensure, Result};
+use anyhow::Result;
+#[cfg(test)]
+use anyhow::ensure;
 use privchat::{cli::Cli, config::ServerConfig, logging, ChatServer};
 use privchat_msg::deployment::{Deployment, Mode, Startup};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    ensure!(
-        cli.command.is_none(),
-        "use privchat for administrative commands"
-    );
+    match &cli.command {
+        Some(privchat::cli::Commands::GenerateConfig { path }) => {
+            return privchat::config::generate_config_with_tls(path);
+        }
+        Some(privchat::cli::Commands::Migrate) => {
+            anyhow::bail!("use privchat-logic migrate for split deployments");
+        }
+        Some(_) => anyhow::bail!("use privchat for administrative commands"),
+        None => {}
+    }
     let file = std::env::var_os("PRIVCHAT_RAFT_CONFIG").map(std::path::PathBuf::from);
     let raft = file.is_some();
     match std::env::var("PRIVCHAT_RAFT_LOGIN_NOTICES") {

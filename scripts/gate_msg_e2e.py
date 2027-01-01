@@ -408,8 +408,10 @@ with ExitStack() as stack:
         starting.close()
     cache = start("redis.log",["redis-server","--bind",host,"--port",str(redis),"--save",""],{})
     wait(cache,"redis.log",lambda: up(redis))
-    run(binary/"privchat","generate-config","config.toml")
-    run(binary/("privchat-logic" if single_directory or args.remote_projection else "privchat"),"migrate")
+    config_tool = binary / ("privchat" if args.mode == "monolith" else "privchat-msg")
+    migration_tool = binary / ("privchat" if args.mode == "monolith" else "privchat-logic")
+    run(config_tool,"generate-config","config.toml")
+    run(migration_tool,"migrate")
     if args.capacity:
         # Repeated psql audits should not compete with SDK/Gate TCP traffic
         # for ephemeral ports. Keep the application's DATABASE_URL unchanged.
@@ -2209,7 +2211,7 @@ with ExitStack() as stack:
                 original_url=db["DATABASE_URL"]
                 sql("CREATE DATABASE wrong_empty_baseline", timeout=60)
                 db["DATABASE_URL"]=f"postgres://fixture@{host}:{pg}/wrong_empty_baseline"
-                run(binary/("privchat-logic" if single_directory or args.remote_projection else "privchat"),"migrate")
+                run(migration_tool,"migrate")
                 def empty_baseline():
                     return sql("""SELECT to_regclass('public.privchat_raft_cursor') IS NULL,
                         to_regclass('public.privchat_raft_routes') IS NULL,

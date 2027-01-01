@@ -91,6 +91,10 @@ PrivChat 致力于打造一个**安全、高性能、功能完整**的现代即�
 | `bash scripts/build-server.sh monolith` | `target/monolith/release/privchat` |
 | `bash scripts/build-server.sh split` | `target/split/release/` → `privchat-gate`, `privchat-msg`, `privchat-logic`, `privchat-file` |
 
+首次拆分部署时，在受控的空目录中执行 `target/split/release/privchat-msg generate-config config.toml`
+生成随机密钥和本地测试证书。升级时保留已有配置和正式证书。使用迁移账户设置
+`DATABASE_URL` 后执行 `target/split/release/privchat-logic migrate`，无需单体程序。
+
 
 升级单体、Msg 或 Logic 前，请先在业务库和独立目录库应用[迁移 018](crates/privchat-logic/migrations/README.md#database-identity-for-logic-pools)。每个数据库使用独立标识，物理备库通过主库复制获取标识。单写模式的应用池和内嵌投影池还会在新连接上核验当前写锁会话。数据库代理需要支持会话级连接。启用独立 Logic 通话后台任务前，先应用[迁移 019](crates/privchat-logic/migrations/README.md#call-effect-leases)。
 

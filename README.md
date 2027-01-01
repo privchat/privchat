@@ -106,6 +106,11 @@ below focuses on Gate and Msg.
 | `bash scripts/build-server.sh monolith` | `target/monolith/release/privchat` |
 | `bash scripts/build-server.sh split` | `target/split/release/` → `privchat-gate`, `privchat-msg`, `privchat-logic`, `privchat-file` |
 
+For a new split deployment, run `target/split/release/privchat-msg generate-config config.toml`
+in an empty private directory. This generates fresh secrets and local test TLS
+material without starting Msg. Keep existing configuration and production
+certificates when upgrading.
+
 Before starting services, set `DATABASE_URL` to the target PostgreSQL database
 using a migration account. Run `target/monolith/release/privchat migrate` for
 the monolith or `target/split/release/privchat-logic migrate` for split deployments.
