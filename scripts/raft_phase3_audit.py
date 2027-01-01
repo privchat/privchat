@@ -8,7 +8,7 @@ import re
 import subprocess
 
 import raft_recovery_release as recovery
-from raft_capacity_release import burst, short
+from raft_capacity_release import CASES as CAPACITY_CASES, burst
 from raft_routed_soak import pins, route_series
 from raft_soak_release import fingerprints, verify, verify_services
 
@@ -286,7 +286,7 @@ def check_preflight(root):
     if read(root/"recovery/result.json") != dict(profile=root.name, faults=faults, recovery=applied):
         raise ValueError("recovery evidence mismatch")
     capacity = {name: check((root/"capacity"/(name+".log")).read_text().splitlines(), root.name)
-                for name, check in (("raft-burst", burst), ("raft-short", short))}
+                for name, _, check in CAPACITY_CASES}
     if read(root/"capacity/result.json") != dict(profile=root.name, **capacity):
         raise ValueError("capacity evidence mismatch")
     return dict(faults=faults, recovery=applied, capacity=capacity, remote_burst=remote_burst, timings=timings)

@@ -94,6 +94,10 @@ def short(lines, profile):
     require("peak=2048 responses 2048 closed 152 timed_out 0" in link
             and "fixed relay retained during interruption and registration recovery" in link,
             "missing relay recovery")
+    return group_summary(group)
+
+
+def group_summary(group):
     rows = [json.loads(s) for s in group if s.startswith("{")]
     require(sorted((row["worker"], row["round"]) for row in rows)
             == [(w, r) for w in range(4) for r in range(1, 11)], "missing or duplicate batches")
@@ -114,6 +118,35 @@ def short(lines, profile):
     return dict(worker_p99_ms=[p for _, p in totals], worst_batch_p99_ms=max(row["p99_ms"] for row in rows))
 
 
+def split_group(lines, profile):
+    header = f"isolated {profile} release"
+    markers = [header, "PASS authenticated Logic RPC probe gate-0",
+               "PASS authenticated Logic RPC probe gate-1", "PASS split group leases before load",
+               "group listeners 2 initial_rss_KiB ", "groups 4 verified messages/s ",
+               "PASS drained rss_KiB ", "PASS committed group badges ",
+               "PASS split group leases after load", "PASS split group Logic sender snapshots ",
+               "PASS split group Logic registry "]
+    events = [line for line in lines if line.startswith(("isolated ", "PASS authenticated Logic",
+              "PASS split group", "group listeners", "groups ", "PASS drained", "PASS committed group"))]
+    require(len(events) == len(markers) and lines[0] == header and lines[-1] == events[-1]
+            and all(line.startswith(m) if m.endswith(" ") else line == m
+                    for line, m in zip(events, markers)), "incomplete split group evidence")
+    first, last = lines.index(events[4]), lines.index(events[5])
+    samples = [i for i, line in enumerate(lines) if line.startswith(("{", "group 1000 "))]
+    require(all(first < i < last for i in samples), "split samples outside load")
+    rate = float(events[5].split()[-1])
+    snapshots = int(events[9].split()[-1])
+    registry = re.fullmatch(r"PASS split group Logic registry (\d+) expected at least 4000", events[10])
+    require(math.isfinite(rate) and rate > 0 and events[7] == "PASS committed group badges 48"
+            and snapshots >= 4000 and registry and int(registry[1]) >= 4000,
+            "incomplete split Logic accounting")
+    return dict(group_summary(lines), messages_per_second=rate, sender_snapshots=snapshots,
+                registry_rows=int(registry[1]))
+
+
+CASES = (("raft-burst", "3", burst), ("raft-short", "2", short), ("split-group", None, split_group))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile")
@@ -127,13 +160,13 @@ def main():
     out.mkdir(mode=0o700)
     (out / "inputs.json").write_text(json.dumps(pins, indent=2))
     env = dict(os.environ, PRIVCHAT_CAPACITY_BUILD=profile)
-    for key in ("PRIVCHAT_RAFT_GROUP_COMMIT", "PRIVCHAT_RAFT_CHANNEL_BATCH", "PRIVCHAT_BURST_TRACE", "PRIVCHAT_BURST_IO"):
+    for key in ("PRIVCHAT_TEST_GATE_CATALOG", "PRIVCHAT_RAFT_GROUP_COMMIT", "PRIVCHAT_RAFT_CHANNEL_BATCH", "PRIVCHAT_BURST_TRACE", "PRIVCHAT_BURST_IO"):
         env.pop(key, None)
     result = dict(profile=profile)
-    for mode, count, verify in (("raft-burst", "3", burst), ("raft-short", "2", short)):
+    for mode, count, verify in CASES:
         log = out / (mode + ".log")
         with log.open("xb") as stream:
-            cmd = ["bash", "scripts/gate-msg-capacity.sh", mode, count]
+            cmd = ["bash", "scripts/gate-msg-capacity.sh", mode] + ([count] if count else [])
             subprocess.run(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
         require(inputs(profile) == pins, "build or fixture changed")
         result[mode] = verify(log.read_text().splitlines(), profile)

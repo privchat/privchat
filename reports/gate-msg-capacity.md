@@ -1,5 +1,15 @@
 # Gate / Msg 第二轮容量验收
 
+## 四服务群聊容量验收
+
+设置冻结构建的 `PRIVCHAT_CAPACITY_BUILD` 后运行 `bash scripts/gate-msg-capacity.sh split-group`。Phase 3 容量检查和独立复核使用同一份场景清单。该用例启动两个 Gate、一个无 Raft 的 Msg、一个 Logic 和两个独立 File。负载前后均检查 Gate、Msg、File 和文件签发身份租约。每个 Gate 须通过 Logic RPC 探测。
+
+四个群各运行十批，每批 100 条。每个工作线程按全部 1,000 个样本重算 P50、P95 和 P99，要求 P99 小于 1,000 ms，单独报告最慢批次 P99。核对 32,000 条接收记录、48 个群成员未读计数、Logic 发送者查询及逐条消息注册记录。File 在本用例中仅检查就绪，文件传输与中途切主由独立故障用例覆盖。
+
+本机冻结二进制 `phase3-20270101233607` 复跑得到 88.68 条/秒，四个线程 P99 分别为 526.755、470.883、467.118、463.926 ms，最慢批次 P99 为 667.122 ms。并行编译和其他任务影响结果，只作为本次核对记录。以下历史双服务结果不计入四服务验收。
+
+## 早期链路测试
+
 测试基线为 privchat 7b398bc、privchat-sdk 6bcb51b、msgtrans a87c190、privchat-protocol c5cbe55，包含本轮本地压测驱动。复跑命令见[部署文档](../docs/GATE_MSG.md)。环境为 64 GiB、10 核 Darwin arm64 共享测试机，Rust 1.100.1 Release，PostgreSQL 19.0 和 Redis 8.10.3。构建时 rust-objcopy 找不到 libLLVM，符号剥离产生警告。Cargo 确认优化构建成功，测量使用实际 Release 产物。
 
 ## 连接与断连风暴

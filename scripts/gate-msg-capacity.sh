@@ -81,6 +81,9 @@ case "${1:-short}" in
     raft-soak)
         exec bash scripts/gate-msg-e2e.sh multi --raft-release --remote-projection --raft-groups "${3:-2}" --capacity soak --seconds "${2:-86400}"
         ;;
+    split-group)
+        exec bash scripts/gate-msg-e2e.sh split --capacity group --groups 4 --group-rounds 10
+        ;;
     short)
         for mode in monolith multi; do
             bash scripts/gate-msg-e2e.sh "$mode" --capacity connections
@@ -92,5 +95,5 @@ case "${1:-short}" in
         mode=${2:?expected monolith or multi}
         exec bash scripts/gate-msg-e2e.sh "$mode" --capacity soak --seconds "${3:-86400}"
         ;;
-    *) echo "usage: $0 phase3-build|build|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-remote-burst [rounds] | raft-short [groups] | raft-pairs | raft-soak [seconds] [groups]" >&2; exit 2 ;;
+    *) echo "usage: $0 phase3-build|build|split-group|short|soak <monolith|multi> [seconds] | raft-build | raft-burst [rounds] | raft-remote-burst [rounds] | raft-short [groups] | raft-pairs | raft-soak [seconds] [groups]" >&2; exit 2 ;;
 esac

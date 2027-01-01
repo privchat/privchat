@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from raft_capacity_release import burst, short
+from raft_capacity_release import burst, short, split_group
 from raft_recovery_release import PREFIX
 
 
@@ -29,6 +29,26 @@ def capacity():
 
 
 class Capacity(unittest.TestCase):
+    def test_split_needs_both_gate_probes_live_leases_and_verified_groups(self):
+        lines = ["isolated test release", "PASS authenticated Logic RPC probe gate-0",
+                 "PASS authenticated Logic RPC probe gate-1", "PASS split group leases before load",
+                 "group listeners 2 initial_rss_KiB [1, 1, 1]",
+                 *[s for s in capacity() if s.startswith(("{", "group 1000 "))],
+                 "groups 4 verified messages/s 120", "PASS drained rss_KiB [1, 1, 1]",
+                 "PASS committed group badges 48", "PASS split group leases after load",
+                 "PASS split group Logic sender snapshots 4000",
+                 "PASS split group Logic registry 4000 expected at least 4000"]
+        result = split_group(lines, "test")
+        self.assertEqual(result["worker_p99_ms"], [99]*4)
+        for i in range(len(lines)):
+            with self.subTest(omit=i), self.assertRaises(ValueError):
+                split_group(lines[:i] + lines[i+1:], "test")
+        for old, new in (("snapshots 4000", "snapshots 3999"),
+                         ("registry 4000", "registry 3999"), ("messages/s 120", "messages/s nan"),
+                         ("gate-1", "gate-0"), ("badges 48", "badges 47")):
+            with self.assertRaises(ValueError):
+                split_group([s.replace(old, new) for s in lines], "test")
+
     def test_worker_and_batch_are_distinct(self):
         self.assertEqual(short(capacity(), "test"),
                          dict(worker_p99_ms=[99]*4, worst_batch_p99_ms=1200))

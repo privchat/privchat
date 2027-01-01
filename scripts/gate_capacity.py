@@ -762,10 +762,11 @@ class Capacity:
                         extra["driver_rss_kib"]=int(subprocess.run(
                             ["ps","-o","rss=","-p",str(driver.pid)],capture_output=True,
                             text=True).stdout.strip() or 0)
-                    if self.raft:
+                    if self.raft or getattr(self, "verify_logic_registry", False):
                         # Keep only sorted durations for independent per-worker
                         # quantiles in short, sustained and day-long runs.
                         extra["latency_us"] = sorted(row[2] for row in rows)
+                    if self.raft:
                         if seconds:
                             extra["components_us"] = ordered_components(rows)
                             extra["sql_verified_rows"] = len(rows)

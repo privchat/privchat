@@ -1206,6 +1206,20 @@ with ExitStack() as stack:
                 print("PASS expired soak login audit 12 accounts", 12 * expected, "tokens", flush=True)
 
             capacity.expiry_probe = expiry_clients, audit_login
+        if single_directory:
+            from gate_msg_acceptance import until
+
+            def split_ready():
+                if logic.poll() is not None or not uploads.ready():
+                    return False
+                rows = sql("""SELECT role,node FROM privchat_service_slots
+                    WHERE cluster='fixture' AND NOT draining AND NOT retired
+                      AND expires_at>statement_timestamp()
+                      AND ready=CASE role WHEN 4 THEN 8 WHEN 3 THEN 6 ELSE 1 END""")
+                return set(rows.splitlines()) == {
+                    "1|gate-0", "1|gate-1", "2|1", "3|file-1", "3|file-2", "4|msg-issuer"}
+            until(split_ready, 30)
+            print("PASS split group leases before load", flush=True)
         capacity.verify_logic_registry = single_directory
         capacity.run(args.capacity, args.seconds, args.groups, args.group_rounds or 10,
                      verify=verify_voters if args.raft else None)
@@ -1242,7 +1256,8 @@ with ExitStack() as stack:
         if single_directory:
             expected = args.groups * (args.group_rounds or 10) * 100
             actual = int(sql("SELECT count(*) FROM privchat_client_msg_registry"))
-            assert actual >= expected and logic.poll() is None and uploads.ready(), (actual, expected)
+            assert actual >= expected and split_ready(), (actual, expected)
+            print("PASS split group leases after load", flush=True)
             # The sender-only SELECT has a distinct first line. Count executions
             # on the Logic connection without retaining parameters or log text.
             sender_read = re.compile(
