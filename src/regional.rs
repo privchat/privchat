@@ -204,43 +204,59 @@ pub(crate) fn order() -> impl std::future::Future<Output = Result<Option<OrderGu
 type MessageGuards = (
     RwLockReadGuard<'static, ()>,
     MutexGuard<'static, ()>,
-    Vec<MutexGuard<'static, ()>>,
+    [Option<MutexGuard<'static, ()>>; 2],
 );
 fn claim_slot(r: &AtomicMessageCommitRequest) -> Option<usize> {
     use std::hash::{DefaultHasher, Hash, Hasher};
-    let claim = r.dedup_key.clone().or_else(|| {
-        r.client_registry_claim.as_ref().map(|c| {
-            format!(
-                "client:{}:{}:{}",
-                r.message.sender_id,
-                c.device_id,
-                r.message.local_message_id.unwrap_or(0)
-            )
-        })
-    });
-    claim.map(|key| {
-        let mut h = DefaultHasher::new();
+    // Process-local stripes only. The two durable claim namespaces are
+    // independent; client retries must meet even across different channels.
+    let mut h = DefaultHasher::new();
+    if let Some(key) = r.dedup_key.as_deref() {
         key.hash(&mut h);
-        h.finish() as usize % CLAIMS.len()
-    })
+    } else {
+        let claim = r.client_registry_claim.as_ref()?;
+        (
+            r.message.sender_id,
+            claim.device_id.as_str(),
+            r.message.local_message_id.unwrap_or(0),
+        ).hash(&mut h);
+    }
+    Some(h.finish() as usize % CLAIMS.len())
 }
 
-async fn message_order<'a>(
-    channel_id: u64,
-    requests: impl Iterator<Item = &'a AtomicMessageCommitRequest> + Send,
-) -> Result<(MessageGuards, submit_view::Checked)> {
-    let mut keys = Vec::new();
-    let mut scope = None;
-    for (index, r) in requests.enumerate() {
-        keys.extend(claim_slot(r));
-        scope = (index == 0 && r.message.channel_id == channel_id
-            && r.client_registry_claim.is_some() && r.message.local_message_id.unwrap_or(0) != 0
-            && r.dedup_key.is_none() && r.attachment_refs.is_empty())
-            .then(|| (channel_id, r.message.sender_id, r.client_registry_claim.as_ref().unwrap().device_id.as_str(), r.message.local_message_id.unwrap()));
+// Bound the lock set at the call site. Acquire each stripe exactly once,
+// in ascending order, even when two different keys hash to the same stripe.
+fn ordered_slots(a: Option<usize>, b: Option<usize>) -> [Option<usize>; 2] {
+    match (a, b) {
+        (Some(x), Some(y)) if x != y => [Some(x.min(y)), Some(x.max(y))],
+        _ => [a.or(b), None],
     }
-    // Different channels may acquire overlapping client namespaces.
-    keys.sort_unstable();
-    keys.dedup();
+}
+
+#[test]
+fn claim_stripes_are_unique_and_ordered() {
+    for a in [None, Some(0), Some(5), Some(7)] {
+        for b in [None, Some(0), Some(5), Some(7)] {
+            let mut expected: Vec<_> = [a, b].into_iter().flatten().collect();
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(ordered_slots(a, b).into_iter().flatten().collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+async fn message_order(
+    r: &AtomicMessageCommitRequest,
+    second: Option<&AtomicMessageCommitRequest>,
+) -> Result<(MessageGuards, submit_view::Checked)> {
+    let channel_id = r.message.channel_id;
+    let keys = ordered_slots(claim_slot(r), second.and_then(claim_slot));
+    let scope = match (&r.client_registry_claim, r.message.local_message_id) {
+        (Some(claim), Some(local)) if second.is_none() && local != 0
+            && r.dedup_key.is_none() && r.attachment_refs.is_empty() =>
+                Some((channel_id, r.message.sender_id, claim.device_id.as_str(), local)),
+        _ => None,
+    };
     let mut waiting = "shared";
     let guards = tokio::time::timeout(std::time::Duration::from_secs(6), async {
         let shared = order_wait::SHARED.measure(ORDER.read()).await;
@@ -250,9 +266,9 @@ async fn message_order<'a>(
         mark(Stage::ChannelLock);
         waiting = "claims";
         let namespaces = order_wait::CLAIM.measure(async {
-            let mut guards = Vec::with_capacity(keys.len());
-            for slot in keys {
-                guards.push(CLAIMS[slot].lock().await);
+            let mut guards = [None, None];
+            for (guard, slot) in guards.iter_mut().zip(keys.into_iter().flatten()) {
+                *guard = Some(CLAIMS[slot].lock().await);
             }
             guards
         }).await;
@@ -454,7 +470,7 @@ impl PgMessageRepository {
         // A handle is shared across channels and Raft groups. Keep the
         // exclusive order and full projection barrier of the capture path.
         let (_exclusive, _shared, checked) = if r.attachment_refs.is_empty() {
-            let (guards, prefix) = message_order(r.message.channel_id, std::iter::once(&r))
+            let (guards, prefix) = message_order(&r, None)
                 .await
                 .map_err(|_| crate::error::ServerError::ServiceUnavailable(
                     "message order unavailable before proposal".into(),

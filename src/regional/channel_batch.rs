@@ -4,7 +4,7 @@
 use super::*;
 use crate::error::ServerError;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Mutex as SyncMutex,
     time::{Duration, Instant},
 };
@@ -227,40 +227,40 @@ impl PgMessageRepository {
     }
 
     async fn try_channel_batch(&self, jobs: &[Pending]) -> Attempt {
-        if jobs.len() < 2 {
+        let [first, second] = jobs else {
+            return Attempt::Serial(None);
+        };
+        let left = &first.request.message;
+        let right = &second.request.message;
+        if left.channel_id != right.channel_id
+            || (left.sender_id == right.sender_id
+                && left.local_message_id == right.local_message_id
+                && first.device() == second.device())
+        {
             return Attempt::Serial(None);
         }
-        let channel = jobs[0].request.message.channel_id;
-        let mut seen = HashSet::new();
-        for job in jobs {
-            let m = &job.request.message;
-            if m.channel_id != channel
-                || !seen.insert((m.sender_id, job.device(), m.local_message_id))
-            {
-                return Attempt::Serial(None);
-            }
-        }
-        let _guards = match message_order(channel, jobs.iter().map(|j| &j.request)).await {
+        let _guards = match message_order(&first.request, Some(&second.request)).await {
             Ok(g) => g,
             Err(e) => return Attempt::Sent(Err(e)),
         };
         if jobs.iter().any(Pending::expired) {
             return Attempt::Serial(None);
         }
-        for (i, job) in jobs.iter().enumerate() {
-            let m = &job.request.message;
-            match self
-                .projected_claim(
-                    m.sender_id,
-                    job.device(),
-                    m.local_message_id.unwrap(),
-                )
-                .await
-            {
+        // Both namespaces are locked. Overlap independent reads, preserving
+        // FIFO error handling and serial replay for existing claims.
+        let (a, b) = tokio::join!(
+            self.projected_claim(left.sender_id, first.device(), left.local_message_id.unwrap()),
+            self.projected_claim(right.sender_id, second.device(), right.local_message_id.unwrap()),
+        );
+        for (i, receipt) in [a, b].into_iter().enumerate() {
+            match receipt {
                 Ok(None) => {}
                 Ok(Some(_)) => return Attempt::Serial(None),
                 Err(e) => return Attempt::Serial(Some((i, e))),
             }
+        }
+        if jobs.iter().any(Pending::expired) {
+            return Attempt::Serial(None);
         }
         let mut tx = match self.pool().begin().await {
             Ok(tx) => tx,
@@ -386,6 +386,14 @@ mod tests {
                 }),
             }
         };
+        let original = request(70, 80);
+        let mut retry = request(71, 80);
+        retry.message.channel_id += 1;
+        assert!(claim_slot(&original).is_some());
+        assert_eq!(claim_slot(&original), claim_slot(&retry));
+        retry.client_registry_claim = None;
+        assert_eq!(claim_slot(&retry), None);
+
         // Block the pair on the only PG connection, then cancel its first
         // caller. The surviving request cannot inherit the second offset.
         {
