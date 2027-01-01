@@ -1106,17 +1106,39 @@ impl ChannelService {
         Ok(friend_ids)
     }
 
+    fn presence_client(&self) -> Option<privchat_logic::presence::link::Client<'_>> {
+        let regional = self.moderation.get();
+        let view = regional.or_else(|| self.channel_writer.get())?;
+        Some(privchat_logic::presence::link::Client {
+            regional: regional.is_some(),
+            link: privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            },
+        })
+    }
+
+    pub(crate) async fn visible_presence_peers(&self, viewer: u64, targets: &[u64])
+        -> anyhow::Result<std::collections::HashSet<u64>> {
+        match self.presence_client() {
+            Some(client) => client.visible(viewer, targets).await,
+            None => privchat_logic::presence::visible_peers(self.pool(), viewer, targets).await.map_err(Into::into),
+        }
+    }
+
     /// 判断两个用户之间是否存在可承载 Presence 可见性的合法直聊会话。
     pub async fn has_presence_context(&self, viewer_user_id: u64, target_user_id: u64) -> bool {
-        privchat_logic::presence::visible_peers(self.pool(), viewer_user_id, &[target_user_id])
+        self.visible_presence_peers(viewer_user_id, &[target_user_id])
             .await
             .is_ok_and(|ids| ids.contains(&target_user_id))
     }
 
     /// 获取某个用户相关的可发布 Presence 的直聊 channelId 列表。
     pub async fn list_presence_channels_for_user(&self, user_id: u64) -> Result<Vec<u64>> {
-        privchat_logic::presence::direct_channels(self.pool(), user_id)
-            .await
+        match self.presence_client() {
+            Some(client) => client.channels(user_id).await,
+            None => privchat_logic::presence::direct_channels(self.pool(), user_id).await.map_err(Into::into),
+        }
             .map_err(|e| ServerError::Database(format!("查询 Presence 关联会话失败: {}", e)))
     }
 

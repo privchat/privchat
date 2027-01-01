@@ -337,6 +337,14 @@ def verify_device_session_reader(log, role):
         raise ValueError("device session query missing or read outside Logic")
 
 
+def verify_presence_session(log, role):
+    writers = re.findall(
+        rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+(?:execute [^:\n]+|statement):\s*INSERT INTO (?:public\.)?privchat_user_last_seen\b",
+        log.read_bytes())
+    if not writers or set(writers) != {role}:
+        raise ValueError(f"presence write missing or outside Logic: {set(writers)!r}")
+
+
 def verify_direct_policy_session(log, role):
     queries = log.read_bytes()
     readers = re.findall(
@@ -846,6 +854,7 @@ GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,a
       INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),
       UPDATE(device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,kicked_at,kicked_by_device_id,kicked_reason,updated_at)
       ON privchat_devices TO channel_writer;
+GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_user_last_seen TO channel_writer;
 GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_call_push_devices TO channel_writer;
 GRANT SELECT(id,call_id,user_id,device_id,kind,expires_at,status,attempts,next_attempt_at),
       INSERT(call_id,user_id,device_id,kind,call_version,expires_at),

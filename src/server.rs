@@ -384,6 +384,9 @@ impl ChatServer {
                 "duplicate standalone relationship writer");
             anyhow::ensure!(self.device_manager_db.session_reader.set(view.clone()).is_ok(),
                 "duplicate standalone session reader");
+            if let Some(repo) = &self.presence_state_store.db_repo {
+                repo.configure(view.clone(), false)?;
+            }
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -433,6 +436,9 @@ impl ChatServer {
             assert!(self.device_manager_db.session_reader.set(view.clone()).is_ok(), "duplicate session reader");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.friend_service.writer.0.set((view.clone(), true)).is_ok(), "duplicate relationship planner");
+            if let Some(repo) = &self.presence_state_store.db_repo {
+                repo.configure(view.clone(), true).expect("duplicate presence configuration");
+            }
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
         self.msg_directory = directory;
@@ -2080,6 +2086,16 @@ impl ChatServer {
             result = self.notice_worker.run_notices(self.msg_directory.as_ref()) => result,
             signal = Self::wait_for_shutdown_signal() => {
                 info!("Received shutdown signal: {signal}");
+                // Remote writes require a serving lease. Bound the final attempt
+                // before withdrawal, without delaying failover on serve errors.
+                if ready_guard.is_some() {
+                    match tokio::time::timeout(Duration::from_secs(2),
+                        self.presence_state_store.flush_pending()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => warn!("pre-drain presence flush failed: {e}"),
+                        Err(_) => warn!("pre-drain presence flush timed out"),
+                    }
+                }
                 Ok(())
             }
         };

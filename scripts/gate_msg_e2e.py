@@ -2543,6 +2543,8 @@ with ExitStack() as stack:
         print("PASS SDK upload excluded expired File owner and pair recovered", flush=True)
         from directory_fixture import verify_direct_policy_session
         verify_direct_policy_session(pg_log, b"logic-channels")
+        from directory_fixture import verify_presence_session
+        verify_presence_session(pg_log, b"logic-channels")
         from directory_fixture import verify_device_session_reader, verify_device_writer
         verify_device_session_reader(pg_log, b"logic-channels")
         verify_device_writer(pg_log, b"logic-channels")

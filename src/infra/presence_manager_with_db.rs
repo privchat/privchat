@@ -48,7 +48,7 @@ pub struct PresenceManagerWithDb {
     last_seen: Arc<DashMap<u64, i64>>,
 
     /// 数据库仓库
-    db_repo: Option<Arc<PresenceRepository>>,
+    pub(crate) db_repo: Option<Arc<PresenceRepository>>,
 
     /// 配置
     config: PresenceConfig,
@@ -271,38 +271,17 @@ impl PresenceManagerWithDb {
         // 更新内存
         self.last_seen.insert(user_id, now);
 
-        // 立即更新数据库的情况：
-        // 1. 用户上线（重要事件）
-        // 2. 首次上线（必须立即持久化）
-        if let Some(ref db_repo) = self.db_repo {
-            if is_first_time {
-                // 首次上线，立即写入数据库
-                let db_repo_clone = Arc::clone(db_repo);
-                tokio::spawn(async move {
-                    if let Err(e) = db_repo_clone.update_last_seen(user_id, now).await {
-                        error!(
-                            "Failed to update last_seen for first-time user {}: {}",
-                            user_id, e
-                        );
-                    } else {
-                        debug!("✅ First-time user {} last_seen saved to DB", user_id);
-                    }
-                });
-            } else {
-                // 非首次上线，标记为待更新（批量更新任务会处理）
-                self.pending_updates.insert(user_id, now);
-
-                // 但用户上线仍然是重要事件，异步立即更新
-                let db_repo_clone = Arc::clone(db_repo);
-                tokio::spawn(async move {
-                    if let Err(e) = db_repo_clone.update_last_seen(user_id, now).await {
-                        error!("Failed to update last_seen for user {}: {}", user_id, e);
-                    }
-                });
-            }
-        } else {
-            // 没有数据库，只标记为待更新
-            self.pending_updates.insert(user_id, now);
+        // Queue first so a rejected or timed out write remains retryable.
+        self.queue_seen(user_id, now);
+        if let Some(repo) = self.db_repo.clone() {
+            let pending = self.pending_updates.clone();
+            crate::context::spawn_traced(async move {
+                if let Err(e) = repo.update_last_seen(user_id, now).await {
+                    error!("Failed to update last_seen for user {}: {}", user_id, e);
+                } else {
+                    pending.remove_if(&user_id, |_, at| *at == now);
+                }
+            });
         }
 
         // 更新缓存
@@ -343,6 +322,7 @@ impl PresenceManagerWithDb {
         // 立即更新数据库（用户下线是重要事件，必须持久化）
         if let Some(ref db_repo) = self.db_repo {
             if let Err(e) = db_repo.update_last_seen(user_id, last_seen).await {
+                self.queue_seen(user_id, last_seen);
                 error!(
                     "Failed to update last_seen on offline for user {}: {}",
                     user_id, e
@@ -373,7 +353,7 @@ impl PresenceManagerWithDb {
         self.last_seen.insert(user_id, now);
 
         // 标记为待更新
-        self.pending_updates.insert(user_id, now);
+        self.queue_seen(user_id, now);
 
         // 更新缓存中的时间戳（但不改变状态，避免频繁推送）
         if let Some(cached) = self.status_cache.get(&user_id).await {
@@ -437,11 +417,13 @@ impl PresenceManagerWithDb {
 
         // 批量更新
         if let Some(ref db_repo) = self.db_repo {
-            db_repo
-                .batch_update_last_seen(&updates)
-                .await
-                .map_err(|e| ServerError::Internal(format!("last_seen flush failed: {e}")))?;
-            self.acknowledge_flush(&updates);
+            for chunk in updates.chunks(1000) {
+                db_repo
+                    .batch_update_last_seen(chunk)
+                    .await
+                    .map_err(|e| ServerError::Internal(format!("last_seen flush failed: {e}")))?;
+                self.acknowledge_flush(chunk);
+            }
 
             debug!("✅ Batch updated {} last_seen records", updates.len());
         }
@@ -449,6 +431,12 @@ impl PresenceManagerWithDb {
         Ok(())
     }
 
+    fn queue_seen(&self, id: u64, at: i64) {
+        self.pending_updates
+            .entry(id)
+            .and_modify(|v| *v = (*v).max(at))
+            .or_insert(at);
+    }
     fn acknowledge_flush(&self, updates: &[(u64, i64)]) {
         for (id, at) in updates {
             self.pending_updates
@@ -463,6 +451,7 @@ impl PresenceManagerWithDb {
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_secs(cleanup_interval_secs));
+            ticker.tick().await; // Do not run during directory binding.
 
             loop {
                 ticker.tick().await;
@@ -515,6 +504,7 @@ mod tests {
         manager.pending_updates.insert(10, 10);
         let flushed = [(9, 10), (10, 10)];
         manager.update_heartbeat(9).await.unwrap();
+        manager.queue_seen(9, 9); // An older failed offline write cannot replace a heartbeat.
         manager.acknowledge_flush(&flushed);
         assert!(!manager.pending_updates.contains_key(&10));
         assert!(*manager.pending_updates.get(&9).unwrap() > 10);

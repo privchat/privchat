@@ -5212,3 +5212,25 @@ publications passed. During pending projection, PostgreSQL promotion and
 leader replacement (1 to 3) recovered one commit with the same message ID
 in 12.450 s. Final voter prefixes matched at [54, 17]. These functional
 checks do not replace the release burst or 24-hour gates.
+
+### Phase 3 presence over the existing Logic connection
+
+Following the contract in docs/GATE_MSG.md (a9faeba), both the standalone
+channel writer and the regional planner serve presence queries and
+transactional last-seen updates. Msg retains connection state and retries
+pending observations in memory. A completed batch only removes matching
+timestamps. Graceful directory shutdown attempts a two-second flush before
+lease withdrawal. Process death or lease loss can still discard pending
+observations. They are not durable chat events.
+
+Local verification used dev builds of the monolith, Msg and Logic, with
+release Gate/File (39ade14) and SDK (ae6b22a). Internal passed 56 tests,
+Logic passed 42 (8 opt-in omitted), root passed 628 plus 26 opt-in with
+isolated PostgreSQL and Redis. The separate directory integration test
+confirmed max timestamp across duplicate and reordered writes, then rejected
+updates and cleanup from a superseded writer and checked the row. All 36
+directory fixture checks passed. Monolith TCP and multi-Gate standalone
+directory runs passed, including the PostgreSQL log assertion that only
+logic-channels wrote last-seen data, plus two File owners and resume after
+SIGKILL. These checks do not establish full Msg database isolation,
+release throughput or 24-hour endurance.

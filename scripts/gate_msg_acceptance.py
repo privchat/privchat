@@ -1288,6 +1288,8 @@ class Acceptance:
             if self.args.remote_projection:
                 from directory_fixture import verify_position_session, verify_direct_policy_session
                 verify_direct_policy_session(d/"postgres.log", b"logic-planner")
+                from directory_fixture import verify_presence_session
+                verify_presence_session(d/"postgres.log", b"logic-planner")
                 from directory_fixture import verify_device_session_reader, verify_device_writer
                 verify_device_session_reader(d/"postgres.log", b"logic-planner")
                 verify_device_writer(d/"postgres.log", b"logic-planner")

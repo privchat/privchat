@@ -63,6 +63,7 @@ pub enum Query<'a> {
     Difference(&'a [u8]),
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
+    Presence(&'a [u8], bool),
     MessageStats,
     SystemSender(&'a [u8]),
     RelationshipRead(&'a [u8], bool),
@@ -377,6 +378,11 @@ impl<'a> Query<'a> {
                 b.put_i64(version);
                 b.extend_from_slice(device.as_bytes());
             }
+            Self::Presence(data, regional) => {
+                ensure!((4..=MAX_CHANGE).contains(&data.len()), "invalid presence request");
+                b.put_u8(if regional { 77 } else { 76 });
+                b.extend_from_slice(data);
+            }
             Self::LoginHistory(data) => {
                 ensure!((1..=1024).contains(&data.len()), "invalid audit lookup");
                 b.put_u8(27);
@@ -482,6 +488,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if matches!(kind, 76 | 77) {
+            ensure!((4..=MAX_CHANGE).contains(&r.0.len()), "invalid presence size");
+            return Ok((token, Self::Presence(r.0, kind == 77)));
+        }
         if kind == 42 {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
@@ -1226,6 +1236,11 @@ impl Remote<'_> {
         let version = i64::from_be_bytes(bytes.try_into()?);
         ensure!(version >= 0, "invalid membership version");
         Ok(version)
+    }
+    pub async fn presence(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::Presence(data, regional), self.trace).await?;
+        ensure!((4..=MAX_CHANGE).contains(&reply.len()), "presence operation refused");
+        Ok(reply)
     }
     pub async fn login_history(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::LoginHistory(data), self.trace).await?;
@@ -2160,6 +2175,12 @@ fn message_stats_frame() -> Result<()> {
     assert!(matches!(Query::decode(&frame)?, (_, Query::HistorySearch(b"search"))));
     assert!(Query::decode(&frame[..frame.len()-6]).is_err());
     assert!(Query::HistorySearch(&[0; 513]).encode(token).is_err());
+    for regional in [false, true] {
+        let data = Query::Presence(b"test", regional).encode(token)?;
+        assert!(matches!(Query::decode(&data)?.1, Query::Presence(b"test", mode) if mode == regional));
+        assert!(Query::decode(&data[..data.len()-1]).is_err());
+        assert!(Query::Presence(&vec![0; MAX_CHANGE+1], regional).encode(token).is_err());
+    }
     let data = Query::MessageStats.encode(token)?;
     assert_eq!(data.last(), Some(&70));
     assert!(matches!(Query::decode(&data)?, (_, Query::MessageStats)));

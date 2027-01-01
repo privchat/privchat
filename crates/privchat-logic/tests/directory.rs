@@ -2783,6 +2783,22 @@ async fn check_push_handoff(
 ) -> Result<()> {
     use privchat_logic::call_store::reads::{remote as read, Lookup};
     assert!(matches!(read(push_link, true, member as u64, None).await?, Lookup::Active(c) if c.is_empty()));
+    let presence = privchat_logic::presence::link::Client {
+        link: privchat_internal::directory_link::moderation::Remote {
+            view: push_link.view,
+            trace: Uuid::new_v4(),
+        },
+        regional: true,
+    };
+    let user = owner as u64;
+    presence.observe(&[(user, 10), (user, 20)]).await?;
+    presence.observe(&[(user, 15)]).await?;
+    assert_eq!(presence.seen(&[user]).await?.get(&user), Some(&20));
+    assert!(presence.stats().await?.total_records >= 1);
+    let channels = presence.channels(user).await?;
+    assert!(!channels.contains(&(g as u64)));
+    let visible = presence.visible(user, &[user, member as u64]).await?;
+    assert!(!visible.contains(&user));
     assert_eq!(push_link.call_sweep(true).await?, 0);
     assert_eq!(push_link.call_delivery(true, 0).await?, 1);
     Box::pin(live_push::check_invites(pool, push_link, true, g, owner, member)).await?;
@@ -2809,6 +2825,12 @@ async fn check_push_handoff(
     assert!(privchat_logic::call_store::mutation::remote(push_link, true, &stale_command).await.is_err());
     let stale_invite = live_push::invitation(g, owner, member);
     assert!(privchat_logic::call_store::invite::remote(push_link, true, &stale_invite).await.is_err());
+    assert!(presence.observe(&[(user, 30)]).await.is_err());
+    assert!(presence.cleanup(30, 1).await.is_err());
+    let persisted: i64 = sqlx::query_scalar(
+        "SELECT last_seen_at FROM privchat_user_last_seen WHERE user_id=$1")
+        .bind(owner).fetch_one(pool).await?;
+    assert_eq!(persisted, 20);
     assert!(push_link.call_sweep(true).await.is_err());
     assert!(push_link.call_delivery(true, 3).await.is_err());
     let stale = privchat_logic::call_push::Binding {

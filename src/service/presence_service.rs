@@ -373,7 +373,7 @@ impl PresenceService {
             }
         }
         // Fail closed for other users. The caller handles self visibility.
-        privchat_logic::presence::visible_peers(self.channel_service.pool(), viewer, targets)
+        self.channel_service.visible_presence_peers(viewer, targets)
             .await
             .unwrap_or_default()
     }

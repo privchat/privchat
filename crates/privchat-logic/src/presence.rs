@@ -24,7 +24,7 @@ pub struct PresenceRepository {
     pool: PgPool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct PresenceStats {
     pub total_records: u64,
     pub unique_users: u64,
@@ -72,35 +72,13 @@ impl PresenceRepository {
     pub async fn batch_update_last_seen(&self, updates: &[(u64, i64)]) -> Result<()> {
         // Fixed SQL shape, one update per user, same lock order across flushers.
         for chunk in updates.chunks(1000) {
-            let (ids, times): (Vec<i64>, Vec<i64>) =
-                chunk.iter().map(|&(id, at)| (id as i64, at)).unzip();
-            sqlx::query(
-                "INSERT INTO privchat_user_last_seen AS p(user_id,last_seen_at)
-                 SELECT uid, max(ts) FROM unnest($1::bigint[],$2::bigint[]) AS u(uid,ts)
-                 GROUP BY uid ORDER BY uid
-                 ON CONFLICT(user_id) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at
-                 WHERE p.last_seen_at < EXCLUDED.last_seen_at",
-            )
-            .bind(ids)
-            .bind(times)
-            .execute(&self.pool)
-            .await?;
+            update_chunk(&self.pool, chunk).await?;
         }
         Ok(())
     }
 
     pub async fn cleanup_expired(&self, days: u32, limit: u32) -> Result<u64> {
-        let threshold = chrono::Utc::now().timestamp() - i64::from(days) * 86400;
-        Ok(sqlx::query(
-            "DELETE FROM privchat_user_last_seen WHERE last_seen_at < $1 AND user_id IN
-             (SELECT user_id FROM privchat_user_last_seen WHERE last_seen_at < $1
-              ORDER BY user_id LIMIT $2 FOR UPDATE SKIP LOCKED)",
-        )
-        .bind(threshold)
-        .bind(i64::from(limit))
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
+        cleanup(&self.pool, days, limit).await
     }
 
     pub async fn get_stats(&self) -> Result<PresenceStats> {
@@ -159,4 +137,44 @@ pub async fn direct_channels(pool: &PgPool, user: u64) -> Result<Vec<u64>> {
     .fetch_all(pool)
     .await?;
     Ok(ids.into_iter().map(|id| id as u64).collect())
+}
+
+#[cfg(feature = "directory-link")]
+pub mod link;
+
+async fn update_chunk<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    chunk: &[(u64, i64)],
+) -> Result<()> {
+    let (ids, times): (Vec<i64>, Vec<i64>) = chunk.iter().map(|&(id, at)| (id as i64, at)).unzip();
+    sqlx::query(
+        "INSERT INTO privchat_user_last_seen AS p(user_id,last_seen_at)
+                 SELECT uid, max(ts) FROM unnest($1::bigint[],$2::bigint[]) AS u(uid,ts)
+                 GROUP BY uid ORDER BY uid
+                 ON CONFLICT(user_id) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at
+                 WHERE p.last_seen_at < EXCLUDED.last_seen_at",
+    )
+    .bind(ids)
+    .bind(times)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn cleanup<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    days: u32,
+    limit: u32,
+) -> Result<u64> {
+    let threshold = chrono::Utc::now().timestamp() - i64::from(days) * 86400;
+    Ok(sqlx::query(
+        "DELETE FROM privchat_user_last_seen WHERE last_seen_at < $1 AND user_id IN
+             (SELECT user_id FROM privchat_user_last_seen WHERE last_seen_at < $1
+              ORDER BY user_id LIMIT $2 FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(threshold)
+    .bind(i64::from(limit))
+    .execute(db)
+    .await?
+    .rows_affected())
 }

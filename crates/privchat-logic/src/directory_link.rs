@@ -415,6 +415,7 @@ impl ModerationService {
                     FROM unnest(ARRAY['is_hidden','is_pinned','is_muted','updated_at','sync_version']) col)")
             .fetch_one(&pool).await?;
         ensure!(ready, "missing standalone channel privileges");
+        crate::presence::link::verify(&pool).await?;
         self.channels = Some(pool);
         Ok(self)
     }
@@ -485,6 +486,7 @@ impl ModerationService {
         ).fetch_one(&pool).await?;
         ensure!(audit, "missing retention or login audit planner privileges");
         self.stats = Some(primary::message_counts(url).await?);
+        crate::presence::link::verify(&pool).await?;
         self.planner = Some(pool);
         Ok(self)
     }
@@ -877,6 +879,17 @@ impl ModerationService {
             Query::LoginWrite(data) => {
                 let pool = self.login_writer.as_ref().ok_or_else(|| anyhow::anyhow!("login writer disabled"))?;
                 login_writer::commit(pool, d, who, token, data).await?
+            }
+            Query::Presence(data, regional) => {
+                let pool = if regional { &self.planner } else { &self.channels };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("presence mode disabled"))?;
+                let request = crate::presence::link::Request::decode(data)?;
+                if request.writes() {
+                    login_writer::commit_command(pool, d, who, token,
+                        login_writer::Command::Presence(request, regional)).await?
+                } else {
+                    request.read(pool).await?
+                }
             }
             Query::LoginHistory(data) => {
                 let pool = self.history.as_ref().or(self.planner.as_ref())

@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    Presence(crate::presence::link::Request, bool),
     ExpireClientKeys(bool),
     Sweep(bool, Option<i64>),
     MessageCommit(&'a [u8]),
@@ -72,7 +73,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
+    let regional = matches!(&command, Command::Presence(_, true) | Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -94,6 +95,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::Presence(request, _) => request.write(&mut tx).await?,
         Command::ExpireClientKeys(regional) => {
             let count = crate::message_retention::batch(&mut tx).await?;
             let mut reply = vec![1, if regional {72} else {71}];

@@ -16,7 +16,92 @@
 // limitations under the License.
 
 // Preserve the monolith import path while Logic owns all PostgreSQL access.
-pub use privchat_logic::presence::{PresenceRepository, PresenceStats};
+use privchat_internal::directory_agent::View;
+use privchat_logic::presence::link::Client;
+pub use privchat_logic::presence::PresenceStats;
+pub struct PresenceRepository {
+    local: privchat_logic::presence::PresenceRepository,
+    remote: std::sync::OnceLock<(View, bool)>,
+}
+impl PresenceRepository {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self {
+            local: privchat_logic::presence::PresenceRepository::new(pool),
+            remote: Default::default(),
+        }
+    }
+    pub(crate) fn configure(&self, view: View, regional: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.remote.set((view, regional)).is_ok(),
+            "duplicate presence writer"
+        );
+        Ok(())
+    }
+    fn remote(&self) -> Option<Client<'_>> {
+        self.remote.get().map(|(view, regional)| Client {
+            regional: *regional,
+            link: privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            },
+        })
+    }
+    pub async fn get_last_seen(&self, id: u64) -> anyhow::Result<Option<i64>> {
+        match self.remote() {
+            Some(c) => c.seen(&[id]).await.map(|mut m| m.remove(&id)),
+            None => self.local.get_last_seen(id).await.map_err(Into::into),
+        }
+    }
+    pub async fn batch_get_last_seen(
+        &self,
+        ids: &[u64],
+    ) -> anyhow::Result<std::collections::HashMap<u64, i64>> {
+        match self.remote() {
+            Some(c) => c.seen(ids).await,
+            None => self
+                .local
+                .batch_get_last_seen(ids)
+                .await
+                .map_err(Into::into),
+        }
+    }
+    pub async fn update_last_seen(&self, id: u64, at: i64) -> anyhow::Result<()> {
+        match self.remote() {
+            Some(c) => c.observe(&[(id, at)]).await,
+            None => self
+                .local
+                .update_last_seen(id, at)
+                .await
+                .map_err(Into::into),
+        }
+    }
+    pub async fn batch_update_last_seen(&self, rows: &[(u64, i64)]) -> anyhow::Result<()> {
+        match self.remote() {
+            Some(c) => c.observe(rows).await,
+            None => self
+                .local
+                .batch_update_last_seen(rows)
+                .await
+                .map_err(Into::into),
+        }
+    }
+    pub async fn cleanup_expired(&self, days: u32, limit: u32) -> anyhow::Result<u64> {
+        match self.remote() {
+            Some(c) => c.cleanup(days, limit).await,
+            None => self
+                .local
+                .cleanup_expired(days, limit)
+                .await
+                .map_err(Into::into),
+        }
+    }
+    pub async fn get_stats(&self) -> anyhow::Result<PresenceStats> {
+        match self.remote() {
+            Some(c) => c.stats().await,
+            None => self.local.get_stats().await.map_err(Into::into),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

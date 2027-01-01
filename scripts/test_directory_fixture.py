@@ -482,6 +482,22 @@ class DeviceSessionReader(unittest.TestCase):
                     verify_device_session_reader(log, b"logic-channels")
 
 
+class PresenceSession(unittest.TestCase):
+    def test_requires_logic_and_rejects_mixed_writers(self):
+        from directory_fixture import verify_presence_session
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"postgres.log"
+            for role in (b"logic-channels", b"logic-planner"):
+                row = role + b" LOG: execute s2: INSERT INTO privchat_user_last_seen AS p\n"
+                log.write_bytes(row)
+                verify_presence_session(log, role)
+                for data in (b"", row.replace(role, b"msg"),
+                             row + b"msg LOG: statement: INSERT INTO public.privchat_user_last_seen(user_id)"):
+                    log.write_bytes(data)
+                    with self.assertRaises(ValueError):
+                        verify_presence_session(log, role)
+
+
 class DirectSendPolicy(unittest.TestCase):
     def test_logic_only(self):
         from directory_fixture import verify_direct_policy_session
