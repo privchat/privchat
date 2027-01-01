@@ -453,20 +453,81 @@ impl Chain {
         self.pos += (HEADER + body.len() + TAG) as u64;
         self.prev
     }
-    fn frame(&mut self, w: &mut impl Write, kind: u8, body: &[u8]) -> Result<()> {
-        ensure!(body.len() <= FRAME_LIMIT, "oversized WAL frame");
-        let n = u32::try_from(body.len())?;
+    fn header(kind: u8, len: usize) -> Result<[u8; HEADER]> {
+        ensure!(len <= FRAME_LIMIT, "oversized WAL frame");
+        let n = u32::try_from(len)?;
         let mut h = [0; HEADER];
         h[..8].copy_from_slice(MAGIC);
         h[8] = kind;
         h[9..13].copy_from_slice(&n.to_be_bytes());
         h[13..].copy_from_slice(&(!n).to_be_bytes());
+        Ok(h)
+    }
+    fn frame(&mut self, w: &mut impl Write, kind: u8, body: &[u8]) -> Result<()> {
+        let h = Self::header(kind, body.len())?;
         let tag = self.seal(&h, body);
         w.write_all(&h)?;
         w.write_all(body)?;
         w.write_all(&tag)?;
         Ok(())
     }
+    // Append directly into the one group write. Checkpoint streaming still
+    // uses frame() because retained bodies there are already encoded.
+    fn append_frame<'a>(
+        &mut self,
+        bytes: &'a mut Vec<u8>,
+        kind: u8,
+        message: &impl prost::Message,
+    ) -> Result<&'a [u8]> {
+        let base = bytes.len();
+        bytes.extend_from_slice(&[0; HEADER]);
+        let start = bytes.len();
+        message.encode(bytes)?;
+        let end = bytes.len();
+        let header = Self::header(kind, end - start)?;
+        bytes[base..start].copy_from_slice(&header);
+        let tag = self.seal(&header, &bytes[start..end]);
+        bytes.extend_from_slice(&tag);
+        Ok(&bytes[start..end])
+    }
+
+    fn append_batch(
+        &mut self,
+        state: &State,
+        entries: &[Entry],
+    ) -> Result<(Vec<u8>, Vec<(u64, Location)>)> {
+        // Reject an oversize frame before allocating or advancing the chain.
+        let capacity = entries
+            .iter()
+            .map(|e| e.encoded_len())
+            .chain(std::iter::once(state.encoded_len()))
+            .try_fold(0usize, |total, len| {
+                ensure!(len <= FRAME_LIMIT, "oversized WAL frame");
+                total
+                    .checked_add(HEADER + len + TAG)
+                    .context("WAL batch size overflow")
+            })?;
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let offset = self.pos + HEADER as u64;
+            let body = self.append_frame(&mut bytes, ENTRY, entry)?;
+            rows.push((
+                entry.index,
+                Location {
+                    offset,
+                    len: body.len() as u32,
+                    term: entry.term,
+                    digest: Sha256::digest(body).into(),
+                    total: 0,
+                },
+            ));
+        }
+        self.append_frame(&mut bytes, STATE, state)?;
+        debug_assert_eq!(bytes.len(), capacity);
+        Ok((bytes, rows))
+    }
+
     fn entry(&mut self, w: &mut impl Write, data: &[u8], term: u64) -> Result<Location> {
         let offset = self.pos + HEADER as u64;
         self.frame(w, ENTRY, data)?;
@@ -716,16 +777,7 @@ impl Wal {
         ensure!(!self.failed, "WAL writer poisoned");
         self.failed = true;
         self.check_file()?;
-        let mut bytes = Vec::new();
-        let mut rows = Vec::with_capacity(entries.len());
-        for e in entries {
-            rows.push((
-                e.index,
-                self.chain.entry(&mut bytes, &e.encode_to_vec(), e.term)?,
-            ));
-        }
-        self.chain
-            .frame(&mut bytes, STATE, &state.encode_to_vec())?;
+        let (bytes, rows) = self.chain.append_batch(&state, entries)?;
         let started = std::time::Instant::now();
         #[cfg(test)]
         let fault = APPEND_FAULT.with(|point| point.replace(""));
@@ -914,6 +966,51 @@ fn changed_target_is_preserved_after_checkpoint_copy() -> Result<()> {
 #[cfg(test)]
 mod page_tests {
     use super::*;
+
+    #[test]
+    fn append_matches_streaming_checkpoint_frames_and_locations() -> Result<()> {
+        let mut stream = Chain::default();
+        let mut batch = Chain::default();
+        for count in [0usize, 1, 32, 0] {
+            let entries: Vec<_> = (0..count)
+                .map(|n| Entry {
+                    index: 128 + n as u64,
+                    term: 7,
+                    data: vec![n as u8; n * 1024],
+                    context: vec![42; n + 1],
+                    ..Default::default()
+                })
+                .collect();
+            let state = State {
+                identity: "group-1".into(),
+                last: 127 + count as u64,
+                ..Default::default()
+            };
+            let (bytes, rows) = batch.append_batch(&state, &entries)?;
+            let mut expected = Vec::new();
+            assert_eq!(rows.len(), entries.len());
+            for (entry, (index, loc)) in entries.iter().zip(rows) {
+                let old = stream.entry(&mut expected, &entry.encode_to_vec(), entry.term)?;
+                assert_eq!(index, entry.index);
+                assert_eq!(
+                    (loc.offset, loc.len, loc.term, loc.digest, loc.total),
+                    (old.offset, old.len, old.term, old.digest, old.total)
+                );
+            }
+            stream.frame(&mut expected, STATE, &state.encode_to_vec())?;
+            assert_eq!(bytes, expected);
+            assert_eq!((batch.pos, batch.prev), (stream.pos, stream.prev));
+        }
+        let oversized = Entry {
+            data: vec![0; FRAME_LIMIT],
+            ..Default::default()
+        };
+        assert!(batch
+            .append_batch(&State::default(), &[Entry::default(), oversized])
+            .is_err());
+        assert_eq!((batch.pos, batch.prev), (stream.pos, stream.prev));
+        Ok(())
+    }
 
     fn page() -> Result<Vec<(u64, Pinned)>> {
         let file = Arc::new(tempfile::tempfile()?);
