@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    ApprovalWrite(&'a [u8]),
     GroupProfile(&'a [u8]),
     UserQr(&'a [u8]),
     GroupQr(&'a [u8]),
@@ -146,6 +147,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::ApprovalWrite(data) => crate::approval::write::write_reply(&mut tx, data).await?,
         Command::GroupProfile(data) => crate::channel::profile::write_reply(&mut tx, data).await?,
         Command::UserQr(data) => crate::channel::user_qr::write_reply(&mut tx, data).await?,
         Command::GroupQr(data) => crate::channel::qr::write_reply(&mut tx, data).await?,

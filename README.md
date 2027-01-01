@@ -761,10 +761,11 @@ that always rolls back. It must support the same writes as rename replay.
 GRANT UPDATE (name, description) ON privchat_groups TO message_writer;
 ```
 
-#### Group QR permissions
+#### Group QR and approval permissions
 
-Logic handles group QR lookups (101) and standalone rotation and admission
-(102). Add these grants to the existing standalone roles before startup.
+Logic handles group QR lookups (101), standalone rotation and admission
+(102), approval reads (5) and standalone decisions (107). The serving Msg
+scans expired applications in bounded batches. Add these grants to the existing standalone roles before startup.
 Regional writes continue through Raft membership commands.
 
 ```sql
@@ -772,7 +773,7 @@ GRANT SELECT (qr_key) ON privchat_groups TO channel_writer;
 GRANT UPDATE (qr_key) ON privchat_groups TO message_writer;
 GRANT SELECT, INSERT (request_id, group_id, user_id, method_type, method_ref,
                       status, message, created_at, updated_at, expires_at),
-      UPDATE (status, updated_at)
+      UPDATE (status, updated_at, handler_id, reject_reason)
       ON privchat_group_join_requests TO message_writer;
 ```
 

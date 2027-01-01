@@ -97,13 +97,7 @@ pub async fn handle(
                     .await;
                 None
             }
-            super::Reply::Pending(row) if need_approval => {
-                services
-                    .approval_service
-                    .cache_committed_request(&row)
-                    .await;
-                Some(row)
-            }
+            super::Reply::Pending(row) if need_approval => Some(row),
             _ => return Err(RpcError::internal("扫码入群响应错误")),
         }
     } else if need_approval {

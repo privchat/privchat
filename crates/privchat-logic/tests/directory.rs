@@ -496,6 +496,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             pool: &pool,
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
+        assert!(inactive.change_approval(privchat_logic::approval::write::Command::Expire("unfenced".into())).await.is_err());
         assert!(inactive.group_profile(profile_patch(111, 112, 113)?, false).await.is_err());
         assert!(inactive.user_qr(privchat_logic::channel::user_qr::Request::Rotate(1, "A".repeat(16))).await.is_err());
         assert!(inactive.group_qr(privchat_logic::channel::qr::Request::Rotate(1, 1, "A".repeat(16))).await.is_err());
@@ -2208,7 +2209,7 @@ async fn extended_membership(
         matches!(read(Read::One(request.clone())).await?,Answer::Row(Some(row)) if row.message.as_deref()==Some("申请"))
     );
     assert!(
-        matches!(read(Read::Group(g as u64,None)).await?,Answer::Page(rows,false) if rows.len()==1&&rows[0].request_id==request)
+        matches!(read(Read::Moderated(g as u64,owner as u64,None)).await?,Answer::Page(rows,false) if rows.len()==1&&rows[0].request_id==request)
     );
     assert!(approval::load_pending(pool)
         .await?
@@ -2271,7 +2272,7 @@ async fn extended_membership(
     apply(user, Change::QrJoin { key: key.clone() }).await?;
     assert!(plan(user, Change::AdminDissolve).await.is_err());
     assert!(
-        matches!(read(Read::Group(g as u64,None)).await?,Answer::Page(rows,false) if rows.is_empty())
+        matches!(read(Read::Moderated(g as u64,owner as u64,None)).await?,Answer::Page(rows,false) if rows.is_empty())
     );
     let prefix = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO privchat_group_join_requests(request_id,group_id,user_id,method_type,status,created_at,updated_at) SELECT $1::text||i::text,$2,$3,'qrcode',2,now(),now() FROM generate_series(1,130) i")
@@ -3491,6 +3492,7 @@ async fn check_group_qr(
     assert!(
         matches!(reads.group_qr(join(other,current.clone(),true)).await?,R::Pending(r) if r.request_id!=first.request_id)
     );
+    Box::pin(check_approval_changes(pool,&reads,owner,member,first)).await?;
     sqlx::query("UPDATE privchat_groups SET status=1 WHERE group_id=$1")
         .bind(group as i64)
         .execute(pool)
@@ -3700,5 +3702,137 @@ async fn check_profile(
         Outcome::Updated(_, false, false, None)
     ));
     assert_eq!(state().await?, ("new".into(), 1, 1));
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_approval_changes(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    owner: u64,
+    member: u64,
+    mut row: privchat_logic::application::JoinRequest,
+) -> Result<()> {
+    use privchat_logic::approval::{
+        write::{Command as C, Reply as R},
+        Answer, Read,
+    };
+    let group = row.group_id;
+    let user = row.user_id;
+    let lookup = |q: Read| async move {
+        match &reads.remote {
+            Some(remote) => q.decode_reply(&remote.approval(&q.encode()?).await?),
+            None => q.execute(reads.pool).await,
+        }
+    };
+    assert!(matches!(
+        lookup(Read::Moderated(group, member, None)).await?,
+        Answer::Allowed(false)
+    ));
+    let Answer::Page(pending, false) = lookup(Read::Moderated(group, owner, None)).await? else {
+        anyhow::bail!("missing list")
+    };
+    assert_eq!(pending.len(), 1);
+    let key = pending[0].request_id.clone();
+    let reject = |handler| C::Reject {
+        request: key.clone(),
+        handler,
+        reason: Some("not now".into()),
+    };
+    assert!(reads.change_approval(reject(member)).await.is_err());
+    assert!(matches!(
+        reads.change_approval(reject(owner)).await?,
+        R::Changed
+    ));
+    assert!(matches!(
+        reads.change_approval(reject(owner)).await?,
+        R::Unchanged
+    ));
+    assert!(
+        matches!(lookup(Read::One(key.clone())).await?,Answer::Row(Some(r)) if r.reject_reason.as_deref()==Some("not now"))
+    );
+    row.request_id = Uuid::new_v4().to_string();
+    let expired = row.request_id.clone();
+    assert!(
+        matches!(reads.change_approval(C::Create(row.clone())).await?,R::Pending(r) if r.request_id==expired)
+    );
+    assert!(matches!(
+        reads.change_approval(C::Expire(expired.clone())).await?,
+        R::Unchanged
+    ));
+    sqlx::query("UPDATE privchat_group_join_requests SET expires_at=now()-interval '1 second' WHERE request_id=$1").bind(&expired).execute(pool).await?;
+    assert!(matches!(
+        reads
+            .change_approval(C::Approve {
+                request: expired.clone(),
+                group,
+                user,
+                handler: owner
+            })
+            .await?,
+        R::Unchanged
+    ));
+    assert!(matches!(
+        reads.change_approval(C::Expire(expired)).await?,
+        R::Changed
+    ));
+    row.request_id = Uuid::new_v4().to_string();
+    let key = row.request_id.clone();
+    assert!(
+        matches!(reads.change_approval(C::Create(row.clone())).await?,R::Pending(r) if r.request_id==key)
+    );
+    row.request_id = Uuid::new_v4().to_string();
+    assert!(
+        matches!(reads.change_approval(C::Create(row)).await?,R::Pending(r) if r.request_id==key)
+    );
+    let approve = |user, handler| C::Approve {
+        request: key.clone(),
+        group,
+        user,
+        handler,
+    };
+    assert!(matches!(
+        reads.change_approval(approve(member, owner)).await?,
+        R::Unchanged
+    ));
+    assert!(reads.change_approval(approve(user, member)).await.is_err());
+    sqlx::query("UPDATE privchat_groups SET max_members=3 WHERE group_id=$1")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    assert!(reads.change_approval(approve(user, owner)).await.is_err());
+    sqlx::query("UPDATE privchat_groups SET max_members=500 WHERE group_id=$1")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    // Force the last insert in the membership transaction to fail.
+    let constraint = format!("fail_user_{user}");
+    sqlx::query(&format!("ALTER TABLE privchat_user_channels ADD CONSTRAINT {constraint} CHECK (user_id <> {user}) NOT VALID")).execute(pool).await?;
+    let failed = reads.change_approval(approve(user, owner)).await;
+    sqlx::query(&format!(
+        "ALTER TABLE privchat_user_channels DROP CONSTRAINT {constraint}"
+    ))
+    .execute(pool)
+    .await?;
+    assert!(failed.is_err());
+    assert!(
+        matches!(lookup(Read::Moderated(group,owner,None)).await?,Answer::Page(rows,false) if rows.len()==1)
+    );
+    let count = || {
+        sqlx::query_scalar::<_,i64>("SELECT count(*) FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL").bind(group as i64).bind(user as i64).fetch_one(pool)
+    };
+    assert_eq!(count().await?, 0);
+    let (a, b) = tokio::join!(
+        reads.change_approval(approve(user, owner)),
+        reads.change_approval(approve(user, owner))
+    );
+    assert!(matches!(
+        (a?, b?),
+        (R::Changed, R::Unchanged) | (R::Unchanged, R::Changed)
+    ));
+    assert_eq!(count().await?, 1);
+    assert!(
+        matches!(lookup(Read::Moderated(group,owner,None)).await?,Answer::Page(rows,false) if rows.is_empty())
+    );
     Ok(())
 }

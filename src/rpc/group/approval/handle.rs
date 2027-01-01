@@ -93,26 +93,13 @@ pub async fn handle(
         .map_err(|e| RpcError::internal(format!("获取请求失败: {}", e)))?
         .ok_or_else(|| RpcError::not_found("加群请求不存在".to_string()))?;
 
-    // 3. 获取群组
-    let channel = services
-        .channel_service
-        .get_channel(&request.group_id)
+    if !services
+        .approval_service
+        .moderator(request.group_id, operator_id)
         .await
-        .map_err(|e| RpcError::not_found(format!("群组不存在: {}", e)))?;
-
-    // 4. 验证操作者权限（Owner 或 Admin）
-    let operator_member = channel
-        .members
-        .get(&operator_id)
-        .ok_or_else(|| RpcError::forbidden("您不是群组成员".to_string()))?;
-
-    if !matches!(
-        operator_member.role,
-        crate::model::channel::MemberRole::Owner | crate::model::channel::MemberRole::Admin
-    ) {
-        return Err(RpcError::forbidden(
-            "只有群主或管理员可以审批加群申请".to_string(),
-        ));
+        .map_err(|_| RpcError::internal("审批权限查询失败"))?
+    {
+        return Err(RpcError::forbidden("只有群主或管理员可以审批加群申请"));
     }
 
     // 5. 根据 action 执行审批
@@ -139,13 +126,6 @@ pub async fn handle(
             )
             .await
             .map_err(|e| RpcError::internal(format!("审批入群失败: {}", e)))?;
-
-        // 无论 CAS 输赢都从 DB 回灌 ApprovalService 缓存，保持 pending list 一致。
-        services
-            .approval_service
-            .reload_request(request_id)
-            .await
-            .map_err(|e| RpcError::internal(format!("刷新审批缓存失败: {}", e)))?;
 
         if !approved {
             // CAS loser：申请已被并发/重复审批处理，未做任何改动。

@@ -258,6 +258,8 @@ impl ModerationService {
              AND has_table_privilege('privchat_channel_pts','UPDATE')
              AND has_column_privilege('privchat_users','qr_key','UPDATE')
              AND has_column_privilege('privchat_users','qr_key','SELECT')
+             AND has_column_privilege('privchat_group_join_requests','handler_id','UPDATE')
+             AND has_column_privilege('privchat_group_join_requests','reject_reason','UPDATE')
              AND has_column_privilege('privchat_groups','name','UPDATE')
              AND has_column_privilege('privchat_groups','description','UPDATE')
              AND has_column_privilege('privchat_groups','qr_key','UPDATE')
@@ -1060,8 +1062,12 @@ impl ModerationService {
                 crate::identity::login::planning::serve(pool, data).await?
             }
             Query::Approval(data) => {
-                ensure!(self.planner.is_some(), "approval disabled");
-                crate::approval::serve(&self.pool, data).await?
+                let pool = self.planner.as_ref().or(self.commits.as_ref()).context("approval disabled")?;
+                crate::approval::serve(pool, data).await?
+            }
+            Query::ApprovalWrite(data) => {
+                let pool = self.commits.as_ref().context("approval writes disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::ApprovalWrite(data)).await?
             }
             Query::Membership(channel, user, data) => {
                 let pool = self

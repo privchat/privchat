@@ -1139,7 +1139,7 @@ GRANT SELECT(user_id,user_type,status,display_name,username,qr_key),UPDATE(updat
 GRANT UPDATE(membership_version) ON privchat_channels TO message_writer;
 GRANT SELECT,UPDATE(member_count,updated_at,sync_version,qr_key,name,description) ON privchat_groups TO message_writer;
 GRANT SELECT,INSERT(request_id,group_id,user_id,method_type,method_ref,status,message,created_at,updated_at,expires_at),
-      UPDATE(status,updated_at) ON privchat_group_join_requests TO message_writer;
+      UPDATE(status,updated_at,handler_id,reject_reason) ON privchat_group_join_requests TO message_writer;
 GRANT INSERT(group_id,user_id,role,joined_at,nickname,left_at,updated_at),
       UPDATE(role,joined_at,left_at,updated_at) ON privchat_group_members TO message_writer;
 GRANT INSERT(channel_id,user_id,role,joined_at),UPDATE(role,joined_at,left_at)

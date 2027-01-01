@@ -274,6 +274,7 @@ pub struct ChatServer {
     message_dispatcher: Arc<MessageDispatcher>,
     /// 频道服务（原会话服务）
     channel_service: Arc<crate::service::ChannelService>,
+    approval_service: Arc<crate::service::ApprovalService>,
     /// 好友关系服务（管理 API 资料变更的可见用户收件人解析）
     friend_service: Arc<crate::service::FriendService>,
     privacy_service: Arc<crate::service::PrivacyService>,
@@ -813,17 +814,13 @@ impl ChatServer {
         // 创建审批服务（#72A：pending 申请持久化到 DB，重启不丢）
         let approval_repo = Arc::new(crate::repository::ApprovalRepository::new(pool.clone()));
         let moderation = approval_repo.moderation.clone();
+        let approval_writer = approval_repo.writer.clone();
         let approval_service = Arc::new(crate::service::ApprovalService::new(approval_repo));
-        // 启动从 DB 恢复所有 pending 申请进缓存；失败不阻塞启动（降级为空缓存）。
-        match approval_service.load_pending().await {
-            Ok(n) => info!("✅ 审批服务初始化完成（恢复 {} 条 pending）", n),
-            Err(e) => warn!("⚠️ 群审批 pending 恢复失败（不阻塞启动）: {}", e),
-        }
-
         // 创建会话服务（需要在其他服务之前创建，因为其他服务可能依赖它）
         info!("🔧 初始化会话服务...");
         let mut channels = crate::service::ChannelService::new_with_repository(channel_repository.clone());
         channels.moderation = moderation;
+        channels.channel_writer = approval_writer;
         let channel_service = Arc::new(channels);
         // 新建 DM 的 channel 失效由 ChannelService 统一发（五个创建入口共用一条出口）。
         channel_service
@@ -1860,6 +1857,7 @@ impl ChatServer {
             message_counters: Default::default(),
             message_dispatcher: Arc::new(message_dispatcher),
             channel_service,
+            approval_service,
             friend_service,
             privacy_service,
             file_service,
@@ -2071,6 +2069,7 @@ impl ChatServer {
             // Keep the coordinator's nested send/commit future off the
             // transport worker stack. Dropping the select still cancels it.
             result = Box::pin(self.run_login_notices()) => result,
+            result = Box::pin(self.run_approval_expiry()) => result,
             result = self.notice_worker.run_notices(self.msg_directory.as_ref()) => result,
             signal = Self::wait_for_shutdown_signal() => {
                 info!("Received shutdown signal: {signal}");
@@ -2243,6 +2242,27 @@ impl ChatServer {
             subscribe_manager: self.subscribe_manager.clone(),
             presence_service: self.presence_service.clone(),
             qr_login_publisher: self.qr_login_publisher.clone(),
+        }
+    }
+
+    // Scoped to the serving coordinator. Dropping the serve loop cancels the
+    // scan, and Logic still fences every individual mutation.
+    async fn run_approval_expiry(&self) -> Result<(), ServerError> {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            tokio::time::sleep(delay).await;
+            if self.msg_directory.as_ref().is_some_and(|v| !v.serving_confirmed()) {
+                delay = Duration::from_secs(1);
+                continue;
+            }
+            delay = match self.approval_service.cleanup_expired_requests().await {
+                Ok(128) => Duration::from_secs(1),
+                Ok(_) => Duration::from_secs(60),
+                Err(e) => {
+                    warn!("approval expiry scan failed: {e}");
+                    Duration::from_secs(30)
+                }
+            };
         }
     }
 

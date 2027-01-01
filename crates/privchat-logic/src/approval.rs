@@ -1,4 +1,5 @@
 //! PostgreSQL owner for join requests. Lists use a stable time and ID order.
+pub mod write;
 use crate::application::{JoinMethod, JoinRequest, JoinRequestStatus};
 use anyhow::{ensure, Result};
 use bincode::Options;
@@ -143,6 +144,8 @@ pub enum Read {
     Group(u64, Option<Cursor>),
     History(u64, Option<Cursor>),
     Expired(DateTime<Utc>),
+    Moderated(u64, u64, Option<Cursor>),
+    Moderator(u64,u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +154,7 @@ pub enum Answer {
     QrChanged,
     Page(Vec<JoinRequest>, bool),
     Expired(Vec<String>),
+    Allowed(bool),
 }
 
 fn codec() -> impl Options {
@@ -192,14 +196,27 @@ impl Read {
                     .bind(group).bind(user).fetch_optional(pool).await?;
                 Ok(Answer::Row(row.map(Into::into)))
             }
-            Self::Group(subject,cursor)|Self::History(subject,cursor)=>{
-                let predicate=if matches!(self,Self::Group(..)){"group_id=$1 AND status=0"}else{"user_id=$1"};
+            Self::Moderator(group,actor)=>{
+                let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups g JOIN privchat_group_members m USING(group_id) WHERE g.group_id=$1 AND g.status=0 AND m.user_id=$2 AND m.role IN (0,1) AND m.left_at IS NULL)")
+                    .bind(id(*group)?).bind(id(*actor)?).fetch_one(pool).await?;
+                Ok(Answer::Allowed(ok))
+            }
+            Self::Group(..)=>anyhow::bail!("moderator required"),
+            Self::History(subject,cursor)|Self::Moderated(subject,_,cursor)=>{
+                let mut tx=pool.begin().await?;
+                if let Self::Moderated(_,actor,_)=self{
+                    let ok:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups g JOIN privchat_group_members m USING(group_id) WHERE g.group_id=$1 AND g.status=0 AND m.user_id=$2 AND m.role IN (0,1) AND m.left_at IS NULL FOR SHARE OF g,m)")
+                        .bind(id(*subject)?).bind(id(*actor)?).fetch_one(&mut *tx).await?;
+                    if !ok {return Ok(Answer::Allowed(false))}
+                }
+                let predicate=if matches!(self,Self::Moderated(..)){"group_id=$1 AND status=0"}else{"user_id=$1"};
                 let sql=format!(r#"SELECT * FROM privchat_group_join_requests WHERE {predicate}
                     AND ($2::timestamptz IS NULL OR (created_at,request_id COLLATE "C") < ($2,$3))
                     ORDER BY created_at DESC, request_id COLLATE "C" DESC LIMIT $4"#);
                 let rows=sqlx::query_as::<_,JoinRequestRow>(&sql)
                     .bind(id(*subject)?).bind(cursor.as_ref().map(|c|c.0)).bind(cursor.as_ref().map(|c|&c.1))
-                    .bind((PAGE+1) as i64).fetch_all(pool).await?;
+                    .bind((PAGE+1) as i64).fetch_all(&mut *tx).await?;
+                tx.commit().await?;
                 let mut more=rows.len()>PAGE;
                 let mut out=Vec::new();
                 let mut size=16;
@@ -233,7 +250,8 @@ impl Read {
                 r.group_id == *group && r.user_id == *user && r.status == JoinRequestStatus::Pending
             }),
             (Self::Expired(_), Answer::Expired(ids)) => ids.len() <= 128,
-            (Self::Group(_, cursor) | Self::History(_, cursor), Answer::Page(rows, more)) => {
+            (Self::Moderator(..), Answer::Allowed(_)) | (Self::Moderated(..), Answer::Allowed(false)) => true,
+            (Self::History(_, cursor) | Self::Moderated(_, _, cursor), Answer::Page(rows, more)) => {
                 ensure!(
                     rows.len() <= PAGE && (!more || !rows.is_empty()),
                     "invalid approval page"
@@ -245,7 +263,7 @@ impl Read {
                     prev = Some(current);
                     ensure!(
                         match self {
-                            Self::Group(g, _) =>
+                            Self::Moderated(g, _, _) =>
                                 row.group_id == *g && row.status == JoinRequestStatus::Pending,
                             Self::History(u, _) => row.user_id == *u,
                             _ => false,

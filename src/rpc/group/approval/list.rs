@@ -73,34 +73,14 @@ pub async fn handle(
     // 操作者由服务端从鉴权会话取，绝不信任客户端传的 operator_id。
     let operator_id = crate::rpc::get_current_user_id(&ctx)?;
 
-    // 1. 获取群组
-    let channel = services
-        .channel_service
-        .get_channel(&group_id)
-        .await
-        .map_err(|e| RpcError::not_found(format!("群组不存在: {}", e)))?;
-
-    // 2. 验证操作者权限（Owner 或 Admin）
-    let operator_member = channel
-        .members
-        .get(&operator_id)
-        .ok_or_else(|| RpcError::forbidden("您不是群组成员".to_string()))?;
-
-    if !matches!(
-        operator_member.role,
-        crate::model::channel::MemberRole::Owner | crate::model::channel::MemberRole::Admin
-    ) {
-        return Err(RpcError::forbidden(
-            "只有群主或管理员可以查看审批列表".to_string(),
-        ));
-    }
-
-    // 3. 获取待审批请求
     let requests = services
         .approval_service
-        .get_pending_requests_by_group(group_id)
+        .get_pending_requests_by_group(group_id, operator_id)
         .await
-        .map_err(|e| RpcError::internal(format!("获取审批列表失败: {}", e)))?;
+        .map_err(|e| match e {
+            crate::error::ServerError::Forbidden(msg) => RpcError::forbidden(msg),
+            _ => RpcError::internal("获取审批列表失败"),
+        })?;
 
     // 4. 转换为 JSON 格式
     let requests_json: Vec<Value> = requests

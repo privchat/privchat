@@ -16,7 +16,7 @@
 // limitations under the License.
 
 //! 群入群审批申请仓库（#72A）—— pending 申请持久化到 Postgres，作为真实数据源。
-//! ApprovalService 只是内存缓存：启动从这里加载 pending，运行期 write-through。
+//! Lookup and mutations use Logic in both split modes.
 //! 表结构见 `migrations/012_group_join_requests.sql`。
 
 use crate::error::{Result, ServerError};
@@ -30,21 +30,26 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ApprovalRepository {
     pub(crate) moderation: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
+    pub(crate) writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pool: Arc<PgPool>,
 }
 
-use privchat_logic::approval::{self, Answer, Read};
+use privchat_logic::approval::{
+    write::{Command, Reply},
+    Answer, Read,
+};
 
 impl ApprovalRepository {
     pub fn new(pool: Arc<PgPool>) -> Self {
         Self {
             pool,
             moderation: Arc::default(),
+            writer: Arc::default(),
         }
     }
 
     async fn read(&self, query: Read) -> Result<Answer> {
-        let Some(view) = self.moderation.get() else {
+        let Some(view) = self.moderation.get().or_else(|| self.writer.get()) else {
             return query.execute(&self.pool).await.map_err(regional::failure);
         };
         let remote = privchat_internal::directory_link::moderation::Remote {
@@ -56,17 +61,23 @@ impl ApprovalRepository {
         query.decode_reply(&reply).map_err(regional::failure)
     }
 
-    async fn list(&self, subject: u64, group: bool) -> Result<Vec<JoinRequest>> {
+    async fn list(&self, subject: u64, actor: Option<u64>) -> Result<Vec<JoinRequest>> {
         let mut cursor = None;
         let mut all = Vec::new();
         loop {
-            let query = if group {
-                Read::Group(subject, cursor)
+            let query = if let Some(actor) = actor {
+                Read::Moderated(subject, actor, cursor)
             } else {
                 Read::History(subject, cursor)
             };
-            let Answer::Page(rows, more) = self.read(query).await? else {
-                return Err(regional::failure("invalid approval list"));
+            let (rows, more) = match self.read(query).await? {
+                Answer::Page(rows, more) => (rows, more),
+                Answer::Allowed(false) => {
+                    return Err(ServerError::Forbidden(
+                        "只有群主或管理员可以查看审批列表".into(),
+                    ))
+                }
+                _ => return Err(regional::failure("invalid approval list")),
             };
             cursor = rows
                 .last()
@@ -78,7 +89,31 @@ impl ApprovalRepository {
         }
     }
 
-    pub(crate) async fn regional_create(&self, req: &JoinRequest) -> Result<JoinRequest> {
+    async fn write(&self, cmd: Command) -> Result<Reply> {
+        let reads = privchat_logic::channel::entities::Reads {
+            pool: &self.pool,
+            remote: self.writer.get().map(|view| {
+                privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                }
+            }),
+        };
+        reads.change_approval(cmd).await.map_err(regional::failure)
+    }
+    pub(crate) async fn moderator(&self, group: u64, actor: u64) -> Result<bool> {
+        match self.read(Read::Moderator(group, actor)).await? {
+            Answer::Allowed(ok) => Ok(ok),
+            _ => Err(regional::failure("invalid approval role")),
+        }
+    }
+    pub(crate) async fn create(&self, req: &JoinRequest) -> Result<JoinRequest> {
+        if !regional::enabled() {
+            return match self.write(Command::Create(req.clone())).await? {
+                Reply::Pending(r) => Ok(r),
+                _ => Err(regional::failure("invalid application reply")),
+            };
+        }
         let _guard = regional::order().await.map_err(regional::failure)?;
         let qr = match &req.method {
             JoinMethod::QRCode { qr_code_id } => Some(qr_code_id.clone()),
@@ -132,7 +167,7 @@ impl ApprovalRepository {
     }
 
     pub(crate) async fn user_history(&self, user: u64) -> Result<Vec<JoinRequest>> {
-        self.list(user, false).await
+        self.list(user, None).await
     }
 
     pub(crate) async fn expired_ids(&self, now: DateTime<Utc>) -> Result<Vec<String>> {
@@ -140,60 +175,6 @@ impl ApprovalRepository {
             Answer::Expired(ids) => Ok(ids),
             _ => Err(regional::failure("invalid approval expiry response")),
         }
-    }
-
-    /// 插入一条新申请（创建时 status=Pending）。
-    pub async fn insert(&self, req: &JoinRequest) -> Result<()> {
-        if regional::enabled() {
-            let actual = self.regional_create(req).await?;
-            if actual.request_id != req.request_id {
-                return Err(ServerError::Validation("pending request exists".into()));
-            }
-            return Ok(());
-        }
-        approval::insert(&self.pool, req)
-            .await
-            .map_err(regional::failure)
-    }
-
-    /// 更新状态（approve / reject / expire）。写入 handler_id / reject_reason / updated_at。
-    pub async fn update_status(
-        &self,
-        request_id: &str,
-        status: JoinRequestStatus,
-        handler_id: Option<u64>,
-        reject_reason: Option<&str>,
-        updated_at: DateTime<Utc>,
-    ) -> Result<()> {
-        if regional::enabled() {
-            if !self
-                .update_status_cas_pending(
-                    request_id,
-                    status,
-                    handler_id,
-                    reject_reason,
-                    updated_at,
-                )
-                .await?
-            {
-                return Err(ServerError::Validation(
-                    "request is no longer pending".into(),
-                ));
-            }
-            return Ok(());
-        }
-        approval::update(
-            &self.pool,
-            request_id,
-            status,
-            handler_id,
-            reject_reason,
-            updated_at,
-            false,
-        )
-        .await
-        .map_err(regional::failure)?;
-        Ok(())
     }
 
     /// #72A.1 CAS：仅当当前 status=pending(0) 才更新为 [status]；返回是否命中（false = 0 行 = 已被并发/重复处理）。
@@ -241,17 +222,20 @@ impl ApprovalRepository {
             .map_err(regional::failure)?;
             return Ok(true);
         }
-        approval::update(
-            &self.pool,
-            request_id,
-            status,
-            handler_id,
-            reject_reason,
-            updated_at,
-            true,
-        )
-        .await
-        .map_err(regional::failure)
+        let cmd = match (status, handler_id) {
+            (JoinRequestStatus::Rejected, Some(handler)) => Command::Reject {
+                request: request_id.into(),
+                handler,
+                reason: reject_reason.map(str::to_owned),
+            },
+            (JoinRequestStatus::Expired, None) => Command::Expire(request_id.into()),
+            _ => {
+                return Err(ServerError::Validation(
+                    "approval requires atomic membership change".into(),
+                ))
+            }
+        };
+        Ok(matches!(self.write(cmd).await?, Reply::Changed))
     }
 
     pub async fn get(&self, request_id: &str) -> Result<Option<JoinRequest>> {
@@ -261,17 +245,11 @@ impl ApprovalRepository {
         }
     }
 
-    pub async fn load_all_pending(&self) -> Result<Vec<JoinRequest>> {
-        // Regional recovery may still be projecting. No startup cache is authoritative there.
-        if regional::enabled() || self.moderation.get().is_some() {
-            return Ok(Vec::new());
-        }
-        approval::load_pending(&self.pool)
-            .await
-            .map_err(regional::failure)
-    }
-
-    pub async fn list_pending_by_group(&self, group_id: u64) -> Result<Vec<JoinRequest>> {
-        self.list(group_id, true).await
+    pub async fn list_pending_by_group(
+        &self,
+        group_id: u64,
+        actor: u64,
+    ) -> Result<Vec<JoinRequest>> {
+        self.list(group_id, Some(actor)).await
     }
 }

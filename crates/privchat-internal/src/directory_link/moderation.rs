@@ -103,6 +103,7 @@ pub enum Query<'a> {
     Relationship(&'a [u8], bool),
     LoginWrite(&'a [u8]),
     LoginPlan(&'a [u8]),
+    ApprovalWrite(&'a [u8]),
     Approval(&'a [u8]),
     Claim(i64, &'a str, u64, bool),
 }
@@ -498,6 +499,14 @@ impl<'a> Query<'a> {
                 b.put_u8(26);
                 b.extend_from_slice(data);
             }
+            Self::ApprovalWrite(data) => {
+                ensure!(
+                    (1..=MAX_CHANGE).contains(&data.len()),
+                    "invalid approval write"
+                );
+                b.put_u8(107);
+                b.extend_from_slice(data);
+            }
             Self::Approval(data) => {
                 ensure!(
                     (1..=MAX_CHANGE).contains(&data.len()),
@@ -746,6 +755,13 @@ impl<'a> Query<'a> {
         if kind == 26 {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid login plan");
             return Ok((token, Self::LoginPlan(r.0)));
+        }
+        if kind == 107 {
+            ensure!(
+                (1..=MAX_CHANGE).contains(&r.0.len()),
+                "invalid approval write"
+            );
+            return Ok((token, Self::ApprovalWrite(r.0)));
         }
         if kind == 5 {
             ensure!(
@@ -1548,6 +1564,11 @@ impl Remote<'_> {
         let response = self.view.moderation_call(Query::LoginPlan(data), self.trace).await?;
         ensure!((4..=MAX_CHANGE).contains(&response.len()), "login plan refused");
         Ok(response)
+    }
+    pub async fn approval_write(&self, data: &[u8]) -> Result<Bytes> {
+        self.view
+            .moderation_call(Query::ApprovalWrite(data), self.trace)
+            .await
     }
     pub async fn approval(&self, data: &[u8]) -> Result<Bytes> {
         self.view
