@@ -735,6 +735,15 @@ kept conservative and reflects the current server code rather than the older
 - `account/search/query`, `by-qrcode`, `account/user/detail`, share_card; `account/privacy/get`, `update`; source verification
 
 #### File upload/download
+
+Logic owns attachment placement, claim replay and metadata transactions.
+Embedded uploads publish verified bytes through a callback before Logic commits.
+If publication fails, Logic rolls back the placement. If the process dies after
+publication, a retry checks the existing object's digest and size before reuse.
+Independent File workers use private staging and authenticated completion
+requests. They do not require PostgreSQL credentials. Both paths return the
+stored ciphertext metadata when concurrent uploads converge on one object.
+
 - `file/request_upload_token`, `upload_callback`, `validate_token`; HTTP file server (port **9880**); **multi-backend** (local FS + S3/OSS/COS/MinIO/Garage via OpenDAL, `default_storage_source_id`); token and URL validation
 
 #### Devices

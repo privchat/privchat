@@ -140,31 +140,25 @@ pub(crate) trait CallbackLookup: Sync {
 struct RepoLookup<'a> {
     files: &'a crate::service::file_service::FileService,
     // Request-local only. Reuse the exact row returned by authenticated Logic.
-    remote: std::sync::OnceLock<crate::service::file_service::FileMetadata>,
+    claimed: std::sync::OnceLock<crate::service::file_service::FileMetadata>,
 }
 
 #[async_trait::async_trait]
 impl CallbackLookup for RepoLookup<'_> {
     async fn find_claimed(&self, uploader_id: u64, key: &str) -> Result<Option<u64>, String> {
-        if let Some(owner) = self.files.remote_file_issuer() {
-            let mut hash = [0; 32];
-            hex::decode_to_slice(key, &mut hash).map_err(|e| e.to_string())?;
-            let query = privchat_internal::directory_link::claim::Claim {
-                user: uploader_id, key: hash, create: None,
-            };
-            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-            let Some(row) = owner.claim_file(&query, trace).await
-                .map_err(|_| "remote claim lookup unavailable".to_string())? else {
-                return Ok(None);
-            };
-            let id = row.file_id;
-            self.remote.set(row).map_err(|_| "duplicate callback lookup".to_string())?;
-            return Ok(Some(id));
-        }
-        self.files
-            .find_claimed(uploader_id, key)
-            .await
-            .map_err(|e| e.to_string())
+        let mut hash = [0; 32];
+        hex::decode_to_slice(key, &mut hash).map_err(|e| e.to_string())?;
+        let query = privchat_internal::directory_link::claim::Claim {
+            user: uploader_id, key: hash, create: None,
+        };
+        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+        let Some(row) = self.files.claim_file(&query, trace).await
+            .map_err(|_| "claim lookup unavailable".to_string())? else {
+            return Ok(None);
+        };
+        let id = row.file_id;
+        self.claimed.set(row).map_err(|_| "duplicate callback lookup".to_string())?;
+        Ok(Some(id))
     }
 }
 
@@ -286,9 +280,9 @@ pub async fn verify_non_chunked_callback(
         .map_err(|e| RpcError::internal(e.to_string()))?;
     let lookup = RepoLookup {
         files: file_service,
-        remote: std::sync::OnceLock::new(),
+        claimed: std::sync::OnceLock::new(),
     };
-    let cached = &lookup.remote;
+    let cached = &lookup.claimed;
     authorise_callback(
         &session_root,
         &token_info,

@@ -865,7 +865,7 @@ impl ChatServer {
         let file_service = Arc::new(crate::service::FileService::new(
             file_storage_sources,
             config.file_default_storage_source_id,
-            pool.clone(),
+            privchat_logic::file_upload::FileUploadRepository::new(pool.clone()),
         ));
         file_service
             .init()

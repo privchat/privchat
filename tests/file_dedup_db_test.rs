@@ -70,8 +70,8 @@ async fn cleanup(pool: &sqlx::PgPool) {
 /// 原始上传：OWNER 传了一份文件。
 ///
 /// 🔴 身份与物理坐标都落在**对象行**上，文件行只是一条引用。
-async fn seed_original(repo: &FileUploadRepository) -> FileMetadata {
-    let object_id = seed_object(repo.pool(), SHA, SHARED_PATH).await;
+async fn seed_original(pool: &sqlx::PgPool, repo: &FileUploadRepository) -> FileMetadata {
+    let object_id = seed_object(pool, SHA, SHARED_PATH).await;
     let file_id = repo.next_file_id().await.expect("file id");
     let meta = FileMetadata {
         file_id,
@@ -167,7 +167,7 @@ async fn a_second_sender_gets_their_own_row_over_the_same_file() {
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
 
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
 
     // 探测：按 内容摘要 + 类型 + 大小 找。
     let found = repo
@@ -231,7 +231,7 @@ async fn deleting_one_row_keeps_the_file_while_others_point_at_it() {
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
 
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
     let mine = claim_for(&repo, original.object.object_id, OTHER as u64, "mine.png", "image/png").await;
 
     assert!(
@@ -297,7 +297,7 @@ async fn concurrent_first_uploads_converge_on_one_physical_file() {
 /// 🔴 此前这里抄了一份生产 SQL。抄件只能证明抄件自洽：改了生产的判据，
 /// 先红的是测试，而测试证明不了产品。现在两边调的是同一个函数。
 async fn converge(pool: &sqlx::PgPool, uploader: i64, my_path: &str) -> String {
-    use privchat::service::file_service::{converge_upload, UploadPlacement};
+    use privchat_logic::placement::{converge_upload, UploadPlacement};
 
     let repo = FileUploadRepository::new(Arc::new(pool.clone()));
     let file_id = repo.next_file_id().await.expect("file id");
@@ -356,7 +356,7 @@ async fn claiming_a_file_that_was_just_deleted_is_refused() {
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
 
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
     // 模拟「claim 已经读到了对象」：拿着这份快照，但那个**物理对象**随后被 GC 掉。
     //
     // 🔴 判据换成删对象，不是删引用行：引用行的删除不再牵动物理对象（那正是
@@ -413,7 +413,7 @@ async fn replaying_a_claim_returns_the_same_file_id() {
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
 
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
     let key = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
 
     let first = repo
@@ -506,13 +506,13 @@ fn a_client_that_declares_no_digest_is_not_size_checked() {
 ///   4. B 拿到锁，复查发现对象已经没了，退回自己那份。
 #[tokio::test]
 async fn convergence_falls_back_when_the_path_is_deleted_while_it_waits() {
-    use privchat::service::file_service::{converge_upload, UploadPlacement};
+    use privchat_logic::placement::{converge_upload, UploadPlacement};
 
     let _guard = fixture_lock().lock().await;
     let Some(pool) = pool().await else { return };
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
 
     // 1. A 抢先占住对象锁。
     let object_id = original.object.object_id as i64;
@@ -597,9 +597,9 @@ async fn replaying_a_claim_through_the_service_returns_the_same_file_id() {
     cleanup(&pool).await;
 
     let repo = FileUploadRepository::new(pool.clone());
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
 
-    let file_service = Arc::new(FileService::new(Vec::new(), 0, pool.clone()));
+    let file_service = Arc::new(FileService::new(Vec::new(), 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
     let token_service = Arc::new(UploadTokenService::new());
     let token = token_service
         .generate_token(
@@ -840,7 +840,7 @@ async fn a_claim_does_not_lock_the_message_domain() {
     let Some(pool) = pool().await else { return };
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
     let msg = seed_reference_for(&pool, 0, original.file_id).await;
 
     // claim 与撤回同时发生。
@@ -934,7 +934,7 @@ async fn dropping_one_reference_keeps_the_object_claimable() {
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
 
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
     // 第二个用户取用同一份内容。
     let second = claim_for(&repo, original.object.object_id, OTHER as u64, "second.png", "image/png").await;
 
@@ -1008,7 +1008,7 @@ async fn a_claimer_is_authorized_against_the_record_they_can_actually_read() {
 
     // 较老的一条：OWNER 上传，挂在 charlie 读不到的地方（不建任何引用即可——
     // 无引用时只有上传者可读）。
-    let older = seed_original(&repo).await;
+    let older = seed_original(&pool, &repo).await;
     // 较新的一条：同 hash、同物理路径，挂在 charlie 在的群里。
     let mut newer = older.clone();
     newer.file_id = repo.next_file_id().await.expect("file id");
@@ -1070,7 +1070,7 @@ async fn a_claimer_is_authorized_against_the_record_they_can_actually_read() {
     .expect("charlie participant row");
     seed_message_ref(&pool, MSG, GROUP, newer.file_id).await;
 
-    let file_service = Arc::new(FileService::new(Vec::new(), 0, pool.clone()));
+    let file_service = Arc::new(FileService::new(Vec::new(), 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
     let token_service = Arc::new(UploadTokenService::new());
     let token = token_service
         .generate_token(
@@ -1126,7 +1126,7 @@ async fn a_lock_timeout_is_retryable_not_terminal() {
     let Some(pool) = pool().await else { return };
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
 
     // 别人占着同一把对象锁不放。
     let mut squatter = pool.begin().await.expect("squatter tx");
@@ -1204,10 +1204,10 @@ async fn holding_the_frozen_digest_is_enough_to_claim() {
     let Some(pool) = pool().await else { return };
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
 
     // 关键：**不**建立任何引用/成员关系。OTHER 只是知道那串摘要而已。
-    let file_service = Arc::new(FileService::new(Vec::new(), 0, pool.clone()));
+    let file_service = Arc::new(FileService::new(Vec::new(), 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
     let token_service = Arc::new(UploadTokenService::new());
     let token = token_service
         .generate_token(
@@ -1334,7 +1334,7 @@ async fn direct_and_group_members_are_authorized_without_participant_rows() {
     .expect("group member");
 
     for (msg, channel) in [(DM_MSG, DM), (GROUP_MSG, GROUP)] {
-        let original = seed_original(&repo).await;
+        let original = seed_original(&pool, &repo).await;
         sqlx::query("DELETE FROM privchat_message_file_refs WHERE message_id = $1")
             .bind(msg)
             .execute(pool.as_ref())
@@ -1400,7 +1400,7 @@ async fn a_claim_still_succeeds_after_the_source_message_is_revoked() {
     let Some(pool) = pool().await else { return };
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
-    let original = seed_original(&repo).await;
+    let original = seed_original(&pool, &repo).await;
 
     sqlx::query("UPDATE privchat_messages SET revoked = true WHERE message_id = 970002")
         .execute(pool.as_ref())
@@ -1451,9 +1451,9 @@ async fn a_token_can_only_be_used_for_its_own_purpose() {
     cleanup(&pool).await;
     let repo = FileUploadRepository::new(pool.clone());
     // 库里得有这份内容，purpose 隔离才谈得上"本来能成"。
-    let _original = seed_original(&repo).await;
+    let _original = seed_original(&pool, &repo).await;
 
-    let file_service = Arc::new(FileService::new(Vec::new(), 0, pool.clone()));
+    let file_service = Arc::new(FileService::new(Vec::new(), 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
     let token_service = Arc::new(UploadTokenService::new());
 
     let identity = || UploadIdentity {
@@ -1532,7 +1532,7 @@ async fn a_token_can_only_be_used_for_its_own_purpose() {
 ///      路径上表现成不同错误。
 #[tokio::test]
 async fn a_content_lock_timeout_is_retryable_not_terminal() {
-    use privchat::service::file_service::{converge_upload, UploadPlacement};
+    use privchat_logic::placement::{converge_upload, UploadPlacement};
 
     let _guard = fixture_lock().lock().await;
     let Some(pool) = pool().await else { return };
@@ -1567,7 +1567,7 @@ async fn a_content_lock_timeout_is_retryable_not_terminal() {
     squatter.rollback().await.ok();
 
     assert!(
-        matches!(result, Err(privchat::error::ServerError::ServiceUnavailable(_))),
+        matches!(result, Err(privchat_logic::placement::PlacementError::ServiceUnavailable(_))),
         "锁等待超时必须是可重试的 ServiceUnavailable，实际: {result:?}"
     );
     assert!(
@@ -1580,7 +1580,7 @@ async fn a_content_lock_timeout_is_retryable_not_terminal() {
 
 #[tokio::test]
 async fn placement_checks_identity_before_reusing_a_physical_path() {
-    use privchat::service::file_service::{converge_upload, UploadPlacement};
+    use privchat_logic::placement::{converge_upload, UploadPlacement};
     let _guard = fixture_lock().lock().await;
     let Some(pool) = pool().await else { return };
     let mut tx = pool.begin().await.unwrap();
@@ -1630,7 +1630,7 @@ async fn logic_returns_winning_ciphertext_and_rolls_back_conflicting_reservation
     let _guard = fixture_lock().lock().await;
     let Some(pool) = pool().await else { return };
     cleanup(&pool).await;
-    let original = seed_original(&FileUploadRepository::new(pool.clone())).await;
+    let original = seed_original(&pool, &FileUploadRepository::new(pool.clone())).await;
     let uploads = Uploads::new(pool.clone());
     let id = uploads.next_file_id().await.unwrap();
     let upload = |digest: String| PublishedUpload {
@@ -1653,8 +1653,24 @@ async fn logic_returns_winning_ciphertext_and_rolls_back_conflicting_reservation
             encryption_key_id: 2,
         },
     };
-    for _ in 0..2 {
-        let stored = uploads.record_published(upload(SHA.to_owned())).await.unwrap();
+    let failed_digest = format!("{id:064x}");
+    let failed = uploads.publish_with(upload(failed_digest.clone()), |duplicate| async move {
+        assert!(!duplicate);
+        Err(privchat::error::ServerError::Internal("injected File publication failure".into()))
+    }).await;
+    assert!(matches!(failed, Err(privchat::error::ServerError::Internal(_))));
+    assert!(uploads.get_by_file_id(id).await.unwrap().is_none());
+    assert!(uploads.find_object_by_plaintext_sha256(&failed_digest).await.unwrap().is_none());
+
+    for embedded in [true, false] {
+        let stored = if embedded {
+            uploads.publish_with(upload(SHA.to_owned()), |duplicate| async move {
+                assert!(duplicate);
+                Ok::<_, privchat::error::ServerError>(())
+            }).await.unwrap()
+        } else {
+            uploads.record_published(upload(SHA.to_owned())).await.unwrap()
+        };
         assert_eq!(stored.file_id, id);
         assert_eq!(stored.uploader_id, OTHER as u64);
         assert_eq!(stored.object.object_id, original.object.object_id);

@@ -130,9 +130,29 @@ impl FileUploadRepository {
         Self { pool }
     }
 
-    /// 底层连接池。删除时要在事务里锁住共享同一物理文件的行。
-    pub fn pool(&self) -> &PgPool {
-        self.pool.as_ref()
+    pub async fn object_exists(&self, digest: [u8; 32]) -> sqlx::Result<bool> {
+        object_exists(&self.pool, digest).await
+    }
+
+    pub async fn matches_callback(&self, user: i64, file: i64, digest: &[u8; 32]) -> sqlx::Result<bool> {
+        matches_callback(&self.pool, user, file, digest).await
+    }
+
+    pub async fn download_access(&self, user: u64, file: u64)
+        -> anyhow::Result<privchat_internal::file_access::Access>
+    {
+        crate::file_access::lookup(&self.pool, user, file).await
+    }
+
+    #[cfg(feature = "directory-link")]
+    pub async fn open_private(
+        &self,
+        owner: &privchat_internal::file_open::Opener,
+        ids: privchat_internal::file_open::SessionIds,
+        input: privchat_internal::file_open::NewSession,
+        trace: uuid::Uuid,
+    ) -> anyhow::Result<privchat_internal::file_open::Opened> {
+        crate::file_grant::open_private(&self.pool, owner, ids, input, trace).await
     }
 
     /// 秒传预检：按**明文摘要**找物理对象。**不写任何东西。**
@@ -369,12 +389,42 @@ impl FileUploadRepository {
     }
     pub(crate) async fn record_in(
         &self,
-        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
         upload: PublishedUpload,
         callback: Option<&[u8]>,
     ) -> Result<FileMetadata> {
+        self.commit_upload(tx, upload, callback, |_| std::future::ready(Ok(()))).await
+    }
+
+    /// Embedded File performs byte I/O only. Never pass the transaction to the
+    /// publisher. Cancellation or publication failure drops the pending placement.
+    pub async fn publish_with<E, F, Fut>(&self, upload: PublishedUpload, publish: F)
+        -> std::result::Result<FileMetadata, E>
+    where
+        E: From<PlacementError>,
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    {
+        let tx = self.pool.begin().await
+            .map_err(|e| Self::map_lock_error("开启上传收敛事务失败", e))?;
+        self.commit_upload(tx, upload, None, publish).await
+    }
+
+    async fn commit_upload<E, F, Fut>(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        upload: PublishedUpload,
+        callback: Option<&[u8]>,
+        publish: F,
+    ) -> std::result::Result<FileMetadata, E>
+    where
+        E: From<PlacementError>,
+        F: FnOnce(bool) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    {
         let input = upload.placement;
         let placement = crate::placement::converge_upload(&mut tx, &input).await?;
+        publish(placement.duplicate).await?;
         let meta = FileMetadata {
             file_id: upload.file_id,
             original_filename: upload.original_filename,
@@ -400,17 +450,7 @@ impl FileUploadRepository {
                 encryption_key_id: placement.encryption_key_id,
             },
         };
-        self.finish_with_callback(tx, &meta, callback).await
-    }
-
-    /// Resolve replay and deduplication against the actual stored object.
-    /// The returned digest and size must describe the winning ciphertext.
-    pub async fn finish_publication(
-        &self,
-        tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        meta: &FileMetadata,
-    ) -> Result<FileMetadata> {
-        self.finish_with_callback(tx, meta, None).await
+        Ok(self.finish_with_callback(tx, &meta, callback).await?)
     }
 
     async fn finish_with_callback(
@@ -665,7 +705,7 @@ impl FileUploadRepository {
 impl FileUploadRepository {
     /// Only authenticated issuers may send a create request after validating
     /// a claim token. A lookup is always restricted to its original uploader.
-    pub(crate) async fn claim(
+    pub async fn claim(
         &self,
         q: &privchat_internal::directory_link::claim::Claim,
     ) -> Result<Option<FileMetadata>> {

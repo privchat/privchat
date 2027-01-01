@@ -50,7 +50,7 @@ async fn rig() -> Rig {
         region: None,
         addressing_style: None,
     };
-    let file_service = FileService::new(vec![source], 0, pool);
+    let file_service = FileService::new(vec![source], 0, privchat_logic::file_upload::FileUploadRepository::new(pool));
     file_service.init().await.expect("init storage");
     Rig {
         state: FileServerState {

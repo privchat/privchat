@@ -31,10 +31,6 @@ impl FileUploadRepository {
         Self(Uploads::new(pool))
     }
 
-    pub fn pool(&self) -> &PgPool {
-        self.0.pool()
-    }
-
     pub async fn find_object_by_plaintext_sha256(
         &self,
         plaintext_sha256: &str,
@@ -76,34 +72,12 @@ impl FileUploadRepository {
         Ok(self.0.next_file_id().await?)
     }
 
-    pub(crate) async fn record_published(
-        &self,
-        upload: privchat_logic::file_upload::PublishedUpload,
-    ) -> Result<FileMetadata> {
-        Ok(self.0.record_published(upload).await?)
-    }
-
-    pub(crate) async fn finish_publication(
-        &self,
-        tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        meta: &FileMetadata,
-    ) -> Result<FileMetadata> {
-        Ok(self.0.finish_publication(tx, meta).await?)
-    }
-
     pub async fn insert(&self, meta: &FileMetadata) -> Result<()> {
         Ok(self.0.insert(meta).await?)
     }
 
     pub async fn get_by_file_id(&self, file_id: u64) -> Result<Option<FileMetadata>> {
         Ok(self.0.get_by_file_id(file_id).await?)
-    }
-
-    pub async fn get_by_file_id_within(
-        conn: &mut sqlx::PgConnection,
-        file_id: u64,
-    ) -> Result<Option<FileMetadata>> {
-        Ok(Uploads::get_by_file_id_within(conn, file_id).await?)
     }
 
     pub async fn list_file_ids_by_business(

@@ -436,10 +436,6 @@ impl ChunkedSession {
             .map_err(|e| ServerError::Internal(format!("创建会话目录失败: {e}")))?;
         std::fs::create_dir(dir.join("parts"))
             .map_err(|e| ServerError::Internal(format!("创建 parts 目录失败: {e}")))?;
-        // 锁文件先建出来，之后 open 只 open 不 create。
-        File::create(dir.join("session.lock"))
-            .map_err(|e| ServerError::Internal(format!("创建会话锁失败: {e}")))?;
-
         let now = now_secs();
         // S3 冻结字段：建会话时一次写成（第十六轮评审 P0：真实签发链路写入，
         // 不再是测试夹具手改）；proxy 会话全 `None`。
@@ -472,6 +468,11 @@ impl ChunkedSession {
             part_digests: std::collections::BTreeMap::new(),
         };
         write_json_atomic(&dir, "manifest.json", &manifest)?;
+        // The sweeper opens only existing locks. Publish the lock last so a
+        // concurrent sweep never observes an uninitialized manifest.
+        File::create_new(dir.join("session.lock"))
+            .map_err(|e| ServerError::Internal(format!("创建会话锁失败: {e}")))?;
+        fsync_dir(&dir)?;
         // 会话目录项本身也要落盘。
         fsync_dir(&root)?;
 
@@ -967,6 +968,8 @@ pub struct SweepReport {
     pub removed: usize,
     pub pending: usize,
     pub errors: usize,
+    /// Distinguish an unavailable volume from bad individual sessions.
+    pub root_error: Option<std::io::ErrorKind>,
 }
 
 /// Only a registered File owner may reclaim its own assigned staging directories.
@@ -989,9 +992,13 @@ fn sweep_proxy(
 ) -> SweepReport {
     let mut report = SweepReport::default();
     let root = chunked_root(session_root);
-    let Ok(rd) = std::fs::read_dir(&root) else {
-        report.errors += 1;
-        return report;
+    let rd = match std::fs::read_dir(&root) {
+        Ok(rd) => rd,
+        Err(error) => {
+            report.root_error = Some(error.kind());
+            report.errors += 1;
+            return report;
+        }
     };
     let now = now_secs();
     for entry in rd {
@@ -1561,6 +1568,22 @@ mod tests {
         let again = ChunkedSession::open(root.path(), &token).unwrap();
         assert_eq!(again.completed_file_id().unwrap(), Some(99));
         assert!(!again.dir().join("parts").exists());
+    }
+
+    #[test]
+    fn owner_sweep_skips_initialization_but_reports_corrupt_sessions() {
+        let root = tempfile::tempdir().unwrap();
+        let offline = sweep_owned_proxy(root.path(), "a", || true);
+        assert_eq!(offline.root_error, Some(std::io::ErrorKind::NotFound));
+        let dir = chunked_root(root.path()).join("a".repeat(32));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sweep = || sweep_owned_proxy(root.path(), "a", || true);
+        assert_eq!(sweep().errors, 0);
+        std::fs::write(dir.join("manifest.json"), b"{").unwrap();
+        assert_eq!(sweep().errors, 0);
+        File::create_new(dir.join("session.lock")).unwrap();
+        assert_eq!(sweep().errors, 1);
+        assert!(dir.exists());
     }
 
     #[test]

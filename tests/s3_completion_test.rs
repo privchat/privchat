@@ -397,7 +397,7 @@ async fn make_rig() -> Rig {
         region: None,
         addressing_style: None,
     };
-    let file_service = FileService::new(vec![source, s3_source], 0, pool.clone());
+    let file_service = FileService::new(vec![source, s3_source], 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone()));
     file_service.init().await.expect("init storage");
     let backend = Arc::new(FakeBackend::new());
     let probe = Arc::new(FakeProbe::new());

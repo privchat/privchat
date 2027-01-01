@@ -167,7 +167,7 @@ async fn make_rig(env: &LiveEnv) -> Rig {
     local.base_url = Some("http://e2e.local/files".to_string());
     // S3 源 id=1 进源表但不开 direct_upload：建行冻结校验（判据 28）需要它在。
     let s3_source = source_config(env, 1, None);
-    let file_service = Arc::new(FileService::new(vec![local, s3_source], 0, pool.clone()));
+    let file_service = Arc::new(FileService::new(vec![local, s3_source], 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
     file_service.init().await.expect("init storage（无 direct_upload，不触发能力门禁）");
     let backend = Arc::new(S3DirectBackend::from_source(&source_config(env, 1, Some("s3_multipart_v1")))
         .expect("live 配置完整，构建不应失败"));

@@ -209,7 +209,7 @@ async fn make_rig(wired: bool) -> Rig {
         region: None,
         addressing_style: None,
     };
-    let file_service = Arc::new(FileService::new(vec![source], 0, pool));
+    let file_service = Arc::new(FileService::new(vec![source], 0, privchat_logic::file_upload::FileUploadRepository::new(pool)));
     file_service.init().await.expect("init storage");
     let backend = Arc::new(IssuanceBackend::new());
     if wired {

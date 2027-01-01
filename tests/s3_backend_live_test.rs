@@ -378,7 +378,7 @@ async fn live_gate_wires_provider_with_missing_capabilities_and_warns() {
     let url = privchat::require_test_database_url()
         .expect("门禁用例需要 PRIVCHAT_TEST_DATABASE_URL / DATABASE_URL");
     let pool = Arc::new(PgPoolOptions::new().max_connections(1).connect(&url).await.expect("连库"));
-    let service = FileService::new(vec![src], 99, pool);
+    let service = FileService::new(vec![src], 99, privchat_logic::file_upload::FileUploadRepository::new(pool));
     // 🔴 无论能力齐备与否，启动都必须成功且接线生效（能力缺失只告警，不拒启动）。
     service.init().await.expect("能力探测不再阻塞启动");
     assert!(service.s3_direct().is_some(), "接线必须生效（单一数据面，上传期失败再报错）");
@@ -426,7 +426,7 @@ async fn init_returns_promptly_when_s3_endpoint_unreachable() {
     let url = privchat::require_test_database_url()
         .expect("该用例需要 PRIVCHAT_TEST_DATABASE_URL / DATABASE_URL");
     let pool = Arc::new(PgPoolOptions::new().max_connections(1).connect(&url).await.expect("连库"));
-    let service = FileService::new(vec![src], 98, pool);
+    let service = FileService::new(vec![src], 98, privchat_logic::file_upload::FileUploadRepository::new(pool));
     let started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(5), service.init())
         .await

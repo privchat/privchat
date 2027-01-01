@@ -39,7 +39,7 @@ use privchat_file::publication::{
 
 use crate::config::FileStorageSourceConfig;
 use crate::error::{Result, ServerError};
-use crate::repository::FileUploadRepository;
+use privchat_logic::file_upload::FileUploadRepository;
 
 // 向后兼容：从 service 层继续导出类型（upload_token_service 等使用）
 pub use crate::model::file_upload::{
@@ -69,7 +69,7 @@ pub struct FileService {
     /// 每个存储源对应一个 OpenDAL Operator（在 init 中按配置构建）
     operators: Arc<RwLock<HashMap<u32, Operator>>>,
     default_storage_source_id: u32,
-    file_upload_repo: Arc<FileUploadRepository>,
+    file_upload_repo: FileUploadRepository,
     /// S3 直传接线（第十六轮评审 P0）：init 时按默认源 `direct_upload` 显式配置构建，
     /// 签发 / `/files/part-url` / 扫描任务共用同一份，不再各持 None。
     s3_direct: Arc<std::sync::RwLock<Option<Arc<S3DirectUploadWiring>>>>,
@@ -173,7 +173,7 @@ impl FileService {
     pub fn new(
         sources: Vec<FileStorageSourceConfig>,
         default_storage_source_id: u32,
-        pool: Arc<sqlx::PgPool>,
+        file_upload_repo: FileUploadRepository,
     ) -> Self {
         let sources_by_id = sources.into_iter().map(|s| (s.id, s)).collect();
         Self {
@@ -181,7 +181,7 @@ impl FileService {
             proxy_opener: std::sync::OnceLock::new(),
             operators: Arc::new(RwLock::new(HashMap::new())),
             default_storage_source_id,
-            file_upload_repo: Arc::new(FileUploadRepository::new(pool)),
+            file_upload_repo,
             s3_direct: Arc::new(std::sync::RwLock::new(None)),
         }
     }
@@ -254,9 +254,7 @@ impl FileService {
         let ids = new_session_ids();
         let upload_id = ids.upload_id.clone();
         if owner.completion_cluster.is_some() {
-            let opened = privchat_logic::file_grant::open_private(
-                self.file_upload_repo.pool(), owner, ids, input, trace,
-            ).await.map_err(|_| {
+            let opened = self.file_upload_repo.open_private(owner, ids, input, trace).await.map_err(|_| {
                 tracing::warn!(traceId=%trace.simple(), "private File session unavailable");
                 ServerError::ServiceUnavailable("File session open unavailable".into())
             })?;
@@ -905,17 +903,17 @@ impl FileService {
         // 窗口一：字节收完并校验通过，但还没发布。
         crash_point("after_verify_before_publish");
 
-        // 并发首传收敛（见 `converge_upload`）。
-        let mut tx = self
-            .file_upload_repo
-            .pool()
-            .begin()
-            .await
-            .map_err(|e| ServerError::Database(format!("开启上传收敛事务失败: {e}")))?;
-        let placement = converge_upload(
-            &mut tx,
-            &UploadPlacement {
-                plaintext_sha256: plaintext_sha256.clone(),
+        let upload = privchat_logic::file_upload::PublishedUpload {
+            file_id,
+            uploader_id,
+            uploader_ip,
+            original_filename: filename,
+            file_type,
+            mime_type,
+            business_type,
+            business_id,
+            placement: UploadPlacement {
+                plaintext_sha256,
                 plaintext_size,
                 sealed_sha256: stored_sha256.clone(),
                 sealed_size: written,
@@ -924,99 +922,67 @@ impl FileService {
                 format_version,
                 encryption_key_id,
             },
-        )
-        .await?;
-        let (file_path, source_id, duplicate) = (
-            placement.file_path.clone(),
-            placement.storage_source_id,
-            placement.duplicate,
-        );
-
-        // ---- 校验通过 → 发布 ----
-        //
-        // 📌 **这里没有持久化的状态机**，`UploadStatus` 只有 `WholeReceiving` 和
-        // `Completed`。整包路径不需要更细的状态：请求是一次性的 HTTP POST，崩溃之后
-        // 客户端**必然**要重发整个 body（它没有别的办法把字节再交给服务端一次）。
-        // 「已发布未提交」的恢复因此省掉的是**重复发布与重复插入**，不是重传——
-        // 断点续传是分片路径的事，别把那条承诺挂到这里。
-        //
-        // 🔴 **发布排在落库之前**：允许「对象在、记录不在」（孤儿由清理任务回收），
-        // 绝不允许「记录在、对象不在」（`file_id` 永久指向空）。
-        //
-        // 去重命中时**根本不发布**：字节已经有人存着了，这次的临时对象直接删掉。
-        if duplicate {
-            if let Ok(op) = self.operator_for_source(my_source_id).await {
-                let _ = op.delete(&staging_path).await;
-            }
-            tracing::info!("⚡ 内容已存在，复用 path={file_path}，不发布新对象");
-        } else {
-            match self
-                .publish_staged(my_source_id, &staging_path, &my_path)
-                .await?
-            {
-                PublishOutcome::Published => {}
-                // 🔴 **恢复窗口**：上一次「已发布、PG 未提交」就崩了。同盘发布之后
-                // 临时对象已经不在，正式路径上却有东西。
-                //
-                // 流式核验大小与摘要：一致就直接继续落库（不重复发布、不覆盖）；
-                // 不一致说明这个路径上是**别的内容**，报冲突——覆盖它就是拿新字节
-                // 顶掉可能正被引用的文件。
-                PublishOutcome::AlreadyPresent => {
-                    let same = self
-                        .verify_published(
-                            my_source_id,
-                            &my_path,
-                            written,
-                            &stored_sha256,
-                        )
-                        .await?;
-                    if !same {
-                        return Err(ServerError::Internal(format!(
-                            "正式路径 {} 上已有**不同内容**的对象，拒绝覆盖",
-                            my_path
-                        )));
+        };
+        self.file_upload_repo.publish_with(upload, |duplicate| async move {
+            // ---- 校验通过 → 发布 ----
+            //
+            // 📌 **这里没有持久化的状态机**，`UploadStatus` 只有 `WholeReceiving` 和
+            // `Completed`。整包路径不需要更细的状态：请求是一次性的 HTTP POST，崩溃之后
+            // 客户端**必然**要重发整个 body（它没有别的办法把字节再交给服务端一次）。
+            // 「已发布未提交」的恢复因此省掉的是**重复发布与重复插入**，不是重传——
+            // 断点续传是分片路径的事，别把那条承诺挂到这里。
+            //
+            // 🔴 **发布排在落库之前**：允许「对象在、记录不在」（孤儿由清理任务回收），
+            // 绝不允许「记录在、对象不在」（`file_id` 永久指向空）。
+            //
+            // 去重命中时**根本不发布**：字节已经有人存着了，这次的临时对象直接删掉。
+            if duplicate {
+                if let Ok(op) = self.operator_for_source(my_source_id).await {
+                    let _ = op.delete(&staging_path).await;
+                }
+                tracing::info!("⚡ 内容已存在，不发布新对象");
+            } else {
+                match self
+                    .publish_staged(my_source_id, &staging_path, &my_path)
+                    .await?
+                {
+                    PublishOutcome::Published => {}
+                    // 🔴 **恢复窗口**：上一次「已发布、PG 未提交」就崩了。同盘发布之后
+                    // 临时对象已经不在，正式路径上却有东西。
+                    //
+                    // 流式核验大小与摘要：一致就直接继续落库（不重复发布、不覆盖）；
+                    // 不一致说明这个路径上是**别的内容**，报冲突——覆盖它就是拿新字节
+                    // 顶掉可能正被引用的文件。
+                    PublishOutcome::AlreadyPresent => {
+                        let same = self
+                            .verify_published(
+                                my_source_id,
+                                &my_path,
+                                written,
+                                &stored_sha256,
+                            )
+                            .await?;
+                        if !same {
+                            return Err(ServerError::Internal(format!(
+                                "正式路径 {} 上已有**不同内容**的对象，拒绝覆盖",
+                                my_path
+                            )));
+                        }
+                        // 一致：上次发布过了。把这次的临时对象清掉即可。
+                        if let Ok(op) = self.operator_for_source(my_source_id).await {
+                            let _ = op.delete(&staging_path).await;
+                        }
+                        tracing::info!(
+                            "♻️ 正式路径已存在且内容一致（上次已发布未提交），直接继续落库"
+                        );
                     }
-                    // 一致：上次发布过了。把这次的临时对象清掉即可。
-                    if let Ok(op) = self.operator_for_source(my_source_id).await {
-                        let _ = op.delete(&staging_path).await;
-                    }
-                    tracing::info!(
-                        "♻️ 正式路径已存在且内容一致（上次已发布未提交），直接继续落库"
-                    );
                 }
             }
-        }
 
-        // 窗口二：对象已经在正式路径上了，事务还没提交。
-        crash_point("after_publish_before_commit");
-
-        let metadata = FileMetadata {
-            file_id,
-            original_filename: filename,
-            original_size: None,
-            file_type: file_type.clone(),
-            mime_type,
-            uploader_id,
-            uploader_ip,
-            uploaded_at: chrono::Utc::now().timestamp_millis() as u64,
-            width: None,
-            height: None,
-            business_type: Some(business_type),
-            business_id,
-            object: AttachmentObject {
-                object_id: placement.object_id,
-                plaintext_sha256: plaintext_sha256.clone(),
-                plaintext_size,
-                sealed_sha256: stored_sha256.clone(),
-                sealed_size: written,
-                file_path: file_path.clone(),
-                storage_source_id: source_id as u32,
-                // 命中去重时跟已有对象走，否则用本次声明的。
-                format_version: placement.format_version,
-                encryption_key_id: placement.encryption_key_id,
-            },
-        };
-        self.file_upload_repo.finish_publication(tx, &metadata).await
+            // 窗口二：对象已经在正式路径上了，事务还没提交。
+            crash_point("after_publish_before_commit");
+            Ok(())
+        }).await
     }
 
     /// 按存储源取 Operator。
@@ -1044,45 +1010,22 @@ impl FileService {
                 _ => Err(ServerError::ServiceUnavailable("File issuance unavailable".into())),
             };
         }
-        privchat_logic::file_upload::object_exists(self.file_upload_repo.pool(), digest)
+        self.file_upload_repo.object_exists(digest)
             .await
             .map_err(|e| ServerError::Database(e.to_string()))
     }
 
-    /// 秒传预检：这份**明文**在不在。
-    ///
-    /// 🔴 判重键是明文摘要，不是密文摘要——每块都有独立的随机 nonce，同一份明文由
-    /// 不同人封装会产出不同密文，按密文判重等于秒传只对"自己重发自己"生效。
-    pub async fn find_object_by_plaintext_sha256(
+    /// Both deployments resolve replay and creation through the same Logic operation.
+    pub(crate) async fn claim_file(
         &self,
-        plaintext_sha256: &str,
-    ) -> Result<Option<crate::model::file_upload::AttachmentObject>> {
-        self.file_upload_repo
-            .find_object_by_plaintext_sha256(plaintext_sha256)
-            .await
-    }
-
-    /// 秒传取用：让当前用户多持有一条指向既有物理对象的引用，物理字节不动。
-    ///
-    /// 🔴 逻辑元数据来自**当前**这次 claim，不从源记录复制——复制会把第一个上传者的
-    /// 文件名泄露给按摘要秒传的陌生人。
-    pub async fn create_reference(
-        &self,
-        object_id: u64,
-        uploader_id: u64,
-        meta: &crate::repository::file_upload_repo::ReferenceMetadata<'_>,
-        claim_key_hash: Option<&str>,
-    ) -> Result<u64> {
-        self.file_upload_repo
-            .create_reference(object_id, uploader_id, meta, claim_key_hash)
-            .await
-    }
-
-    /// 这个幂等键之前是不是已经成功取用过。
-    pub async fn find_claimed(&self, uploader_id: u64, claim_key_hash: &str) -> Result<Option<u64>> {
-        self.file_upload_repo
-            .find_claimed(uploader_id, claim_key_hash)
-            .await
+        query: &privchat_internal::directory_link::claim::Claim,
+        trace: uuid::Uuid,
+    ) -> Result<Option<FileMetadata>> {
+        if let Some(owner) = self.remote_file_issuer() {
+            return owner.claim_file(query, trace).await
+                .map_err(|_| ServerError::ServiceUnavailable("File claim unavailable".into()));
+        }
+        Ok(self.file_upload_repo.claim(query).await?)
     }
 
     pub(crate) async fn matches_upload_callback(
@@ -1098,9 +1041,7 @@ impl FileService {
             let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
             return Ok(owner.issue_file(request, trace).await? == 1);
         }
-        Ok(privchat_logic::file_upload::matches_callback(
-            self.file_upload_repo.pool(), user, file, &digest,
-        ).await?)
+        Ok(self.file_upload_repo.matches_callback(user, file, &digest).await?)
     }
 
     pub(crate) fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
@@ -1109,7 +1050,7 @@ impl FileService {
 
     /// 预分配一个 `file_id`（在接收字节之前）。
     pub async fn reserve_file_id(&self) -> Result<u64> {
-        self.file_upload_repo.next_file_id().await
+        Ok(self.file_upload_repo.next_file_id().await?)
     }
 
         /// 上传会话临时目录的根（`tmp/uploads/`）。
@@ -1137,11 +1078,11 @@ impl FileService {
             let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
             return owner.download_access(user, file, trace).await;
         }
-        privchat_logic::file_access::lookup(self.file_upload_repo.pool(), user, file).await
+        self.file_upload_repo.download_access(user, file).await
     }
 
     pub async fn get_file_metadata(&self, file_id: u64) -> Result<Option<FileMetadata>> {
-        self.file_upload_repo.get_by_file_id(file_id).await
+        Ok(self.file_upload_repo.get_by_file_id(file_id).await?)
     }
 
     pub async fn update_business(
@@ -1150,9 +1091,9 @@ impl FileService {
         business_type: &str,
         business_id: &str,
     ) -> Result<bool> {
-        self.file_upload_repo
+        Ok(self.file_upload_repo
             .update_business(file_id, business_type, business_id)
-            .await
+            .await?)
     }
 
     pub async fn list_file_ids_by_business(
@@ -1160,9 +1101,9 @@ impl FileService {
         business_type: &str,
         business_id: &str,
     ) -> Result<Vec<u64>> {
-        self.file_upload_repo
+        Ok(self.file_upload_repo
             .list_file_ids_by_business(business_type, business_id)
-            .await
+            .await?)
     }
 
     pub async fn verify_file_ownership(&self, file_id: u64, user_id: u64) -> Result<bool> {
@@ -1634,7 +1575,7 @@ mod authz_tests {
     }
 }
 
-pub use privchat_logic::placement::{ResolvedPlacement, UploadPlacement};
+use privchat_logic::placement::UploadPlacement;
 
 impl From<privchat_logic::placement::PlacementError> for ServerError {
     fn from(error: privchat_logic::placement::PlacementError) -> Self {
@@ -1645,13 +1586,6 @@ impl From<privchat_logic::placement::PlacementError> for ServerError {
             PlacementError::ServiceUnavailable(message) => Self::ServiceUnavailable(message),
         }
     }
-}
-
-pub async fn converge_upload(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    input: &UploadPlacement,
-) -> Result<ResolvedPlacement> {
-    Ok(privchat_logic::placement::converge_upload(tx, input).await?)
 }
 
 pub fn size_check_target(declared_digest: Option<&str>, declared_size: Option<i64>) -> Option<i64> {
@@ -1671,16 +1605,16 @@ mod signed_url_tests {
         let source: super::FileStorageSourceConfig = serde_json::from_value(serde_json::json!({
             "id":17, "storage_type":"file_node", "base_url":"https://two.invalid/files/"
         })).unwrap();
-        let service = super::FileService::new(vec![source.clone()], 0, pool.clone());
+        let service = super::FileService::new(vec![source.clone()], 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone()));
         service.init().await.unwrap();
         assert!(service.operator_for_source(17).await.is_err());
         let (url, _) = service.presigned_read_url("images/ab/cd/object.bin",17).await.unwrap();
         assert_eq!(url, "https://two.invalid/files/images/ab/cd/object.bin");
         assert!(service.presigned_read_url("images/ab/cd/object.bin",18).await.is_err());
-        assert!(super::FileService::new(vec![source.clone()],17,pool.clone()).init().await.is_err());
+        assert!(super::FileService::new(vec![source.clone()],17,privchat_logic::file_upload::FileUploadRepository::new(pool.clone())).init().await.is_err());
         let mut bad = source;
         bad.base_url = Some("http://two.invalid/files".into());
-        assert!(super::FileService::new(vec![bad],0,pool).init().await.is_err());
+        assert!(super::FileService::new(vec![bad],0,privchat_logic::file_upload::FileUploadRepository::new(pool)).init().await.is_err());
     }
 
     /// 过期时间必须短。这条 URL 一旦签出去就无法撤回，长有效期等于把

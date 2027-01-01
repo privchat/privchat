@@ -330,8 +330,8 @@ async fn main() -> Result<()> {
                             privchat_file::chunked_upload::sweep_owned_proxy(&root, &owner, active);
                         if report.pending > 0 || report.errors > 0 {
                             eprintln!(
-                                "File staging sweep pending={} errors={}",
-                                report.pending, report.errors
+                                "File staging sweep pending={} errors={} root_error={:?}",
+                                report.pending, report.errors, report.root_error
                             );
                         }
                         if active() && control::purge(&root, active).is_err() {

@@ -123,7 +123,7 @@ async fn rig_at(root: PathBuf, pool: Arc<sqlx::PgPool>, keep: Option<tempfile::T
         region: None,
         addressing_style: None,
     };
-    let file_service = FileService::new(vec![source], 0, pool);
+    let file_service = FileService::new(vec![source], 0, privchat_logic::file_upload::FileUploadRepository::new(pool));
     file_service.init().await.expect("init storage");
 
     Rig {
