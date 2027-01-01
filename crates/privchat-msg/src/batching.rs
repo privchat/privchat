@@ -30,6 +30,7 @@ pub struct Batches {
     shared: [Option<tokio::time::Instant>; 16],
     receipts: [Option<tokio::time::Instant>; 16],
     foreground: u16,
+    multiple_writers: u16,
     paired_dispatch: Option<usize>,
     cadence: [Option<(tokio::time::Instant, Duration)>; 16],
 }
@@ -54,6 +55,7 @@ impl Batches {
             shared: [None; 16],
             receipts: [None; 16],
             foreground: 0,
+            multiple_writers: 0,
             paired_dispatch: None,
             cadence: [None; 16],
         }
@@ -115,6 +117,17 @@ impl Batches {
                 };
             } else if self.foreground & bit != 0 {
                 self.shared[group] = Some(now);
+                // A long flush justifies waiting for a partner, not another
+                // full flush window after pairing. Allow a third foreground
+                // call one cold window, then drain already queued work only.
+                // Receipts and other groups cannot satisfy this threshold.
+                let remaining = if self.multiple_writers & bit == 0 {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::ZERO
+                };
+                self.multiple_writers |= bit;
+                self.deadline = self.deadline.min(cutoff(remaining));
             }
             if self.foreground & bit == 0 {
                 let floor = Duration::from_millis(60);
@@ -189,6 +202,7 @@ impl Batches {
     pub fn take_due(&mut self, now: tokio::time::Instant) -> BTreeMap<usize, Vec<Call>> {
         let mut batches = BTreeMap::new();
         self.paired_dispatch = None;
+        self.multiple_writers = 0;
         let mut ready = std::mem::take(&mut self.foreground);
         for (g, limit) in self.receipts.iter_mut().enumerate() {
             if self.writes.len() == 32 || ready & (1 << g) != 0 || limit.is_some_and(|t| t <= now) {
@@ -340,6 +354,61 @@ fn foreground_saturates_workers_and_collects_only_remaining_slots() {
     let next = start + Duration::from_secs(1);
     b.push(0, write(0), next, 0);
     assert_eq!(b.deadline, next + Duration::from_millis(5));
+}
+
+#[test]
+fn contended_writes_shorten_the_wait_without_losing_queued_work() {
+    let mut b = Batches::new();
+    let start = tokio::time::Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let budget = pressure::Admission::new(2);
+    let write = |group, id| {
+        Call::Write(
+            vec![id],
+            Vec::new(),
+            oneshot::channel().0,
+            budget.reserve(group, 1).unwrap(),
+        )
+    };
+    b.push(0, write(0, 1), start, 90_000);
+    b.push(0, write(0, 2), start, 90_000);
+    assert_eq!(b.deadline(), at(5));
+    b.take();
+
+    b.push(0, write(0, 3), at(10), 90_000);
+    b.push(1, write(1, 4), at(11), 90_000);
+    assert_eq!(b.deadline(), at(26));
+    b.push(0, write(0, 5), at(12), 90_000);
+    assert_eq!(b.deadline(), at(17));
+    assert!(!b.due(at(13)));
+    b.push(0, write(0, 6), at(14), 90_000);
+    assert!(b.due(at(14)));
+
+    let (tx, mut rx) = mpsc::channel(1);
+    tx.try_send((0, write(0, 7))).ok().unwrap();
+    b.collect_ready(None, &mut rx, at(14), |_, _| 90_000);
+    let round = b.take_due(at(14));
+    let ids: Vec<_> = round[&0]
+        .iter()
+        .map(|call| match call {
+            Call::Write(data, ..) => data[0],
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(ids, [3, 5, 6, 7]);
+    assert_eq!(round[&1].len(), 1);
+
+    // Reset the per-round mask, and charge queue time against the new cap.
+    b.push(0, write(0, 8), at(20), 90_000);
+    let mut permit = budget.reserve(0, 1).unwrap();
+    permit.queued_at = Some(at(21));
+    b.push(
+        0,
+        Call::Write(vec![9], Vec::new(), oneshot::channel().0, permit),
+        at(24),
+        90_000,
+    );
+    assert_eq!(b.deadline(), at(26));
 }
 
 #[test]
