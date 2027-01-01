@@ -25,7 +25,7 @@ use crate::error::Result;
 use crate::handler::MessageHandler;
 use crate::infra::ConnectionManager;
 use crate::middleware::AuthMiddleware;
-use crate::rpc::{handle_rpc_request, types::RPCMessageRequest};
+use crate::rpc::{router::GLOBAL_RPC_ROUTER, types::RPCMessageRequest};
 
 /// RPC 消息处理器
 pub struct RPCMessageHandler {
@@ -50,53 +50,25 @@ impl MessageHandler for RPCMessageHandler {
     async fn handle(&self, context: RequestContext) -> Result<Option<Vec<u8>>> {
         debug!("🔧 处理 RPC 请求: session_id={}", context.session_id);
 
-        // Wire format is FlatBuffers privchat_protocol::RpcRequest. The
-        // protocol envelope carries `route` plus opaque body bytes (currently
-        // JSON UTF-8 of the RPC params); we parse the body into a
-        // serde_json::Value for the existing handler dispatcher.
-        let fb_request: privchat_protocol::RpcRequest =
-            match privchat_protocol::decode_message(&context.data) {
-                Ok(req) => req,
-                Err(e) => {
-                    tracing::error!("❌ RPC 请求解析失败 (flatbuffers): {}", e);
-                    return Ok(Some(encode_rpc_error(400, "Invalid RPC request format")?));
-                }
-            };
-
-        let body_value: serde_json::Value = if fb_request.body.is_empty() {
-            serde_json::Value::Null
-        } else {
-            match serde_json::from_slice(&fb_request.body) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::error!("❌ RPC body JSON 解析失败: {}", e);
-                    return Ok(Some(encode_rpc_error(400, "Invalid RPC body JSON")?));
-                }
-            }
-        };
-
-        let rpc_request = RPCMessageRequest {
-            route: fb_request.route,
-            body: body_value,
+        let RPCMessageRequest { route, body } = match RPCMessageRequest::decode(&context.data) {
+            Ok(request) => request,
+            Err(message) => return Ok(Some(encode_rpc_error(400, message)?)),
         };
 
         info!(
             "🚀 RPC 调用: route={}, session_id={}",
-            rpc_request.route, context.session_id
+            route, context.session_id
         );
 
         // 🔐 认证检查并构建 RPC 上下文
         let rpc_context = match self
             .auth_middleware
-            .check_rpc_route(&rpc_request.route, &context.session_id)
+            .check_rpc_route(&route, &context.session_id)
             .await
         {
             Ok(Some(user_id)) => {
                 // 已认证，可以继续
-                info!(
-                    "🔐 RPC 认证成功: route={}, user={}",
-                    rpc_request.route, user_id
-                );
+                info!("🔐 RPC 认证成功: route={}, user={}", route, user_id);
                 crate::rpc::RpcContext::new()
                     .with_user_id(user_id)
                     .with_device_id(context.device_id.clone().unwrap_or_default())
@@ -104,7 +76,7 @@ impl MessageHandler for RPCMessageHandler {
             }
             Ok(None) => {
                 // 匿名访问（白名单）
-                info!("🌐 RPC 匿名访问（白名单）: route={}", rpc_request.route);
+                info!("🌐 RPC 匿名访问（白名单）: route={}", route);
                 crate::rpc::RpcContext::new().with_session_id(context.session_id.to_string())
             }
             Err(error_code) => {
@@ -116,7 +88,7 @@ impl MessageHandler for RPCMessageHandler {
                 // 形成闭环。
                 warn!(
                     "❌ RPC 认证失败，将断开 session: route={}, session={}, error={}",
-                    rpc_request.route, context.session_id, error_code
+                    route, context.session_id, error_code
                 );
                 let response_bytes =
                     encode_rpc_error(error_code.code() as i32, error_code.message())?;
@@ -135,9 +107,11 @@ impl MessageHandler for RPCMessageHandler {
 
         // 处理 RPC 请求
         let start = std::time::Instant::now();
-        let rpc_response = handle_rpc_request(rpc_request.clone(), rpc_context).await;
+        let rpc_response = GLOBAL_RPC_ROUTER
+            .handle_parts(&route, body, rpc_context)
+            .await;
         let elapsed = start.elapsed().as_secs_f64();
-        crate::infra::metrics::record_rpc(&rpc_request.route, elapsed);
+        crate::infra::metrics::record_rpc(&route, elapsed);
         // RPC 结果（ErrorCode::Ok=0=ok，否则 error）；供 G10 §3.1 RPC 错误率（作用域=RPC dispatch）。
         crate::infra::metrics::record_rpc_result(if rpc_response.code == 0 {
             "ok"
@@ -147,29 +121,10 @@ impl MessageHandler for RPCMessageHandler {
 
         info!(
             "✅ RPC 调用完成: route={}, code={}, message={}",
-            rpc_request.route, rpc_response.code, rpc_response.message
+            route, rpc_response.code, rpc_response.message
         );
 
-        // Encode response as FlatBuffers privchat_protocol::RpcResponse.
-        // The original RpcResponse.data is serde_json::Value — wrap it as
-        // JSON UTF-8 bytes inside the FB envelope's `data: [ubyte]` slot.
-        let data_bytes = match &rpc_response.data {
-            Some(v) => {
-                let bytes = serde_json::to_vec(v)?;
-                if bytes.is_empty() {
-                    None
-                } else {
-                    Some(bytes)
-                }
-            }
-            None => None,
-        };
-        let fb_response = privchat_protocol::RpcResponse {
-            code: rpc_response.code,
-            message: rpc_response.message.clone(),
-            data: data_bytes,
-        };
-        let response_bytes = privchat_protocol::encode_message(&fb_response).map_err(|e| {
+        let response_bytes = rpc_response.encode().map_err(|e| {
             crate::error::ServerError::Internal(format!("encode rpc response: {e}"))
         })?;
         Ok(Some(response_bytes))

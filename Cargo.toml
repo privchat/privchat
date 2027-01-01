@@ -32,7 +32,7 @@ path = "examples/media_ref_prod_sweep.rs"
 [dependencies]
 privchat-logic = { path = "crates/privchat-logic", features = ["directory-link"] }
 privchat-file = { path = "crates/privchat-file" }
-privchat-internal = { path = "crates/privchat-internal", features = ["link", "msg-ingress", "directory-link"] }
+privchat-internal = { path = "crates/privchat-internal", features = ["client-rpc", "link", "msg-ingress", "directory-link"] }
 privchat-gate = { path = "crates/privchat-gate" }
 # generate-config 要产出可直接启动的最小环境，需真实签发自签证书
 rcgen = "0.14"

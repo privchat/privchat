@@ -1,4 +1,6 @@
 //! The internal link is authenticated separately from end-user login.
+#[cfg(feature = "client-rpc")]
+pub mod client_rpc;
 pub mod gate_routes;
 #[cfg(feature = "msg-ingress")]
 pub mod authority;

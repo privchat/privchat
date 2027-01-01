@@ -26,21 +26,15 @@ use crate::rpc::{
 };
 use serde_json::Value;
 
-async fn read(services: RpcServiceContext, key: Option<&str>) -> RpcResult<Value> {
+async fn read(
+    services: RpcServiceContext,
+    method: privchat_internal::gate_routes::Method,
+    params: Value,
+) -> RpcResult<Value> {
     let reads = services.channel_service.entity_reads();
-    let unavailable = || {
-        RpcError::from_code(
-            privchat_protocol::ErrorCode::ServiceUnavailable,
-            "Sticker catalog unavailable".to_string(),
-        )
-    };
     services
         .sticker_service
-        .read(reads.remote.as_ref(), key)
+        .catalog_rpc(reads.remote.as_ref(), method, params)
         .await
-        .map_err(|_| unavailable())?
-        .ok_or_else(|| match key {
-            Some(id) => RpcError::not_found(format!("表情包库 {} 不存在", id)),
-            None => unavailable(),
-        })
+        .map_err(|(code, message)| RpcError::from_code(code, message))
 }

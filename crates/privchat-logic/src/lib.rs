@@ -38,6 +38,8 @@ pub mod relationship;
 pub mod route_projection;
 pub mod single_instance_guard;
 pub mod startup;
+#[cfg(feature = "directory-link")]
+pub mod catalog_rpc;
 pub mod sticker;
 pub mod projected_receipt;
 pub mod message_stats;

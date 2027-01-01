@@ -171,17 +171,26 @@ impl RpcRouter {
         request: RPCMessageRequest,
         ctx: super::RpcContext,
     ) -> RPCMessageResponse {
+        self.handle_parts(&request.route, request.body, ctx).await
+    }
+
+    pub(crate) async fn handle_parts(
+        &self,
+        route: &str,
+        body: Value,
+        ctx: super::RpcContext,
+    ) -> RPCMessageResponse {
         let handler = self
             .routes
             .read()
-            .get(request.route.as_str())
+            .get(route)
             .map(|binding| binding.handler.clone());
         if let Some(handler) = handler {
-            Self::invoke(handler, request.body, ctx).await
+            Self::invoke(handler, body, ctx).await
         } else {
             RPCMessageResponse::error(
                 privchat_protocol::ErrorCode::ResourceNotFound.code() as i32,
-                format!("Route '{}' not found", request.route),
+                format!("Route '{}' not found", route),
             )
         }
     }

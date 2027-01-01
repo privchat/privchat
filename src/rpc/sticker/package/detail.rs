@@ -17,8 +17,7 @@
 
 //! 获取表情包库详情 RPC 接口
 
-use crate::rpc::error::{RpcError, RpcResult};
-use crate::rpc::RpcServiceContext;
+use crate::rpc::{error::RpcResult, RpcServiceContext};
 use serde_json::Value;
 
 /// 处理获取表情包库详情请求
@@ -56,8 +55,10 @@ use serde_json::Value;
 /// }
 /// ```
 pub async fn handle(services: RpcServiceContext, params: Value) -> RpcResult<Value> {
-    let id = params["package_id"]
-        .as_str()
-        .ok_or_else(|| RpcError::validation("缺少 package_id 参数".to_string()))?;
-    super::read(services, Some(id)).await
+    super::read(
+        services,
+        privchat_internal::gate_routes::methods::STICKER_PACKAGE_DETAIL,
+        params,
+    )
+    .await
 }

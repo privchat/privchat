@@ -17,8 +17,7 @@
 
 //! 获取表情包库列表 RPC 接口
 
-use crate::rpc::error::RpcResult;
-use crate::rpc::RpcServiceContext;
+use crate::rpc::{error::RpcResult, RpcServiceContext};
 use serde_json::Value;
 
 /// 处理获取表情包库列表请求
@@ -40,6 +39,11 @@ use serde_json::Value;
 ///   ]
 /// }
 /// ```
-pub async fn handle(services: RpcServiceContext, _params: Value) -> RpcResult<Value> {
-    super::read(services, None).await
+pub async fn handle(services: RpcServiceContext, params: Value) -> RpcResult<Value> {
+    super::read(
+        services,
+        privchat_internal::gate_routes::methods::STICKER_PACKAGE_LIST,
+        params,
+    )
+    .await
 }
