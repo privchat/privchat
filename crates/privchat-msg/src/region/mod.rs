@@ -46,6 +46,7 @@ use privchat_msg::net;
 use privchat_msg::FRAME_LIMIT;
 #[cfg(test)]
 use privchat_msg::wire;
+#[cfg(test)]
 use privchat_msg::config::Config;
 #[cfg(test)]
 use privchat_msg::config::channel_partition;
@@ -56,9 +57,11 @@ use privchat_msg::archive::CHECKPOINT;
 use privchat_msg::ingress;
 #[cfg(test)]
 use privchat_msg::pressure;
+#[cfg(test)]
 mod projection;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
 mod routes;
 
 use anyhow::{Context, Result};
@@ -193,7 +196,7 @@ pub async fn run(
             });
             match projection_peer {
                 Some(remote) => service.remote(remote, app.projection_writer()?).await,
-                None => service.local(|projects| projection::start(projects, app.projection_source())).await,
+                None => service.local(app.projection_source()).await,
             }
         })
     }).await

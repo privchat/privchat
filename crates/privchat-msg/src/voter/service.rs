@@ -4,11 +4,12 @@ use super::super::{kernel, storage};
 use super::{Client, Leadership, PeerKeys, Projector};
 use anyhow::Result;
 use kernel::{
-    bootstrap::{self, Workers},
+    bootstrap::{self, Bound, Workers},
+    embedded::Decoder,
     serving::Coordinator,
 };
 use privchat_internal::{
-    ports::{RouteDirectory, SequenceRepair},
+    ports::{EmbeddedProjection, RouteDirectory, SequenceRepair},
     remote_projection::{Remote, WriterSession},
 };
 use std::{future::Future, sync::Arc};
@@ -82,7 +83,14 @@ impl<F: Future<Output = Result<()>>> Service<F> {
             .await
     }
 
-    pub async fn local<
+    pub async fn local<S: EmbeddedProjection>(self, source: &S) -> Result<()> {
+        self.local_with(|projects| start_local(projects, source))
+            .await
+    }
+
+    // Keep the cursor check ahead of every possible store access, including
+    // in the isolated voter fixture that rejects mismatched progress channels.
+    pub(crate) async fn local_with<
         R: RouteDirectory + SequenceRepair,
         B: Future<Output = Result<(R, Workers)>>,
     >(
@@ -104,4 +112,30 @@ impl<F: Future<Output = Result<()>>> Service<F> {
             )
             .await
     }
+}
+
+pub(crate) async fn start_local<S: EmbeddedProjection>(
+    projects: Vec<Projector>,
+    source: &S,
+) -> Result<(S::Store, Workers)> {
+    bootstrap::start::<S::Startup, storage::Reader, _>(projects, source, run_local::<S>).await
+}
+
+async fn run_local<S: EmbeddedProjection>(worker: Bound, db: S::Store) {
+    #[cfg(test)]
+    if worker.config().group == 1
+        && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1")
+    {
+        let marker = worker.config().dir.join("stop-projector");
+        tokio::select! {
+            _=worker.run::<Decoder<storage::Reader, S::Image>>(db)=>{},
+            _=async {
+                while std::fs::remove_file(&marker).is_err() {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }=>{},
+        }
+        return;
+    }
+    worker.run::<Decoder<storage::Reader, S::Image>>(db).await;
 }

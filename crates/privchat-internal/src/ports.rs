@@ -123,3 +123,22 @@ pub trait ProjectionBootstrap: Sized + Send {
         F: std::future::Future<Output = anyhow::Result<(i64, T)>> + Send;
     fn finish(self) -> impl std::future::Future<Output = anyhow::Result<Self::Store>> + Send;
 }
+
+/// An embedded Logic record stays typed from WAL decode through transaction
+/// apply. The Msg caller validates the route context independently.
+pub trait EmbeddedImage: Send + 'static {
+    fn rejected() -> Self;
+    fn decode_wal(data: &[u8]) -> anyhow::Result<Self>
+    where
+        Self: Sized;
+    fn batch_boundary(&self) -> bool;
+    fn projection_partition(&self, single_group: bool) -> anyhow::Result<Option<usize>>;
+}
+
+/// Logic owns the database and the fenced transactional store. Msg owns
+/// the journal, the complete group list and the worker lifetime.
+pub trait EmbeddedProjection: Sync + 'static {
+    type Image: EmbeddedImage;
+    type Store: ProjectionTarget<Self::Image> + RouteDirectory + SequenceRepair + Clone + 'static;
+    type Startup: ProjectionBootstrap<Source = Self, Store = Self::Store>;
+}

@@ -340,7 +340,7 @@ pub struct ChatServer {
 
 impl ChatServer {
     #[cfg(feature = "projection-link")]
-    pub fn projection_source(&self) -> &privchat_logic::database::ProjectionSource {
+    pub fn projection_source(&self) -> &impl privchat_internal::ports::EmbeddedProjection {
         self.database.projection_source()
     }
 

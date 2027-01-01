@@ -16,6 +16,7 @@ pub mod ingress;
 #[path = "region/router.rs"]
 mod router;
 pub mod bootstrap;
+pub mod embedded;
 pub mod serving;
 pub mod config;
 pub mod deployment;

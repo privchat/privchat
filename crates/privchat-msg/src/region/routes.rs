@@ -1,7 +1,6 @@
 //! The source group's final entry fences the old route in the same transaction
 //! as its PG cursor. Until that transaction completes the partition stays frozen.
 use super::*;
-use privchat_internal::ports::RouteWrite;
 #[cfg(test)]
 use privchat_msg::log_context::MOVE;
 #[cfg(test)]
@@ -12,23 +11,6 @@ pub(super) use privchat_msg::series::series_outcome;
 use privchat_msg::series::{route_guard, Route, ROUTE_WAIT};
 #[cfg(test)]
 use tokio::sync::RwLock;
-
-pub(super) fn partition(image: &regional::Image) -> Result<usize> {
-    image.partition()
-}
-
-pub(super) fn projection_write(
-    c: &Config,
-    ctx: &[u8],
-    image: &regional::Image,
-) -> Result<RouteWrite> {
-    let key = match image {
-        regional::Image::Rejected => None,
-        _ if c.groups == 1 => Some(0),
-        _ => Some(partition(image)?),
-    };
-    privchat_msg::routing::projection_write(c, ctx, key)
-}
 
 #[cfg(test)]
 impl Client {
@@ -48,7 +30,7 @@ fn refused_send_follows_the_channel_without_consuming_pts() -> Result<()> {
         membership_version: 7,
     };
     refusal.validate()?;
-    assert_eq!(partition(&refusal)?, 1509);
+    assert_eq!(refusal.partition()?, 1509);
     assert_eq!(refusal.position(), None);
     Ok(())
 }

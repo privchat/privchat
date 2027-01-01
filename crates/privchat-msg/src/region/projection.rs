@@ -1,67 +1,16 @@
-//! Compatibility assembly. Logic owns transactions, Msg verifies every prefix.
+//! Integration fixtures compare the real Logic record with the remote wire.
 use super::*;
-struct LocalDecoder;
-use privchat::regional::{Image, ProjectionStore};
-use privchat_internal::ports::RouteWrite;
-#[cfg(test)]
-use privchat_internal::ports::SequenceRepair;
-use privchat_msg::projector::Decode;
-#[cfg(test)]
-use privchat_msg::projector::{run_projector, verify_initial_prefix, log_term};
-#[cfg(test)]
+use regional::{Image, ProjectionStore};
+use privchat_internal::ports::{FenceLost, RouteWrite, SequenceRepair};
+use privchat_msg::projector::{Decode, run_projector, verify_initial_prefix, log_term, project};
 pub(super) use privchat_msg::projector::Stats;
-use privchat_msg::bootstrap::{self, Bound, Projector, Workers};
-#[cfg(test)]
-use privchat_internal::ports::FenceLost;
-#[cfg(test)]
-use privchat_msg::projector::project;
-#[cfg(test)]
+pub(super) use voter::service::start_local as start;
+type LocalDecoder = privchat_msg::embedded::Decoder<storage::Reader, Image>;
 type Reader = privchat_msg::projector::Reader<LocalDecoder>;
-
-impl Decode for LocalDecoder {
-    type Journal = storage::Reader;
-    type Image = Image;
-    fn noop() -> Image { Image::Rejected }
-    fn decode(bytes: Vec<u8>) -> Result<Image> { Ok(serde_json::from_slice(&bytes)?) }
-    fn boundary(image:&Image) -> bool { matches!(image, Image::Account(_)) }
-    fn route(config:&Config,ctx:&[u8],image:&Image) -> Result<RouteWrite> {
-        routes::projection_write(config,ctx,image)
-    }
-}
-
-#[cfg(test)]
 type RemoteDecoder = privchat_msg::image::RemoteDecoder<storage::Reader>;
 
-#[cfg(test)]
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
-}
-
-// Fence every group in one transaction before allowing any replay.
-pub(super) async fn start(
-    projects: Vec<Projector>,
-    source: &privchat::infra::database::ProjectionSource,
-) -> Result<(ProjectionStore, Workers)> {
-    bootstrap::start::<privchat::regional::ProjectionStartup, storage::Reader, _>(
-        projects, source, run_local,
-    ).await
-}
-
-async fn run_local(worker: Bound, db: ProjectionStore) {
-    #[cfg(test)]
-    if worker.config().group == 1 && std::env::var("PRIVCHAT_PROJECTOR_FIXTURE").as_deref() == Ok("1") {
-        let marker = worker.config().dir.join("stop-projector");
-        tokio::select! {
-            _=worker.run::<LocalDecoder>(db)=>{},
-            _=async {
-                while std::fs::remove_file(&marker).is_err() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }=>{},
-        }
-        return;
-    }
-    worker.run::<LocalDecoder>(db).await;
 }
 
 #[cfg(test)]
@@ -153,6 +102,10 @@ mod tests {
         ] {
             let local = LocalDecoder::decode(bytes.clone())?;
             assert_eq!(privchat_msg::image::placement(&bytes)?.partition, local.partition()?);
+            let RouteWrite::Check { partition, epoch } = LocalDecoder::route(&config, &ctx, &local)? else {
+                anyhow::bail!("missing local partition check")
+            };
+            assert_eq!((partition, epoch), (local.partition()?, 7));
             let remote = RemoteDecoder::decode(bytes.clone())?;
             let RouteWrite::Check { partition, epoch } = RemoteDecoder::route(&config, &ctx, &remote)? else {
                 anyhow::bail!("missing partition check")
@@ -186,9 +139,16 @@ mod tests {
             &entries,
             &BTreeMap::new(),
         )?;
+        let local = Reader::new(path.clone());
         let reader = privchat_msg::projector::Reader::<RemoteDecoder>::new(path);
         for (start, count) in [(0, 2), (2, 1)] {
+            let local_batch = local.read(None, start, 3).await?;
             let batch = reader.read(None, start, 3).await?;
+            assert_eq!(local_batch.last_term, batch.last_term);
+            assert_eq!(local_batch.entries.len(), count);
+            for ((_, image), original) in local_batch.entries.iter().zip(&entries[start as usize..]) {
+                assert_eq!(serde_json::to_value(image)?, serde_json::from_slice::<serde_json::Value>(&original.data)?);
+            }
             assert_eq!(batch.last_term, 1);
             assert_eq!(batch.entries.len(), count);
             for ((_, record), original) in batch.entries.into_iter().zip(&entries[start as usize..]) {

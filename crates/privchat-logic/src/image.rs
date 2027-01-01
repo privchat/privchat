@@ -13,6 +13,28 @@ use sqlx::{Postgres, Transaction};
 /// Persisted protocol discriminator, checked against the protocol in privchat.
 pub use privchat_internal::group_record::SYSTEM_MESSAGE_TYPE;
 
+impl privchat_internal::ports::EmbeddedImage for Image {
+    fn rejected() -> Self {
+        Self::Rejected
+    }
+
+    fn decode_wal(data: &[u8]) -> Result<Self> {
+        Ok(serde_json::from_slice(data)?)
+    }
+
+    fn batch_boundary(&self) -> bool {
+        matches!(self, Self::Account(_))
+    }
+
+    fn projection_partition(&self, single_group: bool) -> Result<Option<usize>> {
+        match self {
+            Self::Rejected => Ok(None),
+            _ if single_group => Ok(Some(0)),
+            _ => self.partition().map(Some),
+        }
+    }
+}
+
 impl privchat_internal::ports::ProjectionWire for Image {
     fn into_wire(self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(&self)?)

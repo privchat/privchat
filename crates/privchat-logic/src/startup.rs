@@ -288,3 +288,9 @@ impl privchat_internal::ports::ProjectionBootstrap for ProjectionStartup {
         self.commit().await.map(Into::into)
     }
 }
+
+impl privchat_internal::ports::EmbeddedProjection for crate::database::ProjectionSource {
+    type Image = crate::image::Image;
+    type Store = crate::batch::ProjectionStore;
+    type Startup = ProjectionStartup;
+}

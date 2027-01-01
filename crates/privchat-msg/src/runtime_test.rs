@@ -292,7 +292,7 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
                             let service = lead.bind(|_, _, _| -> std::future::Ready<Result<()>> {
                                 panic!("opened ingress with mismatched cursor")
                             });
-                            let err = service.local::<ForbiddenStore, _>(|_| async {
+                            let err = service.local_with::<ForbiddenStore, _>(|_| async {
                                 panic!("opened store with mismatched cursor")
                             }).await.unwrap_err();
                             ensure!(err.to_string().contains("projection cursor mismatch"), "{err}");

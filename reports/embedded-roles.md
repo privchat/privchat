@@ -5423,3 +5423,34 @@ SDK helpers recovered the original ID exactly once. Direct ingress
 reconciled in 10.290 s, with all voters at [31, 15]. Pooled routed ingress
 with remote Logic replacement and PostgreSQL promotion reconciled in
 15.673 s, with all voters at [54, 17].
+
+### Typed embedded projection source
+
+Logic supplies a typed source, startup transaction, store and record
+through privchat-internal. The Msg library owns the launch sequence,
+WAL reader, context validation and worker supervision. The application
+now supplies only a source to Service::local. The decoder keeps the
+typed Logic record through apply. Account boundaries, no-op handling
+and the single-group partition rule retain their previous behavior.
+The remote path continues to pass original WAL bytes over msgtrans.
+
+The binary's region/projection and region/routes modules now compile
+only for tests. The binary still uses the root application to configure
+and run ChatServer. Rust callers of Service::local now supply a reference
+to an EmbeddedProjection, and ChatServer::projection_source returns
+an opaque implementation of that interface. No changes are required
+to operator configuration, on-disk records or the wire protocol.
+
+The isolated kernel passed 126 tests, the split CLI passed one, and
+the Msg binary passed 113. The account boundary and routing checks
+used the same WAL records with both decoders. Three additional PostgreSQL
+tests passed in an isolated cluster: lost projection commit receipt,
+old-term sequence fencing and rollback, and PostgreSQL ahead of all
+three apply markers. The wire benchmark, partition subprocess and
+full-volume fixture were excluded. The script suites passed 99 tests.
+
+The four-service development build with release SDK helpers reconciled
+the lost ACK and SIGKILL in 10.801 s with embedded projection and 15.357 s
+with routed remote projection, Logic replacement and PostgreSQL promotion.
+Both recovered the original ID with a single commit. All voters agreed at
+[31, 15] and [54, 17] respectively. These are recovery checks on one host.
