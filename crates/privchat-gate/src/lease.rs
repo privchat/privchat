@@ -27,6 +27,11 @@ impl Deadline {
         self.ticks(Instant::now()) < self.until.load(Ordering::Acquire)
     }
 
+    // Zero is terminal, including when a heartbeat is already in flight.
+    pub(super) fn retire(&self) {
+        self.until.store(0, Ordering::Release);
+    }
+
     // A single renewal loop owns updates. Measure from send, never from
     // receipt, so an arbitrarily late response cannot revive a dead lease.
     pub(super) fn renew(&self, sent: Instant, now: Instant) -> bool {
@@ -35,8 +40,9 @@ impl Deadline {
         if sent > now || self.ticks(now) >= old || next <= old {
             return false;
         }
-        self.until.store(next, Ordering::Release);
-        true
+        self.until
+            .compare_exchange(old, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 
@@ -52,4 +58,19 @@ fn delayed_heartbeat_does_not_extend_or_revive_expired_lease() {
     assert!(!lease.renew(at(40001), at(40002)));
     assert_eq!(lease.until.load(Ordering::Acquire), 40000);
     assert!(!Deadline::new(base - Duration::from_secs(LEASE_SECS)).live());
+}
+
+#[test]
+fn retirement_wins_over_a_concurrent_heartbeat() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let deadline = Deadline::new(start);
+    let sent = start + Duration::from_millis(1);
+    std::thread::scope(|s| {
+        s.spawn(|| deadline.retire());
+        deadline.renew(sent, sent);
+    });
+    assert!(!deadline.live());
+    assert!(!deadline.renew(sent, sent));
+    assert_eq!(deadline.until.load(Ordering::Acquire), 0);
 }

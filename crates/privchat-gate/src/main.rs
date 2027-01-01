@@ -54,6 +54,7 @@ impl Pool {
         link.deadline.live() && self.links.iter().any(|active| Arc::ptr_eq(active, link))
     }
 
+    #[cfg(test)]
     fn find(&self, generation: u64) -> Option<Arc<Link>> {
         self.links
             .iter()
@@ -98,7 +99,7 @@ struct RemoteMsgBackend {
     pool: RwLock<Pool>,
     next: std::sync::atomic::AtomicUsize,
     catalog: Option<catalog::Channel>,
-    sessions: Sessions<catalog::Session>,
+    sessions: Sessions<catalog::Session, Link>,
     requests: Arc<Semaphore>,
     deliveries: Arc<Semaphore>,
 }
@@ -126,12 +127,8 @@ impl RemoteMsgBackend {
     ) -> Result<()> {
         let snapshot = self.sessions.snapshot(sid)?;
         let origin = snapshot.origin();
-        let link = self
-            .pool
-            .read()
-            .await
-            .find(origin.generation)
-            .context("retired link")?;
+        let link = snapshot.link();
+        ensure!(link.deadline.live(), "retired link");
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         ensure!(remaining.as_millis() > 0, "expired Gate request");
         let _permit = self.requests.clone().try_acquire_owned()?;
@@ -139,7 +136,7 @@ impl RemoteMsgBackend {
             ensure!(p.biz_type() != catalog::AUTH, "reauthorization requires reconnect");
             if p.biz_type() == catalog::RPC {
                 let reply = r.context("one-way catalog RPC")?;
-                let body = self.catalog_rpc(sid, &snapshot, &link, &origin, p, trace, remaining).await?;
+                let body = self.catalog_rpc(sid, &snapshot, &origin, p, trace, remaining).await?;
                 reply.respond(body).await?;
                 return Ok(());
             }
@@ -165,7 +162,7 @@ impl RemoteMsgBackend {
                     start.elapsed().as_micros()
                 ));
             }
-            ensure!(self.pool.read().await.current(&link), "retired response");
+            ensure!(link.deadline.live(), "retired response");
             trace_header::verify_reply(
                 link.verify_trace,
                 Some(trace.into_bytes()),
@@ -201,12 +198,11 @@ impl RemoteMsgBackend {
         Ok(())
     }
     async fn deliver(&self, link: &Arc<Link>, p: &ClientRequest) -> Result<Bytes> {
-        let generation = link.generation;
-        ensure!(self.pool.read().await.current(link), "retired delivery");
+        ensure!(link.deadline.live(), "retired delivery");
         let data = p.payload();
         ensure!(data.len() >= 10, "short delivery");
         let sid = SessionId::new(u64::from_be_bytes(data[1..9].try_into()?));
-        let target = self.sessions.delivery(sid, generation)?;
+        let target = self.sessions.delivery(sid, link)?;
         let server = self.server();
         let result = match data[0] {
             WRITE => {
@@ -231,7 +227,7 @@ impl RemoteMsgBackend {
             _ => anyhow::bail!("unknown delivery"),
         };
         ensure!(
-            self.pool.read().await.current(link),
+            link.deadline.live(),
             "retired delivery response"
         );
         ensure!(
@@ -337,6 +333,7 @@ impl RemoteMsgBackend {
             }
             if lease.topology_term > pool.term {
                 for previous in pool.links.drain(..) {
+                    previous.deadline.retire();
                     previous.retired.notify_one();
                 }
             }
@@ -387,7 +384,7 @@ impl RemoteMsgBackend {
                 );
                 if let Some(snapshot) = update {
                     let mut pool = self.pool.write().await;
-                    ensure!(pool.find(generation).is_some(), "retired pool link");
+                    ensure!(pool.current(&link), "retired pool link");
                     if snapshot.revision < pool.revision {
                         continue;
                     }
@@ -445,6 +442,7 @@ impl RemoteMsgBackend {
             _ = renewal => "renewal_failed",
             _ = link.retired.notified() => "retired",
         };
+        link.deadline.retire();
         eprintln!("Gate link ended slot={slot} reason={reason}");
         {
             let mut pool = self.pool.write().await;
@@ -455,8 +453,8 @@ impl RemoteMsgBackend {
                 }
             }
         }
-        for id in self.sessions.ids(generation) {
-            if self.sessions.retire(id, generation) {
+        for id in self.sessions.ids(&link) {
+            if self.sessions.retire(id, &link) {
                 let _ = self.server().force_close_session(id).await;
             }
         }
@@ -507,6 +505,7 @@ impl SessionHandler for RemoteMsgBackend {
         let protocol = info.protocol.to_lowercase();
         let client = info.client_addr();
         let Some(source) = privchat_internal::link::source_code(client.source) else {
+            drop(active);
             let _ = self.server().force_close_session(sid).await;
             return;
         };
@@ -527,11 +526,16 @@ impl SessionHandler for RemoteMsgBackend {
             binding: None,
         };
         let Ok(header) = origin.encode() else {
+            drop(active);
             let _ = self.server().force_close_session(sid).await;
             return;
         };
-        self.sessions.insert(sid, origin, info);
+        self.sessions.insert(sid, origin, info, &link);
         drop(active);
+        if !link.deadline.live() {
+            let _ = self.server().force_close_session(sid).await;
+            return;
+        }
         let result = control(&link.client, OPEN, header).await;
         if !matches!(result,Ok(x) if x.as_ref()==b"ok") || !self.pool.read().await.current(&link) {
             let _ = self.server().force_close_session(sid).await;
@@ -557,9 +561,8 @@ impl SessionHandler for RemoteMsgBackend {
         }
     }
     async fn on_disconnected(&self, sid: SessionId, _: CloseReason) {
-        if let Some(generation) = self.sessions.remove(sid) {
-            let link = self.pool.read().await.find(generation);
-            if let Some(l) = link {
+        if let Some(l) = self.sessions.remove(sid) {
+            if l.deadline.live() {
                 let close = l.client.send_with_options(
                     sid.as_u64().to_be_bytes().to_vec(),
                     SendOptions::new().metadata(Bytes::from_static(CLOSE)),
@@ -568,6 +571,7 @@ impl SessionHandler for RemoteMsgBackend {
                     // The Msg may still hold the virtual session. Retiring
                     // this link forces cleanup without touching other slots.
                     eprintln!("Gate close unconfirmed slot={}", l.slot);
+                    l.deadline.retire();
                     l.retired.notify_one();
                 }
             }
@@ -764,28 +768,30 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+async fn test_link(sent: std::time::Instant) -> Result<Arc<Link>> {
+    let client = TransportClientBuilder::new()
+        .protocol(TcpClientConfig::new("127.0.0.1:9100")?.server_name("privchat-msg"))
+        .build()
+        .await?;
+    Ok(Arc::new(Link {
+        verify_trace: false,
+        target: None,
+        deadline: lease::Deadline::new(sent),
+        slot: 0,
+        generation: 1,
+        retired: Default::default(),
+        used: Default::default(),
+        client,
+    }))
+}
+
 #[tokio::test]
 async fn retired_link_cannot_ack_on_reused_slot_or_generation() -> Result<()> {
-    async fn make(sent: std::time::Instant) -> Result<Arc<Link>> {
-        let client = TransportClientBuilder::new()
-            .protocol(TcpClientConfig::new("127.0.0.1:9100")?.server_name("privchat-msg"))
-            .build()
-            .await?;
-        Ok(Arc::new(Link {
-            verify_trace: false,
-            target: None,
-            deadline: lease::Deadline::new(sent),
-            slot: 0,
-            generation: 1,
-            retired: Default::default(),
-            used: Default::default(),
-            client,
-        }))
-    }
     let now = std::time::Instant::now();
-    let old = make(now).await?;
-    let replacement = make(now).await?;
-    let expired = make(now - Duration::from_secs(LEASE_SECS)).await?;
+    let old = test_link(now).await?;
+    let replacement = test_link(now).await?;
+    let expired = test_link(now - Duration::from_secs(LEASE_SECS)).await?;
     let mut pool = Pool {
         links: vec![old.clone()],
         term: 1,
@@ -827,4 +833,50 @@ fn routed_slots_split_duplicates_and_retain_a_single_survivor() {
     assert_eq!(routed_slot(addresses, 2, 1, None), ["b"]);
     assert_eq!(routed_slot(vec!["b".into()], 2, 0, None), ["b"]);
     assert!(routed_slot(vec!["b".into()], 2, 1, None).is_empty());
+}
+
+#[tokio::test]
+#[ignore = "optimized upstream lookup benchmark"]
+async fn upstream_lookup_cost() -> Result<()> {
+    use std::{hint::black_box, time::Instant};
+    let link = test_link(Instant::now()).await?;
+    let pool = RwLock::new(Pool {
+        links: vec![link.clone()],
+        term: 1,
+        revision: 0,
+        endpoints: vec![],
+    });
+    let runtime = tokio::runtime::Handle::current();
+    for readers in [1, 4] {
+        let mut samples = [[0.0; 7]; 2];
+        for round in 0..7 {
+            for side in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..readers {
+                        scope.spawn(|| runtime.block_on(async {
+                            for _ in 0..50000 {
+                                if side == 0 {
+                                    let target = pool.read().await.find(black_box(1)).unwrap();
+                                    assert!(pool.read().await.current(black_box(&target)));
+                                } else {
+                                    let target = black_box(&link);
+                                    assert!(target.deadline.live());
+                                    assert!(black_box(target).deadline.live());
+                                }
+                            }
+                        }));
+                    }
+                });
+                samples[side][round] =
+                    start.elapsed().as_nanos() as f64 / (readers * 50000) as f64;
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_by(f64::total_cmp);
+        }
+        println!("upstream readers={readers} ns/pair previous={:.2} pinned={:.2}", samples[0][3], samples[1][3]);
+    }
+    link.client.shutdown().await?;
+    Ok(())
 }

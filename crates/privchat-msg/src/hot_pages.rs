@@ -58,12 +58,33 @@ impl Drop for Loading<'_> {
     }
 }
 
+/// Admission moves into the blocking task, including after caller cancellation.
+pub struct PageReader {
+    cache: Arc<HotPages>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PageReader {
+    pub fn load(
+        self,
+        key: PageKey,
+        read: impl FnOnce() -> Result<Option<Page>>,
+    ) -> Result<Option<Page>> {
+        anyhow::ensure!(
+            self.permit.num_permits() >= self.cache.reader_charge() as usize,
+            "group pressure changed before page read"
+        );
+        self.cache
+            .load_admitted(key, std::time::Duration::from_millis(10), read)
+    }
+}
+
 pub struct HotPages {
     limit: usize,
     retained: Arc<tokio::sync::Semaphore>,
     pinned_bypasses: AtomicU64,
     constrained: AtomicBool,
-    readers: tokio::sync::Semaphore,
+    readers: Arc<tokio::sync::Semaphore>,
     reader_limit: usize,
     inner: std::sync::Mutex<Pages>,
 }
@@ -78,7 +99,7 @@ impl HotPages {
             retained: Arc::new(tokio::sync::Semaphore::new(limit)),
             pinned_bypasses: AtomicU64::new(0),
             constrained: AtomicBool::new(false),
-            readers: tokio::sync::Semaphore::new(reader_limit),
+            readers: Arc::new(tokio::sync::Semaphore::new(reader_limit)),
             reader_limit,
             inner: Default::default(),
         }
@@ -108,13 +129,46 @@ impl HotPages {
             self.pinned_bypasses.load(Ordering::Relaxed),
         )
     }
-    pub fn reserve(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let n = if self.constrained.load(Ordering::Acquire) {
-            self.reader_limit
+    fn reader_charge(&self) -> u32 {
+        if self.constrained.load(Ordering::Acquire) {
+            self.reader_limit as u32
         } else {
             1
-        };
-        Ok(self.readers.try_acquire_many(n as u32)?)
+        }
+    }
+    pub fn reserve(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        Ok(self.readers.try_acquire_many(self.reader_charge())?)
+    }
+    pub fn try_reader(self: &Arc<Self>) -> Option<PageReader> {
+        let permit = self
+            .readers
+            .clone()
+            .try_acquire_many_owned(self.reader_charge())
+            .ok()?;
+        Some(PageReader {
+            cache: self.clone(),
+            permit,
+        })
+    }
+    pub async fn reader(self: &Arc<Self>) -> Result<PageReader> {
+        let mut permit = self
+            .readers
+            .clone()
+            .acquire_many_owned(self.reader_charge())
+            .await?;
+        if permit.num_permits() < self.reader_charge() as usize {
+            // Pressure rose while queued. Release before acquiring exclusive access.
+            drop(permit);
+            permit = self
+                .readers
+                .clone()
+                .acquire_many_owned(self.reader_limit as u32)
+                .await?;
+        }
+        Ok(PageReader {
+            cache: self.clone(),
+            permit,
+        })
     }
     /// Call on a blocking worker after a quorum barrier, never on the Raft loop.
     pub fn load(
@@ -132,6 +186,15 @@ impl HotPages {
         read: impl FnOnce() -> Result<Option<Page>>,
     ) -> Result<Option<Page>> {
         let _read = self.reserve()?;
+        self.load_admitted(key, wait_limit, read)
+    }
+
+    fn load_admitted(
+        &self,
+        key: PageKey,
+        wait_limit: std::time::Duration,
+        read: impl FnOnce() -> Result<Option<Page>>,
+    ) -> Result<Option<Page>> {
         if self.constrained.load(Ordering::Acquire) {
             return read();
         }
@@ -225,6 +288,20 @@ impl HotPages {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn pressure_change_requires_exclusive_tail_slot() -> Result<()> {
+        let cache = Arc::new(HotPages::new(2));
+        let admitted = cache.try_reader().unwrap();
+        cache.set_pressure(true);
+        assert!(admitted.load(key(), || panic!("stale admission")).is_err());
+        assert_eq!(cache.usage().0, 0);
+        let exclusive = cache.reader().await?;
+        assert!(cache.try_reader().is_none());
+        assert!(exclusive.load(key(), || Ok(None))?.is_none());
+        assert_eq!(cache.usage().0, 0);
+        Ok(())
+    }
+
     #[test]
     fn pressure_evicts_cache_and_limits_only_the_affected_group() -> Result<()> {
         let cache = HotPages::new(2);

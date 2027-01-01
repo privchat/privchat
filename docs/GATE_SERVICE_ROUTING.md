@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/dd8ab2ce475b07be263fea260b68de56cb8c7fdd/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot covers only `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a fully supported client offer. A full-table offer stays on the compatibility path without a partial acknowledgement.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/61e7ebb914cd19f04ce5a94b78419c9397c574f5/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot covers only `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a fully supported client offer. A full-table offer stays on the compatibility path without a partial acknowledgement.
 
 Run `python3 scripts/generate_gate_routes.py --check` with the docs and protocol repositories alongside the server. After reviewing any registry change, run the same command without `--check` and commit the generated table. Ordinary Cargo builds only read the checked-in Rust source.
 
@@ -10,7 +10,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/dd8ab2ce475b07be263fea260b68de56cb8c7fdd/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/61e7ebb914cd19f04ce5a94b78419c9397c574f5/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|
@@ -52,3 +52,9 @@ One local run with 4,096 sessions during other builds gave the following median 
 | Four readers, distributed, new epoch every 16 passes | 361.05 | 150.28 |
 
 The single hot session case showed a small regression. This benchmark alone cannot establish a throughput or tail latency guarantee.
+
+## Upstream link ownership
+
+The same revision holds the exact Msg connection selected at admission. The pool still coordinates discovery, registration and topology changes. Ordinary frames borrow the pinned connection and check its deadline before dispatch and again on reply. A newer term retires previous leases before publishing a replacement. A zero deadline is permanent. Heartbeat renewal uses compare-and-exchange so it cannot overwrite concurrent retirement. Inbound delivery, close and removal use object identity, including when the new upstream reports the same numeric generation.
+
+Run `cargo test --locked --release -p privchat-gate --bin privchat-gate upstream_lookup_cost -- --ignored --nocapture`. This isolates an upstream lookup and reply check in a stable single-link pool, starting with a session already resolved. One local run measured 100.97 to 53.01 ns per pair with one reader and 287.46 to 14.64 ns per pair with four readers. The latter divides wall time by aggregate operations. Both variants sample the lease clock twice. The comparison excludes session lookup, network traffic, control-plane writes and handler execution. The separate four-reader hot-session benchmark still showed contention (267.80 vs 290.58 ns per operation).

@@ -5,23 +5,32 @@ use msgtrans::{ConnectionInfo, SessionId};
 use privchat_internal::{Binding, Origin};
 use std::{borrow::Cow, net::SocketAddr, sync::Arc};
 
-struct Entry<T> {
-    origin: Arc<Origin>,
+pub struct Revision<L> {
+    origin: Origin,
+    link: Arc<L>,
+}
+
+struct Entry<T, L> {
+    revision: Arc<Revision<L>>,
     quic: Option<Box<ConnectionInfo>>,
     pinned: Option<Arc<T>>,
 }
 
-pub struct Sessions<T>(DashMap<SessionId, Entry<T>>);
+pub struct Sessions<T, L>(DashMap<SessionId, Entry<T, L>>);
 
-pub struct Snapshot<T> {
-    revision: Arc<Origin>,
+pub struct Snapshot<T, L> {
+    revision: Arc<Revision<L>>,
     peer: Option<SocketAddr>,
     pub pinned: Option<Arc<T>>,
 }
 
-impl<T> Snapshot<T> {
+impl<T, L> Snapshot<T, L> {
+    pub fn link(&self) -> &Arc<L> {
+        &self.revision.link
+    }
+
     pub fn origin(&self) -> Cow<'_, Origin> {
-        let mut origin = Cow::Borrowed(self.revision.as_ref());
+        let mut origin = Cow::Borrowed(&self.revision.origin);
         if let Some(peer) = self.peer {
             if peer != origin.client || peer != origin.peer {
                 let local = origin.to_mut();
@@ -33,7 +42,7 @@ impl<T> Snapshot<T> {
     }
 }
 
-impl<T> Sessions<T> {
+impl<T, L> Sessions<T, L> {
     pub fn new() -> Self {
         Self(DashMap::new())
     }
@@ -41,88 +50,94 @@ impl<T> Sessions<T> {
         self.0.len()
     }
 
-    pub fn insert(&self, id: SessionId, origin: Origin, info: ConnectionInfo) {
+    pub fn insert(&self, id: SessionId, origin: Origin, info: ConnectionInfo, link: &Arc<L>) {
         self.0.insert(
             id,
             Entry {
                 quic: (origin.transport == 2).then(|| Box::new(info)),
-                origin: Arc::new(origin),
+                revision: Arc::new(Revision {
+                    origin,
+                    link: link.clone(),
+                }),
                 pinned: None,
             },
         );
     }
 
-    pub fn snapshot(&self, id: SessionId) -> Result<Snapshot<T>> {
+    pub fn snapshot(&self, id: SessionId) -> Result<Snapshot<T, L>> {
         let entry = self.0.get(&id).context("missing session")?;
         Ok(Snapshot {
-            revision: entry.origin.clone(),
+            revision: entry.revision.clone(),
             peer: entry.quic.as_ref().map(|info| info.current_peer_addr()),
             pinned: entry.pinned.clone(),
         })
     }
 
-    pub fn current(&self, id: SessionId, snapshot: &Snapshot<T>) -> bool {
+    pub fn current(&self, id: SessionId, snapshot: &Snapshot<T, L>) -> bool {
         self.0
             .get(&id)
-            .is_some_and(|e| Arc::ptr_eq(&e.origin, &snapshot.revision))
+            .is_some_and(|e| Arc::ptr_eq(&e.revision, &snapshot.revision))
     }
 
     pub fn confirm(
         &self,
         id: SessionId,
-        snapshot: &Snapshot<T>,
+        snapshot: &Snapshot<T, L>,
         binding: Option<Binding>,
         accepted: Option<Arc<T>>,
     ) -> Result<()> {
-        if binding == snapshot.revision.binding && accepted.is_none() {
+        if binding == snapshot.revision.origin.binding && accepted.is_none() {
             ensure!(self.current(id, snapshot), "stale response");
             return Ok(());
         }
         ensure!(snapshot.pinned.is_none(), "catalog binding changed");
-        let mut next = (*snapshot.revision).clone();
+        let mut next = snapshot.revision.origin.clone();
         next.binding = binding;
-        let next = Arc::new(next);
+        let next = Arc::new(Revision {
+            origin: next,
+            link: snapshot.link().clone(),
+        });
         let mut entry = self.0.get_mut(&id).context("retired session")?;
         ensure!(
-            Arc::ptr_eq(&entry.origin, &snapshot.revision),
+            Arc::ptr_eq(&entry.revision, &snapshot.revision),
             "stale response"
         );
-        entry.origin = next;
+        entry.revision = next;
         entry.pinned = accepted;
         Ok(())
     }
 
-    pub fn delivery(&self, id: SessionId, generation: u64) -> Result<Arc<Origin>> {
+    pub fn delivery(&self, id: SessionId, link: &Arc<L>) -> Result<Arc<Revision<L>>> {
         Ok(self
             .0
             .get(&id)
-            .filter(|e| e.origin.generation == generation)
+            .filter(|e| Arc::ptr_eq(&e.revision.link, link))
             .context("stale target")?
-            .origin
+            .revision
             .clone())
     }
 
-    pub fn delivered(&self, id: SessionId, origin: &Arc<Origin>, closing: bool) -> bool {
+    pub fn delivered(&self, id: SessionId, origin: &Arc<Revision<L>>, closing: bool) -> bool {
         self.0
             .get(&id)
-            .map_or(closing, |e| Arc::ptr_eq(&e.origin, origin))
+            .map_or(closing, |e| Arc::ptr_eq(&e.revision, origin))
     }
 
-    pub fn remove(&self, id: SessionId) -> Option<u64> {
-        self.0.remove(&id).map(|(_, e)| e.origin.generation)
+    pub fn remove(&self, id: SessionId) -> Option<Arc<L>> {
+        self.0.remove(&id).map(|(_, e)| e.revision.link.clone())
     }
 
-    pub fn ids(&self, generation: u64) -> Vec<SessionId> {
+    pub fn ids(&self, link: &Arc<L>) -> Vec<SessionId> {
         self.0
             .iter()
-            .filter(|e| e.origin.generation == generation)
+            .filter(|e| Arc::ptr_eq(&e.revision.link, link))
             .map(|e| *e.key())
             .collect()
     }
 
-    pub fn retire(&self, id: SessionId, generation: u64) -> bool {
+    pub fn retire(&self, id: SessionId, link: &Arc<L>) -> bool {
         self.0
-            .remove_if(&id, |_, e| e.origin.generation == generation)
+            .remove_if(&id, |_, e| Arc::ptr_eq(&e.revision.link, link))
             .is_some()
     }
 }
@@ -151,9 +166,10 @@ mod tests {
 
     #[test]
     fn unchanged_replies_share_revision_and_reject_retired_rebinds() {
-        let sessions = Sessions::<()>::new();
+        let sessions = Sessions::<(), ()>::new();
+        let link = Arc::new(());
         let id = SessionId::new(1);
-        sessions.insert(id, origin(1), ConnectionInfo::default());
+        sessions.insert(id, origin(1), ConnectionInfo::default(), &link);
         let initial = sessions.snapshot(id).unwrap();
         assert!(matches!(initial.origin(), Cow::Borrowed(_)));
         std::thread::scope(|s| {
@@ -165,7 +181,7 @@ mod tests {
                 });
             }
         });
-        let delivery = sessions.delivery(id, 1).unwrap();
+        let delivery = sessions.delivery(id, &link).unwrap();
         sessions.confirm(id, &initial, None, None).unwrap();
         let anon = sessions.snapshot(id).unwrap();
         sessions
@@ -177,19 +193,40 @@ mod tests {
             .is_err());
         assert!(sessions.confirm(id, &initial, None, None).is_err());
         let renewed = sessions.snapshot(id).unwrap();
-        sessions.insert(id, origin(1), ConnectionInfo::default());
+        sessions.insert(id, origin(1), ConnectionInfo::default(), &link);
         assert!(!sessions.current(id, &renewed));
-        assert!(!sessions.retire(id, 2));
-        assert!(sessions.retire(id, 1));
+        assert!(!sessions.retire(id, &Arc::new(())));
+        assert!(sessions.retire(id, &link));
         assert!(!sessions.delivered(id, &delivery, false));
         assert!(sessions.delivered(id, &delivery, true));
     }
 
     #[test]
+    fn reused_numeric_generation_never_redirects_or_retires_a_replacement() {
+        let sessions = Sessions::<(), _>::new();
+        let id = SessionId::new(1);
+        let old = Arc::new(7u64);
+        let next = Arc::new(7u64);
+        sessions.insert(id, origin(1), ConnectionInfo::default(), &old);
+        let pending = sessions.snapshot(id).unwrap();
+        let delivery = sessions.delivery(id, &old).unwrap();
+        let retiring = sessions.ids(&old);
+        sessions.insert(id, origin(1), ConnectionInfo::default(), &next);
+        assert_eq!(retiring, [id]);
+        assert!(!sessions.retire(retiring[0], &old));
+        assert!(sessions.delivery(id, &old).is_err());
+        assert!(!sessions.delivered(id, &delivery, true));
+        assert!(Arc::ptr_eq(pending.link(), &old));
+        assert!(!sessions.current(id, &pending));
+        assert!(Arc::ptr_eq(&sessions.remove(id).unwrap(), &next));
+    }
+
+    #[test]
     fn publication_replaces_revision_and_freezes_binding() {
         let sessions = Sessions::new();
+        let link = Arc::new(());
         let id = SessionId::new(1);
-        sessions.insert(id, origin(1), ConnectionInfo::default());
+        sessions.insert(id, origin(1), ConnectionInfo::default(), &link);
         let before = sessions.snapshot(id).unwrap();
         sessions
             .confirm(id, &before, origin(1).binding, Some(Arc::new(42)))
@@ -203,18 +240,19 @@ mod tests {
 
     #[test]
     fn quic_migration_does_not_mutate_shared_origin() {
-        let sessions = Sessions::<()>::new();
+        let sessions = Sessions::<(), ()>::new();
+        let link = Arc::new(());
         let id = SessionId::new(1);
         let mut entry = origin(1);
         entry.transport = 2;
         let mut info = ConnectionInfo::default();
         info.peer_addr = "127.0.0.2:1234".parse().unwrap();
         let migrated = info.peer_addr;
-        sessions.insert(id, entry, info);
+        sessions.insert(id, entry, info, &link);
         let snap = sessions.snapshot(id).unwrap();
         let frame = snap.origin();
         assert_eq!((frame.peer, frame.client), (migrated, migrated));
-        assert_eq!(snap.revision.client, origin(1).client);
+        assert_eq!(snap.revision.origin.client, origin(1).client);
         assert!(sessions.current(id, &snap));
     }
 
@@ -227,11 +265,12 @@ mod tests {
         const N: u64 = 50000;
         let replies: Vec<_> = (0..=COUNT).map(|i| origin(i).binding).collect();
         let old = DashMap::new();
-        let new = Sessions::<()>::new();
+        let new = Sessions::<(), ()>::new();
+        let link = Arc::new(());
         for i in 1..=COUNT {
             let id = SessionId::new(i);
             old.insert(id, (origin(i), ConnectionInfo::default(), None::<Arc<()>>));
-            new.insert(id, origin(i), ConnectionInfo::default());
+            new.insert(id, origin(i), ConnectionInfo::default(), &link);
         }
         for (readers, hot, change) in [
             (1, false, false),

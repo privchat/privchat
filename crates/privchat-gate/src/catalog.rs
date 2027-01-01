@@ -77,13 +77,13 @@ impl RemoteMsgBackend {
     pub(super) async fn catalog_rpc(
         &self,
         sid: SessionId,
-        snapshot: &sessions::Snapshot<Session>,
-        msg: &Arc<Link>,
+        snapshot: &sessions::Snapshot<Session, Link>,
         origin: &Origin,
         p: Packet,
         trace: uuid::Uuid,
         remaining: Duration,
     ) -> Result<Bytes> {
+        let msg = snapshot.link();
         let session = snapshot.pinned.as_ref().context("missing catalog session")?;
         let destination = session
             .routes
@@ -105,14 +105,14 @@ impl RemoteMsgBackend {
                 && self.sessions.current(sid, snapshot)
         };
         ensure!(
-            self.pool.read().await.current(msg),
+            current(),
             "retired catalog sender"
         );
         let body = logic
             .forward(method, origin, trace, remaining, p.into_payload(), current)
             .await?;
         ensure!(
-            self.pool.read().await.current(msg) && current(),
+            current(),
             "retired catalog response"
         );
         Ok(body)

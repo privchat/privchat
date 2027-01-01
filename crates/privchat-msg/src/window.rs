@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use kernel::{
     admission::Budget,
     config::channel_partition,
-    hot_pages::{HotPages, PageKey},
+    hot_pages::{HotPages, PageKey, PageReader},
     quorum::Reads,
     routing::{batch_targets, head_targets, ReadPosition},
     series::{route_guard, Route, Routes, ROUTE_WAIT},
@@ -63,6 +63,17 @@ impl Window<'_> {
         .context("journal reader busy")??)
     }
 
+    async fn wait_read_targets(&self, indexes: Vec<u64>) -> Result<()> {
+        ensure!(
+            indexes.len() == self.reads.persisted.len(),
+            "incomplete read vector"
+        );
+        for (mut progress, target) in self.reads.persisted.iter().cloned().zip(indexes) {
+            progress.wait_for(|n| *n >= target).await?;
+        }
+        Ok(())
+    }
+
     // Only subscribe to projection progress when admission is contended.
     // Race the permit, never a blocking WAL read. Dropping the losing future
     // releases its waiter without leaving an unaccounted disk job behind.
@@ -75,20 +86,10 @@ impl Window<'_> {
         }
         // These speculative watches may lose to the permit. Keep them
         // out of the mandatory barrier's incomplete-wait counters.
-        let indexes = targets();
-        ensure!(
-            indexes.len() == self.reads.persisted.len(),
-            "incomplete read vector"
-        );
-        let projected = async {
-            for (mut progress, target) in self.reads.persisted.iter().cloned().zip(indexes) {
-                progress.wait_for(|n| *n >= target).await?;
-            }
-            Ok(None)
-        };
+        let projected = self.wait_read_targets(targets());
         tokio::select! {
             biased;
-            ready = projected => ready,
+            ready = projected => ready.map(|()| None),
             permit = self.journal_slot() => permit.map(Some),
         }
     }
@@ -208,6 +209,31 @@ impl Window<'_> {
         timeout(Duration::from_millis(250), job).await??
     }
 
+    async fn tail_admission(
+        &self,
+        group: usize,
+        targets: impl FnOnce() -> Vec<u64>,
+    ) -> Result<Option<(tokio::sync::OwnedSemaphorePermit, PageReader)>> {
+        let cache = &self.hot_pages[group];
+        if let Some(reader) = cache.try_reader() {
+            if let Ok(permit) = self.readers.clone().try_acquire_owned() {
+                return Ok(Some((permit, reader)));
+            }
+        }
+        let projected = self.wait_read_targets(targets());
+        let admitted = async {
+            // Never consume global capacity while blocked on a hot group.
+            let reader = cache.reader().await?;
+            let permit = self.readers.clone().acquire_owned().await?;
+            Ok(Some((permit, reader)))
+        };
+        tokio::select! {
+            biased;
+            ready = projected => ready.map(|()| None),
+            pair = timeout(Duration::from_millis(40), admitted) => pair.context("tail reader busy")?,
+        }
+    }
+
     pub async fn tail(
         &self,
         channel: u64,
@@ -235,13 +261,12 @@ impl Window<'_> {
         }
         if others_ready && from >= positions[group].required {
             let projected = || head_targets(&positions, |g| g == group);
-            let slot = self.journal_or_projection(projected).await;
+            let slot = self.tail_admission(group, projected).await;
             if let Ok(None) = slot {
                 return Ok(None);
             }
-            if let Ok(Some(permit)) = slot {
+            if let Ok(Some((permit, reader))) = slot {
                 let path = self.paths[group].clone();
-                let cache = self.hot_pages[group].clone();
                 let key = PageKey {
                     channel,
                     epoch,
@@ -250,7 +275,7 @@ impl Window<'_> {
                     after,
                 };
                 let job = tokio::task::spawn_blocking(move || {
-                    cache
+                    reader
                         .load(key, || journal(path, channel, epoch, from, end, after))
                         .map(|page| {
                             page.map(|(target, commits)| authority::DifferenceTail {
@@ -407,6 +432,52 @@ mod tests {
     use super::*;
     use kernel::{batching::Call, metrics::Waits};
     use tokio::sync::{mpsc, watch, Semaphore};
+
+    #[tokio::test]
+    async fn queued_tail_preserves_other_groups_and_releases_cancelled_admission() -> Result<()> {
+        let (calls, _queue) = mpsc::channel(2);
+        let (a, first) = watch::channel(2);
+        let (_b, second) = watch::channel(3);
+        let window = Window {
+            reads: Reads {
+                calls: &calls,
+                waits: &[Waits::default(), Waits::default()],
+                persisted: &[first, second],
+            },
+            readers: &Arc::new(Semaphore::new(1)),
+            paths: &[PathBuf::new(), PathBuf::new()],
+            hot_pages: &[Arc::new(HotPages::new(2)), Arc::new(HotPages::new(2))],
+            routes: &vec![],
+            reached: || {},
+        };
+        let cache = &window.hot_pages[0];
+        let mut held = (0..4).map(|_| cache.reserve()).collect::<Result<Vec<_>>>()?;
+        let mut read = Box::pin(window.tail_admission(0, || vec![6, 3]));
+        assert!(futures::poll!(&mut read).is_pending());
+        assert_eq!(window.readers.available_permits(), 1);
+        let other = window.tail_admission(1, || panic!("fast admission")).await?;
+        assert!(other.is_some());
+        drop(other);
+        held.pop();
+        let admitted = read.await?.unwrap();
+        assert_eq!(cache.usage().0, 4);
+        drop(admitted);
+        drop(held);
+        let global = window.readers.clone().acquire_owned().await?;
+        let mut cancelled = Box::pin(window.tail_admission(0, || vec![6, 3]));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert_eq!(cache.usage().0, 1);
+        drop(cancelled);
+        assert_eq!(cache.usage().0, 0);
+        let mut projected = Box::pin(window.tail_admission(0, || vec![6, 3]));
+        assert!(futures::poll!(&mut projected).is_pending());
+        a.send_replace(6);
+        assert!(projected.await?.is_none());
+        assert_eq!(cache.usage().0, 0);
+        drop(global);
+        assert_eq!(window.readers.available_permits(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sender_claims_must_wait_for_every_lagging_group_under_contention() -> Result<()> {
