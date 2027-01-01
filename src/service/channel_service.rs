@@ -2294,7 +2294,7 @@ impl ChannelService {
         channel_id: u64,
         sender: u64,
     ) -> Result<Option<Channel>> {
-        if !regional::enabled() {
+        if !regional::enabled() && self.channel_writer.get().is_none() {
             return Ok(self.get_channel_opt(channel_id).await);
         }
         self.regional_snapshot(channel_id, Some(sender)).await

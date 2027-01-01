@@ -5617,3 +5617,24 @@ throughput win or production readiness from the byte counts above.
 
 A shorter four-round rerun passed with 1,600 registry claims, 48 badges
 and drain. This does not clear the intermittent ten-round failure.
+
+## Standalone sender snapshot
+
+A registered standalone Msg now requests the same sender-only Logic view
+as the Raft submit path. The previous optional full lookup collapsed a
+failed remote read into a missing channel (10100). The new path propagates
+service unavailability and never populates the channel cache with one
+member. The split group gate counts the sender SELECT on logic-channels.
+
+On the first four-group ten-round development run, one worker received
+code 4 before its fourth marker. PostgreSQL logged a lock timeout waiting
+for ExclusiveLock on relation extension in the Logic message dispatch
+CTE. The fixture also counted nine snapshot lookup timeouts. The counters
+do not correlate those reads to the failed submit. A repeat verified
+4,000 sender reads, 4,000 registry claims, 32,000 receiver rows, 48 badges
+and drain at 73.67 verified messages/s (group P99 529.800–556.470 ms).
+The successful sample does not resolve the lock timeout.
+
+The split CLI test, 126 Msg library, 113 Msg binary and 627 root tests
+passed with 32 ignored. Both two-group crash scenarios recovered a single
+committed ID after lost ACK with equal voter prefixes [31, 15] and [54, 17].

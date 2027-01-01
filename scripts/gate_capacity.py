@@ -596,8 +596,8 @@ class Capacity:
                         deadlines += b"Gate request deadline" in line
                 report_line("gate",i,"registrations",registrations,"drain",self.stats(name),
                             "request_failures", failures, "deadlines", deadlines, flush=True)
+            report_lookup_failures(self.tmp, kind)
             if self.raft:
-                report_lookup_failures(self.tmp, kind)
                 report_line("voter log events", {node: voter_events(self.tmp/f"raft-{node}.log")
                                                   for node in self.voter_ids})
                 report_line("order failures in coordinator log tail", order_failures(self.tmp/self.leader_log))

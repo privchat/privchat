@@ -271,7 +271,7 @@ def report_lookup_failures(directory, scenario="burst"):
             print(scenario, label, "projection stages", dict(stages), flush=True)
     projection = Counter()
     counters = {name: Counter() for name in ("snapshot", "heads", "position", "foreground", "difference", "quorum timeout", "projection timeout")}
-    for path in directory.glob("raft-*.log"):
+    for path in [directory/"msg.log", *directory.glob("raft-*.log")]:
         data = failure_tail(path)
         projection.update(projection_stages(data))
         for kind, reason in re.findall(

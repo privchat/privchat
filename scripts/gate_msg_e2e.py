@@ -678,6 +678,7 @@ with ExitStack() as stack:
                     + CALL_SWEEP_GRANTS)
                 logic_env["PRIVCHAT_CALL_SWEEP_DATABASE_URL"] = (
                     role_url("call_sweeper") + "?application_name=logic-sweep")
+                logic_env["PRIVCHAT_LOOKUP_FAILURES"] = "1"
                 discovery_env["1"]["PRIVCHAT_LOOKUP_FAILURES"] = "1"
                 discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
                 from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS, MESSAGE_COMMIT_GRANTS
@@ -1197,6 +1198,16 @@ with ExitStack() as stack:
             expected = args.groups * (args.group_rounds or 10) * 100
             actual = int(sql("SELECT count(*) FROM privchat_client_msg_registry"))
             assert actual >= expected and logic.poll() is None and uploads.ready(), (actual, expected)
+            # The sender-only SELECT has a distinct first line. Count executions
+            # on the Logic connection without retaining parameters or log text.
+            sender_read = re.compile(
+                rb"^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT c\.channel_id,c\.channel_type,"
+                rb"c\.direct_user1_id,c\.direct_user2_id,c\.group_id,")
+            with (tmp/"postgres.log").open("rb") as log:
+                reads = sum(bool(sender_read.match(line)) for line in log)
+            if reads < expected:
+                raise ValueError(f"Logic sender snapshots: {reads} for {expected} sends")
+            print("PASS split group Logic sender snapshots", reads, flush=True)
             print("PASS split group Logic registry", actual, "expected at least", expected, flush=True)
         if split_soak:
             uploads.issue()
