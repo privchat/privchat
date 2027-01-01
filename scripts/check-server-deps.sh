@@ -86,3 +86,14 @@ for rule in startup accounts; do
         if [[ $status != 1 ]]; then exit "$status"; fi
     fi
 done
+
+# Keep dispatch and unread SQL in Logic. Integration fixtures seed their own data.
+for file in src/service/committed_timeline_delivery_service.rs src/rpc/message/status/count.rs; do
+    awk '
+        /^mod tests \{/ { exit }
+        /sqlx::(query|raw_sql)/ {
+            print FILENAME ":" FNR ": dispatch and unread queries belong in privchat-logic" > "/dev/stderr"
+            exit 1
+        }
+    ' "$file" || exit 1
+done

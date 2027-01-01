@@ -273,6 +273,11 @@ class CapacityOutcomes(unittest.TestCase):
                              b'Error: Elapsed(())\nError: private\nError: Timeout')
             self.assertEqual(driver_events(path), {
                 "submit_rejected": 1, "elapsed": 1, "unclassified_error": 1})
+            path.write_bytes(b'Error: Server { code: 123, message: "private" }\n'
+                             b'Error: Storage("sensitive")\nError: private Storage("x")\n'
+                             b'Error: RequestUnanswered { context: "secret" }\nError: \n')
+            self.assertEqual(driver_events(path), {
+                "sdk_server_123": 1, "sdk_storage": 1, "sdk_unanswered": 1, "unclassified_error": 2})
             path.write_bytes(b'ERROR:  canceling statement due to lock timeout\n'
                              b'STATEMENT: permission denied private\n'
                              b'ERROR:  permission denied for table private\n'

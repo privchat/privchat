@@ -1,0 +1,418 @@
+//! PostgreSQL owns recipient leases and terminal state. Payloads are returned
+//! once per event within each bounded claim, after locking individual recipients.
+use sqlx::{FromRow, PgPool, Row};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Database(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Duplicate(String),
+}
+type Result<T> = std::result::Result<T, Error>;
+
+pub const MAX_ATTEMPTS: i32 = 8;
+const LEASE_DURATION_MS: i64 = 30_000;
+pub const DISPATCHED_RETENTION_MS: i64 = 24 * 60 * 60 * 1_000;
+pub const DEAD_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+
+#[derive(Debug, Clone, FromRow)]
+pub struct Payload {
+    pub event_id: i64,
+    pub pts: i64,
+    pub server_msg_id: i64,
+    pub local_message_id: Option<i64>,
+    pub channel_id: i64,
+    /// Wire channel type from commit_log (Direct=1, Group=2, Room=3).
+    pub channel_type: i16,
+    pub message_type: String,
+    pub content: serde_json::Value,
+    pub server_timestamp: i64,
+    pub sender_id: i64,
+    pub event_schema_version: Option<i16>,
+    pub canonical_event: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Lease {
+    pub event_id: i64,
+    pub user_id: i64,
+    pub attempts: i32,
+    pub lease_token: i64,
+    pub server_msg_id: i64,
+    pub channel_id: i64,
+    /// Wire channel type from commit_log (Direct=1, Group=2, Room=3).
+    pub channel_type: i16,
+    pub sender_id: i64,
+}
+
+#[derive(FromRow)]
+pub struct ClaimedEvent {
+    #[sqlx(flatten)]
+    payload: Payload,
+    users: Vec<i64>,
+    attempts: Vec<i32>,
+    lease_token: i64,
+}
+
+impl ClaimedEvent {
+    pub fn into_parts(self) -> (Payload, impl ExactSizeIterator<Item = Lease>) {
+        let Self {
+            payload,
+            users,
+            attempts,
+            lease_token,
+        } = self;
+        let leases = users
+            .into_iter()
+            .zip(attempts)
+            .map(move |(user_id, attempts)| Lease {
+                user_id,
+                attempts,
+                lease_token,
+                event_id: payload.event_id,
+                server_msg_id: payload.server_msg_id,
+                channel_id: payload.channel_id,
+                channel_type: payload.channel_type,
+                sender_id: payload.sender_id,
+            });
+        (payload, leases)
+    }
+}
+
+pub struct Completion<'a> {
+    pub lease: Lease,
+    pub state: i16,
+    pub error: Option<&'a str>,
+    pub retry_at: i64,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct RecoveryAudit {
+    pub event_id: i64,
+    pub user_id: i64,
+    pub channel_id: i64,
+    pub wire_channel_type: i16,
+    pub notified_sessions: Option<i32>,
+}
+
+pub struct Store<'a>(pub &'a PgPool);
+impl Store<'_> {
+    pub async fn claim_recovery_hint(
+        &self,
+        request_id: uuid::Uuid,
+        event_id: i64,
+        user_id: i64,
+        key_fingerprint: &str,
+    ) -> Result<(RecoveryAudit, bool)> {
+        let inserted = sqlx::query_as::<_, RecoveryAudit>(
+            r#"
+            INSERT INTO privchat_timeline_recovery_audit
+              (request_id, event_id, user_id, channel_id, wire_channel_type, service_key_fingerprint, created_at)
+            SELECT $1, r.event_id, r.user_id, c.channel_id, c.channel_type + 1, $4, $5
+            FROM privchat_message_dispatch_recipient r
+            JOIN privchat_message_dispatch_outbox o ON o.event_id = r.event_id
+            JOIN privchat_channels c ON c.channel_id = o.channel_id
+            WHERE r.event_id = $2 AND r.user_id = $3 AND r.state = 3
+              AND ( (c.channel_type = 0 AND r.user_id IN (c.direct_user1_id, c.direct_user2_id))
+                 OR (c.channel_type = 1 AND EXISTS (
+                     SELECT 1 FROM privchat_group_members gm
+                     WHERE gm.group_id = c.group_id AND gm.user_id = r.user_id AND gm.left_at IS NULL
+                 )))
+            ON CONFLICT (request_id) DO NOTHING
+            RETURNING event_id, user_id, channel_id, wire_channel_type, notified_sessions
+            "#,
+        )
+        .bind(request_id)
+        .bind(event_id)
+        .bind(user_id)
+        .bind(key_fingerprint)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .fetch_optional(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("record timeline recovery: {e}")))?;
+        if let Some(audit) = inserted {
+            return Ok((audit, true));
+        }
+        let previous = sqlx::query_as::<_, RecoveryAudit>(
+            "SELECT event_id, user_id, channel_id, wire_channel_type, notified_sessions
+             FROM privchat_timeline_recovery_audit WHERE request_id = $1",
+        )
+        .bind(request_id)
+        .fetch_optional(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("read timeline recovery audit: {e}")))?
+        .ok_or_else(|| Error::NotFound("Eligible dead recipient not found".into()))?;
+        if previous.event_id != event_id || previous.user_id != user_id {
+            return Err(Error::Duplicate("Recovery request ID already used".into()));
+        }
+        Ok((previous, false))
+    }
+
+    pub async fn record_recovery_result(
+        &self,
+        request_id: uuid::Uuid,
+        notified_sessions: i32,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE privchat_timeline_recovery_audit SET notified_sessions = $2
+             WHERE request_id = $1 AND notified_sessions IS NULL",
+        )
+        .bind(request_id)
+        .bind(notified_sessions)
+        .execute(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("complete timeline recovery audit: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn claim(
+        &self,
+        owner: &str,
+        limit: i64,
+        event_id: Option<i64>,
+        lease_token: i64,
+    ) -> Result<Vec<ClaimedEvent>> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let deadline = now + LEASE_DURATION_MS;
+        let rows = sqlx::query_as::<_, ClaimedEvent>(
+            r#"
+            WITH candidates AS (
+                SELECT r.event_id, r.user_id
+                FROM privchat_message_dispatch_recipient r
+                JOIN privchat_message_dispatch_outbox o ON o.event_id = r.event_id
+                WHERE r.state = 0
+                  AND r.attempts < $1
+                  AND o.status = 0
+                  AND r.next_attempt_at <= $2
+                  AND (r.lease_until IS NULL OR r.lease_until < $2)
+                  AND ($6::BIGINT IS NULL OR r.event_id = $6)
+                ORDER BY r.event_id, r.user_id
+                FOR UPDATE OF r SKIP LOCKED
+                LIMIT $3
+            ), claimed AS (
+                UPDATE privchat_message_dispatch_recipient r
+                SET lease_owner = $4,
+                    lease_until = $5,
+                    lease_token = $7,
+                    attempts = r.attempts + 1
+                FROM candidates c
+                WHERE r.event_id = c.event_id AND r.user_id = c.user_id
+                RETURNING r.event_id, r.user_id, r.attempts, r.lease_token
+            ), batches AS (
+                SELECT event_id, lease_token,
+                       array_agg(user_id ORDER BY user_id) AS users,
+                       array_agg(attempts ORDER BY user_id) AS attempts
+                FROM claimed GROUP BY event_id, lease_token
+            )
+            SELECT b.event_id, b.users, b.attempts, b.lease_token,
+                   c.pts, c.server_msg_id, c.local_message_id, c.channel_id, c.channel_type,
+                   c.message_type, c.content, c.server_timestamp, c.sender_id,
+                   c.event_schema_version, c.canonical_event
+            FROM batches b JOIN privchat_commit_log c ON c.id=b.event_id
+            ORDER BY b.event_id
+            "#,
+        )
+        .bind(MAX_ATTEMPTS)
+        .bind(now)
+        .bind(limit.clamp(1, 1_000))
+        .bind(owner)
+        .bind(deadline)
+        .bind(event_id)
+        .bind(lease_token)
+        .fetch_all(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("claim dispatch recipients failed: {e}")))?;
+        Ok(rows)
+    }
+
+    pub async fn complete(&self, completions: &[Completion<'_>]) -> Result<Vec<bool>> {
+        if completions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut event_ids = Vec::with_capacity(completions.len());
+        let mut user_ids = Vec::with_capacity(completions.len());
+        let mut lease_tokens = Vec::with_capacity(completions.len());
+        let mut states = Vec::with_capacity(completions.len());
+        let mut errors = Vec::with_capacity(completions.len());
+        let mut retry_times = Vec::with_capacity(completions.len());
+
+        for entry in completions {
+            event_ids.push(entry.lease.event_id);
+            user_ids.push(entry.lease.user_id);
+            lease_tokens.push(entry.lease.lease_token);
+            states.push(entry.state);
+            errors.push(entry.error);
+            retry_times.push(entry.retry_at);
+        }
+        let rows = sqlx::query(
+            r#"
+            WITH input AS (
+                SELECT *
+                FROM UNNEST(
+                    $1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::SMALLINT[],
+                    $5::TEXT[], $6::BIGINT[]
+                ) WITH ORDINALITY AS i(
+                    event_id, user_id, lease_token, state, last_error,
+                    next_attempt_at, ordinal
+                )
+            ), updated AS (
+                UPDATE privchat_message_dispatch_recipient r
+                SET state = i.state,
+                    last_error = i.last_error,
+                    next_attempt_at = i.next_attempt_at,
+                    lease_owner = NULL,
+                    lease_until = NULL
+                FROM input i
+                WHERE r.event_id = i.event_id AND r.user_id = i.user_id
+                  AND r.state = 0 AND r.lease_token = i.lease_token
+                RETURNING r.event_id, r.user_id
+            )
+            SELECT i.ordinal, (u.event_id IS NOT NULL) AS updated
+            FROM input i
+            LEFT JOIN updated u
+              ON u.event_id = i.event_id AND u.user_id = i.user_id
+            ORDER BY i.ordinal
+            "#,
+        )
+        .bind(&event_ids)
+        .bind(&user_ids)
+        .bind(&lease_tokens)
+        .bind(&states)
+        .bind(&errors)
+        .bind(&retry_times)
+        .fetch_all(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("complete dispatch recipients failed: {e}")))?;
+
+        Ok(rows.iter().map(|row| row.get("updated")).collect())
+    }
+
+    /// A dead worker cannot finish its final attempt, and another worker
+    /// must not claim attempt nine. Expire only after the lease is gone.
+    pub async fn expire_exhausted_leases(&self, now_ms: i64, limit: i64) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            WITH expired AS (
+                SELECT event_id, user_id
+                FROM privchat_message_dispatch_recipient
+                WHERE state = 0 AND attempts >= $1
+                  AND (lease_until IS NULL OR lease_until < $2)
+                ORDER BY event_id, user_id
+                FOR UPDATE SKIP LOCKED
+                LIMIT $3
+            )
+            UPDATE privchat_message_dispatch_recipient r
+            SET state = 3, lease_owner = NULL, lease_until = NULL,
+                last_error = 'final delivery lease expired',
+                next_attempt_at = 0
+            FROM expired e
+            WHERE r.event_id = e.event_id AND r.user_id = e.user_id
+            "#,
+        )
+        .bind(MAX_ATTEMPTS)
+        .bind(now_ms)
+        .bind(limit.clamp(1, 1_000))
+        .execute(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("expire final dispatch leases failed: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn reconcile_terminal_parents(&self, limit: i64) -> Result<u64> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let result = sqlx::query(
+            r#"
+            WITH candidates AS (
+                SELECT o.event_id
+                FROM privchat_message_dispatch_outbox o
+                WHERE o.status = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM privchat_message_dispatch_recipient r
+                      WHERE r.event_id = o.event_id AND r.state = 0
+                  )
+                ORDER BY o.event_id
+                FOR UPDATE SKIP LOCKED
+                LIMIT $1
+            )
+            UPDATE privchat_message_dispatch_outbox o
+            SET status = CASE WHEN EXISTS (
+                    SELECT 1 FROM privchat_message_dispatch_recipient r
+                    WHERE r.event_id = o.event_id AND r.state = 3
+                ) THEN 2 ELSE 1 END,
+                dispatched_at = CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM privchat_message_dispatch_recipient r
+                    WHERE r.event_id = o.event_id AND r.state = 3
+                ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
+            FROM candidates c
+            WHERE o.event_id = c.event_id
+            "#,
+        )
+        .bind(limit.clamp(1, 1_000))
+        .bind(now)
+        .execute(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("reconcile dispatch parents failed: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn reconcile_events(&self, event_ids: &[i64]) -> Result<u64> {
+        if event_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let result = sqlx::query(
+            r#"
+            UPDATE privchat_message_dispatch_outbox o
+            SET status = CASE WHEN EXISTS (
+                    SELECT 1 FROM privchat_message_dispatch_recipient r
+                    WHERE r.event_id = o.event_id AND r.state = 3
+                ) THEN 2 ELSE 1 END,
+                dispatched_at = CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM privchat_message_dispatch_recipient r
+                    WHERE r.event_id = o.event_id AND r.state = 3
+                ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
+            WHERE o.event_id = ANY($1::BIGINT[])
+              AND o.status = 0
+              AND NOT EXISTS (
+                  SELECT 1 FROM privchat_message_dispatch_recipient r
+                  WHERE r.event_id = o.event_id AND r.state = 0
+              )
+            "#,
+        )
+        .bind(event_ids)
+        .bind(now)
+        .execute(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("reconcile dispatch events failed: {e}")))?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {
+        let result = sqlx::query(
+            r#"
+            WITH expired AS (
+                SELECT event_id
+                FROM privchat_message_dispatch_outbox
+                WHERE (status = 1 AND created_at < $1)
+                   OR (status = 2 AND created_at < $2)
+                ORDER BY created_at, event_id
+                FOR UPDATE SKIP LOCKED
+                LIMIT $3
+            )
+            DELETE FROM privchat_message_dispatch_outbox o
+            USING expired e
+            WHERE o.event_id = e.event_id
+            "#,
+        )
+        .bind(now_ms - DISPATCHED_RETENTION_MS)
+        .bind(now_ms - DEAD_RETENTION_MS)
+        .bind(limit.clamp(1, 10_000))
+        .execute(self.0)
+        .await
+        .map_err(|e| Error::Database(format!("cleanup dispatch outbox failed: {e}")))?;
+        Ok(result.rows_affected())
+    }
+}

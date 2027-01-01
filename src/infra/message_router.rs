@@ -208,14 +208,22 @@ impl MessageRouter {
         user_id: &UserId,
         message: PushMessageRequest,
     ) -> Result<RouteResult> {
+        self.route_borrowed_to_user(user_id, &message).await
+    }
+
+    pub(crate) async fn route_borrowed_to_user(
+        &self,
+        user_id: &UserId,
+        message: &PushMessageRequest,
+    ) -> Result<RouteResult> {
         let start_time = SystemTime::now();
         let mut delivery_report = self
             .connection_manager
-            .send_push_to_user(*user_id, &message)
+            .send_push_to_user(*user_id, message)
             .await?;
         let mut remote_failed_count = 0;
         if let Some(bus) = self.cross_node_bus.read().await.clone() {
-            for remote in bus.dispatch_remote_owners(*user_id, &message).await? {
+            for remote in bus.dispatch_remote_owners(*user_id, message).await? {
                 delivery_report.attempted += remote.attempted;
                 delivery_report.successful_sessions.extend(
                     remote

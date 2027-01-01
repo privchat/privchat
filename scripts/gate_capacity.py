@@ -81,6 +81,18 @@ def driver_events(path):
                     if marker in line:
                         event = label
                         break
+                if event == "unclassified_error":
+                    variant = line[7:].split(b"(", 1)[0].split(None, 1)
+                    event = {
+                        b"Server": "sdk_server", b"Storage": "sdk_storage",
+                        b"Serialization": "sdk_serialization", b"Transport": "sdk_transport",
+                        b"Auth": "sdk_auth", b"AuthExpired": "sdk_auth_expired",
+                        b"RequestUnanswered": "sdk_unanswered", b"ActorClosed": "sdk_actor_closed",
+                        b"InvalidState": "sdk_invalid_state", b"NotConnected": "sdk_disconnected",
+                    }.get(variant[0] if variant else None, event)
+                    code = re.match(rb"Error: Server \{ code: ([0-9]{1,10}),", line)
+                    if code and int(code[1]) <= 0xffffffff:
+                        event = f"sdk_server_{int(code[1])}"
             if event:
                 counts[event] = counts.get(event, 0) + 1
     except OSError:

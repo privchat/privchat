@@ -28,6 +28,7 @@ pub mod projection;
 pub mod file_upload;
 pub mod placement;
 pub mod delivery;
+pub mod dispatch;
 #[cfg(feature = "directory-link")]
 pub mod notices;
 pub mod privacy;

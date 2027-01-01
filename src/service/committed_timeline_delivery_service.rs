@@ -11,20 +11,31 @@ use crate::infra::MessageRouter;
 use crate::repository::PgMessageRepository;
 use crate::service::OfflineQueueService;
 use futures::stream::{self, StreamExt};
+use privchat_logic::dispatch::{self, ClaimedEvent, Lease, Payload, RecoveryAudit, MAX_ATTEMPTS};
+#[cfg(test)]
+use privchat_logic::dispatch::{DEAD_RETENTION_MS, DISPATCHED_RETENTION_MS};
+use privchat_logic::notices::{self, Batch, Notice, Request};
 use privchat_protocol::{
     CanonicalTimelineEvent, ContentMessageType, FlatBufferMessage, MessageSetting,
     PushMessageRequest, CANONICAL_TIMELINE_EVENT_SCHEMA_V1, CANONICAL_TIMELINE_PUSH_TOPIC_V1,
 };
-use privchat_logic::notices::{self, Batch, Notice, Request};
-use sqlx::{FromRow, PgPool, Row};
+use sqlx::{FromRow, PgPool};
+
+impl From<dispatch::Error> for ServerError {
+    fn from(error: dispatch::Error) -> Self {
+        match error {
+            dispatch::Error::Database(msg) => Self::Database(msg),
+            dispatch::Error::NotFound(msg) => Self::NotFound(msg),
+            dispatch::Error::Duplicate(msg) => Self::Duplicate(msg),
+        }
+    }
+}
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
-const MAX_ATTEMPTS: i32 = 8;
-const LEASE_DURATION_MS: i64 = 30_000;
 const DEFAULT_CHUNK_SIZE: i64 = 100;
 const PER_BATCH_CONCURRENCY: usize = 50;
 const MAX_IMMEDIATE_EVENTS: usize = 8;
@@ -32,9 +43,6 @@ const WORKER_IDLE_DELAY: Duration = Duration::from_millis(100);
 const PARENT_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const RETENTION_BATCH_SIZE: i64 = 1_000;
-const DISPATCHED_RETENTION_MS: i64 = 24 * 60 * 60 * 1_000;
-const DEAD_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
-
 #[derive(Debug, Clone, FromRow)]
 pub struct ClaimedDispatchRecipient {
     pub event_id: i64,
@@ -90,14 +98,14 @@ pub struct DispatchOutcome {
 
 #[derive(Debug, Clone)]
 struct DispatchCompletion {
-    claim: ClaimedDispatchRecipient,
+    claim: Lease,
     terminal_state: Option<DispatchRecipientState>,
     error_message: Option<String>,
 }
 
 impl DispatchCompletion {
     fn new(
-        claim: ClaimedDispatchRecipient,
+        claim: Lease,
         terminal_state: Option<DispatchRecipientState>,
         error_message: Option<String>,
     ) -> Self {
@@ -112,12 +120,12 @@ impl DispatchCompletion {
 enum DispatchResolution {
     Completion(DispatchCompletion),
     OfflineCandidate {
-        claim: ClaimedDispatchRecipient,
-        push: PushMessageRequest,
+        claim: Lease,
+        push: Arc<PushMessageRequest>,
     },
 }
 
-type OfflineDispatchBatches = BTreeMap<i64, (PushMessageRequest, Vec<ClaimedDispatchRecipient>)>;
+type OfflineDispatchBatches = BTreeMap<i64, (Arc<PushMessageRequest>, Vec<Lease>)>;
 
 fn partition_dispatch_resolutions(
     resolutions: Vec<DispatchResolution>,
@@ -138,13 +146,19 @@ fn partition_dispatch_resolutions(
     (completions, offline_by_event)
 }
 
-#[derive(sqlx::FromRow)]
-pub(crate) struct RecoveryAudit {
-    pub(crate) event_id: i64,
-    pub(crate) user_id: i64,
-    pub(crate) channel_id: i64,
-    pub(crate) wire_channel_type: i16,
-    pub(crate) notified_sessions: Option<i32>,
+impl ClaimedDispatchRecipient {
+    fn lease(&self) -> Lease {
+        Lease {
+            event_id: self.event_id,
+            user_id: self.user_id,
+            attempts: self.attempts,
+            lease_token: self.lease_token,
+            server_msg_id: self.server_msg_id,
+            channel_id: self.channel_id,
+            channel_type: self.channel_type,
+            sender_id: self.sender_id,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -164,48 +178,9 @@ impl DispatchOutboxStore {
         user_id: i64,
         key_fingerprint: &str,
     ) -> Result<(RecoveryAudit, bool)> {
-        let inserted = sqlx::query_as::<_, RecoveryAudit>(
-            r#"
-            INSERT INTO privchat_timeline_recovery_audit
-              (request_id, event_id, user_id, channel_id, wire_channel_type, service_key_fingerprint, created_at)
-            SELECT $1, r.event_id, r.user_id, c.channel_id, c.channel_type + 1, $4, $5
-            FROM privchat_message_dispatch_recipient r
-            JOIN privchat_message_dispatch_outbox o ON o.event_id = r.event_id
-            JOIN privchat_channels c ON c.channel_id = o.channel_id
-            WHERE r.event_id = $2 AND r.user_id = $3 AND r.state = 3
-              AND ( (c.channel_type = 0 AND r.user_id IN (c.direct_user1_id, c.direct_user2_id))
-                 OR (c.channel_type = 1 AND EXISTS (
-                     SELECT 1 FROM privchat_group_members gm
-                     WHERE gm.group_id = c.group_id AND gm.user_id = r.user_id AND gm.left_at IS NULL
-                 )))
-            ON CONFLICT (request_id) DO NOTHING
-            RETURNING event_id, user_id, channel_id, wire_channel_type, notified_sessions
-            "#,
-        )
-        .bind(request_id)
-        .bind(event_id)
-        .bind(user_id)
-        .bind(key_fingerprint)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("record timeline recovery: {e}")))?;
-        if let Some(audit) = inserted {
-            return Ok((audit, true));
-        }
-        let previous = sqlx::query_as::<_, RecoveryAudit>(
-            "SELECT event_id, user_id, channel_id, wire_channel_type, notified_sessions
-             FROM privchat_timeline_recovery_audit WHERE request_id = $1",
-        )
-        .bind(request_id)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("read timeline recovery audit: {e}")))?
-        .ok_or_else(|| ServerError::NotFound("Eligible dead recipient not found".into()))?;
-        if previous.event_id != event_id || previous.user_id != user_id {
-            return Err(ServerError::Duplicate("Recovery request ID already used".into()));
-        }
-        Ok((previous, false))
+        Ok(dispatch::Store(&self.pool)
+            .claim_recovery_hint(request_id, event_id, user_id, key_fingerprint)
+            .await?)
     }
 
     pub(crate) async fn record_recovery_result(
@@ -213,16 +188,9 @@ impl DispatchOutboxStore {
         request_id: uuid::Uuid,
         notified_sessions: i32,
     ) -> Result<()> {
-        sqlx::query(
-            "UPDATE privchat_timeline_recovery_audit SET notified_sessions = $2
-             WHERE request_id = $1 AND notified_sessions IS NULL",
-        )
-        .bind(request_id)
-        .bind(notified_sessions)
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("complete timeline recovery audit: {e}")))?;
-        Ok(())
+        Ok(dispatch::Store(&self.pool)
+            .record_recovery_result(request_id, notified_sessions)
+            .await?)
     }
 
     pub async fn claim_pending(
@@ -248,55 +216,43 @@ impl DispatchOutboxStore {
         limit: i64,
         event_id: Option<i64>,
     ) -> Result<Vec<ClaimedDispatchRecipient>> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let deadline = now + LEASE_DURATION_MS;
-        let lease_token = (rand::random::<u64>() & i64::MAX as u64) as i64;
-        let rows = sqlx::query_as::<_, ClaimedDispatchRecipient>(
-            r#"
-            WITH candidates AS (
-                SELECT r.event_id, r.user_id
-                FROM privchat_message_dispatch_recipient r
-                JOIN privchat_message_dispatch_outbox o ON o.event_id = r.event_id
-                WHERE r.state = 0
-                  AND r.attempts < $1
-                  AND o.status = 0
-                  AND r.next_attempt_at <= $2
-                  AND (r.lease_until IS NULL OR r.lease_until < $2)
-                  AND ($6::BIGINT IS NULL OR r.event_id = $6)
-                ORDER BY r.event_id, r.user_id
-                FOR UPDATE OF r SKIP LOCKED
-                LIMIT $3
-            ), claimed AS (
-                UPDATE privchat_message_dispatch_recipient r
-                SET lease_owner = $4,
-                    lease_until = $5,
-                    lease_token = $7,
-                    attempts = r.attempts + 1
-                FROM candidates c
-                WHERE r.event_id = c.event_id AND r.user_id = c.user_id
-                RETURNING r.event_id, r.user_id, r.attempts, r.lease_token
-            )
-            SELECT claimed.event_id, claimed.user_id, claimed.attempts,
-                   claimed.lease_token, c.pts, c.server_msg_id,
-                   c.local_message_id, c.channel_id, c.channel_type,
-                   c.message_type, c.content, c.server_timestamp, c.sender_id,
-                   c.event_schema_version, c.canonical_event
-            FROM claimed
-            JOIN privchat_commit_log c ON c.id = claimed.event_id
-            ORDER BY claimed.event_id, claimed.user_id
-            "#,
-        )
-        .bind(MAX_ATTEMPTS)
-        .bind(now)
-        .bind(limit.clamp(1, 1_000))
-        .bind(owner)
-        .bind(deadline)
-        .bind(event_id)
-        .bind(lease_token)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("claim dispatch recipients failed: {e}")))?;
+        // Keep the owned per-recipient interface for existing callers.
+        let mut rows = Vec::new();
+        for event in self.claim_groups(owner, limit, event_id).await? {
+            let (payload, leases) = event.into_parts();
+            for lease in leases {
+                rows.push(ClaimedDispatchRecipient {
+                    event_id: lease.event_id,
+                    user_id: lease.user_id,
+                    attempts: lease.attempts,
+                    lease_token: lease.lease_token,
+                    pts: payload.pts,
+                    server_msg_id: lease.server_msg_id,
+                    local_message_id: payload.local_message_id,
+                    channel_id: lease.channel_id,
+                    channel_type: lease.channel_type,
+                    message_type: payload.message_type.clone(),
+                    content: payload.content.clone(),
+                    server_timestamp: payload.server_timestamp,
+                    sender_id: lease.sender_id,
+                    event_schema_version: payload.event_schema_version,
+                    canonical_event: payload.canonical_event.clone(),
+                });
+            }
+        }
         Ok(rows)
+    }
+
+    async fn claim_groups(
+        &self,
+        owner: &str,
+        limit: i64,
+        event_id: Option<i64>,
+    ) -> Result<Vec<ClaimedEvent>> {
+        let token = (rand::random::<u64>() & i64::MAX as u64) as i64;
+        Ok(dispatch::Store(&self.pool)
+            .claim(owner, limit, event_id, token)
+            .await?)
     }
 
     pub async fn complete(
@@ -306,7 +262,7 @@ impl DispatchOutboxStore {
         error_message: Option<&str>,
     ) -> Result<RecipientDeliveryOutcome> {
         let completion = DispatchCompletion::new(
-            claim.clone(),
+            claim.lease(),
             terminal_state,
             error_message.map(str::to_string),
         );
@@ -323,12 +279,7 @@ impl DispatchOutboxStore {
             return Ok(Vec::new());
         }
         let now = chrono::Utc::now().timestamp_millis();
-        let mut event_ids = Vec::with_capacity(completions.len());
-        let mut user_ids = Vec::with_capacity(completions.len());
-        let mut lease_tokens = Vec::with_capacity(completions.len());
-        let mut states = Vec::with_capacity(completions.len());
-        let mut errors = Vec::with_capacity(completions.len());
-        let mut retry_times = Vec::with_capacity(completions.len());
+        let mut updates = Vec::with_capacity(completions.len());
         let mut planned_outcomes = Vec::with_capacity(completions.len());
 
         for completion in completions {
@@ -338,60 +289,20 @@ impl DispatchOutboxStore {
                 completion.error_message.as_deref(),
                 now,
             );
-            event_ids.push(completion.claim.event_id);
-            user_ids.push(completion.claim.user_id);
-            lease_tokens.push(completion.claim.lease_token);
-            states.push(state);
-            errors.push(completion.error_message.clone());
-            retry_times.push(retry_at);
+            updates.push(dispatch::Completion {
+                lease: completion.claim,
+                state,
+                retry_at,
+                error: completion.error_message.as_deref(),
+            });
             planned_outcomes.push(outcome);
         }
-
-        let rows = sqlx::query(
-            r#"
-            WITH input AS (
-                SELECT *
-                FROM UNNEST(
-                    $1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::SMALLINT[],
-                    $5::TEXT[], $6::BIGINT[]
-                ) WITH ORDINALITY AS i(
-                    event_id, user_id, lease_token, state, last_error,
-                    next_attempt_at, ordinal
-                )
-            ), updated AS (
-                UPDATE privchat_message_dispatch_recipient r
-                SET state = i.state,
-                    last_error = i.last_error,
-                    next_attempt_at = i.next_attempt_at,
-                    lease_owner = NULL,
-                    lease_until = NULL
-                FROM input i
-                WHERE r.event_id = i.event_id AND r.user_id = i.user_id
-                  AND r.state = 0 AND r.lease_token = i.lease_token
-                RETURNING r.event_id, r.user_id
-            )
-            SELECT i.ordinal, (u.event_id IS NOT NULL) AS updated
-            FROM input i
-            LEFT JOIN updated u
-              ON u.event_id = i.event_id AND u.user_id = i.user_id
-            ORDER BY i.ordinal
-            "#,
-        )
-        .bind(&event_ids)
-        .bind(&user_ids)
-        .bind(&lease_tokens)
-        .bind(&states)
-        .bind(&errors)
-        .bind(&retry_times)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("complete dispatch recipients failed: {e}")))?;
-
-        Ok(rows
+        let updated = dispatch::Store(&self.pool).complete(&updates).await?;
+        Ok(updated
             .into_iter()
             .zip(planned_outcomes)
-            .map(|(row, outcome)| {
-                if row.get::<bool, _>("updated") {
+            .map(|(ok, outcome)| {
+                if ok {
                     outcome
                 } else {
                     RecipientDeliveryOutcome::Fenced
@@ -400,35 +311,10 @@ impl DispatchOutboxStore {
             .collect())
     }
 
-    /// A dead worker cannot finish its final attempt, and another worker
-    /// must not claim attempt nine. Expire only after the lease is gone.
     async fn expire_exhausted_leases(&self, now_ms: i64, limit: i64) -> Result<u64> {
-        let result = sqlx::query(
-            r#"
-            WITH expired AS (
-                SELECT event_id, user_id
-                FROM privchat_message_dispatch_recipient
-                WHERE state = 0 AND attempts >= $1
-                  AND (lease_until IS NULL OR lease_until < $2)
-                ORDER BY event_id, user_id
-                FOR UPDATE SKIP LOCKED
-                LIMIT $3
-            )
-            UPDATE privchat_message_dispatch_recipient r
-            SET state = 3, lease_owner = NULL, lease_until = NULL,
-                last_error = 'final delivery lease expired',
-                next_attempt_at = 0
-            FROM expired e
-            WHERE r.event_id = e.event_id AND r.user_id = e.user_id
-            "#,
-        )
-        .bind(MAX_ATTEMPTS)
-        .bind(now_ms)
-        .bind(limit.clamp(1, 1_000))
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("expire final dispatch leases failed: {e}")))?;
-        let expired = result.rows_affected();
+        let expired = dispatch::Store(&self.pool)
+            .expire_exhausted_leases(now_ms, limit)
+            .await?;
         if expired != 0 {
             crate::infra::metrics::record_dispatch_dead("lease_expired", expired);
             warn!(expired, "exhausted dispatch leases marked DEAD");
@@ -444,98 +330,19 @@ impl DispatchOutboxStore {
     }
 
     pub async fn reconcile_terminal_parents(&self, limit: i64) -> Result<u64> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let result = sqlx::query(
-            r#"
-            WITH candidates AS (
-                SELECT o.event_id
-                FROM privchat_message_dispatch_outbox o
-                WHERE o.status = 0
-                  AND NOT EXISTS (
-                      SELECT 1 FROM privchat_message_dispatch_recipient r
-                      WHERE r.event_id = o.event_id AND r.state = 0
-                  )
-                ORDER BY o.event_id
-                FOR UPDATE SKIP LOCKED
-                LIMIT $1
-            )
-            UPDATE privchat_message_dispatch_outbox o
-            SET status = CASE WHEN EXISTS (
-                    SELECT 1 FROM privchat_message_dispatch_recipient r
-                    WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN 2 ELSE 1 END,
-                dispatched_at = CASE WHEN NOT EXISTS (
-                    SELECT 1 FROM privchat_message_dispatch_recipient r
-                    WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
-            FROM candidates c
-            WHERE o.event_id = c.event_id
-            "#,
-        )
-        .bind(limit.clamp(1, 1_000))
-        .bind(now)
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("reconcile dispatch parents failed: {e}")))?;
-        Ok(result.rows_affected())
+        Ok(dispatch::Store(&self.pool)
+            .reconcile_terminal_parents(limit)
+            .await?)
     }
-
     async fn reconcile_events(&self, event_ids: &[i64]) -> Result<u64> {
-        if event_ids.is_empty() {
-            return Ok(0);
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        let result = sqlx::query(
-            r#"
-            UPDATE privchat_message_dispatch_outbox o
-            SET status = CASE WHEN EXISTS (
-                    SELECT 1 FROM privchat_message_dispatch_recipient r
-                    WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN 2 ELSE 1 END,
-                dispatched_at = CASE WHEN NOT EXISTS (
-                    SELECT 1 FROM privchat_message_dispatch_recipient r
-                    WHERE r.event_id = o.event_id AND r.state = 3
-                ) THEN COALESCE(o.dispatched_at, $2) ELSE o.dispatched_at END
-            WHERE o.event_id = ANY($1::BIGINT[])
-              AND o.status = 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM privchat_message_dispatch_recipient r
-                  WHERE r.event_id = o.event_id AND r.state = 0
-              )
-            "#,
-        )
-        .bind(event_ids)
-        .bind(now)
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("reconcile dispatch events failed: {e}")))?;
-        Ok(result.rows_affected())
+        Ok(dispatch::Store(&self.pool)
+            .reconcile_events(event_ids)
+            .await?)
     }
-
     pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {
-        let result = sqlx::query(
-            r#"
-            WITH expired AS (
-                SELECT event_id
-                FROM privchat_message_dispatch_outbox
-                WHERE (status = 1 AND created_at < $1)
-                   OR (status = 2 AND created_at < $2)
-                ORDER BY created_at, event_id
-                FOR UPDATE SKIP LOCKED
-                LIMIT $3
-            )
-            DELETE FROM privchat_message_dispatch_outbox o
-            USING expired e
-            WHERE o.event_id = e.event_id
-            "#,
-        )
-        .bind(now_ms - DISPATCHED_RETENTION_MS)
-        .bind(now_ms - DEAD_RETENTION_MS)
-        .bind(limit.clamp(1, 10_000))
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("cleanup dispatch outbox failed: {e}")))?;
-        Ok(result.rows_affected())
+        Ok(dispatch::Store(&self.pool)
+            .cleanup_retained(now_ms, limit)
+            .await?)
     }
 }
 
@@ -578,14 +385,17 @@ impl CommittedTimelineDeliveryService {
             // queue of per-event tasks in memory; the outbox worker will claim it.
             return Ok(Vec::new());
         };
-        let claims = self.store.claim_event(&self.worker_id, event_id).await?;
+        let claims = self
+            .store
+            .claim_groups(&self.worker_id, DEFAULT_CHUNK_SIZE, Some(event_id as i64))
+            .await?;
         self.dispatch_claims(claims).await
     }
 
     pub async fn process_once(&self) -> Result<Vec<DispatchOutcome>> {
         let claims = self
             .store
-            .claim_pending(&self.worker_id, DEFAULT_CHUNK_SIZE)
+            .claim_groups(&self.worker_id, DEFAULT_CHUNK_SIZE, None)
             .await?;
         self.dispatch_claims(claims).await
     }
@@ -596,11 +406,7 @@ impl CommittedTimelineDeliveryService {
         let mut last_parent_reconcile = tokio::time::Instant::now() - PARENT_RECONCILE_INTERVAL;
         loop {
             if last_parent_reconcile.elapsed() >= PARENT_RECONCILE_INTERVAL {
-                if let Err(error) = self
-                    .store
-                    .maintain_outbox(DEFAULT_CHUNK_SIZE)
-                    .await
-                {
+                if let Err(error) = self.store.maintain_outbox(DEFAULT_CHUNK_SIZE).await {
                     warn!(%error, "dispatch outbox maintenance failed");
                 }
                 last_parent_reconcile = tokio::time::Instant::now();
@@ -630,15 +436,13 @@ impl CommittedTimelineDeliveryService {
         }
     }
 
-    async fn dispatch_claims(
-        &self,
-        claims: Vec<ClaimedDispatchRecipient>,
-    ) -> Result<Vec<DispatchOutcome>> {
+    async fn dispatch_claims(&self, claims: Vec<ClaimedEvent>) -> Result<Vec<DispatchOutcome>> {
         let service = self.clone();
-        let resolutions: Vec<DispatchResolution> = stream::iter(claims)
-            .map(move |claim| {
+        let jobs = claims.into_iter().flat_map(dispatch_jobs);
+        let resolutions: Vec<DispatchResolution> = stream::iter(jobs)
+            .map(move |(claim, push)| {
                 let service = service.clone();
-                async move { service.resolve_online_claim(claim).await }
+                async move { service.resolve_online_claim(claim, push).await }
             })
             .buffer_unordered(PER_BATCH_CONCURRENCY)
             .collect()
@@ -699,7 +503,7 @@ impl CommittedTimelineDeliveryService {
         Ok(outcomes)
     }
 
-    async fn resolve_online_claim(&self, claim: ClaimedDispatchRecipient) -> DispatchResolution {
+    async fn resolve_online_claim(&self, claim: Lease, push: SharedPush) -> DispatchResolution {
         let _permit = match self.global_fanout.acquire().await {
             Ok(permit) => permit,
             Err(_) => {
@@ -711,7 +515,7 @@ impl CommittedTimelineDeliveryService {
             }
         };
 
-        let push = match push_from_claim(&claim) {
+        let push = match push {
             Ok(push) => push,
             Err(e) => {
                 return DispatchResolution::Completion(DispatchCompletion::new(
@@ -723,7 +527,7 @@ impl CommittedTimelineDeliveryService {
         };
         match self
             .message_router
-            .route_message_to_user(&(claim.user_id as u64), push.clone())
+            .route_borrowed_to_user(&(claim.user_id as u64), &push)
             .await
         {
             Ok(route) if route.success_count > 0 => {
@@ -733,7 +537,9 @@ impl CommittedTimelineDeliveryService {
                 // handler 是死代码，"送达即取消推送"的设计存在于代码里但从未生效。
                 // 而现在推送改成了延迟发送、靠取消来避免打扰在线用户——这条事件就是唯一的
                 // 取消来源，不发布的话在线用户会被自己正在看的消息通知一遍。
-                if let Some(event_bus) = crate::handler::send_message_handler::get_global_event_bus() {
+                if let Some(event_bus) =
+                    crate::handler::send_message_handler::get_global_event_bus()
+                {
                     let event = crate::domain::events::DomainEvent::MessageDelivered {
                         message_id: claim.server_msg_id as u64,
                         user_id: claim.user_id as u64,
@@ -752,9 +558,7 @@ impl CommittedTimelineDeliveryService {
                     .and_then(|report| report.acknowledged_sessions.first())
                     .copied()
                 {
-                    if let Err(error) = self
-                        .record_delivered_receipt(&claim, ack_session_id)
-                        .await
+                    if let Err(error) = self.record_delivered_receipt(&claim, ack_session_id).await
                     {
                         return DispatchResolution::Completion(DispatchCompletion::new(
                             claim,
@@ -787,8 +591,8 @@ impl CommittedTimelineDeliveryService {
 
     async fn resolve_offline_batch(
         &self,
-        push: PushMessageRequest,
-        claims: Vec<ClaimedDispatchRecipient>,
+        push: Arc<PushMessageRequest>,
+        claims: Vec<Lease>,
     ) -> Vec<DispatchCompletion> {
         let _permit = match self.global_fanout.acquire().await {
             Ok(permit) => permit,
@@ -822,7 +626,7 @@ impl CommittedTimelineDeliveryService {
 
     async fn record_delivered_receipt(
         &self,
-        claim: &ClaimedDispatchRecipient,
+        claim: &Lease,
         ack_session_id: msgtrans::SessionId,
     ) -> Result<()> {
         if !needs_peer_receipt(claim) {
@@ -967,7 +771,7 @@ impl CommittedTimelineDeliveryService {
 
 // Echoes to the sender's own devices complete dispatch but do not
 // constitute a peer delivery. Keep the repository's participant checks.
-fn needs_peer_receipt(claim: &ClaimedDispatchRecipient) -> bool {
+fn needs_peer_receipt(claim: &Lease) -> bool {
     claim.channel_type == 1 && claim.user_id != claim.sender_id
 }
 
@@ -978,7 +782,7 @@ fn retry_backoff_ms(attempts: i32) -> i64 {
 }
 
 fn completion_values(
-    claim: &ClaimedDispatchRecipient,
+    claim: &Lease,
     terminal_state: Option<DispatchRecipientState>,
     error_message: Option<&str>,
     now: i64,
@@ -1018,7 +822,17 @@ fn completion_values(
     }
 }
 
-fn push_from_claim(claim: &ClaimedDispatchRecipient) -> Result<PushMessageRequest> {
+type SharedPush = std::result::Result<Arc<PushMessageRequest>, Arc<str>>;
+
+fn dispatch_jobs(event: ClaimedEvent) -> impl Iterator<Item = (Lease, SharedPush)> {
+    let (payload, leases) = event.into_parts();
+    let push = push_from_claim(&payload)
+        .map(Arc::new)
+        .map_err(|error| Arc::<str>::from(error.to_string()));
+    leases.map(move |lease| (lease, push.clone()))
+}
+
+fn push_from_claim(claim: &Payload) -> Result<PushMessageRequest> {
     let event = if claim.event_schema_version == Some(CANONICAL_TIMELINE_EVENT_SCHEMA_V1 as i16) {
         claim
             .canonical_event
@@ -1121,7 +935,7 @@ mod tests {
     const SENDER_ID: i64 = 987_675_003;
     const RECIPIENT_ID: i64 = 987_675_004;
 
-    fn claim_fixture() -> ClaimedDispatchRecipient {
+    fn claim_fixture() -> Payload {
         let event = CanonicalTimelineEvent::NewMessage(NewMessageEvent {
             message_type: ContentMessageType::Text,
             payload: MessagePayloadEnvelope {
@@ -1129,11 +943,8 @@ mod tests {
                 ..Default::default()
             },
         });
-        ClaimedDispatchRecipient {
+        Payload {
             event_id: 1,
-            user_id: 2,
-            attempts: 1,
-            lease_token: 3,
             pts: 4,
             server_msg_id: 5,
             local_message_id: Some(6),
@@ -1148,9 +959,22 @@ mod tests {
         }
     }
 
+    fn lease_fixture() -> Lease {
+        Lease {
+            event_id: 1,
+            user_id: 2,
+            attempts: 1,
+            lease_token: 3,
+            server_msg_id: 5,
+            channel_id: 7,
+            channel_type: 1,
+            sender_id: 9,
+        }
+    }
+
     #[test]
     fn only_direct_peer_ack_creates_a_delivery_record() {
-        let mut claim = claim_fixture();
+        let mut claim = lease_fixture();
         assert!(needs_peer_receipt(&claim));
         claim.channel_type = 2;
         assert!(!needs_peer_receipt(&claim));
@@ -1161,10 +985,10 @@ mod tests {
 
     #[test]
     fn offline_candidates_for_one_event_share_one_pipeline_batch() {
-        let first = claim_fixture();
+        let first = lease_fixture();
         let mut second = first.clone();
         second.user_id += 1;
-        let push = push_from_claim(&first).expect("claim maps to push");
+        let push = Arc::new(push_from_claim(&claim_fixture()).expect("claim maps to push"));
         let (completions, batches) = partition_dispatch_resolutions(vec![
             DispatchResolution::OfflineCandidate {
                 claim: first,
@@ -1375,6 +1199,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_budget_counts_recipients_before_grouping() {
+        let _fixture_guard = crate::database_fixture_lock().lock().await;
+        let Some(store) = open_store().await else {
+            return;
+        };
+        seed_outbox(&store).await;
+        sqlx::query(
+            "INSERT INTO privchat_message_dispatch_recipient
+            (event_id,user_id,state,attempts,next_attempt_at)
+            SELECT $1, $2::bigint+n,0,0,0 FROM generate_series(1,101) n",
+        )
+        .bind(EVENT_ID)
+        .bind(RECIPIENT_ID)
+        .execute(&*store.pool)
+        .await
+        .unwrap();
+        let mut claimed = Vec::new();
+        for limit in [100, 3] {
+            let mut rows = store
+                .claim_groups("group", 100, Some(EVENT_ID))
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            let jobs: Vec<_> = dispatch_jobs(rows.pop().unwrap()).collect();
+            assert_eq!(jobs.len(), limit);
+            for (lease, push) in &jobs {
+                assert!(Arc::ptr_eq(
+                    push.as_ref().unwrap(),
+                    jobs[0].1.as_ref().unwrap()
+                ));
+                claimed.push(lease.user_id);
+            }
+        }
+        assert_eq!(
+            claimed,
+            (SENDER_ID..=RECIPIENT_ID + 101).collect::<Vec<_>>()
+        );
+        cleanup(&store).await;
+    }
+
+    #[tokio::test]
+    async fn grouped_claim_shares_push_and_fences_each_recipient() {
+        let _fixture_guard = crate::database_fixture_lock().lock().await;
+        let Some(store) = open_store().await else {
+            return;
+        };
+        seed_outbox(&store).await;
+        sqlx::query("UPDATE privchat_message_dispatch_recipient SET attempts=3 WHERE event_id=$1 AND user_id=$2")
+            .bind(EVENT_ID).bind(RECIPIENT_ID).execute(&*store.pool).await.unwrap();
+        let mut events = store
+            .claim_groups("worker", 2, Some(EVENT_ID))
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let jobs: Vec<_> = dispatch_jobs(events.pop().unwrap()).collect();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!((jobs[0].0.user_id, jobs[0].0.attempts), (SENDER_ID, 1));
+        assert_eq!((jobs[1].0.user_id, jobs[1].0.attempts), (RECIPIENT_ID, 4));
+        assert!(Arc::ptr_eq(
+            jobs[0].1.as_ref().unwrap(),
+            jobs[1].1.as_ref().unwrap()
+        ));
+        let mut stale = jobs[1].0;
+        stale.lease_token ^= 1;
+        let sent =
+            |lease| DispatchCompletion::new(lease, Some(DispatchRecipientState::OnlineSent), None);
+        let results = store
+            .complete_many(&[sent(stale), sent(jobs[0].0)])
+            .await
+            .unwrap();
+        assert_eq!(
+            results,
+            [
+                RecipientDeliveryOutcome::Fenced,
+                RecipientDeliveryOutcome::OnlineSent
+            ]
+        );
+        let results = store.complete_many(&[sent(jobs[1].0)]).await.unwrap();
+        assert_eq!(results, [RecipientDeliveryOutcome::OnlineSent]);
+        cleanup(&store).await;
+    }
+
+    #[tokio::test]
     async fn outbox_claim_is_fenced_retriable_and_aggregated() {
         let _fixture_guard = crate::database_fixture_lock().lock().await;
         let Some(store) = open_store().await else {
@@ -1534,7 +1441,9 @@ mod tests {
     #[tokio::test]
     async fn recovery_only_claims_a_dead_current_recipient_once() {
         let _fixture_guard = crate::database_fixture_lock().lock().await;
-        let Some(store) = open_store().await else { return };
+        let Some(store) = open_store().await else {
+            return;
+        };
         seed_outbox(&store).await;
 
         let id = uuid::Uuid::new_v4();
@@ -1556,7 +1465,9 @@ mod tests {
         store.record_recovery_result(id, 0).await.unwrap();
         assert_eq!(claim().await.unwrap().0.notified_sessions, Some(0));
         assert!(matches!(
-            store.claim_recovery_hint(id, EVENT_ID, SENDER_ID, "test-fingerprint").await,
+            store
+                .claim_recovery_hint(id, EVENT_ID, SENDER_ID, "test-fingerprint")
+                .await,
             Err(ServerError::Duplicate(_))
         ));
         // Keep the old DEAD row but change current channel membership.
@@ -1572,7 +1483,14 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            store.claim_recovery_hint(uuid::Uuid::new_v4(), EVENT_ID, RECIPIENT_ID, "test-fingerprint").await,
+            store
+                .claim_recovery_hint(
+                    uuid::Uuid::new_v4(),
+                    EVENT_ID,
+                    RECIPIENT_ID,
+                    "test-fingerprint"
+                )
+                .await,
             Err(ServerError::NotFound(_))
         ));
         let dead: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM privchat_message_dispatch_recipient WHERE event_id = $1 AND state = 3")
@@ -1592,15 +1510,22 @@ mod tests {
     #[tokio::test]
     async fn a_crash_on_the_last_attempt_reaches_dead_and_fences_late_completion() {
         let _fixture_guard = crate::database_fixture_lock().lock().await;
-        let Some(store) = open_store().await else { return };
+        let Some(store) = open_store().await else {
+            return;
+        };
         seed_outbox(&store).await;
-        sqlx::query("UPDATE privchat_message_dispatch_recipient SET attempts = $2 WHERE event_id = $1")
-            .bind(EVENT_ID)
-            .bind(MAX_ATTEMPTS - 1)
-            .execute(store.pool.as_ref())
+        sqlx::query(
+            "UPDATE privchat_message_dispatch_recipient SET attempts = $2 WHERE event_id = $1",
+        )
+        .bind(EVENT_ID)
+        .bind(MAX_ATTEMPTS - 1)
+        .execute(store.pool.as_ref())
+        .await
+        .unwrap();
+        let claims = store
+            .claim_event("crashing-worker", EVENT_ID as u64)
             .await
             .unwrap();
-        let claims = store.claim_event("crashing-worker", EVENT_ID as u64).await.unwrap();
         assert_eq!(claims.len(), 2);
         assert!(claims.iter().all(|claim| claim.attempts == MAX_ATTEMPTS));
         store.maintain_outbox(100).await.unwrap();
@@ -1611,28 +1536,47 @@ mod tests {
             .bind(EVENT_ID)
             .fetch_all(store.pool.as_ref())
         };
-        assert_eq!(states().await.unwrap(), [0, 0], "live leases must not be expired");
+        assert_eq!(
+            states().await.unwrap(),
+            [0, 0],
+            "live leases must not be expired"
+        );
 
-        sqlx::query("UPDATE privchat_message_dispatch_recipient SET lease_until = 0 WHERE event_id = $1")
-            .bind(EVENT_ID)
-            .execute(store.pool.as_ref())
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE privchat_message_dispatch_recipient SET lease_until = 0 WHERE event_id = $1",
+        )
+        .bind(EVENT_ID)
+        .execute(store.pool.as_ref())
+        .await
+        .unwrap();
         store.maintain_outbox(1).await.unwrap();
-        assert_eq!(states().await.unwrap(), [3, 0], "maintenance must be bounded");
+        assert_eq!(
+            states().await.unwrap(),
+            [3, 0],
+            "maintenance must be bounded"
+        );
         store.maintain_outbox(1).await.unwrap();
         assert_eq!(states().await.unwrap(), [3, 3]);
         store.maintain_outbox(100).await.unwrap();
-        assert!(store.claim_event("replacement", EVENT_ID as u64).await.unwrap().is_empty());
+        assert!(store
+            .claim_event("replacement", EVENT_ID as u64)
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(
-            store.complete(&claims[0], Some(DispatchRecipientState::OnlineSent), None).await.unwrap(),
+            store
+                .complete(&claims[0], Some(DispatchRecipientState::OnlineSent), None)
+                .await
+                .unwrap(),
             RecipientDeliveryOutcome::Fenced
         );
-        let status: i16 = sqlx::query_scalar("SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1")
-            .bind(EVENT_ID)
-            .fetch_one(store.pool.as_ref())
-            .await
-            .unwrap();
+        let status: i16 = sqlx::query_scalar(
+            "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
+        )
+        .bind(EVENT_ID)
+        .fetch_one(store.pool.as_ref())
+        .await
+        .unwrap();
         assert_eq!(status, 2);
         cleanup(&store).await;
     }

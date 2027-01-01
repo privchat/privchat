@@ -281,12 +281,16 @@ pub async fn delivered(tx: &mut Transaction<'_, Postgres>, r: &Receipt) -> Resul
 pub(crate) async fn discount_revoked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, target: i64, ch: i64, at: i64, system_type: i16,
 ) -> std::result::Result<(), sqlx::Error> {
-    sqlx::query("UPDATE privchat_user_channels uc SET unread_count=GREATEST(0,uc.unread_count-1),updated_at=$3
-                FROM privchat_messages m WHERE m.message_id=$1 AND m.channel_id=$2 AND uc.channel_id=m.channel_id
-                AND uc.user_id<>m.sender_id AND uc.unread_count>0 AND m.message_type<>$4
-                AND COALESCE((SELECT last_read_pts FROM privchat_channel_read_cursor rc
-                WHERE rc.user_id=uc.user_id AND rc.channel_id=uc.channel_id),0)<m.pts")
-                .bind(target).bind(ch).bind(at).bind(system_type)
-                .execute(&mut **tx).await?;
+    sqlx::query(concat!(
+        "UPDATE privchat_user_channels uc SET unread_count=GREATEST(0,uc.unread_count-1),updated_at=$3",
+        crate::read_cursor::audience_source!(),
+        " WHERE m.message_id=$1 AND m.channel_id=$2 AND uc.channel_id=m.channel_id
+          AND uc.user_id<>m.sender_id AND uc.unread_count>0 AND m.message_type<>$4
+          AND COALESCE((SELECT last_read_pts FROM privchat_channel_read_cursor rc
+              WHERE rc.user_id=uc.user_id AND rc.channel_id=uc.channel_id),0)<m.pts AND ",
+        crate::read_cursor::eligible_recipient!("uc.user_id")
+    ))
+    .bind(target).bind(ch).bind(at).bind(system_type)
+    .execute(&mut **tx).await?;
     Ok(())
 }

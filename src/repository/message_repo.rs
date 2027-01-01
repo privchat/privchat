@@ -1077,6 +1077,8 @@ mod atomic_dispatch_tests {
     }
 
     async fn cleanup(repo: &PgMessageRepository) {
+        sqlx::query("DELETE FROM privchat_channel_membership_interval WHERE channel_id=$1")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
         sqlx::query("DELETE FROM privchat_channel_read_cursor WHERE channel_id=$1")
             .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
         sqlx::query("DELETE FROM privchat_commit_log WHERE channel_id=$1")
@@ -2016,6 +2018,39 @@ mod atomic_dispatch_tests {
         assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), 0);
         assert!(standalone_advance(repo.pool(), MEMBER_ID, GROUP_ID, 4, system)
             .await.unwrap().is_none());
+        // Joined after PTS 1, left after 5, returned after 6. Duplicate
+        // interval evidence must not multiply the eligible suffix.
+        sqlx::query("INSERT INTO privchat_channel_membership_interval(channel_id,user_id,joined_pts,left_pts)
+            VALUES ($1,$2,1,5),($1,$2,6,NULL),($1,$2,6,7)")
+            .bind(GROUP_ID).bind(LATE_MEMBER_ID).execute(repo.pool()).await.unwrap();
+        for pts in 5..=9 {
+            if pts == 6 || pts == 7 {
+                sqlx::query("UPDATE privchat_group_members SET left_at=$3 WHERE group_id=$1 AND user_id=$2")
+                    .bind(GROUP_ID).bind(LATE_MEMBER_ID).bind((pts==6).then_some(at))
+                    .execute(repo.pool()).await.unwrap();
+            }
+            subsequent.message.message_id = MESSAGE_ID + 100 + pts;
+            let msg = repo.create_message_and_commit_atomic(subsequent.clone()).await.unwrap();
+            assert_eq!(msg.message.pts, Some(pts as i64));
+        }
+        assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), 4);
+        sqlx::query("DELETE FROM privchat_message_dispatch_outbox WHERE channel_id=$1 AND pts<=8")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
+        sqlx::query("DELETE FROM privchat_commit_log WHERE channel_id=$1 AND pts=7")
+            .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
+        assert_eq!(advance(5).await.unwrap().unwrap().1, 3);
+        for (target, expected) in [(6,3),(7,2)] {
+            repo.append_timeline_event_atomic(AtomicTimelineEventRequest {
+                channel_id: GROUP_ID as u64, channel_type: 2, sender_id: OWNER_ID as u64,
+                sender_username: None, server_timestamp: at, server_msg_id: MESSAGE_ID + 200 + target,
+                event: CanonicalTimelineEvent::Revoke(privchat_protocol::RevokeEvent {
+                    target_server_message_id: MESSAGE_ID + 100 + target,
+                    revoked_by: OWNER_ID as u64, revoked_at: at,
+                }),
+            }).await.unwrap();
+            assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), expected);
+        }
+        assert_eq!(advance(8).await.unwrap().unwrap().1, 1);
         cleanup(&repo).await;
     }
 

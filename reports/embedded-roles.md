@@ -5580,3 +5580,40 @@ client registry claims. Group P99 ranged from 418.101 to 457.816 ms
 69.10 and 131.21 verified messages/s respectively, including SDK work.
 These runs did not exercise partial reads after dispatch retention,
 the release burst gate or the 24-hour acceptance gate.
+
+## Grouped dispatch and retained unread counts
+
+Logic owns dispatch storage, still called in process with a PostgreSQL pool.
+The lease limit counts recipients before grouping. One claim batch loads
+each event body once and shares the decoded push across recipients. Retry
+counts, lease fencing and completion remain per recipient.
+
+A local PostgreSQL binary COPY comparison with ef61e31 used one synthetic
+event with 4,096 characters of content and a 4,096-byte canonical field.
+For 1, 12 and 100 claimed recipients the old result measured 8,367,
+100,173 and 834,621 bytes respectively. Grouped results measured 8,415,
+8,635 and 10,395 bytes. This measures result size including COPY framing.
+It excludes application decoding, delivery and network latency.
+
+After dispatch cleanup, partial reads and revocations use retained messages
+and membership intervals. Audit historical group and room intervals before
+upgrading. Missing history cannot be inferred from current membership.
+
+The isolated development builds passed 627 root tests, 126 Msg library
+tests, 113 Msg binary tests and the split CLI test (32 ignored overall).
+The PostgreSQL tests covered 103 leases across a 100-recipient boundary,
+independent retry fencing, shared push identity and read/revoke after cleanup.
+Both direct and routed two-group lost-ACK kills recovered exactly one message
+with matching voter prefixes [31, 15] and [54, 17]. Monolith and standalone
+directory scenarios passed, including File owner restart in the latter.
+
+The four-group monolith verified 4,000 messages, 32,000 receiver rows,
+48 badges and drain at 128.23 verified messages/s (group P99 546.546 to
+611.542 ms). The split ten-round gate failed. Two workers exited early,
+then three returned SDK Server errors on retry. With numeric diagnostics,
+three workers reported 10100 and one reported 3 before their first marker.
+Neither Gate reported request failures or deadlines. Do not infer a
+throughput win or production readiness from the byte counts above.
+
+A shorter four-round rerun passed with 1,600 registry claims, 48 badges
+and drain. This does not clear the intermittent ten-round failure.
