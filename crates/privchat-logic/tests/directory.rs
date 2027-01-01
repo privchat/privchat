@@ -1332,6 +1332,8 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         )
         .await
         .is_err());
+        let ready = || privchat_logic::channel::DirectRow::ready_remote(&remote, owner, member, None, None);
+        assert!(ready().await?.is_none());
         let DirectPlan::New(cmd) =
             DirectPlan::remote(&remote, owner, member, Some("invite"), Some("42")).await?
         else {
@@ -1387,6 +1389,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         }
         sqlx::query("DELETE FROM privchat_user_channels WHERE channel_id=$1")
             .bind(direct).execute(&pool).await?;
+        assert!(ready().await?.is_none());
         let DirectPlan::Repair(repair) = DirectPlan::remote(&remote, owner, member, None, None).await?
         else {
             anyhow::bail!("expected a direct repair");
@@ -1403,6 +1406,12 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         let projected =
             privchat_logic::channel::DirectRow::remote(&remote, owner, member, direct).await?;
         assert_eq!(projected.channel_id, direct);
+        let seq = "SELECT last_value FROM privchat_channel_entity_sync_version_seq";
+        let before: i64 = sqlx::query_scalar(seq).fetch_one(&pool).await?;
+        let (first, second) = tokio::try_join!(ready(), ready())?;
+        assert_eq!(first.unwrap().channel_id, direct);
+        assert_eq!(second.unwrap().sync_version, projected.sync_version);
+        assert_eq!(sqlx::query_scalar::<_, i64>(seq).fetch_one(&pool).await?, before);
         assert_eq!(index::remote(&remote, member, 0).await?, vec![(direct, 0)]);
         assert_eq!(index::remote(&remote, owner, 0).await?.len(), 2);
         for (pts, previous, advanced) in [(7, 0, true), (6, 7, false)] {

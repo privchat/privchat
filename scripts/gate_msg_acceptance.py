@@ -832,6 +832,25 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
             assert sql(f"""SELECT count(*) FROM privchat_user_channels WHERE channel_id={channel}
                 AND user_id IN ({bot},{peer}) AND sync_version>0""") == "2"
             print("remote direct repair replicated", flush=True)
+            # Reopen the repaired pair concurrently using an already committed
+            # claim. A hot reopen must never invoke the sequence-allocating plan.
+            retry = dict(sender_id=bot, user_id=peer, content="sender-fixture-start",
+                         dedup_key="notice-fixture", metadata={"kind": "probe"})
+            position = f"SELECT message_count,server_latest_message_pts FROM privchat_channels WHERE channel_id={channel}"
+            before = sql(position)
+            offset = pg_log.stat().st_size
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+                receipts = list(workers.map(lambda _: create("", payload=retry), range(4)))
+            if (not all(r == receipts[0] and r["success"] and int(r["channel_id"]) == channel
+                        for r in receipts) or sql(position) != before):
+                raise ValueError("concurrent Direct reopen changed receipt or timeline")
+            with pg_log.open("rb") as stream:
+                stream.seek(offset)
+                trace = stream.read()
+            hits = re.findall(rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: SELECT /\* ready direct \*/", trace)
+            if len(hits) != 4 or b"CASE WHEN l.user_id IS NULL THEN nextval" in trace:
+                raise ValueError(f"expected four read-only Direct reopens, got {len(hits)}")
+            print("PASS four concurrent Direct reopens preserved receipt and PTS", flush=True)
         if revoke:
             assistant = peer + 1
             sql(f"""INSERT INTO privchat_users(user_id,username,user_type,qr_key)

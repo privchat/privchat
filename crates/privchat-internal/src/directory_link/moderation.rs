@@ -52,6 +52,7 @@ pub enum Query<'a> {
     AdminRecipients(i64),
     DirectRead(i64, i64, i64),
     Direct(i64, i64, Option<&'a str>, Option<&'a str>),
+    ReadyDirect(i64, i64, Option<&'a str>, Option<&'a str>),
     OpenDirect(i64, i64, Option<&'a str>, Option<&'a str>),
     Device(i64, i64, Uuid),
     Refusal(i64, i64),
@@ -358,8 +359,14 @@ impl<'a> Query<'a> {
                 b.put_i64(right);
                 b.put_i64(id);
             }
-            Self::Direct(left, right, source, id) | Self::OpenDirect(left, right, source, id) => {
-                b.put_u8(if matches!(self, Self::OpenDirect(..)) { 36 } else { 8 });
+            Self::Direct(left, right, source, id)
+            | Self::ReadyDirect(left, right, source, id)
+            | Self::OpenDirect(left, right, source, id) => {
+                b.put_u8(match self {
+                    Self::OpenDirect(..) => 36,
+                    Self::ReadyDirect(..) => 78,
+                    _ => 8,
+                });
                 b.put_i64(left);
                 b.put_i64(right);
                 for field in [source, id] {
@@ -777,11 +784,15 @@ impl<'a> Query<'a> {
                     ensure!(id > 0, "invalid direct ID");
                     Self::DirectRead(a, b, id)
                 }
-                8 | 36 if a < b => {
+                8 | 36 | 78 if a < b => {
                     let source = direct_field(&mut r, 64)?;
                     let id = direct_field(&mut r, 256)?;
                     ensure!(r.0.is_empty(), "trailing direct request");
-                    if kind == 36 { Self::OpenDirect(a, b, source, id) } else { Self::Direct(a, b, source, id) }
+                    match kind {
+                        36 => Self::OpenDirect(a, b, source, id),
+                        78 => Self::ReadyDirect(a, b, source, id),
+                        _ => Self::Direct(a, b, source, id),
+                    }
                 }
                 7 if b > 0 && r.0.len() == 16 => Self::Device(a, b, r.id()?),
                 6 if b > 0 && r.0.is_empty() => Self::Refusal(a, b),
@@ -1205,6 +1216,9 @@ impl Remote<'_> {
     pub async fn direct_lookup(&self, left: i64, right: i64) -> Result<Option<i64>> {
         let reply = self.view.moderation_call(Query::DirectLookup(left, right), self.trace).await?;
         decode_direct_lookup(&reply, left, right)
+    }
+    pub async fn ready_direct(&self, left: i64, right: i64, source: Option<&str>, id: Option<&str>) -> Result<Bytes> {
+        self.view.moderation_call(Query::ReadyDirect(left, right, source, id), self.trace).await
     }
     pub async fn direct_read(&self, left: i64, right: i64, id: i64) -> Result<Bytes> {
         let reply = self
@@ -1650,6 +1664,12 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     assert!(Query::decode(&open).is_err());
     assert!(Query::OpenDirect(2, 1, None, None).encode(t).is_err());
     assert!(Query::OpenDirect(1, 2, Some(&"a".repeat(65)), None).encode(t).is_err());
+    let mut ready = Query::ReadyDirect(1, 2, Some("invite"), None).encode(t)?.to_vec();
+    assert!(matches!(Query::decode(&ready)?.1, Query::ReadyDirect(1, 2, Some("invite"), None)));
+    ready.push(0);
+    assert!(Query::decode(&ready).is_err());
+    assert!(Query::ReadyDirect(2, 1, None, None).encode(t).is_err());
+    assert!(Query::ReadyDirect(1, 2, Some(&"x".repeat(65)), None).encode(t).is_err());
     let mut lookup = Query::DirectLookup(1, 2).encode(t)?.to_vec();
     assert!(matches!(Query::decode(&lookup)?.1, Query::DirectLookup(1, 2)));
     lookup.push(0);

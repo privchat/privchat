@@ -23,6 +23,7 @@ pub async fn lookup_direct(pool: &sqlx::PgPool, left: i64, right: i64) -> Result
 mod kind;
 pub use kind::ChannelType;
 mod standalone_direct;
+mod ready_direct;
 mod group_plan;
 pub mod account_detail;
 pub mod device_list;
@@ -183,7 +184,8 @@ impl CreateDirect {
              FROM privchat_channels c
              LEFT JOIN privchat_user_channels l ON l.channel_id=c.channel_id AND l.user_id=$1
              LEFT JOIN privchat_user_channels r ON r.channel_id=c.channel_id AND r.user_id=$2
-             WHERE c.channel_type=0 AND LEAST(c.direct_user1_id,c.direct_user2_id)=$1
+             WHERE c.channel_type=0 AND c.direct_user1_id IS NOT NULL AND c.direct_user2_id IS NOT NULL
+               AND LEAST(c.direct_user1_id,c.direct_user2_id)=$1
                AND GREATEST(c.direct_user1_id,c.direct_user2_id)=$2"
         ).bind(left).bind(right).fetch_optional(&mut **tx).await?;
         if let Some((channel, a, b)) = current {

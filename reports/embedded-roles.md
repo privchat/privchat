@@ -5280,3 +5280,30 @@ The same binaries also passed multi-Gate standalone discovery with independent
 Logic and two File owners. The original upload resumed after SIGKILL. The
 SDK exercised published objects and HTTP ranges, and the acceptance checks
 observed 13 committed heads and matching message counts.
+
+### Reopening projected Direct channels (contract 1d173c1)
+
+A complete pair now uses one Logic query under a shared read barrier. The
+exclusive planner still handles missing or partial pairs and rechecks after
+the lock transition. The extra lookup on a miss is a cost for first opens.
+Deploy Logic before Msg. A refused operation 78 stops the read.
+
+Run `python3 scripts/bench_direct_reopen.py` against a disposable local
+PostgreSQL socket with PGHOST, PGUSER and PGDATABASE set. In one run over
+100,000 reversed pairs and 200,000 user views, prepared statements for 101
+distinct pairs returned identical rows. Median summed psql timings were
+8.402 ms for the previous plan and row read, 0.179 ms after making the
+partial-index predicate explicit, and 0.061 ms for the single query.
+EXPLAIN showed a sequential scan for the old plan and index scans for the
+other two. These are local SQL timings under shared host load. They exclude
+Raft, service hops, transaction control and SDK work.
+
+The directory integration fixture rejected missing views and reopened a
+repaired pair twice concurrently without advancing the version sequence.
+In the two-group routed crash run with PostgreSQL promotion, the replacement
+coordinator replicated exactly one repair per voter. Four concurrent retries
+through the admin API preserved the receipt, message count and PTS. The
+Logic planner log showed four ready reads and no allocating plan during
+the retries. Final voter prefixes matched at [54, 17] remotely and [31, 15]
+with embedded projection. Both runs used four dev service binaries and
+release test helpers, without a monolith executable.
