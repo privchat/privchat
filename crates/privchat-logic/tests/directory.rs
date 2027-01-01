@@ -475,6 +475,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         .bind(member)
         .execute(&pool)
         .await?;
+        Box::pin(check_group_writes(&pool, None, g as u64, owner as u64, member as u64)).await?;
         group_send::exercise(&pool, g, owner, member).await?;
         Box::pin(live_push::exercise(
             &pool, &db, settings("msg"), &path("server"), &path("server.key"), &msg_pin, g, owner, member,
@@ -891,12 +892,29 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         assert!(pages.visible_heads(searcher, &[group_id, group_id]).await.is_err());
         sqlx::query("UPDATE privchat_group_members SET left_at=now_millis() WHERE group_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
+        assert!(pages.group_settings(gid, member as u64).await?.is_none());
+        assert!(pages.group_friendship(gid, owner as u64, member as u64).await?.is_none());
         assert!(pages.visible_heads(searcher, &channels).await?.is_empty());
         assert!(matches!(pages.difference(searcher,&difference::request(gid),None).await?,
             privchat_logic::difference::Read::Missing));
         sqlx::query("UPDATE privchat_group_members SET left_at=NULL WHERE group_id=$1 AND user_id=$2")
             .bind(group_id).bind(member).execute(&pool).await?;
         assert!(remote.visible_heads(i64::MAX, &channels).await?.is_empty());
+        for reader in [&pages, &local_pages] {
+            let settings = reader.group_settings(gid, member as u64).await?.unwrap();
+            assert!(settings.all_muted && !settings.member_can_invite);
+            assert!(reader.group_policy(gid).await?.unwrap().all_muted);
+            assert!(reader.group_settings(gid, i64::MAX as u64).await?.is_none());
+            assert!(reader.group_settings(gid, 0).await.is_err());
+            assert!(reader.group_friendship(gid, member as u64, 0).await.is_err());
+        }
+        sqlx::query("UPDATE privchat_groups SET allow_member_add_friend=false WHERE group_id=$1")
+            .bind(group_id).execute(&pool).await?;
+        assert_eq!(pages.group_friendship(gid, member as u64, owner as u64).await?, Some(true));
+        assert_eq!(pages.group_friendship(gid, owner as u64, member as u64).await?, Some(true));
+        assert_eq!(pages.group_friendship(gid, member as u64, member as u64).await?, Some(false));
+        sqlx::query("UPDATE privchat_groups SET allow_member_add_friend=true WHERE group_id=$1")
+            .bind(group_id).execute(&pool).await?;
         let full = snapshot::remote(&remote, group_id, None).await?.unwrap();
         let policy = full.policy.unwrap();
         assert_eq!(policy.owner_id, owner);
@@ -1793,6 +1811,8 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
             trace,
         };
         let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
+        assert!(gate_search.group_settings(gid, member as u64).await.is_err());
+        assert!(gate_search.group_policy(gid).await.is_err());
         assert!(gate_search.history_page(first_page).await.is_err());
         assert!(gate_search.visible_heads(searcher, &many).await.is_err());
         assert!(gate_search.difference(searcher,&difference::request(gid),None).await.is_err());
@@ -2861,3 +2881,28 @@ async fn check_push_handoff(
 #[cfg(all(unix, feature = "directory-link"))]
 #[path = "directory/live_push.rs"]
 mod live_push;
+
+
+async fn check_group_writes(pool: &sqlx::PgPool, remote: Option<privchat_internal::directory_link::moderation::Remote<'_>>, group: u64, owner: u64, member: u64) -> anyhow::Result<()> {
+    use privchat_logic::channel::{entities::Reads, policy::{Mutation, Outcome, Patch}};
+    let local = Reads { pool, remote };
+    let before = local.group_settings(group, owner).await?.unwrap();
+    let patch = |limit| Mutation::Settings {
+        patch: Patch { join_policy: Some(1), ..Default::default() },
+        description: Some("intro".into()), announcement: Some("news".into()), max_members: Some(limit),
+    };
+    assert!(matches!(local.write_policy(group, member, patch(9)).await?, Outcome::Forbidden));
+    assert!(matches!(local.write_policy(group, member, Mutation::Mute(true)).await?, Outcome::Forbidden));
+    assert!(matches!(local.write_policy(group, owner, patch(1)).await?, Outcome::Invalid));
+    assert_eq!(local.group_settings(group, owner).await?.unwrap().description, before.description);
+    assert!(matches!(local.write_policy(group, owner, patch(9)).await?, Outcome::Applied { description_changed: true, .. }));
+    assert!(matches!(local.write_policy(group, owner, Mutation::Mute(true)).await?, Outcome::Applied { .. }));
+    let after = local.group_settings(group, member).await?.unwrap();
+    assert!(after.all_muted && after.join_need_approval);
+    assert_eq!(after.max_members, 9);
+    assert_eq!(after.announcement.as_deref(), Some("news"));
+    assert_eq!(after.description.as_deref(), Some("intro"));
+    sqlx::query("UPDATE privchat_groups SET description=DEFAULT,settings=DEFAULT,max_members=DEFAULT,join_policy=DEFAULT,all_muted=DEFAULT WHERE group_id=$1")
+        .bind(group as i64).execute(pool).await?;
+    Ok(())
+}

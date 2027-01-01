@@ -116,7 +116,7 @@ pub async fn handle(
             .channel_service
             .get_group_policy(group_id)
             .await
-            .map_err(|e| RpcError::internal(e.to_string()))?
+            .map_err(RpcError::from)?
             .map(|p| p.join_policy)
         {
             Some(1) => true,

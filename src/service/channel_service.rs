@@ -4044,6 +4044,12 @@ impl ChannelService {
         self.set_channel_all_muted_by(0, channel_id, muted).await
     }
 
+    // Group and channel share the same ID. Evict in O(1) after commit so
+    // a delayed RPC cannot overwrite a newer snapshot with an older patch.
+    pub(crate) async fn evict_group_settings(&self, group_id: u64) {
+        self.channels.write().await.remove(&group_id);
+    }
+
     pub(crate) async fn set_channel_all_muted_by(&self, operator_id: u64, channel_id: &u64, muted: bool) -> Result<()> {
         // 存在性校验（内存 miss 时顺带触发 hydration）
         if self.get_channel_opt(*channel_id).await.is_none() {
@@ -4056,7 +4062,11 @@ impl ChannelService {
         // 此前只写内存导致 mute-all 跨重启失效。channel_id == group_id（005 id 统一）。
         self.update_group_policy_by(*channel_id, operator_id, true, None, None, None, None, Some(muted), None, None)
             .await?;
-        self.sync_all_muted_cache(channel_id, muted).await;
+        if operator_id != 0 {
+            self.evict_group_settings(*channel_id).await;
+        } else {
+            self.sync_all_muted_cache(channel_id, muted).await;
+        }
         Ok(())
     }
 
@@ -4203,9 +4213,8 @@ impl ChannelService {
         &self,
         group_id: u64,
     ) -> Result<Option<crate::model::channel::GroupPolicy>> {
-        let row = privchat_logic::channel::policy::load(self.pool(), group_id as i64)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询群设置失败: {}", e)))?;
+        let row = self.entity_reads().group_policy(group_id).await
+            .map_err(|_| ServerError::ServiceUnavailable("group policy unavailable".into()))?;
 
         Ok(row.map(|p| crate::model::channel::GroupPolicy {
             allow_search: p.allow_search,
@@ -4258,6 +4267,22 @@ impl ChannelService {
                 all_muted, allow_member_post, forbid_forward, mute_only,
                 description: None, announcement: None, max_members: None,
             }).await.map(|_| ());
+        }
+        if operator_id != 0 {
+            use privchat_logic::channel::policy::{Mutation, Outcome};
+            if !mute_only {
+                return Err(ServerError::Validation("use the authenticated settings patch".into()));
+            }
+            let change = Mutation::Mute(all_muted.ok_or_else(|| ServerError::Validation("missing mute flag".into()))?);
+            return match self.entity_reads().write_policy(group_id, operator_id, change).await
+                .map_err(|e| ServerError::Database(format!("更新全员禁言失败: {e}")))? {
+                Outcome::Applied { .. } => Ok(()),
+                Outcome::Forbidden => Err(ServerError::PermissionDenied("需要群管理权限".into())),
+                Outcome::Invalid => Err(ServerError::Validation("invalid mute".into())),
+            };
+        }
+        if self.channel_writer.get().is_some() {
+            return Err(ServerError::Validation("remote group policy requires an operator".into()));
         }
         privchat_logic::channel::policy::update(self.pool(), group_id as i64,
             privchat_logic::channel::policy::Patch {

@@ -45,6 +45,8 @@ pub enum Query<'a> {
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
+    GroupWrite(&'a [u8]),
+    GroupRead([i64; 3]),
     CreateGroup(&'a [u8]),
     Preference(i64, i64, u8),
     WritePreference(i64, i64, u8),
@@ -323,6 +325,17 @@ impl<'a> Query<'a> {
                 b.put_u8(12);
                 b.put_i64(user);
                 b.put_i64(after);
+            }
+            Self::GroupWrite(data) => {
+                ensure!((1..=65536).contains(&data.len()), "invalid settings patch");
+                b.put_u8(80);
+                b.put_slice(data);
+            }
+            Self::GroupRead(ids) => {
+                b.put_u8(79);
+                for id in ids {
+                    b.put_i64(id);
+                }
             }
             Self::Channel(channel, sender) => {
                 ensure!(sender.is_none_or(|v| v > 0), "invalid channel sender");
@@ -625,7 +638,18 @@ impl<'a> Query<'a> {
             ensure!(matches!(r.0.len(), 12 | 20), "invalid device admin frame");
             return Ok((token, Self::AdminDevices(r.0)));
         }
+        if kind == 80 {
+            ensure!((1..=65536).contains(&r.0.len()), "invalid settings patch");
+            return Ok((token, Self::GroupWrite(r.0)));
+        }
         let a = r.number()?;
+        if kind == 79 {
+            let viewer = r.number()?;
+            let target = r.number()?;
+            ensure!(a > 0 && viewer >= 0 && target >= 0 && (viewer > 0 || target == 0)
+                && r.0.is_empty(), "invalid group read");
+            return Ok((token, Self::GroupRead([a, viewer, target])));
+        }
         if kind == 45 {
             ensure!(a > 0 && r.0.len() == 16, "invalid session query");
             return Ok((token, Self::DeviceSession(a, r.id()?)));
@@ -1157,6 +1181,13 @@ impl Remote<'_> {
             .moderation_call(Query::ChannelIndex(user, after), self.trace)
             .await
     }
+    pub async fn group_write(&self, data: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::GroupWrite(data), self.trace).await
+    }
+
+    pub async fn group_read(&self, ids: [i64; 3]) -> Result<Bytes> {
+        self.view.moderation_call(Query::GroupRead(ids), self.trace).await
+    }
     pub async fn channel(&self, channel: i64, sender: Option<i64>) -> Result<Bytes> {
         let reply = self
             .view
@@ -1420,6 +1451,16 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         Query::decode(&group)?.1,
         Query::CreateGroup([1, 2])
     ));
+    for ids in [[1, 0, 0], [1, 2, 0], [1, 2, 3]] {
+        let mut data = Query::GroupRead(ids).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&data)?.1, Query::GroupRead(got) if got == ids));
+        assert!(Query::decode(&data[..data.len()-1]).is_err());
+        data.push(0);
+        assert!(Query::decode(&data).is_err());
+    }
+    for ids in [[0, 1, 2], [1, -1, 0], [1, 0, 2], [1, 1, -1]] {
+        assert!(Query::GroupRead(ids).encode(t).is_err());
+    }
     for sender in [None, Some(42)] {
         let mut data = Query::Channel(1, sender).encode(t)?.to_vec();
         assert!(matches!(Query::decode(&data)?.1,Query::Channel(1,value) if value==sender));

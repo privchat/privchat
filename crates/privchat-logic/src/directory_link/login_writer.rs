@@ -31,6 +31,7 @@ pub(super) async fn commit(
 }
 
 pub(super) enum Command<'a> {
+    GroupWrite(&'a [u8]),
     Presence(crate::presence::link::Request, bool),
     ExpireClientKeys(bool),
     Sweep(bool, Option<i64>),
@@ -134,6 +135,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::GroupWrite(data) => crate::channel::policy::write_in(&mut tx, data).await?,
         Command::Presence(request, _) => request.write(&mut tx).await?,
         Command::ExpireClientKeys(regional) => {
             let count = crate::message_retention::batch(&mut tx).await?;
@@ -354,6 +356,20 @@ mod tests {
             "INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id) VALUES(234,0,45678910,45678911)",
             "INSERT INTO privchat_channel_participants(channel_id,user_id) VALUES(234,45678910)",
         ] {sqlx::query(sql).execute(&pool).await?;}
+        use crate::channel::policy::{Mutation, Patch};
+        sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES (235,'settings',$1,'group235')")
+            .bind(user).execute(&pool).await?;
+        sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role) VALUES(235,$1,0),(235,45678911,1)")
+            .bind(user).execute(&pool).await?;
+        let encode = |actor:i64, change:Mutation| bincode::DefaultOptions::new()
+            .with_fixint_encoding().with_big_endian().serialize(&(1u8,235i64,actor,change));
+        let patch = || Mutation::Settings {patch:Patch::default(), description:Some("owner".into()),
+            announcement:Some("news".into()), max_members:Some(9)};
+        let owner_data = encode(user, patch())?;
+        let admin_data = encode(45678911, patch())?;
+        let mute_data = encode(45678911, Mutation::Mute(true))?;
+        let settings = || commit_command(&pool, &d, &who, grant, Command::GroupWrite(&owner_data));
+        assert!(settings().await.is_err());
         let set_pin =
             |op| commit_command(&pool, &d, &who, grant, Command::Preference(234, user, op));
         let state = || {
@@ -392,6 +408,13 @@ mod tests {
         assert!(commit(&pool, &d, &who, grant, &data).await.is_err());
         assert!(set_pin(4).await.is_err());
         mark_login_writer(&guard, d.cluster(), &who.node, boot).await?;
+        commit_command(&pool, &d, &who, grant, Command::GroupWrite(&admin_data)).await?;
+        assert!(sqlx::query_scalar::<_,bool>("SELECT description IS NULL FROM privchat_groups WHERE group_id=235")
+            .fetch_one(&pool).await?);
+        settings().await?;
+        commit_command(&pool, &d, &who, grant, Command::GroupWrite(&mute_data)).await?;
+        assert!(sqlx::query_scalar::<_,bool>("SELECT description='owner' AND max_members=9 AND settings->>'announcement'='news' AND all_muted FROM privchat_groups WHERE group_id=235")
+            .fetch_one(&pool).await?);
         assert_eq!(deliver().await?, [1, 0, 3, 0]);
         bind().await?;
         let count:i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2")
@@ -405,6 +428,7 @@ mod tests {
             assert!(set_pin(4).await.is_err());
             assert!(open().await.is_err());
             assert!(bind().await.is_err());
+            assert!(settings().await.is_err());
             assert!(deliver().await.is_err());
             sqlx::query(&format!("DROP TABLE privchat_raft_{table}"))
                 .execute(&pool)

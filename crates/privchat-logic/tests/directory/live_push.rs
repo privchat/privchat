@@ -149,6 +149,12 @@ pub(super) async fn exercise(
         view: &view,
         trace: Uuid::new_v4(),
     };
+    Box::pin(super::check_group_writes(
+        pool, Some(Remote { view: &view, trace: Uuid::new_v4() }),
+        channel as u64, owner as u64, member as u64,
+    )).await?;
+    assert_eq!(link.group_write(&[1]).await?.as_ref(), &[0]);
+    assert!(link.group_write(&vec![0; 65537]).await.is_err());
     assert_eq!(link.call_delivery(false, 0).await?, 3);
     let device = Uuid::new_v4();
     sqlx::query("INSERT INTO privchat_devices(user_id,device_id,device_type) VALUES($1,$2,'ios')")

@@ -5722,3 +5722,30 @@ the existing 20,000-subscription limit test took 0.06 s, 106.13 s,
 overlapping admissions and disconnects. These variable wall times
 measure local index population only. They do not measure network fanout,
 sync/submit throughput, or production capacity.
+
+## Logic group settings and policy reads
+
+Operations 79 and 80 cover group policy, active member settings,
+friendship visibility and standalone settings changes. The standalone
+writer checks the owner or mute administrator under lock. The regional
+path retains the ordered change. An unavailable lookup no longer grants
+permission by default.
+
+The isolated development build passed 126 Msg library tests, one
+internal framing test, one CLI test, 113 Msg binary tests, 628 server
+library tests and 45 Logic tests. The separately enabled standalone
+writer test rejected missing writer authority and Raft metadata. The
+directory fixture exercises embedded and leased remote settings writes,
+including member denial, a capacity below membership, preservation of
+omitted fields, and malformed input. Its first malformed-input assertion
+expected a transport error. The actual wire refusal is a single zero
+byte. After correcting the assertion one run failed in the separate call
+peer test with unexpected EOF. A fresh database replay with lookup
+diagnostics enabled passed. This remains a failed sample.
+
+Both two-group lost-acknowledgement runs passed. Applied prefixes
+matched at [54, 17] with remote projection, routed ingress and PG
+failover, and [31, 15] with local projection. The standalone directory
+run verified two File publications and 13 committed heads. Both split
+and monolith TCP scenarios passed phases 1–5, 8 and 11–14. These
+runs predate the typed RPC registration change.

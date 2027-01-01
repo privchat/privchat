@@ -17,7 +17,7 @@
 
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
-use privchat_protocol::rpc::group::settings::{GroupSettingsData, GroupSettingsGetResponse};
+use privchat_protocol::rpc::group::settings::GroupSettingsGetResponse;
 use serde_json::Value;
 
 /// 处理 获取群设置 请求
@@ -67,81 +67,12 @@ pub async fn handle(
     // 从 ctx 获取当前用户 ID
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
 
-    if crate::regional::enabled() {
-        // One snapshot for membership, policy and profile, even if a stale
-        // channel cache is still held by an earlier request.
-        let settings = sqlx::query_scalar::<_, sqlx::types::Json<GroupSettingsData>>(
-            "SELECT jsonb_build_object(
-                'join_need_approval',g.join_policy=1,'member_can_invite',g.allow_member_invite,
-                'allow_member_add_friend',g.allow_member_add_friend,'allow_search',g.allow_search,
-                'join_policy',g.join_policy,'all_muted',g.all_muted,'allow_member_post',g.allow_member_post,
-                'forbid_forward',g.forbid_forward,'max_members',COALESCE(g.max_members,500),
-                'announcement',g.settings->>'announcement','description',g.description,
-                'created_at',g.created_at,'updated_at',g.updated_at)
-             FROM privchat_groups g JOIN privchat_group_members m USING(group_id)
-             WHERE g.group_id=$1 AND g.status=0 AND m.user_id=$2 AND m.left_at IS NULL",
-        ).bind(group_id as i64).bind(user_id as i64)
-            .fetch_optional(services.channel_service.pool()).await
-            .map_err(|e| RpcError::internal(format!("查询群设置失败: {e}")))?
-            .ok_or_else(|| RpcError::forbidden("您不是有效群成员"))?;
-        return serde_json::to_value(GroupSettingsGetResponse {
-            group_id,
-            settings: settings.0,
-        })
-        .map_err(|e| RpcError::internal(e.to_string()));
-    }
-
-    // 1. 获取群组信息
-    let channel = services
-        .channel_service
-        .get_channel(&group_id)
-        .await
-        .map_err(|e| RpcError::not_found(format!("群组不存在: {}", e)))?;
-
-    // 2. 验证用户是否为群成员
-    if !channel.members.contains_key(&user_id) {
-        return Err(RpcError::forbidden("您不是群组成员".to_string()));
-    }
-
-    // 3. 群业务策略以 DB(privchat_groups) 为真源（重启不丢）；
-    //    群介绍同样直读 DB，避免其它实例的频道缓存返回旧资料。
-    let description = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT description FROM privchat_groups WHERE group_id = $1",
-    )
-    .bind(channel.group_id.unwrap_or(group_id) as i64)
-    .fetch_optional(services.channel_service.pool())
-    .await
-    .map_err(|e| RpcError::internal(format!("查询群介绍失败: {}", e)))?
-    .ok_or_else(|| RpcError::not_found("群组不存在".to_string()))?;
-    let policy = services
-        .channel_service
-        .get_group_policy(group_id)
-        .await
-        .map_err(|e| RpcError::internal(format!("查询群设置失败: {}", e)))?
-        .unwrap_or_default();
-    let s = channel.settings.as_ref();
-    let settings = GroupSettingsData {
-        // 兼容旧字段：join_need_approval 由 join_policy==1（需审核）派生
-        join_need_approval: policy.join_policy == 1,
-        member_can_invite: policy.allow_member_invite,
-        allow_member_add_friend: policy.allow_member_add_friend,
-        allow_search: policy.allow_search,
-        join_policy: policy.join_policy as u8,
-        all_muted: policy.all_muted,
-        allow_member_post: policy.allow_member_post,
-        forbid_forward: policy.forbid_forward,
-        max_members: s
-            .and_then(|s| s.max_members.map(|m| m as usize))
-            .or(channel.metadata.max_members)
-            .unwrap_or(500),
-        announcement: channel.metadata.announcement.clone(),
-        description,
-        created_at: channel.created_at.timestamp_millis() as u64,
-        updated_at: channel.updated_at.timestamp_millis() as u64,
-    };
-
-    tracing::debug!("✅ 获取群设置成功: group_id={}", group_id);
-
-    let response = GroupSettingsGetResponse { group_id, settings };
-    serde_json::to_value(response).map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
+    let settings = services.channel_service.entity_reads()
+        .group_settings(group_id, user_id).await
+        .map_err(|_| RpcError::from(crate::error::ServerError::ServiceUnavailable(
+            "group settings unavailable".into(),
+        )))?
+        .ok_or_else(|| RpcError::forbidden("您不是有效群成员"))?;
+    serde_json::to_value(GroupSettingsGetResponse { group_id, settings })
+        .map_err(|e| RpcError::internal(e.to_string()))
 }

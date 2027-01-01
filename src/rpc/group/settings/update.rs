@@ -30,8 +30,7 @@ use serde_json::Value;
 /// ([`GroupSettingsUpdateRequest`] / [`GroupSettingsUpdateResponse`])，不手写 JSON 解析。
 /// 谁可以改群设置：**必须是本群成员，且必须是群主**。
 ///
-/// 抽成函数是为了能对它写行为用例——它是这条写入路径上唯一的权限闸口，
-/// 而 handler 本体要跑起来得先造出三十多个服务依赖。
+/// 入口提前拒绝无权请求。写入时仍需按事务或 Raft 有序状态复核权限。
 fn authorize_settings_update(
     channel: &crate::model::channel::Channel,
     operator_id: u64,
@@ -84,37 +83,24 @@ pub async fn handle(
     let allow_member_add_friend = patch.allow_member_add_friend;
     let allow_search = patch.allow_search;
     let join_policy = patch.join_policy;
-    let stored_policy = if crate::regional::enabled() {
-        if join_policy.is_some_and(|p| p > 2) {
-            return Err(RpcError::validation("invalid join policy"));
-        }
-        join_policy.or_else(|| join_need_approval.map(|v| if v { 1 } else { 2 }))
-    } else {
-        join_policy
-    };
+    if join_policy.is_some_and(|p| p > 2) {
+        return Err(RpcError::validation("invalid join policy"));
+    }
+    let stored_policy = join_policy.or_else(|| join_need_approval.map(|v| if v { 1 } else { 2 }));
     let allow_member_post = patch.allow_member_post;
     let forbid_forward = patch.forbid_forward;
     let max_members = patch.max_members;
     let announcement = patch.announcement.clone();
     let description = patch.description.clone();
 
-    // 5. 更新群设置
     let mut update_count = 0;
-    // 只落库、没有对应内存 setter 的策略项单独计数。
-    // 🔴 allow_member_post / forbid_forward **只**有 DB 真源，没有内存镜像——
-    // 内存镜像正是它们此前形同虚设的原因（重启回默认值 = 限制消失）。
-    let mut update_count_policy = 0;
-
-    // 5.0. 群业务策略先落库（DB 为真源），再由下方 setter 同步内存缓存。
-    //      仅当存在 policy 字段变更时才写库，避免无谓 UPDATE。
-    // 全员禁言变化要发系统灰条:先取旧值判断是否真的翻转
-    let prev_all_muted = if all_muted.is_some() {
+    let mut description_changed = false;
+    let mut prev_all_muted = if crate::regional::enabled() && all_muted.is_some() {
         services
             .channel_service
             .get_group_policy(group_id)
             .await
-            .ok()
-            .flatten()
+            .map_err(RpcError::from)?
             .map(|p| p.all_muted)
     } else {
         None
@@ -127,18 +113,19 @@ pub async fn handle(
         || all_muted.is_some()
         || allow_member_post.is_some()
         || forbid_forward.is_some()
-        || (crate::regional::enabled()
-            && (announcement.is_some() || description.is_some() || max_members.is_some()))
+        || announcement.is_some()
+        || description.is_some()
+        || max_members.is_some()
     {
+        let limit = max_members
+            .map(|n| {
+                i32::try_from(n)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| RpcError::validation("invalid member limit"))
+            })
+            .transpose()?;
         if crate::regional::enabled() {
-            let limit = max_members
-                .map(|n| {
-                    i32::try_from(n)
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| RpcError::validation("invalid member limit"))
-                })
-                .transpose()?;
             services
                 .channel_service
                 .regional_membership(
@@ -161,29 +148,43 @@ pub async fn handle(
                 .await
                 .map_err(|e| RpcError::internal(format!("群设置提交失败: {e}")))?;
         } else {
-            services
-                .channel_service
-                .update_group_policy_by(
-                    group_id,
-                    operator_id,
-                    false,
+            use privchat_logic::channel::policy::{Mutation, Outcome, Patch};
+            let change = Mutation::Settings {
+                patch: Patch {
                     allow_search,
-                    stored_policy.map(|v| v as i16),
-                    member_can_invite,
+                    join_policy: stored_policy.map(i16::from),
+                    allow_member_invite: member_can_invite,
                     allow_member_add_friend,
                     all_muted,
                     allow_member_post,
                     forbid_forward,
-                )
+                },
+                description: description.clone(),
+                announcement: announcement.clone(),
+                max_members: limit,
+            };
+            match services
+                .channel_service
+                .entity_reads()
+                .write_policy(group_id, operator_id, change)
                 .await
-                .map_err(|e| RpcError::internal(format!("群设置落库失败: {}", e)))?;
+                .map_err(|e| RpcError::internal(format!("群设置落库失败: {e}")))?
+            {
+                Outcome::Forbidden => return Err(RpcError::forbidden("仅有效群主可以修改群设置")),
+                Outcome::Invalid => return Err(RpcError::validation("无效群设置或人数上限")),
+                Outcome::Applied {
+                    previous_mute,
+                    description_changed: changed,
+                } => {
+                    prev_all_muted = Some(previous_mute);
+                    description_changed = changed;
+                }
+            }
         }
-        if allow_member_post.is_some() {
-            update_count_policy += 1;
-        }
-        if forbid_forward.is_some() {
-            update_count_policy += 1;
-        }
+        services
+            .channel_service
+            .evict_group_settings(group_id)
+            .await;
         tracing::debug!("✅ 群设置已落库: group_id={}", group_id);
     }
 
@@ -222,16 +223,7 @@ pub async fn handle(
         let changed = if crate::regional::enabled() {
             channel.metadata.description.as_ref() != Some(&desc)
         } else {
-            services
-                .channel_service
-                .update_channel_metadata(
-                    &group_id,
-                    None, // name不变
-                    Some(desc),
-                    None, // avatar_url不变
-                )
-                .await
-                .map_err(|e| RpcError::internal(format!("更新群描述失败: {}", e)))?
+            description_changed
         };
         if changed {
             update_count += 1;
@@ -257,117 +249,21 @@ pub async fn handle(
         tracing::debug!("✅ 更新群描述成功");
     }
 
-    // 4.2. 更新群公告
-    if let Some(ann) = announcement {
-        if !crate::regional::enabled() {
-            services
-                .channel_service
-                .set_channel_announcement(&group_id, Some(ann))
-                .await
-                .map_err(|e| RpcError::internal(format!("更新群公告失败: {}", e)))?;
-        }
-        update_count += 1;
-        tracing::debug!("✅ 更新群公告成功");
-    }
-
-    if crate::regional::enabled() {
-        // The quorum write evicted the stale snapshot. Never overwrite a
-        // newer policy with cache setters from an earlier RPC.
-        update_count += [
-            all_muted,
-            join_need_approval,
-            member_can_invite,
-            allow_member_add_friend,
-            allow_search,
-        ]
-        .into_iter()
-        .flatten()
-        .count() as i32
-            + i32::from(join_policy.is_some());
-    } else {
-        // 4.3. 全员禁言：**只刷缓存**。
-        //
-        // 🔴 上面的 5.0 已经把它连同其它策略项一次写进了 privchat_groups。
-        // 这里再调 `set_channel_all_muted` 会发第二条 UPDATE，把同一次操作变成两次写、
-        // 两次 sync_version 推进——相关用户白白多走一轮增量同步。
-        if let Some(muted) = all_muted {
-            services
-                .channel_service
-                .sync_all_muted_cache(&group_id, muted)
-                .await;
-            update_count += 1;
-            tracing::debug!("✅ 更新全员禁言成功: {}", muted);
-        }
-
-        // 4.4. 更新加群审批
-        if let Some(approval) = join_need_approval {
-            services
-                .channel_service
-                .set_channel_join_approval(&group_id, approval)
-                .await
-                .map_err(|e| RpcError::internal(format!("更新加群审批失败: {}", e)))?;
-            update_count += 1;
-            tracing::debug!("✅ 更新加群审批成功: {}", approval);
-        }
-
-        // 4.5. 更新成员邀请权限
-        if let Some(invite) = member_can_invite {
-            services
-                .channel_service
-                .set_channel_member_invite(&group_id, invite)
-                .await
-                .map_err(|e| RpcError::internal(format!("更新成员邀请权限失败: {}", e)))?;
-            update_count += 1;
-            tracing::debug!("✅ 更新成员邀请权限成功: {}", invite);
-        }
-
-        // 4.5.1. 更新"群成员私自加好友"开关（P0-5）
-        if let Some(allow) = allow_member_add_friend {
-            services
-                .channel_service
-                .set_channel_allow_member_add_friend(&group_id, allow)
-                .await
-                .map_err(|e| RpcError::internal(format!("更新加好友权限失败: {}", e)))?;
-            update_count += 1;
-            tracing::debug!("✅ 更新群成员加好友权限成功: {}", allow);
-        }
-
-        // 4.5.2. 更新"群可被搜索"开关（P0-4）
-        if let Some(allow) = allow_search {
-            services
-                .channel_service
-                .set_channel_allow_search(&group_id, allow)
-                .await
-                .map_err(|e| RpcError::internal(format!("更新群搜索开关失败: {}", e)))?;
-            update_count += 1;
-            tracing::debug!("✅ 更新群可被搜索成功: {}", allow);
-        }
-
-        // 4.5.3. 更新"加入策略"（P0-4）
-        if let Some(policy) = join_policy {
-            services
-                .channel_service
-                .set_channel_join_policy(&group_id, policy)
-                .await
-                .map_err(|e| RpcError::internal(format!("更新加入策略失败: {}", e)))?;
-            update_count += 1;
-            tracing::debug!("✅ 更新加入策略成功: {}", policy);
-        }
-    }
-    // 4.6. 更新成员上限
-    if let Some(max) = max_members {
-        if !crate::regional::enabled() {
-            services
-                .channel_service
-                .set_channel_max_members(&group_id, max)
-                .await
-                .map_err(|e| RpcError::internal(format!("更新成员上限失败: {}", e)))?;
-        }
-        update_count += 1;
-        tracing::debug!("✅ 更新成员上限成功: {}", max);
-    }
-
-    update_count += update_count_policy;
+    update_count += [
+        all_muted,
+        join_need_approval,
+        member_can_invite,
+        allow_member_add_friend,
+        allow_search,
+        allow_member_post,
+        forbid_forward,
+    ]
+    .into_iter()
+    .flatten()
+    .count() as i32
+        + i32::from(join_policy.is_some())
+        + i32::from(announcement.is_some())
+        + i32::from(max_members.is_some());
 
     tracing::debug!(
         "✅ 群设置更新成功: group_id={}, 更新项数={}",

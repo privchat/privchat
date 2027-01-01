@@ -380,41 +380,13 @@ impl PrivacyService {
         target_id: u64,
         group_id: u64,
     ) -> Result<DetailAccessVerdict> {
-        let channel = self.channel_service.get_channel(&group_id).await?;
-        if !channel.members.contains_key(&searcher_id) {
-            return Err(ServerError::Forbidden(format!(
-                "User {} is not a member of group {}",
-                searcher_id, group_id
-            )));
-        }
-        if !channel.members.contains_key(&target_id) {
-            return Err(ServerError::Forbidden(format!(
-                "User {} is not a member of group {}",
-                target_id, group_id
-            )));
-        }
-
-        // 群策略:allow_member_add_friend=false 时,群主/管理员(任一方)豁免。
-        let allow_member_add_friend = self
-            .channel_service
-            .get_group_policy(group_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|p| p.allow_member_add_friend)
-            .unwrap_or(true);
-        if !allow_member_add_friend {
-            use crate::model::channel::MemberRole;
-            let is_privileged = |uid: &u64| {
-                channel
-                    .members
-                    .get(uid)
-                    .map(|m| matches!(m.role, MemberRole::Owner | MemberRole::Admin))
-                    .unwrap_or(false)
-            };
-            if !is_privileged(&searcher_id) && !is_privileged(&target_id) {
-                return Ok(DetailAccessVerdict::view_only("group_policy"));
-            }
+        let decision = self.channel_service.entity_reads()
+            .group_friendship(group_id, searcher_id, target_id).await
+            .map_err(|_| ServerError::ServiceUnavailable("group membership unavailable".into()))?;
+        match decision {
+            None => return Err(ServerError::Forbidden("active group membership required".into())),
+            Some(false) => return Ok(DetailAccessVerdict::view_only("group_policy")),
+            Some(true) => {}
         }
 
         // 个人「添加我的方式」:允许通过群聊添加我(§2.5,20312)。
