@@ -17,10 +17,12 @@ pub enum Reply {
     Advance(ReadCursor),
     Direct(i64),
     Group(Vec<(i64, i64)>),
+    Badge(i64),
 }
 impl Reply {
     fn validate(&self, q: ReadWork) -> Result<()> {
         let valid = match (q.task, self) {
+            (ReadTask::Badge, Self::Badge(count)) => *count >= 0,
             (ReadTask::Preview { requested, .. }, Self::BeyondHead(h)) => *h >= 0 && *h < requested,
             (ReadTask::Preview { accepted, .. }, Self::Unchanged(old)) => *old >= accepted,
             (
@@ -52,6 +54,9 @@ impl Reply {
 pub async fn load(pool: &PgPool, q: ReadWork) -> Result<Reply> {
     q.check()?;
     let reply = match q.task {
+        ReadTask::Badge => Reply::Badge(
+            super::badge_count(pool, q.reader, (q.channel != 0).then_some(q.channel)).await?,
+        ),
         ReadTask::Preview {
             requested,
             accepted,
@@ -160,4 +165,27 @@ pub async fn remote(
     ensure!(q == echo, "read work reply mismatch");
     answer.validate(q)?;
     Ok(answer)
+}
+
+impl crate::channel::entities::Reads<'_> {
+    pub async fn badge(&self, reader: i64, channel: Option<i64>) -> Result<i64> {
+        ensure!(channel.is_none_or(|id| id > 0), "invalid badge channel");
+        let q = ReadWork {
+            reader,
+            channel: channel.unwrap_or(0),
+            task: ReadTask::Badge,
+        };
+        q.check()?;
+        #[cfg(feature = "directory-link")]
+        let answer = match &self.remote {
+            Some(link) => remote(link, q).await?,
+            None => load(self.pool, q).await?,
+        };
+        #[cfg(not(feature = "directory-link"))]
+        let answer = load(self.pool, q).await?;
+        match answer {
+            Reply::Badge(count) => Ok(count),
+            _ => anyhow::bail!("invalid badge reply"),
+        }
+    }
 }

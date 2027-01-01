@@ -509,6 +509,11 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", lease.boot_id()).await?;
         Box::pin(check_standalone_receipts(&pool, &remote)).await?;
         Box::pin(check_group_qr(&pool, &pool, Some(&remote))).await?;
+        drop(first);
+        wait(|| !lease.live()).await?;
+        let local = privchat_logic::channel::entities::Reads { pool: &pool, remote: None };
+        assert_eq!(local.badge(i64::MAX, None).await?, 0);
+        assert!(inactive.badge(i64::MAX, None).await.is_err());
         msg.shutdown().await;
         gate.shutdown().await;
         return Ok(());
@@ -1243,6 +1248,10 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             .bind(&key).execute(&pool).await?;
         use privchat_internal::moderation::{ReadTask, ReadWork};
         use privchat_logic::read_cursor::work::{self, Reply};
+        let expected = privchat_logic::read_cursor::badge_count(&pool, owner, Some(group_id)).await?;
+        assert!(matches!(work::remote(&remote, ReadWork {
+            reader: owner, channel: group_id, task: ReadTask::Badge,
+        }).await?, Reply::Badge(value) if value == expected));
         let preview = |requested, accepted| ReadWork {
             reader: owner,
             channel: group_id,
@@ -2766,6 +2775,23 @@ async fn check_standalone_receipts(
         .bind(id).bind(sender).bind(&Uuid::new_v4().simple().to_string()[..16]).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)")
         .bind(id).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_user_channels(user_id,channel_id,unread_count) VALUES ($1,$2,7)")
+        .bind(sender).bind(id).execute(pool).await?;
+    let closed = PgPool::connect_lazy("postgres://localhost/unused")?;
+    closed.close().await;
+    let reads = privchat_logic::channel::entities::Reads {
+        pool: &closed,
+        remote: Some(privchat_internal::directory_link::moderation::Remote {
+            view: remote.view, trace: Uuid::new_v4(),
+        }),
+    };
+    assert_eq!(reads.badge(sender, None).await?, 7);
+    assert_eq!(reads.badge(sender, Some(id)).await?, 7);
+    assert_eq!(reads.badge(sender, Some(id + 1)).await?, 0);
+    assert_eq!(reads.badge(sender + 1, None).await?, 0);
+    assert!(reads.badge(sender, Some(0)).await.is_err());
+    sqlx::query("DELETE FROM privchat_user_channels WHERE user_id=$1 AND channel_id=$2")
+        .bind(sender).bind(id).execute(pool).await?;
     let legacy = || remote.legacy_receipt(sender, &name, u64::MAX);
     let submit = || remote.submit_receipt(sender, &name, u64::MAX);
     assert!(legacy().await?.is_none() && submit().await?.is_none());

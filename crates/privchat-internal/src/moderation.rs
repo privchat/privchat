@@ -84,14 +84,16 @@ pub struct ReadWork {
 pub enum ReadTask {
     Preview { requested: i64, accepted: i64 },
     Notify { previous: i64, pts: i64, after: i64 },
+    Badge,
 }
 impl ReadWork {
     pub fn check(self) -> Result<()> {
         ensure!(
-            self.reader > 0 && self.channel > 0,
+            self.reader > 0 && (self.channel > 0 || (self.channel == 0 && self.task == ReadTask::Badge)),
             "invalid cursor subject"
         );
         match self.task {
+            ReadTask::Badge => {}
             ReadTask::Preview {
                 requested,
                 accepted,

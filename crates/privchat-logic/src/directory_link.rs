@@ -649,6 +649,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("delivery reads disabled"))?;
                 crate::delivery::serve(pool, request).await?
             }
+            Query::Read(request) if request.task == privchat_internal::moderation::ReadTask::Badge => {
+                let pool = self.planner.as_ref().or(self.channels.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("badge reads disabled"))?;
+                crate::read_cursor::work::serve(pool, request).await?
+            }
             Query::Read(request) => {
                 let pool = self
                     .planner

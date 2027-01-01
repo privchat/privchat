@@ -193,10 +193,12 @@ impl<'a> Query<'a> {
                 b.put_u8(match q.task {
                     ReadTask::Preview { .. } => 15,
                     ReadTask::Notify { .. } => 16,
+                    ReadTask::Badge => 108,
                 });
                 b.put_i64(q.reader);
                 b.put_i64(q.channel);
                 match q.task {
+                    ReadTask::Badge => {}
                     ReadTask::Preview {
                         requested,
                         accepted,
@@ -904,8 +906,9 @@ impl<'a> Query<'a> {
                         Self::Delivery(q)
                     }
                 }
-                15 | 16 => {
+                15 | 16 | 108 => {
                     let task = match kind {
+                        108 => ReadTask::Badge,
                         15 => ReadTask::Preview {
                             requested: r.number()?,
                             accepted: r.number()?,
@@ -1804,6 +1807,7 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
         assert!(Query::Detail(bad).encode(t).is_err());
     }
     for task in [
+        ReadTask::Badge,
         ReadTask::Preview {
             requested: 2,
             accepted: 1,
