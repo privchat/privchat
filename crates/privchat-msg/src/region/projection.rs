@@ -41,21 +41,11 @@ impl privchat_msg::image::Business for BusinessImage {
     }
 }
 
+#[cfg(test)]
 type RemoteDecoder = privchat_msg::image::RemoteDecoder<storage::Reader, BusinessImage>;
 
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
-}
-
-pub(super) async fn start_remote(
-    projects: Vec<Projector>,
-    remote: privchat_internal::remote_projection::Remote,
-) -> Result<Workers> {
-    let term = i64::try_from(projects.first().context("no projection groups")?.1)?;
-    let (_, workers) = bootstrap::start::<privchat_internal::remote_projection::RemoteStartup, storage::Reader, _>(
-        projects, &(remote, term), Bound::run::<RemoteDecoder>,
-    ).await?;
-    Ok(workers)
 }
 
 // Fence every group in one transaction before allowing any replay.

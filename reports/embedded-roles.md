@@ -4883,3 +4883,25 @@ fixture concurrently checked channel snapshots during full journal reads.
 The two 4,222,182 byte responses took 110.480 and 84.993 ms at the caller.
 These samples do not establish the cause of earlier intermittent timeouts
 or a change in production latency.
+
+### Supervise remote and embedded projection through startup
+
+The standalone Msg library now owns remote writer marking, worker startup,
+route recovery and supervision. Before startup, both modes check the serving
+term and bind each group to the exact progress channel observed by reads.
+Equal cursor values cannot substitute for the correct channel. Supervision
+checks worker exit before polling recovery and again before polling ingress.
+The application still owns the writer session and embedded SQL adapter.
+
+The standalone library passed 100 tests, the binary passed 105 and three
+explicit PostgreSQL recovery tests passed. This includes refusal of swapped
+and shared cursor channels, failed recovery and a worker exiting during
+recovery. The normal standalone dependency graph excludes SQL drivers.
+
+Local two-group crash exercises paired the new dev Msg with frozen f9d873e
+server companions and the corresponding SDK. Both killed the leader after
+quorum apply with projection pending and lost the ACK. Both recovered the
+same ID with a single commit. Embedded read reconciliation took 14.540 s,
+remote 15.471 s. Three voters agreed through [31, 15] and [47, 24]
+respectively. The remote case also replaced Logic, renewed leases and
+verified two File owners. These mixed builds test recovery semantics only.

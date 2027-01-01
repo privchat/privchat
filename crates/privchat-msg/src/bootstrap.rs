@@ -76,6 +76,30 @@ fn validate(projects: &[Projector]) -> Result<()> {
     Ok(())
 }
 
+/// Check the exact channels observed by the serving authority, not just
+/// equal cursor values. A swapped group could otherwise unlock a stale read.
+pub fn validate_serving(
+    projects: &[Projector],
+    term: u64,
+    persisted: &[watch::Receiver<u64>],
+) -> Result<()> {
+    validate(projects)?;
+    ensure!(
+        projects[0].1 == term && projects.len() == persisted.len(),
+        "projection serving term or group count mismatch"
+    );
+    for (group, (project, cursor)) in projects.iter().zip(persisted).enumerate() {
+        ensure!(
+            project.3.subscribe().same_channel(cursor)
+                && !persisted[..group]
+                    .iter()
+                    .any(|other| other.same_channel(cursor)),
+            "projection cursor mismatch for group {group}"
+        );
+    }
+    Ok(())
+}
+
 pub fn recover<J: Journal>(config: Config, pos: u64, floor: u64) -> Result<archive::Recovery> {
     let anchor = J::open(&config.path())?.anchor()?;
     archive::recover(&config, pos, floor, &anchor)
@@ -185,6 +209,34 @@ pub async fn prepare<B: ProjectionBootstrap, J: Journal>(
 pub struct Workers(JoinSet<usize>);
 
 impl Workers {
+    // Poll worker health again between publishing routes and opening ingress.
+    // A projector may have stopped while the last recovery future was polled.
+    pub async fn supervise(
+        mut self,
+        recovery: impl std::future::Future<Output = Result<()>>,
+        ingress: impl std::future::Future<Output = Result<()>>,
+        retire: fn() -> !,
+    ) -> Result<()> {
+        eprintln!("coordinator startup projectors_started");
+        tokio::select! {
+            biased;
+            failure = self.stopped() => {
+                eprintln!("regional projection unavailable: {failure}");
+                retire()
+            }
+            ready = recovery => ready?,
+        }
+        eprintln!("coordinator startup routes_ready");
+        tokio::select! {
+            biased;
+            failure = self.stopped() => {
+                eprintln!("regional projection unavailable: {failure}");
+                retire()
+            }
+            result = ingress => result,
+        }
+    }
+
     // The Raft loop keeps every applied-index sender alive for the
     // coordinator's lifetime. Even a clean worker return is unexpected.
     pub async fn stopped(&mut self) -> anyhow::Error {
@@ -224,6 +276,42 @@ where
 mod tests {
     use super::*;
     use std::future::Future;
+
+    #[tokio::test]
+    async fn failed_recovery_never_polls_ingress() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(std::future::pending::<usize>());
+        let result = Workers(tasks)
+            .supervise(
+                async { anyhow::bail!("recovery refused") },
+                async { panic!("opened before recovery") },
+                || panic!("unexpected retirement"),
+            )
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "recovery refused");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "retired before ingress")]
+    async fn projector_exit_during_recovery_retires_before_ingress() {
+        let mut tasks = JoinSet::new();
+        let (release, stopped) = tokio::sync::oneshot::channel();
+        tasks.spawn(async move {
+            stopped.await.unwrap();
+            0usize
+        });
+        Workers(tasks)
+            .supervise(
+                async {
+                    release.send(()).unwrap();
+                    std::future::pending().await
+                },
+                async { panic!("opened after projector stopped") },
+                || panic!("retired before ingress"),
+            )
+            .await
+            .unwrap();
+    }
 
     #[derive(Clone, Copy)]
     enum Fault {
@@ -278,6 +366,20 @@ mod tests {
             config.group=group;
             (config,7,watch::channel(0).1,watch::channel(0).0,0,Arc::default())
         }).collect()
+    }
+
+    #[test]
+    fn equal_positions_do_not_authorize_swapped_or_shared_cursors() {
+        let mut projects = pair();
+        let mut cursors: Vec<_> = projects.iter().map(|p| p.3.subscribe()).collect();
+        validate_serving(&projects, 7, &cursors).unwrap();
+        assert!(validate_serving(&projects, 8, &cursors).is_err());
+        assert!(validate_serving(&projects, 7, &cursors[..1]).is_err());
+        cursors.swap(0, 1);
+        assert!(validate_serving(&projects, 7, &cursors).is_err());
+        projects[1].3 = projects[0].3.clone();
+        cursors[0] = cursors[1].clone();
+        assert!(validate_serving(&projects, 7, &cursors).is_err());
     }
 
     #[tokio::test]

@@ -345,9 +345,13 @@ impl ChatServer {
     }
 
     #[cfg(feature="projection-link")]
+    pub fn projection_writer(&self) -> anyhow::Result<&impl privchat_internal::remote_projection::WriterSession> {
+        self._single_instance_guard.as_ref().ok_or_else(|| anyhow::anyhow!("missing Msg writer session"))
+    }
+
+    #[cfg(feature = "projection-link")]
     pub async fn mark_projection_writer(&self, remote:&crate::regional::RemoteProjection, term:u64)->anyhow::Result<()> {
-        let guard=self._single_instance_guard.as_ref().ok_or_else(||anyhow::anyhow!("missing Msg writer session"))?;
-        remote.mark_writer(guard,term).await
+        remote.mark_writer(self.projection_writer()?, term).await
     }
 
     #[cfg(feature = "projection-link")]

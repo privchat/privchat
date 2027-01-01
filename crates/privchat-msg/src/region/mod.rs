@@ -288,46 +288,31 @@ pub async fn run(
             service = Some(tokio::spawn(async move {
                 let app = ChatServer::new_coordinator(cfg).await?.with_msg_directory(registration);
                 eprintln!("coordinator startup runtime_ready");
-                let (pool, mut workers) = if let Some(remote) = &projection_peer {
-                    app.mark_projection_writer(remote, term).await?;
-                    eprintln!("coordinator startup writer_marked");
-                    (None, projection::start_remote(projects, remote.clone()).await?)
-                } else {
-                    let (pool, workers) = projection::start(projects, app.projection_source()).await?;
-                    (Some(pool), workers)
-                };
-                eprintln!("coordinator startup projectors_started");
-                let serve = async move {
-                    let reads = directory.reads();
-                    let reached = regional::submit_read_index_reached;
-                    if let Some(remote) = projection_peer {
-                        privchat_msg::bootstrap::prepare_routes(
-                            reads, &directory.routes, reached,
-                            |positions| remote.recover(term, positions),
-                        ).await?;
-                    } else {
-                        let pool = pool.context("missing embedded projection store")?;
-                        privchat_msg::bootstrap::prepare_routes(
-                            reads, &directory.routes, reached, |_| async move {
-                                projection::repair_sequences(&pool, term).await?;
-                                Ok(pool)
-                            },
-                        ).await?;
-                    }
-                    eprintln!("coordinator startup routes_ready");
+                let ingress = async {
                     tokio::select! {
                         result=app.run_msg_with_routes(bind,keys,endpoints,term,ingress_keys)=>result?,
                         result=directory.monitor(plan)=>result?,
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                tokio::select! {
-                    biased;
-                    failure=workers.stopped()=>{
-                        eprintln!("regional projection unavailable: {failure}");
-                        retire()
-                    }
-                    result=serve=>result,
+                let serving = privchat_msg::serving::Coordinator {
+                    reads: directory.reads(),
+                    routes: &directory.routes,
+                    reached: directory.hooks.reached,
+                    term,
+                    retire,
+                };
+                if let Some(remote) = projection_peer {
+                    serving.remote::<storage::Reader, disk::BusinessImage>(
+                        projects, remote, app.projection_writer()?, ingress,
+                    ).await
+                } else {
+                    privchat_msg::bootstrap::validate_serving(&projects, term, &directory.persisted)?;
+                    let (pool, workers) = projection::start(projects, app.projection_source()).await?;
+                    serving.serve(workers, |_| async move {
+                        projection::repair_sequences(&pool, term).await?;
+                        Ok(pool)
+                    }, ingress).await
                 }
             }));
         }
