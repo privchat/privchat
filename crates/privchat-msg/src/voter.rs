@@ -288,7 +288,7 @@ pub async fn run<
             },
             _=tokio::time::sleep_until(batches.deadline()), if !batches.is_empty()=>{},
             Some((group,call))=commands.recv()=>{
-                runtime::admit_ready(&mut batches, Some((group,call)), &mut commands, tokio::time::Instant::now(), &mut nodes, &client.persisted)?;
+                runtime::admit_ready(&mut batches, Some((group,call)), &mut commands, tokio::time::Instant::now(), &mut nodes);
             },
             _=tokio::signal::ctrl_c()=>return Ok(()),
             else=>bail!("voter stopped"),

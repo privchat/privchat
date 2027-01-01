@@ -5018,3 +5018,30 @@ now schedules one check of due work per session and inbound epoch. The
 and equal voter prefixes [54, 17]. The two patched reader checks took 5.495
 and 5.809 s. Concurrent capacity tests shared the host. These samples
 cannot establish a tail percentile or a server throughput change.
+
+### ReadIndex admission under concurrent writes
+
+Msg collects read waiters directly per group and reuses their vector when
+issuing ReadIndex. The read-only path has no projection cursor argument
+and skips write admission, path construction and index pressure sampling.
+Writes still sample pressure on admission and the periodic voter tick
+still updates the gauges. A cohort checks outstanding local and forwarded
+writes once, after collecting waiters and before requesting quorum.
+The result is never cached across rounds. Cancellation of a pending write
+still fences the next read round.
+
+The library test submitted 32 readers, cancelled one and counted 32 checks
+for 32 live pending writes. The previous loop walked all 32 writers for
+each of the 32 calls, including the cancelled reader. This counts status
+checks only. A three-voter test shared a single quorum round between two
+live readers while a write awaited its batching deadline. Both receivers
+remained empty before replication and returned the pre-write index after
+quorum. The queued write subsequently committed and survived WAL reopen.
+
+The Msg library passed 110 tests and the executable passed 108. Three
+PostgreSQL recovery tests passed separately. With dev Msg and f9d873e
+companions, the four-group remote Logic run verified 400 durable messages,
+300 first receipts and equal prefixes [152, 238, 224, 226]. The two-group
+routed run verified a single commit after ACK loss, leader termination and
+PostgreSQL promotion. All voters matched at [54, 17]. These local checks
+do not measure a release throughput improvement.

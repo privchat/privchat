@@ -111,14 +111,26 @@ fn library_voters_commit_only_after_replication_and_reopen_native_wal() -> Resul
     let write = Call::Write(b"sample".to_vec(), vec![], reply, budget.reserve(0, 6)?);
     assert!(queue.try_send((0, write)).is_ok());
     let now = tokio::time::Instant::now();
-    admit_ready(
-        &mut batches,
-        None,
-        &mut commands,
-        now,
-        &mut nodes[..1],
-        &persisted,
-    )?;
+    let (readers, mut answers): (Vec<_>, Vec<_>) =
+        (0..3).map(|_| tokio::sync::oneshot::channel()).unzip();
+    answers.pop();
+    for reader in readers {
+        assert!(queue.try_send((0, Call::Read(reader))).is_ok());
+    }
+    admit_ready(&mut batches, None, &mut commands, now, &mut nodes[..1]);
+    assert_eq!(nodes[0].reads.len(), 1);
+    assert_eq!(nodes[0].reads.values().next().unwrap().len(), 2);
+    for answer in &mut answers {
+        assert!(matches!(
+            answer.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    pump(&mut nodes)?;
+    for answer in &mut answers {
+        assert_eq!(answer.try_recv()?.index, before);
+    }
+    assert!(nodes[0].reads.is_empty());
     assert!(!dispatch_due(
         &mut batches,
         &mut commands,

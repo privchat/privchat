@@ -310,6 +310,52 @@ fn retained_index_budget_shares_node_reserve_and_resumes_after_compaction() {
     assert!(!guard.band.warning);
 }
 
+/// All readers have arrived before this one quorum request. Check for
+/// ambiguous writes once at that boundary, never across different rounds.
+pub fn admit_readers<'a>(
+    mut readers: Vec<Answer>,
+    rounds: usize,
+    forward: &Forward,
+    mut pending: impl Iterator<Item = &'a WriteAnswer>,
+) -> Vec<Answer> {
+    if readers.is_empty() || rounds >= 2048 {
+        return Vec::new();
+    }
+    readers.retain(|tx| !tx.is_closed());
+    if readers.is_empty() || forward.unresolved() || pending.any(WriteAnswer::is_closed) {
+        return Vec::new();
+    }
+    readers
+}
+
+#[test]
+fn quorum_round_checks_writers_once_and_rechecks_after_cancellation() {
+    use tokio::sync::oneshot;
+    let (writers, mut receipts): (Vec<WriteAnswer>, Vec<_>) =
+        (0..32).map(|_| oneshot::channel()).unzip();
+    let (readers, mut waiting): (Vec<Answer>, Vec<_>) = (0..32).map(|_| oneshot::channel()).unzip();
+    waiting.pop();
+    let allocation = readers.as_ptr();
+    let forward = Forward::default();
+    let mut checks = 0;
+    let live = admit_readers(
+        readers,
+        2047,
+        &forward,
+        writers.iter().inspect(|_| checks += 1),
+    );
+    assert_eq!(live.len(), 31);
+    assert_eq!(live.as_ptr(), allocation);
+    assert_eq!(checks, 32);
+    receipts.pop();
+    assert!(admit_readers(live, 0, &forward, writers.iter()).is_empty());
+    assert!(waiting
+        .iter_mut()
+        .all(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed))));
+    let (tx, _rx) = oneshot::channel();
+    assert!(admit_readers(vec![tx], 2048, &forward, std::iter::empty()).is_empty());
+}
+
 pub struct AdmissionRound<'a> {
     pub limits: &'a Limits,
     pub routed: bool,
@@ -371,17 +417,7 @@ impl AdmissionRound<'_> {
         let mut size = 0;
         for c in calls {
             match c {
-                Call::Read(tx) => {
-                    if self.forward.unresolved()
-                        || self.writes.values().any(|p| p.is_closed())
-                        || replies.iter().any(|p| p.is_closed())
-                        || tx.is_closed()
-                        || self.read_rounds >= 2048
-                    {
-                        continue;
-                    }
-                    readers.push(tx);
-                }
+                Call::Read(tx) => readers.push(tx),
                 Call::Series(rows) => {
                     // No row may be dropped independently: all later PTS
                     // depend on the entire prefix. Test a copy of headroom
@@ -442,6 +478,12 @@ impl AdmissionRound<'_> {
                 }
             }
         }
+        let readers = admit_readers(
+            readers,
+            self.read_rounds,
+            self.forward,
+            self.writes.values().chain(&replies),
+        );
         Ok(Prepared {
             readers,
             entries,

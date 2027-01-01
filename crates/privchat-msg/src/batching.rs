@@ -157,7 +157,7 @@ impl Batches {
         commands: &mut mpsc::Receiver<(usize, Call)>,
         now: tokio::time::Instant,
         mut recent_flush: impl FnMut(usize, &Call) -> u64,
-    ) -> BTreeMap<usize, Vec<Call>> {
+    ) -> BTreeMap<usize, Vec<Answer>> {
         let mut readers = BTreeMap::new();
         let available = 32 - self.writes.len();
         for (g, call) in first
@@ -166,7 +166,7 @@ impl Batches {
             .take(available)
         {
             match call {
-                Call::Read(_) => readers.entry(g).or_insert_with(Vec::new).push(call),
+                Call::Read(tx) => readers.entry(g).or_insert_with(Vec::new).push(tx),
                 _ => {
                     let us = recent_flush(g, &call);
                     self.push(g, call, now, us);

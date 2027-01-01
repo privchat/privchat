@@ -810,6 +810,20 @@ impl<C: Inspect + 'static> Node<C> {
             .sample(&self.config.pressure, self.config.groups, retained)
     }
 
+    fn can_serve_calls(&self) -> bool {
+        self.raw.raft.leader_id != 0
+            && (self.config.group != 0 || self.raw.raft.state == StateRole::Leader)
+    }
+
+    fn start_read_round(&mut self, readers: Vec<Answer>) {
+        // All waiters arrived before this quorum round began.
+        if !readers.is_empty() {
+            let key = self.ticket().pack(&[]);
+            self.reads.insert(key.clone(), readers);
+            self.raw.read_index(key);
+        }
+    }
+
     // One local MsgPropose produces distinct ordered entries, with one
     // AppendEntries round and one durable journal flush per voter.
     pub fn calls(
@@ -818,9 +832,7 @@ impl<C: Inspect + 'static> Node<C> {
         path: &std::path::Path,
         persisted: u64,
     ) -> Result<()> {
-        if self.raw.raft.leader_id == 0
-            || (self.config.group == 0 && self.raw.raft.state != StateRole::Leader)
-        {
+        if !self.can_serve_calls() {
             return Ok(());
         }
         let index_room = self.index_room();
@@ -849,12 +861,7 @@ impl<C: Inspect + 'static> Node<C> {
             .journal
             .channel_batch_entries
             .saturating_add(series_entries);
-        // All waiters arrived before this quorum round began.
-        if !readers.is_empty() {
-            let key = self.ticket().pack(&[]);
-            self.reads.insert(key.clone(), readers);
-            self.raw.read_index(key);
-        }
+        self.start_read_round(readers);
         if entries.is_empty() {
             return Ok(());
         }
@@ -944,8 +951,7 @@ pub fn admit_ready<C: Inspect + 'static>(
     commands: &mut mpsc::Receiver<(usize, Call)>,
     now: tokio::time::Instant,
     nodes: &mut [Node<C>],
-    persisted: &[watch::Receiver<u64>],
-) -> Result<()> {
+) {
     let readers = batches.collect_ready(first, commands, now, |g, call| {
         let journal = &mut nodes[g].journal;
         if !matches!(call, Call::Delivery(..)) {
@@ -958,10 +964,17 @@ pub fn admit_ready<C: Inspect + 'static>(
         journal.recent_flush_us
     });
     for (g, batch) in readers {
-        let path = nodes[g].config.path();
-        nodes[g].calls(batch, &path, *persisted[g].borrow())?;
+        let node = &mut nodes[g];
+        if node.can_serve_calls() {
+            let live = pressure::admit_readers(
+                batch,
+                node.reads.len(),
+                &node.forward,
+                node.writes.values(),
+            );
+            node.start_read_round(live);
+        }
     }
-    Ok(())
 }
 
 /// Flush eligible groups before returning to the network select loop.
@@ -981,7 +994,7 @@ pub fn dispatch_due<C: Inspect + 'static>(
     // Take one nonblocking pass over commands already present, bounded
     // by the remaining slots. Read traffic cannot extend the deadline.
     if !batches.is_full() && !commands.is_empty() {
-        admit_ready(batches, None, commands, now, nodes, persisted)?;
+        admit_ready(batches, None, commands, now, nodes);
     }
     if let Some(group) = batches.paired_dispatch() {
         let count = &mut nodes[group].journal.paired_dispatches;
