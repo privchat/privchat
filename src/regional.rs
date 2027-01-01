@@ -7,7 +7,7 @@ pub mod create_group;
 pub(crate) mod device;
 pub(crate) mod delivery;
 pub mod direct;
-pub mod ingress;
+pub use privchat_internal::ingress;
 pub mod order_wait;
 pub use privchat_internal::ingress_peer;
 pub(crate) mod login;
@@ -55,14 +55,6 @@ pub fn install(a: Arc<dyn Authority>) -> Result<()> {
         .set(a)
         .map_err(|_| anyhow::anyhow!("authority already installed"))
 }
-pub(crate) fn ingress_route(channel: u64) -> Option<ingress::Route> {
-    ACTIVE.get()?.ingress_route(channel)
-}
-
-pub(crate) async fn wait_ingress_route(channel: u64) -> Option<ingress::Route> {
-    ACTIVE.get()?.wait_ingress_route(channel).await
-}
-
 pub fn enabled() -> bool {
     ACTIVE.get().is_some()
 }

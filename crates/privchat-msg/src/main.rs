@@ -48,6 +48,7 @@ async fn main() -> Result<()> {
                     }
                     Mode::Standalone(single) => ChatServer::new(cfg)
                         .await?
+                        .with_msg_listener(privchat_msg::gate::Listener::default())
                         .with_standalone_login(single.history, single.login_writer)
                         .await?
                         .with_standalone_message_writer(single.message_writer)?

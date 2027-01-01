@@ -1,5 +1,3 @@
-pub use privchat_internal::ingress::*;
-
 // Node-wide, never labelled by session, channel or partition. A dropped
 // waiter (including task cancellation) must release capacity and account
 // for the unfinished lookup.

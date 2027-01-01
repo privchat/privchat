@@ -13,6 +13,8 @@ pub mod remote_projection;
 pub mod ingress;
 #[cfg(feature = "msg-ingress")]
 pub mod ingress_peer;
+#[cfg(all(feature = "link", feature = "msg-ingress", feature = "directory-link"))]
+pub mod gate_sessions;
 
 use anyhow::{ensure, Result};
 use bytes::{BufMut, Bytes, BytesMut};

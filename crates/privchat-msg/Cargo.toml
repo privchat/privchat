@@ -13,9 +13,13 @@ path = "src/main.rs"
 required-features = ["embedded-server"]
 
 [dependencies]
+dashmap = "5.5"
+tokio-util = { version = "0.7", features = ["rt"] }
+rand = "0.8"
+tracing = "0.1"
 privchat-protocol = { git = "https://github.com/privchat/privchat-protocol.git", rev = "c5cbe557090deeb8b9f41d53ff0414ce949bb8ef" }
 privchat = { path = "../..", optional = true }
-privchat-internal = { path = "../privchat-internal", features = ["msg-ingress", "directory-link", "group-records", "identity-records"] }
+privchat-internal = { path = "../privchat-internal", features = ["link", "msg-ingress", "directory-link", "group-records", "identity-records"] }
 anyhow = "1"
 tokio = {version="1",features=["full"]}
 serde_json="1"

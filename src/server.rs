@@ -20,9 +20,8 @@ use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
 mod link;
-mod topology;
+use privchat_internal::gate_sessions;
 pub use link::GateDelivery;
-use msgtrans::{TcpServerConfig, TransportServerBuilder};
 
 use privchat_protocol::protocol::MessageType;
 use serde_json::Value;
@@ -260,6 +259,7 @@ mod tests {
 
 /// 聊天服务器
 pub struct ChatServer {
+    msg_listener: Option<Arc<dyn gate_sessions::Listener<PrivchatSessionHandler>>>,
     msg_directory: Option<privchat_internal::directory_agent::View>,
     config: ServerConfig,
     /// Dedicated PostgreSQL session lock required by the single-instance
@@ -1851,6 +1851,7 @@ impl ChatServer {
         info!("📋 已注册 6 个消息处理器");
 
         Ok(Self {
+            msg_listener: None,
             msg_directory: None,
             config,
             _single_instance_guard: single_instance_guard,
@@ -1901,6 +1902,14 @@ impl ChatServer {
         self.run_role(None, Vec::new(), 0, Default::default()).await
     }
 
+    pub fn with_msg_listener(
+        mut self,
+        listener: impl gate_sessions::Listener<PrivchatSessionHandler> + 'static,
+    ) -> Self {
+        self.msg_listener = Some(Arc::new(listener));
+        self
+    }
+
     pub async fn run_msg(
         &self,
         bind: String,
@@ -1939,6 +1948,9 @@ impl ChatServer {
         topology_term: u64,
         ingress_keys: crate::regional::ingress_peer::PeerKeys,
     ) -> Result<(), ServerError> {
+        if self.msg_listener.is_none() {
+            return Err(ServerError::Internal("missing Msg listener".into()));
+        }
         if keys.is_empty()
             || keys
                 .iter()
@@ -1997,50 +2009,24 @@ impl ChatServer {
         }
         let (transport, routes) = if let Some((bind, keys)) = remote {
             let (cert, key) = self.load_server_tls_material()?;
-            let cfg = TcpServerConfig::new(&bind)
-                .map_err(|e| ServerError::Internal(e.to_string()))?
-                .cert_pem(cert)
-                .key_pem(key);
-            let routes = Arc::new(link::Routes::default());
-            let keys_count = keys.len().saturating_mul(4) + 16;
-            let endpoints = match std::env::var("PRIVCHAT_MSG_ADVERTISE") {
-                Ok(value) => value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-                Err(std::env::VarError::NotPresent) => advertised,
-                Err(_) => return Err(ServerError::Internal("invalid Msg advertisement".into())),
-            };
-            if endpoints.len() > 32 {
-                return Err(ServerError::Internal("too many Msg endpoints".into()));
-            }
-            let ingress = Arc::new(link::Ingress {
-                directory: self.msg_directory.clone(),
-                ingress_keys,
-                backend,
-                topology: topology::start(endpoints)
-                    .await
-                    .map_err(|e| ServerError::Internal(format!("Msg topology: {e}")))?,
-                topology_term,
-                routes: routes.clone(),
+            let listener = self
+                .msg_listener
+                .as_ref()
+                .ok_or_else(|| ServerError::Internal("missing Msg listener".into()))?;
+            let settings = gate_sessions::Settings {
+                bind,
+                certificate: cert,
+                key,
                 keys,
-                server: Default::default(),
-                pending: Default::default(),
-            });
-            let server = Arc::new(
-                TransportServerBuilder::new()
-                    .limits(msgtrans::ServerLimits::new().max_metadata_size(1024 + crate::regional::ingress::SIZE))
-                    .max_connections(keys_count)
-                    .protocol(cfg)
-                    .build(ingress.clone())
-                    .await
-                    .map_err(|e| ServerError::Internal(e.to_string()))?,
-            );
-            ingress.server.set(Arc::downgrade(&server)).unwrap();
-            ingress.watch();
-            info!("Msg internal TLS listener {bind}");
+                advertised,
+                term: topology_term,
+                ingress_keys,
+                directory: self.msg_directory.clone(),
+            };
+            let (server, routes) = listener
+                .build(backend, settings)
+                .await
+                .map_err(|e| ServerError::Internal(e.to_string()))?;
             (server, Some(routes))
         } else {
             (self.create_transport_server(backend).await?, None)

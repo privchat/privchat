@@ -5307,3 +5307,32 @@ Logic planner log showed four ready reads and no allocating plan during
 the retries. Final voter prefixes matched at [54, 17] remotely and [31, 15]
 with embedded projection. Both runs used four dev service binaries and
 release test helpers, without a monolith executable.
+
+### Msg owns the Gate link lifecycle
+
+The Msg library now builds the internal TLS listener and manages registration,
+leases, virtual session routes, route refresh and disconnect cleanup. With
+default features disabled its normal and build dependency graph passed
+the kernel check. The reverse routing test kept a snapshot across unlink,
+observed cancellation and rejected a late receipt after session reuse.
+The binary still uses the root ChatServer for application dispatch.
+
+Local dev tests passed for the standalone Msg library (123), split CLI (1),
+Msg binary (113) and root library (623). The 32 ignored cases include the
+release wire benchmark and dedicated storage, recovery and service fixtures.
+The build, dependency, directory and capacity script suites passed 99 tests.
+
+With only the four service binaries installed and release SDK helpers,
+both two-group crash runs recovered the original message ID after a lost
+ACK and SIGKILL, with one commit. Direct ingress reconciled the read in
+12.099 s and all three voters agreed at [31, 15]. Pooled routed ingress
+with Logic replacement and PostgreSQL promotion reconciled in 16.008 s
+and agreed at [54, 17]. Four concurrent Direct reopens retained the receipt
+and PTS. These local fault timings include SDK checks and do not measure
+steady-state throughput or certify a 24-hour run.
+
+The two-Gate single-Msg directory run verified both File publications,
+signed byte ranges, original upload session recovery after SIGKILL and
+13 committed heads/counts. It also admitted an authorized send during
+a stalled stats request. The monolith then passed the same TCP client
+phases (1–5, 8 and 11–14).

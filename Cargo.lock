@@ -2647,6 +2647,7 @@ dependencies = [
  "sha2",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-util",
  "tracing-appender",
  "url",
  "uuid",
@@ -2689,6 +2690,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "dashmap 5.5.3",
  "fs2",
  "futures",
  "libc",
@@ -2698,6 +2700,7 @@ dependencies = [
  "privchat-protocol",
  "prost",
  "raft",
+ "rand 0.8.8",
  "rcgen",
  "serde",
  "serde_json",
@@ -2706,7 +2709,9 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
+ "tracing",
  "url",
 ]
 

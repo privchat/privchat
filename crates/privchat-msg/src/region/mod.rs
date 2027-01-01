@@ -178,10 +178,13 @@ pub async fn run(
     };
     voter::run(c, &bind, options, |leadership| {
         regional::install(leadership.client.clone())?;
+        let listener = privchat_msg::gate::Listener::regional(leadership.client.clone());
         let (cfg, bind, keys) = (cfg.clone(), bind.clone(), keys.clone());
         let registration = registration.clone();
         Ok(async move {
-            let app = ChatServer::new_coordinator(cfg).await?.with_msg_directory(registration);
+            let app = ChatServer::new_coordinator(cfg).await?
+                .with_msg_listener(listener)
+                .with_msg_directory(registration);
             eprintln!("coordinator startup runtime_ready");
             let ingress = &app;
             let service = leadership.bind(|endpoints, term, ingress_keys| async move {
@@ -201,7 +204,7 @@ fn publish_application_metrics(body: &mut String, labels: &str) {
     regional::order_wait::publish(|stage, key, value| {
         writeln!(body, "privchat_raft_order_wait_{stage}_{key}{{{labels}}} {value}").unwrap();
     });
-    for (key, value) in regional::ingress::route_wait_metrics() {
+    for (key, value) in privchat_msg::gate::route_wait_metrics() {
         writeln!(body, "privchat_raft_route_wait_{key}{{{labels}}} {value}").unwrap();
     }
 }
