@@ -459,3 +459,15 @@ authorize a local fallback. Keep embedded writes on the same PostgreSQL
 logic. Raft uses its existing ordered policy change and never this RPC.
 Grant channel_writer UPDATE on the policy, description, settings, capacity
 and updated_at columns and USAGE on privchat_group_sync_version_seq.
+
+### 单 Region 四服务目录检查
+
+启用上述跟随入口后，在能访问 PostgreSQL 主库且持有 Logic 目录配置的管理机上运行以下命令。需要 Python 3.9+、psql 和对主库 `public.privchat_service_slots` 的 SELECT 权限。通过 libpq 服务文件和密码文件配置连接。
+
+```sh
+PGSERVICE=privchat-test-primary python3 scripts/check_split_directory.py /etc/privchat/logic.json
+```
+
+该检查针对多 Gate、3 或 5 个 routed Msg、多独立 File 和一个签发身份的联调配置。Logic JSON 的 `peers` 应包含所有预期在线身份，其中 `logic` 角色指签发客户端，目录监听进程本身不占租约。含额外离线测试签发身份的故障注入配置不适用。
+
+脚本在一次只读事务内按数据库时间检查租约、地址、能力和就绪位。预期恰好一个 Msg 就绪值为 1，其余为 16。退出码 0 表示目录快照符合预期，1 表示节点缺失、状态不符或存在意外活动身份，2 表示无法检查（含连接到恢复中的备库）。切主期间可在租约刷新后复查。检查通过后仍需用 SDK 验证两个 Gate 的登录、收发与补拉，并实际上传和下载文件。目录快照无法证明 Logic 当前可达、Raft 多数派健康或文件内容完整。
