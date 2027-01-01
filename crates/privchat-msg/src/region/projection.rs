@@ -92,8 +92,12 @@ mod tests {
         for bytes in [
             super::super::difference::tests::entry(1, 1).data,
             serde_json::to_vec(&Image::SendDenied { channel: 7, sender: 1, membership_version: 5 })?,
+            serde_json::to_vec(&Image::ReadCursor(privchat_internal::timeline::ReadCursor {
+                channel: 7, reader: 1, previous: 1, pts: 2, head: 3, unread: 1, version: 2, ts: 4,
+            }))?,
         ] {
             let local = BusinessImage::decode(bytes.clone())?;
+            assert_eq!(routes::classify(&bytes)?.partition, local.partition()?);
             let remote = RemoteDecoder::decode(bytes.clone())?;
             let RouteWrite::Check { partition, epoch } = RemoteDecoder::route(&config, &ctx, &remote)? else {
                 anyhow::bail!("missing partition check")

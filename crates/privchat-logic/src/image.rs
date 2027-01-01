@@ -172,9 +172,8 @@ impl Image {
             membership_version,
         } = self
         {
-            ensure!(
-                *channel > 0 && *sender > 0 && *membership_version >= 0,
-                "invalid send refusal"
+            return privchat_internal::timeline::validate_send_denied(
+                *channel, *sender, *membership_version,
             );
         }
         if let Self::Membership(change) = self {

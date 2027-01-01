@@ -50,6 +50,13 @@ impl Client {
 }
 
 pub(super) fn classify(bytes: &[u8]) -> Result<client::Placement> {
+    if let Some(metadata) = privchat_msg::image::barrier(bytes)? {
+        return Ok(client::Placement {
+            partition: metadata.partition.unwrap_or(0),
+            delivery: false,
+            scope: None,
+        });
+    }
     let image = serde_json::from_slice(bytes)?;
     Ok(client::Placement {
         partition: partition(&image)?,

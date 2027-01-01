@@ -81,6 +81,15 @@ pub struct ReadCursor {
     pub ts: i64,
 }
 
+/// The refusal is ordered with its channel but consumes no PTS.
+pub fn validate_send_denied(channel: i64, sender: i64, membership_version: i64) -> Result<()> {
+    ensure!(
+        channel > 0 && sender > 0 && membership_version >= 0,
+        "invalid send refusal"
+    );
+    Ok(())
+}
+
 impl ReadCursor {
     pub fn validate(&self) -> Result<()> {
         ensure!(

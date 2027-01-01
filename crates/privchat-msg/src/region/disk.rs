@@ -10,7 +10,7 @@ pub(super) type Disk = storage::Disk<BusinessImage>;
 
 impl storage::Inspect for BusinessImage {
     fn inspect(bytes: &[u8]) -> Result<storage::Effects> {
-        if let Some((effects, _)) = privchat_msg::image::timeline(bytes)? {
+        if let Some((effects, _)) = privchat_msg::image::common(bytes)? {
             return Ok(storage::Effects {
                 position: effects.position,
                 requires_projection: effects.requires_projection,
@@ -268,6 +268,28 @@ mod tests {
         assert_eq!(usage(&disk), (1, first));
         drop(b);
         assert_eq!(usage(&disk), (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_checks_both_paged_prefix_and_new_suffix_before_publishing() -> Result<()> {
+        let file = Fixture::new();
+        let mut disk = file.open();
+        let entries: Vec<_> = (1..=68).map(|i| entry(i, 1)).collect();
+        disk.persist(&entries[..65], None)?;
+        let hs = HardState { term: 1, vote: 1, commit: 68 };
+        for offset in [0, 31, 32, 64, 65, 67] {
+            let mut wrong = entries.clone();
+            wrong[offset].data.push(b' ');
+            let error = disk.flush(&entries[65..], Some(hs.clone()), &wrong).unwrap_err();
+            assert!(error.to_string().contains("applied entry mismatch"));
+            assert_eq!((disk.applied, disk.last_index()?), (0, 65));
+        }
+        disk.flush(&entries[65..], Some(hs), &entries)?;
+        drop(disk);
+        let recovered = file.open();
+        assert_eq!(recovered.applied, 68);
+        assert_eq!(recovered.entries(1, 69, None, GetEntriesContext::empty(false))?, entries);
         Ok(())
     }
 

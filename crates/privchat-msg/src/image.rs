@@ -54,6 +54,68 @@ pub fn timeline(bytes: &[u8]) -> Result<Option<(Effects, u64)>> {
     }))
 }
 
+// These commands advance the policy floor without producing timeline
+// positions. Never accept them in the speculative suffix decoder.
+#[derive(serde::Deserialize)]
+enum Barrier {
+    ReadCursor(privchat_internal::timeline::ReadCursor),
+    SendDenied {
+        channel: i64,
+        sender: i64,
+        membership_version: i64,
+    },
+    Rejected,
+}
+
+pub fn barrier(bytes: &[u8]) -> Result<Option<Metadata>> {
+    if !bytes.starts_with(br#"{"ReadCursor":"#)
+        && !bytes.starts_with(br#"{"SendDenied":"#)
+        && bytes != br#""Rejected""#
+    {
+        return Ok(None);
+    }
+    let channel = match serde_json::from_slice(bytes)? {
+        Barrier::ReadCursor(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
+        Barrier::SendDenied {
+            channel,
+            sender,
+            membership_version,
+        } => {
+            privchat_internal::timeline::validate_send_denied(channel, sender, membership_version)?;
+            Some(channel as u64)
+        }
+        Barrier::Rejected => None,
+    };
+    Ok(Some(Metadata {
+        partition: channel.map(channel_partition),
+        boundary: false,
+    }))
+}
+
+pub fn common(bytes: &[u8]) -> Result<Option<(Effects, Metadata)>> {
+    if let Some((effects, channel)) = timeline(bytes)? {
+        return Ok(Some((
+            effects,
+            Metadata {
+                partition: Some(channel_partition(channel)),
+                boundary: false,
+            },
+        )));
+    }
+    Ok(barrier(bytes)?.map(|metadata| {
+        (
+            Effects {
+                position: None,
+                requires_projection: true,
+            },
+            metadata,
+        )
+    }))
+}
+
 pub struct Record {
     bytes: Vec<u8>,
     metadata: Metadata,
@@ -82,11 +144,8 @@ impl<J: Journal + 'static, B: Business> Decode for RemoteDecoder<J, B> {
     }
 
     fn decode(bytes: Vec<u8>) -> Result<Record> {
-        let metadata = if let Some((_, channel)) = timeline(&bytes)? {
-            Metadata {
-                partition: Some(channel_partition(channel)),
-                boundary: false,
-            }
+        let metadata = if let Some((_, metadata)) = common(&bytes)? {
+            metadata
         } else {
             B::classify(&bytes)?
         };
@@ -113,6 +172,29 @@ mod tests {
         }
     }
     type Decoder = RemoteDecoder<Reader, NoBusiness>;
+
+    #[test]
+    fn cursor_and_refusal_require_projection_without_consuming_pts() -> Result<()> {
+        for bytes in [
+            br#"{"ReadCursor":{"channel":7,"reader":3,"previous":1,"pts":2,"head":4,"unread":2,"version":2,"ts":1}}"#.as_slice(),
+            br#"{"SendDenied":{"channel":7,"sender":3,"membership_version":0}}"#,
+            br#""Rejected""#,
+        ] {
+            let (effects, metadata) = common(bytes)?.unwrap();
+            assert!(effects.requires_projection && effects.position.is_none());
+            assert_eq!(metadata.partition, (bytes != br#""Rejected""#).then(|| channel_partition(7)));
+            assert!(serde_json::from_slice::<Timeline>(bytes).is_err());
+            assert_eq!(Decoder::decode(bytes.to_vec())?.into_wire()?, bytes);
+        }
+        for bytes in [
+            br#"{"ReadCursor":{"channel":7,"reader":3,"previous":2,"pts":2,"head":4,"unread":2,"version":2,"ts":1}}"#.as_slice(),
+            br#"{"SendDenied":{"channel":7,"sender":0,"membership_version":0}}"#,
+            br#"{"SendDenied":{"channel":7,"sender":3,"membership_version":-1}}"#,
+        ] {
+            assert!(common(bytes).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn remote_projection_preserves_the_validated_allocation() -> Result<()> {

@@ -4928,3 +4928,26 @@ reconciliation took 18.628 s. Remote projection with PostgreSQL promotion,
 Logic replacement, routed ingress and pooled Gate connections took 16.150 s.
 Final three-voter prefixes matched at [31, 15] and [54, 17]. These exercises
 do not measure release throughput or replace the 24-hour soak.
+
+### Batched WAL reads for replication, apply and restart
+
+The voter now reads adjacent records in pages of at most 32 entries and
+2 MiB. Each record retains its checksum, index and term checks. Replication
+can include unapplied and membership entries. Speculative timeline reads
+still reject both. The range test counted three positional reads for 65
+adjacent small records. This is an I/O count, not an end-to-end speedup.
+Mixed apply tests changed six entries across the old and new suffixes in
+separate attempts. Each failed before publishing progress and the original
+batch survived reopen.
+
+Msg now recognizes canonical read cursors, send refusals and rejected
+commands without the application decoder. These records require projection
+and do not consume PTS. Logic and Msg share refusal validation.
+
+The standalone Msg suite passed 107 tests, the executable passed 108 and
+three explicit PostgreSQL cases passed. With dev Msg and frozen f9d873e
+companions, archive replay and cold restart matched voter prefixes at
+[118, 802]. The routed pooled Gate run with Logic replacement and PostgreSQL
+promotion recovered the original ID with one commit after ACK loss and
+leader SIGKILL. Read reconciliation took 11.291 s and final prefixes matched
+at [54, 17]. Release capacity and 24-hour validation remain separate.

@@ -167,8 +167,23 @@ impl Pinned {
 // slack, so joining reads never shortens the requested page or exceeds its
 // byte limit. A pinned descriptor survives replacement of the active WAL.
 pub(crate) fn visit_page(
+    records: &[(u64, Pinned)],
+    limit: usize,
+    mut visit: impl FnMut(Entry) -> Result<()>,
+) -> Result<(usize, usize)> {
+    visit_frames(records, limit, &mut Vec::new(), true, |entry| {
+        ensure!(entry.get_entry_type() == EntryType::EntryNormal, "invalid timeline entry");
+        visit(entry)
+    })
+}
+
+// Raft also replicates membership entries. Keep speculative timeline
+// restrictions at the boundary above, independent of the physical reader.
+fn visit_frames(
     mut records: &[(u64, Pinned)],
     limit: usize,
+    buffer: &mut Vec<u8>,
+    _timeline: bool,
     mut visit: impl FnMut(Entry) -> Result<()>,
 ) -> Result<(usize, usize)> {
     ensure!(limit <= FRAME_LIMIT && records.len() <= 32, "invalid WAL page limits");
@@ -178,7 +193,6 @@ pub(crate) fn visit_page(
     }
     const GAP: usize = TAG + HEADER;
     let mut reads = 0;
-    let mut buffer = Vec::new();
     while let Some((_, first)) = records.first() {
         let mut count = 1;
         let mut size = first.len();
@@ -191,19 +205,20 @@ pub(crate) fn visit_page(
             count += 1;
         }
         #[cfg(test)]
-        if let Some(hook) = BEFORE_PINNED_READ.with(|hook| hook.take()) {
-            hook();
+        if _timeline {
+            if let Some(hook) = BEFORE_PINNED_READ.with(|hook| hook.take()) {
+                hook();
+            }
         }
         buffer.resize(size, 0);
-        read_at(&first.file, &mut buffer, first.row.offset)?;
+        read_at(&first.file, buffer, first.row.offset)?;
         reads += 1;
         for (index, record) in &records[..count] {
             let start = (record.row.offset - first.row.offset) as usize;
             let raw = &buffer[start..start + record.len()];
             record.row.verify(raw)?;
             let entry = Entry::decode(raw)?;
-            ensure!(entry.index == *index && entry.term == record.term()
-                && entry.get_entry_type() == EntryType::EntryNormal, "invalid timeline entry");
+            ensure!(entry.index == *index && entry.term == record.term(), "invalid WAL entry");
             visit(entry)?;
         }
         records = &records[count..];
@@ -292,6 +307,54 @@ impl Index {
             row: self.rows.get(&i).context("missing WAL record")?.clone(),
         })
     }
+    /// Internal Raft reads may include the uncommitted suffix. Never expose
+    /// these pins through the applied-only reader used by client queries.
+    /// The Raft limit counts encoded entries, excluding WAL framing. Even
+    /// a zero limit admits the first record so the follower can progress.
+    pub(super) fn visit_range(
+        &self,
+        low: u64,
+        high: u64,
+        mut remaining: u64,
+        mut visit: impl FnMut(Entry) -> Result<()>,
+    ) -> Result<usize> {
+        if low >= high {
+            return Ok(0);
+        }
+        if high - low == 1 {
+            visit(self.entry(low)?)?;
+            return Ok(1);
+        }
+        let mut rows = self.rows.range(low..high).peekable();
+        let mut page = Vec::with_capacity((high - low).min(32) as usize);
+        let mut buffer = Vec::new();
+        let mut next = low;
+        let mut reads = 0;
+        while next < high {
+            let mut bytes = 0;
+            page.clear();
+            while next < high && page.len() < 32 {
+                let (&index, row) = *rows.peek().context("missing WAL record")?;
+                ensure!(index == next, "missing WAL record");
+                let len = row.len as usize;
+                ensure!(len <= FRAME_LIMIT, "oversize WAL entry");
+                if bytes + len > FRAME_LIMIT || (next != low && len as u64 > remaining) {
+                    break;
+                }
+                bytes += len;
+                remaining = remaining.saturating_sub(len as u64);
+                page.push((index, Pinned { file: self.file.clone(), row: row.clone() }));
+                rows.next();
+                next += 1;
+            }
+            if page.is_empty() {
+                break;
+            }
+            reads += visit_frames(&page, FRAME_LIMIT, &mut buffer, false, &mut visit)?.0;
+        }
+        Ok(reads)
+    }
+
     pub fn entry(&self, i: u64) -> Result<Entry> {
         let e = Entry::decode(self.raw(i)?.as_slice())?;
         ensure!(e.index == i && e.term == self.term(i)?, "invalid WAL entry");
@@ -852,6 +915,65 @@ mod page_tests {
             records.push((index, Pinned { file: file.clone(), row }));
         }
         Ok(records)
+    }
+
+    #[test]
+    fn raft_ranges_batch_replication_without_exposing_unapplied_or_membership_data() -> Result<()> {
+        let file = Arc::new(tempfile::tempfile()?);
+        let mut chain = Chain::default();
+        let mut rows = BTreeMap::new();
+        let mut expected = Vec::new();
+        for index in 1..=65 {
+            let mut e = Entry {
+                index, term: 4, data: vec![index as u8; 256], ..Default::default()
+            };
+            if index == 2 {
+                e.set_entry_type(EntryType::EntryConfChangeV2);
+            }
+            rows.insert(index, chain.entry(&mut &*file, &e.encode_to_vec(), e.term)?);
+            expected.push(e);
+        }
+        let mut log = Index {
+            file, rows, state: State { last: 65, applied: 2, ..Default::default() },
+        };
+        let mut actual = Vec::new();
+        let reads = log.visit_range(1, 66, u64::MAX, |e| {
+            actual.push(e);
+            Ok(())
+        })?;
+        assert_eq!(reads, 3);
+        assert_eq!(actual, expected);
+        assert!(log.pin(3).is_err());
+        assert!(visit_page(&[(2, log.pin(2)?)], FRAME_LIMIT, |_| Ok(())).is_err());
+        let two = expected[..2].iter().map(|e| e.encoded_len() as u64).sum::<u64>();
+        for (limit, count) in [(0, 1), (two - 1, 1), (two, 2)] {
+            actual.clear();
+            log.visit_range(1, 66, limit, |e| {
+                actual.push(e);
+                Ok(())
+            })?;
+            assert_eq!(actual, expected[..count]);
+        }
+        log.rows.get_mut(&34).unwrap().digest[0] ^= 1;
+        assert!(log.visit_range(1, 66, u64::MAX, |_| Ok(())).is_err());
+        log.rows.remove(&34);
+        assert!(log.visit_range(1, 66, u64::MAX, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn raft_range_splits_large_frames_and_never_skips_the_first() -> Result<()> {
+        let file = Arc::new(tempfile::tempfile()?);
+        let mut chain = Chain::default();
+        let mut rows = BTreeMap::new();
+        for index in 1..=2 {
+            let e = Entry { index, term: 1, data: vec![7; FRAME_LIMIT / 2], ..Default::default() };
+            rows.insert(index, chain.entry(&mut &*file, &e.encode_to_vec(), e.term)?);
+        }
+        let log = Index { file, rows, state: State { last: 2, ..Default::default() } };
+        assert_eq!(log.visit_range(1, 3, u64::MAX, |_| Ok(()))?, 2);
+        assert_eq!(log.visit_range(1, 3, 1, |_| Ok(()))?, 1);
+        Ok(())
     }
 
     #[test]

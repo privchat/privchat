@@ -18,7 +18,6 @@ pub struct Effects {
 }
 
 use anyhow::{ensure, Context, Result};
-use prost::Message as _;
 use raft::{prelude::*, GetEntriesContext, Storage, StorageError};
 use std::{
     collections::BTreeMap,
@@ -93,20 +92,17 @@ pub struct Channel {
 }
 impl View {
     fn rebuild<C: Inspect>(log: wal::Index) -> Result<Self> {
-        let mut view = Self {
-            log,
-            timeline: Default::default(),
-        };
-        for i in view.log.floor() + 1..=view.log.state.applied {
-            let entry = view.log.entry(i)?;
+        let mut timeline = BTreeMap::new();
+        log.visit_range(log.floor() + 1, log.state.applied + 1, u64::MAX, |entry| {
             if let Some((channel, pts, epoch)) = position::<C>(&entry)? {
-                view.add(channel, pts, epoch, i)?;
+                Self::add(&mut timeline, channel, pts, epoch, entry.index)?;
             }
-        }
-        Ok(view)
+            Ok(())
+        })?;
+        Ok(Self { log, timeline })
     }
-    fn add(&mut self, channel: u64, pts: u64, epoch: i64, index: u64) -> Result<()> {
-        let ch = self.timeline.entry(channel).or_default();
+    fn add(timeline: &mut BTreeMap<u64, Channel>, channel: u64, pts: u64, epoch: i64, index: u64) -> Result<()> {
+        let ch = timeline.entry(channel).or_default();
         ensure!(epoch >= ch.epoch, "partition epoch regressed");
         if epoch > ch.epoch {
             ch.positions.clear();
@@ -466,6 +462,18 @@ impl<C: Inspect> Disk<C> {
         let mut updates = Vec::new();
         let mut heads = BTreeMap::new();
         let mut owner = self.owner;
+        // Check the already durable portion as one bounded range. Anything
+        // in the replacement suffix must instead match this Ready batch.
+        let durable = applied.iter().take_while(|e| start.is_none_or(|first| e.index < first)).count();
+        if durable > 0 {
+            let low = state.applied + 1;
+            let high = low.checked_add(durable as u64).context("applied range overflow")?;
+            ensure!(high - 1 <= state.hard.commit, "non-contiguous apply");
+            view.log.visit_range(low, high, u64::MAX, |stored| {
+                ensure!(applied[(stored.index - low) as usize] == stored, "applied entry mismatch");
+                Ok(())
+            })?;
+        }
         for e in applied {
             ensure!(
                 e.index == state.applied + 1 && e.index <= state.hard.commit,
@@ -476,8 +484,6 @@ impl<C: Inspect> Disk<C> {
                     entries.get((e.index - first) as usize) == Some(e),
                     "applied entry mismatch"
                 );
-            } else {
-                ensure!(&view.log.entry(e.index)? == e, "applied entry mismatch");
             }
             let (ticket, ctx) = shard::Ticket::unpack(&e.context)?;
             if let Some(t) = ticket {
@@ -570,7 +576,7 @@ impl<C: Inspect> Disk<C> {
             let mut current = self.view.write().unwrap();
             current.log.update(delta)?;
             for (id, pts, epoch, i) in updates {
-                current.add(id, pts, epoch, i)?;
+                View::add(&mut current.timeline, id, pts, epoch, i)?;
             }
         }
         self.publish(state)
@@ -610,16 +616,10 @@ impl<C: Inspect> Storage for Disk<C> {
         }
         let view = self.view.read().unwrap();
         let mut result = Vec::new();
-        let mut size = 0;
-        let max = limit.into().unwrap_or(u64::MAX);
-        for i in low..high {
-            let e = view.log.entry(i).map_err(error)?;
-            size += e.encoded_len() as u64;
-            if !result.is_empty() && size > max {
-                break;
-            }
-            result.push(e);
-        }
+        view.log.visit_range(low, high, limit.into().unwrap_or(u64::MAX), |entry| {
+            result.push(entry);
+            Ok(())
+        }).map_err(error)?;
         Ok(result)
     }
     fn snapshot(&self, request: u64, to: u64) -> raft::Result<Snapshot> {
