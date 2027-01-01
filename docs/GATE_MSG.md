@@ -2,6 +2,25 @@
 
 保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。单区可选 [Msg Raft 实验模式](REGIONAL_RAFT.md)，由一个 Leader 对外服务。未配置时沿用单 Msg。跨区复制尚未实现。
 
+## Phase 3 在线状态持久化契约
+
+单体保留进程内 Logic。单 Msg 配置独立 Logic 的频道写入服务后使用该连接，
+单 Region Raft 启用远程业务规划后使用规划连接。两者均由 Msg 发起
+msgtrans 请求，沿用 mTLS、Msg 实例租约、现有服务发现与 metadata 中的 traceId。
+未启用相应远程服务的兼容部署继续进程内调用。启用后禁止在远程失败时回退到 Msg 直连写库。
+
+- 内部业务请求类型 76 代表单 Msg，77 代表单 Region 协调者。请求、应答各限 64 KiB，
+  使用固定宽度大端二进制编码，拒绝多余字节。响应绑定原请求，不能混用批次或用户。
+- Logic 按用户批量读取或写入最后活动时间，每批最多 1000 人。时间单位是 Unix 秒，
+  按用户只保留最大时间。写入和过期清理复用业务写事务，在提交前再次校验活跃租约和
+  PostgreSQL 写者标记。协调者还须匹配已恢复任期。过期清理每批最多 10000 行，
+  保留期至少 30 天。活动时间是可合并的观测值，不计入聊天 PTS 或 Raft 消息日志。
+- 可见性一次最多检查 100 个目标，只有双向任一直聊关系可以授权其他用户。
+  发布目标按 channel_id 递增分页，每页最多 1000 个。失败不能授予可见性或发布半页结果。
+  活动历史不能恢复在线连接。在线状态仍由 Msg 的有效会话决定。
+- 周期刷新只在确认成功后移除同一时间的待写项。失败保留待写数据，下一次刷新可安全重试。
+  过期清理失败不绕过租约。部署时先更新 Logic 和数据库权限，再启用对应 Msg。
+
 ## 通过 Logic 目录发现 Raft 跟随节点入口
 
 单 Region 的应用层路由可让两台 Gate 各自维持到两个不同跟随节点的 msgtrans 连接。Gate 不参与 Raft。每个入口仍向当前协调者注册并转发请求，业务写权限、租约和投影检查保持不变。以下配置需要同一版本的 Gate 和 Msg，原有直连目录配置无需变更。
@@ -50,6 +69,7 @@
 旧接口仍返回完整列表。内部每个响应最多携带 960 KiB 的结果数据，超过时 Logic 每次重新查询和序列化列表，携带完整长度和 SHA-256 摘要，按字节偏移返回对应片段。Msg 在最后一片验证完整内容，拒绝跨版本拼接、错序和截断。此路径不跨请求持有数据库连接，代价是超大列表会重复查询并占用与完整结果成比例的内存。增量同步继续使用已有的实体分页接口。
 
 ```sql
+GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_user_last_seen TO channel_writer;
 GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status,updated_at,sync_version,phone,email,privacy_settings) ON privchat_users TO channel_writer;
 GRANT SELECT(key,value) ON privchat_platform_settings TO channel_writer;
 GRANT USAGE ON SEQUENCE privchat_friend_sync_version_seq TO channel_writer;
