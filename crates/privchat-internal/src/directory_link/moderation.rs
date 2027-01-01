@@ -37,6 +37,7 @@ pub enum Query<'a> {
     Delivery(DeliveryCheck),
     RecordDelivery(DeliveryCheck, Option<u64>),
     StandaloneNotices(&'a [u8]),
+    DispatchComplete(bool, &'a [u8]),
     Read(ReadWork),
     AccountSearch(i64, &'a str),
     DeviceList(i64),
@@ -137,6 +138,10 @@ impl<'a> Query<'a> {
                 b.put_u8(20);
                 b.put_i64(channel);
                 b.put_i64(version);
+            }
+            Self::DispatchComplete(regional, data) => {
+                b.put_u8(if regional { 87 } else { 86 });
+                b.extend_from_slice(data);
             }
             Self::Notices(data) | Self::StandaloneNotices(data) => {
                 b.put_u8(if matches!(self, Self::Notices(_)) { 19 } else { 85 });
@@ -615,6 +620,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 39 | 40) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid relationship command");
             return Ok((token, Self::Relationship(r.0, kind == 39)));
+        }
+        if matches!(kind, 86 | 87) {
+            ensure!((63..=108000).contains(&r.0.len()), "invalid dispatch batch");
+            return Ok((token, Self::DispatchComplete(kind == 87, r.0)));
         }
         if matches!(kind, 19 | 85) {
             ensure!(
@@ -1129,6 +1138,10 @@ impl Remote<'_> {
             .moderation_call(Query::Position(channel, version), self.trace)
             .await?;
         decode_position(&reply, channel, version)
+    }
+
+    pub async fn dispatch_complete(&self, regional: bool, data: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::DispatchComplete(regional, data), self.trace).await
     }
 
     pub async fn standalone_notices(&self, data: &[u8]) -> Result<Bytes> {

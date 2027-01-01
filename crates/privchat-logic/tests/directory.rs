@@ -753,7 +753,14 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             lease.set_ready(true);
             wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
             let push_link = Remote { view: &lease, trace: Uuid::new_v4() };
+            Box::pin(check_dispatch_complete(&pool, &push_link, g, owner, member, 100, true)).await?;
             Box::pin(check_push_handoff(&pool, &push_link, g, owner, member)).await?;
+            // The handoff changes the projector term and boot identity.
+            let stale = privchat_logic::dispatch::Completion {
+                event_id: g, user_id: owner, lease_token: 101, attempts: 1,
+                state: 1, retry_at: 100, error: None,
+            };
+            assert!(privchat_logic::dispatch::wire::remote(&push_link, true, &mut [stale]).await.is_err());
             assert!(
                 matches!(remote.project("a".into(),0,9,timeout,&mut source).await,Err(e) if e.is::<FenceLost>())
             );
@@ -3049,6 +3056,7 @@ async fn check_delivery_queue(
     sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content,local_message_id)
         VALUES ($1,$1,$2,9,1,'direct',2)").bind(message).bind(sender).execute(pool).await?;
     let at = sqlx::query_scalar("SELECT (extract(epoch from now())*1000)::bigint").fetch_one(pool).await?;
+    check_dispatch_complete(pool, remote, message, sender, peer, at, false).await?;
     let q = DeliveryCheck { message, peer, session: 42, at, expected: None };
     let channel = Some(message as u64);
     assert!(record(remote, q, Some(sender as u64)).await?.is_none());
@@ -3068,5 +3076,49 @@ async fn check_delivery_queue(
     assert!(sqlx::query_scalar::<_, bool>("SELECT notify_sent IS NOT NULL AND notify_owner IS NULL
         AND notify_due IS NULL AND notify_attempts=2 FROM privchat_message_delivery_receipts WHERE server_message_id=$1")
         .bind(message).fetch_one(pool).await?);
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_dispatch_complete(
+    pool: &PgPool,
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    message: i64,
+    sender: i64,
+    peer: i64,
+    now: i64,
+    regional: bool,
+) -> Result<()> {
+    use privchat_logic::dispatch::{wire::remote, Completion};
+    let event = message + 2_000_000_000_000;
+    sqlx::query("INSERT INTO privchat_commit_log
+        (id,pts,server_msg_id,local_message_id,channel_id,channel_type,message_type,content,server_timestamp,sender_id,created_at)
+        VALUES ($1,999999,$1,$1,$4,$5,'text','{}',$2,$3,$2)")
+        .bind(event).bind(now).bind(sender).bind(message).bind(if regional { 2i16 } else { 1i16 }).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_message_dispatch_outbox
+        (event_id,channel_id,channel_type,pts,sender_id,event_kind,membership_version,status,created_at)
+        VALUES ($1,$4,$5,999999,$2,1,0,0,$3)")
+        .bind(event).bind(sender).bind(now).bind(message).bind(i16::from(regional)).execute(pool).await?;
+    for user in [sender, peer] {
+        sqlx::query("INSERT INTO privchat_message_dispatch_recipient
+            (event_id,user_id,lease_owner,lease_until,lease_token,attempts)
+            VALUES ($1,$2,'worker',(extract(epoch from now())*1000)::bigint+30000,101,1)")
+            .bind(event).bind(user).execute(pool).await?;
+    }
+    let row = |user_id, lease_token| Completion {
+        event_id: event, user_id, lease_token, attempts: 1, state: 1, retry_at: now, error: None,
+    };
+    assert!(remote(link, !regional, &mut [row(peer, 101)]).await.is_err());
+    assert!(remote(link, regional, &mut [row(peer, 101), row(peer, 101)]).await.is_err());
+    let mut batch = [row(peer, 100), row(sender, 101)];
+    assert_eq!(remote(link, regional, &mut batch).await?, [false, true]);
+    assert_eq!(remote(link, regional, &mut batch).await?, [false, false]);
+    let status = || sqlx::query_scalar::<_,i16>(
+        "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id=$1"
+    ).bind(event).fetch_one(pool);
+    assert_eq!(status().await?, 0);
+    assert_eq!(remote(link, regional, &mut [row(peer, 101)]).await?, [true]);
+    assert_eq!(status().await?, 1);
+    sqlx::query("DELETE FROM privchat_commit_log WHERE id=$1").bind(event).execute(pool).await?;
     Ok(())
 }

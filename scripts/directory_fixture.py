@@ -1159,6 +1159,9 @@ GRANT SELECT,INSERT ON privchat_messages,privchat_message_dedup,privchat_client_
 GRANT USAGE ON SEQUENCE privchat_channel_entity_sync_version_seq,privchat_commit_log_id_seq TO message_writer;
 GRANT SELECT,INSERT,UPDATE(notify_batch,notify_owner,notify_due,notify_attempts,notify_sent)
     ON privchat_message_delivery_receipts TO message_writer;
+GRANT UPDATE(state,last_error,next_attempt_at,lease_owner,lease_until)
+    ON privchat_message_dispatch_recipient TO message_writer;
+GRANT UPDATE(status,dispatched_at) ON privchat_message_dispatch_outbox TO message_writer;
 CREATE FUNCTION require_message_writer() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF current_user <> 'message_writer' OR current_setting('application_name') <> 'logic-messages' THEN
@@ -1166,6 +1169,8 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+CREATE TRIGGER require_dispatch_writer BEFORE UPDATE OF state ON privchat_message_dispatch_recipient
+    FOR EACH ROW WHEN (NEW.state IN (1,2)) EXECUTE FUNCTION require_message_writer();
 CREATE TRIGGER require_receipt_writer BEFORE INSERT OR UPDATE OF notify_batch ON privchat_message_delivery_receipts
     FOR EACH ROW EXECUTE FUNCTION require_message_writer();
 CREATE TRIGGER require_message_writer BEFORE INSERT ON privchat_client_msg_registry

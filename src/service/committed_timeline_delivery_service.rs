@@ -164,12 +164,13 @@ impl ClaimedDispatchRecipient {
 
 #[derive(Clone)]
 pub struct DispatchOutboxStore {
+    repository: Option<Arc<PgMessageRepository>>,
     pool: Arc<PgPool>,
 }
 
 impl DispatchOutboxStore {
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self { pool, repository: None }
     }
 
     pub(crate) async fn claim_recovery_hint(
@@ -290,14 +291,30 @@ impl DispatchOutboxStore {
                 now,
             );
             updates.push(dispatch::Completion {
-                lease: completion.claim,
+                event_id: completion.claim.event_id,
+                user_id: completion.claim.user_id,
+                attempts: completion.claim.attempts,
+                lease_token: completion.claim.lease_token,
                 state,
                 retry_at,
                 error: completion.error_message.as_deref(),
             });
             planned_outcomes.push(outcome);
         }
-        let updated = dispatch::Store(&self.pool).complete(&updates).await?;
+        let regional = crate::regional::enabled();
+        let view = self.repository.as_ref().and_then(|repo| {
+            if regional { repo.receipt_view.get() } else { repo.commit_view.get() }
+        });
+        let updated = if let Some(view) = view {
+            let remote = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            dispatch::wire::remote(&remote, regional, &mut updates).await
+                .map_err(|e| ServerError::Database(format!("dispatch completion failed: {e}")))?
+        } else {
+            dispatch::Store(&self.pool).complete(&updates).await?
+        };
         Ok(updated
             .into_iter()
             .zip(planned_outcomes)
@@ -362,7 +379,7 @@ impl CommittedTimelineDeliveryService {
         worker_id: impl Into<String>,
     ) -> Self {
         Self {
-            store: DispatchOutboxStore::new(pool),
+            store: DispatchOutboxStore { pool, repository: Some(message_repository.clone()) },
             message_router,
             message_repository,
             offline_queue,

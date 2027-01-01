@@ -82,11 +82,19 @@ impl ClaimedEvent {
     }
 }
 
+#[cfg(feature = "directory-link")]
+pub mod wire;
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Completion<'a> {
-    pub lease: Lease,
+    pub event_id: i64,
+    pub user_id: i64,
+    pub lease_token: i64,
+    pub attempts: i32,
     pub state: i16,
-    pub error: Option<&'a str>,
     pub retry_at: i64,
+    #[serde(borrow)]
+    pub error: Option<&'a str>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -229,6 +237,18 @@ impl Store<'_> {
         if completions.is_empty() {
             return Ok(Vec::new());
         }
+        let mut tx = self.begin_completion().await?;
+        let result = Self::complete_in(&mut tx, completions).await?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::Database(format!("commit dispatch completion failed: {e}")))?;
+        Ok(result)
+    }
+
+    async fn complete_in(
+        tx: &mut sqlx::PgConnection,
+        completions: &[Completion<'_>],
+    ) -> Result<Vec<bool>> {
         let mut event_ids = Vec::with_capacity(completions.len());
         let mut user_ids = Vec::with_capacity(completions.len());
         let mut lease_tokens = Vec::with_capacity(completions.len());
@@ -241,18 +261,17 @@ impl Store<'_> {
         for entry in completions {
             // A many-to-one UPDATE ... FROM would choose an arbitrary result
             // and report success twice through the ordinal join.
-            if !seen.insert((entry.lease.event_id, entry.lease.user_id)) {
+            if !seen.insert((entry.event_id, entry.user_id)) {
                 return Err(Error::Duplicate("duplicate dispatch completion".into()));
             }
-            attempts.push(entry.lease.attempts);
-            event_ids.push(entry.lease.event_id);
-            user_ids.push(entry.lease.user_id);
-            lease_tokens.push(entry.lease.lease_token);
+            attempts.push(entry.attempts);
+            event_ids.push(entry.event_id);
+            user_ids.push(entry.user_id);
+            lease_tokens.push(entry.lease_token);
             states.push(entry.state);
             errors.push(entry.error);
             retry_times.push(entry.retry_at);
         }
-        let mut tx = self.begin_completion().await?;
         let rows = sqlx::query(
             r#"
             WITH input AS (
@@ -355,7 +374,10 @@ impl Store<'_> {
         .await
         .map_err(|e| Error::Database(format!("expire final dispatch leases failed: {e}")))?;
         let count = events.len() as u64;
-        Self::finish_completion(tx, events).await?;
+        Self::finish_completion(&mut tx, events).await?;
+        tx.commit()
+            .await
+            .map_err(|e| Error::Database(format!("commit dispatch expiry failed: {e}")))?;
         Ok(count)
     }
 
@@ -406,10 +428,7 @@ impl Store<'_> {
     // The first statement locks affected parents in event order, once per
     // batch. This second statement needs a fresh snapshot after the lock wait
     // to see sibling completions committed by the previous parent holder.
-    async fn finish_completion(
-        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
-        mut event_ids: Vec<i64>,
-    ) -> Result<()> {
+    async fn finish_completion(tx: &mut sqlx::PgConnection, mut event_ids: Vec<i64>) -> Result<()> {
         if !event_ids.is_empty() {
             event_ids.sort_unstable();
             event_ids.dedup();
@@ -439,9 +458,7 @@ impl Store<'_> {
             .await
             .map_err(|e| Error::Database(format!("reconcile dispatch events failed: {e}")))?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| Error::Database(format!("commit dispatch completion failed: {e}")))
+        Ok(())
     }
 
     pub async fn cleanup_retained(&self, now_ms: i64, limit: i64) -> Result<u64> {

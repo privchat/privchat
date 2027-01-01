@@ -282,6 +282,7 @@ impl ModerationService {
         ] {
             sqlx::query(query).execute(&pool).await?;
         }
+        crate::dispatch::wire::verify(&pool).await?;
         self.commits = Some(pool);
         Ok(self)
     }
@@ -514,6 +515,7 @@ impl ModerationService {
         ensure!(audit, "missing retention or login audit planner privileges");
         self.stats = Some(primary::message_counts(url).await?);
         crate::presence::link::verify(&pool).await?;
+        crate::dispatch::wire::verify(&pool).await?;
         self.planner = Some(pool);
         Ok(self)
     }
@@ -538,7 +540,7 @@ impl ModerationService {
                 Query::MessageStats => "message_stats",
                 Query::CallPeer(..) => "call_peer",
                 Query::Position(..) => "position",
-                Query::Delivery(_) | Query::RecordDelivery(..) => "delivery",
+                Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) => "delivery",
                 Query::Notices(_) | Query::StandaloneNotices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
@@ -659,6 +661,12 @@ impl ModerationService {
                 let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::RecordDelivery(q, channel)).await?
+            }
+            Query::DispatchComplete(regional, data) => {
+                let pool = if regional { &self.planner } else { &self.commits };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("dispatch writer disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::DispatchComplete(regional, data)).await?
             }
             Query::StandaloneNotices(data) => {
                 let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
