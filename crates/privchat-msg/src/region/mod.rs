@@ -161,20 +161,19 @@ fn retire() -> ! {
 }
 
 pub async fn run(
-    file: String,
+    deployment: privchat_msg::deployment::Regional,
     cfg: ServerConfig,
     bind: String,
     keys: HashMap<String, String>,
     registration: Option<privchat_internal::directory_agent::View>,
-    projection_peer: Option<privchat_internal::remote_projection::Remote>,
 ) -> Result<()> {
-    let c: Config = toml::from_str(&std::fs::read_to_string(file)?)?;
+    let privchat_msg::deployment::Regional { config: c, routed, projection: projection_peer } = deployment;
     let tls = ingress::Tls {
         certificate: cfg.tls_cert_path.as_deref().context("missing TLS certificate")?,
         key: cfg.tls_key_path.as_deref().context("missing TLS key")?,
     };
     let options = voter::Options {
-        tls, keys: &keys, registration: registration.as_ref(), hooks: HOOKS,
+        tls, keys: &keys, routed_registration: registration.as_ref().filter(|_| routed), hooks: HOOKS,
         application_metrics: publish_application_metrics, retire,
     };
     voter::run::<disk::BusinessImage, _>(c, &bind, options, |leadership| {

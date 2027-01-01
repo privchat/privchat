@@ -17,6 +17,7 @@ mod router;
 pub mod bootstrap;
 pub mod serving;
 pub mod config;
+pub mod deployment;
 pub mod forward;
 pub mod log_context;
 pub mod storage;

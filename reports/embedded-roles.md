@@ -4951,3 +4951,25 @@ companions, archive replay and cold restart matched voter prefixes at
 promotion recovered the original ID with one commit after ACK loss and
 leader SIGKILL. Read reconciliation took 11.291 s and final prefixes matched
 at [54, 17]. Release capacity and 24-hour validation remain separate.
+
+### Msg registration and startup
+
+The Msg library resolves standalone Logic clients and regional projection
+settings before launching the application. Registration and voter startup
+use one validated Raft configuration. Changing the file after resolution
+cannot switch the running voter to a different identity or ingress.
+Only routed discovery publishes follower eligibility. Startup errors after
+agent creation now await directory shutdown.
+
+The library passed 109 tests without default features. The executable
+passed 108 tests and three additional PostgreSQL recovery cases. The wire
+benchmark, partition subprocess and full-volume fixture require separate
+runners. The executable still uses the root package for ChatServer.
+
+Local integration used dev Msg with frozen f9d873e companions. Multi-Gate
+standalone passed with two File publications and owner restart during
+upload. The pooled routed test replaced Logic, promoted PostgreSQL and
+killed leader 1 after ACK loss. Leader 3 recovered the same ID with one
+commit. Reads reconciled in 22.109 s and all three voters agreed through
+[54, 17]. This functional run does not establish release latency or soak
+stability.

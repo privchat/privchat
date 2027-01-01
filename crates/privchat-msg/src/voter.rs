@@ -34,7 +34,7 @@ pub struct Leadership {
 pub struct Options<'a> {
     pub tls: ingress::Tls<'a>,
     pub keys: &'a HashMap<String, String>,
-    pub registration: Option<&'a View>,
+    pub routed_registration: Option<&'a View>,
     pub hooks: Hooks,
     pub application_metrics: fn(&mut String, &str),
     pub retire: fn() -> !,
@@ -67,7 +67,7 @@ pub async fn run<
     let Options {
         tls,
         keys,
-        registration,
+        routed_registration,
         hooks,
         application_metrics,
         retire,
@@ -155,8 +155,7 @@ pub async fn run<
         calls,
         persisted: positions,
     });
-    let routed_directory =
-        registration.filter(|_| std::env::var("PRIVCHAT_DIRECTORY_ROUTED").as_deref() == Ok("1"));
+
     let mut published_follower = false;
     // Dropping a JoinHandle would detach a serving writer on early return.
     let mut service = JoinSet::new();
@@ -180,7 +179,7 @@ pub async fn run<
         if let coordinator::Decision::Retire = decision {
             (retire)()
         }
-        if let Some(view) = routed_directory {
+        if let Some(view) = routed_registration {
             let eligible = coordinator::follower_ingress(&nodes[0]);
             if eligible != published_follower {
                 view.set_follower_ingress(eligible);
