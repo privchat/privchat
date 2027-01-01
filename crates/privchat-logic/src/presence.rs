@@ -119,3 +119,44 @@ impl PresenceRepository {
         })
     }
 }
+
+/// Visibility requires a direct channel in either orientation. A shared
+/// group alone does not qualify. Only return requested peers.
+pub async fn visible_peers(
+    pool: &PgPool,
+    viewer: u64,
+    targets: &[u64],
+) -> Result<std::collections::HashSet<u64>> {
+    let peers: Vec<i64> = targets
+        .iter()
+        .copied()
+        .filter(|&target| target != 0 && target != viewer)
+        .map(|target| target as i64)
+        .collect();
+    if peers.is_empty() {
+        return Ok(Default::default());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT direct_user2_id FROM privchat_channels
+         WHERE channel_type=0 AND direct_user1_id=$1 AND direct_user2_id=ANY($2::bigint[])
+         UNION ALL
+         SELECT direct_user1_id FROM privchat_channels
+         WHERE channel_type=0 AND direct_user2_id=$1 AND direct_user1_id=ANY($2::bigint[])",
+    )
+    .bind(viewer as i64)
+    .bind(peers)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().map(|id| id as u64).collect())
+}
+
+pub async fn direct_channels(pool: &PgPool, user: u64) -> Result<Vec<u64>> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT channel_id FROM privchat_channels WHERE channel_type=0
+         AND (direct_user1_id=$1 OR direct_user2_id=$1)",
+    )
+    .bind(user as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().map(|id| id as u64).collect())
+}

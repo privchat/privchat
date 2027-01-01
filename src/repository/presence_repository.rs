@@ -24,6 +24,31 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
+    async fn presence_visibility_filters_both_directions_and_groups() -> anyhow::Result<()> {
+        use privchat_logic::presence::{direct_channels, visible_peers};
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("PRIVCHAT_TEST_DATABASE_URL")?)
+            .await?;
+        sqlx::query("CREATE TEMP TABLE privchat_channels
+            (channel_id bigint,channel_type smallint,direct_user1_id bigint,direct_user2_id bigint)")
+            .execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO privchat_channels VALUES
+            (1,0,7,8),(2,0,9,7),(3,1,7,10),(4,0,7,11),(5,0,9,10)",
+        )
+        .execute(&pool)
+        .await?;
+        let peers = visible_peers(&pool, 7, &[0, 7, 9, 8, 9, 10]).await?;
+        assert_eq!(peers, [8, 9].into());
+        let mut ids = direct_channels(&pool, 7).await?;
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 4]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL"]
     async fn test_update_and_get_last_seen() -> anyhow::Result<()> {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)

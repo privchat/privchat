@@ -88,13 +88,14 @@ impl PresenceService {
         let mut allowed_ids = Vec::new();
         let mut denied_user_ids = Vec::new();
 
+        let visible = self.visible_targets(viewer_user_id, &user_ids).await;
         for target_user_id in user_ids {
             if target_user_id == 0 {
                 continue;
             }
 
             if target_user_id == viewer_user_id
-                || self.can_view_target(viewer_user_id, target_user_id).await
+                || visible.contains(&target_user_id)
             {
                 allowed_ids.push(target_user_id);
             } else {
@@ -362,21 +363,19 @@ impl PresenceService {
         Ok(())
     }
 
-    async fn can_view_target(&self, viewer_user_id: u64, target_user_id: u64) -> bool {
+    async fn visible_targets(&self, viewer: u64, targets: &[u64]) -> std::collections::HashSet<u64> {
         #[cfg(test)]
-        if let Some(allowed) = self
-            .test_visibility_overrides
-            .lock()
-            .unwrap()
-            .get(&(viewer_user_id, target_user_id))
-            .copied()
         {
-            return allowed;
+            let overrides = self.test_visibility_overrides.lock().unwrap();
+            let peers = targets.iter().copied().filter(|&id| id != 0 && id != viewer);
+            if peers.clone().all(|id| overrides.contains_key(&(viewer, id))) {
+                return peers.filter(|&id| overrides[&(viewer, id)]).collect();
+            }
         }
-
-        self.channel_service
-            .has_presence_context(viewer_user_id, target_user_id)
+        // Fail closed for other users. The caller handles self visibility.
+        privchat_logic::presence::visible_peers(self.channel_service.pool(), viewer, targets)
             .await
+            .unwrap_or_default()
     }
 
     async fn list_presence_channels_for_user(&self, user_id: u64) -> Result<Vec<u64>, ServerError> {

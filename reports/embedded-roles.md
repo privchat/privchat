@@ -5186,3 +5186,29 @@ cleanup. Dev monolith, Msg and Logic with release Gate/File 39ade14 and
 SDK ae6b22a passed monolith TCP, standalone directory with two File owners,
 and two-group routed failover with PostgreSQL promotion. One commit survived
 ACK loss in 15.309 s, with matching voter prefixes [54, 17].
+
+### Batched presence visibility
+
+The RPC caps requests at 100 IDs. Logic looks up direct channels for the
+requested peers in both orientations in one query. PresenceService still
+handles self, zero IDs and denied targets. If the lookup fails, no peer
+is granted visibility. The live connection manager remains authoritative
+for online status. The standalone root test suite passed 628 default and
+26 opt-in cases, including the real PostgreSQL visibility fixture.
+
+A local psql comparison used prepared statements over a Unix socket.
+The temporary table had 100,000 unrelated direct pairs (i+1000, i+2000)
+for i=1..100000, and viewer 1 paired with 2..81, alternating orientation.
+Channel IDs matched peer IDs in the second set. A partial btree on both
+direct user columns with channel_type=0 was analyzed before the run.
+For targets 2..101, one warmup and 11 measured rounds each returned the
+same 80 matches. Median summed psql timing for 100 sequential lookups from
+84ba9ac was 2.874 ms versus 0.105 ms for one array query. The fixture
+measures local query cost only, excluding RPCs, live sessions and fanout.
+
+The local fixture used dev monolith, Msg and Logic with release Gate/File
+39ade14 and SDK ae6b22a. Monolith TCP, standalone directory and two File
+publications passed. During pending projection, PostgreSQL promotion and
+leader replacement (1 to 3) recovered one commit with the same message ID
+in 12.450 s. Final voter prefixes matched at [54, 17]. These functional
+checks do not replace the release burst or 24-hour gates.
