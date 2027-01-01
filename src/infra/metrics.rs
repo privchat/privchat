@@ -148,23 +148,17 @@ pub(crate) async fn observe_dependency(
         .record(started.elapsed().as_secs_f64());
 }
 
-pub(crate) async fn sample_dispatch_backlog(pool: &sqlx::PgPool) {
-    // Match the (status, created_at) index and bound the work even during a backlog.
-    let sample = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT count(*), min(created_at) FROM (
-                SELECT created_at FROM privchat_message_dispatch_outbox
-                WHERE status = 0 ORDER BY created_at LIMIT 1000
-            ) AS pending",
-        )
-        .fetch_one(pool),
-    )
-    .await;
+pub(crate) async fn sample_dispatch_backlog(repo: &crate::repository::message_repo::PgMessageRepository) {
+    use privchat_logic::dispatch::backlog;
+    let sample = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        match repo.configured_writer()? {
+            Some((remote, regional)) => backlog::remote(&remote, regional).await,
+            None => backlog::sample(repo.pool()).await,
+        }
+    }).await;
     let up = metrics::gauge!("privchat_timeline_dispatch_backlog_sample_ok");
     match sample {
-        Ok(Ok((count, oldest))) => {
-            let age = oldest.map_or(0, |ts| (chrono::Utc::now().timestamp_millis() - ts).max(0));
+        Ok(Ok((count, age))) => {
             metrics::gauge!("privchat_timeline_dispatch_pending_events").set(count as f64);
             metrics::gauge!("privchat_timeline_dispatch_oldest_pending_seconds").set(age as f64 / 1000.);
             up.set(1.);

@@ -1943,6 +1943,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         .is_err());
         lease.set_ready(false);
         assert!(remote.writer_ready(true).await.is_err());
+        assert!(privchat_logic::dispatch::backlog::remote(&remote, true).await.is_err());
         assert!(remote.device_session(member, receipt_uuid).await.is_err());
         assert!(pages.device_list(member).await.is_err());
         assert!(remote.login_history(&history).await.is_err());
@@ -3113,6 +3114,15 @@ async fn check_dispatch_complete(
             (event_id,user_id) VALUES ($1,$2)")
             .bind(event).bind(user).execute(pool).await?;
     }
+    use privchat_logic::dispatch::backlog;
+    if !regional {
+        Box::pin(check_backlog_limits()).await?;
+    }
+    let (pending, _) = backlog::sample(pool).await?;
+    assert!(pending > 0);
+    let (observed, _) = backlog::remote(link, regional).await?;
+    assert_eq!(observed, pending);
+    assert!(backlog::remote(link, !regional).await.is_err());
     use privchat_logic::dispatch::claim::remote as claim;
     assert!(claim(link, !regional, Some(event), 2).await.is_err());
     assert!(claim(link, regional, Some(0), 2).await.is_err());
@@ -3212,5 +3222,30 @@ async fn check_recovery_audit(
     let (row, first) = request().await?;
     assert!(!first);
     assert_eq!(row.notified_sessions, Some(2));
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_backlog_limits() -> Result<()> {
+    use privchat_logic::dispatch::backlog::sample;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?).await?;
+    sqlx::raw_sql("CREATE TEMP TABLE privchat_message_dispatch_outbox
+                    (status smallint, created_at bigint NOT NULL);
+                   INSERT INTO privchat_message_dispatch_outbox VALUES (1,0),(2,0)")
+        .execute(&pool).await?;
+    assert_eq!(sample(&pool).await?, (0, 0));
+    sqlx::query("INSERT INTO privchat_message_dispatch_outbox VALUES (0,9223372036854775807)")
+        .execute(&pool).await?;
+    assert_eq!(sample(&pool).await?, (1, 0));
+    sqlx::raw_sql("INSERT INTO privchat_message_dispatch_outbox
+                   SELECT 0, now_millis() FROM generate_series(1, 1001);
+                   INSERT INTO privchat_message_dispatch_outbox VALUES (0, now_millis()-12000)")
+        .execute(&pool).await?;
+    let (count, age) = sample(&pool).await?;
+    assert_eq!(count, 1000);
+    assert!(age >= 12000);
+    pool.close().await;
     Ok(())
 }

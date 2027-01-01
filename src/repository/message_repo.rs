@@ -113,6 +113,19 @@ impl PgMessageRepository {
         Self { pool, commit_view: Default::default(), receipt_view: Default::default(), waiting: Default::default() }
     }
 
+    pub(crate) fn configured_writer(&self) -> anyhow::Result<Option<(privchat_internal::directory_link::moderation::Remote<'_>, bool)>> {
+        let regional = crate::regional::enabled();
+        let view = match (regional, self.commit_view.get(), self.receipt_view.get()) {
+            (_, None, None) => return Ok(None),
+            (false, Some(view), None) | (true, None, Some(view)) => view,
+            _ => anyhow::bail!("message writer mode mismatch"),
+        };
+        Ok(Some((privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        }, regional)))
+    }
+
     /// 获取数据库连接池（用于管理 API）
     pub fn pool(&self) -> &PgPool {
         &self.pool

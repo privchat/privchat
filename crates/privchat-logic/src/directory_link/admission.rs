@@ -38,7 +38,7 @@ impl Admission {
             return Ok((self.stats.try_acquire()?, None, None));
         }
         let (budget, delivery) = match query {
-            Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::Notices(_) | Query::StandaloneNotices(_) => {
+            Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::DispatchBacklog(_) | Query::Notices(_) | Query::StandaloneNotices(_) => {
                 let budget = self.delivery_budget.try_acquire()?;
                 (budget, Some(self.delivery.acquire().await?))
             }

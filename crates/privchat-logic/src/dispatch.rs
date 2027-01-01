@@ -1,5 +1,6 @@
 //! PostgreSQL owns recipient leases and terminal state. Payloads are returned
 //! once per event within each bounded claim, after locking individual recipients.
+pub mod backlog;
 use sqlx::{FromRow, PgPool, Row};
 
 #[derive(Debug, thiserror::Error)]

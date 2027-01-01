@@ -2686,7 +2686,7 @@ impl ChatServer {
 
             let redis = self.redis_client.clone();
             let files = self.file_service.clone();
-            let database = self.database.clone();
+            let messages = self.message_repository.clone();
             tokio::spawn(async move {
                 use crate::infra::metrics::{observe_dependency, sample_dispatch_backlog};
                 let mut interval = tokio::time::interval(Duration::from_secs(15));
@@ -2704,7 +2704,7 @@ impl ChatServer {
                                 observe_dependency("object_storage", files.probe_default_object_store()).await;
                             }
                         },
-                        sample_dispatch_backlog(database.pool()),
+                        sample_dispatch_backlog(&messages),
                     );
                 }
             });

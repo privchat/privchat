@@ -1062,7 +1062,7 @@ impl LookupPools {
             // A complete signaling journal can exceed 4 MiB. Its frame and
             // timeout must not block or evict the authorization connection.
             Query::CallPeer(..) => &self.peer,
-            Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::Notices(_) | Query::StandaloneNotices(_) => &self.delivery,
+            Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::DispatchBacklog(_) | Query::Notices(_) | Query::StandaloneNotices(_) => &self.delivery,
             Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) => &self.stats,
             Query::Position(..) => &self.position,
             Query::Heads(..) => &self.heads,
@@ -1118,7 +1118,7 @@ impl View {
         let peer = matches!(&query, Query::CallPeer(..))
             && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
                 || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some());
-        let (grant, period) = if matches!(&query, Query::ExpireClientKeys(_) | Query::WriterReady(_)) {
+        let (grant, period) = if matches!(&query, Query::ExpireClientKeys(_) | Query::WriterReady(_) | Query::DispatchBacklog(_)) {
             let (token, period) = self.confirmed_serving().context("unconfirmed Msg serving period")?;
             (token, Some(period))
         } else {
@@ -1133,7 +1133,7 @@ impl View {
         // separate slot for completing a leased notification batch. Neither
         // path may bridge re-registration or reset its deadline while waiting.
         let delivery = match &query {
-            Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) => Some(link.delivery.enter(false, deadline).await?),
+            Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::DispatchBacklog(_) => Some(link.delivery.enter(false, deadline).await?),
             Query::Notices(_) | Query::StandaloneNotices(_) => Some(link.delivery.enter(true, deadline).await?),
             _ => None,
         };

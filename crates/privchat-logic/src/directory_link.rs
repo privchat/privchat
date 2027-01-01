@@ -541,7 +541,7 @@ impl ModerationService {
                 Query::WriterReady(_) => "writer_ready",
                 Query::CallPeer(..) => "call_peer",
                 Query::Position(..) => "position",
-                Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) => "delivery",
+                Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::DispatchBacklog(_) => "delivery",
                 Query::Notices(_) | Query::StandaloneNotices(_) => "notice",
                 Query::Channel(_, _) => "snapshot",
                 Query::Heads(..) => "heads",
@@ -759,6 +759,11 @@ impl ModerationService {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call writer disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::CallRead(regional, actor, call)).await?
+            }
+            Query::DispatchBacklog(regional) => {
+                let pool = if regional { &self.planner } else { &self.commits };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("dispatch sampling disabled"))?;
+                crate::dispatch::backlog::serve(pool, regional).await?
             }
             Query::WriterReady(regional) => {
                 let pool = if regional { &self.planner } else { &self.commits };

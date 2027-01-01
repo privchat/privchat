@@ -91,6 +91,7 @@ pub enum Query<'a> {
     CallPeer(&'a [u8], bool),
     CallMutation(&'a [u8], bool),
     CallInvite(&'a [u8], bool),
+    DispatchBacklog(bool),
     WriterReady(bool),
     ExpireClientKeys(bool),
     CallSweep(bool),
@@ -299,6 +300,7 @@ impl<'a> Query<'a> {
                 b.put_i64(actor);
                 b.put_i64(call.unwrap_or(0));
             }
+            Self::DispatchBacklog(regional) => b.put_u8(if regional { 97 } else { 96 }),
             Self::WriterReady(regional) => b.put_u8(if regional { 95 } else { 94 }),
             Self::ExpireClientKeys(regional) => b.put_u8(if regional { 72 } else { 71 }),
             Self::CallSweep(regional) => b.put_u8(if regional { 53 } else { 54 }),
@@ -564,6 +566,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 96 | 97) {
+            ensure!(r.0.is_empty(), "unexpected backlog parameters");
+            return Ok((token, Self::DispatchBacklog(kind == 97)));
         }
         if matches!(kind, 94 | 95) {
             ensure!(r.0.is_empty(), "unexpected writer probe parameters");
@@ -1258,6 +1264,10 @@ impl Remote<'_> {
     pub async fn call_read(&self, regional: bool, actor: i64, call: Option<i64>) -> Result<Bytes> {
         self.view.moderation_call(Query::CallRead(regional, actor, call), self.trace).await
     }
+    pub async fn dispatch_backlog(&self, regional: bool) -> Result<Bytes> {
+        self.view.moderation_call(Query::DispatchBacklog(regional), self.trace).await
+    }
+
     pub async fn writer_ready(&self, regional: bool) -> Result<()> {
         let data = self.view.moderation_call(Query::WriterReady(regional), self.trace).await?;
         check_writer_reply(&data, regional)
@@ -1568,6 +1578,10 @@ fn check_writer_reply(data: &[u8], regional: bool) -> Result<()> {
 fn writer_probe_binds_mode_and_rejects_trailing_data() -> Result<()> {
     let t = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
     for mode in [false, true] {
+        let mut backlog = Query::DispatchBacklog(mode).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&backlog)?.1, Query::DispatchBacklog(m) if m == mode));
+        backlog.push(0);
+        assert!(Query::decode(&backlog).is_err());
         let mut frame = Query::WriterReady(mode).encode(t)?.to_vec();
         assert!(matches!(Query::decode(&frame)?.1, Query::WriterReady(m) if m == mode));
         frame.push(0);
