@@ -116,9 +116,14 @@ pub fn init() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .set(handle)
         .map_err(|_| "metrics already initialized")?;
     preregister_rpc_result();
+    record_trace_skipped(0);
     record_dispatch_dead("delivery_failed", 0);
     record_dispatch_dead("lease_expired", 0);
     Ok(())
+}
+
+pub(crate) fn record_trace_skipped(count: u64) {
+    metrics::counter!("privchat_delivery_trace_skipped_total").increment(count);
 }
 
 pub(crate) fn record_dispatch_dead(reason: &'static str, count: u64) {

@@ -631,22 +631,12 @@ impl SyncService {
         // authority. Redis is a rebuildable acceleration layer and must not
         // delay or fail a request after the authoritative transaction commits.
         self.post_commit_cache_writer.enqueue(commit.clone());
+        // Publish diagnostics before immediate fanout without waiting for readers.
+        crate::infra::delivery_trace::global_trace_store().try_commit(
+            message.message_id, req.channel_id, sender_id, new_pts,
+        );
         if let Some(event_id) = commit.event_id {
             self.delivery_service.schedule_event(event_id);
-        }
-
-        // Delivery tracing is diagnostic state, not part of submit durability.
-        {
-            use crate::infra::delivery_trace::{global_trace_store, stages};
-            let store = global_trace_store();
-            let message_id = message.message_id;
-            let channel_id = req.channel_id;
-            tokio::spawn(async move {
-                store.begin_trace(message_id, channel_id, sender_id).await;
-                store
-                    .record(message_id, stages::COMMITTED, format!("pts={}", new_pts))
-                    .await;
-            });
         }
 
         if !message.is_system_message() {

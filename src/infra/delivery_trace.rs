@@ -18,7 +18,7 @@
 //! 消息投递追踪（DeliveryTrace）
 //!
 //! 以 server_msg_id 为关联键，记录消息在投递管道中经过的每个节点和终态。
-//! 内存存储，有界 LRU，仅用于可观测性和调试，不参与业务逻辑。
+//! 内存存储，按登记顺序淘汰，仅用于可观测性和调试，不参与业务逻辑。
 //!
 //! 6 个追踪节点：
 //! 1. committed  — sync/submit 写入 commit_log 成功
@@ -32,6 +32,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::debug;
+
+const MAX_NODES: usize = 32;
+const MAX_DETAIL_BYTES: usize = 256;
 
 /// 投递终态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +73,8 @@ pub struct DeliveryTrace {
     pub created_at_ms: i64,
     /// 追踪节点列表（按时间顺序）
     pub nodes: Vec<TraceNode>,
+    pub omitted_nodes: u64,
+    pub truncated_details: u64,
     /// 终态（None 表示仍在投递中）
     pub terminal_state: Option<TraceTerminalState>,
     /// 终态时间
@@ -85,6 +90,8 @@ impl DeliveryTrace {
             sender_id,
             created_at_ms: chrono::Utc::now().timestamp_millis(),
             nodes: Vec::with_capacity(4),
+            omitted_nodes: 0,
+            truncated_details: 0,
             terminal_state: None,
             terminal_at_ms: None,
         }
@@ -92,6 +99,23 @@ impl DeliveryTrace {
 
     /// 添加追踪节点
     fn add_node(&mut self, stage: &'static str, detail: String) {
+        if self.nodes.len() >= MAX_NODES {
+            self.omitted_nodes = self.omitted_nodes.saturating_add(1);
+            return;
+        }
+        // A short slice can still own an oversized allocation.
+        let detail = if detail.capacity() > MAX_DETAIL_BYTES {
+            let mut end = detail.len().min(MAX_DETAIL_BYTES);
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end < detail.len() {
+                self.truncated_details += 1;
+            }
+            detail[..end].to_owned()
+        } else {
+            detail
+        };
         self.nodes.push(TraceNode {
             stage,
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
@@ -113,101 +137,105 @@ impl DeliveryTrace {
     }
 }
 
-/// 全局追踪存储（有界 LRU）
+struct Records {
+    traces: HashMap<u64, DeliveryTrace>,
+    order: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl Records {
+    fn insert(&mut self, id: u64, channel: u64, sender: u64, pts: u64) {
+        if self.capacity == 0 || self.traces.contains_key(&id) {
+            return;
+        }
+        if self.traces.len() == self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.traces.remove(&oldest);
+            }
+        }
+        let mut trace = DeliveryTrace::new(id, channel, sender);
+        trace.add_node(stages::COMMITTED, format!("pts={pts}"));
+        self.traces.insert(id, trace);
+        self.order.push_back(id);
+    }
+}
+
+/// Both indexes and the first node are published under one lock.
 pub struct TraceStore {
-    /// 按 server_msg_id 索引
-    traces: Mutex<HashMap<u64, DeliveryTrace>>,
-    /// 最大容量
-    max_capacity: usize,
-    /// 插入顺序（用于淘汰）
-    order: Mutex<VecDeque<u64>>,
+    records: Mutex<Records>,
 }
 
 impl TraceStore {
-    /// 创建追踪存储
     pub fn new(max_capacity: usize) -> Self {
         Self {
-            traces: Mutex::new(HashMap::with_capacity(max_capacity)),
-            max_capacity,
-            order: Mutex::new(VecDeque::with_capacity(max_capacity)),
+            records: Mutex::new(Records {
+                traces: HashMap::with_capacity(max_capacity),
+                order: VecDeque::with_capacity(max_capacity),
+                capacity: max_capacity,
+            }),
         }
     }
 
-    /// 创建并注册一条新追踪
-    pub async fn begin_trace(&self, server_msg_id: u64, channel_id: u64, sender_id: u64) {
-        let trace = DeliveryTrace::new(server_msg_id, channel_id, sender_id);
-        let mut traces = self.traces.lock().await;
-        let mut order = self.order.lock().await;
-
-        // LRU 淘汰
-        while traces.len() >= self.max_capacity && !order.is_empty() {
-            if let Some(oldest) = order.pop_front() {
-                traces.remove(&oldest);
-            }
+    pub(crate) fn try_commit(&self, id: u64, channel: u64, sender: u64, pts: u64) {
+        match self.records.try_lock() {
+            Ok(mut records) => records.insert(id, channel, sender, pts),
+            Err(_) => crate::infra::metrics::record_trace_skipped(1),
         }
-
-        traces.insert(server_msg_id, trace);
-        order.push_back(server_msg_id);
     }
 
-    /// 记录追踪节点
     pub async fn record(&self, server_msg_id: u64, stage: &'static str, detail: String) {
-        let mut traces = self.traces.lock().await;
-        if let Some(trace) = traces.get_mut(&server_msg_id) {
-            trace.add_node(stage, detail.clone());
-            debug!(
-                "[TRACE] msg_id={} stage={} detail={}",
-                server_msg_id, stage, detail
-            );
+        let mut records = self.records.lock().await;
+        if let Some(trace) = records.traces.get_mut(&server_msg_id) {
+            trace.add_node(stage, detail);
+            drop(records);
+            debug!(server_msg_id, stage, "delivery trace node");
         }
     }
 
-    /// 设置终态
     pub async fn set_terminal(&self, server_msg_id: u64, state: TraceTerminalState) {
-        let mut traces = self.traces.lock().await;
-        if let Some(trace) = traces.get_mut(&server_msg_id) {
+        let mut records = self.records.lock().await;
+        if let Some(trace) = records.traces.get_mut(&server_msg_id) {
             trace.set_terminal(state);
+            let latency_ms = trace.total_latency_ms();
+            drop(records);
             debug!(
-                "[TRACE] msg_id={} terminal={:?} latency={:?}ms",
                 server_msg_id,
-                state,
-                trace.total_latency_ms()
+                ?state,
+                ?latency_ms,
+                "delivery trace terminal"
             );
         }
     }
 
-    /// 查询单条追踪
     pub async fn get(&self, server_msg_id: u64) -> Option<DeliveryTrace> {
-        let traces = self.traces.lock().await;
-        traces.get(&server_msg_id).cloned()
+        self.records
+            .lock()
+            .await
+            .traces
+            .get(&server_msg_id)
+            .cloned()
     }
 
-    /// 当前追踪数量
     pub async fn len(&self) -> usize {
-        let traces = self.traces.lock().await;
-        traces.len()
+        self.records.lock().await.traces.len()
     }
 
-    /// 统计：最近 N 条的平均投递延迟（仅已完成的）
+    /// 最近 N 条中已经完成的消息的平均投递延迟。
     pub async fn avg_delivery_latency_ms(&self, limit: usize) -> Option<f64> {
-        let traces = self.traces.lock().await;
-        let order = self.order.lock().await;
-
-        let mut latencies = Vec::new();
-        for msg_id in order.iter().rev().take(limit) {
-            if let Some(trace) = traces.get(msg_id) {
-                if let Some(latency) = trace.total_latency_ms() {
-                    latencies.push(latency as f64);
-                }
+        let records = self.records.lock().await;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for id in records.order.iter().rev().take(limit) {
+            if let Some(ms) = records
+                .traces
+                .get(id)
+                .and_then(DeliveryTrace::total_latency_ms)
+            {
+                sum += ms as f64;
+                count += 1;
             }
         }
-
-        if latencies.is_empty() {
-            None
-        } else {
-            let sum: f64 = latencies.iter().sum();
-            Some(sum / latencies.len() as f64)
-        }
+        (count > 0).then(|| sum / count as f64)
     }
 }
 
@@ -243,16 +271,65 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn commit_never_waits_or_queues_diagnostics() {
+        let store = TraceStore::new(2);
+        let guard = store.records.lock().await;
+        store.try_commit(1, 2, 3, 4);
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(store.get(1).await.is_none());
+        store.try_commit(2, 5, 6, 7);
+        let trace = store.get(2).await.unwrap();
+        assert_eq!(trace.nodes[0].stage, stages::COMMITTED);
+        assert_eq!(trace.nodes[0].detail, "pts=7");
+    }
+
+    #[tokio::test]
+    async fn duplicate_registration_and_fanout_are_bounded() {
+        let disabled = TraceStore::new(0);
+        disabled.try_commit(1, 2, 3, 4);
+        assert_eq!(disabled.len().await, 0);
+        let store = TraceStore::new(2);
+        store.try_commit(1, 2, 3, 4);
+        store.try_commit(2, 2, 3, 5);
+        for _ in 0..10_000 {
+            store.try_commit(1, 8, 9, 10);
+            store.record(1, stages::FANOUT, "群".repeat(100)).await;
+        }
+        store.set_terminal(1, TraceTerminalState::Delivered).await;
+        store.try_commit(1, 8, 9, 10);
+        store.set_terminal(1, TraceTerminalState::Failed).await;
+        assert_eq!(store.records.lock().await.order.len(), 2);
+        let trace = store.get(1).await.unwrap();
+        assert_eq!((trace.channel_id, trace.sender_id), (2, 3));
+        assert_eq!(trace.nodes[0].detail, "pts=4");
+        assert_eq!(trace.terminal_state, Some(TraceTerminalState::Delivered));
+        assert_eq!(trace.nodes.len(), MAX_NODES);
+        assert_eq!(trace.omitted_nodes, 10_001 - MAX_NODES as u64);
+        assert_eq!(trace.truncated_details, MAX_NODES as u64 - 1);
+        assert_eq!(trace.nodes[1].detail, "群".repeat(MAX_DETAIL_BYTES / 3));
+        assert!(store.avg_delivery_latency_ms(1).await.is_none());
+        assert!(store.avg_delivery_latency_ms(2).await.is_some());
+        store.try_commit(3, 2, 3, 6);
+        assert!(store.get(1).await.is_none());
+        assert!(store.get(2).await.is_some());
+    }
+
+    #[test]
+    fn short_detail_does_not_retain_a_large_allocation() {
+        let mut trace = DeliveryTrace::new(1, 2, 3);
+        let mut detail = String::with_capacity(65536);
+        detail.push_str("ok");
+        trace.add_node(stages::COMMITTED, detail);
+        assert!(trace.nodes[0].detail.capacity() <= MAX_DETAIL_BYTES);
+        assert_eq!(trace.truncated_details, 0);
+    }
+
+    #[tokio::test]
     async fn test_trace_lifecycle() {
         let store = TraceStore::new(100);
 
-        // begin
-        store.begin_trace(1001, 42, 7).await;
-
-        // record nodes
-        store
-            .record(1001, stages::COMMITTED, "pts=5".to_string())
-            .await;
+        store.try_commit(1001, 42, 7, 5);
         store
             .record(1001, stages::FANOUT, "online_users=3".to_string())
             .await;
@@ -279,17 +356,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_trace_lru_eviction() {
+    async fn test_trace_fifo_eviction() {
         let store = TraceStore::new(3);
 
-        store.begin_trace(1, 1, 1).await;
-        store.begin_trace(2, 1, 1).await;
-        store.begin_trace(3, 1, 1).await;
+        store.try_commit(1, 1, 1, 1);
+        store.try_commit(2, 1, 1, 2);
+        store.try_commit(3, 1, 1, 3);
 
         assert_eq!(store.len().await, 3);
 
         // 第 4 条应淘汰第 1 条
-        store.begin_trace(4, 1, 1).await;
+        store.try_commit(4, 1, 1, 4);
         assert_eq!(store.len().await, 3);
         assert!(store.get(1).await.is_none());
         assert!(store.get(4).await.is_some());
