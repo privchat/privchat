@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: privchat/privchat-protocol
-          ref: 2c5c039ba6aa9c651bdc1391ca491b4937391937
+          ref: 6dd4c12c96daeedd5428a4470fbfa4ec041c72f2
           path: privchat-protocol
 
       - uses: actions/checkout@v4

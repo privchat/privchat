@@ -158,7 +158,7 @@ git init -q msgtrans
 git -C msgtrans fetch --depth 1 https://github.com/zoujiaqing/msgtrans.git 77fa68e4dcf946677da2c5ad662a2dcb34c409a0
 git -C msgtrans checkout --detach FETCH_HEAD
 git init -q privchat-protocol
-git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 2c5c039ba6aa9c651bdc1391ca491b4937391937
+git -C privchat-protocol fetch --depth 1 https://github.com/privchat/privchat-protocol.git 6dd4c12c96daeedd5428a4470fbfa4ec041c72f2
 git -C privchat-protocol checkout --detach FETCH_HEAD
 cd privchat
 ```

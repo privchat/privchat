@@ -65,6 +65,53 @@ impl Publication {
 pub struct SessionRoutes(Box<[u16]>);
 
 impl SessionRoutes {
+    /// Process only the metadata of a successful, bound authorization exchange.
+    /// A valid offer with incomplete deployment coverage stays in legacy mode.
+    pub fn authorize(
+        mut metadata: &[u8],
+        allow: &[Method],
+        logic: &Publication,
+        msg: &Publication,
+    ) -> Result<Option<(Self, Vec<u8>)>, Error> {
+        let mut offer = None;
+        while !metadata.is_empty() {
+            let [tag, hi, lo, rest @ ..] = metadata else {
+                return Err(Error::Metadata);
+            };
+            let len = u16::from_be_bytes([*hi, *lo]) as usize;
+            let (value, tail) = rest.split_at_checked(len).ok_or(Error::Metadata)?;
+            match *tag {
+                0x90 if offer.is_none() => offer = Some(value),
+                0x90..=0x92 => return Err(Error::Metadata),
+                _ => {}
+            }
+            metadata = tail;
+        }
+        let Some(value) = offer else {
+            return Ok(None);
+        };
+        let len = value.len();
+        if !(34..=32 + 2 * REQUEST_COUNT).contains(&len) || len % 2 != 0 {
+            return Err(Error::Metadata);
+        }
+        let digest = hex::encode(&value[..32]);
+        Table::pin(&digest)?;
+        let ids: Vec<_> = value[32..]
+            .chunks_exact(2)
+            .map(|v| u16::from_be_bytes([v[0], v[1]]))
+            .collect();
+        let session = match Self::negotiate(&digest, &ids, allow, logic, msg) {
+            Ok(session) if session.ids() == ids => session,
+            Ok(_) | Err(Error::Unpublished) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut ack = Vec::with_capacity(len + 3);
+        ack.push(0x92);
+        ack.extend_from_slice(&(len as u16).to_be_bytes());
+        ack.extend_from_slice(value);
+        Ok(Some((session, ack)))
+    }
+
     pub fn negotiate(
         digest: &str,
         client: &[u16],
@@ -169,5 +216,49 @@ mod tests {
             withdrawn.check_rpc(104, "sync/submit"),
             Err(Error::Unpublished)
         );
+    }
+}
+
+#[cfg(all(test, feature = "group-records"))]
+mod interoperability {
+    use super::*;
+    use crate::gate_routes::{methods::*, TABLE_SHA256};
+    use privchat_protocol::rpc::routing;
+
+    #[test]
+    fn public_protocol_and_gate_agree_for_every_request() {
+        assert_eq!(TABLE_SHA256, routing::TABLE_SHA256);
+        let methods: Vec<_> = routing::REQUEST_IDS
+            .iter()
+            .map(|&id| lookup(id).unwrap())
+            .collect();
+        assert_eq!(methods.len(), REQUEST_COUNT);
+        let logic = Publication::local(Service::Logic, &methods, &methods);
+        let msg = Publication::local(Service::Msg, &methods, &methods);
+        let auth = |data: &[u8]| SessionRoutes::authorize(data, &methods, &logic, &msg);
+        assert!(auth(&[]).unwrap().is_none());
+        let client = routing::Offer::new(5, routing::REQUEST_IDS).unwrap();
+        let data = client.metadata();
+        assert!(SessionRoutes::authorize(&data, &methods[1..], &logic, &msg)
+            .unwrap()
+            .is_none());
+        for n in 1..data.len() {
+            assert!(auth(&data[..n]).is_err());
+        }
+        assert!(auth(&[data.as_slice(), data.as_slice()].concat()).is_err());
+        let mut bad = data.clone();
+        bad[3] ^= 1;
+        assert!(auth(&bad).is_err());
+        let (gate, ack) = auth(&data).unwrap().unwrap();
+        assert!(auth(&ack).is_err());
+        let session = client.confirm(5, &ack).unwrap().unwrap();
+        for method in &methods {
+            let tag = session.request_metadata(5, method.path()).unwrap();
+            let dest = gate.request(17, &tag).unwrap();
+            assert_eq!(dest.rpc_id, Some(method.id()));
+            assert_eq!(dest.service, method.service());
+            assert!(auth(&tag).is_err());
+            assert!(gate.request(17, &[&tag[..], &ack[..]].concat()).is_err());
+        }
     }
 }
