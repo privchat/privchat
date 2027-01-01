@@ -144,6 +144,7 @@ pub mod methods {
     pub const FILE_CLAIM_EXISTING: Method = Method { id: 116, path: "file/claim_existing", domain: "file", service: Service::Logic, protocol: false };
     pub const FILE_VALIDATE_TOKEN: Method = Method { id: 117, path: "file/validate_token", domain: "file", service: Service::Logic, protocol: false };
 }
+pub const REQUEST_COUNT: usize = 110;
 fn lookup(id: u16) -> Option<Method> {
     match id {
         1 => Some(methods::CALL_CAPABILITIES),

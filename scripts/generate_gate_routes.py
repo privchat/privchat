@@ -50,7 +50,7 @@ def render(directory):
         lines.append(f'    pub const {symbol}: Method = Method {{ id: {code}, path: {path}, domain: {domain}, service: Service::{service}, protocol: {str(direct).lower()} }};')
         if direct:
             public.append((code, symbol))
-    lines.extend(['}', 'fn lookup(id: u16) -> Option<Method> {', '    match id {'])
+    lines.extend(['}', f'pub const REQUEST_COUNT: usize = {len(public)};', 'fn lookup(id: u16) -> Option<Method> {', '    match id {'])
     for code, symbol in public:
         lines.append(f'        {code} => Some(methods::{symbol}),')
     lines.extend(['        _ => None,', '    }', '}'])

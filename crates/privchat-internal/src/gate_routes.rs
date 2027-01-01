@@ -41,6 +41,8 @@ impl Method {
     }
 }
 include!("gate_routes/table.rs");
+mod capabilities;
+pub use capabilities::{Publication, SessionRoutes};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Table(());
@@ -56,6 +58,7 @@ pub enum Error {
     Unknown,
     Metadata,
     Mismatch,
+    Unpublished,
 }
 
 impl Table {
@@ -67,7 +70,7 @@ impl Table {
         Ok(Self(()))
     }
     /// Ignore unrelated TLVs without copying them to the backend.
-    pub fn request(self, kind: u8, mut metadata: &[u8]) -> Result<Destination, Error> {
+    fn request(self, kind: u8, mut metadata: &[u8]) -> Result<Destination, Error> {
         let action = action(kind);
         let mut id = None;
         while !metadata.is_empty() {
@@ -103,7 +106,7 @@ impl Table {
         })
     }
     /// Receiver checks decoded route before authorization and execution.
-    pub fn check_rpc(self, receiver: Service, id: u16, route: &str) -> Result<(), Error> {
+    fn check_rpc(self, receiver: Service, id: u16, route: &str) -> Result<(), Error> {
         match lookup(id) {
             Some(method) if method.path == route && method.service == receiver => Ok(()),
             _ => Err(Error::Mismatch),

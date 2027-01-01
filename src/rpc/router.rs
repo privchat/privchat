@@ -15,7 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use privchat_internal::gate_routes::{Method, Service};
+use privchat_internal::gate_routes::{Method, Publication, Service};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
@@ -96,6 +96,29 @@ impl RpcRouter {
         methods
     }
 
+    pub async fn publication(&self, role: Service, allow: &[Method]) -> Publication {
+        Publication::local(role, &self.candidates(role).await, allow)
+    }
+
+    /// Direct ingress only, after transport authentication and session validation.
+    /// Supply the current endpoint policy, never the Gate's cached peer list.
+    pub async fn handle_direct(
+        &self,
+        role: Service,
+        current: &Publication,
+        id: u16,
+        request: RPCMessageRequest,
+        ctx: super::RpcContext,
+    ) -> RPCMessageResponse {
+        if current.role() != role || current.check_rpc(id, &request.route).is_err() {
+            return RPCMessageResponse::error(
+                privchat_protocol::ErrorCode::ResourceNotFound.code() as i32,
+                "RPC method unavailable".into(),
+            );
+        }
+        self.handle(request, ctx).await
+    }
+
     /// 处理 RPC 请求
     pub async fn handle(
         &self,
@@ -167,6 +190,52 @@ mod registration_tests {
         assert_eq!(MESSAGE_HISTORY_GET.domain(), MESSAGE_PIN.domain());
         assert_ne!(MESSAGE_HISTORY_GET.service(), MESSAGE_PIN.service());
         assert_eq!(router.list_routes().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn direct_ingress_rechecks_current_policy_before_invoking_a_handler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = RpcRouter::new();
+        let counter = calls.clone();
+        router
+            .register(SYNC_SUBMIT, move |body, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async move { Ok(body) }
+            })
+            .await
+            .unwrap();
+        let live = router
+            .publication(Service::Msg, &[SYNC_SUBMIT, SYNC_GET_DIFFERENCE])
+            .await;
+        assert_eq!(live.ids(), &[SYNC_SUBMIT.id()]);
+        let withdrawn = router.publication(Service::Msg, &[]).await;
+        let request = || RPCMessageRequest {
+            route: SYNC_SUBMIT.path().into(),
+            body: Value::Null,
+        };
+        for (role, policy, id) in [
+            (Service::Logic, &live, SYNC_SUBMIT.id()),
+            (Service::Msg, &withdrawn, SYNC_SUBMIT.id()),
+            (Service::Msg, &live, SYNC_GET_DIFFERENCE.id()),
+        ] {
+            let result = router
+                .handle_direct(role, policy, id, request(), crate::rpc::RpcContext::new())
+                .await;
+            assert_ne!(result.code, 0);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let result = router
+            .handle_direct(
+                Service::Msg,
+                &live,
+                SYNC_SUBMIT.id(),
+                request(),
+                crate::rpc::RpcContext::new(),
+            )
+            .await;
+        assert_eq!(result.code, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
