@@ -38,6 +38,22 @@ pub async fn request_upload_token(
     // uploader 必须取自鉴权 session，绝不信客户端传的 user_id（TS SDK 传 0，且客户端
     // 伪造 uploader 会让 send 校验 file 所有权失效）。这也是 web 发文件失败的根因。
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
+    let narrowed = super::request_chunked_upload_token::ChunkedTokenServices {
+        file_service: &services.file_service,
+        upload_token_service: &services.upload_token_service,
+        file_api_base_url: services.config.file_api_base_url.as_deref(),
+        attachment_key: super::current_attachment_key(&services.config),
+        config: &services.config,
+    };
+    let response = issue_whole(&narrowed, user_id, request).await?;
+    serde_json::to_value(response).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+pub async fn issue_whole(
+    services: &super::request_chunked_upload_token::ChunkedTokenServices<'_>,
+    user_id: u64,
+    request: FileRequestUploadTokenRequest,
+) -> RpcResult<FileRequestUploadTokenResponse> {
     let file_type_str = &request.file_type;
     let file_size = request.plaintext_size;
     let mime_type = request.mime_type;
@@ -76,9 +92,7 @@ pub async fn request_upload_token(
     // 🔴 只有上限是不够的：`file_size = 0` 会让完成时的「声明 vs 实际」复核
     // 退化成与 0 比对，等于没校验。
     if file_size <= 0 {
-        return Err(RpcError::validation(
-            "file_size 必须大于 0".to_string(),
-        ));
+        return Err(RpcError::validation("file_size 必须大于 0".to_string()));
     }
     // 🔴 文件名要签进 token，而 token 跟着每一个分片请求走。
     // `original_filename` 列是 VARCHAR(512)，真放进来会把 token 撑破体积预算。
@@ -110,8 +124,7 @@ pub async fn request_upload_token(
     // 都会多给调用方一份文件。命中之后由客户端另外调 `file/claim_existing`
     // 带 token + sha256 去换**他自己的** file_id。
     // 服务端冻结本次上传的加密参数（格式、密钥、分块几何、密文大小）。
-    let frozen = super::freeze_crypto(&services.config, file_size)
-        .map_err(RpcError::internal)?;
+    let frozen = super::freeze_crypto(&services.config, file_size).map_err(RpcError::internal)?;
     let attachment_format_version = frozen.format_version;
     let attachment_key_id = Some(frozen.encryption_key_id);
     let chunk_plain_size = frozen.chunk_plain_size;
@@ -132,6 +145,68 @@ pub async fn request_upload_token(
             .attachment_exists(&normalized)
             .await
             .map_err(RpcError::from)?;
+    }
+
+    if !already_exists && services.file_service.private_completion() {
+        use privchat_internal::{
+            directory_link::issuance::Request as Issue,
+            file_open::{NewSession, WHOLE},
+        };
+        let digest = request
+            .plaintext_sha256
+            .as_deref()
+            .ok_or_else(|| RpcError::validation("缺少明文摘要"))?;
+        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+        let reserved_file_id = match services.file_service.remote_file_issuer() {
+            Some(issuer) => issuer
+                .issue_file(Issue::Allocate, trace)
+                .await
+                .map_err(|_| {
+                    RpcError::from(crate::error::ServerError::ServiceUnavailable(
+                        "File issuance unavailable".into(),
+                    ))
+                })? as u64,
+            None => services.file_service.reserve_file_id().await?,
+        };
+        let input = NewSession {
+            uploader_id: user_id,
+            plaintext_sha256: digest.trim().to_ascii_lowercase(),
+            plaintext_size: file_size as u64,
+            format_version: attachment_format_version,
+            encryption_key_id: frozen.encryption_key_id,
+            chunk_plain_size,
+            total_size: frozen.sealed_size as u64,
+            file_type: file_type.as_str().to_owned(),
+            business_type,
+            filename: filename
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "file.bin".into()),
+            mime_type: if mime_type.trim().is_empty() {
+                "application/octet-stream".into()
+            } else {
+                mime_type
+            },
+            reserved_file_id,
+            transport: WHOLE.into(),
+            s3: None,
+        };
+        let (_, token, expiry, url) = services
+            .file_service
+            .create_proxy_session(&services.file_service.upload_session_root()?, input, trace)
+            .await?;
+        let base = url.ok_or_else(|| RpcError::internal("Missing File upload URL"))?;
+        return Ok(FileRequestUploadTokenResponse {
+            token,
+            upload_url: format!("{}/upload", base.trim_end_matches('/')),
+            file_id: String::new(),
+            already_exists: false,
+            expires_at: Some(expiry),
+            max_size: Some(max_size),
+            upload_plan: None,
+            attachment_key: services.attachment_key.clone(),
+            chunk_plain_size: Some(chunk_plain_size),
+            total_size: sealed_size.map(|n| n as u64),
+        });
     }
 
     let now_secs = std::time::SystemTime::now()
@@ -180,7 +255,6 @@ pub async fn request_upload_token(
 
     // 构建上传 URL（必须使用显式配置，禁止默认值回退）
     let upload_url = services
-        .config
         .file_api_base_url
         .as_ref()
         .filter(|base_url| !base_url.trim().is_empty())
@@ -207,18 +281,18 @@ pub async fn request_upload_token(
         max_size: Some(max_size),
         // 客户端据此决定分片还是整包。同一份方案已经签进 token，服务端按它校验每个
         // 分片请求——这里给的是**同一件事的可读副本**，不是第二个真源。
-        upload_plan: upload_plan.as_ref().map(|p| {
-            privchat_protocol::rpc::file::UploadPlanDto {
+        upload_plan: upload_plan
+            .as_ref()
+            .map(|p| privchat_protocol::rpc::file::UploadPlanDto {
                 base_unit: p.base_unit,
                 initial_request_size: p.initial_request_size,
                 max_request_size: p.max_request_size,
                 session_threshold: p.session_threshold,
                 max_parallel_parts: p.max_parallel_parts,
-            }
-        }),
+            }),
     };
 
-    serde_json::to_value(response).map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
+    Ok(response)
 }
 
 /// 根据文件类型获取最大文件大小限制。

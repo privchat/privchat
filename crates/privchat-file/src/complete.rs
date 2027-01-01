@@ -100,13 +100,23 @@ pub async fn complete(
     headers: HeaderMap,
     extra: Option<Json<Extra>>,
 ) -> Result<Json<serde_json::Value>, Error> {
-    run(s, headers, extra, false)
+    run(s, headers, extra, false, None)
         .await?
         .ok_or_else(Error::unavailable)
 }
 
 pub async fn replay(s: Service, headers: HeaderMap) -> Result<bool, Error> {
-    Ok(run(s, headers, None, true).await?.is_some())
+    Ok(run(s, headers, None, true, None).await?.is_some())
+}
+
+pub async fn upload(
+    State(s): State<Service>,
+    headers: HeaderMap,
+    form: axum_extra::extract::Multipart,
+) -> Result<Json<serde_json::Value>, Error> {
+    run(s, headers, None, false, Some(form))
+        .await?
+        .ok_or_else(Error::unavailable)
 }
 
 async fn run(
@@ -114,6 +124,7 @@ async fn run(
     headers: HeaderMap,
     extra: Option<Json<Extra>>,
     replay_only: bool,
+    form: Option<axum_extra::extract::Multipart>,
 ) -> Result<Option<Json<serde_json::Value>>, Error> {
     let worker = s.worker.as_ref().ok_or_else(Error::unavailable)?;
     let logic = s.publication.as_ref().ok_or_else(Error::unavailable)?;
@@ -126,11 +137,16 @@ async fn run(
     // Reopen after locking so a queued abort or expiry cannot be missed.
     let session = s.open(headers).await?;
     let m = session.manifest();
-    if m.file_node.as_deref() != Some(s.node.as_str())
-        || m.publication_guard != Some(1)
-        || m.transport != TRANSPORT_PROXY_OFFSET_V1
-    {
+    if m.file_node.as_deref() != Some(s.node.as_str()) || m.publication_guard != Some(1) {
         return Err(Error::unavailable());
+    }
+    let expected = if form.is_some() {
+        privchat_internal::file_open::WHOLE
+    } else {
+        TRANSPORT_PROXY_OFFSET_V1
+    };
+    if m.transport != expected {
+        return Err(Error(400, 20616, "Wrong upload mode".into()));
     }
     let mut upload = [0; 16];
     hex::decode_to_slice(session.upload_id(), &mut upload).map_err(|_| Error::storage())?;
@@ -171,7 +187,7 @@ async fn run(
         None if marker.is_some() => return Err(Error::unavailable()),
         None if replay_only => return Ok(None),
         None => {
-            let business_id = extra.map(|v| v.0).unwrap_or_default().business_id;
+            let mut business_id = extra.map(|v| v.0).unwrap_or_default().business_id;
             if business_id
                 .as_ref()
                 .is_some_and(|id| id.len() > 2048 || id.contains('\0'))
@@ -182,11 +198,18 @@ async fn run(
                 .keys
                 .get(&m.encryption_key_id)
                 .ok_or_else(Error::unavailable)?;
-            let (_, size, assembled) = session.assemble_async().await.map_err(|e| match e {
-                AssembleError::Missing(_) => Error(409, 20615, "Missing ranges".into()),
-                AssembleError::Overlap => Error(409, 20610, "Overlapping ranges".into()),
-                AssembleError::Io(_) => Error::storage(),
-            })?;
+            let (size, assembled) = if let Some(form) = form {
+                let (business, hash) = whole::receive(&session, form).await?;
+                business_id = business;
+                (m.total_size, hash)
+            } else {
+                let (_, size, assembled) = session.assemble_async().await.map_err(|e| match e {
+                    AssembleError::Missing(_) => Error(409, 20615, "Missing ranges".into()),
+                    AssembleError::Overlap => Error(409, 20610, "Overlapping ranges".into()),
+                    AssembleError::Io(_) => Error::storage(),
+                })?;
+                (size, assembled)
+            };
             let staging = format!(
                 "tmp/uploads/chunked/{}/body.complete.tmp",
                 session.upload_id()

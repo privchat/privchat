@@ -731,13 +731,13 @@ class SoakHA:
                    LEFT JOIN privchat_file_publication_grants g USING(file_id)
                    ORDER BY u.file_id"""
         rows = self.sql(query)
-        if len(rows.splitlines()) != 6 or rows != self.direct(query):
+        if len(rows.splitlines()) != 7 or rows != self.direct(query):
             raise ValueError("standby upload rows differ")
         notices = self.sql(LOGIN_NOTICE_AUDIT)
         if not notices or notices != self.direct(LOGIN_NOTICE_AUDIT):
             raise ValueError("login notices missing, pending or inconsistent on standby")
         print("PASS drained login notices match synchronous standby", flush=True)
-        print("PASS two active Logic writers and synchronous standby with six file rows", flush=True)
+        print("PASS two active Logic writers and synchronous standby with seven file rows", flush=True)
 
 
 def gate_routes(root, gate):

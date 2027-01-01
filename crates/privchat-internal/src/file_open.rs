@@ -58,6 +58,18 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub const WHOLE: &str = "proxy_whole_v1";
+pub fn proxy_mode(mode: &str) -> bool {
+    matches!(mode, "proxy_offset_v1" | WHOLE)
+}
+pub(crate) fn mode_tail(b: &mut &[u8]) -> Result<String> {
+    match *b {
+        [] => Ok("proxy_offset_v1".into()),
+        [b'W'] => { *b = &[]; Ok(WHOLE.into()) },
+        _ => anyhow::bail!("unknown upload mode"),
+    }
+}
+
 pub const PRIVATE_HEADER: &[u8] = b"PC/file/private-open/1";
 pub const HEADER: &[u8] = b"PC/file/open/1";
 pub const LIMIT: usize = 8192;
@@ -91,7 +103,7 @@ impl Open {
     pub fn encode(&self) -> Result<Bytes> {
         let i = &self.input;
         ensure!(
-            i.transport == "proxy_offset_v1" && i.s3.is_none(),
+            proxy_mode(&i.transport) && i.s3.is_none(),
             "not a proxy upload"
         );
         let mut b = BytesMut::with_capacity(384);
@@ -126,6 +138,7 @@ impl Open {
         ] {
             field(&mut b, v)?;
         }
+        if i.transport == WHOLE { b.put_u8(b'W'); }
         ensure!(b.len() <= LIMIT, "oversized upload command");
         Ok(b.freeze())
     }
@@ -161,7 +174,7 @@ impl Open {
             business_type: text(&mut b)?,
             filename: text(&mut b)?,
             mime_type: text(&mut b)?,
-            transport: "proxy_offset_v1".into(),
+            transport: mode_tail(&mut b)?,
             s3: None,
         };
         ensure!(

@@ -69,11 +69,13 @@ def sdk_upload(tmp, binary, env, file_ports, sql, attempt_offset=0):
         SELECT count(*), count(*) FILTER (WHERE g.file_id={int(ids[0])}
             AND g.node='file-1' AND g.sealed IS NOT NULL
             AND u.callback_sha256=g.callback_sha256 AND u.original_filename='chunked-probe.bin'
-            AND u.claim_key_hash IS NULL AND u.uploader_id>0)
+            AND u.claim_key_hash IS NULL AND u.uploader_id>0),
+            count(*) FILTER (WHERE g.node='file-1' AND g.sealed IS NULL AND u.file_id IS NULL
+                AND right(encode(g.identity,'hex'),2)='57')
         FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
         WHERE g.cluster='fixture'""")
-    if rows != "4|1" or sql("SELECT last_value FROM fixture_grant_attempt") != str(5 + attempt_offset):
-        raise RuntimeError("SDK upload did not seal exactly one new Logic grant")
+    if rows != "6|1|1" or sql("SELECT last_value FROM fixture_grant_attempt") != str(7 + attempt_offset):
+        raise RuntimeError("SDK grant mismatch for whole preflight or sealed chunked upload")
     print(whole, flush=True)
     print("PASS SDK chunked upload resume metadata and dedup through Msg", flush=True)
 
@@ -239,9 +241,9 @@ class UploadProbe:
                    count(u.file_id) FILTER (WHERE u.callback_sha256=g.callback_sha256)
             FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
             WHERE g.cluster='fixture'""")
-        if self.sql("SELECT last_value FROM fixture_grant_attempt") != str((3,4,4)[part] + self.attempt_offset):
+        if self.sql("SELECT last_value FROM fixture_grant_attempt") != str((3,4,5)[part] + self.attempt_offset):
             raise RuntimeError("missing rejected grant or unexpected issuance retry")
-        if rows != ("2|2|0|0", "3|2|1|1", "3|2|3|3")[part] or not self.ready():
+        if rows != ("2|2|0|0", "3|2|1|1", "4|2|4|4")[part] or not self.ready():
             raise RuntimeError("incorrect publication checkpoint")
         claims = self.sql("""
             SELECT count(*), count(DISTINCT c.object_id), count(DISTINCT c.uploader_id),
@@ -258,6 +260,8 @@ class UploadProbe:
             if not downloads.is_file() or downloads.read_text() != "3":
                 raise RuntimeError("missing signed File downloads")
             print("PASS signed HTTPS File downloads and byte ranges on three objects", flush=True)
+        if part == 2:
+            print("PASS private whole upload mode isolation, verification and replay", flush=True)
         print("remote File owners 2 bytes each", (part+1)*65536, "published", expected,
               "claimed", expected, flush=True)
 

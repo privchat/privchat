@@ -459,7 +459,7 @@ impl ChunkedSession {
         let s3 = input.s3.as_ref();
         let manifest = Manifest {
             file_node,
-            publication_guard: (input.transport == TRANSPORT_PROXY_OFFSET_V1).then_some(1),
+            publication_guard: privchat_internal::file_open::proxy_mode(&input.transport).then_some(1),
             secret_sha256: sha256_hex(secret.as_bytes()),
             uploader_id: input.uploader_id,
             total_size: input.total_size,
@@ -812,7 +812,8 @@ impl ChunkedSession {
                 return Ok(false);
             };
             let expected = session.manifest();
-            if current.transport != TRANSPORT_PROXY_OFFSET_V1
+            if current.transport != expected.transport
+                || !privchat_internal::file_open::proxy_mode(&current.transport)
                 || current.publication_guard != Some(1)
                 || current.file_node.as_deref() != Some(owner.as_str())
                 || current.file_node != expected.file_node
@@ -1051,7 +1052,7 @@ fn sweep_proxy(
             };
         if manifest.file_node.as_deref() != owner
             || manifest.expires_at <= 0 || now <= manifest.expires_at
-            || manifest.transport != TRANSPORT_PROXY_OFFSET_V1
+            || !privchat_internal::file_open::proxy_mode(&manifest.transport)
             || manifest.publication_guard.is_some_and(|v| v != 1)
             || (owner.is_some() && manifest.publication_guard != Some(1))
         {

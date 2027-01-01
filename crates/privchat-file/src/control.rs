@@ -190,7 +190,9 @@ impl SessionHandler for Handler {
                 );
                 cmd
             } else {
-                Open::decode(p.payload())?
+                let cmd = Open::decode(p.payload())?;
+                ensure!(cmd.input.transport != privchat_internal::file_open::WHOLE, "private completion required");
+                cmd
             };
             ensure!(cmd.node == self.node, "wrong node");
             let digest = Sha256::digest(p.payload()).into();

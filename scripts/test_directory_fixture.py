@@ -105,18 +105,18 @@ class SDKUploadEvidence(unittest.TestCase):
         ports = {"file-2": 4202, "file-1": 4201}
         chunked = "PASS chunked upload resume metadata and dedup file_id=123"
         marker = "PASS whole upload preflight miss and hit\n" + chunked
-        for output, rows in [(chunked, "4|1"), (marker, "4|0"), (marker, "5|1"), (marker+"x", "4|1"),
-                             (marker+"\n"+marker, "4|1"), ("", "4|1")]:
+        for output, rows in [(chunked, "6|1|1"), (marker, "6|0|1"), (marker, "6|1|0"), (marker, "5|1|1"), (marker+"x", "6|1|1"),
+                             (marker+"\n"+marker, "6|1|1"), ("", "6|1|1")]:
             run.return_value = Mock(returncode=0, stdout="secret\n"+output)
             with self.assertRaises(RuntimeError) as error:
-                sdk_upload(".", "chunked", {}, ports, Mock(side_effect=[rows, "5"]))
+                sdk_upload(".", "chunked", {}, ports, Mock(side_effect=[rows, "7"]))
             self.assertNotIn("secret", str(error.exception))
         run.return_value = Mock(returncode=0, stdout=marker)
-        sql = Mock(side_effect=["4|1", "5"])
+        sql = Mock(side_effect=["6|1|1", "7"])
         sdk_upload(".", "chunked", {}, ports, sql)
-        sdk_upload(".", "chunked", {}, ports, Mock(side_effect=["4|1", "35"]), attempt_offset=30)
+        sdk_upload(".", "chunked", {}, ports, Mock(side_effect=["6|1|1", "37"]), attempt_offset=30)
         with self.assertRaises(RuntimeError):
-            sdk_upload(".", "chunked", {}, ports, Mock(side_effect=["4|1", "36"]), attempt_offset=30)
+            sdk_upload(".", "chunked", {}, ports, Mock(side_effect=["6|1|1", "38"]), attempt_offset=30)
         self.assertIn("g.file_id=123", sql.call_args_list[0].args[0])
         self.assertIn("g.node='file-1'", sql.call_args_list[0].args[0])
         self.assertEqual(run.call_args.kwargs["env"]["PRIVCHAT_TEST_FILE_PORTS"], "[4201, 4202]")
@@ -138,7 +138,7 @@ class ProjectionEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 SoakHA(primary, Mock()).sample()
             self.assertEqual(primary.call_count, 2)
-        rows = "\n".join(map(str, range(6)))
+        rows = "\n".join(map(str, range(7)))
         for owners, mode, replay, copy in [
                 (writers.replace("directory-b", "directory-a"), "sync", "12", rows),
                 (writers, "async", "12", rows), (writers, "sync", "", rows),
@@ -190,7 +190,7 @@ class ProjectionEvidence(unittest.TestCase):
             probe.ready = Mock(return_value=True)
             probe.issuer = Mock()
             probe.issuer.wait.return_value = 0
-            for stage, counts, attempts in [(0,"2|2|0|0","3"), (1,"3|2|1|1","4"), (2,"3|2|3|3","4")]:
+            for stage, counts, attempts in [(0,"2|2|0|0","3"), (1,"3|2|1|1","4"), (2,"4|2|4|4","5")]:
                 (probe.tmp/f"upload-done-{stage}").touch()
                 for rows, tries in [(counts,"2"), ("3|1|3|3",attempts), ("3|2|1|0",attempts)]:
                     probe.sql = Mock(side_effect=[rows, tries])
@@ -207,7 +207,7 @@ class ProjectionEvidence(unittest.TestCase):
             probe.issuer.wait.return_value = 0
             (probe.tmp/"upload-done-2").touch()
             for claims in ["2|2|2|2","3|2|3|3","3|3|2|3","3|3|3|2","4|3|3|3"]:
-                probe.sql = Mock(side_effect=["3|2|3|3", "4", claims])
+                probe.sql = Mock(side_effect=["4|2|4|4", "5", claims])
                 with self.assertRaisesRegex(RuntimeError, "claim count"):
                     probe.advance(2)
 
@@ -223,7 +223,7 @@ class ProjectionEvidence(unittest.TestCase):
             for count in (None, "2", "4"):
                 if count is not None:
                     (probe.tmp/"signed-downloads").write_text(count)
-                probe.sql = Mock(side_effect=["3|2|3|3", "4", "3|3|3|3"])
+                probe.sql = Mock(side_effect=["4|2|4|4", "5", "3|3|3|3"])
                 with self.assertRaisesRegex(RuntimeError, "signed File downloads"):
                     probe.advance(2)
 

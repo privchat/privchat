@@ -409,10 +409,90 @@ async fn publish_across_coordinator_loss() -> Result<()> {
         }
         if stage == 2 {
             ensure!(downloads.len() == 3);
+            whole_owner(&services, &client, ports, &uploads[0]).await?;
             fs::write("signed-downloads", downloads.len().to_string())?;
         }
         fs::write(format!("upload-done-{stage}"), [])?;
         uploads.truncate(2);
     }
+    Ok(())
+}
+
+async fn whole_owner(
+    services: &ChunkedTokenServices<'_>,
+    client: &reqwest::Client,
+    ports: [u16; 2],
+    chunk: &(usize, String, Vec<u8>, u64, u64, String),
+) -> Result<()> {
+    use privchat::rpc::file::request_upload_token::issue_whole;
+    let (plain, sealed) = attachment(UNIT * 2, 92);
+    let uid = 9971050;
+    let req = privchat_protocol::rpc::FileRequestUploadTokenRequest {
+        user_id: 0,
+        filename: Some("whole.bin".into()),
+        plaintext_size: plain.len() as i64,
+        mime_type: "application/octet-stream".into(),
+        file_type: "file".into(),
+        business_type: "message".into(),
+        plaintext_sha256: Some(sha256_hex(&plain)),
+    };
+    let issued = issue_whole(services, uid, req)
+        .await
+        .map_err(|_| anyhow::anyhow!("whole issuance failed"))?;
+    let owner = match issued.upload_url.as_str() {
+        "https://one.invalid/api/app/files/upload" => 0,
+        "https://two.invalid/api/app/files/upload" => 1,
+        _ => anyhow::bail!("wrong whole URL"),
+    };
+    let post = |i: usize, token: &str, bytes: &[u8]| {
+        let mut form =
+            b"--pc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"body.bin\"\r\n\r\n"
+                .to_vec();
+        form.extend_from_slice(bytes);
+        form.extend_from_slice(b"\r\n--pc--\r\n");
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/api/app/files/upload",
+                ports[i]
+            ))
+            .header("X-Upload-Token", token)
+            .header("Content-Type", "multipart/form-data; boundary=pc")
+            .body(form)
+            .send()
+    };
+    let token = &issued.token;
+    ensure!(post(1 - owner, token, &sealed).await?.status() == 410);
+    ensure!(post(chunk.0, &chunk.1, &sealed).await?.status() == 400);
+    ensure!(
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/api/app/files/complete",
+                ports[owner]
+            ))
+            .header("X-Upload-Token", token)
+            .send()
+            .await?
+            .status()
+            == 400
+    );
+    ensure!(post(owner, token, &sealed[1..]).await?.status() == 400);
+    let mut corrupt = sealed.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    ensure!(post(owner, token, &corrupt).await?.status() == 422);
+    let response = post(owner, token, &sealed).await?;
+    ensure!(
+        response.status() == 200,
+        "whole POST failed: {}",
+        response.status()
+    );
+    let data: serde_json::Value = response.json().await?;
+    let id = data["data"]["file_id"]
+        .as_u64()
+        .context("missing whole file ID")?;
+    let replay: serde_json::Value = post(owner, token, &[]).await?.json().await?;
+    ensure!(replay["data"]["file_id"].as_u64() == Some(id));
+    verify_published_callback(services.file_service, uid, token, id)
+        .await
+        .map_err(|_| anyhow::anyhow!("whole callback failed"))?;
     Ok(())
 }

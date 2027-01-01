@@ -9,6 +9,7 @@ opendal = { version = "0.55", default-features = false, features = ["services-s3
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", default-features = false, features = ["tcp-tls"] }
 anyhow = "1"
 axum = "0.8"
+axum-extra = { version = "0.12.5", features = ["multipart"] }
 serde = { version = "1", features = ["derive"] }
 async-trait = "0.1"
 hex = "0.4"

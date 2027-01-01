@@ -13,7 +13,7 @@ impl Reservation {
     pub fn encode(&self) -> Result<Bytes> {
         let i = &self.input;
         ensure!(
-            i.transport == "proxy_offset_v1"
+            crate::file_open::proxy_mode(&i.transport)
                 && i.s3.is_none()
                 && i.total_size > i.plaintext_size
                 && self.source <= i32::MAX as u32
@@ -41,6 +41,7 @@ impl Reservation {
         for v in [&i.file_type, &i.business_type, &i.filename, &i.mime_type] {
             field(&mut b, v)?;
         }
+        if i.transport == crate::file_open::WHOLE { b.put_u8(b'W'); }
         ensure!(b.len() <= 8192, "oversized grant");
         Ok(b.freeze())
     }
@@ -61,7 +62,7 @@ impl Reservation {
             business_type: text(&mut r.0)?,
             filename: text(&mut r.0)?,
             mime_type: text(&mut r.0)?,
-            transport: "proxy_offset_v1".into(),
+            transport: crate::file_open::mode_tail(&mut r.0)?,
             s3: None,
         };
         let value = Self {

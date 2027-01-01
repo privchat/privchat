@@ -986,6 +986,8 @@ with ExitStack() as stack:
                     rb"(?m)^Gate pool active=2 slot=[01]\n", (tmp/(node+".log")).read_bytes()))
             targets.append(w if args.transport=="websocket" else t)
             children.append(gate)
+        if (single_directory or routed_crash) and up(http):
+            raise RuntimeError("Msg unexpectedly opened an embedded File HTTP listener")
         if routed_crash:
             from directory_fixture import withdraw_follower, replacement_routes
             def issuer_generation():

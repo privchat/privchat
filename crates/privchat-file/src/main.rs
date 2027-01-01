@@ -2,6 +2,7 @@
 mod complete;
 mod control;
 mod origin;
+mod whole;
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::{to_bytes, Body},
@@ -271,7 +272,10 @@ async fn main() -> Result<()> {
         app = app.route("/files/{*key}", get(origin::serve));
     }
     if worker.is_some() {
-        app = app.route("/api/app/files/complete", post(complete::complete));
+        let limit = privchat_internal::file_upload::FileType::http_body_limit_bytes();
+        app = app
+            .route("/api/app/files/complete", post(complete::complete))
+            .route("/api/app/files/upload", post(complete::upload).layer(axum::extract::DefaultBodyLimit::max(limit)));
     }
     let service = Service {
         worker: worker.clone(),

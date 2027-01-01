@@ -78,6 +78,22 @@ binding the same port immediately after fails with `Address already in use`
 even though nothing holds it by the time you look. Wait a few seconds and
 start nginx again; it is a release window, not a configuration error.
 
+### Independent File upload ownership
+
+With `PRIVCHAT_FILE_OPENER` pointing to a configuration with
+`independent_completion: true`, each File entry needs its own HTTPS
+`upload_url` ending in `/api/app/files`, a matching storage source and a
+private upload volume. Enable `remote_grants` for Logic-issued reservations.
+Route the returned URL to that same File instance for the entire session.
+Both whole multipart uploads and resumable proxy transfers use this placement.
+The whole-upload token is opaque and valid only on the returned `/upload` URL.
+Supply the plaintext SHA-256 when requesting it.
+
+Without direct S3, Msg skips the File HTTP bind in this mode. Drain existing
+embedded sessions before switching, or keep their original handler available
+until expiry. Shared-volume completion and direct S3 still require the embedded
+listener. Do not point a load balancer at the Msg file port for private uploads.
+
 ### Private coordinator metrics
 
 Set `PRIVCHAT_METRICS_TOKEN` to a separate secret generated with `openssl rand -hex 32`.

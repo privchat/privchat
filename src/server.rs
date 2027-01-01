@@ -2647,42 +2647,14 @@ impl ChatServer {
         Ok(())
     }
 
-    /// 启动 HTTP 服务（文件服务 + 管理 API 分端口）
-    async fn start_http_server(&self) -> Result<(), ServerError> {
-        // 初始化 Prometheus 指标（供 GET /metrics 暴露）
-        if crate::infra::metrics::init().is_err() {
-            // 已初始化或重复调用，忽略
-        } else {
-            info!("📊 Prometheus 指标采集已启用");
-            // G10 soak 需要：每 5s 采一次 tokio 存活 task 数写入 gauge。
-            crate::infra::metrics::spawn_tokio_task_sampler(5);
-
-            let redis = self.redis_client.clone();
-            let files = self.file_service.clone();
-            let messages = self.message_repository.clone();
-            tokio::spawn(async move {
-                use crate::infra::metrics::{observe_dependency, sample_dispatch_backlog};
-                let mut interval = tokio::time::interval(Duration::from_secs(15));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    tokio::join!(
-                        async {
-                            if let Some(redis) = &redis {
-                                observe_dependency("redis", redis.probe()).await;
-                            }
-                        },
-                        async {
-                            if files.default_source_is_s3() {
-                                observe_dependency("object_storage", files.probe_default_object_store()).await;
-                            }
-                        },
-                        sample_dispatch_backlog(&messages),
-                    );
-                }
-            });
+    async fn start_embedded_file_http(&self) -> Result<(), ServerError> {
+        use privchat_file::maintenance::Scope;
+        if Scope::select(self.file_service.private_completion(), self.file_service.s3_direct().is_some())
+            == Scope::Independent
+        {
+            info!("Independent File owns all upload endpoints");
+            return Ok(());
         }
-
         // ---- 文件服务（对外） ----
         let file_server = crate::http::FileHttpServer::new(
             self.file_service.clone(),
@@ -2727,6 +2699,47 @@ impl ChatServer {
             "✅ HTTP 文件服务器已启动（端口 {}，bind fail-fast + supervisor）",
             self.config.http_file_server_port
         );
+
+        Ok(())
+    }
+
+    /// 启动 HTTP 服务（文件服务 + 管理 API 分端口）
+    async fn start_http_server(&self) -> Result<(), ServerError> {
+        // 初始化 Prometheus 指标（供 GET /metrics 暴露）
+        if crate::infra::metrics::init().is_err() {
+            // 已初始化或重复调用，忽略
+        } else {
+            info!("📊 Prometheus 指标采集已启用");
+            // G10 soak 需要：每 5s 采一次 tokio 存活 task 数写入 gauge。
+            crate::infra::metrics::spawn_tokio_task_sampler(5);
+
+            let redis = self.redis_client.clone();
+            let files = self.file_service.clone();
+            let messages = self.message_repository.clone();
+            tokio::spawn(async move {
+                use crate::infra::metrics::{observe_dependency, sample_dispatch_backlog};
+                let mut interval = tokio::time::interval(Duration::from_secs(15));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
+                    tokio::join!(
+                        async {
+                            if let Some(redis) = &redis {
+                                observe_dependency("redis", redis.probe()).await;
+                            }
+                        },
+                        async {
+                            if files.default_source_is_s3() {
+                                observe_dependency("object_storage", files.probe_default_object_store()).await;
+                            }
+                        },
+                        sample_dispatch_backlog(&messages),
+                    );
+                }
+            });
+        }
+
+        self.start_embedded_file_http().await?;
 
         // ---- 管理 API（仅内网） ----
         let service_key_manager = Arc::new(crate::auth::ServiceKeyManager::new_master_key(

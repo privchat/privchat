@@ -78,7 +78,7 @@ class ReleaseTest(unittest.TestCase):
             self.lines[i] = json.dumps(row)
         signed = "PASS signed HTTPS File downloads and byte ranges on three objects"
         final = "remote File owners 2 bytes each 196608 published 3 claimed 3"
-        standby = "PASS two active Logic writers and synchronous standby with six file rows"
+        standby = "PASS two active Logic writers and synchronous standby with seven file rows"
         self.lines[-1:-1] = [
             "remote File owners 2 bytes each 65536 published 0 claimed 0",
             "remote File owners 2 bytes each 131072 published 1 claimed 1",

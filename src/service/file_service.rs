@@ -210,7 +210,7 @@ impl FileService {
     pub(crate) async fn run_file_maintenance(&self) -> Result<()> {
         use privchat_file::maintenance::Scope;
         let direct = self.s3_direct();
-        let private = self.proxy_opener.get().is_some_and(|o| o.completion_cluster.is_some());
+        let private = self.private_completion();
         let scope = Scope::select(private, direct.is_some());
         if scope == Scope::Independent {
             return std::future::pending().await;
@@ -226,6 +226,10 @@ impl FileService {
 
     pub fn proxy_owner_available(&self) -> bool {
         self.proxy_opener.get().is_none_or(|owner| owner.available())
+    }
+
+    pub(crate) fn private_completion(&self) -> bool {
+        self.proxy_opener.get().is_some_and(|o| o.completion_cluster.is_some())
     }
 
     pub fn uses_proxy_owners(&self) -> bool {
