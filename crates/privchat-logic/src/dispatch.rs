@@ -175,8 +175,6 @@ impl Store<'_> {
         event_id: Option<i64>,
         lease_token: i64,
     ) -> Result<Vec<ClaimedEvent>> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let deadline = now + LEASE_DURATION_MS;
         let rows = sqlx::query_as::<_, ClaimedEvent>(
             r#"
             WITH candidates AS (
@@ -186,17 +184,17 @@ impl Store<'_> {
                 WHERE r.state = 0
                   AND r.attempts < $1
                   AND o.status = 0
-                  AND r.next_attempt_at <= $2
-                  AND (r.lease_until IS NULL OR r.lease_until < $2)
-                  AND ($6::BIGINT IS NULL OR r.event_id = $6)
+                  AND r.next_attempt_at <= (extract(epoch FROM statement_timestamp()) * 1000)::bigint
+                  AND (r.lease_until IS NULL OR r.lease_until < (extract(epoch FROM statement_timestamp()) * 1000)::bigint)
+                  AND ($5::BIGINT IS NULL OR r.event_id = $5)
                 ORDER BY r.event_id, r.user_id
                 FOR UPDATE OF r SKIP LOCKED
-                LIMIT $3
+                LIMIT $2
             ), claimed AS (
                 UPDATE privchat_message_dispatch_recipient r
-                SET lease_owner = $4,
-                    lease_until = $5,
-                    lease_token = $7,
+                SET lease_owner = $3,
+                    lease_until = (extract(epoch FROM statement_timestamp()) * 1000)::bigint + $4::bigint,
+                    lease_token = $6,
                     attempts = r.attempts + 1
                 FROM candidates c
                 WHERE r.event_id = c.event_id AND r.user_id = c.user_id
@@ -216,10 +214,9 @@ impl Store<'_> {
             "#,
         )
         .bind(MAX_ATTEMPTS)
-        .bind(now)
         .bind(limit.clamp(1, 1_000))
         .bind(owner)
-        .bind(deadline)
+        .bind(LEASE_DURATION_MS)
         .bind(event_id)
         .bind(lease_token)
         .fetch_all(self.0)
@@ -235,11 +232,19 @@ impl Store<'_> {
         let mut event_ids = Vec::with_capacity(completions.len());
         let mut user_ids = Vec::with_capacity(completions.len());
         let mut lease_tokens = Vec::with_capacity(completions.len());
+        let mut attempts = Vec::with_capacity(completions.len());
+        let mut seen = std::collections::HashSet::with_capacity(completions.len());
         let mut states = Vec::with_capacity(completions.len());
         let mut errors = Vec::with_capacity(completions.len());
         let mut retry_times = Vec::with_capacity(completions.len());
 
         for entry in completions {
+            // A many-to-one UPDATE ... FROM would choose an arbitrary result
+            // and report success twice through the ordinal join.
+            if !seen.insert((entry.lease.event_id, entry.lease.user_id)) {
+                return Err(Error::Duplicate("duplicate dispatch completion".into()));
+            }
+            attempts.push(entry.lease.attempts);
             event_ids.push(entry.lease.event_id);
             user_ids.push(entry.lease.user_id);
             lease_tokens.push(entry.lease.lease_token);
@@ -253,11 +258,21 @@ impl Store<'_> {
                 SELECT *
                 FROM UNNEST(
                     $1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::SMALLINT[],
-                    $5::TEXT[], $6::BIGINT[]
+                    $5::TEXT[], $6::BIGINT[], $7::INTEGER[]
                 ) WITH ORDINALITY AS i(
                     event_id, user_id, lease_token, state, last_error,
-                    next_attempt_at, ordinal
+                    next_attempt_at, attempts, ordinal
                 )
+            ), locked AS MATERIALIZED (
+                -- Lock before checking wall time. A stalled UPDATE may
+                -- otherwise have evaluated its predicate before waiting.
+                SELECT i.*, r.lease_until
+                FROM input i JOIN privchat_message_dispatch_recipient r
+                  ON r.event_id = i.event_id AND r.user_id = i.user_id
+                WHERE r.state = 0 AND r.lease_token = i.lease_token
+                  AND r.attempts = i.attempts AND r.lease_owner IS NOT NULL
+                ORDER BY r.event_id, r.user_id
+                FOR UPDATE OF r
             ), updated AS (
                 UPDATE privchat_message_dispatch_recipient r
                 SET state = i.state,
@@ -265,9 +280,9 @@ impl Store<'_> {
                     next_attempt_at = i.next_attempt_at,
                     lease_owner = NULL,
                     lease_until = NULL
-                FROM input i
+                FROM locked i
                 WHERE r.event_id = i.event_id AND r.user_id = i.user_id
-                  AND r.state = 0 AND r.lease_token = i.lease_token
+                  AND i.lease_until >= (extract(epoch FROM clock_timestamp()) * 1000)::bigint
                 RETURNING r.event_id, r.user_id
             )
             SELECT i.ordinal, (u.event_id IS NOT NULL) AS updated
@@ -283,6 +298,7 @@ impl Store<'_> {
         .bind(&states)
         .bind(&errors)
         .bind(&retry_times)
+        .bind(&attempts)
         .fetch_all(self.0)
         .await
         .map_err(|e| Error::Database(format!("complete dispatch recipients failed: {e}")))?;
@@ -292,17 +308,17 @@ impl Store<'_> {
 
     /// A dead worker cannot finish its final attempt, and another worker
     /// must not claim attempt nine. Expire only after the lease is gone.
-    pub async fn expire_exhausted_leases(&self, now_ms: i64, limit: i64) -> Result<u64> {
+    pub async fn expire_exhausted_leases(&self, limit: i64) -> Result<u64> {
         let result = sqlx::query(
             r#"
             WITH expired AS (
                 SELECT event_id, user_id
                 FROM privchat_message_dispatch_recipient
                 WHERE state = 0 AND attempts >= $1
-                  AND (lease_until IS NULL OR lease_until < $2)
+                  AND (lease_until IS NULL OR lease_until < (extract(epoch FROM statement_timestamp()) * 1000)::bigint)
                 ORDER BY event_id, user_id
                 FOR UPDATE SKIP LOCKED
-                LIMIT $3
+                LIMIT $2
             )
             UPDATE privchat_message_dispatch_recipient r
             SET state = 3, lease_owner = NULL, lease_until = NULL,
@@ -313,7 +329,6 @@ impl Store<'_> {
             "#,
         )
         .bind(MAX_ATTEMPTS)
-        .bind(now_ms)
         .bind(limit.clamp(1, 1_000))
         .execute(self.0)
         .await

@@ -312,9 +312,9 @@ impl DispatchOutboxStore {
             .collect())
     }
 
-    async fn expire_exhausted_leases(&self, now_ms: i64, limit: i64) -> Result<u64> {
+    async fn expire_exhausted_leases(&self, limit: i64) -> Result<u64> {
         let expired = dispatch::Store(&self.pool)
-            .expire_exhausted_leases(now_ms, limit)
+            .expire_exhausted_leases(limit)
             .await?;
         if expired != 0 {
             crate::infra::metrics::record_dispatch_dead("lease_expired", expired);
@@ -324,8 +324,7 @@ impl DispatchOutboxStore {
     }
 
     async fn maintain_outbox(&self, limit: i64) -> Result<()> {
-        self.expire_exhausted_leases(chrono::Utc::now().timestamp_millis(), limit)
-            .await?;
+        self.expire_exhausted_leases(limit).await?;
         self.reconcile_terminal_parents(limit).await?;
         Ok(())
     }
@@ -1274,6 +1273,11 @@ mod tests {
         stale.lease_token ^= 1;
         let sent =
             |lease| DispatchCompletion::new(lease, Some(DispatchRecipientState::OnlineSent), None);
+        assert!(store.complete_many(&[sent(jobs[0].0), sent(jobs[0].0)]).await.is_err());
+        let mut old_attempt = jobs[0].0;
+        old_attempt.attempts += 1;
+        assert_eq!(store.complete_many(&[sent(old_attempt)]).await.unwrap(),
+            [RecipientDeliveryOutcome::Fenced]);
         let results = store
             .complete_many(&[sent(stale), sent(jobs[0].0)])
             .await
@@ -1341,6 +1345,11 @@ mod tests {
         .await
         .unwrap();
         assert!(lease_cleared);
+        // Late success must not cancel backoff before another worker claims.
+        assert_eq!(
+            store.complete(&claims[0], Some(DispatchRecipientState::OnlineSent), None).await.unwrap(),
+            RecipientDeliveryOutcome::Fenced
+        );
 
         store
             .complete(&claims[1], Some(DispatchRecipientState::OnlineSent), None)
@@ -1411,6 +1420,10 @@ mod tests {
         .execute(store.pool.as_ref())
         .await
         .unwrap();
+        assert_eq!(
+            store.complete(&abandoned[0], Some(DispatchRecipientState::OnlineSent), None).await.unwrap(),
+            RecipientDeliveryOutcome::Fenced
+        );
         let recovered = store
             .claim_event("replacement-worker", EVENT_ID as u64)
             .await
@@ -1650,6 +1663,20 @@ mod tests {
         .unwrap();
         assert_eq!(parent_status, 2);
         assert_eq!(dead_count, 2);
+        cleanup(&store).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_consume_one_lease_once() {
+        let _fixture_guard = crate::database_fixture_lock().lock().await;
+        let Some(store) = open_store().await else { return };
+        seed_outbox(&store).await;
+        let claims = store.claim_event("worker", EVENT_ID as u64).await.unwrap();
+        let retry = || store.complete(&claims[0], None, Some("retry"));
+        let (a, b) = tokio::join!(retry(), retry());
+        let results = [a.unwrap(), b.unwrap()];
+        assert_eq!(results.iter().filter(|r| matches!(r, RecipientDeliveryOutcome::Fenced)).count(), 1);
+        assert_eq!(results.iter().filter(|r| matches!(r, RecipientDeliveryOutcome::RetryScheduled { .. })).count(), 1);
         cleanup(&store).await;
     }
 
