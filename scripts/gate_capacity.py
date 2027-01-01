@@ -379,6 +379,12 @@ class Capacity:
         conn.sendall(self.frame)
         return self.receive(conn)
 
+    def advance_ping(self):
+        # Request IDs are scoped to a connection. Advance between completed
+        # rounds, before workers start, so a late pong cannot satisfy a new ping.
+        current = int.from_bytes(self.frame[4:8], "big")
+        self.frame = self.frame[:4] + ((current % 0xffffffff) + 1).to_bytes(4, "big") + self.frame[8:]
+
     def ping_round(self, pool, previous):
         # ramp() assigns sockets round-robin and pool.map preserves input order.
         # Never include a frame, exception text, address or TLS state in this log.
@@ -421,6 +427,7 @@ class Capacity:
             previous = len(self.sockets)
             self.ramp(pool,n)
             start = time.monotonic()
+            self.advance_ping()
             responses = self.ping_round(pool, previous)
             assert responses == n
             report_line("responses",n,"elapsed_s",round(time.monotonic()-start,3),flush=True)
@@ -430,6 +437,7 @@ class Capacity:
         for cycle in range(3):
             if cycle:
                 self.ramp(pool,10000)
+            self.advance_ping()
             responses = self.ping_round(pool, 0 if cycle else len(self.sockets))
             report_line("cycle", cycle+1, "responses", responses, flush=True)
             assert responses == 10000
@@ -455,6 +463,7 @@ class Capacity:
         report_line("delayed_round_trip_ms",round(1000*lag,1),flush=True)
         assert lag>=.075
         self.link.delay = 0
+        self.advance_ping()
         self.link.flow.clear()
         try:
             for conn in self.sockets:
@@ -467,14 +476,19 @@ class Capacity:
                 assert self.ping(healthy)
         finally:
             self.link.flow.set()
-        def response(s):
+        released = time.monotonic()
+        def response(index):
+            start = time.monotonic()
             try:
-                return self.receive(s)
+                return self.receive(self.sockets[index])
             except (EOFError, ConnectionResetError, ssl.SSLEOFError):
                 return False
             except socket.timeout:
+                report_line("pressure pong timeout", "socket_index", index, "reused", index == 0,
+                            "queue_ms", round((start - released) * 1000, 1),
+                            "read_ms", round((time.monotonic() - start) * 1000, 1))
                 return None
-        outcomes=list(pool.map(response,self.sockets))
+        outcomes=list(pool.map(response, range(len(self.sockets))))
         ok, closed, expired = (outcomes.count(value) for value in (True,False,None))
         report_line("peak=2048 responses",ok,"closed",closed,"timed_out",expired,flush=True)
         assert (ok,closed,expired)==(2048,152,0)

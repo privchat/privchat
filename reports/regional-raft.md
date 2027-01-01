@@ -2746,3 +2746,25 @@ SDK 5b38985 在一个事务内逐条写入消息，符合条件时只在最后�
 投票节点 3 的分组 1 在此窗口有 107 次 WAL 同步，平均耗时 25.874 毫秒。
 记录到一次 Logic 数据库应用错误和一次 Msg 投影 RPC 失败。
 尚无证据能把超时归因于单一环节。后续保持原有 12 秒门槛，按版本复测。
+
+### Capacity probe correlation and incomplete soak evidence
+
+The f9d873e release preflight failed the two-group stalled-link check with
+2,047 replies, 152 closures and one timeout. It did not qualify for soak.
+The probe reused the warm-up request ID on one session. Its previous log
+cannot identify which session timed out. Each new round now uses a fresh
+msgtrans message ID, checks the echoed ID and reports the timed-out socket
+index, reuse, reader queue and read times. Deadlines and required counts
+are unchanged.
+
+Using the same frozen f9d873e release binaries, three independent local
+two-Gate link runs each recorded 2,048 replies, 152 closures, zero timeouts,
+fixed-relay recovery after a 35-second cut and matching voter prefixes.
+The connection ramp returned 1,000, 5,000 and 10,000 responses and all
+three 10,000-session cycles drained successfully. The 59 probe and capacity
+audit tests passed. This does not establish the original timeout's cause
+or qualify the later signaling transport change.
+
+Earlier direct/routed runs for e862124, bcc1ea4 and 7351d66 ended without
+a final audit. Their logs contained 365/366, 213/213 and 151/151 JSON
+samples respectively. No samples are carried into a later 24-hour run.

@@ -14,6 +14,20 @@ from gate_msg_acceptance import burst_failure, report_lookup_failures, logic_fai
 
 
 class ConnectionProbe(unittest.TestCase):
+    def test_round_rejects_stale_pong_and_preserves_body(self):
+        cap = object.__new__(Capacity)
+        cap.frame = b"\x01\x00\x01\x02" + b"\xff" * 4 + bytes(8) + b"payload"
+        old = cap.frame
+        cap.advance_ping()
+        self.assertEqual(cap.frame, old[:4] + bytes.fromhex("00000001") + old[8:])
+        stale = Mock()
+        stale.recv.return_value = old[:2] + b"\x02" + old[3:16]
+        with self.assertRaises(AssertionError):
+            cap.receive(stale)
+        cap.advance_ping()
+        self.assertEqual(cap.frame[4:8], bytes.fromhex("00000002"))
+
+
     def test_timeout_keeps_stage_and_listener_without_retry_or_payload(self):
         for stage in ("send", "pong"):
             cap = object.__new__(Capacity)
