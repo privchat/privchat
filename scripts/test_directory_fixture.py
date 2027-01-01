@@ -449,11 +449,17 @@ class ProjectionEvidence(unittest.TestCase):
         promoted = lines[:idx] + [PG_PROMOTED] + lines[idx:]
         self.assertTrue(verify_projection_log(promoted, promotion=True)["pg_failover"])
         advanced = promoted + [
+            "File handoff coordinator 3 1",
             "PASS whole upload preflight miss and hit",
             "PASS SDK chunked upload resume metadata and dedup through Msg",
+            "PASS SDK upload token and offset survived coordinator change",
             lines[-1].replace("[9, 5]", "[10, 6]"),
             "PASS replacement Msg issued SDK upload with one File owner down",
             lines[-1].replace("[9, 5]", "[11, 6]")]
+        for wrong in ("3 3", "1 3", "3 0", "3 4"):
+            with self.assertRaises(ValueError):
+                verify_projection_log(promoted + ["File handoff coordinator " + wrong]
+                                      + advanced[len(promoted)+1:], promotion=True, catalog=True)
         for index in range(len(promoted), len(advanced)):
             with self.assertRaises(ValueError):
                 verify_projection_log(advanced[:index] + advanced[index+1:], promotion=True, catalog=True)

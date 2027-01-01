@@ -5845,3 +5845,21 @@ two-group applied positions agreed at [54, 17] before SDK upload, [59, 17]
 after File recovery and [73, 23] after both Gate probes. This checks a new
 upload after failover on one host. It leaves cross-host fencing, volume
 loss and 24-hour stability unverified.
+
+### Coordinator change during an SDK upload
+
+The routed crash stage now also kills the replacement coordinator during
+the new SDK upload while file-2 remains offline. A loopback relay holds
+the first status query after contiguous writes to file-1. Before sending
+that query to File it waits for a different serving Msg, a newer issuer
+lease and both Gate pools in a later term. It compares the token digest
+in memory across all requests and requires contiguous offsets, bytes on
+both sides of the switch and successful completion. The SDK checks the
+confirmed range, plaintext digest via get_url and both deduplication paths.
+The relay does not log headers or store the token.
+
+With the same frozen binary profile, the initial handoff was 1 to 2 and
+the in-flight handoff was 2 to 3. Voter comparisons after upload and Gate
+probes agreed at [60, 19] and [72, 27]. This is functional recovery with
+an intentionally delayed status request. It neither bounds failover latency
+nor exercises losing the volume that owns the partial upload.

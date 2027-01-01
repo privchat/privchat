@@ -1546,8 +1546,25 @@ with ExitStack() as stack:
             from phase3_upload import sdk_upload
             until(lambda: issuer_generation() > original_issuer, 30)
             generation = uploads.interrupt("file-2")
-            sdk_upload(tmp, sdk.with_name("chunked"), {**env, **sdk_env}, file_ports, sql,
-                       attempt_offset=uploads.attempt_offset)
+            from phase3_upload import upload_handoff
+            def switch_upload_owner():
+                old = args.leader
+                previous = issuer_generation()
+                assert previous > original_issuer
+                voters[old].kill()
+                assert voters[old].wait(timeout=8) == -signal.SIGKILL
+                def elected():
+                    return next((i for i, v in voters.items() if i != old and v.poll() is None
+                                 and up(int(seeds[i-1].split(":")[1]))), None)
+                args.leader = until(elected, 30)
+                launch(old)
+                until(registered_routes, 30)
+                until(lambda: issuer_generation() > previous, 30)
+                until(lambda: replacement_routes(tmp, endpoints, args.leader, term, complete=True), 30)
+                print("File handoff coordinator", old, args.leader, flush=True)
+            upload_handoff(file_ports["file-1"], switch_upload_owner, lambda port:
+                sdk_upload(tmp, sdk.with_name("chunked"), {**env, **sdk_env},
+                           {**file_ports, "file-1": port}, sql, attempt_offset=uploads.attempt_offset))
             uploads.require_survivor("file-2")
             uploads.restore("file-2", generation)
             verify_voters()

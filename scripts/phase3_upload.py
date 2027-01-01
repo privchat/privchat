@@ -260,3 +260,82 @@ class UploadProbe:
             print("PASS signed HTTPS File downloads and byte ranges on three objects", flush=True)
         print("remote File owners 2 bytes each", (part+1)*65536, "published", expected,
               "claimed", expected, flush=True)
+
+
+def upload_handoff(backend, switch, upload):
+    """Hold the SDK's first status request across coordinator loss on loopback."""
+    import hashlib
+    import http.client
+    import http.server
+    import threading
+
+    class Probe(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def relay(self):
+            self.connection.settimeout(10)
+            size = int(self.headers.get("Content-Length", "0"))
+            token = self.headers["X-Upload-Token"]
+            if not token or not 0 <= size <= 16 * 1024 * 1024:
+                raise ValueError("invalid upload request")
+            digest = hashlib.sha256(token.encode()).digest()
+            state = self.server
+            if state.digest is None:
+                state.digest = digest
+            if state.digest != digest or state.completed:
+                raise ValueError("unexpected upload session")
+            if self.command == "PUT":
+                if not size or self.path != f"/api/app/files/chunk?offset={state.offset}":
+                    raise ValueError("non-contiguous chunk")
+            elif self.command == "GET":
+                if self.path != "/api/app/files/status" or not state.offset or state.cut:
+                    raise ValueError("invalid handoff point")
+                state.cut = state.offset
+                switch()
+            elif self.path != "/api/app/files/complete" or not 0 < state.cut < state.offset:
+                raise ValueError("missing post-handoff chunk")
+            body = self.rfile.read(size)
+            if len(body) != size:
+                raise ValueError("short upload")
+            headers = {k: self.headers[k] for k in ("X-Upload-Token", "X-Chunk-SHA256", "Content-Type")
+                       if k in self.headers}
+            upstream = http.client.HTTPConnection("127.0.0.1", backend, timeout=15)
+            try:
+                upstream.request(self.command, self.path, body, headers)
+                response = upstream.getresponse()
+                data = response.read()
+                if response.status != 200:
+                    raise ValueError("File rejected request")
+            finally:
+                upstream.close()
+            if self.command == "PUT":
+                state.offset += size
+            state.completed = self.command == "POST"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_PUT = do_POST = relay
+
+    class Listener(http.server.HTTPServer):
+        digest = None
+        offset = cut = 0
+        completed = failed = False
+
+        def handle_error(self, request, client_address):
+            self.failed = True  # Never log headers, token or response body.
+
+    with Listener(("127.0.0.1", 0), Probe) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(.05,))
+        thread.start()
+        try:
+            upload(server.server_port)
+        finally:
+            server.shutdown()
+            thread.join()
+        if server.failed or not server.completed:
+            raise RuntimeError("missing contiguous File transfer across coordinator change")
+        print("PASS SDK upload token and offset survived coordinator change", flush=True)

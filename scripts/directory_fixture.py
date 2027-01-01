@@ -544,8 +544,14 @@ def verify_projection_log(lines, *, promotion=False, catalog=False):
     from raft_recovery_release import positions, PREFIX
     vectors = positions(lines, 2)
     if catalog:
-        expected.extend(["PASS whole upload preflight miss and hit",
+        switches = [line for line in lines if line.startswith("File handoff coordinator")]
+        if len(switches) != 1 or switches[0] not in {
+                f"File handoff coordinator {leaders[1]} {candidate}"
+                for candidate in (1, 2, 3) if candidate != leaders[1]}:
+            raise ValueError("missing second coordinator change during SDK upload")
+        expected.extend([switches[0], "PASS whole upload preflight miss and hit",
                          "PASS SDK chunked upload resume metadata and dedup through Msg",
+                         "PASS SDK upload token and offset survived coordinator change",
                          PREFIX, "PASS replacement Msg issued SDK upload with one File owner down",
                          PREFIX])
         if len(vectors) != 4 or vectors[1] == vectors[2] or vectors[2] == vectors[3]:
