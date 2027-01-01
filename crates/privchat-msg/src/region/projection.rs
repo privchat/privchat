@@ -27,22 +27,8 @@ impl Decode for BusinessImage {
     }
 }
 
-impl privchat_msg::image::Business for BusinessImage {
-    fn classify(bytes: &[u8]) -> Result<privchat_msg::image::Metadata> {
-        let image: Image = serde_json::from_slice(bytes)?;
-        image.validate()?;
-        Ok(privchat_msg::image::Metadata {
-            partition: match image {
-                Image::Rejected => None,
-                _ => Some(image.partition()?),
-            },
-            boundary: matches!(image, Image::Account(_)),
-        })
-    }
-}
-
 #[cfg(test)]
-type RemoteDecoder = privchat_msg::image::RemoteDecoder<storage::Reader, BusinessImage>;
+type RemoteDecoder = privchat_msg::image::RemoteDecoder<storage::Reader>;
 
 pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Result<()> {
     pool.repair_sequences(term).await
@@ -97,10 +83,10 @@ mod tests {
         image.validate()?;
         assert_eq!(image.position(), Some((7, 9)));
         assert_eq!(serde_json::to_value(&image)?, profile);
-        let (effects, meta) = common(&raw)?.unwrap();
+        let (effects, meta) = common(&raw)?;
         assert_eq!(effects.position, image.position());
         assert!(effects.requires_projection && !meta.boundary);
-        let route = placement(&raw, |_| panic!("unexpected fallback"))?;
+        let route = placement(&raw)?;
         assert_eq!(route.partition, image.partition()?);
         assert!(!route.delivery && route.scope.is_none());
         assert_eq!(RemoteDecoder::decode(raw.clone())?.into_wire()?, raw);
@@ -118,14 +104,14 @@ mod tests {
             let image: Image = serde_json::from_str(line)?;
             image.validate()?;
             assert_eq!(serde_json::to_string(&image)?, line);
-            let route = placement(line.as_bytes(), |_| panic!("unexpected fallback"))?;
+            let route = placement(line.as_bytes())?;
             assert_eq!(route.partition, image.partition()?);
             let legacy = format!(" {line}");
-            let old = placement(legacy.as_bytes(), routes::classify)?;
+            let old = placement(legacy.as_bytes())?;
             assert_eq!(old.partition, route.partition);
         }
         let bytes = routes::series_item(4, 1, 10)?;
-        let route = placement(&bytes, |_| panic!("unexpected fallback"))?;
+        let route = placement(&bytes)?;
         assert_eq!(route.scope, Some((7, 1)));
         assert!(!route.delivery);
         Ok(())
@@ -163,7 +149,7 @@ mod tests {
             }))?,
         ] {
             let local = BusinessImage::decode(bytes.clone())?;
-            assert_eq!(privchat_msg::image::placement(&bytes, routes::classify)?.partition, local.partition()?);
+            assert_eq!(privchat_msg::image::placement(&bytes)?.partition, local.partition()?);
             let remote = RemoteDecoder::decode(bytes.clone())?;
             let RouteWrite::Check { partition, epoch } = RemoteDecoder::route(&config, &ctx, &remote)? else {
                 anyhow::bail!("missing partition check")

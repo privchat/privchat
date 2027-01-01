@@ -8,28 +8,6 @@ use sqlx::PgPool;
 
 const LIMIT: u64 = 64 * 1024;
 
-// The existing JSON projection and WAL must retain native JSON values.
-// Only the non-self-describing binary RPC needs a length-delimited JSON field.
-pub(super) mod optional_json {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use serde_json::Value;
-    pub fn serialize<S: Serializer>(v: &Option<Value>, s: S) -> Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            return v.serialize(s);
-        }
-        v.as_ref().map(Value::to_string).serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
-        if d.is_human_readable() {
-            return Option::deserialize(d);
-        }
-        Option::<String>::deserialize(d)?
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Create(Box<CreateLoginLogRequest>),
@@ -205,7 +183,7 @@ impl Request {
         };
         if let Some(change) = change {
             change.validate()?;
-            change.persist(tx).await?;
+            super::persist(&change, tx).await?;
         }
         Ok(answer)
     }

@@ -2,7 +2,7 @@
 //! and a lazy ingress future. Neither the WAL nor the remote path needs SQL.
 use crate::{
     bootstrap::{self, Bound, Projector, Workers},
-    image::{Business, RemoteDecoder},
+    image::RemoteDecoder,
     projector::Journal,
     quorum::Reads,
     series::Routes,
@@ -23,7 +23,7 @@ pub struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
-    pub async fn remote<J: Journal + 'static, B: Business>(
+    pub async fn remote<J: Journal + 'static>(
         self,
         projects: Vec<Projector>,
         remote: Remote,
@@ -37,7 +37,7 @@ impl Coordinator<'_> {
         let (_, workers) = bootstrap::start::<RemoteStartup, J, _>(
             projects,
             &(remote.clone(), i64::try_from(term)?),
-            Bound::run::<RemoteDecoder<J, B>>,
+            Bound::run::<RemoteDecoder<J>>,
         )
         .await?;
         self.serve(

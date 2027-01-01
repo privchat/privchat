@@ -24,7 +24,6 @@ use tokio::{
 pub use kernel::image::Placement;
 
 pub struct Hooks {
-    pub classify: fn(&[u8]) -> Result<Placement>,
     pub reached: fn(),
 }
 
@@ -276,10 +275,7 @@ impl Client {
     }
 
     pub async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
-        self.route_with(bytes, |data| {
-            kernel::image::placement(data, self.hooks.classify)
-        })
-        .await
+        self.route_with(bytes, kernel::image::placement).await
     }
 
     async fn route_with(
@@ -425,14 +421,6 @@ async fn check_projected_write(
     let (projector, original) = watch::channel(40);
     let client = Client {
         hooks: Hooks {
-            classify: |data| {
-                ensure!(data == b"opaque", "invalid fixture");
-                Ok(Placement {
-                    partition: 0,
-                    delivery: false,
-                    scope: None,
-                })
-            },
             reached: || panic!("unexpected read barrier"),
         },
         leaders: Default::default(),
@@ -450,7 +438,7 @@ async fn check_projected_write(
     let typed = proposal.is_some();
     let mut write = match proposal {
         Some(proposal) => client.replicate_timeline(proposal),
-        None => client.replicate_projected(b"opaque".to_vec()),
+        None => client.replicate_projected(br#""Rejected""#.to_vec()),
     };
     assert!(futures::poll!(&mut write).is_pending());
     let (data, context, answer) = match queue.try_recv()? {
@@ -460,11 +448,11 @@ async fn check_projected_write(
     };
     if typed {
         assert_eq!(
-            kernel::image::common(&data)?.unwrap().1.partition,
+            kernel::image::common(&data)?.1.partition,
             Some(partition)
         );
     } else {
-        assert_eq!(data, b"opaque");
+        assert_eq!(data, br#""Rejected""#);
     }
     assert_eq!(
         context,

@@ -27,6 +27,7 @@ tokio = { version = "1", features = ["sync"], optional = true }
 thiserror = { version = "1", optional = true }
 
 [features]
+identity-records = ["dep:chrono"]
 group-records = ["dep:chrono", "dep:bincode", "dep:privchat-protocol"]
 directory-link = ["dep:url", "dep:msgtrans", "dep:tokio", "tokio/time", "tokio/rt", "tokio/macros"]
 msg-ingress = ["dep:tokio", "dep:thiserror", "dep:privchat-protocol", "dep:flatbuffers", "dep:hmac", "dep:sha2"]

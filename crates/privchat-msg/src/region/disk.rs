@@ -1,5 +1,5 @@
 //! Decode the legacy business image for both live apply and cold WAL replay.
-use super::{regional, storage};
+use super::storage;
 use anyhow::Result;
 #[cfg(test)]
 pub(super) use storage::view;
@@ -10,20 +10,10 @@ pub(super) type Disk = storage::Disk<BusinessImage>;
 
 impl storage::Inspect for BusinessImage {
     fn inspect(bytes: &[u8]) -> Result<storage::Effects> {
-        if let Some((effects, _)) = privchat_msg::image::common(bytes)? {
-            return Ok(storage::Effects {
-                position: effects.position,
-                requires_projection: effects.requires_projection,
-            });
-        }
-        let image: regional::Image = serde_json::from_slice(bytes)?;
-        image.validate()?;
-        let ordinary = matches!(&image, regional::Image::Delivered(_))
-            || matches!(&image, regional::Image::V1(ev)
-                if ev.message.is_some() && ev.revoke.is_none() && ev.rename.is_none());
+        let (effects, _) = privchat_msg::image::common(bytes)?;
         Ok(storage::Effects {
-            position: image.position(),
-            requires_projection: !ordinary,
+            position: effects.position,
+            requires_projection: effects.requires_projection,
         })
     }
 }

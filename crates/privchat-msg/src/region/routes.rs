@@ -30,15 +30,6 @@ pub(super) fn projection_write(
     privchat_msg::routing::projection_write(c, ctx, key)
 }
 
-// Restrict the exemption to ordinary, registry-keyed sends. Anything
-// touching policy, attachments, dedup keys or multiple timelines is global.
-pub(super) fn message_scope(image: &regional::Image) -> Option<(u64, u64)> {
-    let regional::Image::V1(e) = image else {
-        return None;
-    };
-    e.message_scope()
-}
-
 #[cfg(test)]
 impl Client {
     pub(super) async fn read_route(
@@ -47,16 +38,6 @@ impl Client {
     ) -> Result<tokio::sync::RwLockReadGuard<'_, Option<Route>>> {
         route_guard(&self.routes[partition], ROUTE_WAIT).await
     }
-}
-
-pub(super) fn classify(bytes: &[u8]) -> Result<client::Placement> {
-    let image: regional::Image = serde_json::from_slice(bytes)?;
-    image.validate()?;
-    Ok(client::Placement {
-        partition: partition(&image)?,
-        delivery: matches!(image, regional::Image::Delivered(_)),
-        scope: message_scope(&image),
-    })
 }
 
 #[test]

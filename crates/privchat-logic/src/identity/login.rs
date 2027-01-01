@@ -5,58 +5,39 @@ use uuid::Uuid;
 pub mod history;
 pub mod planning;
 pub mod standalone;
-/// 登录日志记录
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow)]
-pub struct LoginLog {
-    pub log_id: i64,
-    pub user_id: i64,
-    pub device_id: Uuid,
+use privchat_internal::session_record::optional_json;
+pub use privchat_internal::session_record::{LoginAudit, LoginLog};
 
-    // Token 信息
-    pub token_jti: String,
-    pub token_created_at: i64,
-    pub token_first_used_at: i64,
-
-    // 设备信息
-    pub device_type: String,
-    pub device_name: Option<String>,
-    pub device_model: Option<String>,
-    pub os_version: Option<String>,
-    pub app_id: String,
-    pub app_version: Option<String>,
-
-    // 网络信息
-    pub ip_address: String,
-    pub user_agent: Option<String>,
-
-    // 登录方式
-    pub login_method: String,
-    pub auth_source: Option<String>,
-
-    // 安全信息
-    pub status: i16, // 0: Success, 1: Suspicious, 2: Blocked
-    pub risk_score: i16,
-    #[serde(with = "planning::optional_json", default)]
-    pub risk_factors: Option<serde_json::Value>, // JSONB
-    pub is_new_device: bool,
-    pub is_new_location: bool,
-
-    // 通知状态
-    pub notification_sent: bool,
-    pub notification_method: Option<String>,
-    pub notification_sent_at: Option<i64>,
-
-    // 其他
-    #[serde(with = "planning::optional_json", default)]
-    pub metadata: Option<serde_json::Value>, // JSONB
-    pub created_at: i64,
-}
-
-impl LoginLog {
-    /// 是否为可疑登录
-    pub fn is_suspicious(&self) -> bool {
-        self.status == 1 || self.risk_score > 70
-    }
+fn login_row(row: sqlx::postgres::PgRow) -> sqlx::Result<LoginLog> {
+    use sqlx::Row as _;
+    Ok(LoginLog {
+        log_id: row.try_get("log_id")?,
+        user_id: row.try_get("user_id")?,
+        device_id: row.try_get("device_id")?,
+        token_jti: row.try_get("token_jti")?,
+        token_created_at: row.try_get("token_created_at")?,
+        token_first_used_at: row.try_get("token_first_used_at")?,
+        device_type: row.try_get("device_type")?,
+        device_name: row.try_get("device_name")?,
+        device_model: row.try_get("device_model")?,
+        os_version: row.try_get("os_version")?,
+        app_id: row.try_get("app_id")?,
+        app_version: row.try_get("app_version")?,
+        ip_address: row.try_get("ip_address")?,
+        user_agent: row.try_get("user_agent")?,
+        login_method: row.try_get("login_method")?,
+        auth_source: row.try_get("auth_source")?,
+        status: row.try_get("status")?,
+        risk_score: row.try_get("risk_score")?,
+        risk_factors: row.try_get("risk_factors")?,
+        is_new_device: row.try_get("is_new_device")?,
+        is_new_location: row.try_get("is_new_location")?,
+        notification_sent: row.try_get("notification_sent")?,
+        notification_method: row.try_get("notification_method")?,
+        notification_sent_at: row.try_get("notification_sent_at")?,
+        metadata: row.try_get("metadata")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 /// 创建登录日志的请求（简化版）
@@ -81,120 +62,79 @@ pub struct CreateLoginLogRequest {
     pub is_new_device: bool,
     pub is_new_location: bool,
     pub risk_factors: Option<Vec<String>>,
-    #[serde(with = "planning::optional_json", default)]
+    #[serde(with = "optional_json", default)]
     pub metadata: Option<serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub enum LoginAudit {
-    Created(Box<LoginLog>),
-    Notified {
-        user: i64,
-        id: i64,
-        method: String,
-        at: i64,
-    },
-    // Explicit intent keeps replay independent of current policy and token age.
-    Queued(Box<LoginLog>),
-}
-impl LoginAudit {
-    pub fn user(&self) -> i64 {
-        match self {
-            Self::Created(row) | Self::Queued(row) => row.user_id,
-            Self::Notified { user, .. } => *user,
-        }
-    }
-    pub fn validate(&self) -> Result<()> {
-        ensure!(self.user() > 0, "invalid audit user");
-        if let Self::Queued(row) = self {
-            ensure!(row.is_new_device, "queued login requires a new device");
-        }
-        match self {
-            Self::Created(row) | Self::Queued(row) => ensure!(
-                row.log_id > 0
-                    && !row.token_jti.is_empty()
-                    && row.created_at > 0
-                    && row.token_first_used_at > 0
-                    && !row.notification_sent
-                    && row.notification_sent_at.is_none()
-                    && row.notification_method.is_none(),
-                "invalid audit record"
-            ),
-            Self::Notified { id, method, at, .. } => ensure!(
-                *id > 0 && *at > 0 && !method.is_empty(),
-                "invalid notification receipt"
-            ),
-        }
-        Ok(())
-    }
-    pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-        match self {
-            Self::Created(row) | Self::Queued(row) => {
-                let inserted=sqlx::query("INSERT INTO privchat_login_logs
-                (log_id,user_id,device_id,token_jti,token_created_at,token_first_used_at,
-                 device_type,device_name,device_model,os_version,app_id,app_version,ip_address,
-                 user_agent,login_method,auth_source,status,risk_score,is_new_device,is_new_location,
-                 risk_factors,metadata,created_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
-                ON CONFLICT(log_id) DO NOTHING")
-                    .bind(row.log_id).bind(row.user_id).bind(row.device_id).bind(&row.token_jti)
-                    .bind(row.token_created_at).bind(row.token_first_used_at).bind(&row.device_type)
-                    .bind(&row.device_name).bind(&row.device_model).bind(&row.os_version).bind(&row.app_id)
-                    .bind(&row.app_version).bind(&row.ip_address).bind(&row.user_agent).bind(&row.login_method)
-                    .bind(&row.auth_source).bind(row.status).bind(row.risk_score).bind(row.is_new_device)
-                    .bind(row.is_new_location).bind(&row.risk_factors).bind(&row.metadata).bind(row.created_at)
-                    .execute(&mut **tx).await?;
-                if inserted.rows_affected() == 1 && matches!(self, Self::Queued(_)) {
-                    sqlx::query("INSERT INTO public.privchat_login_notices(log_id) VALUES($1)")
-                        .bind(row.log_id).execute(&mut **tx).await?;
-                }
-                if inserted.rows_affected() == 0 {
-                    let mut old = sqlx::query_as::<_, LoginLog>(
-                        "SELECT * FROM privchat_login_logs WHERE log_id=$1 FOR UPDATE",
-                    )
+pub async fn persist(command: &LoginAudit, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    match command {
+        LoginAudit::Created(row) | LoginAudit::Queued(row) => {
+            let inserted=sqlx::query("INSERT INTO privchat_login_logs
+            (log_id,user_id,device_id,token_jti,token_created_at,token_first_used_at,
+             device_type,device_name,device_model,os_version,app_id,app_version,ip_address,
+             user_agent,login_method,auth_source,status,risk_score,is_new_device,is_new_location,
+             risk_factors,metadata,created_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+            ON CONFLICT(log_id) DO NOTHING")
+                .bind(row.log_id).bind(row.user_id).bind(row.device_id).bind(&row.token_jti)
+                .bind(row.token_created_at).bind(row.token_first_used_at).bind(&row.device_type)
+                .bind(&row.device_name).bind(&row.device_model).bind(&row.os_version).bind(&row.app_id)
+                .bind(&row.app_version).bind(&row.ip_address).bind(&row.user_agent).bind(&row.login_method)
+                .bind(&row.auth_source).bind(row.status).bind(row.risk_score).bind(row.is_new_device)
+                .bind(row.is_new_location).bind(&row.risk_factors).bind(&row.metadata).bind(row.created_at)
+                .execute(&mut **tx).await?;
+            if inserted.rows_affected() == 1 && matches!(command, LoginAudit::Queued(_)) {
+                sqlx::query("INSERT INTO public.privchat_login_notices(log_id) VALUES($1)")
                     .bind(row.log_id)
-                    .fetch_one(&mut **tx)
+                    .execute(&mut **tx)
                     .await?;
-                    old.notification_sent = false;
-                    old.notification_method = None;
-                    old.notification_sent_at = None;
-                    ensure!(
-                        serde_json::to_value(old)? == serde_json::to_value(row)?,
-                        "audit ID collision"
-                    );
-                }
             }
-            Self::Notified {
-                user,
-                id,
-                method,
-                at,
-            } => {
-                let n=sqlx::query("UPDATE privchat_login_logs SET notification_sent=true,notification_method=$3,notification_sent_at=$4
-                    WHERE log_id=$1 AND user_id=$2 AND NOT notification_sent")
-                    .bind(id).bind(user).bind(method).bind(at).execute(&mut **tx).await?;
-                if n.rows_affected() == 0 {
-                    let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_login_logs
-                        WHERE log_id=$1 AND user_id=$2 AND notification_sent AND notification_method=$3 AND notification_sent_at=$4)")
-                        .bind(id).bind(user).bind(method).bind(at).fetch_one(&mut **tx).await?;
-                    ensure!(same, "missing or conflicting audit receipt");
-                }
+            if inserted.rows_affected() == 0 {
+                let mut old =
+                    sqlx::query("SELECT * FROM privchat_login_logs WHERE log_id=$1 FOR UPDATE")
+                        .bind(row.log_id)
+                        .try_map(login_row)
+                        .fetch_one(&mut **tx)
+                        .await?;
+                old.notification_sent = false;
+                old.notification_method = None;
+                old.notification_sent_at = None;
+                ensure!(
+                    serde_json::to_value(old)? == serde_json::to_value(row)?,
+                    "audit ID collision"
+                );
             }
         }
-        Ok(())
+        LoginAudit::Notified {
+            user,
+            id,
+            method,
+            at,
+        } => {
+            let n=sqlx::query("UPDATE privchat_login_logs SET notification_sent=true,notification_method=$3,notification_sent_at=$4
+                WHERE log_id=$1 AND user_id=$2 AND NOT notification_sent")
+                .bind(id).bind(user).bind(method).bind(at).execute(&mut **tx).await?;
+            if n.rows_affected() == 0 {
+                let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_login_logs
+                    WHERE log_id=$1 AND user_id=$2 AND notification_sent AND notification_method=$3 AND notification_sent_at=$4)")
+                    .bind(id).bind(user).bind(method).bind(at).fetch_one(&mut **tx).await?;
+                ensure!(same, "missing or conflicting audit receipt");
+            }
+        }
     }
+    Ok(())
 }
 
 pub async fn plan(
     tx: &mut Transaction<'_, Postgres>,
     req: CreateLoginLogRequest,
 ) -> Result<(LoginLog, bool)> {
-    if let Some(old) = sqlx::query_as::<_, LoginLog>(
-        "SELECT * FROM privchat_login_logs WHERE token_jti=$1 ORDER BY log_id LIMIT 1",
-    )
-    .bind(&req.token_jti)
-    .fetch_optional(&mut **tx)
-    .await?
+    if let Some(old) =
+        sqlx::query("SELECT * FROM privchat_login_logs WHERE token_jti=$1 ORDER BY log_id LIMIT 1")
+            .bind(&req.token_jti)
+            .try_map(login_row)
+            .fetch_optional(&mut **tx)
+            .await?
     {
         ensure!(
             old.user_id == req.user_id && old.device_id == req.device_id,
@@ -213,7 +153,12 @@ pub async fn plan(
     Ok((materialize(req, log_id, now, is_new_device)?, true))
 }
 
-fn materialize(req: CreateLoginLogRequest, log_id: i64, now: i64, is_new_device: bool) -> Result<LoginLog> {
+fn materialize(
+    req: CreateLoginLogRequest,
+    log_id: i64,
+    now: i64,
+    is_new_device: bool,
+) -> Result<LoginLog> {
     Ok(LoginLog {
         log_id,
         user_id: req.user_id,
@@ -244,11 +189,10 @@ fn materialize(req: CreateLoginLogRequest, log_id: i64, now: i64, is_new_device:
     })
 }
 pub async fn lock(tx: &mut Transaction<'_, Postgres>, id: i64) -> Result<LoginLog> {
-    let row = sqlx::query_as::<_, LoginLog>(
-        "SELECT * FROM privchat_login_logs WHERE log_id=$1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let row = sqlx::query("SELECT * FROM privchat_login_logs WHERE log_id=$1 FOR UPDATE")
+        .bind(id)
+        .try_map(login_row)
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(row)
 }

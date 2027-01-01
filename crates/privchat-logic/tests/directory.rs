@@ -2307,7 +2307,7 @@ async fn audit_planning(
     };
     assert!(!exists(id).await?);
     let mut tx = pool.begin().await?;
-    LoginAudit::Created(row.clone()).persist(&mut tx).await?;
+    privchat_logic::identity::login::persist(&LoginAudit::Created(row.clone()), &mut tx).await?;
     tx.commit().await?;
     let Reply::Login {
         row: old,
@@ -2361,13 +2361,7 @@ async fn audit_planning(
         .await?
     );
     let mut tx = pool.begin().await?;
-    LoginAudit::Notified {
-        user,
-        id,
-        method,
-        at,
-    }
-    .persist(&mut tx)
+    privchat_logic::identity::login::persist(&LoginAudit::Notified { user, id, method, at }, &mut tx)
     .await?;
     tx.commit().await?;
     assert!(matches!(
@@ -2404,8 +2398,7 @@ async fn audit_history(
     second.token_jti = Uuid::new_v4().to_string();
     second.is_new_device = false;
     let mut tx = pool.begin().await?;
-    LoginAudit::Created(Box::new(second.clone()))
-        .persist(&mut tx)
+    privchat_logic::identity::login::persist(&LoginAudit::Created(Box::new(second.clone())), &mut tx)
         .await?;
     tx.commit().await?;
     let q = LoginLogQuery {
@@ -2636,7 +2629,7 @@ async fn check_device_commands(
     remote: &privchat_internal::directory_link::moderation::Remote<'_>,
     user: i64,
 ) -> Result<()> {
-    use privchat_logic::identity::device::{command::{self, Action, Command, Outcome}, session};
+    use privchat_logic::identity::device::{command::{self, Action, Command, Outcome}, persist, session};
     let id = Uuid::new_v4();
     let register = |kind: &str| Action::Register {
         id, kind: kind.into(), name: "test".into(), model: "test".into(),
@@ -2650,15 +2643,15 @@ async fn check_device_commands(
     assert_eq!(session(pool, user, id).await?, None);
     let image = image.unwrap();
     let mut tx = pool.begin().await?;
-    image.persist(&mut tx).await?;
-    image.persist(&mut tx).await?;
+    persist(&image, &mut tx).await?;
+    persist(&image, &mut tx).await?;
     tx.commit().await?;
     assert_eq!(session(pool, user, id).await?, Some((1, 0)));
     let (result, image) = command::remote(remote, &request(register("ohos")), true).await?;
     assert!(matches!(result, Outcome::Registered(false, 2)));
     assert_eq!(session(pool, user, id).await?, Some((1, 0)));
     let mut tx = pool.begin().await?;
-    image.unwrap().persist(&mut tx).await?;
+    persist(&image.unwrap(), &mut tx).await?;
     tx.commit().await?;
     for (version, now, ip) in [(2, 200, "127.0.0.2"), (1, 300, "127.0.0.3"), (2, 150, "127.0.0.4")] {
         let q = Command { user, now, action: Action::Observe(id, version, ip.into()) };
@@ -2686,7 +2679,7 @@ async fn check_device_commands(
     ] {
         let (_, image) = command::remote(remote, &request(action), true).await?;
         let mut tx = pool.begin().await?;
-        image.unwrap().persist(&mut tx).await?;
+        persist(&image.unwrap(), &mut tx).await?;
         tx.commit().await?;
         assert_eq!(session(pool, user, id).await?, Some(expected));
     }
@@ -2697,7 +2690,7 @@ async fn check_device_commands(
         let (result, image) = command::remote(remote, &request(register("ios")), true).await?;
         let Outcome::Registered(false, version) = result else { anyhow::bail!("expected re-login") };
         let mut tx = pool.begin().await?;
-        image.unwrap().persist(&mut tx).await?;
+        persist(&image.unwrap(), &mut tx).await?;
         tx.commit().await?;
         let expected = if state == 3 { 0 } else { state };
         assert_eq!(session(pool, user, id).await?, Some((version, expected)));

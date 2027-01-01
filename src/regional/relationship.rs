@@ -203,7 +203,7 @@ impl PairWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use privchat_logic::relationship::State;
+    use privchat_logic::relationship::load_state;
     #[tokio::test]
     #[ignore = "requires migrated isolated PostgreSQL"]
     async fn regional_relationship_replay_in_postgres() -> Result<()> {
@@ -229,7 +229,7 @@ mod tests {
             .bind(b)
             .execute(&mut *tx)
             .await?;
-        let before = State::load(&mut tx, pair).await?;
+        let before = load_state(&mut tx, pair).await?;
         sqlx::query("SAVEPOINT start_pair")
             .execute(&mut *tx)
             .await?;
@@ -252,7 +252,7 @@ mod tests {
         .bind(a)
         .execute(&mut *tx)
         .await?;
-        let after = State::load(&mut tx, pair).await?;
+        let after = load_state(&mut tx, pair).await?;
         let change = pending.prepare(&mut tx, None).await?.unwrap();
         let image = Image::Relationship(Box::new(change));
         let image: Image = serde_json::from_slice(&serde_json::to_vec(&image)?)?;
@@ -263,10 +263,10 @@ mod tests {
         sqlx::query("ROLLBACK TO start_pair")
             .execute(&mut *tx)
             .await?;
-        assert_eq!(State::load(&mut tx, pair).await?, before);
+        assert_eq!(load_state(&mut tx, pair).await?, before);
         image.persist(&mut tx).await?;
         image.persist(&mut tx).await?;
-        assert_eq!(State::load(&mut tx, pair).await?, after);
+        assert_eq!(load_state(&mut tx, pair).await?, after);
         sqlx::query("UPDATE privchat_friendships SET status=2 WHERE user_id=$1 AND friend_id=$2")
             .bind(a)
             .bind(b)

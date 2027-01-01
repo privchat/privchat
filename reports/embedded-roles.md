@@ -5149,3 +5149,22 @@ two with four groups, all three unaffected workers exceeded 12 seconds
 durable messages were verified. One projection failure is expected from
 the trigger. The host was shared with builds and tests. Neither the cause
 of the delay nor an end-to-end improvement from this change is established.
+
+### Complete Msg WAL decoding without a root-package fallback
+
+Msg decodes the 19 current operations directly, including session changes,
+push registrations, login audits, friendships, blocks and assistant bindings.
+Placement, applied effects and remote projection share the same typed decoder.
+Whitespace and escaped JSON tags follow the same validation path. Unknown
+variants fail closed. The original allocation is forwarded to Logic. SQL
+row mapping, preconditions and business writes remain in Logic. The binary
+still uses the root coordinator and embedded projection adapter.
+
+Local tests passed for the Msg library (118), binary (113), Logic (41),
+three PostgreSQL recovery cases and directory moderation. The root library
+passed 627 default tests and 24 opt-in cases with isolated PostgreSQL and
+Redis. The comment-only presence test was excluded. Multi-Gate standalone
+and two-group routed failure injection used dev Msg and Logic with release
+Gate/File 3507a9e and SDK 162e366. Logic replacement, PostgreSQL promotion,
+leader loss and a lost ACK recovered one commit in 15.524 s, with matching
+prefixes [54, 17]. This does not measure release throughput.

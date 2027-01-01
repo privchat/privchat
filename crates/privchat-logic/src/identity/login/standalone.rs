@@ -17,7 +17,7 @@ pub async fn create(pool: &PgPool, req: CreateLoginLogRequest) -> Result<(LoginL
     if created {
         let audit = LoginAudit::Created(Box::new(row.clone()));
         audit.validate()?;
-        audit.persist(&mut tx).await?;
+        super::persist(&audit, &mut tx).await?;
     }
     tx.commit().await?;
     Ok((row, created))
@@ -49,7 +49,7 @@ pub async fn notify(pool: &PgPool, id: i64, method: &str, at: i64) -> Result<()>
         at,
     };
     audit.validate()?;
-    audit.persist(&mut tx).await?;
+    super::persist(&audit, &mut tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -75,6 +75,6 @@ pub async fn recent_ips(pool: &PgPool, user: i64, since: i64) -> Result<Vec<Stri
 }
 
 pub async fn suspicious(pool: &PgPool, limit: i64) -> Result<Vec<LoginLog>> {
-    Ok(sqlx::query_as("SELECT * FROM privchat_login_logs WHERE status=1 OR risk_score>70 ORDER BY created_at DESC, log_id DESC LIMIT $1")
-        .bind(limit).fetch_all(pool).await?)
+    Ok(sqlx::query("SELECT * FROM privchat_login_logs WHERE status=1 OR risk_score>70 ORDER BY created_at DESC, log_id DESC LIMIT $1")
+        .bind(limit).try_map(super::login_row).fetch_all(pool).await?)
 }

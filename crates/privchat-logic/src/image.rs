@@ -199,11 +199,11 @@ impl Image {
                 persist_event(&j.notice, tx).await
             }
             Self::GroupProfile(p) => persist_profile(p, tx).await,
-            Self::Push(p) => p.persist(tx).await,
+            Self::Push(p) => push::persist(p, tx).await,
             Self::Account(a) => a.persist(tx).await,
             Self::Refresh(r) => r.persist(tx).await,
             Self::LoginAudit(log) => {
-                log.persist(tx).await?;
+                login::persist(log, tx).await?;
                 // Only the committed projection may retire a reminder. Planner
                 // previews must not consume the pending work.
                 if let login::LoginAudit::Notified { id, method, .. } = log {
@@ -216,8 +216,8 @@ impl Image {
                 }
                 Ok(())
             }
-            Self::Device(d) => d.persist(tx).await,
-            Self::Relationship(r) => r.persist(tx).await,
+            Self::Device(d) => device::persist(d, tx).await,
+            Self::Relationship(r) => relationship::persist(r, tx).await,
             Self::Preference(c) => c.persist(tx).await,
             Self::RepairDirect(direct) => direct.persist(tx).await,
             Self::CreateDirect(direct) => direct.persist(tx).await,

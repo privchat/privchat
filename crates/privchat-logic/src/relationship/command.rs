@@ -339,7 +339,7 @@ pub async fn execute(pool: &PgPool, q: &Command, plan: bool) -> Result<Reply> {
     let outcome = q.apply(&mut tx).await?;
     let image = pending.prepare(&mut tx, None).await?;
     if let Some(change) = &image {
-        change.persist(&mut tx).await?
+        super::persist(change, &mut tx).await?
     }
     tx.rollback().await?;
     let result = (outcome, image);

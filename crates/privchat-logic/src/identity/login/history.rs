@@ -72,7 +72,12 @@ impl LoginLogQuery {
 
     // Compatibility for callers requiring full rows rather than the admin projection.
     pub async fn rows(&self, pool: &PgPool) -> Result<Vec<LoginLog>> {
-        Ok(self.ordered("*").build_query_as().fetch_all(pool).await?)
+        Ok(self
+            .ordered("*")
+            .build()
+            .try_map(super::login_row)
+            .fetch_all(pool)
+            .await?)
     }
 
     pub async fn count(&self, pool: &PgPool) -> Result<i64> {
@@ -144,12 +149,11 @@ impl Request {
                 Ok(Answer::Page { total, logs })
             }
             Self::Detail(id) => {
-                let row = sqlx::query_as::<_, LoginLog>(
-                    "SELECT * FROM privchat_login_logs WHERE log_id=$1",
-                )
-                .bind(id)
-                .fetch_optional(pool)
-                .await?;
+                let row = sqlx::query("SELECT * FROM privchat_login_logs WHERE log_id=$1")
+                    .bind(id)
+                    .try_map(super::login_row)
+                    .fetch_optional(pool)
+                    .await?;
                 Ok(Answer::Detail(row.map(Box::new)))
             }
         }

@@ -121,7 +121,6 @@ use client::Client;
 
 const HOOKS: client::Hooks = client::Hooks {
     reached: regional::submit_read_index_reached,
-    classify: routes::classify,
 };
 
 #[cfg(test)]
@@ -201,7 +200,7 @@ pub async fn run(
                 retire,
             };
             if let Some(remote) = projection_peer {
-                serving.remote::<storage::Reader, disk::BusinessImage>(
+                serving.remote::<storage::Reader>(
                     projects, remote, app.projection_writer()?, ingress,
                 ).await
             } else {

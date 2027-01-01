@@ -270,7 +270,6 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
                         keys: &keys,
                         routed_registration: None,
                         hooks: Hooks {
-                            classify: |_| anyhow::bail!("single group"),
                             reached: || {},
                         },
                         application_metrics: |_, _| {},
