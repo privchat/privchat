@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 // Execute the handler's exact SQL against the real migrated table, rolling back fixtures.
 const url = process.env.PRIVCHAT_TEST_DATABASE_URL ?? process.env.DATABASE_URL;
 assert.ok(url, 'Set PRIVCHAT_TEST_DATABASE_URL or DATABASE_URL; this test never skips.');
-const insert = readFileSync(new URL('../src/rpc/message/pin_insert.sql', import.meta.url), 'utf8');
+const insert = readFileSync(new URL('../crates/privchat-logic/src/channel/pin_insert.sql', import.meta.url), 'utf8');
 const sql = `
 BEGIN;
 SELECT pg_advisory_xact_lock(993076001);

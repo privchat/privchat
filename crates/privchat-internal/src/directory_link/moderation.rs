@@ -53,6 +53,7 @@ pub enum Query<'a> {
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
+    Pin(&'a [u8], bool),
     GroupProfile(&'a [u8], bool),
     UserQr(&'a [u8], bool),
     GroupQr(&'a [u8], bool),
@@ -388,6 +389,11 @@ impl<'a> Query<'a> {
                 b.put_i64(user);
                 b.put_i64(after);
             }
+            Self::Pin(data, regional) => {
+                ensure!(data.len() == 33, "invalid pin request");
+                b.put_u8(if regional { 110 } else { 109 });
+                b.put_slice(data);
+            }
             Self::GroupProfile(data, write) => {
                 ensure!((1..=16384).contains(&data.len()), "invalid group profile frame");
                 b.put_u8(if write { 106 } else { 105 });
@@ -677,6 +683,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 49 | 50) {
             ensure!((1..=4096).contains(&r.0.len()), "invalid call binding");
             return Ok((token, Self::CallBinding(r.0, kind == 49)));
+        }
+        if matches!(kind, 109 | 110) {
+            ensure!(r.0.len() == 33, "invalid pin request");
+            return Ok((token, Self::Pin(r.0, kind == 110)));
         }
         if matches!(kind, 105 | 106) {
             ensure!((1..=16384).contains(&r.0.len()), "invalid group profile frame");
@@ -1426,6 +1436,11 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::ChannelIndex(user, after), self.trace)
             .await
+    }
+    pub async fn pin(&self, data: &[u8], regional: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::Pin(data, regional), self.trace).await?;
+        ensure!((1..=MAX_COMMIT).contains(&reply.len()), "invalid pin response");
+        Ok(reply)
     }
     pub async fn group_profile(&self, data: &[u8], write: bool) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::GroupProfile(data, write), self.trace).await?;

@@ -36,6 +36,7 @@ pub mod entities;
 pub mod index;
 pub mod snapshot;
 pub mod policy;
+pub mod pin;
 pub mod profile;
 pub mod qr;
 pub mod user_qr;

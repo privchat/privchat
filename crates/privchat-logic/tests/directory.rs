@@ -496,6 +496,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             pool: &pool,
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
+        assert!(inactive.pin(privchat_logic::channel::pin::Request {
+            actor: 1, group: 1, channel: 0, message: 0, action: 0,
+        }, false).await.is_err());
         assert!(inactive.change_approval(privchat_logic::approval::write::Command::Expire("unfenced".into())).await.is_err());
         assert!(inactive.group_profile(profile_patch(111, 112, 113)?, false).await.is_err());
         assert!(inactive.user_qr(privchat_logic::channel::user_qr::Request::Rotate(1, "A".repeat(16))).await.is_err());
@@ -775,9 +778,24 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
             let push_link = Remote { view: &lease, trace: Uuid::new_v4() };
             Box::pin(check_dispatch_complete(&pool, &push_link, g, owner, member, 100, true)).await?;
+            let pins = privchat_logic::channel::entities::Reads {
+                pool: &pool, remote: Some(Remote { view: &lease, trace: Uuid::new_v4() }),
+            };
+            use privchat_logic::channel::pin::{Request as Pin, Reply as PinReply};
+            let message = g + 5_000_000_000_000;
+            sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$2,$3,88111,1,'regional pin')")
+                .bind(message).bind(g).bind(owner).execute(&pool).await?;
+            let pin = Pin { actor: owner, group: g, channel: g, message, action: 1 };
+            assert!(matches!(pins.pin(pin, true).await?, PinReply::Pinned(by, _) if by == owner));
+            assert_eq!(pins.pin(Pin { action: 2, ..pin }, true).await?, PinReply::Removed);
             Box::pin(check_push_handoff(&pool, &push_link, g, owner, member)).await?;
             // The handoff changes the projector term and boot identity.
             assert!(push_link.writer_ready(true).await.is_err());
+            assert!(pins.pin(pin, true).await.is_err());
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_group_pinned_messages WHERE group_id=$1 AND message_id=$2")
+                .bind(g).bind(message).fetch_one(&pool).await?;
+            assert_eq!(count, 0);
+            sqlx::query("DELETE FROM privchat_messages WHERE message_id=$1").bind(message).execute(&pool).await?;
             let stale = privchat_logic::dispatch::Completion {
                 event_id: g, user_id: owner, lease_token: 101, attempts: 1,
                 state: 1, retry_at: 100, error: None,
@@ -3411,6 +3429,9 @@ async fn check_group_qr(
             .execute(pool)
             .await?;
     }
+    if remote.is_some() {
+        Box::pin(check_pins(pool, &reads, group as i64)).await?;
+    }
     assert!(matches!(reads.group_qr(Q::Get(group, member)).await?, R::Key(k) if k==old));
     assert!(matches!(
         reads.group_qr(Q::Get(group, applicant)).await?,
@@ -3860,5 +3881,41 @@ async fn check_approval_changes(
     assert!(
         matches!(lookup(Read::Moderated(group,owner,None)).await?,Answer::Page(rows,false) if rows.is_empty())
     );
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_pins(pool: &PgPool, reads: &privchat_logic::channel::entities::Reads<'_>, group: i64) -> Result<()> {
+    use privchat_logic::channel::{entities::Reads, pin::{Reply as R, Request}};
+    let local = Reads { pool, remote: None };
+    let owner = group + 1;
+    let member = group + 2;
+    let admin = group + 3;
+    let pin = Request { actor: owner, group, channel: group, message: group, action: 1 };
+    let list = Request { actor: member, channel: 0, message: 0, action: 0, ..pin };
+    let remove = Request { action: 2, ..pin };
+    sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role) VALUES ($1,$2,1)")
+        .bind(group).bind(admin).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$1,$2,1,1,'pin')")
+        .bind(group).bind(member).execute(pool).await?;
+    assert!(reads.pin(pin, true).await.is_err());
+    assert_eq!(reads.pin(Request { actor: group+4, ..list }, false).await?, R::Forbidden);
+    assert_eq!(reads.pin(Request { actor: member, ..pin }, false).await?, R::Forbidden);
+    assert_eq!(reads.pin(Request { channel: group+1, ..pin }, false).await?, R::Invalid);
+    assert_eq!(reads.pin(Request { message: group+1, ..pin }, false).await?, R::Missing);
+    let R::Pinned(by, at) = reads.pin(pin, false).await? else { anyhow::bail!("pin failed") };
+    assert_eq!(by, owner);
+    assert_eq!(reads.pin(Request { actor: admin, ..pin }, false).await?, R::Pinned(by, at));
+    assert_eq!(reads.pin(Request { actor: admin, ..remove }, false).await?, R::Forbidden);
+    assert_eq!(reads.pin(list, false).await?, R::List(vec![(group, group, owner, at)]));
+    assert_eq!(local.pin(list, false).await?, reads.pin(list, false).await?);
+    sqlx::query("UPDATE privchat_messages SET revoked=true WHERE message_id=$1").bind(group).execute(pool).await?;
+    assert_eq!(reads.pin(pin, false).await?, R::Revoked);
+    assert_eq!(reads.pin(remove, false).await?, R::Removed);
+    assert_eq!(local.pin(remove, false).await?, R::Removed);
+    assert_eq!(reads.pin(list, false).await?, R::List(vec![]));
+    sqlx::query("DELETE FROM privchat_group_members WHERE group_id=$1 AND user_id=$2")
+        .bind(group).bind(admin).execute(pool).await?;
+    sqlx::query("DELETE FROM privchat_messages WHERE message_id=$1").bind(group).execute(pool).await?;
     Ok(())
 }

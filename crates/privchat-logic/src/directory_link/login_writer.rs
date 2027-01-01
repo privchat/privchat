@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     ApprovalWrite(&'a [u8]),
+    Pin(&'a [u8], bool),
     GroupProfile(&'a [u8]),
     UserQr(&'a [u8]),
     GroupQr(&'a [u8]),
@@ -125,7 +126,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::WriterReady(true) | Command::DispatchRecovery(true, _) | Command::DispatchClaim(true, ..) | Command::DispatchMaintenance(true, ..) | Command::DispatchComplete(true, _) | Command::Presence(_, true) | Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
+    let regional = matches!(&command, Command::Pin(_, true) | Command::WriterReady(true) | Command::DispatchRecovery(true, _) | Command::DispatchClaim(true, ..) | Command::DispatchMaintenance(true, ..) | Command::DispatchComplete(true, _) | Command::Presence(_, true) | Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -147,6 +148,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::Pin(data, regional) => crate::channel::pin::serve(&mut tx, data, regional).await?,
         Command::ApprovalWrite(data) => crate::approval::write::write_reply(&mut tx, data).await?,
         Command::GroupProfile(data) => crate::channel::profile::write_reply(&mut tx, data).await?,
         Command::UserQr(data) => crate::channel::user_qr::write_reply(&mut tx, data).await?,

@@ -924,6 +924,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::index::serve(pool, user, after).await?
             }
+            Query::Pin(data, regional) => {
+                let pool = if regional { &self.planner } else { &self.commits };
+                login_writer::commit_command(pool.as_ref().context("pin writer disabled")?,
+                    d, who, token, login_writer::Command::Pin(data, regional)).await?
+            }
             Query::GroupProfile(data, false) => {
                 let pool = self.planner.as_ref().context("group profile planner disabled")?;
                 crate::channel::profile::plan_reply(pool, data).await?
