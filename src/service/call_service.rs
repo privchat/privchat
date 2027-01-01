@@ -158,7 +158,7 @@ impl CallService {
             Ok(v) if v == "1" => {
                 tx.commit().await.map_err(db)?;
                 let view = self.push_directory.as_ref()
-                    .and_then(|manager| manager.session_reader.get())
+                    .and_then(|manager| manager.sessions.view())
                     .ok_or_else(unavailable)?;
                 let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
                 let link = privchat_internal::directory_link::moderation::Remote {
@@ -202,7 +202,7 @@ impl CallService {
         let answer = match std::env::var("PRIVCHAT_REMOTE_CALL_MUTATIONS") {
             Ok(v) if v == "1" => {
                 let view = self.push_directory.as_ref()
-                    .and_then(|manager| manager.session_reader.get())
+                    .and_then(|manager| manager.sessions.view())
                     .ok_or_else(unavailable)?;
                 let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
                 let link = privchat_internal::directory_link::moderation::Remote {
@@ -246,7 +246,7 @@ impl CallService {
             return Err(unavailable());
         }
         let view = self.push_directory.as_ref()
-            .and_then(|manager| manager.session_reader.get())
+            .and_then(|manager| manager.sessions.view())
             .ok_or_else(unavailable)?;
         let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
         let link = privchat_internal::directory_link::moderation::Remote {
@@ -310,7 +310,7 @@ impl CallService {
             // decides who left and reconciles the notification outbox.
             let _view = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
             let view = self.push_directory.as_ref()
-                .and_then(|manager| manager.session_reader.get())
+                .and_then(|manager| manager.sessions.view())
                 .ok_or_else(unavailable)?;
             let link = privchat_internal::directory_link::moderation::Remote {
                 view,

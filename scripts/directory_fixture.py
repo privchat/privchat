@@ -880,6 +880,7 @@ GRANT SELECT(user_id,device_id,device_type,device_name,device_model,os_version,a
       INSERT(user_id,device_id,device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,created_at),
       UPDATE(device_type,device_name,device_model,os_version,app_version,session_version,session_state,last_active_at,last_ip,kicked_at,kicked_by_device_id,kicked_reason,updated_at)
       ON privchat_devices TO channel_writer;
+GRANT SELECT,INSERT(jti,user_id,device_id,token_hash,session_version,expires_at,created_at),UPDATE(last_used_at,revoked_at,revoke_reason) ON privchat_refresh_tokens TO channel_writer;
 GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_user_last_seen TO channel_writer;
 GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_call_push_devices TO channel_writer;
 GRANT SELECT(id,call_id,user_id,device_id,kind,expires_at,status,attempts,next_attempt_at),

@@ -127,7 +127,7 @@ async fn read_state(pool: &sqlx::PgPool, uid: u64, device_uuid: &str) -> (i16, i
 #[tokio::test]
 async fn relogin_recovers_kicked_and_revoked_but_not_frozen() {
     let pool = open_test_pool().await;
-    let manager = DeviceManagerDb::new(pool.clone());
+    let manager = DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(pool.clone()));
     let (uid, dev) = (UID_RECOVER, DEV_RECOVER);
     cleanup(&pool, uid).await;
     ensure_user(&pool, uid).await;
@@ -190,7 +190,7 @@ async fn relogin_still_bumps_session_version_when_state_is_kept() {
     // 即便状态保持 Frozen，session_version 也必须继续 +1，
     // 否则丢一次登出通知就等于旧 token 永久续命。
     let pool = open_test_pool().await;
-    let manager = DeviceManagerDb::new(pool.clone());
+    let manager = DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(pool.clone()));
     let (uid, dev) = (UID_BUMP, DEV_BUMP);
     cleanup(&pool, uid).await;
     ensure_user(&pool, uid).await;

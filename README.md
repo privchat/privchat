@@ -734,6 +734,21 @@ kept conservative and reflects the current server code rather than the older
 #### Search & privacy
 - `account/search/query`, `by-qrcode`, `account/user/detail`, share_card; `account/privacy/get`, `update`; source verification
 
+#### Refresh token storage
+
+Split Msg delegates refresh metadata to Logic over the authenticated internal
+connection. Grant the standalone channel writer or regional planner the
+following privileges before startup. Only the regional planner needs the
+second grant for rollback-only planning. Replace the role names as deployed.
+
+```sql
+GRANT SELECT, INSERT (jti, user_id, device_id, token_hash, session_version, expires_at, created_at),
+      UPDATE (last_used_at, revoked_at, revoke_reason)
+      ON privchat_refresh_tokens TO channel_writer, regional_planner;
+GRANT SELECT, INSERT (user_id, operation_id), UPDATE (operation_id)
+      ON privchat_refresh_heads TO regional_planner;
+```
+
 #### File upload/download
 
 Logic owns attachment placement, claim replay and metadata transactions.

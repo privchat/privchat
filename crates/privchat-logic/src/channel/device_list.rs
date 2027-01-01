@@ -21,7 +21,7 @@ pub struct DeviceRow {
     pub created_at: i64,
 }
 
-async fn load(pool: &PgPool, user: i64) -> Result<Vec<DeviceRow>> {
+pub(crate) async fn load(pool: &PgPool, user: i64) -> Result<Vec<DeviceRow>> {
     ensure!(user > 0, "invalid device owner");
     // Baseline stores app_id on login events, not the device. A device UUID
     // can be shared across accounts. Never infer the app from another user.
@@ -68,7 +68,7 @@ impl Reads<'_> {
         ensure!(user > 0, "invalid device owner");
         #[cfg(feature = "directory-link")]
         if let Some(remote) = &self.remote {
-            return decode(user, &remote.device_list(user).await?);
+            return remote_list(remote, user).await;
         }
         load(self.pool, user).await
     }
@@ -120,7 +120,7 @@ impl AdminQuery {
         }
     }
 
-    async fn load(self, pool: &PgPool) -> Result<AdminResult> {
+    pub(crate) async fn load(self, pool: &PgPool) -> Result<AdminResult> {
         let (offset, limit) = self.window()?;
         if let Self::Detail(id) = self {
             let row = sqlx::query_as::<_, AdminDevice>(
@@ -182,9 +182,7 @@ impl Reads<'_> {
     pub async fn admin_devices(&self, query: AdminQuery) -> Result<AdminResult> {
         #[cfg(feature = "directory-link")]
         if let Some(remote) = &self.remote {
-            query.window()?;
-            let data = remote.admin_devices(&codec().serialize(&query)?).await?;
-            return decode_admin(query, &data);
+            return remote_admin(remote, query).await;
         }
         query.load(self.pool).await
     }
@@ -217,4 +215,17 @@ fn admin_device_frames() -> Result<()> {
     let missing = codec().serialize(&(detail, (Vec::<AdminDevice>::new(), 1u32)))?;
     assert!(decode_admin(detail, &missing).is_err());
     Ok(())
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn remote_list(remote: &privchat_internal::directory_link::moderation::Remote<'_>, user: i64) -> Result<Vec<DeviceRow>> {
+    ensure!(user > 0, "invalid device owner");
+    decode(user, &remote.device_list(user).await?)
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn remote_admin(remote: &privchat_internal::directory_link::moderation::Remote<'_>, query: AdminQuery) -> Result<AdminResult> {
+    query.window()?;
+    let data = remote.admin_devices(&codec().serialize(&query)?).await?;
+    decode_admin(query, &data)
 }

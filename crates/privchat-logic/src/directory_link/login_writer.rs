@@ -52,6 +52,7 @@ pub(super) enum Command<'a> {
     CallRead(bool, i64, Option<i64>),
     CallBinding(&'a [u8], bool),
     CallDelivery(&'a dyn crate::call_push::CallPushProvider, bool, u8),
+    Refresh(&'a [u8]),
     Device(&'a [u8]),
     Relationship(&'a [u8]),
     Login(&'a [u8]),
@@ -213,6 +214,7 @@ pub(super) async fn commit_command(
             vec![1, mode as u8, attempts, worked as u8]
         }
         Command::CallBinding(data, mode) => crate::call_push::serve(&mut tx, data, mode).await?,
+        Command::Refresh(data) => crate::identity::refresh::store::standalone(&mut tx, data).await?,
         Command::Device(data) => crate::identity::device::command::standalone(&mut tx, data).await?,
         Command::Relationship(data) => crate::relationship::command::standalone(&mut tx, data).await?,
         Command::Login(data) => planning::write(&mut tx, data).await?,

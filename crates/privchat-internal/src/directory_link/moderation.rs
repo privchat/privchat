@@ -81,6 +81,7 @@ pub enum Query<'a> {
     RelationshipRead(&'a [u8], bool),
     PairPolicy(i64, i64, bool, Option<i64>),
     DirectPolicy(i64, i64, bool, i64),
+    Refresh(&'a [u8], u8),
     DeviceCommand(&'a [u8], bool),
     CallBinding(&'a [u8], bool),
     CallDelivery(bool, u8),
@@ -312,6 +313,11 @@ impl<'a> Query<'a> {
             Self::CallBinding(data, regional) => {
                 ensure!((1..=4096).contains(&data.len()), "invalid call binding");
                 b.put_u8(if regional { 49 } else { 50 });
+                b.put_slice(data);
+            }
+            Self::Refresh(data, method) => {
+                ensure!((98..=100).contains(&method) && (1..=16384).contains(&data.len()), "invalid refresh request");
+                b.put_u8(method);
                 b.put_slice(data);
             }
             Self::DeviceCommand(data, plan) => {
@@ -642,6 +648,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 49 | 50) {
             ensure!((1..=4096).contains(&r.0.len()), "invalid call binding");
             return Ok((token, Self::CallBinding(r.0, kind == 49)));
+        }
+        if (98..=100).contains(&kind) {
+            ensure!((1..=16384).contains(&r.0.len()), "invalid refresh request");
+            return Ok((token, Self::Refresh(r.0, kind)));
         }
         if matches!(kind, 47 | 48) {
             ensure!((1..=MAX_CHANGE).contains(&r.0.len()), "invalid device command");
@@ -1293,6 +1303,11 @@ impl Remote<'_> {
     }
     pub async fn call_binding(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::CallBinding(data, regional), self.trace).await
+    }
+    pub async fn refresh(&self, data: &[u8], method: u8) -> Result<Bytes> {
+        let result = self.view.moderation_call(Query::Refresh(data, method), self.trace).await?;
+        ensure!((1..=16384).contains(&result.len()), "invalid refresh reply");
+        Ok(result)
     }
     pub async fn device_command(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::DeviceCommand(data, plan), self.trace).await
@@ -2576,5 +2591,21 @@ fn join_commands_have_distinct_fixed_width_frames() -> Result<()> {
         assert!(Query::decode(&malformed).is_err());
         assert!(Query::GroupJoin([-1, 4, 5], plan).encode(token).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn refresh_frame_bounds_and_methods() -> Result<()> {
+    let token = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    for method in 98..=100 {
+        let data = vec![7; 16384];
+        let mut frame = Query::Refresh(&data, method).encode(token)?.to_vec();
+        assert!(matches!(Query::decode(&frame)?.1, Query::Refresh(bytes, kind) if kind == method && bytes == data));
+        frame.push(0);
+        assert!(Query::decode(&frame).is_err());
+        assert!(Query::Refresh(&[], method).encode(token).is_err());
+    }
+    assert!(Query::Refresh(&[0], 97).encode(token).is_err());
+    assert!(Query::Refresh(&[0], 101).encode(token).is_err());
     Ok(())
 }

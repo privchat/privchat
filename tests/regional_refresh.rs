@@ -38,10 +38,11 @@ async fn refresh_metadata_survives_replay_without_plaintext() -> Result<()> {
         log: Mutex::new(vec![]),
     });
     regional::install(recorder.clone())?;
-    let devices = DeviceManagerDb::new(Arc::new(src.clone()));
+    let sessions = privchat_logic::identity::sessions::Sessions::embedded(Arc::new(src.clone()));
+    let devices = DeviceManagerDb::new(sessions.clone());
     let a = sample();
     let b = sample();
-    let repo = RefreshTokenRepository::new(Arc::new(src.clone()));
+    let repo = RefreshTokenRepository::new(sessions);
     assert!(issue(&repo, "a", &a.device_id).await.is_err());
     devices.register_or_update_device(&a).await?;
     devices.register_or_update_device(&b).await?;

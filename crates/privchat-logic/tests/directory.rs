@@ -490,6 +490,11 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         };
         use privchat_logic::notices::{remote_standalone, Request};
         assert!(remote_standalone(&remote, Request::Claim).await.is_err());
+        use privchat_logic::identity::refresh::store::{self, Command as RefreshCommand, Selector};
+        let revoke = RefreshCommand::Revoke {
+            target: Selector::Id("before-writer".into()), reason: "test".into(), at: 100,
+        };
+        assert!(store::remote(&remote, &revoke, false).await.is_err());
         let guard = privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
         privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", lease.boot_id()).await?;
         Box::pin(check_standalone_receipts(&pool, &remote)).await?;
@@ -1716,6 +1721,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         .await?;
         Box::pin(catalog::exercise(&pool, settings("gate"), &view, member, device)).await?;
         Box::pin(check_device_list(&pool, &pages, &local_pages, device, member, owner)).await?;
+        Box::pin(check_refresh_commands(&remote, device, member, true)).await?;
         Box::pin(check_session_fences(&pool, &remote, device, member, owner)).await?;
         Box::pin(check_device_commands(&pool, &remote, member)).await?;
         let plan = remote.plan(g, member, action).await?.unwrap();
@@ -1921,6 +1927,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(snapshot::remote(&wrong, group_id, None).await.is_err());
         let history = privchat_logic::identity::login::history::Request::Detail(1).encode()?;
         assert!(wrong.device_session(member, receipt_uuid).await.is_err());
+        assert!(privchat_logic::identity::refresh::store::remote(
+            &wrong, &privchat_logic::identity::refresh::store::Command::Lookup("probe".into()), true,
+        ).await.is_err());
         assert!(wrong.device_list(member).await.is_err());
         assert!(wrong.login_history(&history).await.is_err());
         assert!(wrong.login_plan(&login_request).await.is_err());
@@ -1945,6 +1954,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(remote.writer_ready(true).await.is_err());
         assert!(privchat_logic::dispatch::backlog::remote(&remote, true).await.is_err());
         assert!(remote.device_session(member, receipt_uuid).await.is_err());
+        assert!(privchat_logic::identity::refresh::store::remote(
+            &remote, &privchat_logic::identity::refresh::store::Command::Lookup("probe".into()), true,
+        ).await.is_err());
         assert!(pages.device_list(member).await.is_err());
         assert!(remote.login_history(&history).await.is_err());
         assert!(remote.login_plan(&login_request).await.is_err());
@@ -2762,6 +2774,7 @@ async fn check_standalone_receipts(
         .bind(id).execute(pool).await?;
     assert!(legacy().await.is_err());
     Box::pin(check_delivery_queue(pool, remote, sender)).await?;
+    Box::pin(check_refresh_commands(remote, device, sender, false)).await?;
     check_session_fences(pool, remote, device, sender, id).await
 }
 
@@ -3247,5 +3260,55 @@ async fn check_backlog_limits() -> Result<()> {
     assert_eq!(count, 1000);
     assert!(age >= 12000);
     pool.close().await;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_refresh_commands(
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    device: Uuid,
+    user: i64,
+    regional: bool,
+) -> Result<()> {
+    use privchat_logic::identity::refresh::store::{self, Command, Selector};
+    let hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let jti = Uuid::new_v4().to_string();
+    let lookup = Command::Lookup(jti.clone());
+    let embedded = std::sync::Arc::new(PgPool::connect_lazy("postgres://localhost/unused")?);
+    let weak = std::sync::Arc::downgrade(&embedded);
+    let sessions = privchat_logic::identity::sessions::Sessions::embedded(embedded);
+    sessions.configure(remote.view.clone())?;
+    assert!(weak.upgrade().is_none(), "session binding retained local credentials");
+    assert!(sessions.configure(remote.view.clone()).is_err());
+    assert_eq!(sessions.session(user, device, remote.trace).await?, Some((1, 0)));
+    assert!(sessions.devices(user, remote.trace).await?.iter().any(|row| row.device_id == device));
+    let issue = Command::Issue {
+        user, device: device.to_string(), jti: jti.clone(), hash: hash.clone(),
+        session: 1, at: 100, expires: 900,
+    };
+    assert!(store::remote(remote, &lookup, regional).await?.row.is_none());
+    assert!(store::remote(remote, &issue, !regional).await.is_err());
+    let issued = sessions.refresh(&issue, regional, remote.trace).await?;
+    assert_eq!(issued.count, 1);
+    assert_eq!(issued.image.is_some(), regional);
+    let row = store::remote(remote, &lookup, regional).await?.row;
+    if regional {
+        assert!(row.is_none(), "planning must roll back");
+        return Ok(());
+    }
+    assert_eq!(row.unwrap().user_id, user);
+    let touch = |at| Command::Touch { jti: jti.clone(), at };
+    store::remote(remote, &touch(200), false).await?;
+    store::remote(remote, &touch(150), false).await?;
+    assert!(store::remote(remote, &touch(900), false).await.is_err());
+    let revoke = Command::Revoke {
+        target: Selector::Hash(hash), reason: "test".into(), at: 300,
+    };
+    assert_eq!(store::remote(remote, &revoke, false).await?.count, 1);
+    assert_eq!(store::remote(remote, &revoke, false).await?.count, 0);
+    assert!(store::remote(remote, &touch(310), false).await.is_err());
+    let row = store::remote(remote, &lookup, false).await?.row.unwrap();
+    assert_eq!(row.last_used_at, Some(200));
+    assert_eq!(row.revoked_at, Some(300));
     Ok(())
 }

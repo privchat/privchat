@@ -27,7 +27,7 @@ async fn revoking_an_already_revoked_device_succeeds() {
     }
     sqlx::query("INSERT INTO privchat_users (user_id, qr_key) VALUES ($1, $2)")
         .bind(UID as i64).bind(format!("qr-{UID}")).execute(&*pool).await.unwrap();
-    let devices = Arc::new(DeviceManagerDb::new(pool.clone()));
+    let devices = Arc::new(DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(pool.clone())));
     devices
         .register_or_update_device(&Device {
             device_id: DEV.to_string(),

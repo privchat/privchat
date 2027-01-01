@@ -25,7 +25,7 @@ impl CallService {
                 let view = self
                     .push_directory
                     .as_ref()
-                    .and_then(|manager| manager.session_reader.get())
+                    .and_then(|manager| manager.sessions.view())
                     .ok_or_else(unavailable)?;
                 let _guard = crate::regional::device_session_view()
                     .await

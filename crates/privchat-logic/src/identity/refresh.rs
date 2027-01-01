@@ -1,3 +1,4 @@
+pub mod store;
 use super::device_id::parse_canonical;
 use anyhow::Context;
 use anyhow::{ensure, Result};

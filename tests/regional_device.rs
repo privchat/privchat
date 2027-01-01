@@ -28,7 +28,7 @@ async fn replay_revocation_relogin_and_bulk_fences() -> Result<()> {
         log: Mutex::new(vec![]),
     });
     regional::install(recorder.clone())?;
-    let repo = DeviceManagerDb::new(Arc::new(source.clone()));
+    let repo = DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(Arc::new(source.clone())));
     let mut a = sample();
     let b = sample();
     assert_eq!(repo.register_or_update_device(&a).await?, (true, 1));

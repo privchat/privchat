@@ -59,7 +59,7 @@ pub(super) async fn dispatch(
     let view = service
         .push_directory
         .as_ref()
-        .and_then(|manager| manager.session_reader.get())
+        .and_then(|manager| manager.sessions.view())
         .ok_or_else(|| anyhow::anyhow!("missing Logic effect writer"))?;
     let link = Remote {
         view,

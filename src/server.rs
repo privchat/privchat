@@ -384,8 +384,7 @@ impl ChatServer {
                 "duplicate standalone Direct writer");
             anyhow::ensure!(self.friend_service.writer.0.set((view.clone(), false)).is_ok(),
                 "duplicate standalone relationship writer");
-            anyhow::ensure!(self.device_manager_db.session_reader.set(view.clone()).is_ok(),
-                "duplicate standalone session reader");
+            self.device_manager_db.sessions.configure(view.clone())?;
             if let Some(repo) = &self.presence_state_store.db_repo {
                 repo.configure(view.clone(), false)?;
             }
@@ -435,7 +434,7 @@ impl ChatServer {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.login_log_repository.planner.set(view.clone()).is_ok(), "duplicate login planner configuration");
-            assert!(self.device_manager_db.session_reader.set(view.clone()).is_ok(), "duplicate session reader");
+            self.device_manager_db.sessions.configure(view.clone()).expect("duplicate session configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.friend_service.writer.0.set((view.clone(), true)).is_ok(), "duplicate relationship planner");
             if let Some(repo) = &self.presence_state_store.db_repo {
@@ -595,7 +594,8 @@ impl ChatServer {
         info!("✅ 设备管理器（内存版）初始化完成");
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
-        let device_manager_db = Arc::new(crate::auth::DeviceManagerDb::new(pool.clone()));
+        let sessions = privchat_logic::identity::sessions::Sessions::embedded(pool.clone());
+        let device_manager_db = Arc::new(crate::auth::DeviceManagerDb::new(sessions.clone()));
         info!("✅ 设备管理器（数据库版）初始化完成");
 
         // 3.2 创建登录日志仓库（✨ 新增，用于登录记录和安全审计）
@@ -984,7 +984,7 @@ impl ChatServer {
         // 复用前面已经创建的 jwt_service（同一 TokenService 实例既给 IM RPC 用，
         // 也给 HTTP /api/service/auth/* 用）。
         let refresh_token_repository =
-            Arc::new(crate::repository::RefreshTokenRepository::new(pool.clone()));
+            Arc::new(crate::repository::RefreshTokenRepository::new(sessions));
         let unified_token_service: Arc<crate::auth::UnifiedTokenService> =
             Arc::new(crate::auth::UnifiedTokenService::new(
                 jwt_service.clone(),

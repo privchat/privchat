@@ -1,7 +1,7 @@
 //! Isolated msgtrans control listener. Only the operator's certificate map
 //! can supply a role, node identity, capabilities and advertised endpoint.
 use crate::directory::{Directory, Principal};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use msgtrans::{
     CloseReason, ConnectionInfo, Packet, Responder, SessionHandler, SessionId, SessionSender,
     TcpServerConfig, TransportServer, TransportServerBuilder,
@@ -392,6 +392,7 @@ impl ModerationService {
         let pool = primary::connect(url, primary::Access::Write, 8).await?;
         ensure!(!sqlx::query_scalar::<_,bool>(crate::startup::HAS_RAFT_METADATA)
             .fetch_one(&pool).await?, "standalone channels disabled on Raft database");
+        crate::identity::refresh::store::check_permissions(&pool, false).await?;
         Self::check_profile_reads(&pool).await?;
         for sql in [
             "SELECT * FROM privchat_commit_log LIMIT 0",
@@ -488,6 +489,7 @@ impl ModerationService {
         ensure!(self.channels.is_none(), "Raft planning conflicts with standalone channels");
         ensure!(self.history.is_none() && self.admin_reads.is_none(), "planner includes login history and administrative reads");
         let pool = primary::connect(url, primary::Access::Write, 4).await?;
+        crate::identity::refresh::store::check_permissions(&pool, true).await?;
         Self::check_profile_reads(&pool).await?;
         sqlx::query("SELECT group_id,status,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,allow_member_post,forbid_forward,max_members,settings,description,created_at,updated_at FROM privchat_groups LIMIT 0")
             .execute(&pool)
@@ -811,6 +813,18 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("call push binding disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::CallBinding(data,regional)).await?
+            }
+            Query::Refresh(data, 99) => {
+                let pool = self.channels.as_ref().context("refresh writes disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::Refresh(data)).await?
+            }
+            Query::Refresh(data, method) => {
+                let pool = match method {
+                    98 => self.planner.as_ref().or(self.channels.as_ref()),
+                    100 => self.planner.as_ref(),
+                    _ => None,
+                }.context("refresh operation disabled")?;
+                crate::identity::refresh::store::serve(pool, data, method).await?
             }
             Query::DeviceCommand(data, true) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("device planner disabled"))?;

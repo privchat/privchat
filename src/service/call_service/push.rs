@@ -109,7 +109,7 @@ impl CallService {
         let result = if let Some(view) = self
             .push_directory
             .as_ref()
-            .and_then(|manager| manager.session_reader.get())
+            .and_then(|manager| manager.sessions.view())
         {
             let link = privchat_internal::directory_link::moderation::Remote {
                 view,
@@ -174,7 +174,7 @@ impl CallPushWorker {
             .service
             .push_directory
             .as_ref()
-            .and_then(|manager| manager.session_reader.get())
+            .and_then(|manager| manager.sessions.view())
             .ok_or_else(|| {
                 anyhow::anyhow!("remote call delivery requires a configured Logic writer")
             })?;

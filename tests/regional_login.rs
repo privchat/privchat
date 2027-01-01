@@ -29,7 +29,7 @@ async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
     });
     regional::install(recorder.clone())?;
     let device = sample();
-    DeviceManagerDb::new(Arc::new(src.clone()))
+    DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(Arc::new(src.clone())))
         .register_or_update_device(&device)
         .await?;
     let logs = LoginLogRepository::new(Arc::new(src.clone()));

@@ -26,27 +26,25 @@ use crate::error::{Result, ServerError};
 use chrono::Utc;
 use privchat_logic::channel::{
     device_list::{AdminDevice, AdminQuery},
-    entities::Reads,
 };
 use privchat_logic::identity::device::command::{Action, Outcome};
-use sqlx::PgPool;
+use privchat_logic::identity::sessions::Sessions;
 use std::sync::Arc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// 设备管理服务（数据库版本）
 pub struct DeviceManagerDb {
-    db_pool: Arc<PgPool>,
-    pub(crate) session_reader: std::sync::OnceLock<privchat_internal::directory_agent::View>,
+    pub(crate) sessions: Arc<Sessions>,
 }
 
 impl DeviceManagerDb {
-    /// 创建新的设备管理器
-    pub fn new(db_pool: Arc<PgPool>) -> Self {
-        Self {
-            db_pool,
-            session_reader: Default::default(),
-        }
+    pub fn new(sessions: Arc<Sessions>) -> Self {
+        Self { sessions }
+    }
+
+    fn trace() -> Uuid {
+        crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4)
     }
 
     async fn session(&self, user_id: u64, device: Uuid) -> Result<Option<(i64, i16)>> {
@@ -58,21 +56,7 @@ impl DeviceManagerDb {
         let _guard = crate::regional::device_session_view()
             .await
             .map_err(|_| unavailable())?;
-        let result = if let Some(view) = self.session_reader.get() {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
-            };
-            remote.device_session(user, device).await
-        } else {
-            privchat_logic::identity::device::session(self.pool(), user, device).await
-        };
-        result.map_err(|_| unavailable())
-    }
-
-    /// 获取数据库连接池（用于管理 API）
-    pub fn pool(&self) -> &PgPool {
-        &self.db_pool
+        self.sessions.session(user, device, Self::trace()).await.map_err(|_| unavailable())
     }
 
     // =====================================================
@@ -374,8 +358,7 @@ impl DeviceManagerDb {
             let _guard = crate::regional::device_session_view()
                 .await
                 .map_err(|_| unavailable())?;
-            self.device_reads()
-                .device_list(owner)
+            self.sessions.devices(owner, Self::trace())
                 .await
                 .map_err(|_| unavailable())?
         };
@@ -420,18 +403,6 @@ impl DeviceManagerDb {
     // 管理 API 方法
     // =====================================================
 
-    fn device_reads(&self) -> Reads<'_> {
-        Reads {
-            pool: self.pool(),
-            remote: self.session_reader.get().map(|view| {
-                privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
-                }
-            }),
-        }
-    }
-
     async fn admin_devices(&self, query: AdminQuery) -> Result<(Vec<DeviceItem>, u32)> {
         let unavailable =
             || ServerError::ServiceUnavailable("device admin lookup unavailable".into());
@@ -439,8 +410,7 @@ impl DeviceManagerDb {
             .await
             .map_err(|_| unavailable())?;
         let (rows, total) = self
-            .device_reads()
-            .admin_devices(query)
+            .sessions.admin(query, Self::trace())
             .await
             .map_err(|_| unavailable())?;
         Ok((rows.into_iter().map(admin_item).collect(), total))
