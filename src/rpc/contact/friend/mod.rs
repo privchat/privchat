@@ -25,97 +25,95 @@ pub mod reject;
 pub mod remove;
 pub mod set_alias;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册好友模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
-    // ✨ 使用路由常量代替硬编码字符串
     router
-        .register(routes::friend::APPLY, {
+        .register(methods::CONTACT_FRIEND_APPLY, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { apply::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::friend::ACCEPT, {
+        .register(methods::CONTACT_FRIEND_ACCEPT, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { accept::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     // contact/friend/list 已废弃，列表数据由 entity/sync_entities 同步，客户端从本地读 get_friends
     // router.register(routes::friend::LIST, ...) 已移除
 
     router
-        .register(routes::friend::DELETE, {
+        .register(methods::CONTACT_FRIEND_REMOVE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { remove::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::friend::PENDING, {
+        .register(methods::CONTACT_FRIEND_PENDING, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { pending::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::friend::REJECT, {
+        .register(methods::CONTACT_FRIEND_REJECT, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { reject::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::friend::RECALL, {
+        .register(methods::CONTACT_FRIEND_RECALL, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { recall::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::friend::CHECK, {
+        .register(methods::CONTACT_FRIEND_CHECK, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { check::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::friend::SET_ALIAS, {
+        .register(methods::CONTACT_FRIEND_SET_ALIAS, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { set_alias::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 Friend 模块路由注册完成 (使用 privchat-protocol routes)");
+    Ok(())
 }

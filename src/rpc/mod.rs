@@ -262,25 +262,29 @@ impl RpcServiceContext {
 }
 
 /// 初始化 RPC 系统
-pub async fn init_rpc_system(services: RpcServiceContext) {
-    call::register_routes(services.clone()).await;
+pub async fn init_rpc_system(services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    let staged = RpcRouter::new();
+    let router = &staged;
+    call::register_routes(router, services.clone()).await?;
     // 注册所有路由，传入服务上下文
-    account::register_routes(services.clone()).await;
-    contact::register_routes(services.clone()).await;
-    device::register_routes(services.clone()).await;
-    group::register_routes(services.clone()).await;
-    channel::register_routes(services.clone()).await;
-    sync::register_routes(services.clone()).await;
-    entity::register_routes(services.clone()).await;
-    message::register_routes(services.clone()).await;
-    file::register_routes(services.clone()).await;
-    sticker::register_routes(services.clone()).await;
-    qrcode::register_routes(services.clone()).await;
-    qr_login::register_routes(services.clone()).await;
-    user::register_routes(services.clone()).await;
-    presence::register_routes(services.clone()).await;
+    account::register_routes(router, services.clone()).await?;
+    contact::register_routes(router, services.clone()).await?;
+    device::register_routes(router, services.clone()).await?;
+    group::register_routes(router, services.clone()).await?;
+    channel::register_routes(router, services.clone()).await?;
+    sync::register_routes(router, services.clone()).await?;
+    entity::register_routes(router, services.clone()).await?;
+    message::register_routes(router, services.clone()).await?;
+    file::register_routes(router, services.clone()).await?;
+    sticker::register_routes(router, services.clone()).await?;
+    qrcode::register_routes(router, services.clone()).await?;
+    qr_login::register_routes(router, services.clone()).await?;
+    user::register_routes(router, services.clone()).await?;
+    presence::register_routes(router, services.clone()).await?;
 
     tracing::debug!("🔧 RPC 系统初始化完成 (所有模块已启用: account, contact, device, group, channel, entity, message, file, sticker, qrcode, user, presence)");
+    GLOBAL_RPC_ROUTER.publish(staged).await;
+    Ok(())
 }
 
 /// 处理 RPC 请求的入口函数

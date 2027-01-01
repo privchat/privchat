@@ -98,7 +98,7 @@ async fn managed_components_real_pg_http_runtime_and_replay() {
     assert!(!local.to_string().contains("Env"));
     assert!(!local.to_string().contains("secret"));
     let router = privchat::rpc::router::RpcRouter::new();
-    components::register(&router, Arc::new(service.clone())).await;
+    components::register(&router, Arc::new(service.clone())).await.unwrap();
     let req = privchat::rpc::types::RPCMessageRequest {
         route: "config/get".into(),
         body: json!({"privileged":true}),
@@ -905,7 +905,7 @@ async fn privileged_config_recovers_missing_credentials_and_rejects_cross_role_e
         assert!(!unavailable.to_string().contains(value));
     }
     let router = privchat::rpc::router::RpcRouter::new();
-    components::register(&router, Arc::new(restarted.clone())).await;
+    components::register(&router, Arc::new(restarted.clone())).await.unwrap();
     let req = privchat::rpc::types::RPCMessageRequest {
         route: "config/get".into(),
         body: json!({"privileged":true}),

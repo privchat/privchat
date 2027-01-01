@@ -10,33 +10,32 @@
 pub mod follow;
 pub mod unfollow;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册 Bot 关注 / 取消关注路由。
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register(routes::account_bot::FOLLOW, {
+        .register(methods::ACCOUNT_BOT_FOLLOW, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { follow::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register(routes::account_bot::UNFOLLOW, {
+        .register(methods::ACCOUNT_BOT_UNFOLLOW, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { unfollow::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 Bot follow 路由注册完成 (account/bot/follow + unfollow)");
+    Ok(())
 }

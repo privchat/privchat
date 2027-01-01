@@ -21,26 +21,25 @@ pub mod reaction;
 pub mod revoke;
 pub mod status;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册消息系统的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    history::register_routes(services.clone()).await;
-    status::register_routes(services.clone()).await;
-    reaction::register_routes(services.clone()).await;
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
+    history::register_routes(router, services.clone()).await?;
+    status::register_routes(router, services.clone()).await?;
+    reaction::register_routes(router, services.clone()).await?;
 
     // 注册消息撤回路由
-    GLOBAL_RPC_ROUTER
-        .register(routes::message::REVOKE, {
+    router
+        .register(methods::MESSAGE_REVOKE, {
             let services = services.clone();
             move |params, ctx| {
                 let services = services.clone();
                 Box::pin(async move { revoke::handle(params, services, ctx).await })
             }
         })
-        .await;
+        .await?;
 
     // 单条转发**不再是独立路由**（MEDIA_REFERENCE_AND_FORWARD_SPEC §6）。
     //
@@ -55,28 +54,29 @@ pub async fn register_routes(services: RpcServiceContext) {
     // 复制正文与媒体引用，重新生成 id/pts/时间/发送者。
     // 🔴 客户端永远不自己报 `file_id`——那等于可以引用别人的附件。
     // 注册群消息置顶 / 取消置顶路由（P1）
-    GLOBAL_RPC_ROUTER
-        .register(routes::message::PIN, {
+    router
+        .register(methods::MESSAGE_PIN, {
             let services = services.clone();
             move |params, ctx| {
                 let services = services.clone();
                 Box::pin(async move { pin::handle(params, services, ctx).await })
             }
         })
-        .await;
+        .await?;
 
     // 注册群置顶消息列表路由（P1）
-    GLOBAL_RPC_ROUTER
-        .register(routes::message::PIN_LIST, {
+    router
+        .register(methods::MESSAGE_PIN_LIST, {
             let services = services.clone();
             move |params, ctx| {
                 let services = services.clone();
                 Box::pin(async move { pin::handle_list(params, services, ctx).await })
             }
         })
-        .await;
+        .await?;
 
     tracing::debug!(
         "📋 Message 系统路由注册完成 (history, status, reaction, revoke, pin, pin/list)"
     );
+    Ok(())
 }

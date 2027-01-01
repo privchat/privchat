@@ -13,6 +13,33 @@ enum Action {
     Logic,
     Msg,
 }
+/// A registered request contract. Only generated constants can construct one.
+/// A protocol declaration alone does not advertise a handler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Method {
+    id: u16,
+    path: &'static str,
+    domain: &'static str,
+    service: Service,
+    protocol: bool,
+}
+impl Method {
+    pub const fn id(self) -> u16 {
+        self.id
+    }
+    pub const fn path(self) -> &'static str {
+        self.path
+    }
+    pub const fn domain(self) -> &'static str {
+        self.domain
+    }
+    pub const fn service(self) -> Service {
+        self.service
+    }
+    pub const fn protocol(self) -> bool {
+        self.protocol
+    }
+}
 include!("gate_routes/table.rs");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,7 +89,11 @@ impl Table {
         let service = match action {
             Action::Logic => Service::Logic,
             Action::Msg => Service::Msg,
-            Action::Rpc => lookup(id.ok_or(Error::Metadata)?).ok_or(Error::Unknown)?.1,
+            Action::Rpc => {
+                lookup(id.ok_or(Error::Metadata)?)
+                    .ok_or(Error::Unknown)?
+                    .service
+            }
             Action::Reject => return Err(Error::Unknown),
             Action::Pending | Action::Downlink => return Err(Error::Direction),
         };
@@ -74,7 +105,7 @@ impl Table {
     /// Receiver checks decoded route before authorization and execution.
     pub fn check_rpc(self, receiver: Service, id: u16, route: &str) -> Result<(), Error> {
         match lookup(id) {
-            Some((expected, service)) if expected == route && service == receiver => Ok(()),
+            Some(method) if method.path == route && method.service == receiver => Ok(()),
             _ => Err(Error::Mismatch),
         }
     }
@@ -120,7 +151,7 @@ mod tests {
         assert!(t.request(17, &[field, field].concat()).is_err());
         assert!(t.request(17, &[0x91, 0, 1, 104]).is_err());
         assert!(t.request(17, &[0x91, 0, 2, 0, 104, 1]).is_err());
-        for id in [0u16, 11, 65535] {
+        for id in [0u16, 11, 112, 117, 65535] {
             let [hi, lo] = id.to_be_bytes();
             assert!(t.request(17, &[0x91, 0, 2, hi, lo]).is_err());
         }

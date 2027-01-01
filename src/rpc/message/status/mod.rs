@@ -21,52 +21,52 @@ pub mod read_list;
 pub mod read_pts;
 pub mod read_stats;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
 
 /// 注册 status 模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register("message/status/read_pts", {
+        .register(methods::MESSAGE_STATUS_READ_PTS, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { read_pts::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("message/status/count", {
+        .register(methods::MESSAGE_STATUS_COUNT, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { count::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("message/status/read_list", {
+        .register(methods::MESSAGE_STATUS_READ_LIST, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { read_list::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("message/status/read_stats", {
+        .register(methods::MESSAGE_STATUS_READ_STATS, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { read_stats::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 status 模块路由注册完成 (read_pts, count, read_list, read_stats)");
+    Ok(())
 }

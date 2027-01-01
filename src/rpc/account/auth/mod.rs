@@ -19,36 +19,36 @@ pub mod login;
 pub mod logout;
 pub mod refresh;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册 auth 模块的所有路由
 /// 注意：login/logout 主要用于本地测试；refresh 是生产路径（Phase B1）。
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     let services_login = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::auth::LOGIN, move |body, ctx| {
+    router
+        .register(methods::ACCOUNT_AUTH_LOGIN, move |body, ctx| {
             let services = services_login.clone();
             Box::pin(async move { login::handle(body, services, ctx).await })
         })
-        .await;
+        .await?;
 
     let services_logout = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::auth::LOGOUT, move |body, ctx| {
+    router
+        .register(methods::ACCOUNT_AUTH_LOGOUT, move |body, ctx| {
             let services = services_logout.clone();
             Box::pin(async move { logout::handle(body, services, ctx).await })
         })
-        .await;
+        .await?;
 
     let services_refresh = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::auth::REFRESH, move |body, ctx| {
+    router
+        .register(methods::ACCOUNT_AUTH_REFRESH, move |body, ctx| {
             let services = services_refresh.clone();
             Box::pin(async move { refresh::handle(body, services, ctx).await })
         })
-        .await;
+        .await?;
 
     tracing::debug!("🔧 Auth 模块路由注册完成（login/logout/refresh）");
+    Ok(())
 }

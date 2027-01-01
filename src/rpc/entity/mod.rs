@@ -21,22 +21,22 @@
 
 mod sync_entities;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册 entity 相关路由
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
+    router
         .register(
-            routes::entity::SYNC_ENTITIES,
+            methods::ENTITY_SYNC_ENTITIES,
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services_clone.clone();
                 async move { sync_entities::handle(body, services, ctx).await }
             },
         )
-        .await;
+        .await?;
 
     tracing::debug!("📋 Entity 路由注册完成 (entity/sync_entities)");
+    Ok(())
 }

@@ -15,6 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use privchat_internal::gate_routes::{Method, Service};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,10 +33,17 @@ pub type RpcHandler = Arc<
         + Sync,
 >;
 
+pub type RegistrationResult = Result<(), crate::error::ServerError>;
+
+struct Binding {
+    method: Method,
+    handler: RpcHandler,
+}
+
 /// RPC 路由器
 #[derive(Clone)]
 pub struct RpcRouter {
-    routes: Arc<RwLock<HashMap<String, RpcHandler>>>,
+    routes: Arc<RwLock<HashMap<&'static str, Binding>>>,
 }
 
 impl RpcRouter {
@@ -47,13 +55,45 @@ impl RpcRouter {
     }
 
     /// 注册路由
-    pub async fn register<F, Fut>(&self, route: &str, handler: F)
+    pub async fn register<F, Fut>(&self, method: Method, handler: F) -> RegistrationResult
     where
         F: Fn(Value, super::RpcContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = RpcResult<Value>> + Send + 'static,
     {
         let handler: RpcHandler = Arc::new(move |body, ctx| Box::pin(handler(body, ctx)));
-        self.routes.write().await.insert(route.to_string(), handler);
+        use std::collections::hash_map::Entry;
+        let mut routes = self.routes.write().await;
+        match routes.entry(method.path()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Binding { method, handler });
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(crate::error::ServerError::Internal(format!(
+                "duplicate RPC registration {}",
+                method.path()
+            ))),
+        }
+    }
+
+    /// Replace the complete set in one step. Drop retired services outside the lock.
+    pub(super) async fn publish(&self, staged: Self) {
+        let next = std::mem::take(&mut *staged.routes.write().await);
+        let old = std::mem::replace(&mut *self.routes.write().await, next);
+        drop(old);
+    }
+
+    /// Candidates only. Capability negotiation and the endpoint ACL further restrict them.
+    pub async fn candidates(&self, service: Service) -> Vec<Method> {
+        let mut methods: Vec<_> = self
+            .routes
+            .read()
+            .await
+            .values()
+            .map(|b| b.method)
+            .filter(|m| m.protocol() && m.service() == service)
+            .collect();
+        methods.sort_unstable_by_key(|m| m.id());
+        methods
     }
 
     /// 处理 RPC 请求
@@ -62,9 +102,13 @@ impl RpcRouter {
         request: RPCMessageRequest,
         ctx: super::RpcContext,
     ) -> RPCMessageResponse {
-        let routes = self.routes.read().await;
-
-        if let Some(handler) = routes.get(&request.route) {
+        let handler = self
+            .routes
+            .read()
+            .await
+            .get(request.route.as_str())
+            .map(|binding| binding.handler.clone());
+        if let Some(handler) = handler {
             match handler(request.body, ctx).await {
                 Ok(data) => RPCMessageResponse::success(data),
                 Err(e) => RPCMessageResponse::error(e.code_value() as i32, e.message().to_string()),
@@ -79,7 +123,12 @@ impl RpcRouter {
 
     /// 获取所有注册的路由
     pub async fn list_routes(&self) -> Vec<String> {
-        self.routes.read().await.keys().cloned().collect()
+        self.routes
+            .read()
+            .await
+            .keys()
+            .map(|s| (*s).to_owned())
+            .collect()
     }
 }
 
@@ -91,4 +140,77 @@ impl Default for RpcRouter {
 
 lazy_static::lazy_static! {
     pub static ref GLOBAL_RPC_ROUTER: RpcRouter = RpcRouter::new();
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    use privchat_internal::gate_routes::methods::*;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn only_bound_protocol_methods_for_the_owner_are_candidates() {
+        let router = RpcRouter::new();
+        for method in [SYNC_SUBMIT, FILE_GET_URL, FILE_CLAIM_EXISTING] {
+            router
+                .register(method, |body, _| async { Ok(body) })
+                .await
+                .unwrap();
+        }
+        assert!(router
+            .register(SYNC_SUBMIT, |body, _| async { Ok(body) })
+            .await
+            .is_err());
+        assert_eq!(router.candidates(Service::Logic).await, [FILE_GET_URL]);
+        assert_eq!(router.candidates(Service::Msg).await, [SYNC_SUBMIT]);
+        assert_eq!(FILE_GET_URL.domain(), "file");
+        assert_eq!(MESSAGE_HISTORY_GET.domain(), MESSAGE_PIN.domain());
+        assert_ne!(MESSAGE_HISTORY_GET.service(), MESSAGE_PIN.service());
+        assert_eq!(router.list_routes().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn slow_handler_does_not_block_replacement_or_change_its_inflight_result() {
+        let live = RpcRouter::new();
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let (entered, release) = (started.clone(), resume.clone());
+        live.register(SYNC_SUBMIT, move |_, _| {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(Value::from("old"))
+            }
+        })
+        .await
+        .unwrap();
+        let request = || RPCMessageRequest {
+            route: SYNC_SUBMIT.path().into(),
+            body: Value::Null,
+        };
+        let in_flight = live.handle(request(), crate::rpc::RpcContext::new());
+        let swap = async {
+            started.notified().await;
+            let staged = RpcRouter::new();
+            staged
+                .register(SYNC_SUBMIT, |_, _| async { Ok(Value::from("new")) })
+                .await
+                .unwrap();
+            live.publish(staged).await;
+            assert_eq!(
+                live.handle(request(), crate::rpc::RpcContext::new())
+                    .await
+                    .data,
+                Some(Value::from("new"))
+            );
+            resume.notify_one();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (response, ()) = tokio::join!(in_flight, swap);
+            assert_eq!(response.data, Some(Value::from("old")));
+        })
+        .await
+        .unwrap();
+    }
 }

@@ -19,28 +19,29 @@
 
 pub mod package;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
 
 /// 注册表情包系统的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     // 表情包库列表
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("sticker/package/list", move |params, _ctx| {
+    router
+        .register(methods::STICKER_PACKAGE_LIST, move |params, _ctx| {
             let services = services_clone.clone();
             Box::pin(async move { package::list::handle(services, params).await })
         })
-        .await;
+        .await?;
 
     // 表情包库详情
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("sticker/package/detail", move |params, _ctx| {
+    router
+        .register(methods::STICKER_PACKAGE_DETAIL, move |params, _ctx| {
             let services = services_clone.clone();
             Box::pin(async move { package::detail::handle(services, params).await })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📦 Sticker 系统路由注册完成");
+    Ok(())
 }

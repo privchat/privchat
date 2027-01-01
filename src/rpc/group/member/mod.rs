@@ -25,68 +25,69 @@ pub mod unmute;
 use super::super::RpcServiceContext;
 
 /// 注册 member 模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = crate::rpc::GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register("group/member/add", {
+        .register(methods::GROUP_MEMBER_ADD, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { add::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/member/remove", {
+        .register(methods::GROUP_MEMBER_REMOVE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { remove::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/member/list", {
+        .register(methods::GROUP_MEMBER_LIST, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { list::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/member/leave", {
+        .register(methods::GROUP_MEMBER_LEAVE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { leave::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/member/mute", {
+        .register(methods::GROUP_MEMBER_MUTE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { mute::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/member/unmute", {
+        .register(methods::GROUP_MEMBER_UNMUTE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { unmute::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 member 模块路由注册完成 (add, remove, list, leave, mute, unmute)");
+    Ok(())
 }

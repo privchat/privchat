@@ -12,42 +12,42 @@ pub mod get;
 pub mod join;
 pub mod refresh;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
 
 /// 注册群二维码模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register("group/qrcode/get", {
+        .register(methods::GROUP_QRCODE_GET, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { get::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/qrcode/refresh", {
+        .register(methods::GROUP_QRCODE_REFRESH, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { refresh::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/join/qrcode", {
+        .register(methods::GROUP_JOIN_QRCODE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { join::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 Group QRCode 路由注册完成 (get / refresh / group/join/qrcode)");
+    Ok(())
 }

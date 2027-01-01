@@ -26,90 +26,90 @@ pub use kick_device::handle as handle_kick_device;
 pub use kick_other_devices::handle as handle_kick_other_devices;
 pub use list::handle as handle_list_devices;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册设备管理的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     // device/list - 获取设备列表
-    GLOBAL_RPC_ROUTER
-        .register("device/list", {
+    router
+        .register(methods::DEVICE_LIST, {
             let services = services.clone();
             move |_body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { list::handle(&services, &ctx).await }
             }
         })
-        .await;
+        .await?;
 
     // device/kick_other_devices - 踢出其他设备 ✨ 新增
-    GLOBAL_RPC_ROUTER
-        .register("device/kick_other_devices", {
+    router
+        .register(methods::DEVICE_KICK_OTHER_DEVICES, {
             let services = services.clone();
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { kick_other_devices::handle(body, services, ctx).await }
             }
         })
-        .await;
+        .await?;
 
     // device/kick_device - 踢出指定设备 ✨ 新增
-    GLOBAL_RPC_ROUTER
-        .register("device/kick_device", {
+    router
+        .register(methods::DEVICE_KICK_DEVICE, {
             let services = services.clone();
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { kick_device::handle(body, services, ctx).await }
             }
         })
-        .await;
+        .await?;
 
     // ✨ Phase 3.5: device/push/update - 更新设备推送状态
-    GLOBAL_RPC_ROUTER
-        .register(routes::device::PUSH_UPDATE, {
+    router
+        .register(methods::DEVICE_PUSH_UPDATE, {
             let services = services.clone();
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { push::handle_push_update(body, services, ctx).await }
             }
         })
-        .await;
+        .await?;
 
     // ✨ Phase 3.5: device/push/status - 获取设备推送状态
-    GLOBAL_RPC_ROUTER
-        .register(routes::device::PUSH_STATUS, {
+    router
+        .register(methods::DEVICE_PUSH_STATUS, {
             let services = services.clone();
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { push::handle_push_status(body, services, ctx).await }
             }
         })
-        .await;
+        .await?;
 
     // 账号级推送偏好（是否显示预览 / 全局免打扰）
-    GLOBAL_RPC_ROUTER
-        .register(routes::device::PUSH_PREFERENCE_GET, {
+    router
+        .register(methods::DEVICE_PUSH_PREFERENCE_GET, {
             let services = services.clone();
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { push::handle_push_preference_get(body, services, ctx).await }
             }
         })
-        .await;
+        .await?;
 
-    GLOBAL_RPC_ROUTER
-        .register(routes::device::PUSH_PREFERENCE_UPDATE, {
+    router
+        .register(methods::DEVICE_PUSH_PREFERENCE_UPDATE, {
             let services = services.clone();
             move |body: serde_json::Value, ctx: crate::rpc::RpcContext| {
                 let services = services.clone();
                 async move { push::handle_push_preference_update(body, services, ctx).await }
             }
         })
-        .await;
+        .await?;
 
     tracing::debug!(
         "📋 Device 系统路由注册完成 (list, kick_other_devices, kick_device, \
          push/update, push/status, push/preference/get, push/preference/update)"
     );
+    Ok(())
 }

@@ -31,67 +31,68 @@ pub use request_upload_token::request_upload_token;
 pub use upload_callback::upload_callback;
 pub use validate_token::validate_upload_token;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
 
 /// 注册文件系统的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     // 客户端 RPC（公开接口）
     let services1 = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("file/request_upload_token", move |params, ctx| {
+    router
+        .register(methods::FILE_REQUEST_UPLOAD_TOKEN, move |params, ctx| {
             let services = services1.clone();
             Box::pin(async move { request_upload_token(services, params, ctx).await })
         })
-        .await;
+        .await?;
 
     // 分片上传：独立 RPC（RESUMABLE_UPLOAD_SPEC §2），与整包互不影响。
     let services_chunked = services.clone();
-    GLOBAL_RPC_ROUTER
+    router
         .register(
-            privchat_protocol::rpc::routes::file::REQUEST_CHUNKED_UPLOAD_TOKEN,
+            methods::FILE_REQUEST_CHUNKED_UPLOAD_TOKEN,
             move |params, ctx| {
                 let services = services_chunked.clone();
                 Box::pin(async move { request_chunked_upload_token(services, params, ctx).await })
             },
         )
-        .await;
+        .await?;
 
     // 秒传命中后取得所有权：与探测分开的独立入口（见 claim_existing 模块说明）。
     let services_claim = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("file/claim_existing", move |params, ctx| {
+    router
+        .register(methods::FILE_CLAIM_EXISTING, move |params, ctx| {
             let services = services_claim.clone();
             Box::pin(async move { claim_existing(services, params, ctx).await })
         })
-        .await;
+        .await?;
 
     // 内部 RPC（仅文件服务器调用）
     let services2 = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("file/validate_token", move |params, _ctx| {
+    router
+        .register(methods::FILE_VALIDATE_TOKEN, move |params, _ctx| {
             let services = services2.clone();
             Box::pin(async move { validate_upload_token(services, params).await })
         })
-        .await;
+        .await?;
 
     let services3 = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("file/upload_callback", move |params, ctx| {
+    router
+        .register(methods::FILE_UPLOAD_CALLBACK, move |params, ctx| {
             let services = services3.clone();
             Box::pin(async move { upload_callback(services, params, ctx).await })
         })
-        .await;
+        .await?;
 
     let services4 = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register("file/get_url", move |params, ctx| {
+    router
+        .register(methods::FILE_GET_URL, move |params, ctx| {
             let services = services4.clone();
             Box::pin(async move { get_file_url(services, params, ctx).await })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📁 File 系统路由注册完成");
+    Ok(())
 }
 
 /// 下发给客户端的附件密钥（v2）。

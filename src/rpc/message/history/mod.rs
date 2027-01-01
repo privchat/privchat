@@ -19,7 +19,6 @@ pub mod around;
 pub mod get;
 pub mod search;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
 
 async fn read_page(
@@ -47,40 +46,41 @@ async fn read_page(
 }
 
 /// 注册 history 模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register("message/history/get", {
+        .register(methods::MESSAGE_HISTORY_GET, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { get::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("message/history/search", {
+        .register(methods::MESSAGE_HISTORY_SEARCH, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { search::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("message/history/around", {
+        .register(methods::MESSAGE_HISTORY_AROUND, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { around::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!(
         "📋 history 模块路由注册完成（get / search / around，MESSAGE_HISTORY spec §3-§5）"
     );
+    Ok(())
 }

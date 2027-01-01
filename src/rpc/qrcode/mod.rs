@@ -25,67 +25,67 @@ pub mod utils;
 // 重新导出工具函数
 pub use utils::{extract_qr_key_from_url, extract_token_from_url, generate_random_token};
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
 
 /// 注册 QR 码模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     // 生成 QR 码
     router
-        .register("qrcode/generate", {
+        .register(methods::QRCODE_GENERATE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { generate::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     // 解析 QR 码
     router
-        .register("qrcode/resolve", {
+        .register(methods::QRCODE_RESOLVE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { resolve::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     // 刷新 QR 码
     router
-        .register("qrcode/refresh", {
+        .register(methods::QRCODE_REFRESH, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { refresh::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     // 撤销 QR 码
     router
-        .register("qrcode/revoke", {
+        .register(methods::QRCODE_REVOKE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { revoke::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     // 列出 QR 码
     router
-        .register("qrcode/list", {
+        .register(methods::QRCODE_LIST, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { list::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 QRCode 模块路由注册完成 (generate, resolve, refresh, revoke, list)");
+    Ok(())
 }

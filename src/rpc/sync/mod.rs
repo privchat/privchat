@@ -22,10 +22,8 @@
 /// - sync/get_difference - 获取差异
 /// - sync/get_channel_pts - 获取频道 pts
 /// - sync/batch_get_channel_pts - 批量获取频道 pts
-use crate::rpc::router::GLOBAL_RPC_ROUTER;
 use crate::rpc::RpcServiceContext;
 use msgtrans::SessionId;
-use privchat_protocol::rpc::routes;
 use tracing::{error, warn};
 
 // Phase 8 RPC handlers 在本文件中实现
@@ -59,20 +57,21 @@ fn resolve_session_device_id(device_id: Option<String>) -> RpcResult<String> {
 }
 
 /// 注册同步系统的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     // sync/get_channel_pts - 获取频道 pts
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::sync::GET_CHANNEL_PTS, move |body, ctx| {
+    router
+        .register(methods::SYNC_GET_CHANNEL_PTS, move |body, ctx| {
             let services = services_clone.clone();
             async move { handle_get_channel_pts_rpc(body, services, ctx).await }
         })
-        .await;
+        .await?;
 
     // sync/get_difference - 获取差异
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::sync::GET_DIFFERENCE, move |body, ctx| {
+    router
+        .register(methods::SYNC_GET_DIFFERENCE, move |body, ctx| {
             let services = services_clone.clone();
             async move {
                 let page = handle_get_difference_rpc(body, services, ctx);
@@ -86,36 +85,37 @@ pub async fn register_routes(services: RpcServiceContext) {
                     )))?
             }
         })
-        .await;
+        .await?;
 
     // sync/submit - 客户端提交命令
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::sync::SUBMIT, move |body, ctx| {
+    router
+        .register(methods::SYNC_SUBMIT, move |body, ctx| {
             let services = services_clone.clone();
             async move { crate::regional::submit_timing::measure(handle_submit_rpc(body, services, ctx)).await }
         })
-        .await;
+        .await?;
 
     // sync/batch_get_channel_pts - 批量获取频道 pts
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::sync::BATCH_GET_CHANNEL_PTS, move |body, ctx| {
+    router
+        .register(methods::SYNC_BATCH_GET_CHANNEL_PTS, move |body, ctx| {
             let services = services_clone.clone();
             async move { handle_batch_get_channel_pts_rpc(body, services, ctx).await }
         })
-        .await;
+        .await?;
 
     // sync/session_ready - 客户端完成 bootstrap，打开补差+实时闸门
     let services_clone = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::sync::SESSION_READY, move |body, ctx| {
+    router
+        .register(methods::SYNC_SESSION_READY, move |body, ctx| {
             let services = services_clone.clone();
             async move { handle_session_ready_rpc(body, services, ctx).await }
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 Sync 系统路由注册完成 (get_channel_pts, get_difference, submit, batch_get_channel_pts, session_ready)");
+    Ok(())
 }
 
 // Read membership and persisted heads in one SQL snapshot under the caller's

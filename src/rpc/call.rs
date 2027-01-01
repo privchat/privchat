@@ -2,7 +2,6 @@
 use super::{
     error::{RpcError, RpcResult},
     get_current_user_id,
-    router::GLOBAL_RPC_ROUTER,
     RpcContext, RpcServiceContext,
 };
 use crate::service::{
@@ -17,7 +16,8 @@ use serde_json::{json, Value};
 use privchat_logic::call_store;
 use std::sync::Arc;
 
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     let mut service = CallService::configured(
         services.message_repository.pool().clone(),
         services.config.call.clone(),
@@ -35,35 +35,35 @@ pub async fn register_routes(services: RpcServiceContext) {
     } else {
         None
     };
-    super::components::register(&GLOBAL_RPC_ROUTER, service.clone()).await;
-    for route in [
-        routes::CAPABILITIES,
-        routes::INVITE,
-        routes::JOIN,
-        routes::REJECT,
-        routes::CANCEL,
-        routes::LEAVE,
-        routes::END,
-        routes::GET,
-        routes::ACTIVE,
-        routes::HEARTBEAT,
-        routes::PEER_SIGNAL,
-        routes::PEER_EVENTS,
-        CALL_PUSH_REGISTER,
-        CALL_PUSH_UNREGISTER,
+    super::components::register(router, service.clone()).await?;
+    for method in [
+        methods::CALL_CAPABILITIES,
+        methods::CALL_INVITE,
+        methods::CALL_JOIN,
+        methods::CALL_REJECT,
+        methods::CALL_CANCEL,
+        methods::CALL_LEAVE,
+        methods::CALL_END,
+        methods::CALL_GET,
+        methods::CALL_ACTIVE,
+        methods::CALL_HEARTBEAT,
+        methods::CALL_PEER_SIGNAL,
+        methods::CALL_PEER_EVENTS,
+        methods::CALL_PUSH_REGISTER,
+        methods::CALL_PUSH_UNREGISTER,
     ] {
         let service = service.clone();
         let push_worker = push_worker.clone();
         let sessions = services.auth_session_manager.clone();
-        GLOBAL_RPC_ROUTER
-            .register(route, move |params, ctx| {
+        router
+            .register(method, move |params, ctx| {
                 let service = service.clone();
                 let push_worker = push_worker.clone();
                 let sessions = sessions.clone();
                 async move {
                     handle(
                         &service,
-                        route,
+                        method.path(),
                         params,
                         ctx,
                         push_worker.as_deref(),
@@ -72,7 +72,7 @@ pub async fn register_routes(services: RpcServiceContext) {
                     .await
                 }
             })
-            .await;
+            .await?;
     }
     {
         tokio::spawn(async move {
@@ -112,6 +112,7 @@ pub async fn register_routes(services: RpcServiceContext) {
             }
         });
     }
+    Ok(())
 }
 async fn handle(
     service: &CallService,

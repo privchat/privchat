@@ -1808,7 +1808,7 @@ impl ChatServer {
             bot_follow_repository.clone(),
             server_event_client.clone(),
         );
-        crate::rpc::init_rpc_system(rpc_services).await;
+        crate::rpc::init_rpc_system(rpc_services).await?;
         info!("✅ RPC 系统初始化完成");
 
         // 🔐 初始化安全系统

@@ -18,32 +18,32 @@
 pub mod set;
 pub mod transfer_owner;
 
-use super::super::router::GLOBAL_RPC_ROUTER;
 use super::super::RpcServiceContext;
 
 /// 注册角色管理模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register("group/role/transfer_owner", {
+        .register(methods::GROUP_ROLE_TRANSFER_OWNER, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { transfer_owner::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("group/role/set", {
+        .register(methods::GROUP_ROLE_SET, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { set::handle(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 Role 模块路由注册完成 (transfer_owner, set)");
+    Ok(())
 }

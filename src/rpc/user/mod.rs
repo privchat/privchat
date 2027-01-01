@@ -10,42 +10,42 @@
 
 pub mod qrcode;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
 
 /// 注册用户模块的所有路由
-pub async fn register_routes(services: RpcServiceContext) {
-    let router = GLOBAL_RPC_ROUTER.clone();
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
 
     router
-        .register("user/qrcode/get", {
+        .register(methods::USER_QRCODE_GET, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { qrcode::get(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("user/qrcode/refresh", {
+        .register(methods::USER_QRCODE_REFRESH, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { qrcode::refresh(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     router
-        .register("user/qrcode/resolve", {
+        .register(methods::USER_QRCODE_RESOLVE, {
             let services = services.clone();
             Box::new(move |body, ctx| {
                 let services = services.clone();
                 Box::pin(async move { qrcode::resolve(body, services, ctx).await })
             })
         })
-        .await;
+        .await?;
 
     tracing::debug!("📋 User QRCode 路由注册完成 (get / refresh / resolve)");
+    Ok(())
 }

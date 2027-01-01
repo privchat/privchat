@@ -33,15 +33,26 @@ def render(directory):
         if row['ingress'] != 'reject':
             lines.append(f"        {kind} => Action::{row['ingress'].title()},")
     lines.extend(['        _ => Action::Reject,', '    }', '}',
-                  "fn lookup(id: u16) -> Option<(&'static str, Service)> {",
-                  '    match id {'])
+                  'pub mod methods {', '    use super::{Method, Service};'])
+    public = []
+    symbols = set()
     for row in routes:
-        if row['ingress'] in ('downlink', 'retired'):
+        if row['direction'] != 'request':
             continue
-        if not row['route'].isascii() or not row['route'].isprintable():
-            raise ValueError('invalid route')
-        path = json.dumps(row['route'])
-        lines.append(f"        {int(row['route_id'])} => Some(({path}, Service::{row['ingress'].title()})),")
+        symbol = row['route'].upper().replace('/', '_')
+        if symbol in symbols:
+            raise ValueError('method symbol collision ' + symbol)
+        symbols.add(symbol)
+        path, domain = json.dumps(row['route']), json.dumps(row['domain'])
+        service = row['service'].title()
+        code = int(row['route_id'])
+        direct = row['source'] == 'protocol'
+        lines.append(f'    pub const {symbol}: Method = Method {{ id: {code}, path: {path}, domain: {domain}, service: Service::{service}, protocol: {str(direct).lower()} }};')
+        if direct:
+            public.append((code, symbol))
+    lines.extend(['}', 'fn lookup(id: u16) -> Option<Method> {', '    match id {'])
+    for code, symbol in public:
+        lines.append(f'        {code} => Some(methods::{symbol}),')
     lines.extend(['        _ => None,', '    }', '}'])
     return '\n'.join(lines) + '\n'
 

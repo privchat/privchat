@@ -21,20 +21,20 @@
 
 pub mod create_scene;
 
-use super::router::GLOBAL_RPC_ROUTER;
 use super::RpcServiceContext;
-use privchat_protocol::rpc::routes;
 
 /// 注册 qr_login 模块的所有路由（仅 create_scene；scan/confirm/reject 通过
 /// admin HTTP 走，由 application 透传，不在 unauth RPC 暴露）。
-pub async fn register_routes(services: RpcServiceContext) {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+    use privchat_internal::gate_routes::methods;
     let services_create = services.clone();
-    GLOBAL_RPC_ROUTER
-        .register(routes::qr_login::CREATE_SCENE, move |body, ctx| {
+    router
+        .register(methods::QR_LOGIN_CREATE_SCENE, move |body, ctx| {
             let services = services_create.clone();
             Box::pin(async move { create_scene::handle(body, services, ctx).await })
         })
-        .await;
+        .await?;
 
     tracing::debug!("🔧 qr_login 模块路由注册完成（create_scene）");
+    Ok(())
 }

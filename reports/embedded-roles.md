@@ -5749,3 +5749,27 @@ failover, and [31, 15] with local projection. The standalone directory
 run verified two File publications and 13 committed heads. Both split
 and monolith TCP scenarios passed phases 1–5, 8 and 11–14. These
 runs predate the typed RPC registration change.
+
+## Typed RPC registration
+
+The per-module route strings and binding order match all 110 bindings
+at 924919c. Of these, 90 Logic and 14 Msg methods have protocol
+declarations. Six more Logic bindings remain compatibility-only. Six
+declared methods have no binding. One notification is downlink-only.
+The two generated routing tests and the two registry tests passed.
+These check the four metadata vectors, direction and framing,
+duplicate rejection, candidate filtering and replacement while an
+old handler is blocked. They do not establish negotiated Gate to
+Logic traffic.
+
+The development build passed 631 server library tests (26 ignored),
+126 Msg library tests (one ignored), 113 Msg binary tests (five
+ignored), CLI separation and the internal point-read test. Both
+two-group crash fixtures reconciled all voters at [54, 17] and
+[31, 15] respectively.
+
+An earlier release preflight on 2dba957 failed one of six capacity
+bursts. In that sample the P99 of 400 submits including head reads
+was 418.867 ms. None of the three unaffected senders completed within
+12 seconds. Host load averaged 178.32 over one minute. This record
+does not isolate a cause or count as a capacity pass.
