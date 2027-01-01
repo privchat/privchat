@@ -2,6 +2,18 @@
 
 保留原有单体入口、配置和数据库迁移。拆分部署运行一个权威 Msg 和一个或多个 Gate。客户端协议、登录、READY、投递和补差共用原有处理流程。单区可选 [Msg Raft 实验模式](REGIONAL_RAFT.md)，由一个 Leader 对外服务。未配置时沿用单 Msg。跨区复制尚未实现。
 
+## 拆分包初始化
+
+拆分包只交付 Gate、Msg、Logic、File 四个程序。首次部署在空的受控目录执行
+`privchat-msg generate-config config.toml` 生成 Msg 基础配置和本机测试 TLS 材料。
+该命令与单体共用生成逻辑，在读取运行时配置、连接 Logic、启动监听和打开 WAL 之前退出。
+它会重新生成配置中的密钥，不能用于覆盖在用配置。已存在的 TLS 材料保留。
+生产部署应单独配置正式证书、服务身份和各角色凭据，不能把整份配置分发给所有节点。
+
+迁移由 `privchat-logic migrate` 配合迁移账户的 `DATABASE_URL` 执行。Msg 不执行迁移。
+单体仍使用 `privchat generate-config config.toml` 和 `privchat migrate`。
+拆分验收的初始化和恢复阶段不得调用单体程序。验收辅助工具与 SDK 不属于交付包。
+
 ## Phase 3 在线状态持久化契约
 
 单体保留进程内 Logic。单 Msg 配置独立 Logic 的频道写入服务后使用该连接，
