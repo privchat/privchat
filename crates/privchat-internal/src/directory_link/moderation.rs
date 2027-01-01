@@ -25,6 +25,7 @@ use crate::moderation::DetailQuery;
 use crate::moderation::{ReadTask, ReadWork};
 use crate::timeline::DeliveryCheck;
 pub enum Query<'a> {
+    LegacyReceipt(i64, &'a str, u64),
     WireReceipt(i64, &'a str, u64),
     SubmitReceipt(i64, &'a str, u64),
     Receipt(i64, &'a str, u64),
@@ -98,8 +99,12 @@ impl<'a> Query<'a> {
         let mut b = BytesMut::with_capacity(160);
         put_token(&mut b, t);
         match *self {
-            Self::SubmitReceipt(sender, device, local) | Self::Receipt(sender, device, local) | Self::WireReceipt(sender, device, local) => {
+            Self::LegacyReceipt(sender, device, local)
+            | Self::SubmitReceipt(sender, device, local)
+            | Self::Receipt(sender, device, local)
+            | Self::WireReceipt(sender, device, local) => {
                 b.put_u8(match self {
+                    Self::LegacyReceipt(..) => 83,
                     Self::SubmitReceipt(..) => 82,
                     Self::Receipt(..) => 24,
                     _ => 25,
@@ -743,9 +748,10 @@ impl<'a> Query<'a> {
                     proof.check()?;
                     Self::ConfirmSend(proof)
                 }
-                24 | 25 | 82 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
+                24 | 25 | 82 | 83 if b != 0 && (1..=86).contains(&r.0.len()) && !r.0.contains(&0) => {
                     let device = std::str::from_utf8(r.0)?;
                     match kind {
+                        83 => Self::LegacyReceipt(a, device, b as u64),
                         82 => Self::SubmitReceipt(a, device, b as u64),
                         24 => Self::Receipt(a, device, b as u64),
                         _ => Self::WireReceipt(a, device, b as u64),
@@ -2158,6 +2164,10 @@ fn receipt_identity_and_framing() -> Result<()> {
     data.push(0);
     assert!(Query::decode(&data).is_err());
     assert!(Query::ConfirmSend(SendProof { event: 0, ..proof }).encode(t).is_err());
+    let legacy = Query::LegacyReceipt(7, "phone", u64::MAX).encode(t)?;
+    assert!(matches!(Query::decode(&legacy)?.1, Query::LegacyReceipt(7, "phone", u64::MAX)));
+    assert!(Query::LegacyReceipt(7, "phone", 0).encode(t).is_err());
+    assert!(Query::LegacyReceipt(7, "", 1).encode(t).is_err());
     let standalone = Query::SubmitReceipt(7, "phone", u64::MAX).encode(t)?;
     assert!(matches!(Query::decode(&standalone)?.1, Query::SubmitReceipt(7, "phone", u64::MAX)));
     assert!(Query::SubmitReceipt(7, "phone", 0).encode(t).is_err());
@@ -2237,7 +2247,27 @@ fn decode_wire(data: &[u8], sender: i64, device: &str, local: u64) -> Result<Opt
     Ok(Some(WireReceipt::Legacy(row)))
 }
 
+fn decode_legacy(data: &[u8], sender: i64, device: &str, local: u64) -> Result<Option<LegacyReceipt>> {
+    match decode_wire(data, sender, device, local)? {
+        Some(WireReceipt::Legacy(row)) => Ok(Some(row)),
+        Some(WireReceipt::Registry(_)) => bail!("registry receipt for legacy key"),
+        None => Ok(None),
+    }
+}
+
 impl Remote<'_> {
+    pub async fn legacy_receipt(
+        &self,
+        sender: i64,
+        device: &str,
+        local: u64,
+    ) -> Result<Option<LegacyReceipt>> {
+        let reply = self.view
+            .moderation_call(Query::LegacyReceipt(sender, device, local), self.trace)
+            .await?;
+        decode_legacy(&reply, sender, device, local)
+    }
+
     pub async fn wire_receipt(
         &self,
         sender: i64,
@@ -2260,6 +2290,14 @@ fn legacy_receipt_is_bound_to_wire_identity() -> Result<()> {
         pts: 0,
     };
     let mut b = wire_reply(7, "phone", u64::MAX, Some(WireReceipt::Legacy(row)));
+    assert_eq!(decode_legacy(&b, 7, "phone", u64::MAX)?, Some(row));
+    assert!(decode_legacy(&wire_reply(7, "phone", 1, None), 7, "phone", 1)?.is_none());
+    let registry = ProjectedReceipt {
+        channel: 1, kind: 2, message: 2, pts: 1, timestamp: 1,
+        decision: ReceiptDecision::Accepted, live: true,
+    };
+    let wrong = wire_reply(7, "phone", 1, Some(WireReceipt::Registry(registry)));
+    assert!(decode_legacy(&wrong, 7, "phone", 1).is_err());
     assert_eq!(
         decode_wire(&b, 7, "phone", u64::MAX)?,
         Some(WireReceipt::Legacy(row))

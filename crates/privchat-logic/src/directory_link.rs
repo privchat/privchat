@@ -272,7 +272,9 @@ impl ModerationService {
         for query in [
             "SELECT sender_id,device_id,local_message_id,server_msg_id,pts,channel_id,channel_type,decision,created_at FROM privchat_client_msg_registry LIMIT 0",
             "SELECT channel_id,pts,server_msg_id,sender_id,server_timestamp FROM privchat_commit_log LIMIT 0",
-            "SELECT channel_id,pts,message_id,sender_id,created_at FROM privchat_messages LIMIT 0",
+            "SELECT channel_id,pts,message_id,sender_id,created_at,local_message_id FROM privchat_messages LIMIT 0",
+            "SELECT message_id,dedup_key FROM privchat_message_dedup LIMIT 0",
+            "SELECT session_state,session_version,user_id,device_id FROM privchat_devices LIMIT 0 FOR SHARE",
         ] {
             sqlx::query(query).execute(&pool).await?;
         }
@@ -538,6 +540,7 @@ impl ModerationService {
                 Query::Heads(..) => "heads",
                 Query::SubmitReceipt(..) => "submit_receipt",
                 Query::Receipt(..) | Query::ConfirmSend(_) => "receipt",
+                Query::LegacyReceipt(..) => "legacy_receipt",
                 Query::WireReceipt(..) => "wire_receipt",
                 _ => "other",
             },
@@ -549,6 +552,12 @@ impl ModerationService {
         phase.1 = "lookup";
         let reads = crate::moderation::Reads(&self.pool);
         Ok(match q {
+            Query::LegacyReceipt(sender, device, local) => {
+                let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
+                let row = crate::projected_receipt::legacy(pool, sender, device, local).await?
+                    .map(privchat_internal::timeline::WireReceipt::Legacy);
+                privchat_internal::directory_link::moderation::wire_reply(sender, device, local, row)
+            }
             Query::WireReceipt(sender, device, local) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("receipt planner disabled"))?;
                 let row = crate::projected_receipt::wire(pool, sender, device, local).await?;
@@ -894,10 +903,8 @@ impl ModerationService {
                     .reply(left, right)?
             }
             Query::Device(sender, version, device) => {
-                let pool = self
-                    .planner
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
+                let pool = self.planner.as_ref().or(self.commits.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("receipt session checks disabled"))?;
                 let mut tx = pool.begin().await?;
                 let active =
                     crate::proposal::session_active(&mut tx, sender, device, version).await?;

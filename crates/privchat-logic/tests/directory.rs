@@ -285,35 +285,53 @@ mod group_send;
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and two Logic processes"]
 async fn renewal_busy_reuses_session_then_fails_over() -> Result<()> {
-    Box::pin(exercise_agents(false, true)).await
+    Box::pin(exercise_agents(AgentMode::Busy)).await
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
 #[tokio::test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and real lease expiry"]
 async fn failover_and_expiry() -> Result<()> {
-    Box::pin(exercise_agents(false, false)).await
+    Box::pin(exercise_agents(AgentMode::Failover)).await
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
 #[test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL with application migrations"]
 fn remote_moderation_checks_claim_role_and_lease() -> Result<()> {
+    run_logic_agents(AgentMode::Regional)
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+fn run_logic_agents(mode: AgentMode) -> Result<()> {
     // The unoptimized integration future spans the full directory and projection fixture.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| -> Result<()> {
+        .spawn(move || -> Result<()> {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(Box::pin(exercise_agents(true, false)))
+                .block_on(Box::pin(exercise_agents(mode)))
         })?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
-async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
+enum AgentMode { Failover, Busy, Regional, Standalone }
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[test]
+#[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and a standalone Logic process"]
+fn remote_standalone_receipts() -> Result<()> {
+    run_logic_agents(AgentMode::Standalone)
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn exercise_agents(mode: AgentMode) -> Result<()> {
+    let moderation = matches!(mode, AgentMode::Regional);
+    let standalone = matches!(mode, AgentMode::Standalone);
+    let inject_busy = matches!(mode, AgentMode::Busy);
     use privchat_internal::directory_agent::{Agent, Settings};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
     use serde_json::json;
@@ -421,10 +439,15 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_PUSH_CONFIG", path("push.json"))))
                 .env("PRIVCHAT_PROJECTION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
-                .env("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)
+                .env_remove("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")
+                .envs(moderation.then_some(("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)))
+                .env_remove("PRIVCHAT_CHANNEL_DATABASE_URL")
+                .env_remove("PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL")
+                .envs(standalone.then_some(("PRIVCHAT_CHANNEL_DATABASE_URL", &db)))
+                .envs(standalone.then_some(("PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_PUBLICATION_DATABASE_URL")
                 .args([
-                    if moderation {
+                    if moderation || standalone {
                         "--reads"
                     } else {
                         "--directory-only"
@@ -439,7 +462,7 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
         cluster: cluster.clone(),
         node: name.into(),
         server_name: "localhost".into(),
-        seeds: seeds.clone(),
+        seeds: if standalone { vec![seeds[0]] } else { seeds.clone() },
         ca: path("ca"),
         certificate: path(name),
         key: path(&format!("{name}.key")),
@@ -452,6 +475,21 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
     if inject_busy {
         let _second = launch(1)?;
         Box::pin(control_busy::exercise(&pool, settings("msg"))).await?;
+        gate.shutdown().await;
+        return Ok(());
+    }
+    if standalone {
+        let msg = Agent::start(settings("msg"), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
+        let mut lease = msg.view();
+        lease.enable_moderation(&settings("msg"))?;
+        wait(|| lease.live()).await?;
+        lease.set_ready(true);
+        wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
+        let remote = privchat_internal::directory_link::moderation::Remote {
+            view: &lease, trace: Uuid::new_v4(),
+        };
+        Box::pin(check_standalone_receipts(&pool, &remote)).await?;
+        msg.shutdown().await;
         gate.shutdown().await;
         return Ok(());
     }
@@ -2671,6 +2709,48 @@ async fn check_send_confirmation(
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
+async fn check_standalone_receipts(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+) -> Result<()> {
+    use privchat_internal::timeline::{wire_claim_key, LegacyReceipt};
+    let id = (Uuid::new_v4().as_u128() % 1_000_000_000_000) as i64 + 100;
+    let sender = id + 1;
+    let device = Uuid::new_v4();
+    let name = device.to_string();
+    sqlx::query("INSERT INTO privchat_users(user_id,username,display_name,qr_key) VALUES ($1,$2,$2,$3)")
+        .bind(sender).bind(format!("test{sender}")).bind(&device.simple().to_string()[..16])
+        .execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'test')")
+        .bind(device).bind(sender).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'legacy',$2,$3)")
+        .bind(id).bind(sender).bind(&Uuid::new_v4().simple().to_string()[..16]).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)")
+        .bind(id).execute(pool).await?;
+    let legacy = || remote.legacy_receipt(sender, &name, u64::MAX);
+    let submit = || remote.submit_receipt(sender, &name, u64::MAX);
+    assert!(legacy().await?.is_none() && submit().await?.is_none());
+    sqlx::query("INSERT INTO privchat_client_msg_registry(sender_id,device_id,local_message_id,
+        channel_id,channel_type,pts,server_msg_id) VALUES($1,$2,-1,$3,2,8,$3+2)")
+        .bind(sender).bind(&name).bind(id).execute(pool).await?;
+    assert_eq!(submit().await?.unwrap().pts, 8);
+    assert!(legacy().await?.is_none());
+    sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content,local_message_id)
+        VALUES ($1,$1,$2,9,1,'legacy',-1)").bind(id).bind(sender).execute(pool).await?;
+    let key = wire_claim_key(sender as u64, &name, u64::MAX);
+    sqlx::query("INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES($1,$2,1)")
+        .bind(&key).bind(id).execute(pool).await?;
+    assert_eq!(legacy().await?, Some(LegacyReceipt { channel: id, message: id, pts: 9 }));
+    assert_eq!(submit().await?.unwrap().pts, 8);
+    assert!(remote.legacy_receipt(sender, "other", u64::MAX).await?.is_none());
+    assert!(remote.wire_receipt(sender, &name, u64::MAX).await.is_err());
+    sqlx::query("UPDATE privchat_messages SET local_message_id=1 WHERE message_id=$1")
+        .bind(id).execute(pool).await?;
+    assert!(legacy().await.is_err());
+    check_session_fences(pool, remote, device, sender, id).await
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
 async fn check_session_fences(
     pool: &PgPool,
     remote: &privchat_internal::directory_link::moderation::Remote<'_>,
@@ -2691,6 +2771,7 @@ async fn check_session_fences(
     sqlx::query("UPDATE privchat_devices SET session_state=1 WHERE user_id=$1 AND device_id=$2")
         .bind(member).bind(device).execute(pool).await?;
     assert_eq!(remote.device_session(member, device).await?, Some((2, 1)));
+    assert!(!remote.receipt_session(member, 2, device).await?);
     sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
         .bind(device)
         .execute(pool)

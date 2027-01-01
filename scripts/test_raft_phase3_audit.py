@@ -37,16 +37,20 @@ class FileEvidence(unittest.TestCase):
         profile = "phase3-20261230123456"
         header = f"isolated {profile} Directory release"
         case = f"test {DIRECTORY_CASE} ... ok"
-        renewal = f"test {DIRECTORY_CASES[1]} ... ok"
-        summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 7.82s"
-        self.assertEqual(verify_directory([header, case, renewal, summary], profile), DIRECTORY_CASE)
-        for rows in ([case, renewal, summary], [header, case, renewal], [header, case, case, summary],
-                     [header, case, summary], [header, renewal, summary], [header],
-                     [header, case.replace("ok", "ignored"), renewal, summary],
-                     [header, case, renewal.replace("ok", "ignored"), summary],
-                     [header, "test unrelated ... ok", renewal, summary],
-                     [header, case, renewal, summary.replace("2 passed", "1 passed")],
-                     [header + " stale", case, renewal, summary]):
+        standalone = f"test {DIRECTORY_CASES[1]} ... ok"
+        renewal = f"test {DIRECTORY_CASES[2]} ... ok"
+        summary = "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 7.82s"
+        valid = [header, case, standalone, renewal, summary]
+        self.assertEqual(verify_directory(valid, profile), DIRECTORY_CASE)
+        for index in range(len(valid)):
+            with self.assertRaises(ValueError):
+                verify_directory(valid[:index] + valid[index+1:], profile)
+        for rows in ([header, case, case, renewal, summary],
+                     [header, case, standalone.replace("ok", "ignored"), renewal, summary],
+                     [header, case, standalone, renewal.replace("ok", "ignored"), summary],
+                     [header, "test unrelated ... ok", standalone, renewal, summary],
+                     [header, case, standalone, renewal, summary.replace("3 passed", "2 passed")],
+                     [header + " stale", case, standalone, renewal, summary]):
             with self.assertRaises(ValueError):
                 verify_directory(rows, profile)
 

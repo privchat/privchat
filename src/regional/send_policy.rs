@@ -108,14 +108,15 @@ pub(crate) struct DeviceFence<'a> {
 }
 
 impl DeviceFence<'_> {
-    // Caller holds the regional ordering guard and has crossed its projection
+    // In Raft mode the caller holds the ordering guard and has crossed its projection
     // barrier. A retry is a read of an existing receipt, never a new proposal.
     pub(crate) async fn check_receipt(
         &self,
         repo: &super::PgMessageRepository,
         sender: u64,
     ) -> crate::error::Result<()> {
-        if let Some(view) = repo.receipt_view.get() {
+        let view = if super::enabled() { repo.receipt_view.get() } else { repo.commit_view.get() };
+        if let Some(view) = view {
             let denied =
                 || crate::error::ServerError::Unauthorized("Device session changed".into());
             let device = crate::auth::parse_device_id(self.device).map_err(|_| denied())?;

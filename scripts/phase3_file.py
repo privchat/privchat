@@ -54,7 +54,7 @@ def verify_download(lines, profile):
 
 
 DIRECTORY_CASE = "remote_moderation_checks_claim_role_and_lease"
-DIRECTORY_CASES = (DIRECTORY_CASE, "renewal_busy_reuses_session_then_fails_over")
+DIRECTORY_CASES = (DIRECTORY_CASE, "remote_standalone_receipts", "renewal_busy_reuses_session_then_fails_over")
 
 
 def verify_directory(lines, profile):
@@ -63,9 +63,9 @@ def verify_directory(lines, profile):
     if (headers != [f"isolated {profile} Directory release"]
             or results[:-1] != [f"test {case} ... ok" for case in DIRECTORY_CASES]
             or not re.fullmatch(
-                r"test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s",
+                r"test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s",
                 results[-1])):
-        raise ValueError("missing or invalid Logic snapshot or renewal failover evidence")
+        raise ValueError("missing or invalid Logic snapshot, standalone receipt or renewal failover evidence")
     return DIRECTORY_CASE
 
 

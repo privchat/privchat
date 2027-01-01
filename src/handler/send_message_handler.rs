@@ -301,64 +301,35 @@ impl MessageHandler for SendMessageHandler {
         }
 
         // 1.5. DB 级幂等预查（server 重启后仍生效）。local_message_id=0 无幂等键，跳过。
-        if let Some(existing_message) = match client_dedup_key.as_deref() {
-            Some(_) if crate::regional::enabled() => {
-                use privchat_internal::timeline::WireReceipt;
-                let repo = &self.message_repository;
-                let read = || repo.wire_claim(from_uid, &sender_device_id, send_message_request.local_message_id);
-                if let Some(row) = read().await? {
-                    let guard = crate::regional::order().await.map_err(crate::regional::failure)?;
-                    crate::regional::DeviceFence {
-                        device: &sender_device_id,
-                        version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
-                    }.check_receipt(repo, from_uid).await?;
-                    let channel = match row {
-                        WireReceipt::Registry(r) => r.channel,
-                        WireReceipt::Legacy(r) => r.channel,
-                    };
-                    if channel as u64 != channel_id {
-                        return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
-                            "幂等键已用于其他频道").await;
-                    }
-                    if read().await? != Some(row) {
-                        return Err(ServerError::Validation("client claim conflict".into()));
-                    }
-                    drop(guard);
-                    return match row {
-                        WireReceipt::Registry(r) => self.replay_success(&send_message_request, r).await,
-                        WireReceipt::Legacy(r) => self.create_success_response(
-                            &send_message_request, r.message as u64, r.pts as u64,
-                        ).await,
-                    };
+        if client_dedup_key.is_some() {
+            use privchat_internal::timeline::WireReceipt;
+            let repo = &self.message_repository;
+            let read = || repo.wire_claim(from_uid, &sender_device_id, send_message_request.local_message_id);
+            if let Some(row) = read().await? {
+                let guard = crate::regional::order().await.map_err(crate::regional::failure)?;
+                crate::regional::DeviceFence {
+                    device: &sender_device_id,
+                    version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
+                }.check_receipt(repo, from_uid).await?;
+                let channel = match row {
+                    WireReceipt::Registry(r) => r.channel,
+                    WireReceipt::Legacy(r) => r.channel,
+                };
+                if channel as u64 != channel_id {
+                    return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
+                        "幂等键已用于其他频道").await;
                 }
-                None
+                if crate::regional::enabled() && read().await? != Some(row) {
+                    return Err(ServerError::Validation("client claim conflict".into()));
+                }
+                drop(guard);
+                return match row {
+                    WireReceipt::Registry(r) => self.replay_success(&send_message_request, r).await,
+                    WireReceipt::Legacy(r) => self.create_success_response(
+                        &send_message_request, r.message as u64, r.pts as u64,
+                    ).await,
+                };
             }
-            Some(key) => self
-                .message_repository
-                .find_message_by_dedup_key(key)
-                .await
-                .map_err(|e| ServerError::Database(format!("查询消息幂等键失败: {}", e)))?,
-            None => None,
-        } {
-            crate::regional::DeviceFence {
-                device: &sender_device_id,
-                version: version.ok_or_else(|| ServerError::Unauthorized("Authenticated session required".into()))?,
-            }.check_receipt(&self.message_repository, from_uid).await?;
-            if existing_message.channel_id != channel_id || existing_message.sender_id != from_uid {
-                return self.create_error_response(&send_message_request, ErrorCode::InvalidParams,
-                    "幂等键已用于其他频道").await;
-            }
-            let existing_pts = existing_message.pts.unwrap_or(0).max(0) as u64;
-            info!(
-                "🔄 SendMessageHandler: DB 幂等命中 - user={}, local_message_id={}, message_id={}, pts={}",
-                from_uid,
-                send_message_request.local_message_id,
-                existing_message.message_id,
-                existing_pts
-            );
-            return self
-                .create_success_response(&send_message_request, existing_message.message_id, existing_pts)
-                .await;
         }
 
         // 2. 验证频道存在性和用户权限
