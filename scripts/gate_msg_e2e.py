@@ -625,7 +625,7 @@ with ExitStack() as stack:
                                   {node: f"{host}:{t}" for node,t in gate_ports.items()},
                                   projection=f"{host}:{port()}" if args.remote_projection else None,
                                   files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak,
-                                  msg_issuer=single_directory, routed=routed_split)
+                                  msg_issuer=single_directory or routed_crash, routed=routed_split)
             logic_env = dict(db)
             if single_directory:
                 def role_url(role):
@@ -849,7 +849,7 @@ with ExitStack() as stack:
                             AND NOT s.draining""")
                         return set(rows.splitlines()) == (
                             {f"1|{name}" for name in keys} | {"2|1", "2|2", "2|3",
-                            "3|file-1", "3|file-2", "4|issuer"})
+                            "3|file-1", "3|file-2", "4|issuer"} | ({"4|msg-issuer"} if routed_crash else set()))
                     until(renewed, 25)
                     print("remote Logic replaced and leases renewed", flush=True)
             if file_ports:
@@ -975,6 +975,11 @@ with ExitStack() as stack:
             children.append(gate)
         if routed_crash:
             from directory_fixture import withdraw_follower, replacement_routes
+            def issuer_generation():
+                return int(sql("""SELECT coalesce(max(generation),0) FROM privchat_service_slots
+                    WHERE cluster='fixture' AND role=4 AND node='msg-issuer' AND ready=8
+                      AND NOT draining AND NOT retired AND expires_at>statement_timestamp()"""))
+            original_issuer = until(issuer_generation, 30)
             previous_term = withdraw_follower(tmp, sql, endpoints, args.leader, registered_routes)
             def routed_recovery(complete):
                 return replacement_routes(tmp, endpoints, args.leader, previous_term, complete=complete)
@@ -1537,6 +1542,16 @@ with ExitStack() as stack:
             print("cold restart preserved mapping, missing directory refused")
         if capacity_error:
             raise SystemExit(capacity_error)
+        if routed_crash:
+            from phase3_upload import sdk_upload
+            until(lambda: issuer_generation() > original_issuer, 30)
+            generation = uploads.interrupt("file-2")
+            sdk_upload(tmp, sdk.with_name("chunked"), {**env, **sdk_env}, file_ports, sql,
+                       attempt_offset=uploads.attempt_offset)
+            uploads.require_survivor("file-2")
+            uploads.restore("file-2", generation)
+            verify_voters()
+            print("PASS replacement Msg issued SDK upload with one File owner down", flush=True)
         if routed_crash and catalog_test:
             # Use fresh sessions after the projection audit so probe accounts
             # cannot affect the crash workload's exact row counts.

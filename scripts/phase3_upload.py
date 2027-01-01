@@ -53,7 +53,7 @@ def verify_issuer_queries(lines):
         raise RuntimeError(f"expected four Logic attachment lookups, observed {count}")
 
 
-def sdk_upload(tmp, binary, env, file_ports, sql):
+def sdk_upload(tmp, binary, env, file_ports, sql, attempt_offset=0):
     ports = [file_ports[name] for name in ("file-1", "file-2")]
     result = subprocess.run([binary], cwd=tmp, timeout=120, text=True, errors="replace",
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -72,7 +72,7 @@ def sdk_upload(tmp, binary, env, file_ports, sql):
             AND u.claim_key_hash IS NULL AND u.uploader_id>0)
         FROM privchat_file_publication_grants g LEFT JOIN privchat_file_uploads u USING(file_id)
         WHERE g.cluster='fixture'""")
-    if rows != "4|1" or sql("SELECT last_value FROM fixture_grant_attempt") != "5":
+    if rows != "4|1" or sql("SELECT last_value FROM fixture_grant_attempt") != str(5 + attempt_offset):
         raise RuntimeError("SDK upload did not seal exactly one new Logic grant")
     print(whole, flush=True)
     print("PASS SDK chunked upload resume metadata and dedup through Msg", flush=True)
@@ -128,8 +128,10 @@ class UploadProbe:
             with (tmp/"config.toml").open("a") as config:
                 for source, base in bases.items():
                     config.write(f'\n[[file.storage_sources]]\nid = {source}\nstorage_type = "file_node"\nbase_url = "{base}"\n')
-            clients["1"]["PRIVCHAT_ATTACHMENT_KEYS"] = "1:" + key.read_text()
-            clients["1"]["PRIVCHAT_FILE_OPENER"] = str(tmp/"msg-issuer.json")
+            for node, settings in clients.items():
+                if peers[node]["role"] == "msg":
+                    settings["PRIVCHAT_ATTACHMENT_KEYS"] = "1:" + key.read_text()
+                    settings["PRIVCHAT_FILE_OPENER"] = str(tmp/"msg-issuer.json")
         (tmp/"file-ports.json").write_text(json.dumps(list(ports.values())))
         self.tls = start("file-tls.log", [sys.executable, str(Path(__file__).resolve().with_name("phase3_file_tls.py"))], {})
         deadline = time.monotonic() + 15

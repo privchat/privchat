@@ -1372,7 +1372,7 @@ class Acceptance:
             print("quorum applied, PostgreSQL projection pending",flush=True)
         if self.args.remote_projection and self.promote:
             from directory_fixture import PromotionAudit
-            promotion = PromotionAudit(self.sql, notice, tag)
+            promotion = PromotionAudit(self.sql, notice, tag, msg_issuer=self.routed_recovery is not None)
         checkpoint("pre_kill_checks")
         victim.kill()
         assert victim.wait(timeout=8) == -signal.SIGKILL

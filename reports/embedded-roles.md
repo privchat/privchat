@@ -5820,3 +5820,28 @@ specific transport fault is fixed and that the earlier integration
 failure did not recur in this sample. They cannot attribute every old
 timeout to this fault or establish production capacity or long-run
 stability.
+
+## Routed Raft SDK upload after failover
+
+The two-group remote-routed crash stage gives each Msg candidate the same
+test cluster's File opener settings. The serving Msg registers a dedicated
+`msg-issuer` identity, distinct from the independent transfer harness.
+The test requires its live lease before injection and includes that ninth
+slot in the exact pre-replay comparison on the promoted PostgreSQL server.
+The direct crash case still expects eight slots.
+
+After the coordinator crash, PostgreSQL promotion, projection checks and
+administrative join, the test requires a newer ready issuer generation.
+It stops file-2 and waits for lease expiry, then runs the SDK chunked example
+through Gate and checks a fresh sealed grant on file-1, matching callback,
+resume, metadata and deduplication. Grant attempt counts account for the
+sequence reservation observed immediately after promotion. The test restores
+file-2 on its original volume and compares all voters before probing both
+Gate catalogs and comparing all voters again.
+
+A local run with frozen binaries from profile `phase3-20270101233607`
+passed this extended sequence. The coordinator moved from 1 to 2. The
+two-group applied positions agreed at [54, 17] before SDK upload, [59, 17]
+after File recovery and [73, 23] after both Gate probes. This checks a new
+upload after failover on one host. It leaves cross-host fencing, volume
+loss and 24-hour stability unverified.

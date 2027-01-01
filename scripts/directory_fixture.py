@@ -544,12 +544,15 @@ def verify_projection_log(lines, *, promotion=False, catalog=False):
     from raft_recovery_release import positions, PREFIX
     vectors = positions(lines, 2)
     if catalog:
-        expected.append(PREFIX)
-        if len(vectors) != 3 or vectors[1] == vectors[2]:
-            raise ValueError("missing voter progress after catalog probes")
-    if len(vectors) != (3 if catalog else 2) or vectors[0] == vectors[1]:
+        expected.extend(["PASS whole upload preflight miss and hit",
+                         "PASS SDK chunked upload resume metadata and dedup through Msg",
+                         PREFIX, "PASS replacement Msg issued SDK upload with one File owner down",
+                         PREFIX])
+        if len(vectors) != 4 or vectors[1] == vectors[2] or vectors[2] == vectors[3]:
+            raise ValueError("missing voter progress after File or catalog probes")
+    if len(vectors) != (4 if catalog else 2) or vectors[0] == vectors[1]:
         raise ValueError("missing voter progress after the administrative join")
-    # Compare after recovery, administrative join and any catalog probes. Match each
+    # Compare after recovery, administrative join, SDK upload and catalog probes. Match each
     # occurrence in order even though both use the same log prefix.
     actual = [line for line in lines if line.startswith(tuple(expected))]
     if len(actual) != len(expected) or any(
@@ -596,12 +599,13 @@ class PromotionAudit:
     files = """SELECT file_id,node,identity,callback_sha256,expires_at,sealed IS NULL
                FROM privchat_file_publication_grants WHERE cluster='fixture' ORDER BY file_id"""
 
-    def __init__(self, sql, notice, tag):
+    def __init__(self, sql, notice, tag, *, msg_issuer=False):
         self.pending = f"SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='{tag}'"
         self.receipt = f"""SELECT delivered_at,notify_pts,notify_due FROM privchat_message_delivery_receipts
                            WHERE server_message_id={notice.mid} AND receipt_type='delivered'"""
         self.snapshot = [sql(q) for q in (self.leases, self.files, self.receipt)]
-        assert [len(v.splitlines()) for v in self.snapshot] == [8, 2, 1]
+        assert [len(v.splitlines()) for v in self.snapshot] == [9 if msg_issuer else 8, 2, 1]
+        assert sum(row.startswith("4|msg-issuer|") for row in self.snapshot[0].splitlines()) == int(msg_issuer)
         assert self.snapshot[2].split("|")[0] == notice.at
         assert sql("SELECT sync_state FROM pg_stat_replication WHERE state='streaming'") == "sync"
         assert sql(self.pending) == "0"

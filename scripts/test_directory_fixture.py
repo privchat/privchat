@@ -100,6 +100,9 @@ class SDKUploadEvidence(unittest.TestCase):
         run.return_value = Mock(returncode=0, stdout=marker)
         sql = Mock(side_effect=["4|1", "5"])
         sdk_upload(".", "chunked", {}, ports, sql)
+        sdk_upload(".", "chunked", {}, ports, Mock(side_effect=["4|1", "35"]), attempt_offset=30)
+        with self.assertRaises(RuntimeError):
+            sdk_upload(".", "chunked", {}, ports, Mock(side_effect=["4|1", "36"]), attempt_offset=30)
         self.assertIn("g.file_id=123", sql.call_args_list[0].args[0])
         self.assertIn("g.node='file-1'", sql.call_args_list[0].args[0])
         self.assertEqual(run.call_args.kwargs["env"]["PRIVCHAT_TEST_FILE_PORTS"], "[4201, 4202]")
@@ -152,6 +155,18 @@ class ProjectionEvidence(unittest.TestCase):
         with patch("builtins.print"):
             audit.check(Mock(side_effect=[*state, "0", "35", "33"]))
         self.assertEqual((audit.grants, audit.faults), (35, 33))
+
+    def test_routed_snapshot_requires_exact_msg_issuer(self):
+        from directory_fixture import PromotionAudit
+        rows = [str(i) for i in range(8)]
+        def snapshot(extra):
+            return PromotionAudit(Mock(side_effect=["\n".join(rows + extra), "first\nsecond",
+                                                    "12|8|99", "sync", "0"]),
+                                  Mock(mid="11", at="12"), "restart-ack-1-1", msg_issuer=True)
+        snapshot(["4|msg-issuer|2|lease"])
+        for invalid in ([], ["4|issuer|1|lease"], ["4|msg-issuer-extra|2|lease"]):
+            with self.assertRaises(AssertionError):
+                snapshot(invalid)
 
     def test_rejects_unpublished_or_duplicate_file_grants(self):
         from phase3_upload import UploadProbe
@@ -433,7 +448,15 @@ class ProjectionEvidence(unittest.TestCase):
         idx = lines.index("quorum applied, PostgreSQL projection pending") + 1
         promoted = lines[:idx] + [PG_PROMOTED] + lines[idx:]
         self.assertTrue(verify_projection_log(promoted, promotion=True)["pg_failover"])
-        advanced = promoted + [lines[-1].replace("[9, 5]", "[10, 6]")]
+        advanced = promoted + [
+            "PASS whole upload preflight miss and hit",
+            "PASS SDK chunked upload resume metadata and dedup through Msg",
+            lines[-1].replace("[9, 5]", "[10, 6]"),
+            "PASS replacement Msg issued SDK upload with one File owner down",
+            lines[-1].replace("[9, 5]", "[11, 6]")]
+        for index in range(len(promoted), len(advanced)):
+            with self.assertRaises(ValueError):
+                verify_projection_log(advanced[:index] + advanced[index+1:], promotion=True, catalog=True)
         self.assertTrue(verify_projection_log(advanced, promotion=True, catalog=True)["pg_failover"])
         for bad in [promoted, promoted + [lines[-1]], advanced + [advanced[-1]]]:
             with self.assertRaises(ValueError):
