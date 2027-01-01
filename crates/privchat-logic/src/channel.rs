@@ -35,6 +35,7 @@ pub mod preference;
 pub mod entities;
 pub mod index;
 pub mod snapshot;
+pub mod policy;
 pub use group_plan::GroupIntent;
 
 pub struct InitialGroup<'a> {

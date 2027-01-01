@@ -48,11 +48,20 @@ pub struct Member {
     pub joined_at: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Posting {
+    pub all_muted: bool,
+    pub allow_member_post: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Snapshot {
     pub head: Head,
     pub policy: Option<Policy>,
     pub members: Vec<Member>,
+    // Encoded only in the sender-scoped envelope, never in full snapshots.
+    #[serde(skip)]
+    pub posting: Option<Posting>,
 }
 
 impl Snapshot {
@@ -61,6 +70,10 @@ impl Snapshot {
         ensure!(
             id > 0 && h.channel_id == id && sender.is_none_or(|v| v > 0),
             "wrong channel"
+        );
+        ensure!(
+            self.posting.is_some() == (sender.is_some() && h.channel_type == 1),
+            "invalid posting policy scope"
         );
         match (
             h.channel_type,
@@ -104,11 +117,12 @@ impl Snapshot {
 // An inactive delivery row or membership produces an empty sender projection.
 async fn send_policy(pool: &PgPool, id: i64, uid: i64) -> Result<Option<Snapshot>> {
     use sqlx::{FromRow, Row};
-    let row=sqlx::query("SELECT c.channel_id,c.channel_type,c.direct_user1_id,c.direct_user2_id,c.group_id,
+    let row=sqlx::query("SELECT c.channel_id,c.channel_type,c.direct_user1_id,c.direct_user2_id,c.group_id,g.all_muted,g.allow_member_post,
             c.last_message_id,c.last_message_at,c.message_count,c.created_at,c.updated_at,c.sync_version,
             m.user_id,m.role,p.nickname,COALESCE(p.permissions,'{}'::jsonb)::text AS permissions,
             GREATEST(m.mute_until,p.mute_until) AS mute_until,p.joined_at
         FROM privchat_channels c
+        LEFT JOIN privchat_groups g ON c.channel_type=1 AND g.group_id=c.group_id
         LEFT JOIN privchat_channel_participants p ON c.channel_type=1 AND p.channel_id=c.channel_id
             AND p.user_id=$2 AND p.left_at IS NULL
         LEFT JOIN privchat_group_members m ON m.group_id=c.group_id AND m.user_id=p.user_id AND m.left_at IS NULL
@@ -119,7 +133,14 @@ async fn send_policy(pool: &PgPool, id: i64, uid: i64) -> Result<Option<Snapshot
         head: Head::from_row(&row)?,
         policy: None,
         members: vec![],
+        posting: None,
     };
+    if snapshot.head.channel_type == 1 {
+        snapshot.posting = Some(Posting {
+            all_muted: row.try_get("all_muted")?,
+            allow_member_post: row.try_get("allow_member_post")?,
+        });
+    }
     if row.try_get::<Option<i64>, _>("user_id")?.is_some() {
         snapshot.members.push(Member::from_row(&row)?);
     }
@@ -146,6 +167,7 @@ pub async fn load(pool: &PgPool, id: i64, sender: Option<i64>) -> Result<Option<
         head,
         policy: None,
         members: vec![],
+        posting: None,
     };
     if let Some(group) = result.head.group_id {
         result.policy=Some(sqlx::query_as::<_,Policy>("SELECT group_id,name,description,avatar_url,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,owner_id,max_members,settings->>'announcement' AS announcement FROM privchat_groups WHERE group_id=$1")
@@ -178,7 +200,12 @@ fn codec() -> impl Options {
 pub(crate) async fn serve(pool: &PgPool, id: i64, sender: Option<i64>) -> Result<Vec<u8>> {
     let snapshot = load(pool, id, sender).await?;
     let mut data = vec![1];
-    codec().serialize_into(&mut data, &(id, sender, snapshot))?;
+    if sender.is_some() {
+        let posting = snapshot.as_ref().and_then(|s| s.posting);
+        codec().serialize_into(&mut data, &(id, sender, snapshot, posting))?;
+    } else {
+        codec().serialize_into(&mut data, &(id, sender, snapshot))?;
+    }
     Ok(data)
 }
 
@@ -189,15 +216,28 @@ pub async fn remote(
     sender: Option<i64>,
 ) -> Result<Option<Snapshot>> {
     let data = link.channel(id, sender).await?;
+    decode_reply(&data, id, sender)
+}
+
+#[cfg(feature = "directory-link")]
+fn decode_reply(data: &[u8], id: i64, sender: Option<i64>) -> Result<Option<Snapshot>> {
     ensure!(
         data.len() <= 1024 * 1024 && data.first() == Some(&1),
         "invalid channel reply"
     );
-    let (channel, subject, snapshot): (i64, Option<i64>, Option<Snapshot>) =
-        codec().deserialize(&data[1..])?;
+    type Reply = (i64, Option<i64>, Option<Snapshot>, Option<Posting>);
+    let (channel, subject, mut snapshot, posting): Reply = if sender.is_some() {
+        codec().deserialize(&data[1..])?
+    } else {
+        let (channel, subject, value) = codec().deserialize(&data[1..])?;
+        (channel, subject, value, None)
+    };
     ensure!((channel, subject) == (id, sender), "channel reply mismatch");
-    if let Some(value) = &snapshot {
+    if let Some(value) = &mut snapshot {
+        value.posting = posting;
         value.check(id, sender)?;
+    } else {
+        ensure!(posting.is_none(), "posting policy without channel");
     }
     Ok(snapshot)
 }
@@ -242,7 +282,10 @@ pub async fn recipients(pool: &PgPool, id: i64) -> Result<Recipients> {
         ids.sort_unstable();
         ids.dedup();
     }
-    checked_recipients(Some((kind as u8 + 1, ids.into_iter().map(|v| v as u64).collect())))
+    checked_recipients(Some((
+        kind as u8 + 1,
+        ids.into_iter().map(|v| v as u64).collect(),
+    )))
 }
 
 #[cfg(feature = "directory-link")]
@@ -310,5 +353,23 @@ async fn recipient_kind_and_active_members_in_postgres() -> Result<()> {
     assert_eq!(recipients(&pool, 4).await?, Some((2, vec![])));
     assert_eq!(recipients(&pool, 5).await?, None);
     pool.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "directory-link")]
+#[test]
+fn sender_reply_requires_policy_scope_and_correlation() -> Result<()> {
+    let sender = Some(2i64);
+    let absent = None::<Snapshot>;
+    let mut frame = vec![1];
+    codec().serialize_into(&mut frame, &(1i64, sender, absent))?;
+    assert!(decode_reply(&frame, 1, sender).is_err());
+    frame.push(0);
+    assert!(decode_reply(&frame, 1, sender)?.is_none());
+    assert!(decode_reply(&frame, 1, Some(3)).is_err());
+    assert!(decode_reply(&frame, 2, sender).is_err());
+    frame.pop();
+    frame.extend([1, 0, 1]);
+    assert!(decode_reply(&frame, 1, sender).is_err());
     Ok(())
 }

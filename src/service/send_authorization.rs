@@ -35,6 +35,7 @@
 use std::sync::Arc;
 
 use privchat_protocol::error_code::ErrorCode;
+use privchat_logic::channel::snapshot::Posting;
 
 use crate::model::channel::{Channel, ChannelType, MemberPermissions, MemberRole};
 use crate::service::{BlacklistService, ChannelService, FriendService, PrivacyService};
@@ -121,7 +122,16 @@ pub async fn authorize_send_to_channel(
     channel: &Channel,
     sender_id: u64,
 ) -> Result<(), SendRefusal> {
-    let result = evaluate_send_policy(deps, channel, sender_id).await;
+    authorize_submit(deps, channel, sender_id, None).await
+}
+
+pub(crate) async fn authorize_submit(
+    deps: &SendAuthorizationDeps,
+    channel: &Channel,
+    sender_id: u64,
+    posting: Option<Posting>,
+) -> Result<(), SendRefusal> {
+    let result = evaluate_send_policy(deps, channel, sender_id, posting).await;
     if crate::regional::enabled() && channel.channel_type == ChannelType::Group
         && matches!(&result, Err(SendRefusal::MemberMuted(_) | SendRefusal::GroupAllMuted
             | SendRefusal::ChannelForbidsPosting | SendRefusal::RoleCannotSend))
@@ -136,10 +146,25 @@ pub async fn authorize_send_to_channel(
     result
 }
 
+fn check_group_posting(role: MemberRole, posting: Option<Posting>) -> Result<(), SendRefusal> {
+    if matches!(role, MemberRole::Owner | MemberRole::Admin) {
+        return Ok(());
+    }
+    let policy = posting.ok_or(SendRefusal::PolicyUnavailable)?;
+    if policy.all_muted {
+        return Err(SendRefusal::GroupAllMuted);
+    }
+    if !policy.allow_member_post {
+        return Err(SendRefusal::ChannelForbidsPosting);
+    }
+    Ok(())
+}
+
 async fn evaluate_send_policy(
     deps: &SendAuthorizationDeps,
     channel: &Channel,
     sender_id: u64,
+    posting: Option<Posting>,
 ) -> Result<(), SendRefusal> {
     let member = channel.members.get(&sender_id);
     if member.is_none() {
@@ -175,39 +200,25 @@ async fn evaluate_send_policy(
             });
         }
 
-        // 全员禁言：以 DB(privchat_groups.all_muted) 为真源，server 重启后仍生效，
-        // 不依赖可能丢失的内存缓存。群主/管理员豁免，因此只对普通成员查询。
-        let is_privileged = matches!(member.role, MemberRole::Owner | MemberRole::Admin);
-        if !is_privileged {
-            // 🔴 查询失败不能当成「没禁言」。`.ok().flatten()` 把数据库抖动
-            // 变成一次放行——全员禁言期间只要 DB 抖一下，消息就发出去了。
-            // 判定不出来时按**拒绝**处理（禁言是限制性策略，宁可多拦一条）。
-            // 🔴 查询失败拒绝，但**不能报成 GroupMuted**：那会让用户看到「群已禁言」
-            // 这个假事实，客户端也不会重试。故障要有故障的样子。
-            //
-            // 一次查询同时供全员禁言与「仅群主/管理员可发言」使用：两条都是 DB 真源，
-            // 分两次查只会多一次往返，还多一个「两次读到不一致状态」的窗口。
-            let policy = if let Some(group_id) = channel.group_id {
-                match deps.channel_service.get_group_policy(group_id).await {
-                    Ok(policy) => policy,
-                    Err(e) => {
-                        tracing::error!("查询群 {group_id} 策略失败: {e}");
-                        return Err(SendRefusal::PolicyUnavailable);
-                    }
-                }
-            } else {
-                // 群不存在 group_id：没有群策略可言，不拦。
-                None
-            };
-            if policy.map(|p| p.all_muted).unwrap_or(false) {
-                return Err(SendRefusal::GroupAllMuted);
+        // Group-wide rules never override personal restrictions. The sender
+        // snapshot carries both flags from the membership statement. Only
+        // full-channel callers need a separate fresh read.
+        let posting = match (posting, member.role, channel.group_id) {
+            (None, MemberRole::Member, Some(id)) => {
+                let policy = deps.channel_service.get_group_policy(id).await
+                    .map_err(|e| {
+                        tracing::error!(group_id=id, error=%e, "group policy unavailable");
+                        SendRefusal::PolicyUnavailable
+                    })?
+                    .ok_or(SendRefusal::PolicyUnavailable)?;
+                Some(Posting {
+                    all_muted: policy.all_muted,
+                    allow_member_post: policy.allow_member_post,
+                })
             }
-            // 常态只读（公告群）。与全员禁言分开报，两者的用户预期不同：
-            // 一个是「现在别说话」，一个是「这个群本来就只有管理员发言」。
-            if !policy.map(|p| p.allow_member_post).unwrap_or(true) {
-                return Err(SendRefusal::ChannelForbidsPosting);
-            }
-        }
+            _ => posting,
+        };
+        check_group_posting(member.role, posting)?;
 
         if !MemberPermissions::from_role(member.role).can_send_message {
             return Err(SendRefusal::RoleCannotSend);
@@ -268,6 +279,20 @@ async fn evaluate_send_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posting_snapshot_preserves_mute_priority_and_administrator_exemptions() {
+        let check = |role, all_muted, allow_member_post| {
+            check_group_posting(role, Some(Posting { all_muted, allow_member_post }))
+        };
+        assert_eq!(check(MemberRole::Member, false, true), Ok(()));
+        assert_eq!(check(MemberRole::Member, true, false), Err(SendRefusal::GroupAllMuted));
+        assert_eq!(check(MemberRole::Member, false, false), Err(SendRefusal::ChannelForbidsPosting));
+        assert_eq!(check_group_posting(MemberRole::Member, None), Err(SendRefusal::PolicyUnavailable));
+        for role in [MemberRole::Admin, MemberRole::Owner] {
+            assert_eq!(check(role, true, false), Ok(()));
+        }
+    }
 
     /// 每种拒绝都有自己的错误码：客户端据此决定「稍后再试」还是「别再发了」。
     /// 被删好友与「对方只收好友消息」是两件事：码不同，客户端才能说清是哪一种。

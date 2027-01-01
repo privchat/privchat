@@ -5,8 +5,15 @@ impl ChannelService {
     pub(super) async fn regional_snapshot(
         &self,
         channel_id: u64,
-        sender: Option<u64>,
     ) -> Result<Option<Channel>> {
+        Ok(self.scoped_snapshot(channel_id, None).await?.map(|v| v.0))
+    }
+
+    pub(super) async fn scoped_snapshot(
+        &self,
+        channel_id: u64,
+        sender: Option<u64>,
+    ) -> Result<Option<(Channel, Option<snapshot::Posting>)>> {
         let unavailable = || ServerError::ServiceUnavailable("channel snapshot unavailable".into());
         let id = i64::try_from(channel_id).map_err(|_| unavailable())?;
         let uid = sender
@@ -82,7 +89,7 @@ impl ChannelService {
                 .await
                 .insert(channel_id, channel.clone());
         }
-        Ok(Some(channel))
+        Ok(Some((channel, value.posting)))
     }
 }
 
@@ -114,7 +121,7 @@ impl ChannelService {
             }
             let mut reads = stream::iter(page)
                 .map(|(id, flags)| async move {
-                    self.regional_snapshot(id as u64, None)
+                    self.regional_snapshot(id as u64)
                         .await
                         .map(|c| (c, flags))
                 })

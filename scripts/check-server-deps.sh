@@ -97,3 +97,14 @@ for file in src/service/committed_timeline_delivery_service.rs src/rpc/message/s
         }
     ' "$file" || exit 1
 done
+
+# ChannelService still hosts unrelated legacy SQL. Guard the migrated methods.
+awk '
+    /^    (pub(\(crate\))? )?async fn / {
+        policy = /fn (get_group_policy|update_group_policy|update_group_policy_by)\(/
+    }
+    policy && /sqlx::(query|raw_sql)[[:alnum:]_]*[!(]/ {
+        print FILENAME ":" FNR ": group policy queries belong in privchat-logic" > "/dev/stderr"
+        exit 1
+    }
+' src/service/channel_service.rs || exit 1

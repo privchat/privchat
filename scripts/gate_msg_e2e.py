@@ -1202,7 +1202,7 @@ with ExitStack() as stack:
             # on the Logic connection without retaining parameters or log text.
             sender_read = re.compile(
                 rb"^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT c\.channel_id,c\.channel_type,"
-                rb"c\.direct_user1_id,c\.direct_user2_id,c\.group_id,")
+                rb"c\.direct_user1_id,c\.direct_user2_id,c\.group_id,g\.all_muted,g\.allow_member_post,")
             with (tmp/"postgres.log").open("rb") as log:
                 reads = sum(bool(sender_read.match(line)) for line in log)
             if reads < expected:

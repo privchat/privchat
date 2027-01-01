@@ -90,6 +90,9 @@ def driver_events(path):
                         b"RequestUnanswered": "sdk_unanswered", b"ActorClosed": "sdk_actor_closed",
                         b"InvalidState": "sdk_invalid_state", b"NotConnected": "sdk_disconnected",
                     }.get(variant[0] if variant else None, event)
+                    if (event == "sdk_auth" and "注册设备失败".encode() in line
+                            and b"deadline" in line.lower()):
+                        event = "device_registration_deadline"
                     code = re.match(rb"Error: Server \{ code: ([0-9]{1,10}),", line)
                     if code and int(code[1]) <= 0xffffffff:
                         event = f"sdk_server_{int(code[1])}"

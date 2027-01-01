@@ -278,6 +278,10 @@ class CapacityOutcomes(unittest.TestCase):
                              b'Error: RequestUnanswered { context: "secret" }\nError: \n')
             self.assertEqual(driver_events(path), {
                 "sdk_server_123": 1, "sdk_storage": 1, "sdk_unanswered": 1, "unclassified_error": 2})
+            path.write_bytes(('Error: Auth("注册设备失败: deadline secret")\n'
+                              'Error: Auth("other deadline")\n'
+                              'Error: Auth("注册设备失败: secret")\n').encode())
+            self.assertEqual(driver_events(path), {"device_registration_deadline": 1, "sdk_auth": 2})
             path.write_bytes(b'ERROR:  canceling statement due to lock timeout\n'
                              b'STATEMENT: permission denied private\n'
                              b'ERROR:  permission denied for table private\n'

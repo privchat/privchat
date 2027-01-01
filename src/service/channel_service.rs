@@ -2293,18 +2293,18 @@ impl ChannelService {
         &self,
         channel_id: u64,
         sender: u64,
-    ) -> Result<Option<Channel>> {
+    ) -> Result<Option<(Channel, Option<privchat_logic::channel::snapshot::Posting>)>> {
         if !regional::enabled() && self.channel_writer.get().is_none() {
-            return Ok(self.get_channel_opt(channel_id).await);
+            return Ok(self.get_channel_opt(channel_id).await.map(|ch| (ch, None)));
         }
-        self.regional_snapshot(channel_id, Some(sender)).await
+        self.scoped_snapshot(channel_id, Some(sender)).await
     }
 
     /// 获取会话（返回 Option，用于可选场景）
     pub async fn get_channel_opt(&self, channel_id: u64) -> Option<Channel> {
         // Remote applies and replay do not pass through this process's cache.
         if regional::enabled() || self.channel_writer.get().is_some() {
-            return self.regional_snapshot(channel_id, None).await.ok().flatten();
+            return self.regional_snapshot(channel_id).await.ok().flatten();
         }
         if let Some(conv) = self.channels.read().await.get(&channel_id) {
             return Some(conv.clone());
@@ -2484,7 +2484,7 @@ impl ChannelService {
     /// 获取会话（返回 Result，用于需要错误处理的场景）
     pub async fn get_channel(&self, channel_id: &u64) -> std::result::Result<Channel, ServerError> {
         let channel = if regional::enabled() || self.channel_writer.get().is_some() {
-            self.regional_snapshot(*channel_id, None).await?
+            self.regional_snapshot(*channel_id).await?
         } else {
             self.get_channel_opt(*channel_id).await
         };
@@ -4203,36 +4203,19 @@ impl ChannelService {
         &self,
         group_id: u64,
     ) -> Result<Option<crate::model::channel::GroupPolicy>> {
-        let row = sqlx::query_as::<_, (bool, i16, bool, bool, bool, bool, bool)>(
-            "SELECT allow_search, join_policy, allow_member_invite, allow_member_add_friend, all_muted, allow_member_post, forbid_forward \
-             FROM privchat_groups WHERE group_id = $1",
-        )
-        .bind(group_id as i64)
-        .fetch_optional(self.pool())
+        let row = privchat_logic::channel::policy::load(self.pool(), group_id as i64)
         .await
         .map_err(|e| ServerError::Database(format!("查询群设置失败: {}", e)))?;
 
-        Ok(row.map(
-            |(
-                allow_search,
-                join_policy,
-                allow_member_invite,
-                allow_member_add_friend,
-                all_muted,
-                allow_member_post,
-                forbid_forward,
-            )| {
-                crate::model::channel::GroupPolicy {
-                    allow_search,
-                    join_policy,
-                    allow_member_invite,
-                    allow_member_add_friend,
-                    all_muted,
-                    allow_member_post,
-                    forbid_forward,
-                }
-            },
-        ))
+        Ok(row.map(|p| crate::model::channel::GroupPolicy {
+            allow_search: p.allow_search,
+            join_policy: p.join_policy,
+            allow_member_invite: p.allow_member_invite,
+            allow_member_add_friend: p.allow_member_add_friend,
+            all_muted: p.all_muted,
+            allow_member_post: p.allow_member_post,
+            forbid_forward: p.forbid_forward,
+        }))
     }
 
     /// 将群业务策略落库到 `privchat_groups`（DB 为真源）。
@@ -4276,28 +4259,11 @@ impl ChannelService {
                 description: None, announcement: None, max_members: None,
             }).await.map(|_| ());
         }
-        sqlx::query(
-            "UPDATE privchat_groups SET \
-             allow_search = COALESCE($2, allow_search), \
-             join_policy = COALESCE($3, join_policy), \
-             allow_member_invite = COALESCE($4, allow_member_invite), \
-             allow_member_add_friend = COALESCE($5, allow_member_add_friend), \
-             all_muted = COALESCE($6, all_muted), \
-             allow_member_post = COALESCE($7, allow_member_post), \
-             forbid_forward = COALESCE($8, forbid_forward), \
-             updated_at = $9 \
-             WHERE group_id = $1",
-        )
-        .bind(group_id as i64)
-        .bind(allow_search)
-        .bind(join_policy)
-        .bind(allow_member_invite)
-        .bind(allow_member_add_friend)
-        .bind(all_muted)
-        .bind(allow_member_post)
-        .bind(forbid_forward)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(self.pool())
+        privchat_logic::channel::policy::update(self.pool(), group_id as i64,
+            privchat_logic::channel::policy::Patch {
+                allow_search, join_policy, allow_member_invite, allow_member_add_friend,
+                all_muted, allow_member_post, forbid_forward,
+            }, chrono::Utc::now().timestamp_millis())
         .await
         .map_err(|e| ServerError::Database(format!("更新群设置失败: {}", e)))?;
         Ok(())

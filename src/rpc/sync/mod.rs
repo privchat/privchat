@@ -292,7 +292,7 @@ async fn handle_submit_rpc(
     // 发不出去，换 `sync/submit` 就发得出去——两条主路径对同一个问题给不同答案时，
     // 攻击者只会走松的那条。策略只能有一份。
     let direct = {
-        let channel = services
+        let (channel, posting) = services
             .channel_service
             .channel_for_submit(channel_id, sender_id)
             .await
@@ -306,7 +306,7 @@ async fn handle_submit_rpc(
             privacy_service: services.privacy_service.clone(),
         };
         if let Err(refusal) =
-            crate::service::send_authorization::authorize_send_to_channel(&deps, &channel, sender_id)
+            crate::service::send_authorization::authorize_submit(&deps, &channel, sender_id, posting)
                 .await
         {
             // 保留 typed 错误码：客户端据此区分「被禁言」「被拉黑」「稍后重试」，

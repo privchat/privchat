@@ -1288,6 +1288,15 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
             .await?
             .unwrap();
         assert!(partial.policy.is_none());
+        assert!(partial.posting.unwrap().all_muted);
+        sqlx::query("UPDATE privchat_groups SET all_muted=false,allow_member_post=false WHERE group_id=$1")
+            .bind(group_id).execute(&pool).await?;
+        let changed = snapshot::remote(&remote, group_id, Some(member)).await?.unwrap();
+        assert_eq!(changed.posting, Some(snapshot::Posting {
+            all_muted: false, allow_member_post: false,
+        }));
+        sqlx::query("UPDATE privchat_groups SET all_muted=true,allow_member_post=true WHERE group_id=$1")
+            .bind(group_id).execute(&pool).await?;
         assert_eq!(partial.members.len(), 1);
         assert_eq!(partial.members[0].mute_until, Some(222));
         sqlx::query(

@@ -5673,3 +5673,33 @@ The standalone fixture also required the message_writer role and the
 one-second default at dispatch insertion for the delegated send. Outbox
 and unread permission failures rolled back. The subsequent retry
 preserved the receipt and one badge increment.
+
+## Group posting checks in Logic
+
+The sender-scoped sync/submit read now returns all_muted and
+allow_member_post from the same statement as sender membership.
+This removes the subsequent Msg policy query for ordinary members on
+that path. Full-channel callers still use embedded Logic storage.
+Upgrade Msg and Logic together. The sender envelope requires the extra
+policy tag and rejects incomplete, mismatched or mis-scoped replies.
+
+Local validation passed 126 Msg library, 113 Msg binary, one split CLI,
+628 root and 44 Logic library tests (41 ignored by default). The separate
+remote moderation integration test passed against PostgreSQL, including
+a group policy change between reads. Direct and routed two-group crashes
+recovered one receipt and the same voter prefixes [31, 15] and [54, 17].
+Standalone discovery and dual File passed. A monolith fixture initially
+copied an incomplete executable and macOS killed migration. The original
+Cargo binary verified. After a verified atomic copy the monolith passed.
+
+The first split four-group run overlapped builds and failover. One SDK
+driver reported a device registration deadline before the first marker,
+another reported service unavailable before round five. The fixture
+counted ten Logic snapshot lookup timeouts. It recorded one-minute
+host loads above 100. These are observations, not proof of causation.
+
+After the development build finished, the same ten-round fixture verified
+4,000 sender queries including both policy fields, 4,000 registry claims,
+32,000 receiver rows, 48 badges and drain. Per-group P99 was 466.382 to
+524.338 ms at 81.45 verified messages/s overall. Other jobs were still
+running. This is not an isolated throughput comparison or a release pass.
