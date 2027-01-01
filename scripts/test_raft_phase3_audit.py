@@ -32,6 +32,10 @@ class FileEvidence(unittest.TestCase):
         rows = [
             "isolated phase3-123 release",
             "PASS prepared login clock advanced across transactions",
+            "PASS authenticated Logic RPC probe gate-0",
+            "PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback gate-0",
+            "PASS authenticated Logic RPC probe gate-1",
+            "PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback gate-1",
             "PASS standalone SDK history and PTS via Logic",
             "PASS standalone Msg issuer lease before test issuer startup",
             "PASS standalone Logic login writes with dedicated role",
@@ -80,6 +84,15 @@ class FileEvidence(unittest.TestCase):
                     audit.verify_standalone(invalid, "phase3-123")
         checked = audit.verify_standalone(rows, "phase3-123")
         self.assertEqual(checked["claimed"], 3)
+        self.assertEqual(checked["catalog_gates"], 2)
+        self.assertTrue(checked["catalog_full_offer_fallback"])
+        for invalid in (rows[:4] + rows[2:4] + rows[6:],
+                        rows[:2] + rows[4:6] + rows[2:4] + rows[6:],
+                        rows[:2] + [rows[6]] + rows[2:6] + rows[7:],
+                        rows[:5] + [rows[5].replace("full offer fallback", "partial offer")] + rows[6:],
+                        rows[:6] + [rows[5].replace("gate-1", "gate-2")] + rows[6:]):
+            with self.assertRaises(ValueError):
+                audit.verify_standalone(invalid, "phase3-123")
         self.assertEqual(checked["checked_channels"], 12)
         self.assertTrue(checked["delegated_assistant"])
         for count in ("0", "-2", "01", "12.0", "12 extra", ""):

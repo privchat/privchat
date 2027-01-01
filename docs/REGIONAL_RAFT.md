@@ -843,6 +843,8 @@ python3 scripts/raft_recovery_release.py "$PRIVCHAT_CAPACITY_BUILD" ".artifacts/
 
 `bash scripts/check-server-deps.sh` 单独核查 privchat、privchat-gate、privchat-msg 在当前目标平台启用的 Cargo 运行与构建依赖。该检查已接入 `scripts/ci_gate.sh`。它会拒绝已列出的 SQLite 驱动、sled、其他非 PostgreSQL 数据库驱动及 protoc 工具包。SDK 作为独立客户端构建，不参与服务端依赖检查。直接使用 protobuf 或 prost 运行库不会触发拒绝。该检查无法检测外部脚本直接执行的系统工具，仍须在无 protoc 环境验证构建。
 
+预检在 standalone 步骤自动启用 `PRIVCHAT_TEST_GATE_CATALOG=1`。两台 Gate 各自完成独立 Logic 能力探测、限定方法登录、列表和详情、路径与编号不符、缺标记断开及全表提议兼容回退。复核器要求这些记录在登录时钟检查之后、SDK 历史检查之前，逐节点按顺序各出现一次。此项只证明单 Msg 部署的限定表情包分流，Raft 长测和完整 RPC 覆盖需另行验收。
+
 从服务端仓库运行下列命令。工作区需包含同级 privchat-sdk、privchat-protocol、msgtrans 仓库，并准备本机 PostgreSQL、Redis 和构建工具。每次预检使用新目录，失败后保留现场日志，不覆盖同编号的二进制。
 
 ```sh

@@ -155,6 +155,16 @@ def verify_standalone(lines, profile):
         raise ValueError("missing or premature login notice retry")
     rollback = "PASS Logic outbox failure rolled back message and PTS"
     sdk_history = "PASS standalone SDK history and PTS via Logic"
+    catalog = [
+        f"{check} gate-{node}"
+        for node in (0, 1)
+        for check in ("PASS authenticated Logic RPC probe",
+                      "PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback")
+    ]
+    if [line for line in lines if line.startswith(("PASS authenticated Logic RPC probe", "PASS Gate catalog"))] != catalog:
+        raise ValueError("missing or inconsistent Gate catalog evidence")
+    if not lines.index(clock) < lines.index(catalog[0]) or not lines.index(catalog[-1]) < lines.index(sdk_history):
+        raise ValueError("catalog checks outside standalone startup")
     checkpoints = [clock, sdk_history, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
@@ -187,7 +197,7 @@ def verify_standalone(lines, profile):
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
             or lines[-len(suffix):] != suffix):
         raise ValueError("incomplete standalone discovery or publication evidence")
-    return dict(gates=2, msg=1, logic=1, files=2, remote_direct=True, remote_channels=True, remote_history=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
+    return dict(gates=2, msg=1, logic=1, files=2, catalog_gates=2, catalog_full_offer_fallback=True, remote_direct=True, remote_channels=True, remote_history=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
                 remote_call_sweep=True, delegated_assistant=True, checked_channels=int(heads[0].split()[-1]),
                 login_retry_ms=[int(match[1]), int(match[2])])
 

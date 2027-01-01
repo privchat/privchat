@@ -176,7 +176,7 @@ done
 step directory python3 scripts/phase3_file.py "$profile" --directory
 step file python3 scripts/phase3_file.py "$profile"
 step download python3 scripts/phase3_file.py "$profile" --download
-step standalone bash scripts/gate-msg-e2e.sh multi --directory
+step standalone env PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh multi --directory
 step frozen python3 scripts/raft_frozen_ingress.py --raft-release
 step timeout python3 scripts/raft_frozen_ingress.py --raft-release --timeout
 step native python3 scripts/raft_native_ingress.py --raft-release
