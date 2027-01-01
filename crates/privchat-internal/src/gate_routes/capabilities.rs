@@ -15,11 +15,47 @@ fn validate(digest: &str, ids: &[u16], role: Option<Service>) -> Result<(), Erro
     Ok(())
 }
 
+// Size by the largest eligible wire ID, not the number of handlers. IDs
+// may have gaps and legacy bindings must never become negotiable.
+const WORDS: usize = {
+    let methods = super::HANDLER_METHODS;
+    let mut max = 0;
+    let mut i = 0;
+    while i < methods.len() {
+        if methods[i].protocol() && methods[i].id() > max {
+            max = methods[i].id();
+        }
+        i += 1;
+    }
+    max as usize / 64 + 1
+};
+
+#[derive(Clone, Debug)]
+struct Membership([u64; WORDS]);
+
+impl Membership {
+    fn validated(ids: &[u16]) -> Self {
+        let mut bits = [0; WORDS];
+        for &id in ids {
+            bits[id as usize / 64] |= 1u64 << (id % 64);
+        }
+        Self(bits)
+    }
+
+    #[inline]
+    fn contains(&self, id: u16) -> bool {
+        self.0
+            .get(id as usize / 64)
+            .is_some_and(|word| word & (1u64 << (id % 64)) != 0)
+    }
+}
+
 /// Created once per endpoint generation, never from client-supplied role claims.
 #[derive(Clone, Debug)]
 pub struct Publication {
     role: Service,
     ids: Box<[u16]>,
+    membership: Membership,
 }
 
 impl Publication {
@@ -36,6 +72,7 @@ impl Publication {
         ids.dedup();
         Self {
             role,
+            membership: Membership::validated(&ids),
             ids: ids.into(),
         }
     }
@@ -44,6 +81,7 @@ impl Publication {
         validate(digest, ids, Some(role))?;
         Ok(Self {
             role,
+            membership: Membership::validated(ids),
             ids: ids.into(),
         })
     }
@@ -52,9 +90,14 @@ impl Publication {
         &self.ids
     }
 
+    #[inline]
+    pub fn contains(&self, id: u16) -> bool {
+        self.membership.contains(id)
+    }
+
     /// Use the live local publication, even if the Gate negotiated an older set.
     pub fn check_rpc(&self, id: u16, path: &str) -> Result<(), Error> {
-        if self.ids.binary_search(&id).is_err() {
+        if !self.contains(id) {
             return Err(Error::Unpublished);
         }
         Table(()).check_rpc(self.role, id, path)
@@ -62,7 +105,7 @@ impl Publication {
 }
 
 #[derive(Debug)]
-pub struct SessionRoutes(Box<[u16]>);
+pub struct SessionRoutes(Box<[u16]>, Membership);
 
 impl SessionRoutes {
     /// Process only the metadata of a successful, bound authorization exchange.
@@ -128,13 +171,14 @@ impl SessionRoutes {
             .copied()
             .filter(|id| {
                 lookup(*id).is_some_and(|m| allow.contains(&m))
-                    && (logic.ids.binary_search(id).is_ok() || msg.ids.binary_search(id).is_ok())
+                    && (logic.contains(*id) || msg.contains(*id))
             })
             .collect();
         if ids.is_empty() {
             return Err(Error::Unpublished);
         }
-        Ok(Self(ids))
+        let membership = Membership::validated(&ids);
+        Ok(Self(ids, membership))
     }
 
     pub fn ids(&self) -> &[u16] {
@@ -144,18 +188,13 @@ impl SessionRoutes {
     /// Replacement endpoints may not implicitly expand or shrink the pinned set.
     pub fn accepts(&self, endpoint: &Publication) -> bool {
         self.0.iter().all(|id| {
-            lookup(*id).is_some_and(|m| {
-                m.service() != endpoint.role || endpoint.ids.binary_search(id).is_ok()
-            })
+            lookup(*id).is_some_and(|m| m.service() != endpoint.role || endpoint.contains(*id))
         })
     }
 
     pub fn request(&self, kind: u8, metadata: &[u8]) -> Result<Destination, Error> {
         let dest = Table(()).request(kind, metadata)?;
-        if dest
-            .rpc_id
-            .is_some_and(|id| self.0.binary_search(&id).is_err())
-        {
+        if dest.rpc_id.is_some_and(|id| !self.1.contains(id)) {
             return Err(Error::Unpublished);
         }
         Ok(dest)
@@ -167,6 +206,20 @@ mod tests {
     use super::super::{methods::*, TABLE_SHA256 as HASH};
     use super::*;
     use Service::*;
+
+    #[test]
+    fn membership_matches_sorted_ids_for_every_wire_value() {
+        let all = super::super::HANDLER_METHODS;
+        for role in [Logic, Msg] {
+            let local = Publication::local(role, all, all);
+            let peer = Publication::peer(role, HASH, local.ids()).unwrap();
+            for id in 0..=u16::MAX {
+                let expected = local.ids().binary_search(&id).is_ok();
+                assert_eq!(local.contains(id), expected);
+                assert_eq!(peer.contains(id), expected);
+            }
+        }
+    }
 
     #[test]
     fn peer_lists_are_canonical_and_role_scoped() {

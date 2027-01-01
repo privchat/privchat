@@ -42,6 +42,33 @@ The generator assigns a dense process-local slot to every request, including leg
 
 Run `cargo run --locked --release -p privchat-internal --example registry_lookup` for the lookup microbenchmark. It compares standard string hashing, generated path matching and ID dispatch with exact path verification using one and four readers. Reported medians divide elapsed wall time by aggregate lookups across readers. They include thread startup and exclude registry locking, authorization, decoding, handler execution and network IO. Use separate end-to-end tests for RPC latency.
 
+### Negotiated method membership
+
+The same example measures membership in the two-sticker set and a synthetic
+publication containing all 95 protocol requests owned by Logic. A large
+synthetic publication does not imply that all handlers are available.
+Each publication and negotiated session keeps the canonical sorted IDs for
+negotiation and a bitmap for frame checks. Its size follows the maximum
+eligible wire ID, currently two 64-bit words (16 extra bytes per negotiated
+session). Gaps and out-of-range IDs never match. Gate still validates the
+negotiated binding and Logic still validates the exact path and live grant.
+
+A local Apple Silicon release build with LTO off and 16 codegen units gave
+these medians over five runs of seven samples each during other builds.
+Each cell shows elapsed nanoseconds per aggregate lookup, sorted search
+followed by bitmap. Misses include holes and IDs outside the bitmap.
+
+| Published IDs | Readers | Cycling hits | Single hot ID | Misses |
+|---:|---:|---:|---:|---:|
+| 2 | 1 | 2.58 → 1.16 | 1.59 → 1.10 | 1.26 → 0.95 |
+| 2 | 4 | 0.56 → 0.54 | 0.78 → 0.58 | 0.75 → 0.60 |
+| 95 | 1 | 4.35 → 0.95 | 4.43 → 1.40 | 6.59 → 1.10 |
+| 95 | 4 | 1.86 → 0.50 | 1.98 → 0.58 | 1.99 → 0.64 |
+
+The two-ID four-reader cycling case varied in direction across runs.
+The strongest evidence is for the larger set. This measures membership
+alone and excludes negotiation, database checks and end-to-end throughput.
+
 ## Gate session lookup
 
 The split Gate uses a sharded session map with randomized hashing. A request holds an immutable origin revision across the network call. The Gate reads the current QUIC peer per request and keeps that address change local to the frame. TCP and WebSocket entries do not retain the transport connection info. An unchanged reply validates the revision using a shared read lock. A binding or admission change replaces the revision and negotiated capability together under an exclusive shard lock. An in-flight reply cannot cross a remove/reinsert or an A → B → A identity change, even if every field matches again. Delivery replies check the same revision.

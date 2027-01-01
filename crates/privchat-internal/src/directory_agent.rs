@@ -1707,7 +1707,7 @@ impl CatalogLink {
         current: impl Fn() -> bool,
     ) -> Result<bytes::Bytes> {
         ensure!(origin.gate == self.node && origin.binding.is_some()
-            && self.routes.ids().binary_search(&method).is_ok()
+            && self.routes.contains(method)
             && self.live() && current(), "inactive Gate RPC binding");
         let req = crate::directory_link::catalog::Request {
             token: self.token, method, origin: origin.clone(), trace, budget,

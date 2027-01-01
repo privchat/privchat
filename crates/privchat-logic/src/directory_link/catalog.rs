@@ -43,12 +43,7 @@ impl ModerationService {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("catalog disabled"))?;
         ensure!(
-            who.node == req.origin.gate
-                && endpoint
-                    .publication()
-                    .ids()
-                    .binary_search(&req.method)
-                    .is_ok(),
+            who.node == req.origin.gate && endpoint.publication().contains(req.method),
             "wrong catalog target"
         );
         let binding = req

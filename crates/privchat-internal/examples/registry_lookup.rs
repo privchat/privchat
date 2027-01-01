@@ -29,6 +29,7 @@ fn measure(
 }
 
 fn main() {
+    membership();
     let map: HashMap<_, _> = METHODS
         .iter()
         .enumerate()
@@ -73,6 +74,37 @@ fn main() {
             let path = measure(set, |k, _| slot_by_path(k), readers);
             let id = measure(set, by_id, readers);
             println!("methods={} readers={readers} {label} median wall ns/lookup hash={hash:.2} path={path:.2} id+path={id:.2}",METHODS.len());
+        }
+    }
+}
+
+fn membership() {
+    use privchat_internal::gate_routes::{methods, Publication, Service};
+    let small = [
+        methods::STICKER_PACKAGE_LIST,
+        methods::STICKER_PACKAGE_DETAIL,
+    ];
+    for allow in [&small[..], METHODS] {
+        let routes = Publication::local(Service::Logic, METHODS, allow);
+        let ids = routes.ids();
+        let keys: Vec<_> = (0..256).map(|i| ("", ids[i % ids.len()])).collect();
+        let hot = vec![("", ids[0]); keys.len()];
+        let misses: Vec<_> = (0..256)
+            .map(|i| ("", [0, 112, 128, u16::MAX][i % 4]))
+            .collect();
+        for readers in [1, 4] {
+            for (label, set) in [("all", &keys), ("hot", &hot), ("miss", &misses)] {
+                for &(_, id) in set {
+                    assert_eq!(ids.binary_search(&id).is_ok(), routes.contains(id));
+                }
+                let sorted = measure(
+                    set,
+                    |_, id| ids.binary_search(&id).is_ok().then_some(1),
+                    readers,
+                );
+                let bitmap = measure(set, |_, id| routes.contains(id).then_some(1), readers);
+                println!("published={} readers={readers} {label} median wall ns/lookup sorted={sorted:.2} bitmap={bitmap:.2}", ids.len());
+            }
         }
     }
 }
