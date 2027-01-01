@@ -1,39 +1,12 @@
 //! All accounts share one logical partition so release and reuse of a unique
 //! username, phone, email or QR key replay in their original order.
-use anyhow::Context;
 use anyhow::{ensure, Result};
+use privchat_internal::identity_record::{self as record, version, Row};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "directory-link")]
 use serde_json::Map;
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
-
-const FIELDS: [&str; 15] = [
-    "username",
-    "phone",
-    "email",
-    "password_hash",
-    "display_name",
-    "avatar_url",
-    "user_type",
-    "status",
-    "privacy_settings",
-    "created_at",
-    "updated_at",
-    "last_active_at",
-    "sync_version",
-    "business_system_id",
-    "qr_key",
-];
-type Row = Map<String, Value>;
-
-// No Debug: creates and password changes can contain a credential verifier.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Account {
-    user: i64,
-    previous: Option<i64>,
-    fields: Row,
-}
 
 async fn load(tx: &mut Transaction<'_, Postgres>, user: i64) -> Result<Option<Row>> {
     let row: Option<Value> = sqlx::query_scalar(
@@ -48,32 +21,18 @@ async fn load(tx: &mut Transaction<'_, Postgres>, user: i64) -> Result<Option<Ro
     })
     .transpose()
 }
-fn version(row: &Row) -> Result<i64> {
-    row.get("sync_version")
-        .and_then(Value::as_i64)
-        .filter(|v| *v > 0)
-        .context("invalid account version")
-}
-impl Account {
-    pub fn validate(&self) -> Result<()> {
-        let next = version(&self.fields)?;
-        ensure!(
-            self.user > 0 && self.fields.keys().all(|k| FIELDS.contains(&k.as_str())),
-            "invalid account fields"
-        );
-        if let Some(old) = self.previous {
-            ensure!(
-                old > 0 && next > old && !self.fields.contains_key("created_at"),
-                "invalid account update"
-            );
-        } else {
-            ensure!(
-                self.fields.len() == FIELDS.len(),
-                "incomplete account creation"
-            );
-        }
-        Ok(())
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Account(record::Account);
+
+impl std::ops::Deref for Account {
+    type Target = record::Account;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
+}
+
+impl Account {
     pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         let current = load(tx, self.user).await?;
         let prior = current.as_ref().map(version).transpose()?;
@@ -145,11 +104,11 @@ impl Pending {
         sqlx::query("ROLLBACK TO SAVEPOINT account_write")
             .execute(&mut **tx)
             .await?;
-        Ok(Some(Account {
+        Ok(Some(Account(record::Account {
             user,
             previous,
             fields,
-        }))
+        })))
     }
 }
 
@@ -164,7 +123,7 @@ impl Account {
         settings: Value,
     ) -> Result<Self> {
         ensure!(at > 0 && settings.is_object(), "invalid privacy delta");
-        let change = Self {
+        let change = Self(record::Account {
             user,
             previous: Some(previous),
             fields: Map::from_iter([
@@ -172,7 +131,7 @@ impl Account {
                 ("sync_version".into(), next.into()),
                 ("updated_at".into(), at.into()),
             ]),
-        };
+        });
         change.validate()?;
         Ok(change)
     }

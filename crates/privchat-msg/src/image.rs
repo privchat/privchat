@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use privchat_internal::ports::{ProjectionWire, RouteWrite};
-use privchat_internal::{channel_record, group_record};
+use privchat_internal::{channel_record, group_record, identity_record};
 use std::marker::PhantomData;
 
 pub struct Placement {
@@ -114,6 +114,17 @@ pub fn timeline(bytes: &[u8]) -> Result<Option<(Effects, u64)>> {
 // advances the timeline, but must never bypass the membership projection.
 #[derive(serde::Deserialize)]
 enum Barrier {
+    Account(Box<identity_record::Account>),
+    Refresh(Box<identity_record::Refresh>),
+    Mute {
+        channel: i64,
+        #[serde(rename = "user")]
+        _user: i64,
+        #[serde(rename = "until")]
+        _until: Option<i64>,
+        #[serde(rename = "ts")]
+        _ts: i64,
+    },
     Membership(Box<group_record::Membership>),
     GroupProfile(Box<group_record::GroupProfile>),
     GroupJoinNotice(Box<group_record::GroupJoinNotice>),
@@ -140,12 +151,28 @@ fn barrier(bytes: &[u8]) -> Result<Option<(Effects, Metadata)>> {
         && !bytes.starts_with(br#"{"Membership":"#)
         && !bytes.starts_with(br#"{"GroupProfile":"#)
         && !bytes.starts_with(br#"{"GroupJoinNotice":"#)
+        && !bytes.starts_with(br#"{"Account":"#)
+        && !bytes.starts_with(br#"{"Refresh":"#)
+        && !bytes.starts_with(br#"{"Mute":"#)
         && bytes != br#""Rejected""#
     {
         return Ok(None);
     }
+    let mut boundary = false;
     let mut position = None;
     let channel = match serde_json::from_slice(bytes)? {
+        Barrier::Account(account) => {
+            account.validate()?;
+            // Unique names can be released and reused by different users.
+            // Preserve the shared account partition and end the projection batch.
+            boundary = true;
+            Some(0)
+        }
+        Barrier::Refresh(refresh) => {
+            refresh.validate()?;
+            Some(refresh.user() as u64)
+        }
+        Barrier::Mute { channel, .. } => Some(u64::try_from(channel)?),
         Barrier::Membership(change) => {
             change.validate()?;
             Some(change.channel as u64)
@@ -197,7 +224,7 @@ fn barrier(bytes: &[u8]) -> Result<Option<(Effects, Metadata)>> {
         },
         Metadata {
             partition: channel.map(channel_partition),
-            boundary: false,
+            boundary,
         },
     )))
 }
@@ -291,6 +318,39 @@ mod tests {
             br#"{"SendDenied":{"channel":7,"sender":3,"membership_version":-1}}"#,
         ] {
             assert!(common(bytes).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn identity_and_mute_keep_their_projection_boundaries() -> Result<()> {
+        let account = br#"{"Account":{"user":31,"previous":1,"fields":{"sync_version":2}}}"#;
+        let refresh = br#"{"Refresh":{"user":31,"at":3,"prior":null,"id":"f080608d-21e3-413f-8cf2-81d52aae306a","affected":1,"change":{"Used":{"jti":"x"}}}}"#;
+        let mute = br#"{"Mute":{"channel":22,"user":31,"until":null,"ts":2}}"#;
+        for (bytes, key, boundary) in [
+            (account.as_slice(), 0, true),
+            (refresh.as_slice(), 31, false),
+            (mute.as_slice(), 22, false),
+        ] {
+            let route = placement(bytes, |_| panic!("unexpected business decode"))?;
+            assert_eq!(route.partition, channel_partition(key));
+            let (effects, meta) = common(bytes)?.unwrap();
+            assert!(effects.requires_projection && effects.position.is_none());
+            assert_eq!(meta.partition, Some(route.partition));
+            let decoded = Decoder::decode(bytes.to_vec())?;
+            assert_eq!(Decoder::boundary(&decoded), boundary);
+            assert_eq!(decoded.into_wire()?, bytes);
+        }
+        for (bytes, tag, field, value) in [
+            (account.as_slice(), "Account", "previous", 2),
+            (refresh.as_slice(), "Refresh", "affected", 2),
+            (mute.as_slice(), "Mute", "channel", -1),
+        ] {
+            let mut invalid: serde_json::Value = serde_json::from_slice(bytes)?;
+            invalid[tag][field] = value.into();
+            let data = serde_json::to_vec(&invalid)?;
+            assert!(placement(&data, |_| panic!("unexpected fallback")).is_err());
+            assert!(Decoder::decode(data).is_err());
         }
         Ok(())
     }

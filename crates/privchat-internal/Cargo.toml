@@ -12,7 +12,7 @@ privchat-core = { path = "../privchat-core" }
 msgtrans = { path = "../../../msgtrans/crates/msgtrans", optional = true }
 async-trait = "0.1"
 anyhow = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

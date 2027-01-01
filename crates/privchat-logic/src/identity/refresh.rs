@@ -1,78 +1,24 @@
 use super::device_id::parse_canonical;
 use anyhow::Context;
 use anyhow::{ensure, Result};
+use privchat_internal::identity_record as record;
+pub use record::Mutation;
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+
 #[derive(Serialize, Deserialize)]
-pub enum Mutation {
-    Issue {
-        jti: String,
-        device: String,
-        hash: String,
-        session: i64,
-        expires: i64,
-    },
-    Used {
-        jti: String,
-    },
-    Revoke {
-        jti: Option<String>,
-        device: Option<String>,
-        reason: String,
-    },
+#[serde(transparent)]
+pub struct Refresh(record::Refresh);
+
+impl std::ops::Deref for Refresh {
+    type Target = record::Refresh;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
-#[derive(Serialize, Deserialize)]
-pub struct Refresh {
-    user: i64,
-    at: i64,
-    prior: Option<Uuid>,
-    id: Uuid,
-    affected: u64,
-    change: Mutation,
-}
+
 impl Refresh {
-    pub fn user(&self) -> i64 {
-        self.user
-    }
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.user > 0
-                && self.at > 0
-                && self.affected > 0
-                && self.prior != Some(self.id)
-                && !self.id.is_nil(),
-            "invalid refresh operation"
-        );
-        match &self.change {
-            Mutation::Issue {
-                jti,
-                device,
-                hash,
-                session,
-                expires,
-            } => ensure!(
-                !jti.is_empty()
-                    && self.affected == 1
-                    && *session > 0
-                    && *expires > self.at
-                    && parse_canonical(device).is_some()
-                    && hash.len() == 64
-                    && hash
-                        .bytes()
-                        .all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)),
-                "invalid refresh issue"
-            ),
-            Mutation::Used { jti } => {
-                ensure!(!jti.is_empty() && self.affected == 1, "invalid refresh use")
-            }
-            Mutation::Revoke { jti, device, .. } => ensure!(
-                jti.is_none() || (device.is_none() && self.affected == 1),
-                "invalid refresh selector"
-            ),
-        }
-        Ok(())
-    }
     async fn head(tx: &mut Transaction<'_, Postgres>, user: i64) -> Result<Option<Uuid>> {
         Ok(sqlx::query_scalar(
             "SELECT operation_id FROM privchat_refresh_heads WHERE user_id=$1 FOR UPDATE",
@@ -142,14 +88,14 @@ pub async fn prepare(
     change: Mutation,
 ) -> Result<Refresh> {
     let prior = Refresh::head(tx, user).await?;
-    Ok(Refresh {
+    Ok(Refresh(record::Refresh {
         user,
         at,
         prior,
         id: Uuid::new_v4(),
         affected,
         change,
-    })
+    }))
 }
 pub async fn owner(tx: &mut Transaction<'_, Postgres>, jti: &str) -> Result<i64> {
     let user: i64 = sqlx::query_scalar("SELECT user_id FROM privchat_refresh_tokens WHERE jti=$1")

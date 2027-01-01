@@ -58,9 +58,50 @@ impl super::projector::Journal for Reader {
     fn open(path: &Path) -> Result<Self> {
         view(path)
     }
-    fn applied(&self, index: u64) -> Result<Vec<u8>> {
-        let pinned = self.read().unwrap().log.pin(index)?;
-        pinned.read()
+    fn visit_applied(
+        &self,
+        first: u64,
+        last: u64,
+        mut visit: impl FnMut(Entry) -> Result<bool>,
+    ) -> Result<()> {
+        ensure!(
+            first <= last && last - first < 32,
+            "invalid projection range"
+        );
+        if first == last {
+            use prost::Message as _;
+            let pinned = self
+                .read()
+                .map_err(|_| anyhow::anyhow!("poisoned Raft journal"))?
+                .log
+                .pin(first)?;
+            let term = pinned.term();
+            let entry = Entry::decode(pinned.read()?.as_slice())?;
+            ensure!(
+                entry.index == first && entry.term == term,
+                "invalid WAL entry"
+            );
+            visit(entry)?;
+            return Ok(());
+        }
+        let mut page = Vec::with_capacity((last - first + 1) as usize);
+        {
+            let view = self
+                .read()
+                .map_err(|_| anyhow::anyhow!("poisoned Raft journal"))?;
+            let mut available = super::FRAME_LIMIT;
+            for index in first..=last {
+                let record = view.log.pin(index)?;
+                let Some(left) = available.checked_sub(record.len()) else {
+                    break;
+                };
+                available = left;
+                page.push((index, record));
+            }
+        }
+        ensure!(!page.is_empty(), "oversize projection record");
+        wal::visit_projection(&page, visit)?;
+        Ok(())
     }
     fn entry(&self, index: u64) -> Result<Entry> {
         self.read().unwrap().log.entry(index)

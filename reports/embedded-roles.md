@@ -5118,3 +5118,34 @@ Both runs used freshly compiled dev Msg and Logic with release Gate/File
 parallel setup. It used the same scripts and prebuilt binaries copied from
 the verified build tree. These checks establish local functional behavior
 only. Release latency and 24-hour stability remain separate gates.
+
+### Identity routing and bounded projection reads
+
+Msg validates Account and Refresh records through shared types. Account
+operations share partition zero and terminate a projection batch. Refresh
+uses its owner and legacy Mute uses the channel. These operations require
+projection and do not advance message PTS. Logic owns the SQL transactions.
+
+The live projector now pins up to 32 applied entries within 2 MiB under
+one index read lock. Disk reads, integrity checks and decoding happen after
+unlocking. Contiguous frames can share one read. The single-entry path
+skips page allocation. A callback stops decoding at an account or move
+boundary. Recovery from archives retains its separate reader.
+
+Local dev Msg and Logic with release Gate/File 3507a9e and SDK 162e366
+passed two-group archive restore (prefixes [120, 800]) and routed remote
+projection with PostgreSQL promotion and leader loss (prefixes [54, 17]).
+The lost ACK produced one commit and the original ID in 15.071 seconds.
+Msg library 116, Msg binary 113 and Logic library 40 tests passed, plus
+three PostgreSQL recovery tests and one directory moderation test.
+The contiguous synthetic page used one physical read for 32 entries.
+The identity-only intermediate build also passed standalone discovery,
+two File publications and SIGKILL upload resumption.
+
+**Open release gate.** Separate preflight phase3-20270101143742 on
+39ade14 with SDK ae6b22a failed one of six remote burst rounds. In round
+two with four groups, all three unaffected workers exceeded 12 seconds
+(13.595–13.869 s of sequential RPCs each). P99 was 930.146 ms and 400
+durable messages were verified. One projection failure is expected from
+the trigger. The host was shared with builds and tests. Neither the cause
+of the delay nor an end-to-end improvement from this change is established.

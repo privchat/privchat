@@ -19,7 +19,14 @@ use tokio::{sync::watch, time::timeout};
 pub trait Journal: Sized {
     fn anchor(&self) -> Result<raft::prelude::Snapshot>;
     fn open(path: &Path) -> Result<Self>;
-    fn applied(&self, index: u64) -> Result<Vec<u8>>;
+    /// Visit an inclusive applied prefix until the callback returns false
+    /// or a bounded page is full. Never hold a journal lock in the callback.
+    fn visit_applied(
+        &self,
+        first: u64,
+        last: u64,
+        visit: impl FnMut(Entry) -> Result<bool>,
+    ) -> Result<()>;
     fn entry(&self, index: u64) -> Result<Entry>;
     fn term(&self, index: u64, floor: u64) -> Result<u64>;
 }
@@ -139,20 +146,10 @@ fn batch<D: Decode>(
     end: u64,
 ) -> Result<ProjectionBatch<D::Image>> {
     ensure!(from < end, "missing committed suffix");
-    let live = if archive.is_none() {
-        Some(D::Journal::open(&path)?)
-    } else {
-        None
-    };
-    let mut result = vec![];
+    let last = end.min(from.saturating_add(32));
+    let mut result = Vec::with_capacity((last - from) as usize);
     let mut last_term = 0;
-    let mut bytes = 0;
-    for i in from + 1..=end.min(from.saturating_add(32)) {
-        let data = match &archive {
-            Some(stage) => stage.raw(i)?,
-            None => live.as_ref().context("missing live journal")?.applied(i)?,
-        };
-        let e = Entry::decode(data.as_slice())?;
+    let mut accept = |e: Entry| -> Result<bool> {
         ensure!(e.index == from + result.len() as u64 + 1, "projection gap");
         ensure!(e.term > 0, "missing log term");
         last_term = i64::try_from(e.term)?;
@@ -165,17 +162,22 @@ fn batch<D: Decode>(
                 D::decode(e.data)?
             },
         ));
-        bytes += data.len();
-        // The destination can depend on this transition and a later entry
-        // here can depend on a move back. Never batch across that boundary.
-        // A different group may need this account before applying a dependent
-        // friendship or channel. Publish the prerequisite before later entries.
-        if ctx.starts_with(shard::MOVE)
-            || bytes >= FRAME_LIMIT
-            || result.last().is_some_and(|(_, image)| D::boundary(image))
-        {
-            break;
+        // A move or account may unblock another group. Publish the
+        // prerequisite before considering any subsequent dependencies.
+        Ok(!ctx.starts_with(shard::MOVE)
+            && !result.last().is_some_and(|(_, image)| D::boundary(image)))
+    };
+    if let Some(stage) = archive {
+        let mut bytes = 0;
+        for i in from + 1..=last {
+            let data = stage.raw(i)?;
+            bytes += data.len();
+            if !accept(Entry::decode(data.as_slice())?)? || bytes >= FRAME_LIMIT {
+                break;
+            }
         }
+    } else {
+        D::Journal::open(&path)?.visit_applied(from + 1, last, accept)?;
     }
     ensure!(!result.is_empty(), "missing committed suffix");
     Ok(ProjectionBatch {
@@ -559,6 +561,28 @@ mod tests {
             false,
         )?;
         Ok((config, disk))
+    }
+
+    #[test]
+    fn applied_page_releases_index_before_decoding_and_rejects_speculation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (config, _disk) = fixture(dir.path())?;
+        let reader = crate::storage::Reader::open(&config.path())?;
+        let mut indexes = vec![];
+        reader.visit_applied(1, 4, |e| {
+            assert!(reader.try_write().is_ok());
+            indexes.push(e.index);
+            Ok(e.index < 2)
+        })?;
+        assert_eq!(indexes, [1, 2]);
+        let applied = reader.read().unwrap().log.state.applied;
+        assert!(reader
+            .visit_applied(applied, applied + 1, |_| panic!("unapplied suffix"))
+            .is_err());
+        assert!(reader
+            .visit_applied(1, 33, |_| panic!("unbounded range"))
+            .is_err());
+        Ok(())
     }
 
     #[tokio::test]

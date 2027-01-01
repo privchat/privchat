@@ -173,18 +173,28 @@ pub(crate) fn visit_page(
 ) -> Result<(usize, usize)> {
     visit_frames(records, limit, &mut Vec::new(), true, |entry| {
         ensure!(entry.get_entry_type() == EntryType::EntryNormal, "invalid timeline entry");
-        visit(entry)
+        visit(entry)?;
+        Ok(true)
     })
 }
 
-// Raft also replicates membership entries. Keep speculative timeline
-// restrictions at the boundary above, independent of the physical reader.
+// A projection can end on a route change or account prerequisite inside a
+// physical read. Do not decode, validate or publish any following entry.
+pub(crate) fn visit_projection(
+    records: &[(u64, Pinned)],
+    visit: impl FnMut(Entry) -> Result<bool>,
+) -> Result<usize> {
+    Ok(visit_frames(records, FRAME_LIMIT, &mut Vec::new(), true, visit)?.0)
+}
+
+// Raft and projections can include membership entries. Only the timeline
+// wrapper checks for normal entries. The callback returns false to stop.
 fn visit_frames(
     mut records: &[(u64, Pinned)],
     limit: usize,
     buffer: &mut Vec<u8>,
-    _timeline: bool,
-    mut visit: impl FnMut(Entry) -> Result<()>,
+    _applied: bool,
+    mut visit: impl FnMut(Entry) -> Result<bool>,
 ) -> Result<(usize, usize)> {
     ensure!(limit <= FRAME_LIMIT && records.len() <= 32, "invalid WAL page limits");
     let mut spare = limit;
@@ -205,7 +215,7 @@ fn visit_frames(
             count += 1;
         }
         #[cfg(test)]
-        if _timeline {
+        if _applied {
             if let Some(hook) = BEFORE_PINNED_READ.with(|hook| hook.take()) {
                 hook();
             }
@@ -219,7 +229,9 @@ fn visit_frames(
             record.row.verify(raw)?;
             let entry = Entry::decode(raw)?;
             ensure!(entry.index == *index && entry.term == record.term(), "invalid WAL entry");
-            visit(entry)?;
+            if !visit(entry)? {
+                return Ok((reads, spare));
+            }
         }
         records = &records[count..];
     }
@@ -350,7 +362,10 @@ impl Index {
             if page.is_empty() {
                 break;
             }
-            reads += visit_frames(&page, FRAME_LIMIT, &mut buffer, false, &mut visit)?.0;
+            reads += visit_frames(&page, FRAME_LIMIT, &mut buffer, false, |entry| {
+                visit(entry)?;
+                Ok(true)
+            })?.0;
         }
         Ok(reads)
     }
@@ -915,6 +930,27 @@ mod page_tests {
             records.push((index, Pinned { file: file.clone(), row }));
         }
         Ok(records)
+    }
+
+    #[test]
+    fn projection_coalesces_reads_and_stops_before_a_bad_suffix() -> Result<()> {
+        let mut rows = page()?;
+        let mut indexes = vec![];
+        let reads = visit_projection(&rows, |entry| {
+            indexes.push(entry.index);
+            Ok(true)
+        })?;
+        assert_eq!(reads, 1);
+        assert_eq!(indexes, (1..=32).collect::<Vec<_>>());
+        rows[8].1.row.digest[0] ^= 1;
+        indexes.clear();
+        assert_eq!(visit_projection(&rows, |entry| {
+            indexes.push(entry.index);
+            Ok(entry.index != 8)
+        })?, 1);
+        assert_eq!(indexes, (1..=8).collect::<Vec<_>>());
+        assert!(visit_projection(&rows[8..], |_| panic!("accepted corrupt entry")).is_err());
+        Ok(())
     }
 
     #[test]
