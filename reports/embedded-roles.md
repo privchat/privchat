@@ -5797,3 +5797,26 @@ establish socket write completion. The remaining investigation should
 measure the writer drain, TLS transport, frame assembly and pending
 response dispatch on the same trace. This does not identify a failing
 component. The full integration suite and Phase 3 remain open.
+
+### TCP TLS completion and directory reruns
+
+The msgtrans TCP writer could report success after rustls accepted
+the final plaintext, even when the socket had no room for the remaining
+encrypted output. The regression test runs a 12 KiB payload through an
+8 KiB duplex pipe with real TLS. Before the fix, the writer completed
+successfully before the reader drained the pipe. At msgtrans 77fa68e
+the write stays pending, the reader receives the exact frame without
+any follow-up write, and a failing flush reports an I/O error. Flush is
+covered by the original write deadline. The transport suite passed 205
+tests with default features and 89 library tests with TCP alone.
+
+Rebuilding the directory harness at privchat 3d6f41c with msgtrans
+77fa68e and protocol 5d33d94, the remote moderation test passed on
+five successive disposable PostgreSQL databases with lookup and timing
+diagnostics enabled. Each trial included two 4,222,182-byte responses.
+The caller observed 22.405 to 105.544 ms over ten complete responses.
+The 500 ms deadline was unchanged. These observations show that the
+specific transport fault is fixed and that the earlier integration
+failure did not recur in this sample. They cannot attribute every old
+timeout to this fault or establish production capacity or long-run
+stability.
