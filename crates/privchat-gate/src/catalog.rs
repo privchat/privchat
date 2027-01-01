@@ -77,13 +77,14 @@ impl RemoteMsgBackend {
     pub(super) async fn catalog_rpc(
         &self,
         sid: SessionId,
-        session: &Arc<Session>,
+        snapshot: &sessions::Snapshot<Session>,
         msg: &Arc<Link>,
         origin: &Origin,
         p: Packet,
         trace: uuid::Uuid,
         remaining: Duration,
     ) -> Result<Bytes> {
+        let session = snapshot.pinned.as_ref().context("missing catalog session")?;
         let destination = session
             .routes
             .request(p.biz_type(), p.metadata())
@@ -101,13 +102,7 @@ impl RemoteMsgBackend {
                     .catalog
                     .as_ref()
                     .is_some_and(|rx| rx.borrow().as_ref().is_some_and(|l| Arc::ptr_eq(l, &logic)))
-                && self.sessions.get(&sid).is_some_and(|s| {
-                    s.0.generation == origin.generation
-                        && s.0.binding == origin.binding
-                        && s.2
-                            .as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(active, session))
-                })
+                && self.sessions.current(sid, snapshot)
         };
         ensure!(
             self.pool.read().await.current(msg),

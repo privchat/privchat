@@ -4,7 +4,8 @@ mod discovery;
 mod lease;
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
-use dashmap::DashMap;
+mod sessions;
+use sessions::Sessions;
 use msgtrans::*;
 use privchat_gate::Listeners;
 use privchat_internal::*;
@@ -97,7 +98,7 @@ struct RemoteMsgBackend {
     pool: RwLock<Pool>,
     next: std::sync::atomic::AtomicUsize,
     catalog: Option<catalog::Channel>,
-    sessions: DashMap<SessionId, (Origin, ConnectionInfo, Option<Arc<catalog::Session>>)>,
+    sessions: Sessions<catalog::Session>,
     requests: Arc<Semaphore>,
     deliveries: Arc<Semaphore>,
 }
@@ -123,11 +124,8 @@ impl RemoteMsgBackend {
         deadline: tokio::time::Instant,
         trace: uuid::Uuid,
     ) -> Result<()> {
-        let (mut origin, info, pinned) = self.sessions.get(&sid).context("missing session")?.clone();
-        if origin.transport == 2 {
-            origin.client = info.current_peer_addr();
-            origin.peer = origin.client;
-        }
+        let snapshot = self.sessions.snapshot(sid)?;
+        let origin = snapshot.origin();
         let link = self
             .pool
             .read()
@@ -137,11 +135,11 @@ impl RemoteMsgBackend {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         ensure!(remaining.as_millis() > 0, "expired Gate request");
         let _permit = self.requests.clone().try_acquire_owned()?;
-        if let Some(session) = &pinned {
+        if snapshot.pinned.is_some() {
             ensure!(p.biz_type() != catalog::AUTH, "reauthorization requires reconnect");
             if p.biz_type() == catalog::RPC {
                 let reply = r.context("one-way catalog RPC")?;
-                let body = self.catalog_rpc(sid, session, &link, &origin, p, trace, remaining).await?;
+                let body = self.catalog_rpc(sid, &snapshot, &link, &origin, p, trace, remaining).await?;
                 reply.respond(body).await?;
                 return Ok(());
             }
@@ -184,21 +182,13 @@ impl RemoteMsgBackend {
                 }
             }
             let mut options = SendOptions::new();
-            {
-                let mut target = self.sessions.get_mut(&sid).context("retired session")?;
-                ensure!(
-                    target.0.generation == origin.generation && target.0.binding == origin.binding,
-                    "stale response"
-                );
-                if target.2.is_some() {
-                    ensure!(binding == origin.binding, "catalog binding changed");
-                }
-                if let Some((session, ack)) = accepted {
-                    target.2 = Some(session);
-                    options = options.metadata(ack);
-                }
-                target.0.binding = binding;
-            }
+            let pinned = if let Some((session, ack)) = accepted {
+                options = options.metadata(ack);
+                Some(session)
+            } else {
+                None
+            };
+            self.sessions.confirm(sid, &snapshot, binding, pinned)?;
             reply.respond_with_options(body, options).await?;
         } else {
             link.client
@@ -216,14 +206,7 @@ impl RemoteMsgBackend {
         let data = p.payload();
         ensure!(data.len() >= 10, "short delivery");
         let sid = SessionId::new(u64::from_be_bytes(data[1..9].try_into()?));
-        let binding = self
-            .sessions
-            .get(&sid)
-            .filter(|o| o.0.generation == generation)
-            .context("stale target")?
-            .0
-            .binding
-            .clone();
+        let target = self.sessions.delivery(sid, generation)?;
         let server = self.server();
         let result = match data[0] {
             WRITE => {
@@ -251,13 +234,10 @@ impl RemoteMsgBackend {
             self.pool.read().await.current(link),
             "retired delivery response"
         );
-        match self.sessions.get(&sid) {
-            Some(o) => ensure!(
-                o.0.generation == generation && o.0.binding == binding,
-                "replaced delivery target"
-            ),
-            None => ensure!(data[0] == DROP_SESSION, "retired delivery target"),
-        }
+        ensure!(
+            self.sessions.delivered(sid, &target, data[0] == DROP_SESSION),
+            "retired or replaced delivery target"
+        );
         Ok(result)
     }
     async fn run_link(
@@ -475,18 +455,8 @@ impl RemoteMsgBackend {
                 }
             }
         }
-        let ids: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|x| x.0.generation == generation)
-            .map(|x| *x.key())
-            .collect();
-        for id in ids {
-            if self
-                .sessions
-                .remove_if(&id, |_, (origin, _, _)| origin.generation == generation)
-                .is_some()
-            {
+        for id in self.sessions.ids(generation) {
+            if self.sessions.retire(id, generation) {
                 let _ = self.server().force_close_session(id).await;
             }
         }
@@ -560,7 +530,7 @@ impl SessionHandler for RemoteMsgBackend {
             let _ = self.server().force_close_session(sid).await;
             return;
         };
-        self.sessions.insert(sid, (origin, info, None));
+        self.sessions.insert(sid, origin, info);
         drop(active);
         let result = control(&link.client, OPEN, header).await;
         if !matches!(result,Ok(x) if x.as_ref()==b"ok") || !self.pool.read().await.current(&link) {
@@ -587,8 +557,8 @@ impl SessionHandler for RemoteMsgBackend {
         }
     }
     async fn on_disconnected(&self, sid: SessionId, _: CloseReason) {
-        if let Some((_, (o, _, _))) = self.sessions.remove(&sid) {
-            let link = self.pool.read().await.find(o.generation);
+        if let Some(generation) = self.sessions.remove(sid) {
+            let link = self.pool.read().await.find(generation);
             if let Some(l) = link {
                 let close = l.client.send_with_options(
                     sid.as_u64().to_be_bytes().to_vec(),
@@ -694,7 +664,7 @@ async fn main() -> Result<()> {
         }),
         next: Default::default(),
         catalog: catalog_settings.zip(agent.as_ref()).map(|(cfg,a)| catalog::start(a.view(),cfg)),
-        sessions: DashMap::new(),
+        sessions: Sessions::new(),
         requests: Arc::new(Semaphore::new(MAX_INFLIGHT)),
         deliveries: Arc::new(Semaphore::new(MAX_INFLIGHT)),
     });

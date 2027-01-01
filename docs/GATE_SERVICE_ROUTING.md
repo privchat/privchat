@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/7cdf1d9d0fdb997b47c4d0a7d31e6e773d4c1a70/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot covers only `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a fully supported client offer. A full-table offer stays on the compatibility path without a partial acknowledgement.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/dd8ab2ce475b07be263fea260b68de56cb8c7fdd/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot covers only `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a fully supported client offer. A full-table offer stays on the compatibility path without a partial acknowledgement.
 
 Run `python3 scripts/generate_gate_routes.py --check` with the docs and protocol repositories alongside the server. After reviewing any registry change, run the same command without `--check` and commit the generated table. Ordinary Cargo builds only read the checked-in Rust source.
 
@@ -10,7 +10,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/7cdf1d9d0fdb997b47c4d0a7d31e6e773d4c1a70/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/dd8ab2ce475b07be263fea260b68de56cb8c7fdd/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|
@@ -35,3 +35,20 @@ At the initial migration, 110 handlers are bound, including six legacy strings. 
 The generator assigns a dense process-local slot to every request, including legacy bindings. Never store or transmit slot numbers. A router allocates one optional binding per slot at initialization. Compatibility calls match the exact path before locking. Direct calls select a slot by stable ID and check its path, service and current admission together under the read lock. Unknown keys cannot add entries. Both paths release the lock before invoking a handler.
 
 Run `cargo run --locked --release -p privchat-internal --example registry_lookup` for the lookup microbenchmark. It compares standard string hashing, generated path matching and ID dispatch with exact path verification using one and four readers. Reported medians divide elapsed wall time by aggregate lookups across readers. They include thread startup and exclude registry locking, authorization, decoding, handler execution and network IO. Use separate end-to-end tests for RPC latency.
+
+## Gate session lookup
+
+The split Gate uses a sharded session map with randomized hashing. A request holds an immutable origin revision across the network call. The Gate reads the current QUIC peer per request and keeps that address change local to the frame. TCP and WebSocket entries do not retain the transport connection info. An unchanged reply validates the revision using a shared read lock. A binding or admission change replaces the revision and negotiated capability together under an exclusive shard lock. An in-flight reply cannot cross a remove/reinsert or an A → B → A identity change, even if every field matches again. Delivery replies check the same revision.
+
+Run `cargo test --locked --release -p privchat-gate --bin privchat-gate sessions::tests::lookup_cost -- --ignored --nocapture`. The benchmark alternates implementations across seven rounds per case. It includes a reply binding clone, request snapshot, reply check, optional binding update and thread startup. It excludes wire decoding, connection-pool locks, scheduling of async tasks and network IO.
+
+One local run with 4,096 sessions during other builds gave the following median elapsed nanoseconds per operation across all workers. Use a quiet host and multiple runs to evaluate small differences.
+
+| Workload | Previous | Snapshot |
+|---|---:|---:|
+| Single reader, distributed | 358.25 | 171.62 |
+| Four readers, distributed | 305.55 | 88.76 |
+| Four readers, same session | 229.67 | 234.63 |
+| Four readers, distributed, new epoch every 16 passes | 361.05 | 150.28 |
+
+The single hot session case showed a small regression. This benchmark alone cannot establish a throughput or tail latency guarantee.
