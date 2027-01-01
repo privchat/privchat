@@ -64,6 +64,7 @@ pub enum Query<'a> {
     LoginHistory(&'a [u8]),
     LoginClaim,
     Difference(&'a [u8]),
+    Stickers(Option<&'a str>),
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
@@ -197,6 +198,10 @@ impl<'a> Query<'a> {
                 ensure!((1..=3*MAX_COMMIT).contains(&data.len()), "invalid difference size");
                 b.put_u8(75);
                 b.put_slice(data);
+            }
+            Self::Stickers(key) => {
+                b.put_u8(81);
+                sticker_key(&mut b, key)?;
             }
             Self::HistoryPage(data) => {
                 ensure!(data.len() == 27, "invalid history page size");
@@ -638,6 +643,19 @@ impl<'a> Query<'a> {
             ensure!(matches!(r.0.len(), 12 | 20), "invalid device admin frame");
             return Ok((token, Self::AdminDevices(r.0)));
         }
+        if kind == 81 {
+            use crate::gate_routes::methods::*;
+            let id = u16::from_be_bytes(r.take(2)?.try_into()?);
+            let len = r.byte()? as usize;
+            ensure!(r.0.len() == len && len <= 128, "invalid sticker key");
+            let key = if id == STICKER_PACKAGE_LIST.id() && len == 0 {
+                None
+            } else {
+                ensure!(id == STICKER_PACKAGE_DETAIL.id() && len > 0, "invalid sticker method");
+                Some(std::str::from_utf8(r.0)?)
+            };
+            return Ok((token, Self::Stickers(key)));
+        }
         if kind == 80 {
             ensure!((1..=65536).contains(&r.0.len()), "invalid settings patch");
             return Ok((token, Self::GroupWrite(r.0)));
@@ -1004,6 +1022,47 @@ impl Remote<'_> {
     }
 }
 
+fn sticker_key(b: &mut BytesMut, key: Option<&str>) -> Result<()> {
+    use crate::gate_routes::methods::*;
+    if let Some(id) = key {
+        ensure!((1..=128).contains(&id.len()), "invalid sticker key");
+        b.put_u16(STICKER_PACKAGE_DETAIL.id());
+        b.put_u8(id.len() as u8);
+        b.put_slice(id.as_bytes());
+    } else {
+        b.put_u16(STICKER_PACKAGE_LIST.id());
+        b.put_u8(0);
+    }
+    Ok(())
+}
+
+pub fn sticker_reply(key: Option<&str>, body: Option<&[u8]>) -> Result<Vec<u8>> {
+    ensure!(body.map_or(key.is_some(), |data| !data.is_empty()), "invalid sticker result");
+    let mut prefix = BytesMut::new();
+    sticker_key(&mut prefix, key)?;
+    let body = body.unwrap_or_default();
+    let len = 1 + prefix.len() + body.len();
+    ensure!(len <= MAX_CHANGE, "oversized sticker result");
+    let mut b = Vec::with_capacity(len);
+    b.push(if body.is_empty() { 2 } else { 1 });
+    b.extend_from_slice(&prefix);
+    b.extend_from_slice(body);
+    Ok(b)
+}
+
+fn decode_stickers(reply: Bytes, key: Option<&str>) -> Result<Option<Bytes>> {
+    let mut prefix = BytesMut::new();
+    sticker_key(&mut prefix, key)?;
+    let start = 1 + prefix.len();
+    ensure!(reply.len() <= MAX_CHANGE && reply.get(1..start) == Some(&prefix[..]),
+        "unexpected sticker reply");
+    match reply[0] {
+        1 if reply.len() > start => Ok(Some(reply.slice(start..))),
+        2 if key.is_some() && reply.len() == start => Ok(None),
+        _ => bail!("invalid sticker status"),
+    }
+}
+
 pub fn privacy_reply(user: i64, flags: u8) -> Vec<u8> {
     let mut reply = Vec::with_capacity(10);
     reply.push(1);
@@ -1126,6 +1185,10 @@ impl Remote<'_> {
         let reply = self.view.moderation_call(Query::Difference(data), self.trace).await?;
         ensure!((2..=3*MAX_COMMIT).contains(&reply.len()), "difference refused");
         Ok(reply)
+    }
+    pub async fn stickers(&self, key: Option<&str>) -> Result<Option<Bytes>> {
+        let reply = self.view.moderation_call(Query::Stickers(key), self.trace).await?;
+        decode_stickers(reply, key)
     }
     pub async fn history_page(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::HistoryPage(data), self.trace).await?;
@@ -1446,6 +1509,23 @@ fn point_reads_require_valid_subjects_and_preserve_unsigned_claims() -> Result<(
     for bad in [vec![], vec![1], vec![2, 0], vec![1; MAX_CHANGE + 1]] {
         assert!(Query::CreateGroup(&bad).encode(t).is_err());
     }
+    for key in [None, Some("classic"), Some("表情")] {
+        let frame = Query::Stickers(key).encode(t)?;
+        assert!(matches!(Query::decode(&frame)?.1, Query::Stickers(k) if k == key));
+        for n in 0..frame.len() {
+            assert!(Query::decode(&frame[..n]).is_err());
+        }
+        let mut bad = frame.to_vec();
+        bad[58] = 104;
+        assert!(Query::decode(&bad).is_err());
+        let reply = sticker_reply(key, Some(b"{}"))?;
+        assert!(decode_stickers(reply.clone().into(), Some("wrong")).is_err());
+        let mut bad = reply;
+        bad[0] = 2;
+        assert!(decode_stickers(bad.into(), key).is_err());
+    }
+    assert!(Query::Stickers(Some("")).encode(t).is_err());
+    assert!(Query::Stickers(Some(&"X".repeat(129))).encode(t).is_err());
     let group = Query::CreateGroup(&[1, 2]).encode(t)?;
     assert!(matches!(
         Query::decode(&group)?.1,

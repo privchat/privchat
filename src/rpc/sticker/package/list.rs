@@ -19,7 +19,7 @@
 
 use crate::rpc::error::RpcResult;
 use crate::rpc::RpcServiceContext;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// 处理获取表情包库列表请求
 ///
@@ -41,14 +41,5 @@ use serde_json::{json, Value};
 /// }
 /// ```
 pub async fn handle(services: RpcServiceContext, _params: Value) -> RpcResult<Value> {
-    tracing::debug!("🔧 处理表情包库列表请求");
-
-    // 获取所有表情包库
-    let packages = services.sticker_service.list_packages().await;
-
-    tracing::debug!("✅ 返回 {} 个表情包库", packages.len());
-
-    Ok(json!({
-        "packages": packages
-    }))
+    super::read(services, None).await
 }

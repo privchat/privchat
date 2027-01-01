@@ -723,6 +723,10 @@ async fn exercise_agents(moderation: bool, inject_busy: bool) -> Result<()> {
             view: &lease,
             trace,
         };
+        let catalog = privchat_logic::sticker::StickerService::new();
+        for key in [None, Some("animals"), Some("classic"), Some("food"), Some("missing")] {
+            assert_eq!(catalog.read(Some(&remote), key).await?, catalog.response(key));
+        }
         let login_request = audit_planning(&pool, &remote, member).await?;
         use privchat_logic::privacy;
         let subject = member as u64;

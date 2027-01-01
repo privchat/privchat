@@ -515,6 +515,7 @@ impl ModerationService {
             match &q {
                 Query::MessageCommit(_) | Query::GroupJoin(..) => "message_commit",
                 Query::Difference(_) => "difference",
+                Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
                 Query::MessageStats => "message_stats",
@@ -747,6 +748,7 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("difference disabled"))?;
                 crate::difference::serve(pool, data, self.planner.is_some()).await?
             }
+            Query::Stickers(key) => crate::sticker::serve(key)?,
             Query::HistoryPage(data) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("history pages disabled"))?;
