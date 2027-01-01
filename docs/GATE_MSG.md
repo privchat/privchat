@@ -45,7 +45,7 @@
   禁止混跑新旧写者。回退同样停写排空并整套切换。客户端协议和 WAL 不变。
 
 ```sql
-GRANT SELECT(unread_count), UPDATE(unread_count,updated_at)
+GRANT SELECT(unread_count,updated_at), UPDATE(unread_count,updated_at)
     ON privchat_user_channels TO message_writer;
 ```
 
