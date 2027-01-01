@@ -2070,6 +2070,7 @@ impl ChatServer {
             // transport worker stack. Dropping the select still cancels it.
             result = Box::pin(self.run_login_notices()) => result,
             result = Box::pin(self.run_approval_expiry()) => result,
+            result = Box::pin(self.file_service.run_file_maintenance()) => result,
             result = self.notice_worker.run_notices(self.msg_directory.as_ref()) => result,
             signal = Self::wait_for_shutdown_signal() => {
                 info!("Received shutdown signal: {signal}");
@@ -2317,54 +2318,6 @@ impl ChatServer {
 
         // 启动在线状态清理任务
         self.start_presence_timeout_sweeper().await;
-
-        // 分片上传会话 24 小时扫描（RESUMABLE_UPLOAD_SPEC §4）：只删过期且能拿到锁的目录。
-        {
-            let file_service = self.file_service.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
-                loop {
-                    tick.tick().await;
-                    let root = match file_service.upload_session_root() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            warn!("⚠️ 分片上传扫描：取不到会话根目录: {e}");
-                            continue;
-                        }
-                    };
-                    let removed = tokio::task::spawn_blocking(move || {
-                        crate::service::chunked_upload::sweep_expired(&root)
-                    })
-                    .await
-                    .unwrap_or(0);
-                    if removed > 0 {
-                        info!("🧹 分片上传扫描：清理过期会话 {removed} 个");
-                    }
-                    // 🔴 S3 分支（第十五轮评审 P0）：过期 S3 会话必须先完成
-                    // abort / HEAD / 归属核验 / 条件删除才能删目录，绝不先丢恢复信息。
-                    // 后端/探测取自 FileService 的真实接线（第十六轮评审 P0：默认源
-                    // 开启 direct_upload 时是生产实现；未开启时为 None，保留目录记日志）。
-                    let root = match file_service.upload_session_root() {
-                        Ok(r) => r,
-                        Err(e) => {
-                            warn!("⚠️ S3 会话扫描：取不到会话根目录: {e}");
-                            continue;
-                        }
-                    };
-                    let wiring = file_service.s3_direct();
-                    let removed_s3 = crate::service::chunked_upload::sweep_expired_s3(
-                        &root,
-                        wiring.as_ref().map(|w| &w.backend),
-                        wiring.as_ref().map(|w| &w.probe),
-                        file_service.as_ref(),
-                    )
-                    .await;
-                    if removed_s3 > 0 {
-                        info!("🧹 S3 会话扫描：清理过期会话 {removed_s3} 个");
-                    }
-                }
-            });
-        }
 
         // 启动缓存统计任务
         self.start_cache_stats_reporter().await;

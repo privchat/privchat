@@ -317,12 +317,19 @@ fn now_secs() -> i64 {
 
 /// 原子写一个小 JSON：临时名 → 写 → fsync → rename → fsync 目录。
 fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
+    publish_json(dir, name, value, false).map(drop)
+}
+
+fn publish_json<T: Serialize>(dir: &Path, name: &str, value: &T, lock: bool) -> Result<File> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let bytes = serde_json::to_vec(value)
         .map_err(|e| ServerError::Internal(format!("序列化 {name} 失败: {e}")))?;
+    let mut f = File::create(&tmp)
+        .map_err(|e| ServerError::Internal(format!("写 {name} 失败: {e}")))?;
+    if lock && !flock_nb(&f)? {
+        return Err(ServerError::Internal("S3 anchor busy".into()));
+    }
     {
-        let mut f = File::create(&tmp)
-            .map_err(|e| ServerError::Internal(format!("写 {name} 失败: {e}")))?;
         f.write_all(&bytes)
             .map_err(|e| ServerError::Internal(format!("写 {name} 失败: {e}")))?;
         f.sync_all()
@@ -330,7 +337,8 @@ fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<
     }
     std::fs::rename(&tmp, dir.join(name))
         .map_err(|e| ServerError::Internal(format!("替换 {name} 失败: {e}")))?;
-    fsync_dir(dir)
+    fsync_dir(dir)?;
+    Ok(f)
 }
 
 fn fsync_dir(dir: &Path) -> Result<()> {
@@ -360,8 +368,7 @@ pub fn new_session_ids() -> SessionIds {
 
 /// S3 恢复锚点（第十七轮评审 P1/P2）：`CreateMultipartUpload` 成功后**立即**落盘，
 /// 在写 manifest 之前。不变式：**MPU 存在 ⇒ 锚点文件在或 manifest 可读**——
-/// 据此扫描器对 manifest 损坏/缺失的目录能区分「可恢复的 S3 会话」与「可证 MPU
-/// 从未创建的半建目录」。锁在 `chunked/` 之外的 `s3-anchors/`，避免被目录扫描误删。
+/// 锚点不存在时不能推断损坏目录的归属。锁在 `chunked/` 之外的 `s3-anchors/`，避免被目录扫描误删。
 /// 签发成功后删除（manifest 接管）；删不掉的残留由扫描器锚点 GC 收。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S3Anchor {
@@ -382,10 +389,20 @@ fn s3_anchor_path(session_root: &Path, upload_id: &str) -> PathBuf {
 
 /// 原子写锚点（目录不存在先建）。
 pub fn write_s3_anchor(session_root: &Path, upload_id: &str, anchor: &S3Anchor) -> Result<()> {
+    hold_s3_anchor(session_root, upload_id, anchor).map(drop)
+}
+
+/// Keep the returned descriptor alive until the manifest has taken over,
+/// including the compensating abort on an issuance failure.
+#[must_use = "the open descriptor fences recovery"]
+pub fn hold_s3_anchor(session_root: &Path, upload_id: &str, anchor: &S3Anchor) -> Result<File> {
+    if !valid_upload_id(upload_id) {
+        return Err(ServerError::Validation("invalid anchor id".into()));
+    }
     let root = s3_anchor_root(session_root);
     std::fs::create_dir_all(&root)
         .map_err(|e| ServerError::Internal(format!("创建锚点目录 {root:?} 失败: {e}")))?;
-    write_json_atomic(&root, &format!("{upload_id}.json"), anchor)
+    publish_json(&root, &format!("{upload_id}.json"), anchor, true)
 }
 
 pub fn read_s3_anchor(session_root: &Path, upload_id: &str) -> Result<Option<S3Anchor>> {
@@ -985,6 +1002,10 @@ pub fn sweep_owned_proxy(
     sweep_proxy(session_root, Some(owner), active)
 }
 
+fn valid_upload_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn sweep_proxy(
     session_root: &Path,
     owner: Option<&str>,
@@ -1011,7 +1032,7 @@ fn sweep_proxy(
         };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit())
+        if !valid_upload_id(name)
             || !entry.file_type().is_ok_and(|t| t.is_dir())
         {
             continue;
@@ -1093,7 +1114,7 @@ async fn abort_until_confirmed(
 }
 
 /// 锚点 GC（第十七轮评审 P1）：锚点是「MPU 已建但 manifest 不可读」的恢复记录。
-/// - 对应会话目录健在（manifest 可读）→ 签发成功后的残留锚点，直接删；
+/// - 有效清单完整匹配同一 MPU → 清除签发留下的锚点，引用不符时保留；
 /// - 否则孤儿：abort + ListParts 确认 → HEAD：无对象 → 删锚点并收掉对应目录（必须在这里收：锚点删后
 ///   主循环无法区分「刚恢复完」与「从未建过」）；对象在（无论归属）或任何一步失败 → 保留锚点（下一轮重试/人工）。🔴 manifest 不可读 ⇒ 无法查
 ///   `reserved_file_id` ⇒ 即使对象属于本会话也不能证明「无 PG 行」，绝不删对象。
@@ -1108,27 +1129,39 @@ async fn sweep_s3_anchors(
     let chunked = chunked_root(session_root);
     for entry in rd.flatten() {
         let path = entry.path();
-        let Some(upload_id) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
-        else {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(upload_id) = path.file_name().and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".json")).filter(|id| valid_upload_id(id))
+            .map(str::to_owned) else { continue };
+        // The issuer takes this lock before rename. Re-read the final path
+        // after acquiring it in case the issuer already removed the anchor.
+        let Ok(guard) = File::open(&path) else { continue };
+        if !matches!(flock_nb(&guard), Ok(true)) { continue; }
+        let Ok(Some(anchor)) = read_json::<S3Anchor>(&path) else {
+            tracing::warn!("retaining unreadable S3 recovery anchor {upload_id}");
             continue;
         };
-        let anchor = match read_json::<S3Anchor>(&path) {
-            Ok(Some(a)) => a,
-            // 锚点文件损坏：没有可恢复的引用，同「无锚点」口径删掉。
-            _ => {
-                let _ = std::fs::remove_file(&path);
-                continue;
-            }
+        let dir = chunked.join(&upload_id);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if !meta.is_dir() => continue,
+            Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => continue,
+            _ => {}
+        }
+        let _session = match File::open(dir.join("session.lock")) {
+            Ok(lock) if matches!(flock_nb(&lock), Ok(true)) => Some(lock),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => None,
+            _ => continue,
         };
-        // manifest 可读 → 签发成功后的残留（删锚失败留下的）：manifest 已接管。
-        if matches!(
-            read_json::<Manifest>(&chunked.join(&upload_id).join("manifest.json")),
-            Ok(Some(_))
-        ) {
-            let _ = remove_s3_anchor(session_root, &upload_id);
+        if let Ok(Some(m)) = read_json::<Manifest>(&dir.join("manifest.json")) {
+            if m.file_node.is_none() && m.transport == TRANSPORT_S3_MULTIPART_V1
+                && m.bucket.as_ref() == Some(&anchor.bucket)
+                && m.final_key.as_ref() == Some(&anchor.final_key)
+                && m.provider_upload_id.as_ref() == Some(&anchor.provider_upload_id)
+            {
+                let _ = remove_s3_anchor(session_root, &upload_id);
+            }
             continue;
         }
         let (Some(backend), Some(probe)) = (backend, probe) else {
@@ -1279,7 +1312,7 @@ pub async fn sweep_expired_s3(
     file_service: &dyn privchat_internal::ports::PublicationLookup,
 ) -> usize {
     // 锚点 GC 先行（第十七轮评审 P1）：清掉「MPU 已建但 manifest 不可读」的孤儿，
-    // 同时把签发成功后的残留锚点收掉；主循环的损坏分支据此判断可否删目录。
+    // 正常扫描永远跳过归属不明的目录。
     sweep_s3_anchors(session_root, backend, probe).await;
 
     let root = chunked_root(session_root);
@@ -1288,40 +1321,19 @@ pub async fn sweep_expired_s3(
     let mut removed = 0;
     for entry in rd.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() {
+        let session_id = session_id_at(&dir);
+        if !valid_upload_id(&session_id) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let manifest = match read_json::<Manifest>(&dir.join("manifest.json")) {
-            Ok(Some(m)) => m,
-            // manifest 缺失/损坏（第十七轮评审 P2）：不盲删。有锚点 → MPU 已建，
-            // 目录保留（对象侧已由锚点 GC 处置）；无锚点 → 可证 MPU 从未创建
-            // （不变式：create 成功必先写锚），与 proxy 同口径直接清。
-            _ => {
-                let upload_id = dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if matches!(read_s3_anchor(session_root, &upload_id), Ok(Some(_))) {
-                    tracing::warn!(
-                        "扫描器：会话 {upload_id} manifest 不可读但存在 S3 锚点，目录保留，等锚点 GC 恢复"
-                    );
-                    continue;
-                }
-                if std::fs::remove_dir_all(&dir).is_ok() {
-                    removed += 1;
-                }
-                continue;
-            }
-        };
-        if now <= manifest.expires_at || manifest.transport != TRANSPORT_S3_MULTIPART_V1 {
-            continue;
-        }
-        // 非阻塞锁：拿不到说明有 in-flight 请求，本轮跳过。🔴 墓碑分支同样在锁后：
-        // complete 写完墓碑可能仍持锁未返回，锁前删目录会删掉进行中的完成流程
-        // （第十六轮评审 P0）。
-        let Ok(lock) = OpenOptions::new().read(true).write(true).open(dir.join("session.lock"))
-            else { continue };
-        if !matches!(flock_nb(&lock), Ok(true)) {
+        let Ok(lock) = File::open(dir.join("session.lock")) else { continue };
+        if !matches!(flock_nb(&lock), Ok(true)) { continue; }
+        // A missing manifest cannot establish transport, expiry or ownership.
+        // Outstanding anchors must be reconciled exclusively by the pass above.
+        let Ok(Some(manifest)) = read_json::<Manifest>(&dir.join("manifest.json")) else { continue };
+        if manifest.file_node.is_some() || manifest.expires_at <= 0 || now <= manifest.expires_at
+            || manifest.transport != TRANSPORT_S3_MULTIPART_V1
+            || !matches!(s3_anchor_path(session_root, &session_id).try_exists(), Ok(false))
+        {
             continue;
         }
         // 墓碑在：complete 已终态（MPU 已终结、对象已处置），与 proxy 同口径。
@@ -1333,10 +1345,6 @@ pub async fn sweep_expired_s3(
             }
             continue;
         }
-        let session_id = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
         let (Some(backend), Some(probe)) = (backend, probe) else {
             tracing::error!(
                 "扫描器：存在过期 S3 会话 {session_id} 但直传门禁未接入（后端/探测缺失），目录保留"

@@ -1425,10 +1425,9 @@ async fn sweep_s3_keeps_corrupt_manifest_dir_while_final_object_exists() {
     assert_eq!(rig.probe.delete_calls(), 0, "无 manifest 绝不删对象");
 }
 
-/// manifest 损坏且无锚点 → 可证 MPU 从未创建（不变式：create 成功必先写锚），
-/// 与 proxy 同口径直接清。
+/// A successfully issued session also has no anchor. Missing ownership is not safe to delete.
 #[tokio::test]
-async fn sweep_s3_removes_corrupt_manifest_dir_without_anchor() {
+async fn sweep_s3_retains_corrupt_manifest_dir_without_anchor() {
     let rig = make_rig().await;
     let (_, token) = create_s3_session(&rig, 9_974_200, 9_974_927).await;
     let upload_id = upload_id_of(&token).to_string();
@@ -1436,9 +1435,9 @@ async fn sweep_s3_removes_corrupt_manifest_dir_without_anchor() {
     let dir = root.join("chunked").join(&upload_id);
     std::fs::write(dir.join("manifest.json"), "").expect("corrupt");
 
-    assert_eq!(sweep_s3(&rig).await, 1);
-    assert!(!dir.exists());
-    assert_eq!(rig.backend.abort_calls(), 0, "无锚点 = 无 MPU，不动对象侧");
+    assert_eq!(sweep_s3(&rig).await, 0);
+    assert!(dir.exists());
+    assert_eq!(rig.backend.abort_calls(), 0);
 }
 
 /// 签发成功后的残留锚点（删锚失败留下的）：manifest 健在 → 锚点 GC 直接收，
@@ -1455,7 +1454,7 @@ async fn sweep_s3_collects_stale_anchor_of_live_session() {
         &upload_id,
         &S3Anchor {
             bucket: "privchat-e2e".into(),
-            final_key: "files/s3-payload.bin".into(),
+            final_key: final_key_of(9_974_928),
             provider_upload_id: "mpu-abc-123".into(),
             created_at: 1,
         },
@@ -1853,4 +1852,55 @@ async fn sweep_s3_deletes_the_redundant_object_when_the_row_points_elsewhere() {
         assert_eq!(file_row_count(&rig, FILE_ID).await, 1, "引用行必须保留");
     })
     .await;
+}
+
+#[tokio::test]
+async fn sweep_skips_live_issuance_and_noncanonical_or_unreadable_anchors() {
+    let rig = make_rig().await;
+    let root = rig.state.file_service.upload_session_root().unwrap();
+    let id = chunked_upload::new_session_ids().upload_id;
+    let anchor = S3Anchor {
+        bucket: "privchat-e2e".into(),
+        final_key: final_key_of(9_974_956),
+        provider_upload_id: "in-flight".into(),
+        created_at: 1,
+    };
+    let guard = chunked_upload::hold_s3_anchor(&root, &id, &anchor).unwrap();
+    let anchors = chunked_upload::s3_anchor_root(&root);
+    let tmp = anchors.join(format!(".{id}.json.tmp"));
+    let broken = anchors.join(format!("{}.json", chunked_upload::new_session_ids().upload_id));
+    std::fs::write(&tmp, serde_json::to_vec(&anchor).unwrap()).unwrap();
+    std::fs::write(&broken, "{").unwrap();
+    rig.backend.set_list_err(NumberedPartError::NoSuchUpload);
+    assert_eq!(sweep_s3(&rig).await, 0);
+    assert!(chunked_upload::read_s3_anchor(&root, &id).unwrap().is_some());
+    assert_eq!(rig.backend.abort_calls(), 0);
+    drop(guard);
+    assert_eq!(sweep_s3(&rig).await, 0);
+    assert!(chunked_upload::read_s3_anchor(&root, &id).unwrap().is_none());
+    assert_eq!(rig.backend.abort_calls(), 1);
+    assert!(tmp.exists() && broken.exists());
+}
+
+#[tokio::test]
+async fn sweep_retains_mismatched_anchor_and_respects_session_lock() {
+    let rig = make_rig().await;
+    let (session, token) = create_s3_session(&rig, 9_974_200, 9_974_957).await;
+    let root = rig.state.file_service.upload_session_root().unwrap();
+    let id = upload_id_of(&token);
+    let anchor = S3Anchor {
+        bucket: "privchat-e2e".into(),
+        final_key: final_key_of(9_974_957),
+        provider_upload_id: "other-upload".into(),
+        created_at: 1,
+    };
+    chunked_upload::write_s3_anchor(&root, id, &anchor).unwrap();
+    let dir = expire_session(&rig, &token);
+    assert_eq!(sweep_s3(&rig).await, 0);
+    assert!(chunked_upload::read_s3_anchor(&root, id).unwrap().is_some());
+    let _lock = session.try_lock().unwrap().unwrap();
+    std::fs::write(dir.join("manifest.json"), "{").unwrap();
+    assert_eq!(sweep_s3(&rig).await, 0);
+    assert_eq!(rig.backend.abort_calls(), 0);
+    assert!(dir.exists());
 }

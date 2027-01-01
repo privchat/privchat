@@ -227,6 +227,25 @@ impl FileService {
             .map_err(|_| ServerError::Internal("File owner already configured".into()))
     }
 
+    /// Only embedded File owns local cleanup. Fully independent completion
+    /// must not even resolve a staging path on the Msg host.
+    pub(crate) async fn run_file_maintenance(&self) -> Result<()> {
+        use privchat_file::maintenance::Scope;
+        let direct = self.s3_direct();
+        let private = self.proxy_opener.get().is_some_and(|o| o.completion_cluster.is_some());
+        let scope = Scope::select(private, direct.is_some());
+        if scope == Scope::Independent {
+            return std::future::pending().await;
+        }
+        let root = self.upload_session_root()?;
+        scope.run(
+            &root,
+            direct.as_ref().map(|w| &w.backend),
+            direct.as_ref().map(|w| &w.probe),
+            self,
+        ).await
+    }
+
     pub fn proxy_owner_available(&self) -> bool {
         self.proxy_opener.get().is_none_or(|owner| owner.available())
     }

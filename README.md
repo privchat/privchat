@@ -799,6 +799,12 @@ Independent File workers use private staging and authenticated completion
 requests. They do not require PostgreSQL credentials. Both paths return the
 stored ciphertext metadata when concurrent uploads converge on one object.
 
+With independent completion, each File worker sweeps its own proxy sessions
+under its current lease. Msg skips the proxy staging scan. Embedded File
+retains the local S3 multipart recovery loop when direct upload is enabled.
+An unreadable manifest without a recovery anchor requires operator review.
+A missing anchor alone cannot prove the upload was never issued.
+
 - `file/request_upload_token`, `upload_callback`, `validate_token`; HTTP file server (port **9880**); **multi-backend** (local FS + S3/OSS/COS/MinIO/Garage via OpenDAL, `default_storage_source_id`); token and URL validation
 
 #### Devices

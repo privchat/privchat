@@ -3,6 +3,7 @@ pub mod final_object_probe;
 pub mod numbered_parts;
 
 pub mod chunked_upload;
+pub mod maintenance;
 pub mod upload_session;
 
 #[derive(Debug, thiserror::Error)]

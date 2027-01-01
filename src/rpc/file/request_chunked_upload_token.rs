@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
 use crate::service::chunked_upload::{
-    new_session_ids, remove_s3_anchor, s3_part_geometry, select_transport, write_s3_anchor,
+    new_session_ids, remove_s3_anchor, s3_part_geometry, select_transport, hold_s3_anchor,
     ChunkedSession, NewSession, S3Anchor, S3DirectGate, S3SessionSetup, BASE_UNIT,
     TRANSPORT_S3_MULTIPART_V1,
 };
@@ -268,26 +268,29 @@ pub async fn issue_chunked_upload_token(
                 .map(|d| d.as_secs())
                 .unwrap_or(0) as i64,
         };
-        if let Err(e) = write_s3_anchor(&session_root, &upload_id, &anchor) {
-            // 锚都落不了盘：立即 abort；abort 也失败则错误必须带上可恢复引用。
-            return Err(match wiring.backend.abort(&reference).await {
-                Ok(()) => RpcError::internal(format!(
-                    "创建 S3 分片上传会话失败（本地锚点写入失败: {e}），已清理，请重试"
-                )),
-                Err(ae) => {
-                    tracing::error!(
-                        "S3 签发：锚点写入失败且 abort 失败，桶内遗留 MPU：bucket={} key={} uploadId={}：{e} / {ae:?}",
-                        wiring.bucket,
-                        final_key,
-                        reference.provider_upload_id
-                    );
-                    RpcError::internal(format!(
-                        "创建 S3 分片上传会话失败且清理失败，请联系管理员（恢复信息: bucket={} key={} uploadId={}）",
-                        wiring.bucket, final_key, reference.provider_upload_id
-                    ))
-                }
-            });
-        }
+        let _issuance = match hold_s3_anchor(&session_root, &upload_id, &anchor) {
+            Ok(guard) => guard,
+            Err(e) => {
+                // 锚都落不了盘：立即 abort；abort 也失败则错误必须带上可恢复引用。
+                return Err(match wiring.backend.abort(&reference).await {
+                    Ok(()) => RpcError::internal(format!(
+                        "创建 S3 分片上传会话失败（本地锚点写入失败: {e}），已清理，请重试"
+                    )),
+                    Err(ae) => {
+                        tracing::error!(
+                            "S3 签发：锚点写入失败且 abort 失败，桶内遗留 MPU：bucket={} key={} uploadId={}：{e} / {ae:?}",
+                            wiring.bucket,
+                            final_key,
+                            reference.provider_upload_id
+                        );
+                        RpcError::internal(format!(
+                            "创建 S3 分片上传会话失败且清理失败，请联系管理员（恢复信息: bucket={} key={} uploadId={}）",
+                            wiring.bucket, final_key, reference.provider_upload_id
+                        ))
+                    }
+                });
+            }
+        };
         let created = ChunkedSession::create_with_ids(
             &session_root,
             ids,
