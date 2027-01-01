@@ -11,6 +11,25 @@ fn codec() -> impl Options {
         .with_limit(MAX_CHANGE as u64)
         .reject_trailing_bytes()
 }
+pub(crate) async fn public_capabilities(
+    tx: &mut Tx<'_>,
+    config: &CallConfig,
+) -> Result<CallCapabilitiesResponse> {
+    // Resolve one validated public revision. Never return credential references.
+    let view = execute(tx, config, Request::Public, false)
+        .await
+        .map_err(|_| anyhow::anyhow!("RTC capabilities unavailable"))?;
+    Ok(CallCapabilitiesResponse {
+        enabled: view.enabled,
+        peer_enabled: view.peer,
+        livekit_enabled: view.enabled && !view.url.is_empty(),
+        audio_participant_limit: config.audio_participant_limit,
+        video_participant_limit: config.video_participant_limit,
+        ringing_timeout_seconds: config.ringing_timeout_seconds,
+        heartbeat_lease_seconds: config.heartbeat_lease_seconds,
+    })
+}
+
 pub(crate) async fn serve(
     tx: &mut Tx<'_>,
     data: &[u8],
@@ -20,19 +39,7 @@ pub(crate) async fn serve(
     let (nonce, mode, request): (Uuid, bool, Request) = codec().deserialize(data)?;
     ensure!(mode == regional, "RTC request mode mismatch");
     if matches!(request, Request::Capabilities) {
-        // Resolve one validated public revision. Never return credential references.
-        let view = execute(tx, config, Request::Public, false)
-            .await
-            .map_err(|_| anyhow::anyhow!("RTC capabilities unavailable"))?;
-        let caps = CallCapabilitiesResponse {
-            enabled: view.enabled,
-            peer_enabled: view.peer,
-            livekit_enabled: view.enabled && !view.url.is_empty(),
-            audio_participant_limit: config.audio_participant_limit,
-            video_participant_limit: config.video_participant_limit,
-            ringing_timeout_seconds: config.ringing_timeout_seconds,
-            heartbeat_lease_seconds: config.heartbeat_lease_seconds,
-        };
+        let caps = public_capabilities(tx, config).await?;
         return Ok(codec().serialize(&(nonce, mode, caps))?);
     }
     let result = execute(tx, config, request, false).await;

@@ -64,11 +64,25 @@ async fn main() -> Result<()> {
     auth.auth_token = account.token;
     auth.properties
         .insert("user_id".into(), account.user_id.to_string());
-    let full = std::env::args().nth(3).as_deref() == Some("--catalog-full");
-    if full || std::env::args().nth(3).as_deref() == Some("--catalog") {
+    let mode = std::env::args().nth(3).unwrap_or_default();
+    let full = mode == "--catalog-full";
+    let rtc = matches!(
+        mode.as_str(),
+        "--catalog-rtc" | "--catalog-disabled" | "--catalog-invalid"
+    );
+    if full || rtc || mode == "--catalog" {
         use privchat_protocol::rpc::routing::{Offer, REQUEST_IDS};
-        let offer = Offer::new(1, if full { REQUEST_IDS } else { &[94, 95] })
-            .map_err(|_| anyhow::anyhow!("catalog offer"))?;
+        let offer = Offer::new(
+            1,
+            if full {
+                REQUEST_IDS
+            } else if rtc {
+                &[1, 94, 95]
+            } else {
+                &[94, 95]
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("catalog offer"))?;
         let send = |kind: MessageType, metadata: Vec<u8>, data: Vec<u8>| {
             client.request_packet_with_options(
                 data.into(),
@@ -109,6 +123,56 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         let session = session.ok_or_else(|| anyhow::anyhow!("missing catalog confirmation"))?;
+        if rtc {
+            let route = "call/capabilities";
+            let metadata = session
+                .request_metadata(1, route)
+                .map_err(|_| anyhow::anyhow!("missing RTC route"))?;
+            let reply = send(MessageType::RpcRequest, metadata.to_vec(), rpc(route)?).await?;
+            ensure!(reply.metadata().is_empty(), "internal RTC metadata leaked");
+            let result: RpcResponse = decode_message(reply.payload())?;
+            if mode == "--catalog-invalid" {
+                ensure!(
+                    result.code == ErrorCode::ServiceUnavailable.code() as i32
+                        && result.message == "RTC capabilities unavailable"
+                        && result.data.is_none(),
+                    "invalid RTC configuration accepted"
+                );
+            } else {
+                ensure!(result.code == 0, "RTC read failed {}", result.code);
+                let value: serde_json::Value =
+                    serde_json::from_slice(&result.data.unwrap_or_default())?;
+                let fields = [
+                    "enabled",
+                    "peer_enabled",
+                    "livekit_enabled",
+                    "audio_participant_limit",
+                    "video_participant_limit",
+                    "ringing_timeout_seconds",
+                    "heartbeat_lease_seconds",
+                ];
+                let enabled = mode == "--catalog-rtc";
+                ensure!(
+                    value
+                        .as_object()
+                        .is_some_and(|o| o.len() == fields.len()
+                            && fields.iter().all(|k| o.contains_key(*k)))
+                        && value["enabled"] == enabled
+                        && value["peer_enabled"] == enabled
+                        && value["livekit_enabled"] == false
+                        && fields[3..]
+                            .iter()
+                            .all(|k| value[*k].as_u64().is_some_and(|n| n > 0)),
+                    "unexpected public capabilities"
+                );
+            }
+            let wrong = send(MessageType::RpcRequest, metadata.to_vec(), rpc(list)?).await?;
+            let refused: RpcResponse = decode_message(wrong.payload())?;
+            ensure!(
+                refused.code == ErrorCode::ResourceNotFound.code() as i32 && refused.data.is_none(),
+                "RTC route mismatch"
+            );
+        }
         for (route, tag) in [(list, list), (detail, detail), (detail, list)] {
             let metadata = session
                 .request_metadata(1, tag)

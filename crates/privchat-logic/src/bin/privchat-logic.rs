@@ -108,6 +108,9 @@ async fn main() -> Result<()> {
     let catalog = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_RPC");
     ensure!(catalog.as_ref().is_none_or(|v| v == "1" && args[0] == "--reads"),
         "PRIVCHAT_LOGIC_CATALOG_RPC requires 1 and --reads");
+    let catalog_rtc = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_RTC");
+    ensure!(catalog_rtc.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && rtc.is_some()),
+        "PRIVCHAT_LOGIC_CATALOG_RTC requires 1, catalog RPC and call configuration");
     let moderation = if args[0] == "--reads" {
         let mut service =
             ModerationService::connect(&std::env::var("PRIVCHAT_MODERATION_DATABASE_URL")?).await?;
@@ -156,6 +159,7 @@ async fn main() -> Result<()> {
             service = service.with_call_provider(std::sync::Arc::new(CallHttpPushProvider::from_config(&cfg)?))?;
         }
         if catalog.is_some() { service = service.with_catalog()?; }
+        if catalog_rtc.is_some() { service = service.with_catalog_rtc().await?; }
         Some(service)
     } else {
         None

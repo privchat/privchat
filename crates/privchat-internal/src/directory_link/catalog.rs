@@ -1,10 +1,18 @@
 //! Read-only RPC on a dedicated authenticated Gate connection.
 use super::{put_token, Client, Reader, Token, TABLE_SHA256};
+use crate::gate_routes::{methods, Method};
 use crate::{trace_header, Origin};
 use anyhow::{ensure, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::time::Duration;
 use uuid::Uuid;
+/// Maximum Gate admission policy. Logic publishes only enabled bindings.
+pub const STICKERS: &[Method] = &[
+    methods::STICKER_PACKAGE_LIST,
+    methods::STICKER_PACKAGE_DETAIL,
+];
+pub const PUBLIC_READS: &[Method] = &[methods::CALL_CAPABILITIES, STICKERS[0], STICKERS[1]];
+
 pub const HEADER: &[u8] = b"PC/gate/catalog/1";
 pub const LIMIT: usize = 4096;
 pub const BIZ: u8 = 17;

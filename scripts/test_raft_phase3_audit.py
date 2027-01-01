@@ -47,8 +47,10 @@ class FileEvidence(unittest.TestCase):
             "isolated phase3-123 release",
             "PASS prepared login clock advanced across transactions",
             "PASS authenticated Logic RPC probe gate-0",
+            "PASS Gate catalog RTC public fields, reload, invalid config and mismatch gate-0",
             "PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback gate-0",
             "PASS authenticated Logic RPC probe gate-1",
+            "PASS Gate catalog RTC public fields, reload, invalid config and mismatch gate-1",
             "PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback gate-1",
             "PASS standalone SDK history and PTS via Logic",
             "PASS standalone Msg issuer lease before test issuer startup",
@@ -99,12 +101,19 @@ class FileEvidence(unittest.TestCase):
         checked = audit.verify_standalone(rows, "phase3-123")
         self.assertEqual(checked["claimed"], 3)
         self.assertEqual(checked["catalog_gates"], 2)
+        self.assertEqual(checked["catalog_rtc_gates"], 2)
         self.assertTrue(checked["catalog_full_offer_fallback"])
-        for invalid in (rows[:4] + rows[2:4] + rows[6:],
-                        rows[:2] + rows[4:6] + rows[2:4] + rows[6:],
-                        rows[:2] + [rows[6]] + rows[2:6] + rows[7:],
-                        rows[:5] + [rows[5].replace("full offer fallback", "partial offer")] + rows[6:],
-                        rows[:6] + [rows[5].replace("gate-1", "gate-2")] + rows[6:]):
+        first = [s for s in rows if s.endswith(" gate-0")]
+        second = [s for s in rows if s.endswith(" gate-1")]
+        prefix = rows[:rows.index(first[0])]
+        suffix = rows[rows.index(second[-1])+1:]
+        for invalid in (prefix + first + first + suffix,
+                        prefix + second + first + suffix,
+                        prefix + suffix[:1] + first + second + suffix[1:],
+                        [s.replace("full offer fallback", "partial offer") for s in rows],
+                        [s.replace("invalid config", "unchecked config") for s in rows],
+                        rows + [second[-1].replace("gate-1", "gate-2")]):
+            self.assertNotEqual(invalid, rows)
             with self.assertRaises(ValueError):
                 audit.verify_standalone(invalid, "phase3-123")
         self.assertEqual(checked["checked_channels"], 12)
@@ -113,7 +122,7 @@ class FileEvidence(unittest.TestCase):
             with self.subTest(count=count), self.assertRaises(ValueError):
                 audit.verify_standalone([r.replace("counts 12", "counts "+count) for r in rows], "phase3-123")
         self.assertTrue(checked["remote_call_sweep"])
-        for index in (2, 9, *range(-17, 0)):
+        for index in (2, 11, *range(-17, 0)):
             with self.assertRaises(ValueError):
                 audit.verify_standalone(rows[:1]+[rows[index]]+rows[1:], "phase3-123")
         self.assertEqual(checked["login_retry_ms"], [30000, 30751])

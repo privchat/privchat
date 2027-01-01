@@ -1,17 +1,18 @@
-//! Sticker catalog RPC implementation shared by embedded and standalone Logic.
-use crate::sticker::StickerService;
+//! Public read-only RPCs served after Gate and device authentication.
+use crate::{call_store::config::CallConfig, sticker::StickerService};
 use privchat_internal::{
     client_rpc::{RPCMessageRequest, RPCMessageResponse},
-    directory_link::moderation::Remote,
+    directory_link::{
+        catalog::{PUBLIC_READS, STICKERS},
+        moderation::Remote,
+    },
     gate_routes::{
-        methods::{STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST},
-        Method, Publication, Service,
+        methods::{CALL_CAPABILITIES, STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST},
+        slot_by_id, Method, Publication, Service, HANDLER_METHODS,
     },
 };
 use privchat_protocol::ErrorCode;
 use serde_json::Value;
-
-const BOUND: [Method; 2] = [STICKER_PACKAGE_LIST, STICKER_PACKAGE_DETAIL];
 
 impl StickerService {
     pub async fn catalog_rpc(
@@ -58,14 +59,43 @@ fn unavailable_method() -> (ErrorCode, String) {
 pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
+    rtc: Option<(sqlx::PgPool, CallConfig)>,
 }
 impl CatalogEndpoint {
     pub fn new(allow: &[Method]) -> Self {
         Self {
             catalog: StickerService::new(),
-            published: Publication::local(Service::Logic, &BOUND, allow),
+            published: Publication::local(Service::Logic, STICKERS, allow),
+            rtc: None,
         }
     }
+    pub(crate) async fn enable_rtc(
+        &mut self,
+        pool: &sqlx::PgPool,
+        config: &CallConfig,
+    ) -> anyhow::Result<()> {
+        sqlx::query("SELECT component,revision,settings FROM privchat_component_config LIMIT 0")
+            .execute(pool)
+            .await?;
+        self.rtc = Some((pool.clone(), config.clone()));
+        self.published = Publication::local(Service::Logic, PUBLIC_READS, PUBLIC_READS);
+        Ok(())
+    }
+
+    async fn capabilities(&self) -> anyhow::Result<Value> {
+        let (pool, config) = self
+            .rtc
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("RTC disabled"))?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let response = crate::call_store::rtc::public_capabilities(&mut tx, config).await?;
+        tx.commit().await?;
+        Ok(serde_json::to_value(response)?)
+    }
+
     pub fn publication(&self) -> &Publication {
         &self.published
     }
@@ -90,11 +120,18 @@ impl CatalogEndpoint {
             Ok(request) => request,
             Err(message) => return RPCMessageResponse::error(400, message.into()).encode(),
         };
-        let result = match BOUND.iter().find(|m| m.id() == id) {
-            Some(&method) if self.published.check_rpc(id, &request.route).is_ok() => {
-                self.catalog.catalog_rpc(None, method, request.body).await
-            }
-            _ => Err(unavailable_method()),
+        let method = slot_by_id(id)
+            .filter(|_| self.published.check_rpc(id, &request.route).is_ok())
+            .map(|i| HANDLER_METHODS[i]);
+        let result = match method {
+            Some(CALL_CAPABILITIES) => self.capabilities().await.map_err(|_| {
+                (
+                    ErrorCode::ServiceUnavailable,
+                    "RTC capabilities unavailable".to_owned(),
+                )
+            }),
+            Some(method) => self.catalog.catalog_rpc(None, method, request.body).await,
+            None => Err(unavailable_method()),
         };
         match result {
             Ok(data) => RPCMessageResponse::success(data),
@@ -113,6 +150,10 @@ mod tests {
     async fn local_dispatch_matches_compatibility_wire_and_rejects_wrong_routes() {
         let endpoint =
             CatalogEndpoint::new(&[STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST, SYNC_SUBMIT]);
+        assert_eq!(
+            CatalogEndpoint::new(PUBLIC_READS).publication().ids(),
+            &[94, 95]
+        );
         let user = Binding {
             user: 1,
             generation: 2,

@@ -2,7 +2,7 @@ use super::*;
 use privchat_internal::{
     directory::Token,
     directory_link::catalog::{Request as CatalogRequest, BIZ, HEADER as CATALOG, LIMIT},
-    gate_routes::{methods::*, Publication, Service},
+    gate_routes::{Publication, Service},
     trace_header,
 };
 
@@ -12,10 +12,22 @@ impl ModerationService {
             self.planner.is_some() || self.channels.is_some(),
             "catalog needs authoritative device reads"
         );
-        self.catalog = Some(crate::catalog_rpc::CatalogEndpoint::new(&[
-            STICKER_PACKAGE_LIST,
-            STICKER_PACKAGE_DETAIL,
-        ]));
+        self.catalog = Some(crate::catalog_rpc::CatalogEndpoint::new(
+            privchat_internal::directory_link::catalog::STICKERS,
+        ));
+        Ok(self)
+    }
+
+    pub async fn with_catalog_rtc(mut self) -> Result<Self> {
+        let (pool, config) = self
+            .mutations
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("catalog RTC requires call configuration"))?;
+        self.catalog
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("catalog disabled"))?
+            .enable_rtc(pool, config)
+            .await?;
         Ok(self)
     }
 
@@ -31,7 +43,12 @@ impl ModerationService {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("catalog disabled"))?;
         ensure!(
-            who.node == req.origin.gate && endpoint.publication().ids().contains(&req.method),
+            who.node == req.origin.gate
+                && endpoint
+                    .publication()
+                    .ids()
+                    .binary_search(&req.method)
+                    .is_ok(),
             "wrong catalog target"
         );
         let binding = req

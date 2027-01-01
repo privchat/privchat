@@ -815,6 +815,8 @@ with ExitStack() as stack:
                 logic_env["DATABASE_URL"] = db["DATABASE_URL"] + "?application_name=directory-a"
             if catalog_test:
                 logic_env["PRIVCHAT_LOGIC_CATALOG_RPC"] = "1"
+                if single_directory:
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_RTC"] = "1"
             logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection or single_directory else "--directory-only",
                                          "--config-file", "logic.json"], logic_env)
             if args.remote_projection:
@@ -948,11 +950,22 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (2 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (3 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=2" in (tmp/(node+".log")).read_text())
-                    run(binary/"examples/raft_native_probe",str(t),pin,"--catalog")
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=3" in (tmp/(node+".log")).read_text())
+                    probe = binary/"examples/raft_native_probe"
+                    run(probe,str(t),pin,"--catalog-rtc")
+                    assert not sql("SELECT revision FROM privchat_component_config WHERE component='rtc'")
+                    try:
+                        sql("""INSERT INTO privchat_component_config(component,revision,settings)
+                            VALUES ('rtc','catalog-test','{"enabled":false,"livekitUrl":"","apiKeyEnv":"","apiSecretEnv":""}')""")
+                        run(probe,str(t),pin,"--catalog-disabled")
+                        sql("UPDATE privchat_component_config SET revision='catalog-invalid',settings='{}' WHERE component='rtc'")
+                        run(probe,str(t),pin,"--catalog-invalid")
+                    finally:
+                        sql("DELETE FROM privchat_component_config WHERE component='rtc' AND revision IN ('catalog-test','catalog-invalid')")
+                    print("PASS Gate catalog RTC public fields, reload, invalid config and mismatch",node,flush=True)
                     run(binary/"examples/raft_native_probe",str(t),pin,"--catalog-full")
                     print("PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback",node,flush=True)
             if args.pool:

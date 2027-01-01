@@ -1,7 +1,7 @@
 //! Gate uses only transport metadata. The catalog body stays opaque end to end.
 use super::*;
 use directory_agent::{CatalogLink, Settings, View};
-use gate_routes::{methods::*, Publication, Service, SessionRoutes};
+use gate_routes::{Publication, Service, SessionRoutes};
 use tokio::sync::watch;
 
 pub(super) const AUTH: u8 = 1;
@@ -57,7 +57,7 @@ pub(super) fn negotiate(
     let msg = Publication::local(Service::Msg, &[], &[]);
     let proposal = SessionRoutes::authorize(
         metadata,
-        &[STICKER_PACKAGE_LIST, STICKER_PACKAGE_DETAIL],
+        directory_link::catalog::PUBLIC_READS,
         link.publication(),
         &msg,
     )

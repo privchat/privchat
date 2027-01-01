@@ -137,8 +137,10 @@ On an isolated single-region deployment, set `PRIVCHAT_LOGIC_CATALOG_RPC=1` on
 device sessions on the primary. The directory and application pools must pass the
 database identity check. Use a registered Gate with a directory client certificate
 and set `PRIVCHAT_GATE_RPC_PROBE=1` on Gate. The startup probe reports two methods
-(94 and 95) on an enabled instance and zero by default. Unset both variables and
-restart to restore the defaults.
+(94 and 95) on a basic catalog instance and zero by default. For an instance
+with matching call configuration, [enable the optional public RTC read](docs/GATE_SERVICE_ROUTING.md#optional-public-call-capabilities)
+with `PRIVCHAT_LOGIC_CATALOG_RTC=1`. This adds `call/capabilities` (1) and
+brings the probe count to three. Call control remains on the Msg path.
 
 The probe checks discovery only. Set `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate to
 open a separate mTLS business connection. Gate can confirm a fresh login only
@@ -148,7 +150,8 @@ catalog RPCs directly through Gate to Logic. An unmarked RPC on a confirmed
 connection closes that session. Reconnect before reauthorizing. The standard
 Rust SDK's full-table offer remains on the compatible Msg path.
 
-To exercise both offers after building the split binaries, native probe and SDK
+To exercise the three-method offer, public RTC field checks, configuration reload,
+invalid configuration rejection and full-offer fallback after building the split binaries, native probe and SDK
 fixtures, run `PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh multi --directory`.
 Unset the catalog switches and restart Gate and Logic to disable the pilot.
 The separate `remote_moderation_checks_claim_role_and_lease` integration test
