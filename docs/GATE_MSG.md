@@ -373,3 +373,15 @@ python3 scripts/gate_soak_status.py "$dir"
 ```
 
 状态脚本可随时读取同一目录。退出码 0 表示两份完整的 1441 批日志均包含排空成功记录，2 表示尚在执行，1 表示失败、不完整或超过三分钟没有新样本。每分钟发送 100 条群消息。最终要求每条记录的 ID 和 PTS 与数据库一致，八个接收端本地消息集合完整，每组全部成功样本的 P99 小于 1 秒，各服务进程最后 60 个样本的 RSS 中位数相比第 61–120 个样本增长小于 256 MiB，退出前会话与在途计数归零。服务 RSS 合计超过 8 GiB 或磁盘可用空间不足 20 GiB 时，在批次检查点停止。
+
+### Sender reads with independent Logic
+
+For sync/submit, single Msg with a registered Logic channel writer uses
+the same sender-scoped channel snapshot as regional Raft. A group read
+requires active membership and an active delivery participant. Fetch
+only the sender for the shared authorization check, retain group policy
+checks, and never cache or fan out from this partial result. Direct reads
+retain the canonical pair. Only a successful authoritative lookup with
+no channel may produce the missing-channel validation error. Propagate
+snapshot failures as service unavailable before committing anything.
+Do not substitute a cached group or retry a write on a read failure.
