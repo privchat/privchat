@@ -1,4 +1,5 @@
 //! The internal link is authenticated separately from end-user login.
+pub mod gate_routes;
 #[cfg(feature = "msg-ingress")]
 pub mod authority;
 pub mod directory;
