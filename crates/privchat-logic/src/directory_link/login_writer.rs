@@ -33,6 +33,7 @@ pub(super) async fn commit(
 pub(super) enum Command<'a> {
     GroupWrite(&'a [u8]),
     Presence(crate::presence::link::Request, bool),
+    WriterReady(bool),
     ExpireClientKeys(bool),
     Sweep(bool, Option<i64>),
     RecordDelivery(privchat_internal::timeline::DeliveryCheck, Option<u64>),
@@ -119,7 +120,7 @@ pub(super) async fn commit_command(
         .await?;
     // Push tokens are delivery state, never Raft log payloads. Authorize the
     // active coordinator and prevent projector rebinding until commit.
-    let regional = matches!(&command, Command::DispatchRecovery(true, _) | Command::DispatchClaim(true, ..) | Command::DispatchMaintenance(true, ..) | Command::DispatchComplete(true, _) | Command::Presence(_, true) | Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
+    let regional = matches!(&command, Command::WriterReady(true) | Command::DispatchRecovery(true, _) | Command::DispatchClaim(true, ..) | Command::DispatchMaintenance(true, ..) | Command::DispatchComplete(true, _) | Command::Presence(_, true) | Command::CallEffect(_,true,_) | Command::CallRtc(_,true,_) | Command::CallPeer(_,true,_) | Command::CallMutation(_,true,_) | Command::CallInvite(_, true) | Command::CallRead(true, ..) | Command::ExpireClientKeys(true) | Command::Sweep(true, _) | Command::CallBinding(_, true) | Command::CallDelivery(_, true, _));
     let marker = if regional {
         let term: i64 = sqlx::query_scalar(
             "SELECT p.term FROM public.privchat_raft_projector p
@@ -143,6 +144,9 @@ pub(super) async fn commit_command(
     let reply = match command {
         Command::GroupWrite(data) => crate::channel::policy::write_in(&mut tx, data).await?,
         Command::Presence(request, _) => request.write(&mut tx).await?,
+        // No business mutation. Both marker checks and the final lease
+        // check must succeed before the reply can leave this transaction.
+        Command::WriterReady(regional) => vec![1, if regional { 95 } else { 94 }],
         Command::ExpireClientKeys(regional) => {
             let count = crate::message_retention::batch(&mut tx).await?;
             let mut reply = vec![1, if regional {72} else {71}];

@@ -2729,6 +2729,30 @@ with ExitStack() as stack:
             raise RuntimeError(f"standalone channel heads checked={checked} mismatches={mismatches}")
         print("PASS standalone committed heads and message counts", checked, flush=True)
         print("PASS standalone discovery and two File publications", flush=True)
+        # PostgreSQL stays available. Only the isolated writer is paused.
+        from gate_msg_acceptance import admin_reader, until
+        system = admin_reader(db, admin, "system/")
+        system("ready", 401, False)
+        system("ready")
+        logic.send_signal(signal.SIGSTOP)
+        try:
+            system("ready", 503)
+            system("health")
+            assert sql("SELECT 1") == "1"
+        finally:
+            logic.send_signal(signal.SIGCONT)
+
+        def writer_recovered():
+            try:
+                system("ready")
+                return True
+            except ValueError as error:
+                if str(error) != "unexpected system/ HTTP status 503":
+                    raise
+                return False
+
+        until(writer_recovered, 10)
+        print("PASS writer outage fails readiness only and recovers", flush=True)
     if args.mode == "monolith" and not args.capacity:
         from gate_msg_acceptance import verify_message_stats
         verify_message_stats(db, admin, sql)

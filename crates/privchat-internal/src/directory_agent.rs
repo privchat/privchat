@@ -1118,7 +1118,7 @@ impl View {
         let peer = matches!(&query, Query::CallPeer(..))
             && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
                 || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some());
-        let (grant, period) = if matches!(&query, Query::ExpireClientKeys(_)) {
+        let (grant, period) = if matches!(&query, Query::ExpireClientKeys(_) | Query::WriterReady(_)) {
             let (token, period) = self.confirmed_serving().context("unconfirmed Msg serving period")?;
             (token, Some(period))
         } else {

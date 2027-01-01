@@ -756,6 +756,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             Box::pin(check_dispatch_complete(&pool, &push_link, g, owner, member, 100, true)).await?;
             Box::pin(check_push_handoff(&pool, &push_link, g, owner, member)).await?;
             // The handoff changes the projector term and boot identity.
+            assert!(push_link.writer_ready(true).await.is_err());
             let stale = privchat_logic::dispatch::Completion {
                 event_id: g, user_id: owner, lease_token: 101, attempts: 1,
                 state: 1, retry_at: 100, error: None,
@@ -1941,6 +1942,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         .await
         .is_err());
         lease.set_ready(false);
+        assert!(remote.writer_ready(true).await.is_err());
         assert!(remote.device_session(member, receipt_uuid).await.is_err());
         assert!(pages.device_list(member).await.is_err());
         assert!(remote.login_history(&history).await.is_err());
@@ -3090,6 +3092,13 @@ async fn check_dispatch_complete(
     regional: bool,
 ) -> Result<()> {
     use privchat_logic::dispatch::{wire::remote, Completion};
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !link.view.serving_confirmed() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await?;
+    link.writer_ready(regional).await?;
+    assert!(link.writer_ready(!regional).await.is_err());
     let event = message + 2_000_000_000_000;
     sqlx::query("INSERT INTO privchat_commit_log
         (id,pts,server_msg_id,local_message_id,channel_id,channel_type,message_type,content,server_timestamp,sender_id,created_at)

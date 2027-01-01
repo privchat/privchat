@@ -538,6 +538,7 @@ impl ModerationService {
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
                 Query::MessageStats => "message_stats",
+                Query::WriterReady(_) => "writer_ready",
                 Query::CallPeer(..) => "call_peer",
                 Query::Position(..) => "position",
                 Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) => "delivery",
@@ -758,6 +759,12 @@ impl ModerationService {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call writer disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::CallRead(regional, actor, call)).await?
+            }
+            Query::WriterReady(regional) => {
+                let pool = if regional { &self.planner } else { &self.commits };
+                let pool = pool.as_ref().ok_or_else(|| anyhow::anyhow!("writer disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::WriterReady(regional)).await?
             }
             Query::ExpireClientKeys(regional) => {
                 let _permit = self.retention_permit.try_acquire()?;

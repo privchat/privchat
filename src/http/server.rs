@@ -96,7 +96,7 @@ impl UploadAuthenticator for crate::auth::UnifiedTokenService {
 #[derive(Clone)]
 pub struct AdminServerState {
     pub(crate) dispatch_store: crate::service::committed_timeline_delivery_service::DispatchOutboxStore,
-    pub readiness_db: sqlx::PgPool,
+    pub(crate) readiness_repository: Arc<PgMessageRepository>,
     pub started_at: std::time::Instant,
     pub component_config: Arc<crate::service::call_service::CallService>,
     pub service_key_manager: Arc<ServiceKeyManager>,
@@ -251,7 +251,7 @@ impl AdminHttpServer {
         Self {
             state: AdminServerState {
                 dispatch_store: crate::service::committed_timeline_delivery_service::DispatchOutboxStore::for_repository(message_repository.clone()),
-                readiness_db: message_repository.pool().clone(),
+                readiness_repository: message_repository.clone(),
                 started_at: std::time::Instant::now(),
                 component_config: Arc::new({
                     let mut service = crate::service::call_service::CallService::configured(

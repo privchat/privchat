@@ -2415,7 +2415,25 @@ async fn readiness_check(
     headers: HeaderMap,
 ) -> ApiResult<dto::HealthCheckResponse> {
     verify_service_key(&headers, &state).await?;
-    check_postgres_readiness(&state.readiness_db).await?;
+    let repo = &state.readiness_repository;
+    let regional = crate::regional::enabled();
+    let unavailable = || ServerError::ServiceUnavailable("Message writer not ready".to_owned());
+    let writer = async {
+        let view = match (regional, repo.commit_view.get(), repo.receipt_view.get()) {
+            (_, None, None) => return Ok(()),
+            (false, Some(view), None) | (true, None, Some(view)) => view,
+            _ => return Err(unavailable()),
+        };
+        privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        }.writer_ready(regional).await.map_err(|_| unavailable())
+    };
+    // Msg still depends on local SQL for some paths. Neither dependency
+    // can mask a failed probe of the other.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::try_join!(check_postgres_readiness(repo.pool()), writer)
+    }).await.map_err(|_| unavailable())??;
     Ok(health_response(&state).await)
 }
 

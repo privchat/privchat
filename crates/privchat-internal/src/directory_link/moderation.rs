@@ -91,6 +91,7 @@ pub enum Query<'a> {
     CallPeer(&'a [u8], bool),
     CallMutation(&'a [u8], bool),
     CallInvite(&'a [u8], bool),
+    WriterReady(bool),
     ExpireClientKeys(bool),
     CallSweep(bool),
     CallRead(bool, i64, Option<i64>),
@@ -298,6 +299,7 @@ impl<'a> Query<'a> {
                 b.put_i64(actor);
                 b.put_i64(call.unwrap_or(0));
             }
+            Self::WriterReady(regional) => b.put_u8(if regional { 95 } else { 94 }),
             Self::ExpireClientKeys(regional) => b.put_u8(if regional { 72 } else { 71 }),
             Self::CallSweep(regional) => b.put_u8(if regional { 53 } else { 54 }),
             Self::CallDelivery(regional, attempts) => {
@@ -562,6 +564,10 @@ impl<'a> Query<'a> {
             let mode = r.byte()?;
             ensure!(mode <= 1 && matches!(r.0.len(), 20 | 28), "invalid relationship read");
             return Ok((token, Self::RelationshipRead(r.0, mode == 1)));
+        }
+        if matches!(kind, 94 | 95) {
+            ensure!(r.0.is_empty(), "unexpected writer probe parameters");
+            return Ok((token, Self::WriterReady(kind == 95)));
         }
         if matches!(kind, 71 | 72) {
             ensure!(r.0.is_empty(), "unexpected retention parameters");
@@ -1252,6 +1258,11 @@ impl Remote<'_> {
     pub async fn call_read(&self, regional: bool, actor: i64, call: Option<i64>) -> Result<Bytes> {
         self.view.moderation_call(Query::CallRead(regional, actor, call), self.trace).await
     }
+    pub async fn writer_ready(&self, regional: bool) -> Result<()> {
+        let data = self.view.moderation_call(Query::WriterReady(regional), self.trace).await?;
+        check_writer_reply(&data, regional)
+    }
+
     pub async fn expire_client_keys(&self, regional: bool) -> Result<u32> {
         let data = self.view.moderation_call(Query::ExpireClientKeys(regional), self.trace).await?;
         decode_retention(&data, regional)
@@ -1546,6 +1557,28 @@ fn decode_retention(data: &[u8], regional: bool) -> Result<u32> {
     let count = u32::from_be_bytes(data[2..].try_into()?);
     ensure!(count <= 10_000, "invalid retention count");
     Ok(count)
+}
+
+fn check_writer_reply(data: &[u8], regional: bool) -> Result<()> {
+    ensure!(data == [1, if regional { 95 } else { 94 }], "invalid writer probe reply");
+    Ok(())
+}
+
+#[test]
+fn writer_probe_binds_mode_and_rejects_trailing_data() -> Result<()> {
+    let t = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    for mode in [false, true] {
+        let mut frame = Query::WriterReady(mode).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&frame)?.1, Query::WriterReady(m) if m == mode));
+        frame.push(0);
+        assert!(Query::decode(&frame).is_err());
+        let reply = [1, if mode {95} else {94}];
+        check_writer_reply(&reply, mode)?;
+        assert!(check_writer_reply(&reply, !mode).is_err());
+        assert!(check_writer_reply(&reply[..1], mode).is_err());
+        assert!(check_writer_reply(&[1,reply[1],0], mode).is_err());
+    }
+    Ok(())
 }
 
 #[test]
