@@ -420,12 +420,7 @@ impl MessageService {
             }
         }
 
-        let delivery = self.delivery_service.clone();
-        tokio::spawn(async move {
-            if let Err(error) = delivery.dispatch_event(event_id).await {
-                warn!(event_id, %error, "immediate server-message dispatch failed; worker will retry");
-            }
-        });
+        self.delivery_service.schedule_event(event_id);
 
         self.channel_service.cache_committed_head(req.channel_id, tx_result.head).await;
 

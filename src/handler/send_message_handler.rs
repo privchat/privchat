@@ -1417,12 +1417,7 @@ impl MessageHandler for SendMessageHandler {
         // same lease claim and is the crash/retry backstop, so this cannot
         // double-fanout.
         if let Some(event_id) = event_id {
-            let delivery = self.delivery_service.clone();
-            tokio::spawn(async move {
-                if let Err(error) = delivery.dispatch_event(event_id).await {
-                    warn!(event_id, %error, "wire immediate dispatch failed; worker will retry");
-                }
-            });
+            self.delivery_service.schedule_event(event_id);
         }
 
         response

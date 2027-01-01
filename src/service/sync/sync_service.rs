@@ -316,12 +316,7 @@ impl SyncService {
             tracing::warn!(channel_id, %error, "failed to refresh committed timeline cache");
         }
         if let Some(event_id) = commit.event_id {
-            let delivery = self.delivery_service.clone();
-            tokio::spawn(async move {
-                if let Err(error) = delivery.dispatch_event(event_id).await {
-                    tracing::warn!(event_id, %error, "immediate timeline dispatch failed; worker will retry");
-                }
-            });
+            self.delivery_service.schedule_event(event_id);
         }
         Ok(commit)
     }
@@ -637,12 +632,7 @@ impl SyncService {
         // delay or fail a request after the authoritative transaction commits.
         self.post_commit_cache_writer.enqueue(commit.clone());
         if let Some(event_id) = commit.event_id {
-            let delivery = self.delivery_service.clone();
-            tokio::spawn(async move {
-                if let Err(error) = delivery.dispatch_event(event_id).await {
-                    tracing::warn!(event_id, %error, "immediate sync/submit dispatch failed; worker will retry");
-                }
-            });
+            self.delivery_service.schedule_event(event_id);
         }
 
         // Delivery tracing is diagnostic state, not part of submit durability.

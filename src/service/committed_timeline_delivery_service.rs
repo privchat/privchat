@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 
 const DEFAULT_CHUNK_SIZE: i64 = 100;
 const PER_BATCH_CONCURRENCY: usize = 50;
-const MAX_IMMEDIATE_EVENTS: usize = 8;
+mod immediate;
 const WORKER_IDLE_DELAY: Duration = Duration::from_millis(100);
 const PARENT_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -392,7 +392,7 @@ pub struct CommittedTimelineDeliveryService {
     offline_queue: Arc<OfflineQueueService>,
     global_fanout: Arc<Semaphore>,
     notice_wake: Arc<tokio::sync::Notify>,
-    immediate_events: Arc<Semaphore>,
+    immediate: Arc<immediate::Admission>,
     worker_id: String,
 }
 
@@ -412,17 +412,23 @@ impl CommittedTimelineDeliveryService {
             offline_queue,
             global_fanout,
             notice_wake: Default::default(),
-            immediate_events: Arc::new(Semaphore::new(MAX_IMMEDIATE_EVENTS)),
+            immediate: Default::default(),
             worker_id: worker_id.into(),
         }
     }
 
-    pub async fn dispatch_event(&self, event_id: u64) -> Result<Vec<DispatchOutcome>> {
-        let Ok(_event_permit) = self.immediate_events.try_acquire() else {
-            // The row is durable and remains pending. Never create an unbounded
-            // queue of per-event tasks in memory; the outbox worker will claim it.
-            return Ok(Vec::new());
-        };
+    pub(crate) fn schedule_event(self: &Arc<Self>, event_id: u64) {
+        self.immediate.submit(|| {
+            let delivery = self.clone();
+            async move {
+                if let Err(error) = delivery.dispatch_event(event_id).await {
+                    warn!(event_id, %error, "immediate dispatch failed; outbox worker will retry");
+                }
+            }
+        });
+    }
+
+    async fn dispatch_event(&self, event_id: u64) -> Result<Vec<DispatchOutcome>> {
         let claims = self
             .store
             .claim_groups(&self.worker_id, DEFAULT_CHUNK_SIZE, Some(event_id as i64))
@@ -464,7 +470,7 @@ impl CommittedTimelineDeliveryService {
                 last_retention_sweep = tokio::time::Instant::now();
             }
             match self.process_once().await {
-                Ok(outcomes) if outcomes.is_empty() => tokio::time::sleep(WORKER_IDLE_DELAY).await,
+                Ok(outcomes) if outcomes.is_empty() => self.immediate.wait_after_empty().await,
                 Ok(_) => {}
                 Err(e) => {
                     error!(error = %e, "dispatch outbox worker iteration failed");
@@ -1272,6 +1278,20 @@ mod tests {
             claimed,
             (SENDER_ID..=RECIPIENT_ID + 101).collect::<Vec<_>>()
         );
+        cleanup(&store).await;
+    }
+
+    #[tokio::test]
+    async fn early_dispatch_miss_still_allows_later_projected_claim() {
+        let _fixture_guard = crate::database_fixture_lock().lock().await;
+        let Some(store) = open_store().await else { return };
+        cleanup(&store).await;
+        assert!(store.claim_groups("early", 2, Some(EVENT_ID)).await.unwrap().is_empty());
+        seed_outbox(&store).await;
+        let claimed = store.claim_groups("worker", 2, Some(EVENT_ID)).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(dispatch_jobs(claimed.into_iter().next().unwrap()).count(), 2);
+        assert!(store.claim_groups("late", 2, Some(EVENT_ID)).await.unwrap().is_empty());
         cleanup(&store).await;
     }
 
