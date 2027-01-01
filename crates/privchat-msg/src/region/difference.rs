@@ -570,6 +570,24 @@ pub(super) mod tests {
         let cache = &client.hot_pages[0];
         cache.set_pressure(true);
         let held = cache.reserve()?;
+        // Group pressure must not strand the only global slot. Cancelling
+        // the waiter cannot steal the next exclusive admission either.
+        {
+            let cancelled = window.read_pending_heads(&[7], &positions, &[1]);
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            let other_group = client.readers.clone().try_acquire_owned()?;
+            drop(other_group);
+        }
+        {
+            let waiting = window.read_pending_heads(&[7], &positions, &[1]);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(client.readers.available_permits(), 1);
+            drop(held);
+            assert_eq!(waiting.await?[&7], 100);
+        }
+        let held = cache.reserve()?;
         assert!(window
             .read_pending_heads(&[7], &[position], &[1])
             .await
@@ -636,10 +654,42 @@ pub(super) mod tests {
                 let _writer = handle.write().unwrap();
                 assert!(futures::poll!(&mut contended).is_pending());
                 assert_eq!(client.readers.available_permits(), 0);
+                if ids.len() == 1 {
+                    assert_eq!(cache.usage().0, 1);
+                }
             }
             assert_eq!(timeout(Duration::from_secs(1), contended).await??[&7], 100);
             assert_eq!(client.readers.available_permits(), 1);
         }
+        // A queued worker cannot use its ordinary reservation after the
+        // group has switched to exclusive reads.
+        {
+            let probe = window.read_pending_heads(&[7], &positions, &[1]);
+            tokio::pin!(probe);
+            {
+                let _writer = handle.write().unwrap();
+                assert!(futures::poll!(&mut probe).is_pending());
+                cache.set_pressure(true);
+            }
+            let error = probe.await.unwrap_err();
+            assert!(error.to_string().contains("group pressure changed"), "{error}");
+            cache.set_pressure(false);
+            assert_eq!(cache.usage().0, 0);
+            assert_eq!(client.readers.available_permits(), 1);
+        }
+        // Dropping the async caller cannot free a running worker's slots.
+        {
+            let writer = handle.write().unwrap();
+            let mut cancelled = Box::pin(window.read_pending_heads(&[7], &positions, &[1]));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+            drop(cancelled);
+            assert_eq!(cache.usage().0, 1);
+            assert_eq!(client.readers.available_permits(), 0);
+            drop(writer);
+        }
+        let returned = timeout(Duration::from_secs(1), client.readers.acquire()).await??;
+        drop(returned);
+        assert_eq!(cache.usage().0, 0);
         {
             let tx = handle.read().unwrap();
             assert_eq!(pending_head(&tx, 7, 0, 1, 2)?, Some(100));
@@ -688,7 +738,14 @@ pub(super) mod tests {
         };
         reply.send(ReadPosition::new(2, 2, 2)).unwrap();
         assert!(futures::poll!(&mut read).is_pending());
+        cache.set_pressure(true);
+        let _held = cache.reserve()?;
+        let caught_up = window.read_pending_heads(&[7], &positions, &[1]);
+        tokio::pin!(caught_up);
+        assert!(futures::poll!(&mut caught_up).is_pending());
+        assert_eq!(client.readers.available_permits(), 1);
         progress.send_replace(2);
+        assert!(caught_up.await?.is_empty());
         assert!(timeout(Duration::from_secs(1), read).await??.is_empty());
         Ok(())
     }

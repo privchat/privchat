@@ -65,15 +65,20 @@ pub struct PageReader {
 }
 
 impl PageReader {
+    pub fn check_pressure(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.permit.num_permits() >= self.cache.reader_charge() as usize,
+            "group pressure changed before journal read"
+        );
+        Ok(())
+    }
+
     pub fn load(
         self,
         key: PageKey,
         read: impl FnOnce() -> Result<Option<Page>>,
     ) -> Result<Option<Page>> {
-        anyhow::ensure!(
-            self.permit.num_permits() >= self.cache.reader_charge() as usize,
-            "group pressure changed before page read"
-        );
+        self.check_pressure()?;
         self.cache
             .load_admitted(key, std::time::Duration::from_millis(10), read)
     }

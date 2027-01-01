@@ -121,6 +121,9 @@ impl Window<'_> {
         positions: &[ReadPosition],
         from: &[u64],
     ) -> Result<HashMap<u64, u64>> {
+        if let [id] = ids {
+            return self.single_head(*id, positions, from).await;
+        }
         let projected = || batch_targets(self.routes, ids, positions);
         let Some(permit) = self.journal_or_projection(projected).await? else {
             return Ok(HashMap::new());
@@ -145,16 +148,6 @@ impl Window<'_> {
             };
             let end = positions.get(group).context("invalid batch group")?.index;
             if from[group] < end {
-                if ids.len() == 1 {
-                    // Keep the route, global permit and group permit pinned
-                    // through the same prefix and epoch checks as the worker.
-                    let _group_slot = self.hot_pages[group].reserve()?;
-                    if let HeadProbe::Ready(head) =
-                        try_head(&self.paths[group], id, epoch, from[group], end)?
-                    {
-                        return Ok(head.into_iter().map(|pts| (id, pts)).collect());
-                    }
-                }
                 let entry = groups.entry(group).or_insert_with(|| {
                     (
                         self.paths[group].clone(),
@@ -170,8 +163,7 @@ impl Window<'_> {
         if groups.is_empty() {
             return Ok(HashMap::new());
         }
-        // A contended single-channel probe already missed above. Do not
-        // retry it, or mix partial inline answers with a worker snapshot.
+        // Never mix partial inline answers with a worker snapshot.
         if (2..=INLINE_HEAD_LIMIT).contains(&ids.len()) && groups.len() == 1 {
             let (_, (path, pages, start, end, channels)) = groups.first_key_value().unwrap();
             let _group_slot = pages.reserve()?;
@@ -209,7 +201,57 @@ impl Window<'_> {
         timeout(Duration::from_millis(250), job).await??
     }
 
-    async fn tail_admission(
+    // The quorum vector and every policy floor were checked by batch_heads.
+    // Pin the route through admission and the index read. A busy group must
+    // not consume global capacity while other groups can still make progress.
+    async fn single_head(
+        &self,
+        id: u64,
+        positions: &[ReadPosition],
+        from: &[u64],
+    ) -> Result<HashMap<u64, u64>> {
+        let route = if positions.len() == 1 {
+            None
+        } else {
+            Some(self.routes.get(channel_partition(id)).context("missing partition")?.try_read()?)
+        };
+        let (group, epoch) = match &route {
+            Some(owner) => (**owner).context("missing batch route")?,
+            None => (0, 0),
+        };
+        let end = positions.get(group).context("invalid batch group")?.index;
+        let start = from[group];
+        if start >= end {
+            return Ok(HashMap::new());
+        }
+        let targets = || head_targets(positions, |g| g == group);
+        let Some((permit, reader)) = self.group_admission(group, targets).await? else {
+            return Ok(HashMap::new());
+        };
+        reader.check_pressure()?;
+        let head = match try_head(&self.paths[group], id, epoch, start, end)? {
+            HeadProbe::Ready(head) => head,
+            HeadProbe::Busy => {
+                let path = self.paths[group].clone();
+                let deadline = std::time::Instant::now() + Duration::from_millis(250);
+                let job = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let _permit = permit;
+                    let group_slot = reader;
+                    let handle = storage::view(&path)?;
+                    let tx = handle.read().unwrap();
+                    ensure!(std::time::Instant::now() < deadline, "head journal deadline");
+                    group_slot.check_pressure()?;
+                    check_read_prefix(&tx, start, end)?;
+                    pending_head(&tx, id, epoch, start, end)
+                });
+                let result = timeout(Duration::from_millis(250), job).await??;
+                result?
+            }
+        };
+        Ok(head.into_iter().map(|pts| (id, pts)).collect())
+    }
+
+    async fn group_admission(
         &self,
         group: usize,
         targets: impl FnOnce() -> Vec<u64>,
@@ -230,7 +272,7 @@ impl Window<'_> {
         tokio::select! {
             biased;
             ready = projected => ready.map(|()| None),
-            pair = timeout(Duration::from_millis(40), admitted) => pair.context("tail reader busy")?,
+            pair = timeout(Duration::from_millis(40), admitted) => pair.context("group reader busy")?,
         }
     }
 
@@ -261,7 +303,7 @@ impl Window<'_> {
         }
         if others_ready && from >= positions[group].required {
             let projected = || head_targets(&positions, |g| g == group);
-            let slot = self.tail_admission(group, projected).await;
+            let slot = self.group_admission(group, projected).await;
             if let Ok(None) = slot {
                 return Ok(None);
             }
@@ -452,10 +494,10 @@ mod tests {
         };
         let cache = &window.hot_pages[0];
         let mut held = (0..4).map(|_| cache.reserve()).collect::<Result<Vec<_>>>()?;
-        let mut read = Box::pin(window.tail_admission(0, || vec![6, 3]));
+        let mut read = Box::pin(window.group_admission(0, || vec![6, 3]));
         assert!(futures::poll!(&mut read).is_pending());
         assert_eq!(window.readers.available_permits(), 1);
-        let other = window.tail_admission(1, || panic!("fast admission")).await?;
+        let other = window.group_admission(1, || panic!("fast admission")).await?;
         assert!(other.is_some());
         drop(other);
         held.pop();
@@ -464,12 +506,12 @@ mod tests {
         drop(admitted);
         drop(held);
         let global = window.readers.clone().acquire_owned().await?;
-        let mut cancelled = Box::pin(window.tail_admission(0, || vec![6, 3]));
+        let mut cancelled = Box::pin(window.group_admission(0, || vec![6, 3]));
         assert!(futures::poll!(&mut cancelled).is_pending());
         assert_eq!(cache.usage().0, 1);
         drop(cancelled);
         assert_eq!(cache.usage().0, 0);
-        let mut projected = Box::pin(window.tail_admission(0, || vec![6, 3]));
+        let mut projected = Box::pin(window.group_admission(0, || vec![6, 3]));
         assert!(futures::poll!(&mut projected).is_pending());
         a.send_replace(6);
         assert!(projected.await?.is_none());
