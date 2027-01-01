@@ -433,14 +433,18 @@ impl<B: port::Sessions> Ingress<B> {
                     retirements: Retirements::default(),
                 },
             );
-            r.respond(serde_json::to_vec(&Lease {
-                contract: Some(contract),
-                slot: reg.slot,
-                generation,
-                endpoints: snapshot.endpoints,
-                revision: snapshot.revision,
-                topology_term: self.topology_term,
-            })?)
+            r.respond_with_options(
+                serde_json::to_vec(&Lease {
+                    contract: Some(contract),
+                    slot: reg.slot,
+                    generation,
+                    endpoints: snapshot.endpoints,
+                    revision: snapshot.revision,
+                    topology_term: self.topology_term,
+                })?,
+                msgtrans::SendOptions::new()
+                    .metadata(Bytes::from_static(trace_header::REPLY_TRACE_V1)),
+            )
             .await?;
             return Ok(());
         }
@@ -550,7 +554,8 @@ impl<B: port::Sessions> Ingress<B> {
         }
         let Some(id) = existing else {
             if let Some(r) = reply {
-                r.respond(Bytes::new()).await?;
+                r.respond_with_options(Bytes::new(), trace_header::reply_options(trace))
+                    .await?;
             }
             return Ok(());
         };
@@ -564,7 +569,8 @@ impl<B: port::Sessions> Ingress<B> {
         if opened_on != link || !current || !matches_session(&expected, &o, binding.as_ref()) {
             // A stale user session must not bring down every other user on this link.
             if let Some(r) = reply {
-                r.respond(Bytes::new()).await?;
+                r.respond_with_options(Bytes::new(), trace_header::reply_options(trace))
+                    .await?;
             }
             self.disconnect(link, o.session).await;
             return Ok(());
@@ -581,7 +587,9 @@ impl<B: port::Sessions> Ingress<B> {
                 // branch can authorize the ingress to retry a stale route.
                 let responder = reply.context("missing route responder")?;
                 if let Some(route) = current {
-                    responder.respond(route.refresh()).await?;
+                    responder
+                        .respond_with_options(route.refresh(), trace_header::reply_options(trace))
+                        .await?;
                     return Ok(());
                 }
                 // Do not retain the application frame or block the multiplexed
@@ -589,7 +597,10 @@ impl<B: port::Sessions> Ingress<B> {
                 let Some(wait) = route_wait::RouteWait::acquire() else {
                     let _ = tokio::time::timeout(
                         Duration::from_millis(100),
-                        responder.respond(Bytes::from_static(FROZEN)),
+                        responder.respond_with_options(
+                            Bytes::from_static(FROZEN),
+                            trace_header::reply_options(trace),
+                        ),
                     )
                     .await;
                     return Ok(());
@@ -612,9 +623,11 @@ impl<B: port::Sessions> Ingress<B> {
                     let answer = route
                         .map(Route::refresh)
                         .unwrap_or_else(|| Bytes::from_static(FROZEN));
-                    if let Ok(Ok(RespondOutcome::Written)) =
-                        tokio::time::timeout(Duration::from_millis(100), responder.respond(answer))
-                            .await
+                    if let Ok(Ok(RespondOutcome::Written)) = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        responder.respond_with_options(answer, trace_header::reply_options(trace)),
+                    )
+                    .await
                     {
                         wait.written(route.is_some());
                     }

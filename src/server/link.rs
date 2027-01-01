@@ -491,6 +491,7 @@ impl port::Sessions for PrivchatSessionHandler {
             reply,
             preflight,
             trace_id,
+            trace,
         )
         .await;
     }

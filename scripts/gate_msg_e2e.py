@@ -940,6 +940,8 @@ with ExitStack() as stack:
                         **({"PRIVCHAT_GATE_RPC_PROBE":"1"} if single_directory else {}),
                         **({"PRIVCHAT_GATE_TIMING":"1"} if args.verify_gate_traces else {})})
             wait(gate,node+".log",lambda: "registered at" in (tmp/(node+".log")).read_text() and up(t))
+            if single_directory or routed_crash:
+                assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
                     rb"(?m)^Logic RPC probe methods=0 digest=[a-f0-9]{64}$", (tmp/(node+".log")).read_bytes()))

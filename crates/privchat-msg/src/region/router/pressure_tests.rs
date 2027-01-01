@@ -35,17 +35,22 @@ impl SessionHandler for Writer {
     async fn on_request(&self, _: SessionId, p: Packet, r: Responder) {
         match p.metadata() {
             ROUTE_CHALLENGE => r.respond_detached(vec![2; 32]),
-            REGISTER => r.respond_detached(
-                serde_json::to_vec(&Lease {
-                    contract: Some(privchat_internal::LinkContract::v1(true)),
-                    generation: 7,
-                    slot: 0,
-                    endpoints: vec![],
-                    topology_term: 4,
-                    revision: 0,
-                })
-                .unwrap(),
-            ),
+            REGISTER => {
+                r.respond_with_options(
+                    serde_json::to_vec(&Lease {
+                        contract: Some(privchat_internal::LinkContract::v1(true)),
+                        generation: 7,
+                        slot: 0,
+                        endpoints: vec![],
+                        topology_term: 4,
+                        revision: 0,
+                    })
+                    .unwrap(),
+                    SendOptions::new().metadata(Bytes::from_static(trace_header::REPLY_TRACE_V1)),
+                )
+                .await
+                .unwrap();
+            }
             OPEN => {
                 let (origin, _, _) = Origin::decode_link(p.payload(), true).unwrap();
                 assert_eq!(origin.source, 3);
@@ -69,7 +74,7 @@ impl SessionHandler for Writer {
                         tokio::time::sleep(Duration::from_millis(35)).await;
                     }
                 }
-                if (route.channel == 43 && route.epoch == 0) || route.channel == 44 {
+                if (route.channel == 43 && route.epoch == 0) || matches!(route.channel, 44 | 46) {
                     self.corrections.fetch_add(1, Ordering::Relaxed);
                     let next = Route {
                         epoch: route.epoch + 1,
@@ -77,7 +82,17 @@ impl SessionHandler for Writer {
                         leader: 1,
                         ..route
                     };
-                    r.respond_detached([b"\0\0".as_slice(), &next.header(&[])].concat());
+                    let echo = if route.channel == 46 {
+                        Some([8; 16])
+                    } else {
+                        trace
+                    };
+                    r.respond_with_options(
+                        [b"\0\0".as_slice(), &next.header(&[])].concat(),
+                        trace_header::reply_options(echo),
+                    )
+                    .await
+                    .unwrap();
                     return;
                 }
                 self.dispatched.fetch_add(1, Ordering::Relaxed);
@@ -87,7 +102,12 @@ impl SessionHandler for Writer {
                     self.started.notify_one();
                     return;
                 }
-                r.respond_detached(b"other partition".to_vec());
+                r.respond_with_options(
+                    b"other partition".to_vec(),
+                    trace_header::reply_options(trace),
+                )
+                .await
+                .unwrap();
             }
         }
     }
@@ -220,12 +240,16 @@ async fn exercise(request_limit: usize) -> Result<()> {
     let mut events = gate.events().await?;
     let hello = serde_json::to_vec(&serde_json::json!({"gate":"gate", "secret":secret}))?;
     let lease = gate
-        .request_with_options(
+        .request_packet_with_options(
             hello.into(),
             RequestOptions::new().metadata(Bytes::from_static(REGISTER)),
         )
         .await?;
-    assert_eq!(serde_json::from_slice::<Lease>(&lease)?.generation, 7);
+    assert!(trace_header::reply_capability(lease.metadata())?);
+    assert_eq!(
+        serde_json::from_slice::<Lease>(lease.payload())?.generation,
+        7
+    );
     // Retiring one virtual session drops its in-flight reverse request.
     // Deliver its response after the waiter has been removed, before any
     // new traffic. This must not be parsed as a new one-way PCFH frame.
@@ -368,10 +392,9 @@ async fn exercise(request_limit: usize) -> Result<()> {
         let (data, opts) = request(43, &origin);
         let opts =
             opts.metadata(origin.encode_request(Some([7; 16]), Some(Duration::from_secs(2)))?);
-        assert_eq!(
-            gate.request_with_options(data, opts).await?.as_ref(),
-            b"other partition"
-        );
+        let reply = gate.request_packet_with_options(data, opts).await?;
+        trace_header::verify_reply(true, Some([7; 16]), reply.metadata())?;
+        assert_eq!(reply.payload().as_ref(), b"other partition");
     }
     {
         let budgets = writer.budgets.lock().unwrap();
@@ -387,6 +410,13 @@ async fn exercise(request_limit: usize) -> Result<()> {
     let (data, opts) = request(44, &origin);
     assert_busy(gate.request_with_options(data, opts).await?, &origin)?;
     assert_eq!(writer.corrections.load(Ordering::Relaxed), 3);
+    // A correction from a different request must never trigger a second dispatch.
+    let (data, opts) = request(46, &origin);
+    let opts = opts.metadata(origin.encode_request(Some([7; 16]), Some(Duration::from_secs(2)))?);
+    let bad = gate.request_packet_with_options(data, opts).await?;
+    assert!(bad.payload().is_empty() && bad.metadata().is_empty());
+    assert_eq!(writer.corrections.load(Ordering::Relaxed), 4);
+    assert_eq!(heartbeat().await?.as_ref(), b"ok");
     assert_eq!(writer.dispatched.load(Ordering::Relaxed), 5);
     gate.shutdown().await?;
     server_task.abort();

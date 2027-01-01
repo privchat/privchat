@@ -1,6 +1,6 @@
 //! Race only authenticated transport setup. Never race REGISTER requests:
 //! a late registration could fence the link that already won.
-use super::{control, Config};
+use super::{control_packet, Config};
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
 use msgtrans::{ClientEvents, TcpClientConfig, TransportClient, TransportClientBuilder};
@@ -73,12 +73,17 @@ async fn register(
     registration: Bytes,
     floor: u64,
     revision: u64,
-) -> Result<(ClientEvents, Lease)> {
+) -> Result<(ClientEvents, Lease, bool)> {
     let events = client.events().await?;
-    let answer = control(client, REGISTER, registration).await?;
-    let lease: Lease = serde_json::from_slice(&answer).context("Msg rejected registration")?;
+    let answer = control_packet(client, REGISTER, registration).await?;
+    let lease: Lease =
+        serde_json::from_slice(answer.payload()).context("Msg rejected registration")?;
     validate(&lease, floor, revision)?;
-    Ok((events, lease))
+    Ok((
+        events,
+        lease,
+        privchat_internal::trace_header::reply_capability(answer.metadata())?,
+    ))
 }
 
 pub(super) async fn open(
@@ -97,6 +102,7 @@ pub(super) async fn open(
     ClientEvents,
     Lease,
     std::time::Instant,
+    bool,
 )> {
     let registration: Bytes = serde_json::to_vec(&Registration {
         versions: vec![privchat_internal::LINK_VERSION],
@@ -127,11 +133,11 @@ pub(super) async fn open(
                 if !authorized(&seed) {continue;}
                 let sent = std::time::Instant::now();
                 match register(pending.0.as_ref().unwrap(), registration.clone(), min_topology_term, min_revision).await {
-                    Ok((_, ref lease)) if lease.slot != slot => eprintln!("Msg refused pool slot {slot}"),
-                    Ok((_, ref lease)) if min_revision != 0 && lease.revision == min_revision && lease.endpoints != known => {
+                    Ok((_, ref lease, _)) if lease.slot != slot => eprintln!("Msg refused pool slot {slot}"),
+                    Ok((_, ref lease, _)) if min_revision != 0 && lease.revision == min_revision && lease.endpoints != known => {
                         eprintln!("Msg topology conflict at {seed} for revision {min_revision}");
                     }
-                    Ok((events,lease)) => return Ok((seed,pending.0.take().unwrap(),events,lease,sent)),
+                    Ok((events,lease,verify_trace)) => return Ok((seed,pending.0.take().unwrap(),events,lease,sent,verify_trace)),
                     Err(e) => eprintln!("Msg registration failed at {seed}: {e}"),
                 }
             }

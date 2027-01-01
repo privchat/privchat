@@ -61,6 +61,7 @@ impl Pool {
 }
 
 struct Link {
+    verify_trace: bool,
     target: Option<(directory_agent::View, directory_agent::Target)>,
     deadline: lease::Deadline,
     retired: tokio::sync::Notify,
@@ -140,7 +141,7 @@ impl RemoteMsgBackend {
                 (origin.binding.is_some() && timing::enabled()).then(std::time::Instant::now);
             let data = link
                 .client
-                .request_with_options(
+                .request_packet_with_options(
                     p.payload().clone(),
                     RequestOptions::new()
                         .biz_type(p.biz_type())
@@ -156,7 +157,12 @@ impl RemoteMsgBackend {
                 ));
             }
             ensure!(self.pool.read().await.current(&link), "retired response");
-            let (binding, body) = split_response(data)?;
+            trace_header::verify_reply(
+                link.verify_trace,
+                Some(trace.into_bytes()),
+                data.metadata(),
+            )?;
+            let (binding, body) = split_response(data.into_payload())?;
             {
                 let mut target = self.sessions.get_mut(&sid).context("retired session")?;
                 ensure!(
@@ -266,7 +272,7 @@ impl RemoteMsgBackend {
             let pool = self.pool.read().await;
             (pool.term, pool.revision, pool.endpoints.clone())
         };
-        let (seed, client, mut events, lease, sent) = dial::open(
+        let (seed, client, mut events, lease, sent, verify_trace) = dial::open(
             candidates,
             cfg,
             secret,
@@ -293,6 +299,7 @@ impl RemoteMsgBackend {
             _ => None,
         };
         let link = Arc::new(Link {
+            verify_trace,
             target,
             deadline: lease::Deadline::new(sent),
             client,
@@ -341,6 +348,7 @@ impl RemoteMsgBackend {
                 view.set_ready(true);
             }
             eprintln!("Msg topology term={}", pool.term);
+            eprintln!("Gate response_trace={verify_trace}");
             eprintln!("Gate {} registered at {seed}", self.id);
             eprintln!("Gate pool active={} slot={slot}", pool.links.len());
         }
@@ -463,14 +471,22 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 // msgtrans starts its response timer after write confirmation. Also bound
 // the write itself so a wedged socket cannot pin the renewal loop.
 async fn control(client: &TransportClient, ext: &'static [u8], data: Bytes) -> Result<Bytes> {
+    Ok(control_packet(client, ext, data).await?.into_payload())
+}
+async fn control_packet(
+    client: &TransportClient,
+    ext: &'static [u8],
+    data: Bytes,
+) -> Result<Packet> {
     let opts = RequestOptions::new()
         .metadata(Bytes::from_static(ext))
         .timeout(CONTROL_TIMEOUT);
-    Ok(
-        timeout(CONTROL_TIMEOUT, client.request_with_options(data, opts))
-            .await
-            .context("Gate control deadline")??,
+    Ok(timeout(
+        CONTROL_TIMEOUT,
+        client.request_packet_with_options(data, opts),
     )
+    .await
+    .context("Gate control deadline")??)
 }
 #[async_trait::async_trait]
 impl SessionHandler for RemoteMsgBackend {
@@ -752,6 +768,7 @@ async fn retired_link_cannot_ack_on_reused_slot_or_generation() -> Result<()> {
             .build()
             .await?;
         Ok(Arc::new(Link {
+            verify_trace: false,
             target: None,
             deadline: lease::Deadline::new(sent),
             slot: 0,

@@ -56,3 +56,51 @@ fn trace_tlv_has_one_canonical_encoding() {
     invalid[7..].fill(0);
     assert!(decode(b"ctrl", &invalid).is_err());
 }
+
+pub const REPLY_TRACE_V1: &[u8] = b"PC/gate/reply/1";
+
+pub fn reply_capability(metadata: &[u8]) -> Result<bool> {
+    ensure!(
+        metadata.is_empty() || metadata == REPLY_TRACE_V1,
+        "unknown Gate response capability"
+    );
+    Ok(!metadata.is_empty())
+}
+
+#[cfg(feature = "link")]
+pub fn reply_options(trace: Option<[u8; 16]>) -> msgtrans::SendOptions {
+    let opts = msgtrans::SendOptions::new();
+    match trace.and_then(|id| encode(REPLY_TRACE_V1, Uuid::from_bytes(id)).ok()) {
+        Some(header) => opts.metadata(header),
+        None => opts,
+    }
+}
+
+pub fn verify_reply(required: bool, trace: Option<[u8; 16]>, metadata: &[u8]) -> Result<()> {
+    if metadata.is_empty() && (!required || trace.is_none()) {
+        return Ok(());
+    }
+    ensure!(
+        Some(decode(REPLY_TRACE_V1, metadata)?.into_bytes()) == trace,
+        "Gate response trace mismatch"
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_reply_is_bound_to_negotiated_link_and_request() {
+    let trace = Some([1; 16]);
+    let header = encode(REPLY_TRACE_V1, Uuid::from_bytes(trace.unwrap())).unwrap();
+    assert!(reply_capability(REPLY_TRACE_V1).unwrap());
+    assert!(!reply_capability(&[]).unwrap());
+    assert!(reply_capability(&header).is_err());
+    assert!(verify_reply(false, trace, &[]).is_ok());
+    assert!(verify_reply(true, None, &[]).is_ok());
+    assert!(verify_reply(true, trace, &[]).is_err());
+    for required in [true, false] {
+        verify_reply(required, trace, &header).unwrap();
+        assert!(verify_reply(required, Some([2; 16]), &header).is_err());
+        assert!(verify_reply(required, None, &header).is_err());
+        assert!(verify_reply(required, trace, &[header.as_ref(), &header].concat()).is_err());
+    }
+}

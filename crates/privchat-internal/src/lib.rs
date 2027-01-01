@@ -235,16 +235,27 @@ impl HopBudget {
 /// Validated Gate input only. A route correction starts from the same
 /// original header, so it never increments the hop counter twice.
 pub struct ForwardHeader<'a> {
+    trace: Option<[u8; 16]>,
     bytes: &'a [u8],
     budget: Option<HopBudget>,
 }
 
 impl<'a> ForwardHeader<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<(Origin, Self)> {
-        let (origin, _, budget) = Origin::decode_request(bytes)?;
-        Ok((origin, Self { bytes, budget }))
+        let (origin, trace, budget) = Origin::decode_request(bytes)?;
+        Ok((
+            origin,
+            Self {
+                bytes,
+                budget,
+                trace,
+            },
+        ))
     }
 
+    pub fn trace(&self) -> Option<[u8; 16]> {
+        self.trace
+    }
     pub fn remaining(&self) -> Option<Duration> {
         self.budget.map(|b| b.remaining)
     }

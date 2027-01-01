@@ -9,7 +9,7 @@ use crate::{
 };
 use privchat_internal::ingress::{ingress_channel, Route, FROZEN};
 use privchat_internal::ingress_peer::PeerKey;
-use privchat_internal::{ForwardHeader, ROUTE_CHALLENGE};
+use privchat_internal::{trace_header, ForwardHeader, ROUTE_CHALLENGE};
 
 use anyhow::{ensure, Context, Result};
 use bytes::Bytes;
@@ -208,7 +208,11 @@ impl Router {
         }
         if let (Some((gate, generation)), Some(reply)) = (lease.get(), reply) {
             if let Ok(answer) = refusal(&packet, gate, *generation) {
-                let _ = timeout(Duration::from_millis(100), reply.respond(answer)).await;
+                let _ = timeout(
+                    Duration::from_millis(100),
+                    reply.respond_with_options(answer, refusal_options(&packet)),
+                )
+                .await;
                 return;
             }
         }
@@ -260,7 +264,7 @@ impl SessionHandler for Router {
                     Ok(())
                 },
                 result = async {
-                    let (gate, generation, mut events) = timeout(CONTROL, async {
+                    let (gate, generation, mut events, verify_trace) = timeout(CONTROL, async {
                         let first: Work = rx.recv().await.context("closed before registration")?;
                         ensure!(first.packet.metadata() == REGISTER, "registration required");
                         let reply = first.reply.context("missing registration responder")?;
@@ -273,15 +277,17 @@ impl SessionHandler for Router {
                         let nonce = upstream.request_with_options(Bytes::new(),
                             RequestOptions::new().metadata(Bytes::from_static(ROUTE_CHALLENGE)).timeout(CONTROL)).await?;
                         let data = forward_registration(&reg, &key, nonce.as_ref().try_into()?)?;
-                        let answer = upstream.request_with_options(data,
+                        let answer = upstream.request_packet_with_options(data,
                             RequestOptions::new().metadata(Bytes::from_static(REGISTER)).timeout(CONTROL)).await?;
-                        let lease: Lease = serde_json::from_slice(&answer)?;
+                        let lease: Lease = serde_json::from_slice(answer.payload())?;
                         lease.validate_contract(true)?;
                         ensure!(lease.generation != 0 && lease.slot == reg.slot && lease.topology_term == term,
                             "coordinator lease mismatch");
                         let _ = identity.set((reg.gate.clone(), lease.generation));
-                        reply.respond(answer).await?;
-                        Ok::<_,anyhow::Error>((reg.gate, lease.generation, events))
+                        let verify_trace=trace_header::reply_capability(answer.metadata())?;
+                        let opts=SendOptions::new().metadata(Bytes::copy_from_slice(answer.metadata()));
+                        reply.respond_with_options(answer.into_payload(),opts).await?;
+                        Ok::<_,anyhow::Error>((reg.gate, lease.generation, events, verify_trace))
                     }).await??;
                     let upstream = client.as_ref().unwrap();
                     let mut requests = FuturesUnordered::new();
@@ -296,7 +302,7 @@ impl SessionHandler for Router {
                             biased;
                             Some(done) = renewal.next() => { done?; }
                             Some(work) = renewals.recv(), if renewal.is_empty() => {
-                                renewal.push(forward(upstream, &gate, generation, &partitions, &directory, work));
+                                renewal.push(forward(upstream, &gate, generation, verify_trace, &partitions, &directory, work));
                             }
                             Some(done) = refusals.next() => { done?; }
                             Some(done) = requests.next() => { done?; }
@@ -336,7 +342,7 @@ impl SessionHandler for Router {
                                     refusals.push(reject(work, &gate, generation));
                                     continue;
                                 }
-                                requests.push(forward(upstream, &gate, generation, &partitions, &directory, work));
+                                requests.push(forward(upstream, &gate, generation, verify_trace, &partitions, &directory, work));
                             }
                         }
                     }
@@ -393,6 +399,14 @@ async fn deliver(
 
 // Only for requests known never to have reached the coordinator. Preserve
 // the original Gate binding without treating it as permission to execute.
+fn refusal_options(p: &Packet) -> SendOptions {
+    trace_header::reply_options(
+        Origin::decode_traced(p.metadata())
+            .ok()
+            .and_then(|(_, trace)| trace),
+    )
+}
+
 fn refusal(p: &Packet, gate: &str, generation: u64) -> Result<Bytes> {
     use privchat_protocol::{encode_message, protocol::MessageType, ErrorCode, RpcResponse};
     if p.metadata() == OPEN {
@@ -421,7 +435,10 @@ async fn reject(work: Work, gate: &str, generation: u64) -> Result<()> {
     let reply = work.reply.context("one-way ingress backlog")?;
     let _ = timeout(
         Duration::from_millis(100),
-        reply.respond(refusal(&work.packet, gate, generation)?),
+        reply.respond_with_options(
+            refusal(&work.packet, gate, generation)?,
+            refusal_options(&work.packet),
+        ),
     )
     .await;
     Ok(())
@@ -431,6 +448,7 @@ async fn forward(
     client: &TransportClient,
     gate: &str,
     generation: u64,
+    verify_trace: bool,
     partitions: &[Semaphore],
     directory: &Directory,
     work: Work,
@@ -447,6 +465,7 @@ async fn forward(
         );
         forward = Some(incoming);
     }
+    let trace = forward.as_ref().and_then(ForwardHeader::trace);
     let budget = forward.as_ref().and_then(ForwardHeader::remaining);
     let limit = if control { CONTROL } else { REQUEST };
     let deadline = work.arrival + budget.map_or(limit, |b| b.min(limit));
@@ -495,14 +514,14 @@ async fn forward(
             if Instant::now() >= deadline && !control {
                 let _ = timeout(
                     Duration::from_millis(100),
-                    reply.respond(refusal(p, gate, generation)?),
+                    reply.respond_with_options(refusal(p, gate, generation)?, refusal_options(p)),
                 )
                 .await;
                 return Ok(());
             }
             let result = timeout_at(
                 deadline,
-                client.request_with_options(
+                client.request_packet_with_options(
                     body.clone(),
                     RequestOptions::new()
                         .biz_type(p.biz_type())
@@ -510,14 +529,21 @@ async fn forward(
                         .timeout(deadline.saturating_duration_since(Instant::now())),
                 ),
             )
-            .await;
+            .await
+            .map(|r| -> Result<Bytes> {
+                let packet = r?;
+                if !control {
+                    trace_header::verify_reply(verify_trace, trace, packet.metadata())?;
+                }
+                Ok(packet.into_payload())
+            });
             let (Some(previous), Ok(Ok(answer))) = (hint, &result) else {
                 break result;
             };
             if answer.as_ref() == FROZEN {
                 let _ = timeout(
                     Duration::from_millis(100),
-                    reply.respond(refusal(p, gate, generation)?),
+                    reply.respond_with_options(refusal(p, gate, generation)?, refusal_options(p)),
                 )
                 .await;
                 return Ok(());
@@ -528,7 +554,7 @@ async fn forward(
             if retried || directory.refresh(previous, next).is_err() {
                 let _ = timeout(
                     Duration::from_millis(100),
-                    reply.respond(refusal(p, gate, generation)?),
+                    reply.respond_with_options(refusal(p, gate, generation)?, refusal_options(p)),
                 )
                 .await;
                 return Ok(());
@@ -542,8 +568,16 @@ async fn forward(
             // A dispatched write can still commit. Never turn an uncertain
             // outcome into a definitive refusal or replay it from this hop.
             // Empty framing makes the Gate retire only the affected session.
-            let answer = result.ok().and_then(Result::ok).unwrap_or_default();
-            let _ = timeout(Duration::from_millis(500), reply.respond(answer)).await;
+            let (answer, opts) = match result {
+                Ok(Ok(body)) if verify_trace => (body, trace_header::reply_options(trace)),
+                Ok(Ok(body)) => (body, SendOptions::new()),
+                _ => (Bytes::new(), SendOptions::new()),
+            };
+            let _ = timeout(
+                Duration::from_millis(500),
+                reply.respond_with_options(answer, opts),
+            )
+            .await;
         }
     } else {
         timeout_at(

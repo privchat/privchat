@@ -2877,6 +2877,7 @@ impl PrivchatSessionHandler {
         responder: Option<msgtrans::Responder>,
         preflight: Option<link::Preflight>,
         trace_id: uuid::Uuid,
+        response_trace: Option<[u8; 16]>,
     ) {
         let Some(connection) = self.peers.get(&session_id).map(|x| x.clone()) else {
             return;
@@ -2978,7 +2979,7 @@ impl PrivchatSessionHandler {
                             Ok(view) => view,
                             Err(body) => {
                                 if let Some(r) = responder {
-                                    if let Err(e) = r.respond(body).await {
+                                    if let Err(e) = r.respond_with_options(body,privchat_internal::trace_header::reply_options(response_trace)).await {
                                         debug!(error=%e, "regional refusal response expired");
                                     }
                                 } else {
@@ -3025,7 +3026,7 @@ impl PrivchatSessionHandler {
                                 } else {
                                     response
                                 };
-                                match responder.respond(response).await {
+                                match responder.respond_with_options(response,privchat_internal::trace_header::reply_options(response_trace)).await {
                                     Ok(msgtrans::RespondOutcome::Written) => {}
                                     Ok(msgtrans::RespondOutcome::AlreadyHandled) => {
                                         debug!(
@@ -3090,7 +3091,13 @@ impl PrivchatSessionHandler {
                     } else {
                         overload_response
                     };
-                    if let Err(e) = responder.respond(overload_response).await {
+                    if let Err(e) = responder
+                        .respond_with_options(
+                            overload_response,
+                            privchat_internal::trace_header::reply_options(response_trace),
+                        )
+                        .await
+                    {
                         warn!(
                             "⚠️ SERVER_BUSY 响应写入失败: session={}, biz_type={} - {}",
                             session_id, biz_type, e
@@ -3160,6 +3167,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             None,
             None,
             uuid::Uuid::new_v4(),
+            None,
         )
         .await;
     }
@@ -3179,6 +3187,7 @@ impl msgtrans::SessionHandler for PrivchatSessionHandler {
             Some(responder),
             None,
             uuid::Uuid::new_v4(),
+            None,
         )
         .await;
     }
