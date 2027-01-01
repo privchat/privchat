@@ -196,8 +196,9 @@ pub(crate) struct SubmitOutcome {
 }
 
 impl SubmitOutcome {
-    fn committed(message: &Message, local_message_id: u64, has_gap: bool, server_pts: u64, inserted: bool) -> Self {
+    fn committed(message: &Message, local_message_id: u64, client_pts: u64, inserted: bool) -> Self {
         let pts = message.pts.unwrap_or_default().max(0) as u64;
+        let (current_pts, has_gap) = submit_watermark(pts, inserted, client_pts);
         Self {
             response: ClientSubmitResponse {
                 decision: ServerDecision::Accepted,
@@ -206,7 +207,7 @@ impl SubmitOutcome {
                 server_timestamp: message.created_at.timestamp_millis(),
                 local_message_id,
                 has_gap,
-                current_pts: if inserted { server_pts } else { server_pts.max(pts) },
+                current_pts,
             },
             inserted_kind: inserted.then_some(message.message_type),
         }
@@ -561,19 +562,6 @@ impl SyncService {
             }
         }
 
-        // Raft allocates exactly one PTS under the channel guard. Its
-        // predecessor is authoritative even if another writer committed
-        // between authentication and proposal. Never cache a pre-write head.
-        let previous = if crate::regional::enabled() {
-            None
-        } else if let Some(cached) = self.cache.get_pts_from_cache(req.channel_id).await? {
-            Some(cached)
-        } else {
-            let pts = self.pts_dao.get_current_pts(req.channel_id).await?;
-            self.cache.cache_pts(req.channel_id, pts).await?;
-            Some(pts)
-        };
-
         // 6. 生成 server_msg_id（使用 snowflake）并构造权威消息投影。
         let server_msg_id = self.generate_msg_id().await;
         let now = chrono::Utc::now();
@@ -610,16 +598,16 @@ impl SyncService {
             }
         };
         let message = tx_result.message;
-        let new_pts = message.pts.unwrap_or(0).max(0) as u64;
-        let (server_pts, has_gap) =
-            submit_watermark(previous, new_pts, tx_result.inserted, req.last_pts);
+        let outcome = SubmitOutcome::committed(
+            &message, req.local_message_id, req.last_pts, tx_result.inserted,
+        );
+        let new_pts = outcome.response.pts.unwrap_or_default();
+        let has_gap = outcome.response.has_gap;
         if has_gap {
+            let server_pts = outcome.response.current_pts;
             warn!("检测到 pts 间隙: channel_id={}, client_pts={}, server_pts={}, gap={}",
                   req.channel_id, req.last_pts, server_pts, server_pts - req.last_pts);
         }
-        let outcome = SubmitOutcome::committed(
-            &message, req.local_message_id, has_gap, server_pts, tx_result.inserted,
-        );
         if !tx_result.inserted {
             return Ok(outcome);
         }
@@ -771,18 +759,14 @@ impl SyncService {
     }
 }
 
-fn submit_watermark(
-    previous: Option<u64>,
-    assigned: u64,
-    inserted: bool,
-    client_pts: u64,
-) -> (u64, bool) {
-    let head = match previous {
-        Some(standalone) => standalone,
-        None if inserted => assigned.saturating_sub(1),
+fn submit_watermark(assigned: u64, inserted: bool, client_pts: u64) -> (u64, bool) {
+    if !inserted {
         // A duplicate racing the registry lookup uses the original receipt.
-        None => return (assigned, false),
-    };
+        return (assigned, false);
+    }
+    // Both Logic and Raft allocate one PTS per insert. A pre-write cache
+    // lookup can miss a concurrent commit between admission and allocation.
+    let head = assigned.saturating_sub(1);
     (head, client_pts < head.saturating_sub(1))
 }
 
@@ -868,12 +852,14 @@ mod tests {
     #[test]
     fn submit_gap_uses_the_head_before_allocation_and_preserves_retries() {
         use super::submit_watermark;
-        assert_eq!(submit_watermark(None, 1, true, 0), (0, false));
-        assert_eq!(submit_watermark(None, 42, true, 40), (41, false));
-        assert_eq!(submit_watermark(None, 42, true, 39), (41, true));
-        assert_eq!(submit_watermark(None, 42, false, 0), (42, false));
-        assert_eq!(submit_watermark(Some(40), 42, true, 39), (40, false));
-        assert_eq!(submit_watermark(Some(44), 42, false, 40), (44, true));
+        assert_eq!(submit_watermark(1, true, 0), (0, false));
+        assert_eq!(submit_watermark(42, true, 40), (41, false));
+        assert_eq!(submit_watermark(42, true, 39), (41, true));
+        assert_eq!(submit_watermark(42, false, 0), (42, false));
+        // Two writers started from the same client cursor.
+        assert_eq!(submit_watermark(41, true, 39), (40, false));
+        assert_eq!(submit_watermark(42, false, 44), (42, false));
+        assert_eq!(submit_watermark(u64::MAX, true, u64::MAX), (u64::MAX - 1, false));
     }
 
     #[test]
@@ -921,11 +907,16 @@ mod tests {
         let (mut message, _, _) =
             SyncService::message_from_submit(&request, 2, 45, chrono::Utc::now()).unwrap();
         message.pts = Some(9);
-        let fresh = SubmitOutcome::committed(&message, 123, false, 8, true);
+        let fresh = SubmitOutcome::committed(&message, 123, 8, true);
         assert_eq!(fresh.inserted_kind, Some(ContentMessageType::Text));
         assert_eq!(fresh.response.current_pts, 8);
-        let duplicate = SubmitOutcome::committed(&message, 123, false, 8, false);
+        assert!(!fresh.response.has_gap);
+        let lagging = SubmitOutcome::committed(&message, 123, 6, true);
+        assert_eq!(lagging.response.current_pts, 8);
+        assert!(lagging.response.has_gap);
+        let duplicate = SubmitOutcome::committed(&message, 123, 6, false);
         assert_eq!(duplicate.response.current_pts, 9);
+        assert!(!duplicate.response.has_gap);
         let replay = SubmitOutcome::replay(fresh.response);
         for result in [duplicate, replay] {
             assert!(result.inserted_kind.is_none());
