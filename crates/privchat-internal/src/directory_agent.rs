@@ -987,14 +987,46 @@ where
 
 mod foreground;
 
+struct LookupPools {
+    authorization: LookupSlots,
+    peer: LookupSlots,
+    stats: LookupSlots,
+    delivery: LookupSlots,
+    heads: LookupSlots,
+    position: LookupSlots,
+}
+
+impl LookupPools {
+    fn new(seeds: usize) -> Self {
+        Self {
+            authorization: LookupSlots::new(seeds),
+            peer: LookupSlots::new(seeds),
+            stats: LookupSlots::new(seeds),
+            delivery: LookupSlots::new(seeds),
+            heads: LookupSlots::new(seeds),
+            position: LookupSlots::new(seeds),
+        }
+    }
+
+    fn select(&self, query: &crate::directory_link::moderation::Query<'_>) -> &LookupSlots {
+        use crate::directory_link::moderation::Query;
+        match query {
+            // A complete signaling journal can exceed 4 MiB. Its frame and
+            // timeout must not block or evict the authorization connection.
+            Query::CallPeer(..) => &self.peer,
+            Query::Delivery(_) | Query::Notices(_) => &self.delivery,
+            Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) => &self.stats,
+            Query::Position(..) => &self.position,
+            Query::Heads(..) => &self.heads,
+            _ => &self.authorization,
+        }
+    }
+}
+
 struct ModerationLink {
-    stats_slot: LookupSlots,
+    pools: LookupPools,
     foreground: foreground::Foreground,
     tls: PublicationClient,
-    slot: LookupSlots,
-    delivery_slot: LookupSlots,
-    heads_slot: LookupSlots,
-    position_slot: LookupSlots,
     delivery: DeliveryBudget,
     permits: tokio::sync::Semaphore,
 }
@@ -1002,12 +1034,8 @@ impl View {
     pub fn enable_moderation(&mut self, settings: &Settings) -> Result<()> {
         let tls = PublicationClient::new(settings)?;
         self.moderation = Some(Arc::new(ModerationLink {
-            stats_slot: LookupSlots::new(tls.seeds.len()),
+            pools: LookupPools::new(tls.seeds.len()),
             foreground: foreground::Foreground::new(),
-            slot: LookupSlots::new(tls.seeds.len()),
-            heads_slot: LookupSlots::new(tls.seeds.len()),
-            position_slot: LookupSlots::new(tls.seeds.len()),
-            delivery_slot: LookupSlots::new(tls.seeds.len()),
             tls,
             delivery: DeliveryBudget::new(),
             permits: tokio::sync::Semaphore::new(32),
@@ -1037,7 +1065,11 @@ impl View {
         } else {
             Duration::from_millis(500)
         };
-        let deadline = tokio::time::Instant::now() + budget;
+        let started = tokio::time::Instant::now();
+        let deadline = started + budget;
+        let peer = matches!(&query, Query::CallPeer(..))
+            && (std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
+                || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some());
         let (grant, period) = if matches!(&query, Query::ExpireClientKeys(_)) {
             let (token, period) = self.confirmed_serving().context("unconfirmed Msg serving period")?;
             (token, Some(period))
@@ -1061,6 +1093,9 @@ impl View {
         // Other requests wait here before encoding or acquiring transport.
         let _foreground = if delivery.is_none() && !matches!(&query, Query::MessageStats) {
             Some(link.foreground.enter(deadline).await.inspect_err(|_| {
+                if peer {
+                    eprintln!("msg_peer_failure traceId={} stage=queue elapsed_us={}", trace.simple(), started.elapsed().as_micros());
+                }
                 if std::env::var_os("PRIVCHAT_SUBMIT_TIMING").is_some()
                     || std::env::var_os("PRIVCHAT_LOOKUP_FAILURES").is_some()
                 {
@@ -1074,21 +1109,7 @@ impl View {
         } else {
             None
         };
-        let connection = if delivery.is_some() {
-            &link.delivery_slot
-        } else if matches!(&query, Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)) {
-            // A slow historical scan cannot invalidate the authorization socket.
-            &link.stats_slot
-        } else if matches!(&query, Query::Position(..)) {
-            // A snapshot timeout must not tear down an in-flight allocation.
-            &link.position_slot
-        } else if matches!(&query, Query::Heads(..)) {
-            // An unrelated plan timeout must not evict the connection used
-            // for difference authorization while the membership guard is held.
-            &link.heads_slot
-        } else {
-            &link.slot
-        };
+        let connection = link.pools.select(&query);
         let _permit = link.permits.try_acquire()?;
         ensure!(current(), "Msg lease changed");
         let data = query.encode(grant)?;
@@ -1108,21 +1129,32 @@ impl View {
                     Ok(())
                 };
                 let tls = &link.tls;
+                let dial = tokio::time::Instant::now();
                 let connected = tokio::time::timeout_at(attempt, seed.acquire(check, || {
                     Client::connect(tls.seeds[index].address, &tls.name, &tls.ca, &tls.cert, &tls.key)
                 })).await;
+                if peer && !matches!(&connected, Ok(Ok(_))) {
+                    eprintln!("msg_peer_failure traceId={} stage=acquire queue_us={} acquire_us={}",
+                        trace.simple(), (dial - started).as_micros(), dial.elapsed().as_micros());
+                }
                 if !matches!(&connected, Ok(Ok(_))) && seed.current().is_none() {
                     connection.failed(index);
                 }
                 let client = connected.context(BeforeSend)?.context(BeforeSend)?;
                 ensure!(current(), "Msg lease changed");
-                let remaining = attempt.saturating_duration_since(tokio::time::Instant::now());
+                let send = tokio::time::Instant::now();
+                let remaining = attempt.saturating_duration_since(send);
                 ensure!(!remaining.is_zero(), "Logic attempt elapsed");
                 let result = tokio::time::timeout_at(
                     attempt,
                     client.moderation_request(data.clone(), trace, remaining),
                 )
                 .await;
+                if peer && (!matches!(&result, Ok(Ok(_))) || tokio::time::Instant::now() >= deadline) {
+                    eprintln!("msg_peer_failure traceId={} stage=exchange queue_us={} acquire_us={} exchange_us={} received={}",
+                        trace.simple(), (dial - started).as_micros(), (send - dial).as_micros(),
+                        send.elapsed().as_micros(), matches!(&result, Ok(Ok(_))));
+                }
                 if !matches!(&result, Ok(Ok(_))) {
                     seed.invalidate(&client, || connection.failed(index));
                 }
@@ -1557,4 +1589,36 @@ fn retention_requires_confirmed_serving_lease() {
     assert!(view.confirmed_serving() != Some(queued));
     view.revoke();
     assert!(!view.serving_confirmed());
+}
+
+#[tokio::test]
+async fn peer_failure_rotates_only_signaling_and_never_replays() {
+    use crate::directory_link::moderation::Query;
+    let pools = LookupPools::new(2);
+    let query = Query::CallPeer(b"journal", true);
+    let peer = pools.select(&query);
+    let auth = pools.select(&Query::Channel(1, None));
+    assert!(std::ptr::eq(peer, pools.select(&Query::CallPeer(b"signal", false))));
+    for other in [auth, &pools.stats, &pools.position, &pools.heads, &pools.delivery] {
+        assert!(!std::ptr::eq(peer, other));
+    }
+    let mut attempts = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let result = moderation_exchange(&query, 2, deadline, || true, |until| {
+        attempts += 1;
+        assert_eq!(until, deadline);
+        peer.failed(0);
+        async { anyhow::bail!("lost reply") }
+    }).await;
+    assert!(result.is_err());
+    assert_eq!(attempts, 1);
+    assert_eq!(peer.attempts()(), 1);
+    assert_eq!(auth.attempts()(), 0);
+
+    let live = std::cell::Cell::new(true);
+    let stale = moderation_exchange(&query, 2, deadline, || live.get(), |_| async {
+        live.set(false);
+        Ok(bytes::Bytes::from_static(b"late"))
+    }).await;
+    assert!(stale.unwrap_err().to_string().contains("lease changed"));
 }

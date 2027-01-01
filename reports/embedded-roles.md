@@ -4869,3 +4869,17 @@ The dev binary linked. The first directory run timed out on the full peer
 journal. An isolated timed rerun measured 26.9 and 19.9 ms for 4,222,182
 byte responses. The intermittent failure remains open. No timeout changed.
 Release and soak results for prior revisions do not cover this change.
+
+### Isolate call signaling from channel authorization
+
+Following privchat-docs d4deae6, Msg lazily caches a separate msgtrans
+connection per Logic seed for CallPeer. Foreground admission, shared RPC
+limits, lease fencing, the 500 ms deadline and the no-replay rule remain
+unchanged. PRIVCHAT_LOOKUP_FAILURES or PRIVCHAT_SUBMIT_TIMING reports
+queue, acquisition or exchange failures with traceId and no payload.
+
+All 52 internal directory-link tests passed. The two-Logic PostgreSQL
+fixture concurrently checked channel snapshots during full journal reads.
+The two 4,222,182 byte responses took 110.480 and 84.993 ms at the caller.
+These samples do not establish the cause of earlier intermittent timeouts
+or a change in production latency.
