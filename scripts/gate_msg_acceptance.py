@@ -717,7 +717,7 @@ def verify_notice_retry(create, sql, directory, bot, peer):
         print("system notice failure stages", notice_failure_counts(directory), flush=True)
         raise
     print("PASS system notice retry preserves one committed message and rejects conflicts", flush=True)
-    return channel
+    return initial
 
 
 def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, repair_dir=None):
@@ -796,7 +796,8 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
                 VALUES({peer},'sender_test_peer',0,'sender_peer',
                        jsonb_build_object('allow_receive_message_from_non_friend',true))""")
         create = admin_reader(db, admin, "system-messages/send-to-user")
-        channel = verify_notice_retry(create, sql, pg_log.parent, bot, peer)
+        original = verify_notice_retry(create, sql, pg_log.parent, bot, peer)
+        channel = int(original["channel_id"])
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as workers:
             change = workers.submit(sql, f"""BEGIN; SET LOCAL application_name='fixture-demotion';
                 UPDATE privchat_users SET user_type=0 WHERE user_id={bot};
@@ -841,14 +842,31 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
             # claim. A hot reopen must never invoke the sequence-allocating plan.
             retry = dict(sender_id=bot, user_id=peer, content="sender-fixture-start",
                          dedup_key="notice-fixture", metadata={"kind": "probe"})
-            position = f"SELECT message_count,server_latest_message_pts FROM privchat_channels WHERE channel_id={channel}"
+            # ACK and the repair command on all voters do not establish
+            # projection of the subsequent notice. Fence the baseline on
+            # that exact message and PTS before measuring duplicate sends.
+            repair_id = int(reopened["message_id"])
+            projected = f"""SELECT EXISTS(SELECT FROM privchat_channels c
+                JOIN privchat_messages m ON m.channel_id=c.channel_id
+                    AND m.message_id=c.server_latest_message_id
+                    AND m.pts=c.server_latest_message_pts
+                JOIN privchat_commit_log l ON l.channel_id=c.channel_id
+                    AND l.server_msg_id=m.message_id AND l.pts=m.pts
+                WHERE c.channel_id={channel} AND m.message_id={repair_id}
+                    AND m.sender_id={bot} AND c.message_count=3)"""
+            until(lambda: sql(projected) == "t", 12)
+            position = f"""SELECT message_count,server_latest_message_pts,server_latest_message_id
+                FROM privchat_channels WHERE channel_id={channel}"""
             before = sql(position)
             offset = pg_log.stat().st_size
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
                 receipts = list(workers.map(lambda _: create("", payload=retry), range(4)))
-            if (not all(r == receipts[0] and r["success"] and int(r["channel_id"]) == channel
-                        for r in receipts) or sql(position) != before):
-                raise ValueError("concurrent Direct reopen changed receipt or timeline")
+            for index, receipt in enumerate(receipts):
+                if receipt != original:
+                    raise ValueError(f"concurrent Direct reopen {index} changed original receipt")
+            after = sql(position)
+            if after != before:
+                raise ValueError(f"concurrent Direct reopen changed count|PTS|head: {before} -> {after}")
             with pg_log.open("rb") as stream:
                 stream.seek(offset)
                 trace = stream.read()

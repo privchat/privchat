@@ -5517,3 +5517,19 @@ prefixes [54, 17]. Direct recovery took 10.847 s at [31, 15]. Both
 recovered the original ID with one commit. The standalone Msg directory
 run reconciled 13 messages and two File publications. These local dev
 runs are functional tests, not release latency measurements.
+
+### Concurrent Direct replay after repair
+
+Release 3d196a2 stopped at remote-pg with a combined receipt or timeline
+failure. The old baseline could precede projection of the repair notice.
+That race is possible, but the old diagnostic cannot establish which
+condition failed. The original preflight remains failed.
+
+The fixture now waits for the exact third message in the channel head,
+message and commit log at the same PTS after the three-voter repair check.
+Each concurrent reply must match the original receipt. Count, PTS and
+head ID must remain unchanged. The four read-only plan checks still apply.
+With only this fixture delta, the retained 3d196a2 release passed remote-pg
+on rerun. Development build e25d02c passed pooled routed failover. Both
+finished with identical voter prefixes [54, 17]. These reruns do not
+replace a complete release preflight.
