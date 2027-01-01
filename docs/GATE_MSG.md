@@ -440,3 +440,20 @@ and leaves personal privacy enforcement to the caller. Return only the
 decision for this scope. The generic internal policy read cannot serve
 as proof of membership. The standalone writer and Raft planner need
 SELECT on forbid_forward in addition to existing group columns.
+
+### Standalone group settings writes
+
+A standalone Msg using independent Logic sends a bounded settings patch
+(operation 80, maximum 64 KiB) to the channel writer. Include the group
+and authenticated operator, never an operator supplied by the payload.
+Use the existing Msg lease and writer transaction. Recheck the active
+group and operator membership under lock. Only the owner may change
+settings. The dedicated mute operation permits active administrators
+and carries only the mute flag. Reject invalid join modes and capacities
+below current membership. Commit policy, description, announcement and
+capacity in one update, preserving omitted fields. Only after commit
+may Msg invalidate caches or publish notices. A lost reply does not
+authorize a local fallback. Keep embedded writes on the same PostgreSQL
+logic. Raft uses its existing ordered policy change and never this RPC.
+Grant channel_writer UPDATE on the policy, description, settings, capacity
+and updated_at columns and USAGE on privchat_group_sync_version_seq.
