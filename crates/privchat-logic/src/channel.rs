@@ -36,6 +36,7 @@ pub mod entities;
 pub mod index;
 pub mod snapshot;
 pub mod policy;
+pub mod profile;
 pub mod qr;
 pub mod user_qr;
 pub use group_plan::GroupIntent;

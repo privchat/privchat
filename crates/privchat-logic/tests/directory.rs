@@ -441,6 +441,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
                 .env_remove("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")
                 .envs(moderation.then_some(("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)))
+                .env_remove("PRIVCHAT_ADMIN_READ_DATABASE_URL")
+                .envs(standalone.then_some(("PRIVCHAT_ADMIN_READ_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CHANNEL_DATABASE_URL")
                 .env_remove("PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL")
                 .envs(standalone.then_some(("PRIVCHAT_CHANNEL_DATABASE_URL", &db)))
@@ -494,6 +496,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             pool: &pool,
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
+        assert!(inactive.group_profile(profile_patch(111, 112, 113)?, false).await.is_err());
         assert!(inactive.user_qr(privchat_logic::channel::user_qr::Request::Rotate(1, "A".repeat(16))).await.is_err());
         assert!(inactive.group_qr(privchat_logic::channel::qr::Request::Rotate(1, 1, "A".repeat(16))).await.is_err());
         use privchat_logic::identity::refresh::store::{self, Command as RefreshCommand, Selector};
@@ -1946,6 +1949,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(wrong.visible_heads(member, &channels).await.is_err());
         assert!(privacy::remote(&wrong, subject).await.is_err());
         assert!(privacy::plan::remote(&wrong, subject, &patch).await.is_err());
+        Box::pin(check_profile(&pool, &pages, true)).await?;
         assert!(initial_group.remote(&wrong).await.is_err());
         assert!(wrong.direct(owner, member, None, None).await.is_err());
         assert!(wrong.claimed(11, &device, 7, Some(&key)).await.is_err());
@@ -3365,6 +3369,7 @@ async fn check_group_qr(
             .await?;
     }
     Box::pin(check_personal_qr(pool, &reads, owner, member)).await?;
+    Box::pin(check_profile(pool, &reads, false)).await?;
     sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key,join_policy) VALUES ($1,'qr',$2,$3,2)")
         .bind(group as i64).bind(owner as i64).bind(&old).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)")
@@ -3602,5 +3607,98 @@ async fn check_qr_plan(
         .await?;
     assert!(key == candidate);
     tx.rollback().await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+fn profile_patch(
+    group: u64,
+    actor: u64,
+    message: u64,
+) -> Result<privchat_logic::channel::profile::Request> {
+    use privchat_protocol::rpc::group::group::{GroupProfilePatch, GroupUpdateRequest};
+    privchat_logic::channel::profile::Request::new(
+        actor,
+        GroupUpdateRequest {
+            group_id: group,
+            profile: GroupProfilePatch {
+                name: Some("new".into()),
+                description: None,
+            },
+        },
+        message,
+    )
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_profile(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    plan: bool,
+) -> Result<()> {
+    use privchat_logic::channel::profile::Outcome;
+    let group = 100 + (Uuid::new_v4().as_u128() % 1_000_000_000_000) as u64;
+    let owner = group + 1;
+    let member = group + 2;
+    sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES (1,'profile-system','profile-system') ON CONFLICT(user_id) DO NOTHING").execute(pool).await?;
+    for id in [owner, member] {
+        sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES($1,$2,$2)")
+            .bind(id as i64)
+            .bind(format!("p{id}"))
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'old',$2,$3)",
+    )
+    .bind(group as i64)
+    .bind(owner as i64)
+    .bind(format!("p{group}"))
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES($1,1,$1)")
+        .bind(group as i64)
+        .execute(pool)
+        .await?;
+    for (id, role) in [(owner, 0i16), (member, 2)] {
+        sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role) VALUES($1,$2,$3)")
+            .bind(group as i64)
+            .bind(id as i64)
+            .bind(role)
+            .execute(pool)
+            .await?;
+    }
+    if reads.remote.is_some() {
+        assert_eq!(
+            reads.group_profile_recipients(group).await?,
+            vec![owner, member]
+        );
+    }
+    let change = |actor| profile_patch(group, actor, group + 3);
+    assert!(matches!(
+        reads.group_profile(change(member)?, plan).await?,
+        Outcome::Forbidden
+    ));
+    let Outcome::Updated(result, true, true, image) =
+        reads.group_profile(change(owner)?, plan).await?
+    else {
+        anyhow::bail!("missing rename")
+    };
+    assert_eq!(result.name, "new");
+    let state = || {
+        sqlx::query_as::<_,(String,i64,i64)>("SELECT name,(SELECT count(*) FROM privchat_messages WHERE channel_id=$1),(SELECT count(*) FROM privchat_commit_log WHERE channel_id=$1) FROM privchat_groups WHERE group_id=$1").bind(group as i64).fetch_one(pool)
+    };
+    assert_eq!(image.is_some(), plan);
+    if let Some(image) = image {
+        assert_eq!(state().await?, ("old".into(), 0, 0));
+        let mut tx = pool.begin().await?;
+        image.persist(&mut tx).await?;
+        tx.commit().await?;
+    }
+    assert!(matches!(
+        reads.group_profile(change(owner)?, plan).await?,
+        Outcome::Updated(_, false, false, None)
+    ));
+    assert_eq!(state().await?, ("new".into(), 1, 1));
     Ok(())
 }

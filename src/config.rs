@@ -2598,7 +2598,7 @@ static SYSTEM_USERS: OnceLock<Vec<SystemUserDef>> = OnceLock::new();
 static SYSTEM_USER_IDS: OnceLock<HashSet<u64>> = OnceLock::new();
 
 /// 系统消息用户 ID
-pub const SYSTEM_USER_ID: u64 = 1;
+pub use privchat_logic::identity::SYSTEM_USER_ID;
 
 /// 普通用户 ID 起始值（数据库序列从此值开始）
 pub const NORMAL_USER_ID_START: u64 = 100_000_000;

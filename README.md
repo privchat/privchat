@@ -749,6 +749,18 @@ GRANT SELECT, INSERT (user_id, operation_id), UPDATE (operation_id)
       ON privchat_refresh_heads TO regional_planner;
 ```
 
+#### Group profile permissions
+
+For standalone updates (106), extend the existing message writer grants
+with the two profile columns. Configure `PRIVCHAT_ADMIN_READ_DATABASE_URL`
+for post-commit member notifications. Regional planning (105) uses the
+planner connection for profile and timeline writes inside a transaction
+that always rolls back. It must support the same writes as rename replay.
+
+```sql
+GRANT UPDATE (name, description) ON privchat_groups TO message_writer;
+```
+
 #### Group QR permissions
 
 Logic handles group QR lookups (101) and standalone rotation and admission

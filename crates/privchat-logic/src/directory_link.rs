@@ -258,6 +258,8 @@ impl ModerationService {
              AND has_table_privilege('privchat_channel_pts','UPDATE')
              AND has_column_privilege('privchat_users','qr_key','UPDATE')
              AND has_column_privilege('privchat_users','qr_key','SELECT')
+             AND has_column_privilege('privchat_groups','name','UPDATE')
+             AND has_column_privilege('privchat_groups','description','UPDATE')
              AND has_column_privilege('privchat_groups','qr_key','UPDATE')
              AND has_column_privilege('privchat_group_join_requests','request_id','INSERT')
              AND has_column_privilege('privchat_group_join_requests','status','UPDATE')
@@ -914,6 +916,14 @@ impl ModerationService {
                     .or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::index::serve(pool, user, after).await?
+            }
+            Query::GroupProfile(data, false) => {
+                let pool = self.planner.as_ref().context("group profile planner disabled")?;
+                crate::channel::profile::plan_reply(pool, data).await?
+            }
+            Query::GroupProfile(data, true) => {
+                let pool = self.commits.as_ref().context("group profile writes disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::GroupProfile(data)).await?
             }
             Query::UserQr(data, false) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref()).context("user QR reads disabled")?;
