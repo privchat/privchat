@@ -1250,7 +1250,17 @@ class Acceptance:
             mid, result = committed()
         (d/"commit-confirmed").touch()
         until(lambda: marker("restart-server"))
-        start = time.monotonic()
+        # Sequential observations by the harness, including polling and SQL.
+        # The SDK and server can make progress concurrently within each span.
+        start = previous = time.monotonic()
+
+        def checkpoint(stage):
+            nonlocal previous
+            now = time.monotonic()
+            print("crash_span", stage, "duration_ms", round((now-previous)*1000, 3),
+                  "total_ms", round((now-start)*1000, 3), flush=True)
+            previous = now
+            return now
         gate_loss = self.args.acceptance == "gate"
         victim = self.children[1 if gate_loss else 0]
         if paused:
@@ -1267,21 +1277,26 @@ class Acceptance:
         if self.args.remote_projection and self.promote:
             from directory_fixture import PromotionAudit
             promotion = PromotionAudit(self.sql, notice, tag)
+        checkpoint("pre_kill_checks")
         victim.kill()
         assert victim.wait(timeout=8) == -signal.SIGKILL
+        checkpoint("kill")
         if self.args.remote_projection and self.promote:
             self.promote(promotion.check)
             self.uploads.attempt_offset = promotion.grants - 3
+            checkpoint("pg_promotion_checks")
         elif paused:
             self.sql("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='PgSleep' AND pid<>pg_backend_pid()")
         if self.args.remote_projection:
             self.uploads.advance(1)
+            checkpoint("file_progress")
         if gate_loss:
             assert set(self.hits) == set(self.targets)
             self.targets.pop(0)
             self.children.remove(victim)
         else:
             self.children[0] = self.start_msg()
+            checkpoint("start_msg")
             if self.routed_recovery:
                 until(lambda: self.routed_recovery(False))
             elif self.args.mode == "multi":
@@ -1289,6 +1304,7 @@ class Acceptance:
                     until(lambda: (d/f"gate-{i}.log").read_text().count("registered at") >= 2)
             else:
                 until(lambda: self.up(self.targets[0]))
+            checkpoint("ingress_ready")
         if paused:
             mid, result = committed()
             assert int(self.sql("SELECT last_value FROM fault_once")) == (promotion.faults + 1 if self.promote else 2)
@@ -1297,17 +1313,21 @@ class Acceptance:
                 WHERE m.message_id={mid} AND u.user_id<>m.sender_id""")
             print("replayed unread", unread,flush=True)
             assert int(unread) >= 1
+            checkpoint("projection_checks")
         previous_hits = len(self.hits)
         if self.args.remote_projection:
             self.uploads.advance(2)
+            checkpoint("file_download_checks")
             planner_log = d/("standby.log" if self.promote else "postgres.log")
             planner_offset = planner_log.stat().st_size
             (d/"verify-recovered-history").touch()
         (d/"ready.tmp").write_text(mid)
         (d/"ready.tmp").rename(d/"server-restarted")
+        checkpoint("release_sdk")
         print("ready_s", round(time.monotonic()-start, 3), flush=True)
         if self.args.remote_projection:
             wait_recovery("cross-gate-retry", 60)
+            checkpoint("sdk_retry_and_history")
             from directory_fixture import CLAIM_VERIFIED, HEADS_VERIFIED, verify_claim_session, verify_heads_session
             verify_claim_session(planner_log, planner_offset)
             print(CLAIM_VERIFIED, flush=True)
@@ -1319,19 +1339,24 @@ class Acceptance:
             verify_history_queries(planner_log, planner_offset, b"logic-planner")
             print(HISTORY_VERIFIED, flush=True)
             notice.release()
+            checkpoint("audit_and_release_notice")
             wait_recovery("notice-received", 20)
+            checkpoint("notice_received")
             until(lambda: notice.completed(self.args.leader), 5)
+            checkpoint("notice_persisted")
             print("remote notice delivered by", self.args.leader, flush=True)
         wait_recovery("sender-recovered", 80)
+        checkpoint("sender_finished")
         print("sender_s", round(time.monotonic()-start, 3), flush=True)
         wait_recovery("passed", 45)
+        checkpoint("read_verified")
         print("read_s", round(time.monotonic()-start, 3), flush=True)
         assert driver.wait(timeout=30) == 0
         if gate_loss:
             assert set(self.hits[previous_hits:]) == set(self.targets)
         assert (d/"passed").read_text() == mid and self.sql(query) == result
         assert self.sql(f"SELECT count(*) FROM privchat_commit_log WHERE content->>'content'='{tag}'") == "1"
-        elapsed = time.monotonic()-start
+        elapsed = checkpoint("final_checks")-start
         if paused:
             assert (d/"recovery-gate").read_text() == str(self.targets[1])
             assert (d/"cross-gate-retry").read_text().strip() == result

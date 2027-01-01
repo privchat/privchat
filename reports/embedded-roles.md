@@ -4973,3 +4973,21 @@ killed leader 1 after ACK loss. Leader 3 recovered the same ID with one
 commit. Reads reconciled in 22.109 s and all three voters agreed through
 [54, 17]. This functional run does not establish release latency or soak
 stability.
+
+### Reading the local crash timer
+
+The original 60 s limit includes the pre-kill checks, PostgreSQL promotion,
+File work, the SDK process restart, retries and SQL assertions. Each
+`crash_span` reports monotonic milliseconds since the preceding observation
+and cumulative milliseconds since the original start. Polling and audit
+work count toward the spans. Elections and projection may overlap them.
+
+Two local runs with 3507a9e release binaries, two groups, pooled routed
+Gates, remote Logic projection and PostgreSQL promotion measured 22.779 s
+and 22.805 s overall. The interval from releasing the SDK child to observing
+its cross-Gate marker took 15.692 s and 15.675 s. That interval includes
+authentication, bootstrap, pending message recovery, duplicate submission,
+GetDifference and history RPCs. In the second run the harness observed the
+successor listener by 4.810 s, routed ingress by 5.129 s and released the
+SDK at 6.025 s. These are fixture observations. Isolating the long interval
+requires timing the client steps and their corresponding server calls.
