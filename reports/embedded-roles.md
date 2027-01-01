@@ -5773,3 +5773,27 @@ bursts. In that sample the P99 of 400 submits including head reads
 was 418.867 ms. None of the three unaffected senders completed within
 12 seconds. Host load averaged 178.32 over one minute. This record
 does not isolate a cause or count as a capacity pass.
+
+### Registration build and call peer deadline
+
+At cfd9e9c, the monolith and split TCP fixtures passed phases 1–5, 8
+and 11–14. The split fixture checked two File publications, resumption
+after killing the File process, and 13 committed heads. The Logic
+library had 45 passing tests and nine ignored.
+
+The full directory run failed on the 500 ms peer journal deadline.
+The same test binary passed on a fresh database, then hit another
+timeout. One subsequent attempt reused a database after createdb
+failed and is excluded. Its effect lease check failed. With unique
+database names and a successful createdb required for every attempt,
+two of three additional runs passed. The third reproduced the timeout
+with matching trace IDs on both sides.
+
+For that last 4,222,182-byte response, Logic preparation took 12,015
+microseconds and enqueue took 4,168 microseconds. Msg measured 34
+microseconds in queue, four acquiring the connection and 502,897
+waiting for the exchange, without a complete reply. Enqueue does not
+establish socket write completion. The remaining investigation should
+measure the writer drain, TLS transport, frame assembly and pending
+response dispatch on the same trace. This does not identify a failing
+component. The full integration suite and Phase 3 remain open.
