@@ -15,13 +15,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use parking_lot::RwLock;
 use privchat_internal::gate_routes::{Method, Publication, Service};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use super::error::RpcResult;
 use super::types::{RPCMessageRequest, RPCMessageResponse};
@@ -38,6 +38,7 @@ pub type RegistrationResult = Result<(), crate::error::ServerError>;
 struct Binding {
     method: Method,
     handler: RpcHandler,
+    direct: bool,
 }
 
 /// RPC 路由器
@@ -62,10 +63,14 @@ impl RpcRouter {
     {
         let handler: RpcHandler = Arc::new(move |body, ctx| Box::pin(handler(body, ctx)));
         use std::collections::hash_map::Entry;
-        let mut routes = self.routes.write().await;
+        let mut routes = self.routes.write();
         match routes.entry(method.path()) {
             Entry::Vacant(slot) => {
-                slot.insert(Binding { method, handler });
+                slot.insert(Binding {
+                    method,
+                    handler,
+                    direct: false,
+                });
                 Ok(())
             }
             Entry::Occupied(_) => Err(crate::error::ServerError::Internal(format!(
@@ -77,8 +82,27 @@ impl RpcRouter {
 
     /// Replace the complete set in one step. Drop retired services outside the lock.
     pub(super) async fn publish(&self, staged: Self) {
-        let next = std::mem::take(&mut *staged.routes.write().await);
-        let old = std::mem::replace(&mut *self.routes.write().await, next);
+        self.publish_endpoint(staged, None).await;
+    }
+
+    /// Compute admission off the live lock. Only trusted startup/reload supplies policy.
+    pub(super) async fn publish_endpoint(
+        &self,
+        staged: Self,
+        policy: Option<(Service, &[Method])>,
+    ) {
+        assert!(
+            !Arc::ptr_eq(&self.routes, &staged.routes),
+            "cannot stage the live RPC registry"
+        );
+        let mut next = std::mem::take(&mut *staged.routes.write());
+        for binding in next.values_mut() {
+            let method = binding.method;
+            binding.direct = policy.is_some_and(|(role, allow)| {
+                method.protocol() && method.service() == role && allow.contains(&method)
+            });
+        }
+        let old = std::mem::replace(&mut *self.routes.write(), next);
         drop(old);
     }
 
@@ -87,7 +111,6 @@ impl RpcRouter {
         let mut methods: Vec<_> = self
             .routes
             .read()
-            .await
             .values()
             .map(|b| b.method)
             .filter(|m| m.protocol() && m.service() == service)
@@ -96,27 +119,50 @@ impl RpcRouter {
         methods
     }
 
-    pub async fn publication(&self, role: Service, allow: &[Method]) -> Publication {
-        Publication::local(role, &self.candidates(role).await, allow)
+    /// A read-only discovery snapshot, never an input to dispatch.
+    pub async fn publication(&self, role: Service) -> Publication {
+        let bound: Vec<_> = self
+            .routes
+            .read()
+            .values()
+            .filter(|b| b.direct)
+            .map(|b| b.method)
+            .collect();
+        Publication::local(role, &bound, &bound)
     }
 
     /// Direct ingress only, after transport authentication and session validation.
-    /// Supply the current endpoint policy, never the Gate's cached peer list.
     pub async fn handle_direct(
         &self,
         role: Service,
-        current: &Publication,
         id: u16,
         request: RPCMessageRequest,
         ctx: super::RpcContext,
     ) -> RPCMessageResponse {
-        if current.role() != role || current.check_rpc(id, &request.route).is_err() {
-            return RPCMessageResponse::error(
+        let handler = self
+            .routes
+            .read()
+            .get(request.route.as_str())
+            .filter(|b| b.direct && b.method.service() == role && b.method.id() == id)
+            .map(|b| b.handler.clone());
+        match handler {
+            Some(handler) => Self::invoke(handler, request.body, ctx).await,
+            None => RPCMessageResponse::error(
                 privchat_protocol::ErrorCode::ResourceNotFound.code() as i32,
                 "RPC method unavailable".into(),
-            );
+            ),
         }
-        self.handle(request, ctx).await
+    }
+
+    async fn invoke(
+        handler: RpcHandler,
+        body: Value,
+        ctx: super::RpcContext,
+    ) -> RPCMessageResponse {
+        match handler(body, ctx).await {
+            Ok(data) => RPCMessageResponse::success(data),
+            Err(e) => RPCMessageResponse::error(e.code_value() as i32, e.message().to_string()),
+        }
     }
 
     /// 处理 RPC 请求
@@ -128,14 +174,10 @@ impl RpcRouter {
         let handler = self
             .routes
             .read()
-            .await
             .get(request.route.as_str())
             .map(|binding| binding.handler.clone());
         if let Some(handler) = handler {
-            match handler(request.body, ctx).await {
-                Ok(data) => RPCMessageResponse::success(data),
-                Err(e) => RPCMessageResponse::error(e.code_value() as i32, e.message().to_string()),
-            }
+            Self::invoke(handler, request.body, ctx).await
         } else {
             RPCMessageResponse::error(
                 privchat_protocol::ErrorCode::ResourceNotFound.code() as i32,
@@ -146,12 +188,7 @@ impl RpcRouter {
 
     /// 获取所有注册的路由
     pub async fn list_routes(&self) -> Vec<String> {
-        self.routes
-            .read()
-            .await
-            .keys()
-            .map(|s| (*s).to_owned())
-            .collect()
+        self.routes.read().keys().map(|s| (*s).to_owned()).collect()
     }
 }
 
@@ -197,45 +234,160 @@ mod registration_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let router = RpcRouter::new();
-        let counter = calls.clone();
-        router
-            .register(SYNC_SUBMIT, move |body, _| {
-                counter.fetch_add(1, Ordering::Relaxed);
-                async move { Ok(body) }
-            })
-            .await
-            .unwrap();
-        let live = router
-            .publication(Service::Msg, &[SYNC_SUBMIT, SYNC_GET_DIFFERENCE])
-            .await;
-        assert_eq!(live.ids(), &[SYNC_SUBMIT.id()]);
-        let withdrawn = router.publication(Service::Msg, &[]).await;
-        let request = || RPCMessageRequest {
-            route: SYNC_SUBMIT.path().into(),
-            body: Value::Null,
+        let stage = || {
+            let counter = calls.clone();
+            async move {
+                let staged = RpcRouter::new();
+                for method in [SYNC_SUBMIT, FILE_GET_URL, FILE_CLAIM_EXISTING] {
+                    let counter = counter.clone();
+                    staged
+                        .register(method, move |body, _| {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            async move { Ok(body) }
+                        })
+                        .await
+                        .unwrap();
+                }
+                staged
+            }
         };
-        for (role, policy, id) in [
-            (Service::Logic, &live, SYNC_SUBMIT.id()),
-            (Service::Msg, &withdrawn, SYNC_SUBMIT.id()),
-            (Service::Msg, &live, SYNC_GET_DIFFERENCE.id()),
-        ] {
-            let result = router
-                .handle_direct(role, policy, id, request(), crate::rpc::RpcContext::new())
-                .await;
-            assert_ne!(result.code, 0);
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        let result = router
-            .handle_direct(
-                Service::Msg,
-                &live,
-                SYNC_SUBMIT.id(),
-                request(),
-                crate::rpc::RpcContext::new(),
+        router
+            .publish_endpoint(
+                stage().await,
+                Some((
+                    Service::Msg,
+                    &[SYNC_SUBMIT, SYNC_GET_DIFFERENCE, FILE_GET_URL],
+                )),
             )
             .await;
-        assert_eq!(result.code, 0);
+        let live = router.publication(Service::Msg).await;
+        assert_eq!(live.ids(), &[SYNC_SUBMIT.id()]);
+        assert!(router.publication(Service::Logic).await.ids().is_empty());
+        let invoke = |role, id, method: Method| {
+            router.handle_direct(
+                role,
+                id,
+                RPCMessageRequest {
+                    route: method.path().into(),
+                    body: Value::Null,
+                },
+                crate::rpc::RpcContext::new(),
+            )
+        };
+        for (role, id, method) in [
+            (Service::Logic, SYNC_SUBMIT.id(), SYNC_SUBMIT),
+            (Service::Msg, SYNC_GET_DIFFERENCE.id(), SYNC_SUBMIT),
+            (Service::Msg, SYNC_SUBMIT.id(), FILE_GET_URL),
+            (Service::Logic, FILE_GET_URL.id(), FILE_GET_URL),
+        ] {
+            assert_ne!(invoke(role, id, method).await.code, 0);
+        }
+        router
+            .register(SYNC_GET_DIFFERENCE, |body, _| async { Ok(body) })
+            .await
+            .unwrap();
+        assert_ne!(
+            invoke(Service::Msg, SYNC_GET_DIFFERENCE.id(), SYNC_GET_DIFFERENCE)
+                .await
+                .code,
+            0
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            invoke(Service::Msg, SYNC_SUBMIT.id(), SYNC_SUBMIT)
+                .await
+                .code,
+            0
+        );
+        router.publish(stage().await).await;
+        assert!(live.check_rpc(SYNC_SUBMIT.id(), SYNC_SUBMIT.path()).is_ok());
+        assert!(router.publication(Service::Msg).await.ids().is_empty());
+        assert_ne!(
+            invoke(Service::Msg, SYNC_SUBMIT.id(), SYNC_SUBMIT)
+                .await
+                .code,
+            0
+        );
+        router
+            .publish_endpoint(
+                stage().await,
+                Some((Service::Logic, &[FILE_CLAIM_EXISTING, FILE_GET_URL])),
+            )
+            .await;
+        assert_eq!(
+            router.publication(Service::Logic).await.ids(),
+            &[FILE_GET_URL.id()]
+        );
+        assert_ne!(
+            invoke(
+                Service::Logic,
+                FILE_CLAIM_EXISTING.id(),
+                FILE_CLAIM_EXISTING
+            )
+            .await
+            .code,
+            0
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_reload_never_authorizes_the_replacement_with_the_previous_policy() {
+        let router = RpcRouter::new();
+        let start = Arc::new(tokio::sync::Barrier::new(9));
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let reader = router.clone();
+            let barrier = start.clone();
+            readers.spawn(async move {
+                barrier.wait().await;
+                for _ in 0..1024 {
+                    let response = reader
+                        .handle_direct(
+                            Service::Msg,
+                            SYNC_SUBMIT.id(),
+                            RPCMessageRequest {
+                                route: SYNC_SUBMIT.path().into(),
+                                body: Value::Null,
+                            },
+                            crate::rpc::RpcContext::new(),
+                        )
+                        .await;
+                    if response.code == 0 {
+                        assert_eq!(response.data, Some(Value::Bool(true)));
+                    } else {
+                        assert_eq!(
+                            response.code,
+                            privchat_protocol::ErrorCode::ResourceNotFound.code() as i32
+                        );
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+        }
+        start.wait().await;
+        for i in 0..256 {
+            let staged = RpcRouter::new();
+            let enabled = i % 2 == 0;
+            staged
+                .register(
+                    SYNC_SUBMIT,
+                    move |_, _| async move { Ok(Value::Bool(enabled)) },
+                )
+                .await
+                .unwrap();
+            if enabled {
+                router
+                    .publish_endpoint(staged, Some((Service::Msg, &[SYNC_SUBMIT])))
+                    .await;
+            } else {
+                router.publish(staged).await;
+            }
+            tokio::task::yield_now().await;
+        }
+        while let Some(result) = readers.join_next().await {
+            result.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -258,7 +410,17 @@ mod registration_tests {
             route: SYNC_SUBMIT.path().into(),
             body: Value::Null,
         };
-        let in_flight = live.handle(request(), crate::rpc::RpcContext::new());
+        let active = RpcRouter::new();
+        active
+            .publish_endpoint(live, Some((Service::Msg, &[SYNC_SUBMIT])))
+            .await;
+        let live = active;
+        let in_flight = live.handle_direct(
+            Service::Msg,
+            SYNC_SUBMIT.id(),
+            request(),
+            crate::rpc::RpcContext::new(),
+        );
         let swap = async {
             started.notified().await;
             let staged = RpcRouter::new();
@@ -267,6 +429,17 @@ mod registration_tests {
                 .await
                 .unwrap();
             live.publish(staged).await;
+            assert_ne!(
+                live.handle_direct(
+                    Service::Msg,
+                    SYNC_SUBMIT.id(),
+                    request(),
+                    crate::rpc::RpcContext::new()
+                )
+                .await
+                .code,
+                0
+            );
             assert_eq!(
                 live.handle(request(), crate::rpc::RpcContext::new())
                     .await
