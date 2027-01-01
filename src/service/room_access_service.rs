@@ -203,8 +203,7 @@ impl RoomAccessService {
     pub fn is_locally_current(&self, channel_id: u64, session_id: &SessionId) -> bool {
         let _guard = self.mutation.lock().expect("room grant lock");
         self.subscribe_manager
-            .get_session_channels(session_id)
-            .contains(&channel_id)
+            .is_subscribed(session_id, channel_id)
             && self
                 .grants
                 .get(session_id)
@@ -228,8 +227,7 @@ impl RoomAccessService {
                 .filter_map(|s| {
                     if !self
                         .subscribe_manager
-                        .get_session_channels(&s)
-                        .contains(&channel_id)
+                        .is_subscribed(&s, channel_id)
                     {
                         return None;
                     }
@@ -281,8 +279,7 @@ impl RoomAccessService {
         for (session, grant) in candidates {
             if !self
                 .subscribe_manager
-                .get_session_channels(&session)
-                .contains(&channel_id)
+                .is_subscribed(&session, channel_id)
                 || self
                     .grants
                     .get(&session)

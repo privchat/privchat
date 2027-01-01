@@ -5703,3 +5703,22 @@ After the development build finished, the same ten-round fixture verified
 32,000 receiver rows, 48 badges and drain. Per-group P99 was 466.382 to
 524.338 ms at 81.45 verified messages/s overall. Other jobs were still
 running. This is not an isolated throughput comparison or a release pass.
+
+## Online channel subscriptions
+
+The previous admission path rebuilt a temporary set and scanned the
+channel vector for every join while holding the two-index write lock.
+Maintaining a set per channel makes duplicate admission, removal and
+counting expected constant time. A delivery snapshot still copies the
+recipient IDs. No order is promised across distinct recipient sessions.
+Room delivery checks use point membership without cloning every
+subscription of each candidate. Index mutations remain serialized.
+
+On the same shared Mac, rustc 1.99.0, unoptimized standalone test builds
+of src/infra/subscribe_manager.rs, identical prebuilt dependencies,
+the existing 20,000-subscription limit test took 0.06 s, 106.13 s,
+0.16 s in new / old (924919c) / new order. The old workspace test took
+98.50 s separately. All eight module tests passed including concurrent
+overlapping admissions and disconnects. These variable wall times
+measure local index population only. They do not measure network fanout,
+sync/submit throughput, or production capacity.

@@ -29,8 +29,8 @@ use std::sync::Mutex;
 use tracing::{debug, info};
 
 pub struct SubscribeManager {
-    /// channel_id -> Vec<session_id>
-    channel_routes: DashMap<u64, Vec<SessionId>>,
+    /// channel_id -> unique sessions, with no ordering across recipients
+    channel_routes: DashMap<u64, HashSet<SessionId>>,
     /// session_id -> Set<channel_id>（一个 session 可订阅多个频道）
     session_channels: DashMap<SessionId, HashSet<u64>>,
     /// 串行化双索引写入，避免 subscribe/unsubscribe/disconnect 并发交叉造成索引不一致。
@@ -90,29 +90,14 @@ impl SubscribeManager {
             }
         }
 
-        // 检查频道在线人数限制
-        let current_count = self
-            .channel_routes
-            .get(&channel_id)
-            .map(|s| unique_session_count(s.value()))
-            .unwrap_or(0);
-        if current_count >= self.max_channel_subscribers_online {
-            info!(
-                "Channel {} is full ({}/{}), rejecting session {}",
-                channel_id, current_count, self.max_channel_subscribers_online, session_id
-            );
-            return Err("channel is full");
-        }
-
-        // 加入频道
+        // Uniqueness lives in the index. Never scan a whole room or allocate
+        // a second set while serializing updates to the two indexes.
         {
-            let mut sessions = self
-                .channel_routes
-                .entry(channel_id)
-                .or_insert_with(Vec::new);
-            if !sessions.contains(&session_id) {
-                sessions.push(session_id);
+            let mut sessions = self.channel_routes.entry(channel_id).or_default();
+            if sessions.len() >= self.max_channel_subscribers_online {
+                return Err("channel is full");
             }
+            sessions.insert(session_id);
         }
 
         // 更新 session -> channels 映射
@@ -161,7 +146,7 @@ impl SubscribeManager {
     /// 从指定频道移除 session
     fn unsubscribe_from_channel(&self, session_id: &SessionId, channel_id: u64) {
         if let Some(mut sessions) = self.channel_routes.get_mut(&channel_id) {
-            sessions.retain(|s| s != session_id);
+            sessions.remove(session_id);
             if sessions.is_empty() {
                 drop(sessions);
                 self.channel_routes.remove(&channel_id);
@@ -200,8 +185,12 @@ impl SubscribeManager {
     pub fn get_channel_sessions(&self, channel_id: u64) -> Vec<SessionId> {
         self.channel_routes
             .get(&channel_id)
-            .map(|sessions| unique_sessions(sessions.value()))
+            .map(|sessions| sessions.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    pub fn is_subscribed(&self, session_id: &SessionId, channel_id: u64) -> bool {
+        self.session_channels.get(session_id).is_some_and(|set| set.contains(&channel_id))
     }
 
     /// 获取 session 当前订阅的所有频道
@@ -216,7 +205,7 @@ impl SubscribeManager {
     pub fn get_channel_online_count(&self, channel_id: u64) -> usize {
         self.channel_routes
             .get(&channel_id)
-            .map(|s| unique_session_count(s.value()))
+            .map(|s| s.len())
             .unwrap_or(0)
     }
 
@@ -234,26 +223,9 @@ impl SubscribeManager {
     pub fn get_all_channels(&self) -> Vec<(u64, usize)> {
         self.channel_routes
             .iter()
-            .map(|entry| (*entry.key(), unique_session_count(entry.value())))
+            .map(|entry| (*entry.key(), entry.value().len()))
             .collect()
     }
-}
-
-fn unique_sessions(sessions: &[SessionId]) -> Vec<SessionId> {
-    let mut seen = HashSet::with_capacity(sessions.len());
-    sessions
-        .iter()
-        .copied()
-        .filter(|session_id| seen.insert(*session_id))
-        .collect()
-}
-
-fn unique_session_count(sessions: &[SessionId]) -> usize {
-    let mut seen = HashSet::with_capacity(sessions.len());
-    sessions
-        .iter()
-        .filter(|session_id| seen.insert(**session_id))
-        .count()
 }
 
 /// 频道订阅相关常量
@@ -391,12 +363,44 @@ mod tests {
     #[test]
     fn test_channel_session_snapshot_is_deduplicated() {
         let manager = SubscribeManager::new();
-        manager
-            .channel_routes
-            .insert(100, vec![sid(1), sid(1), sid(2)]);
+        for id in [1, 1, 2] {
+            manager.subscribe(sid(id), 100).unwrap();
+        }
 
         let sessions = manager.get_channel_sessions(100);
         assert_eq!(sessions.len(), 2);
         assert_eq!(manager.get_channel_online_count(100), 2);
+    }
+
+    #[test]
+    fn concurrent_admission_and_disconnect_keep_both_indexes_consistent() {
+        let manager = SubscribeManager::new_with_limits(2, 128);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let manager = &manager;
+                scope.spawn(move || {
+                    for i in 1..=256 {
+                        let id = sid(i + 23 * worker);
+                        if manager.subscribe(id, 42).is_ok() {
+                            let _ = manager.subscribe(id, 42);
+                        }
+                        if i % 3 == 0 {
+                            manager.on_session_disconnect(&id);
+                        }
+                    }
+                });
+            }
+        });
+        let sessions: HashSet<_> = manager.get_channel_sessions(42).into_iter().collect();
+        assert!(!sessions.is_empty() && sessions.len() <= 128);
+        assert_eq!(sessions.len(), manager.get_total_session_count());
+        for id in 1..=417 {
+            assert_eq!(sessions.contains(&sid(id)), manager.is_subscribed(&sid(id), 42));
+        }
+        for id in sessions {
+            manager.on_session_disconnect(&id);
+        }
+        assert_eq!(manager.get_channel_count(), 0);
+        assert_eq!(manager.get_total_session_count(), 0);
     }
 }
