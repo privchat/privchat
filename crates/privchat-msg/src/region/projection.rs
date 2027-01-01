@@ -84,6 +84,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archived_channel_records_and_live_placement_match_logic() -> Result<()> {
+        use privchat_msg::image::placement;
+        for line in include_str!("../../tests/fixtures/channel-records.jsonl").lines() {
+            let image: Image = serde_json::from_str(line)?;
+            image.validate()?;
+            assert_eq!(serde_json::to_string(&image)?, line);
+            let route = placement(line.as_bytes(), |_| panic!("unexpected fallback"))?;
+            assert_eq!(route.partition, image.partition()?);
+            let legacy = format!(" {line}");
+            let old = placement(legacy.as_bytes(), routes::classify)?;
+            assert_eq!(old.partition, route.partition);
+        }
+        let bytes = routes::series_item(4, 1, 10)?;
+        let route = placement(&bytes, |_| panic!("unexpected fallback"))?;
+        assert_eq!(route.scope, Some((7, 1)));
+        assert!(!route.delivery);
+        Ok(())
+    }
+
+    #[test]
     fn typed_timeline_bytes_match_archived_images() -> Result<()> {
         use privchat_internal::authority::ProjectedTimeline;
         use privchat_internal::timeline::{MessageDeliveryReceiptRecord, ReadCursor};
@@ -115,7 +135,7 @@ mod tests {
             }))?,
         ] {
             let local = BusinessImage::decode(bytes.clone())?;
-            assert_eq!(routes::classify(&bytes)?.partition, local.partition()?);
+            assert_eq!(privchat_msg::image::placement(&bytes, routes::classify)?.partition, local.partition()?);
             let remote = RemoteDecoder::decode(bytes.clone())?;
             let RouteWrite::Check { partition, epoch } = RemoteDecoder::route(&config, &ctx, &remote)? else {
                 anyhow::bail!("missing partition check")

@@ -570,6 +570,7 @@ pub fn split_response(b: Bytes) -> Result<(Option<Binding>, Bytes)> {
     Ok((serde_json::from_slice(&b[2..n])?, b.slice(n..)))
 }
 
+pub mod channel_record;
 pub mod timeline;
 /// Opt-in diagnostics shared by the Gate and Msg binaries.
 pub mod timing;

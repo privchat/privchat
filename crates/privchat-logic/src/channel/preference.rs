@@ -1,30 +1,11 @@
 //! One field per record. Odd opcodes clear and even opcodes set the field.
 use anyhow::{ensure, Result};
-use serde::{Deserialize, Serialize};
+use super::{record, Planned};
 use sqlx::{PgPool, Postgres, Transaction};
 
-#[derive(Serialize, Deserialize)]
-pub struct Change {
-    pub channel: i64,
-    user: i64,
-    op: u8,
-    at: i64,
-    version: i64,
-}
+pub type Change = Planned<record::Preference>;
 
 impl Change {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.channel > 0
-                && self.user > 0
-                && (1..=6).contains(&self.op)
-                && self.at > 0
-                && self.version > 0,
-            "invalid channel preference"
-        );
-        Ok(())
-    }
-
     pub async fn preview(pool: &PgPool, channel: i64, user: i64, op: u8) -> Result<Option<Self>> {
         ensure!(
             channel > 0 && user > 0 && (1..=6).contains(&op),
@@ -39,13 +20,13 @@ impl Change {
  (c.channel_type=0 AND $2 IN (c.direct_user1_id,c.direct_user2_id)) OR
  (c.channel_type=1 AND EXISTS(SELECT 1 FROM privchat_group_members m WHERE m.group_id=c.group_id AND m.user_id=$2 AND m.left_at IS NULL)))")
  .bind(channel).bind(user).bind(i32::from(op)).bind(op%2==0).fetch_one(pool).await?;
-        Ok((version != 0).then(|| Self {
+        Ok((version != 0).then(|| Planned(record::Preference {
             channel,
             user,
             op,
             at: chrono::Utc::now().timestamp_millis(),
             version,
-        }))
+        })))
     }
 
     pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
@@ -209,13 +190,13 @@ fn decode(b: &[u8], channel: i64, user: i64, op: u8) -> Result<Option<Change>> {
     if b.len() == 17 {
         return Ok(None);
     }
-    let c = Change {
+    let c = Planned(record::Preference {
         channel,
         user,
         op,
         at: i64::from_be_bytes(b[17..25].try_into()?),
         version: i64::from_be_bytes(b[25..].try_into()?),
-    };
+    });
     c.validate()?;
     Ok(Some(c))
 }

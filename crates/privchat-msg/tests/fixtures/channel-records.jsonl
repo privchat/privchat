@@ -1,0 +1,4 @@
+{"CreateGroup":{"channel":7,"owner":1,"name":"chat","description":null,"capacity":3,"qr":"abc","created":1,"group_version":4,"channel_version":5,"members":[1,2],"member_versions":[3,4],"user_versions":[6,7]}}
+{"CreateDirect":{"channel":7,"left":1,"right":2,"source":"invite","source_id":"42","created":3,"versions":[4,5,6]}}
+{"RepairDirect":{"channel":7,"left":1,"right":2,"updated":3,"versions":[0,4]}}
+{"Preference":{"channel":7,"user":2,"op":4,"at":5,"version":6}}

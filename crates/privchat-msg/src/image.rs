@@ -8,8 +8,57 @@ use crate::{
     storage::{suffix::Timeline, Effects},
 };
 use anyhow::{Context, Result};
+use privchat_internal::channel_record;
 use privchat_internal::ports::{ProjectionWire, RouteWrite};
 use std::marker::PhantomData;
+
+pub struct Placement {
+    pub partition: usize,
+    pub delivery: bool,
+    pub scope: Option<(u64, u64)>,
+}
+
+/// Only the canonical encoding takes the independent Msg path. Legacy
+/// spellings and commands not yet migrated still require a domain decoder.
+pub fn placement(
+    bytes: &[u8],
+    domain: impl FnOnce(&[u8]) -> Result<Placement>,
+) -> Result<Placement> {
+    if let Some(record) = decode_timeline(bytes)? {
+        let (channel, delivery, scope) = match record {
+            Timeline::V1(event) => {
+                let scope = event.message_scope();
+                if scope.is_none() {
+                    event.validate()?;
+                }
+                (
+                    event.commit["channel_id"]
+                        .as_u64()
+                        .context("missing channel")?,
+                    false,
+                    scope,
+                )
+            }
+            Timeline::Delivered(receipt) => {
+                receipt.validate()?;
+                (receipt.channel_id, true, None)
+            }
+        };
+        return Ok(Placement {
+            partition: channel_partition(channel),
+            delivery,
+            scope,
+        });
+    }
+    if let Some(metadata) = barrier(bytes)? {
+        return Ok(Placement {
+            partition: metadata.partition.unwrap_or(0),
+            delivery: false,
+            scope: None,
+        });
+    }
+    domain(bytes)
+}
 
 pub struct Metadata {
     pub partition: Option<usize>,
@@ -22,11 +71,18 @@ pub trait Business: 'static {
 
 /// Only exact canonical tags take this path. An unfamiliar spelling is
 /// decoded by the full application codec, never treated as a no-op.
-pub fn timeline(bytes: &[u8]) -> Result<Option<(Effects, u64)>> {
+fn decode_timeline(bytes: &[u8]) -> Result<Option<Timeline>> {
     if !bytes.starts_with(br#"{"V1":"#) && !bytes.starts_with(br#"{"Delivered":"#) {
         return Ok(None);
     }
-    Ok(Some(match serde_json::from_slice(bytes)? {
+    Ok(Some(serde_json::from_slice(bytes)?))
+}
+
+pub fn timeline(bytes: &[u8]) -> Result<Option<(Effects, u64)>> {
+    let Some(record) = decode_timeline(bytes)? else {
+        return Ok(None);
+    };
+    Ok(Some(match record {
         Timeline::V1(event) => {
             event.validate()?;
             (
@@ -58,6 +114,10 @@ pub fn timeline(bytes: &[u8]) -> Result<Option<(Effects, u64)>> {
 // positions. Never accept them in the speculative suffix decoder.
 #[derive(serde::Deserialize)]
 enum Barrier {
+    CreateGroup(Box<channel_record::CreateGroup>),
+    CreateDirect(channel_record::CreateDirect),
+    RepairDirect(channel_record::RepairDirect),
+    Preference(channel_record::Preference),
     ReadCursor(privchat_internal::timeline::ReadCursor),
     SendDenied {
         channel: i64,
@@ -70,11 +130,31 @@ enum Barrier {
 pub fn barrier(bytes: &[u8]) -> Result<Option<Metadata>> {
     if !bytes.starts_with(br#"{"ReadCursor":"#)
         && !bytes.starts_with(br#"{"SendDenied":"#)
+        && !bytes.starts_with(br#"{"CreateGroup":"#)
+        && !bytes.starts_with(br#"{"CreateDirect":"#)
+        && !bytes.starts_with(br#"{"RepairDirect":"#)
+        && !bytes.starts_with(br#"{"Preference":"#)
         && bytes != br#""Rejected""#
     {
         return Ok(None);
     }
     let channel = match serde_json::from_slice(bytes)? {
+        Barrier::CreateGroup(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
+        Barrier::CreateDirect(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
+        Barrier::RepairDirect(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
+        Barrier::Preference(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
         Barrier::ReadCursor(change) => {
             change.validate()?;
             Some(change.channel as u64)
@@ -192,6 +272,37 @@ mod tests {
             br#"{"SendDenied":{"channel":7,"sender":3,"membership_version":-1}}"#,
         ] {
             assert!(common(bytes).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn channel_commands_are_validated_without_a_domain_decoder() -> Result<()> {
+        let invalid = [
+            ("member_versions", serde_json::json!([3, 3])),
+            ("versions", serde_json::json!([1, 3, 2])),
+            ("versions", serde_json::json!([0, 0])),
+            ("op", serde_json::json!(7)),
+        ];
+        let records = include_str!("../tests/fixtures/channel-records.jsonl");
+        assert_eq!(records.lines().count(), invalid.len());
+        for (line, (field, value)) in records.lines().zip(invalid) {
+            let bytes = line.as_bytes();
+            let route = placement(bytes, |_| panic!("called domain decoder"))?;
+            assert_eq!(route.partition, channel_partition(7));
+            assert!(!route.delivery && route.scope.is_none());
+            let (effects, meta) = common(bytes)?.unwrap();
+            assert!(effects.requires_projection && effects.position.is_none());
+            assert_eq!(meta.partition, Some(route.partition));
+            assert!(!meta.boundary);
+            assert!(serde_json::from_slice::<Timeline>(bytes).is_err());
+            assert_eq!(Decoder::decode(bytes.to_vec())?.into_wire()?, bytes);
+            let mut bad: serde_json::Value = serde_json::from_slice(bytes)?;
+            bad.as_object_mut().unwrap().values_mut().next().unwrap()[field] = value;
+            let data = serde_json::to_vec(&bad)?;
+            assert!(placement(&data, |_| panic!("invalid tag fell through")).is_err());
+            assert!(common(&data).is_err());
+            assert!(Decoder::decode(data).is_err());
         }
         Ok(())
     }

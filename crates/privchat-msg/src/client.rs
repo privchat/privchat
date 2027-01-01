@@ -21,11 +21,7 @@ use tokio::{
     time::timeout,
 };
 
-pub struct Placement {
-    pub partition: usize,
-    pub delivery: bool,
-    pub scope: Option<(u64, u64)>,
-}
+pub use kernel::image::Placement;
 
 pub struct Hooks {
     pub classify: fn(&[u8]) -> Result<Placement>,
@@ -280,7 +276,10 @@ impl Client {
     }
 
     pub async fn route(&self, bytes: Vec<u8>) -> Result<(usize, u64)> {
-        self.route_with(bytes, self.hooks.classify).await
+        self.route_with(bytes, |data| {
+            kernel::image::placement(data, self.hooks.classify)
+        })
+        .await
     }
 
     async fn route_with(

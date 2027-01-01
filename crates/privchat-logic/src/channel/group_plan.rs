@@ -156,7 +156,7 @@ fn moderation_group_plan_binds_all_fields_and_rejects_partial_frames() -> Result
     GroupIntent::decode(&data)?;
     data.push(0);
     assert!(GroupIntent::decode(&data).is_err());
-    let mut cmd = CreateGroup {
+    let mut cmd = Planned(record::CreateGroup {
         channel: 9,
         owner: 2,
         capacity: 2,
@@ -169,7 +169,7 @@ fn moderation_group_plan_binds_all_fields_and_rejects_partial_frames() -> Result
         channel_version: 1,
         member_versions: vec![1, 2],
         user_versions: vec![2, 3],
-    };
+    });
     let wire = |cmd: &CreateGroup| {
         let mut data = vec![1];
         GroupIntent::codec(262143)
@@ -184,10 +184,10 @@ fn moderation_group_plan_binds_all_fields_and_rejects_partial_frames() -> Result
     }
     data.push(0);
     assert!(req.accept(&data).is_err());
-    cmd.members[1] = 4;
+    cmd.0.members[1] = 4;
     assert!(req.accept(&wire(&cmd)).is_err());
-    cmd.members[1] = 3;
-    cmd.member_versions[1] = 1;
+    cmd.0.members[1] = 3;
+    cmd.0.member_versions[1] = 1;
     assert!(req.accept(&wire(&cmd)).is_err());
     Ok(())
 }

@@ -44,58 +44,24 @@ pub struct InitialGroup<'a> {
     pub capacity: usize,
 }
 
+use privchat_internal::channel_record as record;
+
+// Keep the existing Logic planning and persistence API around the frozen
+// record. Callers may inspect a plan but cannot mutate the approved values.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct CreateGroup {
-    pub channel: i64,
-    owner: i64,
-    name: String,
-    description: Option<String>,
-    capacity: i32,
-    qr: String,
-    created: i64,
-    group_version: i64,
-    channel_version: i64,
-    members: Vec<i64>,
-    member_versions: Vec<i64>,
-    user_versions: Vec<i64>,
+#[serde(transparent)]
+pub struct Planned<T>(T);
+
+impl<T> std::ops::Deref for Planned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
-impl CreateGroup {
-    pub fn validate(&self) -> Result<()> {
-        let n = self.members.len();
-        ensure!(
-            self.channel > 0
-                && self.owner > 0
-                && self.created > 0
-                && !self.name.trim().is_empty()
-                && self.name.chars().count() <= 128
-                && !self.qr.is_empty()
-                && self.qr.len() <= 16
-                && self.capacity > 0
-                && n <= self.capacity as usize
-                && self.members.binary_search(&self.owner).is_ok()
-                && self.members.first().is_some_and(|v| *v > 0)
-                && self.members.windows(2).all(|w| w[0] < w[1]),
-            "invalid initial group"
-        );
-        ensure!(
-            self.group_version > 0
-                && self.channel_version > 0
-                && self.member_versions.len() == n
-                && self.user_versions.len() == n
-                && self
-                    .member_versions
-                    .iter()
-                    .chain(&self.user_versions)
-                    .all(|v| *v > 0)
-                && self.member_versions.windows(2).all(|w| w[0] < w[1])
-                && self.user_versions.windows(2).all(|w| w[0] < w[1])
-                && self.user_versions[0] > self.channel_version,
-            "invalid initial sync versions"
-        );
-        Ok(())
-    }
+pub type CreateGroup = Planned<record::CreateGroup>;
 
+impl CreateGroup {
     pub async fn plan(
         tx: &mut Transaction<'_, Postgres>,
         req: InitialGroup<'_>,
@@ -126,7 +92,7 @@ impl CreateGroup {
         let versions:Vec<(i64,i64)>=sqlx::query_as("SELECT nextval('privchat_group_member_sync_version_seq'),nextval('privchat_channel_entity_sync_version_seq') FROM generate_series(1,$1::integer)")
             .bind(i32::try_from(members.len())?).fetch_all(&mut **tx).await?;
         let (member_versions, user_versions) = versions.into_iter().unzip();
-        let command = Self {
+        let command = Planned(record::CreateGroup {
             channel,
             owner,
             name: req.name.context("missing group name")?.to_owned(),
@@ -139,7 +105,7 @@ impl CreateGroup {
             members,
             member_versions,
             user_versions,
-        };
+        });
         command.validate()?;
         Ok(command)
     }
@@ -175,36 +141,9 @@ impl CreateGroup {
         Ok(())
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
-pub struct CreateDirect {
-    pub channel: i64,
-    left: i64,
-    right: i64,
-    source: Option<String>,
-    source_id: Option<String>,
-    created: i64,
-    versions: [i64; 3],
-}
+pub type CreateDirect = Planned<record::CreateDirect>;
 
 impl CreateDirect {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.channel > 0
-                && self.left > 0
-                && self.left < self.right
-                && self.created > 0
-                && self.versions[0] > 0
-                && self.versions.windows(2).all(|w| w[0] < w[1])
-                && self.source.as_ref().is_none_or(|s| s.chars().count() <= 64)
-                && self
-                    .source_id
-                    .as_ref()
-                    .is_none_or(|s| s.chars().count() <= 256),
-            "invalid direct channel"
-        );
-        Ok(())
-    }
-
     pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id,create_source,create_source_id,created_at,updated_at,sync_version)
             VALUES($1,0,$2,$3,$4,$5,$6,$6,$7)")
@@ -251,15 +190,15 @@ impl CreateDirect {
             if a == 0 && b == 0 {
                 return Ok(DirectPlan::Existing(channel.try_into()?));
             }
-            return Ok(DirectPlan::Repair(RepairDirect {
+            return Ok(DirectPlan::Repair(Planned(record::RepairDirect {
                 channel, left, right, updated: chrono::Utc::now().timestamp_millis(),
                 versions: [a, b],
-            }));
+            })));
         }
         let (channel,a,b,c)=sqlx::query_as("SELECT nextval('privchat_channels_channel_id_seq'),
             nextval('privchat_channel_entity_sync_version_seq'),nextval('privchat_channel_entity_sync_version_seq'),
             nextval('privchat_channel_entity_sync_version_seq')").fetch_one(&mut **tx).await?;
-        Ok(DirectPlan::New(Self {
+        Ok(DirectPlan::New(Planned(record::CreateDirect {
             channel,
             left,
             right,
@@ -267,30 +206,14 @@ impl CreateDirect {
             source_id: source_id.map(str::to_owned),
             created: chrono::Utc::now().timestamp_millis(),
             versions: [a, b, c],
-        }))
+        })))
     }
 }
 
 /// Repair missing user views without changing channel history or settings.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RepairDirect {
-    pub channel: i64,
-    left: i64,
-    right: i64,
-    updated: i64,
-    // Zero preserves an existing side, positive values are frozen at planning.
-    versions: [i64; 2],
-}
+pub type RepairDirect = Planned<record::RepairDirect>;
 
 impl RepairDirect {
-    pub fn validate(&self) -> Result<()> {
-        let [a, b] = self.versions;
-        ensure!(self.channel > 0 && self.left > 0 && self.left < self.right
-            && self.updated > 0 && a >= 0 && b >= 0 && a != b,
-            "invalid direct repair");
-        Ok(())
-    }
-
     pub async fn persist(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         self.validate()?;
         sqlx::query_scalar::<_, i64>(
@@ -410,14 +333,14 @@ impl DirectPlan {
             return Ok(Self::Existing(number(17) as u64));
         }
         if data[0] == 3 {
-            let cmd = RepairDirect {
+            let cmd = Planned(record::RepairDirect {
                 channel: number(17), left, right, updated: number(25),
                 versions: [number(33), number(41)],
-            };
+            });
             cmd.validate()?;
             return Ok(Self::Repair(cmd));
         }
-        let cmd = CreateDirect {
+        let cmd = Planned(record::CreateDirect {
             channel: number(17),
             left,
             right,
@@ -425,7 +348,7 @@ impl DirectPlan {
             source_id: source_id.map(str::to_owned),
             created: number(25),
             versions: [number(33), number(41), number(49)],
-        };
+        });
         cmd.validate()?;
         Ok(Self::New(cmd))
     }
@@ -434,7 +357,7 @@ impl DirectPlan {
 #[cfg(all(test, feature = "directory-link"))]
 #[test]
 fn moderation_direct_reply_is_bound_to_pair_and_version_order() {
-    let cmd = DirectPlan::New(CreateDirect {
+    let cmd = DirectPlan::New(Planned(record::CreateDirect {
         channel: 9,
         left: 2,
         right: 3,
@@ -442,7 +365,7 @@ fn moderation_direct_reply_is_bound_to_pair_and_version_order() {
         source_id: None,
         created: 8,
         versions: [1, 2, 3],
-    });
+    }));
     let mut wire = cmd.reply(2, 3).unwrap();
     let decode = |data: &[u8]| DirectPlan::decode(data, 2, 3, None, None);
     assert!(matches!(decode(&wire), Ok(DirectPlan::New(_))));
@@ -452,9 +375,9 @@ fn moderation_direct_reply_is_bound_to_pair_and_version_order() {
     assert!(DirectPlan::decode(&wire, 2, 4, None, None).is_err());
     wire[56] = 2;
     assert!(decode(&wire).is_err());
-    let repair = DirectPlan::Repair(RepairDirect {
+    let repair = DirectPlan::Repair(Planned(record::RepairDirect {
         channel: 9, left: 2, right: 3, updated: 12, versions: [0, 11],
-    });
+    }));
     assert!(repair.reply(2, 4).is_err());
     let mut payload = repair.reply(2, 3).unwrap();
     assert!(matches!(decode(&payload), Ok(DirectPlan::Repair(_))));

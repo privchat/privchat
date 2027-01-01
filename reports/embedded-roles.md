@@ -5068,3 +5068,30 @@ observed. Voters agreed through [201, 238, 224, 226]. In the two-group
 routed test, promotion and leader loss preserved the message ID, one
 commit and equal prefixes [54, 17]. The whole check took 23.166 s with
 the older SDK. Release capacity and soak results remain separate.
+
+### Channel records shared by Msg and Logic
+
+The internal crate owns the frozen field layouts and deterministic checks
+for CreateGroup, CreateDirect, RepairDirect and Preference. Logic still
+selects authorized participants, allocates versions, runs rollback previews
+and applies the SQL transactions. Its transparent plan wrapper keeps the
+existing planning and persistence methods.
+
+For these canonical records Msg uses the shared checks in multi-group
+placement, WAL inspection and remote projection. They have no message
+position and require projection before speculative reads can advance.
+The multi-group byte path also recognizes ordinary V1 and Delivered records
+without the root decoder. Noncanonical encodings and other domain variants
+still use the application adapter. The single-group enqueue path is unchanged.
+
+The four archived records round-tripped byte for byte through Logic.
+Msg rejected invalid versions and preference operations without invoking
+the domain fallback. Tests passed for the Msg library (112), executable
+(111), Logic library (40), three PostgreSQL recovery cases and the isolated
+directory moderation case. The local multi-Gate run used dev Msg and Logic
+with 3507a9e Gate and File and SDK 162e366. Standalone Direct creation,
+retry, preference writes and two File publications passed. The two-group
+routed run replaced Logic, promoted PostgreSQL and switched from leader 1
+to 2. Preferences recovered and Direct repair replicated. ACK loss resulted
+in one commit and identical voter prefixes [54, 17]. The full recovery
+check took 23.077 s. These are functional results with the older SDK.
