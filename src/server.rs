@@ -451,13 +451,10 @@ impl ChatServer {
         let id = crate::config::SYSTEM_USER_ID;
         // User::from_db_row infers a role for reserved IDs. Check the actual
         // stored type before allowing this account to send system notices.
-        let stored: Option<i16> = sqlx::query_scalar(
-            "SELECT COALESCE(user_type,0::smallint) FROM privchat_users WHERE user_id=$1",
-        )
-        .bind(id as i64)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| ServerError::Database(e.to_string()))?;
+        let stored = privchat_logic::identity::system_sender::Reads { pool, remote: None }
+            .check(id as i64)
+            .await
+            .map_err(|e| ServerError::Database(e.to_string()))?;
         if let Some(kind) = stored {
             if kind != 1 {
                 return Err(ServerError::Internal(

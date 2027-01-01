@@ -179,7 +179,7 @@ impl Request {
             }
             Self::Pair(a, b) => Reply::Pair(pair(pool, a, b).await?),
             Self::Check(id) => Reply::Check(
-                sqlx::query_scalar("SELECT user_type FROM privchat_users WHERE user_id=$1")
+                sqlx::query_scalar("SELECT COALESCE(user_type,0::smallint) FROM privchat_users WHERE user_id=$1")
                     .bind(id)
                     .fetch_optional(pool)
                     .await?,

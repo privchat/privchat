@@ -42,8 +42,29 @@ async fn ordered_creation_update_reuse_and_disable() -> Result<()> {
     assert_ne!(first.id, other.id);
     repo.update_last_login(first.id, 123).await?;
     repo.delete(other.id).await?;
-    repo.create_with_id(&User::new(12345, "account_fixed".into()))
-        .await?;
+    let mut fixed = User::new(12345, "account_fixed".into());
+    fixed.email = Some("fixed@example.invalid".into());
+    repo.create_with_id(&fixed).await?;
+    let mut duplicate = User::new(12345, "ACCOUNT_BETA".into());
+    assert!(matches!(
+        repo.create_with_id(&duplicate).await,
+        Err(privchat::error::DatabaseError::DuplicateEntry(reason))
+            if reason == "User with id 12345 already exists"
+    ));
+    duplicate.id += 1;
+    duplicate.email = Some("FIXED@example.invalid".into());
+    duplicate.username = Some("ACCOUNT_FIXED".into());
+    assert!(matches!(
+        repo.create_with_id(&duplicate).await,
+        Err(privchat::error::DatabaseError::DuplicateEntry(reason))
+            if reason == "Username already exists"
+    ));
+    duplicate.username = None;
+    assert!(matches!(
+        repo.create(&duplicate).await,
+        Err(privchat::error::DatabaseError::DuplicateEntry(reason))
+            if reason == "Email already exists"
+    ));
     let log = recorder.log.lock().unwrap().clone();
     assert_eq!(log.len(), 6);
     for i in [1, 3, 4] {

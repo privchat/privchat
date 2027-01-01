@@ -735,6 +735,8 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
         sql("""INSERT INTO privchat_users(user_id,username,user_type,qr_key)
                SELECT 9000000000000000000 + i,'sender_fixture_'||i,1+(i%2),'sender_'||i
                FROM generate_series(1,129) AS i""")
+        sql("""INSERT INTO privchat_users(user_id,username,user_type,qr_key)
+               VALUES (9000000000000000130,'sender_fixture_null',NULL,'sender_null')""")
     listing("", 401, False)
     offset = pg_log.stat().st_size
     items = listing("")["items"]
@@ -745,13 +747,16 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
     reject(ordinary, 400)
     reject(2**63 - 1, 404)
     reject(2**63, 400)
+    if stall:
+        reject(9000000000000000130, 400)
     with pg_log.open("rb") as stream:
         stream.seek(offset)
         data = stream.read()
     prefix = rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: "
     if not re.search(prefix + rb"SELECT user_id,username,display_name,avatar_url,user_type FROM privchat_users", data):
         raise ValueError("missing remote sender listing")
-    if len(re.findall(prefix + rb"SELECT user_type FROM privchat_users WHERE user_id=\$1[ \t]*$", data)) != 2:
+    sender_sql = b"SELECT COALESCE(user_type,0::smallint) FROM privchat_users WHERE user_id=$1"
+    if len(re.findall(prefix + re.escape(sender_sql) + rb"[ \t]*$", data)) != (3 if stall else 2):
         raise ValueError("missing remote sender checks")
     if revoke:
         missing = dict(channel_id=2**63 - 1, content=marker)
@@ -777,7 +782,7 @@ def verify_system_senders(db, admin, sql, pg_log, *, stall=False, revoke=False, 
                 relation='privchat_users'::regclass AND mode='AccessExclusiveLock')""") == "t", 2)
             attempt = workers.submit(reject, ordinary, 500)
             until(lambda: sql("""SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name='logic-planner'
-                AND wait_event_type='Lock' AND query LIKE 'SELECT user_type FROM privchat_users%')""") == "t", 2)
+                AND wait_event_type='Lock' AND query LIKE 'SELECT COALESCE(user_type,0::smallint) FROM privchat_users%')""") == "t", 2)
             attempt.result(timeout=2)
             lock.result(timeout=5)
         reject(ordinary, 400)
@@ -1462,7 +1467,7 @@ class Acceptance:
                     "claim": b"UPDATE public.privchat_login_notices n SET due_at",
                     "create": b"INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id",
                     "read": b"SELECT channel_id,direct_user1_id,direct_user2_id,last_message_id",
-                    "sender": b"SELECT user_type FROM privchat_users WHERE user_id=$1",
+                    "sender": b"SELECT COALESCE(user_type,0::smallint) FROM privchat_users WHERE user_id=$1",
                     "dedup": b"INSERT INTO privchat_message_dedup",
                 }
                 print("login notice SQL tail occurrences",

@@ -5490,3 +5490,30 @@ The standalone Msg discovery run passed with two Gates, remote Logic and
 two File owners. It checked signed HTTPS range downloads on three objects,
 resumed the original upload session after killing its owner and reconciled
 13 messages. A stalled stats request did not block an authorized send.
+
+### Account creation and system sender checks
+
+Embedded Logic now checks the stored sender type and performs both forms
+of account insertion. The compatibility caller supplies the transaction,
+retains account ordering and submits the prepared image for Raft. The
+three possible duplicate checks use a single SQL statement. This reduces
+round trips for new accounts with multiple keys. It does not measure
+message throughput or eliminate the compatibility process's pool.
+
+The isolated PostgreSQL account fixture rejected duplicate IDs and
+case-insensitive names and emails in order, recorded exactly six changes,
+rejected out-of-order replay and compared every restored user row after
+duplicate replay. The kernel ran 126 tests, split CLI one, Msg binary 113
+plus three PostgreSQL cases and regional account replay one. The script
+suites passed 99 tests. The wire benchmark, volume-full test and subprocess
+fixture were not run in this round.
+
+The initial routed run failed the SQL audit because it expected the old
+sender query. The revised audit matches the exact Logic role and query
+with COALESCE and requires an extra rejected send from a NULL-type account
+in the stall fixture. On rerun, Logic replacement and PostgreSQL promotion
+passed. Routed lost-ACK recovery took 17.136 s with identical voter
+prefixes [54, 17]. Direct recovery took 10.847 s at [31, 15]. Both
+recovered the original ID with one commit. The standalone Msg directory
+run reconciled 13 messages and two File publications. These local dev
+runs are functional tests, not release latency measurements.

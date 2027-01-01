@@ -70,3 +70,19 @@ else
     status=$?
     if [[ $status != 1 ]]; then exit "$status"; fi
 fi
+
+# Startup supplies the transaction context. Sender checks and account inserts
+# are owned by Logic even when embedded in the compatibility application.
+for rule in startup accounts; do
+    case "$rule" in
+        startup) pattern='sqlx::(query|raw_sql)'; files=(src/server.rs src/server/*.rs) ;;
+        accounts) pattern='insert[[:space:]]+into[[:space:]]+(public\.)?privchat_users([[:space:](]|$)'; files=(src/repository/user_repo.rs) ;;
+    esac
+    if grep -Ein "$pattern" "${files[@]}"; then
+        echo "$rule storage queries belong in privchat-logic" >&2
+        exit 1
+    else
+        status=$?
+        if [[ $status != 1 ]]; then exit "$status"; fi
+    fi
+done

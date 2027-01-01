@@ -1,5 +1,6 @@
 //! Account and session projections. Ordering and Raft submission stay with Msg.
 pub mod account;
+pub mod create;
 pub mod device;
 pub mod device_id;
 pub mod login;
