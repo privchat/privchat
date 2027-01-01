@@ -21,3 +21,4 @@ pub mod s3_backend;
 pub mod proxy;
 pub mod publication;
 pub mod attachment_verify;
+pub mod multipart;

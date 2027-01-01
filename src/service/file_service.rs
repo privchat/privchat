@@ -75,29 +75,7 @@ pub struct FileService {
     s3_direct: Arc<std::sync::RwLock<Option<Arc<S3DirectUploadWiring>>>>,
 }
 
-/// S3 直传的一份接线（RESUMABLE §8.7）：控制面后端与对象探测同源同配置，
-/// 建会话时冻结的 `storage_source_id`/`bucket` 都从这里取。
-pub struct S3DirectUploadWiring {
-    pub source_id: u32,
-    pub bucket: String,
-    /// 桶内目录前缀（已去掉首尾 `/`；空串 = 桶根）。
-    pub path_prefix: String,
-    pub backend: Arc<dyn crate::service::numbered_parts::NumberedPartBackend>,
-    pub probe: Arc<dyn crate::service::final_object_probe::FinalObjectProbe>,
-}
-
-impl S3DirectUploadWiring {
-    /// final 对象 key = `path_prefix/file_path`（与 OpenDAL `root` 口径同源：
-    /// 回读/建行后通过 OpenDAL 访问同一对象时坐标一致）。
-    pub fn object_key(&self, file_path: &str) -> String {
-        if self.path_prefix.is_empty() {
-            file_path.to_string()
-        } else {
-            format!("{}/{}", self.path_prefix, file_path)
-        }
-    }
-}
-
+pub use privchat_file::multipart::S3DirectUploadWiring;
 
 /// 崩溃注入点。**只在 debug 构建里存在**，release 是空函数。
 ///

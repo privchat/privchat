@@ -24,8 +24,7 @@ use serde_json::Value;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
 use crate::service::chunked_upload::{
-    new_session_ids, remove_s3_anchor, s3_part_geometry, select_transport, hold_s3_anchor,
-    ChunkedSession, NewSession, S3Anchor, S3DirectGate, S3SessionSetup, BASE_UNIT,
+    s3_part_geometry, select_transport, NewSession, S3DirectGate, BASE_UNIT,
     TRANSPORT_S3_MULTIPART_V1,
 };
 use crate::service::file_service::FileService;
@@ -66,8 +65,7 @@ pub async fn request_chunked_upload_token(
         config: &services.config,
     };
     let response = issue_chunked_upload_token(&narrowed, user_id, request).await?;
-    serde_json::to_value(response)
-        .map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
+    serde_json::to_value(response).map_err(|e| RpcError::internal(format!("序列化响应失败: {}", e)))
 }
 
 /// 签发的真实接线（RESUMABLE_UPLOAD_SPEC §2.2/§8.2）：参数校验 → 🔴 协商集合校验与
@@ -80,7 +78,9 @@ pub async fn issue_chunked_upload_token(
     let file_type = FileType::from_str(&request.file_type)
         .ok_or_else(|| RpcError::validation(format!("无效的文件类型: {}", request.file_type)))?;
     if request.plaintext_size <= 0 {
-        return Err(RpcError::validation("plaintext_size 必须大于 0".to_string()));
+        return Err(RpcError::validation(
+            "plaintext_size 必须大于 0".to_string(),
+        ));
     }
     let max_size = file_type.max_size_bytes() as i64;
     if request.plaintext_size > max_size {
@@ -189,7 +189,7 @@ pub async fn issue_chunked_upload_token(
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             let response = FileRequestChunkedUploadTokenResponse {
-        attachment_key: services.attachment_key.clone(),
+                attachment_key: services.attachment_key.clone(),
                 already_exists: true,
                 claim_token: Some(claim_token),
                 ..Default::default()
@@ -234,159 +234,47 @@ pub async fn issue_chunked_upload_token(
     };
 
     // ---- 2.2 建会话 ----
-    // S3 直传的真实签发链路（RESUMABLE §2.2，第十六/十七轮评审）：
-    // 选源/门禁在 select_transport 里已过 → 先 `CreateMultipartUpload`（对象
-    // metadata 写会话 id、声明逐片 SHA256）→ 🔴 立即落盘恢复锚点 → 再写 manifest
-    // （含全部冻结字段，含 `storage_source_id`）。不变式：MPU 存在 ⇒ 锚点在或
-    // manifest 可读；任何一步失败都不吞掉清理失败，错误带可恢复引用。
+    let input = NewSession {
+        uploader_id: user_id,
+        // token 冻结的身份原样落进 manifest：complete 不再向客户端要这些值。
+        plaintext_sha256: sha256.clone(),
+        plaintext_size: request.plaintext_size as u64,
+        format_version: attachment_format_version,
+        encryption_key_id: attachment_key_id.unwrap_or_default(),
+        chunk_plain_size,
+        // 🔴 会话的 total_size 是**密文**长度：它决定分片几何、区间网格、
+        // complete 时的权威长度核对。用明文长度的话，客户端按它切片、
+        // 服务端按它算几何，而实际要传的字节多出一个封装头——每一次分片
+        // 上传都会在 complete 的长度核对上终局失败。
+        total_size: frozen.sealed_size as u64,
+        file_type: file_type.as_str().to_string(),
+        business_type: request.business_type,
+        filename,
+        mime_type,
+        reserved_file_id,
+        // manifest 记下协商结果：status/complete/abort 与 /files/part-url
+        // 的端点强绑定（RESUMABLE §8.3）都按它分流。
+        transport: transport.clone(),
+        s3: None,
+    };
     let (upload_id, token, expires_at, owner_url) = if transport == TRANSPORT_S3_MULTIPART_V1 {
         let wiring = s3_wiring.ok_or_else(|| {
             RpcError::internal("S3 直传门禁状态不一致：选中了 transport 但接线缺失".to_string())
         })?;
-        let (part_size, total_parts) = s3_part_geometry(frozen.sealed_size as u64);
-        let file_path = services
-            .file_service
-            .generate_file_path(&sha256, &file_type, &filename);
-        let final_key = wiring.object_key(&file_path);
-        let ids = new_session_ids();
-        let upload_id = ids.upload_id.clone();
-        let reference = wiring
-            .backend
-            .create(&ids.upload_id, &wiring.bucket, &final_key, frozen.sealed_size as u64)
+        let file_path =
+            services
+                .file_service
+                .generate_file_path(&sha256, &file_type, &input.filename);
+        let (id, token, expiry) = wiring
+            .issue(&session_root, &file_path, input)
             .await
-            .map_err(|e| {
-                RpcError::internal(format!("创建 S3 分片上传失败，请稍后重试: {e:?}"))
-            })?;
-        // 🔴 MPU 已建：恢复锚点立即落盘（第十七轮评审 P1）。之后无论 manifest 成败、
-        // 进程是否崩溃，扫描器都能凭锚点找回并处置这个 MPU。
-        let anchor = S3Anchor {
-            bucket: wiring.bucket.clone(),
-            final_key: final_key.clone(),
-            provider_upload_id: reference.provider_upload_id.clone(),
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0) as i64,
-        };
-        let _issuance = match hold_s3_anchor(&session_root, &upload_id, &anchor) {
-            Ok(guard) => guard,
-            Err(e) => {
-                // 锚都落不了盘：立即 abort；abort 也失败则错误必须带上可恢复引用。
-                return Err(match wiring.backend.abort(&reference).await {
-                    Ok(()) => RpcError::internal(format!(
-                        "创建 S3 分片上传会话失败（本地锚点写入失败: {e}），已清理，请重试"
-                    )),
-                    Err(ae) => {
-                        tracing::error!(
-                            "S3 签发：锚点写入失败且 abort 失败，桶内遗留 MPU：bucket={} key={} uploadId={}：{e} / {ae:?}",
-                            wiring.bucket,
-                            final_key,
-                            reference.provider_upload_id
-                        );
-                        RpcError::internal(format!(
-                            "创建 S3 分片上传会话失败且清理失败，请联系管理员（恢复信息: bucket={} key={} uploadId={}）",
-                            wiring.bucket, final_key, reference.provider_upload_id
-                        ))
-                    }
-                });
-            }
-        };
-        let created = ChunkedSession::create_with_ids(
-            &session_root,
-            ids,
-            NewSession {
-                uploader_id: user_id,
-                // token 冻结的身份原样落进 manifest：complete 不再向客户端要这些值。
-                plaintext_sha256: sha256.clone(),
-                plaintext_size: request.plaintext_size as u64,
-                format_version: attachment_format_version,
-                encryption_key_id: attachment_key_id.unwrap_or_default(),
-                chunk_plain_size,
-                // 🔴 会话的 total_size 是**密文**长度：它决定分片几何、区间网格、
-                // complete 时的权威长度核对。用明文长度的话，客户端按它切片、
-                // 服务端按它算几何，而实际要传的字节多出一个封装头——每一次分片
-                // 上传都会在 complete 的长度核对上终局失败。
-                total_size: frozen.sealed_size as u64,
-                file_type: file_type.as_str().to_string(),
-                business_type: request.business_type,
-                filename,
-                mime_type,
-                reserved_file_id,
-                transport: transport.clone(),
-                s3: Some(S3SessionSetup {
-                    part_size,
-                    total_parts,
-                    bucket: wiring.bucket.clone(),
-                    final_key,
-                    provider_upload_id: reference.provider_upload_id.clone(),
-                    storage_source_id: wiring.source_id,
-                }),
-            },
-        );
-        match created {
-            Ok((session, token, expiry)) => {
-                // manifest 可读 ⇒ 锚点使命结束；删失败只告警，锚点 GC 会收（看到
-                // manifest 健在即删）。
-                if let Err(e) = remove_s3_anchor(&session_root, &upload_id) {
-                    tracing::warn!("S3 签发成功但删除恢复锚点失败（扫描器会收掉）: {e}");
-                }
-                (session.upload_id().to_owned(), token, expiry, None)
-            }
-            Err(e) => {
-                // 🔴 §2.2：S3 调用成功但 manifest 写失败 → 先 AbortMultipartUpload。
-                // 🔴 第十七轮评审 P1：abort 失败不再吞——保留锚点让扫描器重试，
-                // 并把可恢复引用写进错误与日志。
-                match wiring.backend.abort(&reference).await {
-                    Ok(()) => {
-                        let _ = remove_s3_anchor(&session_root, &upload_id);
-                        return Err(RpcError::internal(format!(
-                            "创建 S3 分片上传会话失败，已清理，请重试: {e}"
-                        )));
-                    }
-                    Err(ae) => {
-                        tracing::error!(
-                            "S3 签发：manifest 写入失败且 abort 失败，扫描器将凭锚点重试：bucket={} key={} uploadId={}：{e} / {ae:?}",
-                            wiring.bucket,
-                            reference.final_key,
-                            reference.provider_upload_id
-                        );
-                        return Err(RpcError::internal(format!(
-                            "创建 S3 分片上传会话失败且清理失败，服务端将自动重试清理（恢复信息: bucket={} key={} uploadId={}）",
-                            wiring.bucket, reference.final_key, reference.provider_upload_id
-                        )));
-                    }
-                }
-            }
-        }
+            .map_err(RpcError::internal)?;
+        (id, token, expiry, None)
     } else {
-        services.file_service.create_proxy_session(
-            &session_root,
-            NewSession {
-                uploader_id: user_id,
-                // token 冻结的身份原样落进 manifest：complete 不再向客户端要这些值。
-                plaintext_sha256: sha256.clone(),
-                plaintext_size: request.plaintext_size as u64,
-                format_version: attachment_format_version,
-                encryption_key_id: attachment_key_id.unwrap_or_default(),
-                chunk_plain_size,
-                // 🔴 会话的 total_size 是**密文**长度：它决定分片几何、区间网格、
-                // complete 时的权威长度核对。用明文长度的话，客户端按它切片、
-                // 服务端按它算几何，而实际要传的字节多出一个封装头——每一次分片
-                // 上传都会在 complete 的长度核对上终局失败。
-                total_size: frozen.sealed_size as u64,
-                file_type: file_type.as_str().to_string(),
-                business_type: request.business_type,
-                filename,
-                mime_type,
-                reserved_file_id,
-                // manifest 记下协商结果：status/complete/abort 与 /files/part-url
-                // 的端点强绑定（RESUMABLE §8.3）都按它分流。
-                transport: transport.clone(),
-                s3: None,
-            },
-            trace,
-        )
-        .await?
+        services
+            .file_service
+            .create_proxy_session(&session_root, input, trace)
+            .await?
     };
 
     tracing::info!(

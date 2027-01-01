@@ -554,30 +554,7 @@ async fn sweep_with_installed_wiring_cleans_expired_s3_session() {
     // 用真实建会话原语建一个带全部冻结字段的过期 S3 会话。
     let (session, token, _) = ChunkedSession::create(
         &root,
-        NewSession {
-            uploader_id: UPLOADER,
-            total_size: 10 << 20,
-            // 冻结身份（S3 会话在本用例里不走校验，成形即可）。
-            plaintext_sha256: "0".repeat(64),
-            plaintext_size: 16,
-            format_version: privchat_protocol::attachment_crypto::FORMAT_VERSION,
-            encryption_key_id: 1,
-            chunk_plain_size: privchat_protocol::attachment_crypto::DEFAULT_CHUNK_PLAIN_SIZE,
-            file_type: "file".into(),
-            business_type: "message".into(),
-            filename: "payload.bin".into(),
-            mime_type: "application/octet-stream".into(),
-            reserved_file_id: 9_975_901,
-            transport: "s3_multipart_v1".to_string(),
-            s3: Some(S3SessionSetup {
-                part_size: 8 << 20,
-                total_parts: 2,
-                bucket: BUCKET.to_string(),
-                final_key: format!("{PREFIX}/files/sweep.bin"),
-                provider_upload_id: PROVIDER_UPLOAD_ID.to_string(),
-                storage_source_id: 1,
-            }),
-        },
+        bound_session(),
     )
     .expect("建 S3 会话");
     drop(session);
@@ -601,4 +578,46 @@ async fn sweep_with_installed_wiring_cleans_expired_s3_session() {
     .await;
     assert_eq!(removed, 1, "接线后扫描必须真的清掉过期 S3 会话");
     assert!(!dir.exists());
+}
+
+fn bound_session() -> NewSession {
+    NewSession {
+        uploader_id: UPLOADER,
+        total_size: 10 << 20,
+        // 冻结身份（S3 会话在本用例里不走校验，成形即可）。
+        plaintext_sha256: "0".repeat(64),
+        plaintext_size: 16,
+        format_version: privchat_protocol::attachment_crypto::FORMAT_VERSION,
+        encryption_key_id: 1,
+        chunk_plain_size: privchat_protocol::attachment_crypto::DEFAULT_CHUNK_PLAIN_SIZE,
+        file_type: "file".into(),
+        business_type: "message".into(),
+        filename: "payload.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        reserved_file_id: 9_975_901,
+        transport: "s3_multipart_v1".to_string(),
+        s3: Some(S3SessionSetup {
+            part_size: 8 << 20,
+            total_parts: 2,
+            bucket: BUCKET.to_string(),
+            final_key: format!("{PREFIX}/files/sweep.bin"),
+            provider_upload_id: PROVIDER_UPLOAD_ID.to_string(),
+            storage_source_id: 1,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn file_rejects_bound_or_proxy_sessions_before_mpu_creation() {
+    let rig = make_rig(true).await;
+    let wiring = rig.file_service.s3_direct().unwrap();
+    let root = rig.file_service.upload_session_root().unwrap();
+    let mut proxy = bound_session();
+    proxy.s3 = None;
+    proxy.transport = chunked_upload::TRANSPORT_PROXY_OFFSET_V1.into();
+    for input in [bound_session(), proxy] {
+        assert!(wiring.issue(&root, "files/test.bin", input).await.is_err());
+    }
+    assert!(rig.backend.calls().is_empty());
+    assert_eq!(rig.backend.abort_count(), 0);
 }
