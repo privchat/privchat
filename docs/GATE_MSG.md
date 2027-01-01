@@ -288,10 +288,27 @@ cargo build --release -p privchat-gate
 
 按 [快速开始](../README.zh-Hans.md) 准备数据库、Redis、配置、长期证书和服务密钥。迁移和管理子命令仍由 privchat 执行。切换前排空旧入口并停止原单体，保持数据库单实例锁。不要为拆分设置 PRIVCHAT_CLUSTER_MODE=multi。
 
+### 新部署端口预检
+
+同一网络命名空间内按实际监听分配端口。Gate 使用 9001–9099，9001 可供 TCP 与 QUIC/UDP 共用，9080 留给 WebSocket，避开旧 File 的 9083 与私有管理 API 的 9090。Logic 使用 9101–9199，目录和独立投影可用 9101、9151。Msg 使用 9201–9299，每票分别配置 `msg`、`addr` 和可选 `ingress`。File 使用 9801–9899，控制面从 9801 开始，9880 保留给文件 HTTP。独立 File 后端当前只绑回环，生产环境由 HTTPS 代理转发，避免公开控制端口。旧配置仍按显式地址运行。
+
+启动前用 Python 3.11 或安装了 `tomli` 的 Python 3.9+ 执行以下命令。每项可重复。只填写本机的监听，不填写远端种子或通告地址。下例检查两个 Gate、单 Msg、单 Logic 和两个 File。两个 File 的 HTTP 后端分别绑定回环 9881、9882，控制面使用 9801、9802。两个 Gate 使用不同的 TCP、QUIC 及 WS 监听。
+
+```sh
+python3 scripts/check_split_ports.py --probe \
+  --gate gate-a.toml --gate gate-b.toml --logic logic.json \
+  --msg 127.0.0.1:9201 --api 127.0.0.1:9090 \
+  --file file-a.json --file file-b.json --file-proxy 127.0.0.1:9880
+```
+
+Raft 部署把 `--msg 地址` 换成每个本地投票节点的 `--voter raft.toml "$PRIVCHAT_MSG_BIND"`，预检只提取对应 node_id 的监听。若 File 自身绑定 9880，不再重复声明同址的反代。省略 `--probe` 可离线检查范围、保留端口和通配地址冲突。试绑结束即释放套接字，实际启动仍须检查绑定结果。预检不覆盖防火墙、证书、服务注册和动态生成的其他监听。单体及已有非标准端口部署无需启用此预检。
+
+### 进程启动
+
 **Msg 进程**读取原服务端配置。保留 HTTP Service API、数据库、定时任务和投递 outbox，只监听内部 TLS/TCP 消息端口。限制内部监听器只允许 Gate 访问。示例使用回环地址，跨主机部署时改成可达的私网地址。GATE_A_KEY、GATE_B_KEY 由部署方预先独立随机生成并通过密钥管理系统注入。每个密钥至少 32 字节，每个 Gate 使用不同身份。示例假定密钥为十六进制文本。
 
 ```sh
-export PRIVCHAT_MSG_BIND=127.0.0.1:9100
+export PRIVCHAT_MSG_BIND=127.0.0.1:9201
 export PRIVCHAT_GATE_KEYS="$(printf '{"gate-a":"%s","gate-b":"%s"}' "${GATE_A_KEY:?}" "${GATE_B_KEY:?}")"
 target/release/privchat-msg --config-file config.toml
 ```

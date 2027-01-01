@@ -534,11 +534,11 @@ inside the application. Operators supply Logic endpoints as seeds.
 
 ```json
 {
-  "cluster": "example", "bind": "10.0.0.2:9200", "max_inflight": 64,
+  "cluster": "example", "bind": "10.0.0.2:9101", "max_inflight": 64,
   "ca": "ca.pem", "certificate": "logic.pem", "key": "logic.key",
   "peers": [
-    {"fingerprint":"<gate leaf SHA256 hex>", "role":"gate", "node":"gate-1", "address":"10.0.0.3:9211", "capabilities":1},
-    {"fingerprint":"<voter leaf SHA256 hex>", "role":"msg", "node":"1", "address":"10.0.0.4:9311", "capabilities":1}
+    {"fingerprint":"<gate leaf SHA256 hex>", "role":"gate", "node":"gate-1", "address":"10.0.0.3:9001", "capabilities":1},
+    {"fingerprint":"<voter leaf SHA256 hex>", "role":"msg", "node":"1", "address":"10.0.0.4:9201", "capabilities":1}
   ]
 }
 ```
@@ -550,7 +550,7 @@ like this Gate example.
 
 ```json
 {
-  "cluster":"example", "node":"gate-1", "seeds":["10.0.0.2:9200"],
+  "cluster":"example", "node":"gate-1", "seeds":["10.0.0.2:9101"],
   "server_name":"logic.internal", "ca":"ca.pem",
   "certificate":"gate.pem", "key":"gate.key"
 }
@@ -629,7 +629,7 @@ Example file.json for a storage root at /srv/privchat/storage
 
 ```json
 {
-  "bind":"127.0.0.1:9280",
+  "bind":"127.0.0.1:9880",
   "session_root":"/srv/privchat/storage/tmp/uploads",
   "max_inflight":8
 }
@@ -684,7 +684,7 @@ Cross-host validation and ownership transfer remain outstanding.
    Use the same CA and peer policies on every directory replica. The File
    directory identity and its control listener may use separate keys.
 2. In the directory peer map use the File registration certificate,
-   role `file`, node `file-1`, address `127.0.0.1:9281` and capabilities
+   role `file`, node `file-1`, address `127.0.0.1:9801` and capabilities
    `3` (open and resume). The address is the **private control listener**.
    Also register the embedded Logic client's fingerprint with role
    `logic`, its own node ID, configured service address and capabilities
@@ -698,11 +698,11 @@ Cross-host validation and ownership transfer remain outstanding.
 
 ```json
 {
-  "bind":"127.0.0.1:9280",
+  "bind":"127.0.0.1:9880",
   "session_root":"/srv/privchat/storage/tmp/uploads",
   "max_inflight":8,
   "control":{
-    "bind":"127.0.0.1:9281",
+    "bind":"127.0.0.1:9801",
     "certificate":"file-control.pem",
     "key":"file-control.key",
     "ca":"ca.pem",
@@ -723,7 +723,7 @@ Cross-host validation and ownership transfer remain outstanding.
   "directory":{
     "cluster":"example",
     "node":"logic-1",
-    "seeds":["127.0.0.1:9200"],
+    "seeds":["127.0.0.1:9101"],
     "server_name":"logic.internal",
     "ca":"ca.pem",
     "certificate":"embedded-logic.pem",
@@ -1658,13 +1658,13 @@ The default Msg projector remains embedded. For an isolated rollout,
 use the existing four service binaries and the following settings.
 
 1. Start Logic with `--reads --config-file PATH`. Configure a separate
-   private `"projection_bind": "127.0.0.1:9411"` in the Logic JSON
+   private `"projection_bind": "127.0.0.1:9151"` in the Logic JSON
    (replace loopback for a private network). Set
    `PRIVCHAT_PROJECTION_DATABASE_URL` to the same writable PostgreSQL
    database used by Msg. Keep the usual directory and read credentials.
    Only allowlisted Msg certificates can use the projection listener.
 2. Configure the existing `PRIVCHAT_DIRECTORY_CLIENT` on every Msg voter.
-   Set `PRIVCHAT_PROJECTION_SEEDS='["127.0.0.1:9411"]'` to the private
+   Set `PRIVCHAT_PROJECTION_SEEDS='["127.0.0.1:9151"]'` to the private
    projection addresses. Use the same TLS name and CA as the directory.
    Configure only endpoints for this cluster and its database.
 3. The elected Msg marks its existing single-writer PostgreSQL session
