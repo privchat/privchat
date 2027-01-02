@@ -72,8 +72,22 @@ impl Owner {
         sqlx::query("SET LOCAL synchronous_commit=on")
             .execute(&mut *tx)
             .await?;
+        let admitted: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared($1)")
+            .bind(super::WRITER_DRAIN)
+            .fetch_one(&mut *tx)
+            .await?;
+        ensure!(admitted, "writer takeover in progress");
         self.check_generation(&mut tx).await?;
         let database = super::database(&mut tx).await?;
+        let stale: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_catalog.pg_prepared_xacts
+             WHERE database=current_database() AND starts_with(gid,'pcadm1:')
+             AND (owner<>current_user OR NOT starts_with(gid,$1)))",
+        )
+        .bind(self.prefix(database))
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(!stale, "unresolved earlier admission generation");
         let ticket = Ticket {
             owner: self,
             database,
@@ -129,25 +143,70 @@ impl Owner {
     pub async fn pending(self, pool: &PgPool) -> Result<Vec<Pending>> {
         let mut conn = pool.acquire().await?;
         let db = super::database(&mut conn).await?;
-        // The outer join is deliberate. An orphan must block recovery.
-        let rows=sqlx::query_as::<_,(String,Option<Uuid>,Option<i64>,Option<Vec<i64>>)>(
-            "SELECT p.gid,r.request_id,r.channel_id,r.message_ids
-             FROM pg_catalog.pg_prepared_xacts p LEFT JOIN public.privchat_raft_admission_requests r
-             ON r.gid=p.gid AND r.role_name=p.owner
-             WHERE p.database=current_database() AND p.owner=current_user AND starts_with(p.gid,$1)")
-             .bind(self.prefix(db)).fetch_all(&mut *conn).await?;
-        rows.into_iter()
-            .map(|(gid, id, ch, ids)| {
-                let (Some(request_id), Some(channel), Some(messages)) = (id, ch, ids) else {
-                    anyhow::bail!("unregistered prepared admission")
-                };
-                Ok(Pending {
-                    ticket: self.parse_ticket(db, &gid)?,
-                    request_id,
-                    channel,
-                    messages,
-                })
-            })
-            .collect()
+        scan(&mut conn, db, Some(self)).await
     }
+
+    /// The successor owns the primary and marker after the writer drain.
+    /// The projector itself may still point at the previous generation.
+    pub async fn recovery_inventory(self, pool: &PgPool) -> Result<Vec<Pending>> {
+        let mut tx = pool.begin().await?;
+        super::check_writer(&mut tx, self.marker).await?;
+        // Refuse a partial view even when the caller races the startup drain.
+        let drained: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(super::WRITER_DRAIN)
+            .fetch_one(&mut *tx)
+            .await?;
+        ensure!(drained, "writer drain incomplete");
+        let db = super::database(&mut tx).await?;
+        let pending = scan(&mut tx, db, None).await?;
+        super::check_writer(&mut tx, self.marker).await?;
+        tx.commit().await?;
+        Ok(pending)
+    }
+}
+
+fn generation(gid: &str) -> Result<Owner> {
+    let mut parts = gid.split(':').skip(2);
+    let mut next = || {
+        parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("incomplete admission ticket"))
+    };
+    let marker = next()?.parse()?;
+    let boot = Uuid::parse_str(next()?)?;
+    let term = next()?.parse()?;
+    ensure!(!boot.is_nil() && term > 0, "invalid admission generation");
+    Ok(Owner { marker, boot, term })
+}
+
+async fn scan(
+    conn: &mut sqlx::PgConnection,
+    db: i64,
+    scope: Option<Owner>,
+) -> Result<Vec<Pending>> {
+    let prefix = scope.map_or_else(|| "pcadm1:".to_owned(), |owner| owner.prefix(db));
+    // Never silently skip an orphan or a different database role during recovery.
+    let rows = sqlx::query_as::<_, (String, Option<Uuid>, Option<i64>, Option<Vec<i64>>)>(
+        "SELECT p.gid,r.request_id,r.channel_id,r.message_ids
+         FROM pg_catalog.pg_prepared_xacts p LEFT JOIN public.privchat_raft_admission_requests r
+         ON r.gid=p.gid AND r.role_name=p.owner AND p.owner=current_user
+         WHERE p.database=current_database() AND starts_with(p.gid,$1)",
+    )
+    .bind(prefix)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|(gid, id, ch, ids)| {
+            let (Some(request_id), Some(channel), Some(messages)) = (id, ch, ids) else {
+                anyhow::bail!("unregistered prepared admission or wrong role")
+            };
+            let owner = generation(&gid)?;
+            Ok(Pending {
+                ticket: owner.parse_ticket(db, &gid)?,
+                request_id,
+                channel,
+                messages,
+            })
+        })
+        .collect()
 }

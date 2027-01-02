@@ -3,6 +3,7 @@
 mod registry;
 use super::{check_in, Decision, Send};
 use crate::remote_projection::bootstrap::{check_writer, marker};
+use crate::single_instance_guard::WRITER_DRAIN;
 use anyhow::{ensure, Result};
 pub use registry::{Attempt, Pending};
 use sqlx::{pool::PoolConnection, PgConnection, PgPool, Postgres};
@@ -31,6 +32,34 @@ pub enum Outcome {
 // SQLx transactions cannot be ended by PREPARE. Close any connection with
 // unknown protocol state on cancellation, rather than recycling an open BEGIN.
 struct Preparing(Option<PoolConnection<Postgres>>);
+impl Preparing {
+    // A session lock spans PREPARE without transferring to the prepared
+    // transaction. On any uncertain outcome Drop retires the backend.
+    async fn acquire(pool: &PgPool) -> Result<Self> {
+        let mut guard = Self(Some(pool.acquire().await?));
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock_shared($1)")
+            .bind(WRITER_DRAIN)
+            .fetch_one(guard.connection())
+            .await?;
+        ensure!(acquired, "writer takeover in progress");
+        Ok(guard)
+    }
+
+    fn connection(&mut self) -> &mut PgConnection {
+        self.0.as_deref_mut().expect("active preparation")
+    }
+
+    async fn unlock(mut self) -> Result<()> {
+        let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock_shared($1)")
+            .bind(WRITER_DRAIN)
+            .fetch_one(self.connection())
+            .await?;
+        ensure!(released, "lost preparation drain lock");
+        drop(self.0.take());
+        Ok(())
+    }
+}
+
 impl Drop for Preparing {
     fn drop(&mut self) {
         if let Some(conn) = self.0.as_mut() {
@@ -92,6 +121,17 @@ impl Owner {
         attempt: Attempt,
         requests: Vec<Send<'_>>,
     ) -> Result<Outcome> {
+        self.prepare_with(pool, attempt, requests, std::future::ready(Ok(())))
+            .await
+    }
+
+    async fn prepare_with(
+        self,
+        pool: &PgPool,
+        attempt: Attempt,
+        requests: Vec<Send<'_>>,
+        before_prepare: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<Outcome> {
         ensure!((1..=2).contains(&requests.len()), "invalid admission batch");
         let channel = requests[0].channel;
         ensure!(
@@ -106,8 +146,8 @@ impl Owner {
         if !inserted {
             return Ok(Outcome::Reconcile(ticket));
         }
-        let mut guard = Preparing(Some(pool.acquire().await?));
-        let conn = &mut **guard.0.as_mut().unwrap();
+        let mut guard = Preparing::acquire(pool).await?;
+        let conn = guard.connection();
         sqlx::raw_sql("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout='500ms'; SET LOCAL synchronous_commit=on; SET LOCAL search_path=pg_catalog,public,pg_temp").execute(&mut *conn).await?;
         self.check_generation(conn).await?;
         let mut accepted = Vec::with_capacity(requests.len());
@@ -115,17 +155,19 @@ impl Owner {
             let decision = check_in(conn, request, |_| false).await?;
             if !matches!(&decision, Decision::Accepted { .. }) {
                 sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await?;
-                drop(guard.0.take());
+                guard.unlock().await?;
                 return Ok(Outcome::Rejected(i, decision));
             }
             accepted.push(decision);
         }
         self.check_generation(conn).await?;
+        before_prepare.await?;
         // Always render from typed fields. Never interpolate a catalog string.
         sqlx::raw_sql(&format!("PREPARE TRANSACTION '{}'", ticket.gid()))
             .execute(&mut *conn)
             .await?;
-        drop(guard.0.take());
+        self.check_generation(conn).await?;
+        guard.unlock().await?;
         Ok(Outcome::Prepared(ticket, accepted))
     }
 
@@ -424,7 +466,110 @@ mod tests {
         sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", orphan.gid()))
             .execute(&fresh)
             .await?;
+        // Lose the writer *after* validating the last row but before PREPARE.
+        // Use a different PostgreSQL session for the incoming coordinator.
+        let lost = attempt();
+        let mut successor = fresh.acquire().await?;
+        let mut raced = false;
+        let result = owner
+            .prepare_with(&fresh, lost, batch(), async {
+                sqlx::query("SELECT pg_advisory_unlock_all()")
+                    .execute(&mut *writer)
+                    .await?;
+                for key in [SINGLE_INSTANCE_ADVISORY_LOCK_KEY, other.marker] {
+                    sqlx::query("SELECT pg_advisory_lock($1)")
+                        .bind(key)
+                        .execute(&mut *successor)
+                        .await?;
+                }
+                let drained: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                    .bind(WRITER_DRAIN)
+                    .fetch_one(&mut *successor)
+                    .await?;
+                ensure!(!drained, "takeover missed in-flight preparation");
+                raced = true;
+                Ok(())
+            })
+            .await;
+        ensure!(raced && result.is_err(), "lost writer issued a permit");
         drop(writer);
+        // The failed postcheck closes the preparation backend. Its session
+        // lock drains, but the prepared transaction must retain the row lock.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(WRITER_DRAIN)
+                .execute(&mut *successor),
+        )
+        .await??;
+        ensure!(blocked(&fresh).await?);
+        ensure!(owner.recovery_inventory(&fresh).await.is_err());
+        let pending = other.recovery_inventory(&fresh).await?;
+        ensure!(
+            pending.len() == 1
+                && pending[0].request_id == lost.request_id
+                && pending[0].ticket.owner == owner
+                && pending[0].messages == vec![1, 2]
+        );
+        sqlx::raw_sql(
+            "UPDATE privchat_raft_projector SET term=2,recovered_term=2;
+            UPDATE privchat_raft_cursor SET term=2",
+        )
+        .execute(&mut *successor)
+        .await?;
+        let next = attempt();
+        let unrelated = || {
+            vec![Send {
+                channel: 8,
+                ..send(3, 2)
+            }]
+        };
+        let Err(err) = other.prepare(&fresh, next, unrelated()).await else {
+            anyhow::bail!("ignored old ticket")
+        };
+        ensure!(err
+            .to_string()
+            .contains("unresolved earlier admission generation"));
+        // The test never submitted the original batch to Raft.
+        owner.release_resolved(&fresh, pending[0].ticket).await?;
+        let Outcome::Prepared(new_ticket, _) = other.prepare(&fresh, next, unrelated()).await?
+        else {
+            anyhow::bail!("successor blocked after resolution")
+        };
+        other.release_resolved(&fresh, new_ticket).await?;
+        ensure!(other.recovery_inventory(&fresh).await?.is_empty());
+        // Cancellation before PREPARE must retire the session and release
+        // both the row lock and the shared drain lock, without issuing a ticket.
+        let cancelled = attempt();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        {
+            let work = other.prepare_with(&fresh, cancelled, batch(), async {
+                started.send(()).unwrap();
+                std::future::pending().await
+            });
+            tokio::pin!(work);
+            tokio::select! {
+                result=&mut work => anyhow::bail!("unexpected completion: {:?}",result.err()),
+                done=ready => done?,
+            }
+            let Err(e) = other.recovery_inventory(&fresh).await else {
+                anyhow::bail!("partial inventory")
+            };
+            ensure!(e.to_string().contains("writer drain incomplete"));
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(WRITER_DRAIN)
+                .execute(&mut *successor),
+        )
+        .await??;
+        ensure!(!blocked(&fresh).await? && other.recovery_inventory(&fresh).await?.is_empty());
+        ensure!(matches!(
+            other.prepare(&fresh, cancelled, batch()).await?,
+            Outcome::Reconcile(_)
+        ));
+        drop(successor);
         fresh.close().await;
         Ok(())
     }
