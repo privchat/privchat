@@ -54,7 +54,7 @@ pub async fn launch<F: Factory>(startup: Startup, config: F) -> Result<()> {
         let (cfg, bind, keys) = (config.clone(), bind.clone(), gates.clone());
         let registration = directory.clone();
         Ok(async move {
-            let app = Box::pin(cfg.create(Role::Coordinator, listener, registration)).await?;
+            let app = Box::pin(cfg.create(Role::Coordinator { remote_projection: projection.is_some() }, listener, registration)).await?;
             eprintln!("coordinator startup runtime_ready");
             let service = leadership.bind(|endpoints, term, ingress_keys| {
                 app.serve(Entrance {
@@ -67,7 +67,7 @@ pub async fn launch<F: Factory>(startup: Startup, config: F) -> Result<()> {
             });
             match projection {
                 Some(remote) => service.remote(remote, app.writer()?).await,
-                None => service.local(app.source()).await,
+                None => service.local(app.source()?).await,
             }
         })
     })

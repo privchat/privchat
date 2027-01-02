@@ -40,8 +40,9 @@ impl Factory for ServerConfig {
         directory: Option<View>,
     ) -> Result<Box<ChatServer>> {
         let app = match role {
-            Role::Coordinator => ChatServer::new_coordinator(
+            Role::Coordinator { remote_projection } => ChatServer::new_coordinator(
                 self,
+                remote_projection,
                 directory
                     .as_ref()
                     .filter(|v| v.remote_moderation_plans())
@@ -52,6 +53,7 @@ impl Factory for ServerConfig {
             Role::Standalone(single) => ChatServer::initialize(
                 self,
                 super::StartupRole::StandaloneMsg,
+                false,
                 single.channels.as_ref().map(|(view, _, _)| view.clone()),
                 single.message_writer,
                 super::LoginMode::standalone(
@@ -72,7 +74,7 @@ impl Factory for ServerConfig {
 }
 
 impl Application for ChatServer {
-    fn source(&self) -> &impl EmbeddedProjection {
+    fn source(&self) -> Result<&impl EmbeddedProjection> {
         self.projection_source()
     }
     fn writer(&self) -> Result<&(impl WriterSession + Sync)> {

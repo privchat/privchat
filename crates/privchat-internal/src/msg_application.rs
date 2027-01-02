@@ -22,7 +22,7 @@ pub struct Standalone {
 
 pub enum Role {
     Standalone(Standalone),
-    Coordinator,
+    Coordinator { remote_projection: bool },
 }
 
 pub struct Entrance {
@@ -34,7 +34,7 @@ pub struct Entrance {
 }
 
 pub trait Application: Send + Sync + 'static {
-    fn source(&self) -> &impl EmbeddedProjection;
+    fn source(&self) -> Result<&impl EmbeddedProjection>;
     fn writer(&self) -> Result<&(impl WriterSession + Sync)>;
     fn serve(&self, entrance: Entrance) -> impl Future<Output = Result<()>> + Send;
 }

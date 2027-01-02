@@ -51,6 +51,25 @@ async fn owns_lock(connection: &mut PgConnection, key: i64) -> Result<bool, sqlx
 }
 
 impl SingleInstanceGuard {
+    pub(crate) async fn validate_application(
+        &self,
+        identity: &std::sync::OnceLock<uuid::Uuid>,
+        regional: bool,
+    ) -> anyhow::Result<()> {
+        let mut session = self.connection.lock().await;
+        let conn = session.as_mut().ok_or_else(|| anyhow::anyhow!("closed writer"))?;
+        anyhow::ensure!(owns_lock(conn, SINGLE_INSTANCE_ADVISORY_LOCK_KEY).await?, "writer lock lost");
+        crate::database::verify_primary_connection(conn, identity, false).await?;
+        if !regional {
+            anyhow::ensure!(
+                !sqlx::query_scalar::<_, bool>(crate::startup::HAS_RAFT_METADATA)
+                    .fetch_one(conn).await?,
+                "Raft database requires regional Msg"
+            );
+        }
+        Ok(())
+    }
+
     /// Associate the coordinator with this exact session, without sending the
     /// database credentials or a connection handle to another process.
     pub(crate) async fn mark_writer(&self, key: i64) -> anyhow::Result<()> {
@@ -198,6 +217,43 @@ impl Drop for SingleInstanceGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database with migration 018 only"]
+    async fn writer_only_admission_and_release() -> anyhow::Result<()> {
+        use crate::database::ApplicationProbe;
+        let url = std::env::var("PRIVCHAT_TEST_DATABASE_URL")?;
+        let guard = Arc::new(SingleInstanceGuard::acquire(&url).await?);
+        let probe = ApplicationProbe::writer_only(&guard, false).await?;
+        assert!(probe.ready().await);
+        assert!(SingleInstanceGuard::acquire(&url).await.is_err());
+        // Exercise both branches on the same session. No fixture changes survive.
+        {
+            let mut session = guard.connection.lock().await;
+            let conn = session.as_mut().unwrap();
+            sqlx::query("BEGIN").execute(&mut *conn).await?;
+            sqlx::query("CREATE TABLE public.privchat_raft_cursor (id bigint)")
+                .execute(conn).await?;
+        }
+        assert!(!probe.ready().await);
+        assert!(ApplicationProbe::writer_only(&guard, false).await.is_err());
+        let regional = ApplicationProbe::writer_only(&guard, true).await?;
+        assert!(regional.ready().await);
+        {
+            let mut session = guard.connection.lock().await;
+            let conn = session.as_mut().unwrap();
+            sqlx::query("UPDATE public.privchat_database_identity SET database_id = gen_random_uuid()")
+                .execute(&mut *conn).await?;
+        }
+        assert!(!regional.ready().await);
+        sqlx::query("ROLLBACK").execute(guard.connection.lock().await.as_mut().unwrap()).await?;
+        assert!(probe.ready().await);
+        drop(guard);
+        assert!(!probe.ready().await);
+        let guard = Arc::new(SingleInstanceGuard::acquire(&url).await?);
+        assert!(ApplicationProbe::writer_only(&guard, true).await?.ready().await);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn silent_postgres_does_not_hang_admission() {

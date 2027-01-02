@@ -156,18 +156,40 @@ impl ProjectionSource {
 
 /// Capability for health checks only. HTTP handlers cannot run arbitrary SQL.
 #[derive(Clone)]
-pub struct ApplicationProbe(PgPool);
+pub struct ApplicationProbe(Probe);
+
+#[derive(Clone)]
+enum Probe {
+    Pool(PgPool),
+    Writer {
+        guard: std::sync::Weak<SingleInstanceGuard>,
+        identity: Arc<OnceLock<uuid::Uuid>>,
+        regional: bool,
+    },
+}
 
 impl ApplicationProbe {
     pub fn new(pool: &PgPool) -> Self {
-        Self(pool.clone())
+        Self(Probe::Pool(pool.clone()))
+    }
+
+    pub async fn writer_only(guard: &Arc<SingleInstanceGuard>, regional: bool) -> anyhow::Result<Self> {
+        let identity = Arc::new(OnceLock::new());
+        tokio::time::timeout(Duration::from_secs(5), guard.validate_application(&identity, regional)).await??;
+        Ok(Self(Probe::Writer { guard: Arc::downgrade(guard), identity, regional }))
     }
 
     pub async fn ready(&self) -> bool {
-        matches!(
-            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.0).await,
-            Ok(1)
-        )
+        match &self.0 {
+            Probe::Pool(pool) => matches!(
+                sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pool).await,
+                Ok(1)
+            ),
+            Probe::Writer { guard, identity, regional } => {
+                let Some(guard) = guard.upgrade() else { return false };
+                guard.validate_application(identity, *regional).await.is_ok()
+            }
+        }
     }
 }
 

@@ -267,7 +267,7 @@ pub struct ChatServer {
     config: ServerConfig,
     /// Dedicated PostgreSQL session lock required by the single-instance
     /// CODEX-9 dispatch boundary.
-    _single_instance_guard: Option<crate::infra::SingleInstanceGuard>,
+    _single_instance_guard: Option<Arc<crate::infra::SingleInstanceGuard>>,
     token_auth: Arc<TokenAuth>,
     cache_manager: Arc<CacheManager>,
     stats: Arc<tokio::sync::RwLock<ServerStats>>,
@@ -288,7 +288,8 @@ pub struct ChatServer {
     /// 认证会话管理器（用于 RPC 权限控制）
     auth_session_manager: Arc<crate::infra::SessionManager>,
     /// 数据库连接池
-    database: Arc<Database>,
+    database: Option<Arc<Database>>,
+    application_probe: privchat_logic::database::ApplicationProbe,
     /// 用户仓库
     user_repository: Arc<UserRepository>,
     /// 会话仓库
@@ -352,13 +353,13 @@ enum StartupRole {
 
 impl ChatServer {
     #[cfg(feature = "projection-link")]
-    pub fn projection_source(&self) -> &impl privchat_internal::ports::EmbeddedProjection {
-        self.database.projection_source()
+    pub fn projection_source(&self) -> anyhow::Result<&impl privchat_internal::ports::EmbeddedProjection> {
+        Ok(self.database.as_ref().ok_or_else(|| anyhow::anyhow!("missing local projection source"))?.projection_source())
     }
 
     #[cfg(feature="projection-link")]
     pub fn projection_writer(&self) -> anyhow::Result<&impl privchat_internal::remote_projection::WriterSession> {
-        self._single_instance_guard.as_ref().ok_or_else(|| anyhow::anyhow!("missing Msg writer session"))
+        self._single_instance_guard.as_deref().ok_or_else(|| anyhow::anyhow!("missing Msg writer session"))
     }
 
     #[cfg(feature = "projection-link")]
@@ -374,7 +375,7 @@ impl ChatServer {
         if let Some((view, cluster, node)) = channels {
             anyhow::ensure!(!crate::regional::enabled() && view.remote_moderation(),
                 "invalid standalone channel writer");
-            let guard = self._single_instance_guard.as_ref()
+            let guard = self._single_instance_guard.as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             // Shared by all standalone operations for this Msg boot.
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
@@ -393,7 +394,7 @@ impl ChatServer {
     ) -> anyhow::Result<Self> {
         if let Some((cluster, node)) = writer {
             anyhow::ensure!(!crate::regional::enabled(), "regional login writes require Raft");
-            let guard = self._single_instance_guard.as_ref()
+            let guard = self._single_instance_guard.as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             let view = directory.as_ref().ok_or_else(|| anyhow::anyhow!("missing login view"))?;
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
@@ -453,19 +454,19 @@ impl ChatServer {
 
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
-        Self::initialize(config, StartupRole::Monolith, None, None, LoginMode::Embedded).await
+        Self::initialize(config, StartupRole::Monolith, false, None, None, LoginMode::Embedded).await
     }
 
     #[cfg(feature = "projection-link")]
-    async fn new_coordinator(config: ServerConfig, planner: Option<privchat_internal::directory_agent::View>) -> Result<Self, ServerError> {
+    async fn new_coordinator(config: ServerConfig, remote_projection: bool, planner: Option<privchat_internal::directory_agent::View>) -> Result<Self, ServerError> {
         if !crate::regional::enabled() {
             return Err(ServerError::Internal("missing regional authority".into()));
         }
-        Self::initialize(config, StartupRole::Coordinator, planner.clone(), planner.clone(),
+        Self::initialize(config, StartupRole::Coordinator, remote_projection, planner.clone(), planner.clone(),
             planner.map_or(LoginMode::Embedded, LoginMode::Planner)).await
     }
 
-    async fn initialize(config: ServerConfig, role: StartupRole, session_view: Option<privchat_internal::directory_agent::View>, message_view: Option<privchat_internal::directory_agent::View>, login: LoginMode) -> Result<Self, ServerError> {
+    async fn initialize(config: ServerConfig, role: StartupRole, remote_projection: bool, session_view: Option<privchat_internal::directory_agent::View>, message_view: Option<privchat_internal::directory_agent::View>, login: LoginMode) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
 
         let cluster_mode = match std::env::var("PRIVCHAT_CLUSTER_MODE")
@@ -507,30 +508,42 @@ impl ChatServer {
         crate::infra::delivery_trace::init_global_trace_store(10_000);
         info!("✅ DeliveryTrace 追踪存储初始化完成（容量=10000）");
 
-        // 🔌 初始化数据库连接（必须在其他组件之前）
-        info!("🔌 初始化数据库连接...");
-        let database = Database::open_application(
-            &config.database_url,
-            &config.database,
-            single_instance_guard.as_ref(),
-            crate::regional::enabled(),
-        )
-            .await
-            .map_err(|e| ServerError::Internal(format!("数据库连接失败: {}", e)))?;
-        let database = Arc::new(database);
-        info!("✅ 数据库连接池初始化完成");
-
-        // 📦 初始化 Repository 层
-        info!("📦 初始化 Repository 层...");
-        let pool = Arc::new(database.pool().clone());
+        let opener: Option<privchat_internal::file_open::Config> = std::env::var_os("PRIVCHAT_FILE_OPENER").map(|path| {
+            let bytes = std::fs::read(path).map_err(|e| ServerError::Internal(e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|e| ServerError::Internal(e.to_string()))
+        }).transpose()?;
+        let single_instance_guard = single_instance_guard.map(Arc::new);
+        let regional = role == StartupRole::Coordinator;
+        let linked = session_view.is_some() && message_view.is_some()
+            && matches!(&login, LoginMode::Writer(_) | LoginMode::Planner(_))
+            && opener.as_ref().is_some_and(|cfg| cfg.remote_grants)
+            && (!regional || remote_projection);
+        let (database, application_probe) = match single_instance_guard.as_ref().filter(|_| linked) {
+            Some(guard) => {
+                let probe = privchat_logic::database::ApplicationProbe::writer_only(guard, regional)
+                    .await.map_err(|e| ServerError::Internal(format!("writer admission: {e}")))?;
+                info!("Msg linked to Logic, writer session only");
+                (None, probe)
+            }
+            None => {
+                let db = Database::open_application(
+                    &config.database_url, &config.database, single_instance_guard.as_deref(),
+                    crate::regional::enabled(),
+                ).await.map_err(|e| ServerError::Internal(format!("数据库连接失败: {e}")))?;
+                let probe = db.application_probe();
+                (Some(Arc::new(db)), probe)
+            }
+        };
+        // Only the embedded branches of the binders below may request a pool.
+        let pool = || Arc::new(database.as_ref().expect("embedded backend requires application pool").pool().clone());
         let channel_repository = Arc::new(PgChannelRepository::bind(
-            session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
+            session_view.clone(), role == StartupRole::Coordinator, || (*pool()).clone(),
         ).map_err(|e| ServerError::Configuration(e.to_string()))?);
         let channel_access = channel_repository.access.clone();
         let relationships = channel_repository.relationships.clone();
         let user_repository = Arc::new(UserRepository::with_authority(channel_access.clone()));
         let message_repository = Arc::new(PgMessageRepository::bind(
-            message_view, role == StartupRole::Coordinator, || pool.clone(),
+            message_view, role == StartupRole::Coordinator, pool,
         ).map_err(|e| ServerError::Configuration(e.to_string()))?);
         info!("✅ Repository 层初始化完成");
 
@@ -580,13 +593,13 @@ impl ChatServer {
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
         let remote_calls = session_view.is_some();
-        let sessions = privchat_logic::identity::sessions::Sessions::bind(session_view, || pool.clone())
+        let sessions = privchat_logic::identity::sessions::Sessions::bind(session_view, pool)
             .map_err(|e| ServerError::Configuration(e.to_string()))?;
         let device_manager_db = Arc::new(crate::auth::DeviceManagerDb::new(sessions.clone()));
         info!("✅ 设备管理器（数据库版）初始化完成");
 
         // 3.2 创建登录日志仓库（✨ 新增，用于登录记录和安全审计）
-        let audit = login.bind(|| pool.clone())
+        let audit = login.bind(pool)
             .map_err(|e| ServerError::Configuration(e.to_string()))?;
         let login_log_repository = Arc::new(crate::repository::LoginLogRepository::with_access(audit));
         info!("✅ 登录日志仓库初始化完成");
@@ -836,15 +849,11 @@ impl ChatServer {
                 "至少需配置一个 [[file.storage_sources]]；或仅保留 [file] 下的 storage_root 与 base_url（兼容旧配置）".to_string(),
             ));
         }
-        let opener = std::env::var_os("PRIVCHAT_FILE_OPENER").map(|path| {
-            let bytes = std::fs::read(path).map_err(|e| ServerError::Internal(e.to_string()))?;
-            serde_json::from_slice(&bytes).map_err(|e| ServerError::Internal(e.to_string()))
-        }).transpose()?;
         let file_service = Arc::new(crate::service::FileService::configured(
             file_storage_sources,
             config.file_default_storage_source_id,
             opener,
-            || privchat_logic::file_upload::FileUploadRepository::new(pool.clone()),
+            || privchat_logic::file_upload::FileUploadRepository::new(pool()),
         )?);
         file_service
             .init()
@@ -1757,7 +1766,7 @@ impl ChatServer {
             server_event_client.clone(),
         );
         let calls = crate::service::call_service::CallService::for_server(
-            || (*pool).clone(), config.call.clone(), remote_calls.then(|| device_manager_db.clone()),
+            || (*pool()).clone(), config.call.clone(), remote_calls.then(|| device_manager_db.clone()),
         );
         crate::rpc::init_rpc_system(rpc_services, calls.clone()).await?;
         info!("✅ RPC 系统初始化完成");
@@ -1819,6 +1828,7 @@ impl ChatServer {
             token_issue_service,
             auth_session_manager,
             database,
+            application_probe,
             user_repository,
             notice_worker: committed_delivery_service,
             message_repository,
@@ -2399,10 +2409,11 @@ impl ChatServer {
                 }
 
                 // 数据库连接池指标上报
-                let db_pool = database.pool();
-                let db_size = db_pool.size();
-                let db_idle = db_pool.num_idle() as u32;
-                let db_active = db_size - db_idle;
+                let (db_active, db_idle) = database.as_ref().map_or((0, 0), |db| {
+                    let pool = db.pool();
+                    let idle = pool.num_idle() as u32;
+                    (pool.size().saturating_sub(idle), idle)
+                });
                 crate::infra::metrics::record_db_pool(db_active, db_idle);
 
                 // 离线队列指标上报
@@ -2730,7 +2741,7 @@ impl ChatServer {
             self.config.account.mode,
             self.room_access.clone(),
             self.calls.clone(),
-            self.database.application_probe(),
+            self.application_probe.clone(),
             self.config.admin_api_host.clone(),
             self.config.admin_api_port,
         );
