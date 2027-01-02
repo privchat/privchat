@@ -74,7 +74,8 @@ pub async fn issue_whole(
     // 判定复用 select_transport 的数据面判据（whole_file_allowed），不在这里另写一份。
     crate::service::chunked_upload::whole_file_allowed(
         &crate::service::chunked_upload::S3DirectGate {
-            open: services.file_service.s3_direct().is_some() || services.file_service.independent_s3(),
+            open: services.file_service.s3_direct().is_some()
+                || services.file_service.independent_s3(),
         },
     )
     .map_err(|_| {
@@ -84,133 +85,74 @@ pub async fn issue_whole(
     })?;
 
     let (max_size, digest) = privchat_file::admission::whole(
-        &file_type, file_size, filename.as_deref(), request.plaintext_sha256.as_deref(),
-    ).map_err(super::admission_error)?;
+        &file_type,
+        file_size,
+        filename.as_deref(),
+        request.plaintext_sha256.as_deref(),
+    )
+    .map_err(super::admission_error)?;
 
-    // 秒传探测：**只回答「这份内容在不在」**，不产生任何副作用。
-    //
-    // 🔴 prepare 绝不建句柄。反复探测会攒出一堆没有任何消息使用的孤儿记录；
-    // 而且「探测」和「取得所有权」是两件事，混在一个接口里，任何一次重试
-    // 都会多给调用方一份文件。命中之后由客户端另外调 `file/claim_existing`
-    // 带 token + sha256 去换**他自己的** file_id。
-    // 服务端冻结本次上传的加密参数（格式、密钥、分块几何、密文大小）。
-    let frozen = super::freeze_crypto(&services.config, file_size).map_err(RpcError::internal)?;
-    let attachment_format_version = frozen.format_version;
-    let attachment_key_id = Some(frozen.encryption_key_id);
-    let chunk_plain_size = frozen.chunk_plain_size;
-    let sealed_size = Some(frozen.sealed_size);
-
+    use privchat_logic::file_upload::prepare::{Mode, Prepared, Request};
+    let frozen = super::freeze_crypto(services.config, file_size).map_err(RpcError::internal)?;
     let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-    let mut already_exists = false;
-    if let Some(normalized) = digest.as_deref() {
-        already_exists = services
-            .file_service
-            .attachment_exists_at(normalized, trace)
-            .await
-            .map_err(RpcError::from)?;
-    }
-
-    if !already_exists && services.file_service.private_completion() {
-        use privchat_internal::file_open::WHOLE;
-        let digest = digest.ok_or_else(|| RpcError::validation("缺少明文摘要"))?;
-        let reserved_file_id = services.file_service.allocate_upload(trace).await?;
-        let input = frozen.reserve(privchat_file::plan::Reservation {
-            user: user_id,
-            file: reserved_file_id,
-            kind: file_type,
-            sha256: digest,
-            business_type,
-            filename,
-            mime_type,
-            transport: WHOLE.into(),
-        });
-        let issued = services.file_service.create_upload_session(input, trace).await?;
-        return frozen.whole_response(issued, services.attachment_key.clone(), max_size)
-            .map_err(RpcError::internal);
-    }
-
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    // 🔴 整包接口**不再下发分片方案**：分片走独立 RPC `file/request_chunked_upload_token`
-    //（RESUMABLE_UPLOAD_SPEC §2）。靠"响应里有没有 upload_plan"暗示走哪条路的那版
-    // 已作废——它让分片路径静默退化成整包而没有任何报错。
-    let upload_plan: Option<crate::service::upload_token_service::UploadPlan> = None;
-
-    let (token_str, _upload_id, expires_at) = services
-        .upload_token_service
-        .issue(
-            now_secs,
-            user_id,
-            file_type,
-            max_size,
-            business_type,
-            filename,
-            // 文件身份签进 token，完成时逐项复核——否则客户端可以在 prepare 与
-            // upload/claim 之间把摘要或大小换掉。
-            crate::service::upload_token_service::UploadIdentity {
-                plaintext_sha256: request.plaintext_sha256.clone(),
-                plaintext_size: Some(file_size),
-                // 🔴 冻结的是**密文**大小，由服务端按明文大小与分块几何算出——
-                // 客户端报的那个数只是它自己的说法，不能当作 token 的承诺。
-                declared_size: sealed_size,
-                mime_type: Some(mime_type.clone()),
-                format_version: Some(attachment_format_version),
-                encryption_key_id: attachment_key_id,
-                chunk_plain_size: Some(chunk_plain_size),
+    let prepared = services
+        .prepare(
+            trace,
+            Request {
+                user: user_id,
+                kind: file_type,
+                max_size,
+                filename,
+                business_type,
+                mode: Mode::Whole,
+                identity: super::upload_identity(&frozen, file_size, digest, mime_type),
             },
-            // 命中 → 这张 token 只能拿去 claim；未命中 → 只能拿去传字节。
-            // 两个入口各自拒绝不属于自己的用途，堵住「同一张 token 两边各用一次」。
-            if already_exists {
-                crate::service::upload_token_service::UploadTokenPurpose::ClaimExisting
-            } else {
-                crate::service::upload_token_service::UploadTokenPurpose::Upload
-            },
-            upload_plan.as_ref(),
         )
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
-
-    // 构建上传 URL（必须使用显式配置，禁止默认值回退）
-    let upload_url = services
-        .file_api_base_url
-        .as_ref()
-        .filter(|base_url| !base_url.trim().is_empty())
-        .map(|base_url| format!("{}/files/upload", base_url.trim_end_matches('/')))
-        .ok_or_else(|| {
-            RpcError::internal("缺少配置: file_api_base_url，拒绝签发上传 token".to_string())
-        })?;
-
-    let response = FileRequestUploadTokenResponse {
-        // 本次上传该用的全站密钥（v2）。客户端加密后再传，服务端与对象存储
-        // 自始至终只见到密文。
-        attachment_key: super::current_attachment_key(&services.config),
-        // 同分片：块大小与封装后长度由服务端冻结并下发，客户端不自选、也算不出。
-        chunk_plain_size: Some(chunk_plain_size),
-        total_size: sealed_size.map(|s| s as u64),
-        token: token_str,
-        upload_url,
-        // 命中只是**告知**：字节已经在服务端，不必再传。要拿到自己的 file_id
-        // 还得带这个 token 调 `file/claim_existing`。
-        already_exists,
-        // request_upload_token 阶段尚未落盘具体文件，保留兼容空值
-        file_id: String::new(),
-        expires_at: Some(expires_at),
-        max_size: Some(max_size),
-        // 客户端据此决定分片还是整包。同一份方案已经签进 token，服务端按它校验每个
-        // 分片请求——这里给的是**同一件事的可读副本**，不是第二个真源。
-        upload_plan: upload_plan
-            .as_ref()
-            .map(|p| privchat_protocol::rpc::file::UploadPlanDto {
-                base_unit: p.base_unit,
-                initial_request_size: p.initial_request_size,
-                max_request_size: p.max_request_size,
-                session_threshold: p.session_threshold,
-                max_parallel_parts: p.max_parallel_parts,
-            }),
-    };
-
-    Ok(response)
+        .await?;
+    match prepared {
+        Prepared::Reservation {
+            file,
+            sha256,
+            kind,
+            filename,
+            business_type,
+            mime_type,
+            ..
+        } => {
+            let input = frozen.reserve(privchat_file::plan::Reservation {
+                user: user_id,
+                file,
+                kind,
+                sha256,
+                business_type,
+                filename,
+                mime_type,
+                transport: privchat_internal::file_open::WHOLE.into(),
+            });
+            let issued = services
+                .file_service
+                .create_upload_session(input, trace)
+                .await?;
+            frozen
+                .whole_response(issued, services.attachment_key.clone(), max_size)
+                .map_err(RpcError::internal)
+        }
+        Prepared::Credential {
+            token,
+            expires_at,
+            already_exists,
+            upload_url,
+        } => Ok(FileRequestUploadTokenResponse {
+            attachment_key: super::current_attachment_key(&services.config),
+            chunk_plain_size: Some(frozen.chunk_plain_size),
+            total_size: Some(frozen.sealed_size as u64),
+            token,
+            upload_url: upload_url.ok_or_else(|| RpcError::internal("missing whole upload URL"))?,
+            already_exists,
+            file_id: String::new(),
+            expires_at: Some(expires_at),
+            max_size: Some(max_size),
+            upload_plan: None,
+        }),
+    }
 }

@@ -746,3 +746,5 @@ pub mod credentials;
 pub mod claim;
 #[cfg(feature = "directory-link")]
 pub mod callback;
+#[cfg(feature = "directory-link")]
+pub mod prepare;

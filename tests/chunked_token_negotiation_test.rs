@@ -322,5 +322,64 @@ async fn ordering_case_core(rig: &Rig) {
         .await
         .expect("旧格式请求应成功");
     assert!(resp.already_exists, "同摘要旧请求应命中秒传");
-    assert!(resp.claim_token.is_some());
+    use privchat::rpc::file::request_upload_token::issue_whole;
+    use privchat_logic::file_upload::credentials::UploadTokenPurpose;
+    let whole = issue_whole(&services(rig), UPLOADER, whole_request(Some(sha.clone()))).await.unwrap();
+    assert!(whole.already_exists);
+    for raw in [resp.claim_token.unwrap(), whole.token] {
+        let token = rig.upload_token_service.validate_any(chrono::Utc::now().timestamp() as u64, &raw).await.unwrap();
+        assert!(matches!(token.purpose, UploadTokenPurpose::ClaimExisting));
+        assert_eq!(token.user_id, UPLOADER);
+    }
+    let mut forced = req(&sha, None);
+    forced.force_upload = true;
+    let upload = issue_chunked_upload_token(&services(rig), UPLOADER, forced).await.unwrap();
+    assert!(!upload.already_exists);
+    assert!(upload.claim_token.is_none() && upload.upload_token.is_some());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_file_uploads WHERE uploader_id = $1")
+        .bind(UPLOADER as i64).fetch_one(&*rig.pool).await.unwrap();
+    assert_eq!(count, 1, "prepare must not create ownership records");
+}
+
+fn whole_request(digest: Option<String>) -> privchat_protocol::rpc::FileRequestUploadTokenRequest {
+    privchat_protocol::rpc::FileRequestUploadTokenRequest {
+        user_id: 123,
+        filename: Some("a.bin".into()),
+        plaintext_size: 1 << 20,
+        mime_type: "application/octet-stream".into(),
+        file_type: "file".into(),
+        business_type: "message".into(),
+        plaintext_sha256: digest,
+    }
+}
+
+#[tokio::test]
+async fn whole_upload_is_bound_to_session_and_validation_is_read_only() {
+    use privchat::rpc::file::request_upload_token::issue_whole;
+    use privchat_logic::file_upload::{credentials::UploadTokenPurpose, prepare::validate};
+    let rig = rig().await;
+    let digest = fresh_hash("whole");
+    let mut svc = services(&rig);
+    svc.file_api_base_url = Some("http://e2e.local/api/app/");
+    for hash in [Some(digest.to_uppercase()), None] {
+        let prepared = issue_whole(&svc, UPLOADER, whole_request(hash.clone())).await.unwrap();
+        assert!(!prepared.already_exists);
+        assert!(prepared.upload_plan.is_none());
+        assert_eq!(prepared.upload_url, "http://e2e.local/api/app/files/upload");
+        let tokens = &rig.upload_token_service;
+        for _ in 0..2 {
+            let result = validate(tokens, &prepared.token).await.unwrap();
+            assert_eq!(result["valid"], true);
+            assert_eq!(result["user_id"], UPLOADER);
+            assert_eq!(result["business_type"], "message");
+        }
+        let token = tokens.validate_any(chrono::Utc::now().timestamp() as u64, &prepared.token).await.unwrap();
+        assert!(matches!(token.purpose, UploadTokenPurpose::Upload));
+        assert_eq!(token.plaintext_sha256, hash.map(|_| digest.clone()));
+        assert_eq!(token.sealed_blob_size, prepared.total_size.map(|s| s as i64));
+    }
+    let mut missing = services(&rig);
+    missing.file_api_base_url = None;
+    assert!(issue_whole(&missing, UPLOADER, whole_request(None)).await.is_err());
+    assert!(issue_whole(&svc, 0, whole_request(None)).await.is_err());
 }

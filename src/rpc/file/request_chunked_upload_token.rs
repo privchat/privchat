@@ -23,9 +23,7 @@
 use serde_json::Value;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
-use crate::service::chunked_upload::{
-    select_transport, S3DirectGate,
-};
+use crate::service::chunked_upload::{select_transport, S3DirectGate};
 use crate::service::file_service::FileService;
 use crate::service::upload_token_service::UploadTokenService;
 use crate::service::FileType;
@@ -44,6 +42,31 @@ pub struct ChunkedTokenServices<'a> {
     pub attachment_key: Option<privchat_protocol::rpc::file::upload::AttachmentKey>,
     /// 冻结加密参数要读它。
     pub config: &'a crate::config::ServerConfig,
+}
+
+use privchat_logic::file_upload::prepare::{self, Mode, Prepared};
+
+impl ChunkedTokenServices<'_> {
+    pub(super) async fn prepare(
+        &self,
+        trace: uuid::Uuid,
+        request: prepare::Request,
+    ) -> RpcResult<Prepared> {
+        let authority = self.file_service.authority(trace)?;
+        prepare::prepare(
+            &authority,
+            self.upload_token_service,
+            self.file_service.private_completion(),
+            self.file_api_base_url,
+            request,
+        )
+        .await
+        .map_err(|e| match e {
+            prepare::Error::Invalid(message) => RpcError::validation(message),
+            prepare::Error::Placement(e) => RpcError::from(crate::error::ServerError::from(e)),
+            _ => RpcError::internal(e.to_string()),
+        })
+    }
 }
 
 pub async fn request_chunked_upload_token(
@@ -76,9 +99,13 @@ pub async fn issue_chunked_upload_token(
     let file_type = FileType::from_str(&request.file_type)
         .ok_or_else(|| RpcError::validation(format!("无效的文件类型: {}", request.file_type)))?;
     let (max_size, sha256) = privchat_file::admission::chunked(
-        &file_type, request.plaintext_size, request.filename.as_deref(),
-        &request.plaintext_sha256, &request.business_type,
-    ).map_err(super::admission_error)?;
+        &file_type,
+        request.plaintext_size,
+        request.filename.as_deref(),
+        &request.plaintext_sha256,
+        &request.business_type,
+    )
+    .map_err(super::admission_error)?;
 
     // ---- §8.2 单一数据面模式选择（第二十轮：配置单选，禁回退/兜底）----
     // 🔴 校验在秒传预检之前：同一非法请求不会因文件是否已存在而一会儿成功一会儿失败。
@@ -110,80 +137,71 @@ pub async fn issue_chunked_upload_token(
     // 都需要这组参数，放在分支里会漏掉一边。
     let frozen = super::freeze_crypto(services.config, request.plaintext_size)
         .map_err(RpcError::internal)?;
-    let attachment_format_version = frozen.format_version;
-    let attachment_key_id = Some(frozen.encryption_key_id);
-    let chunk_plain_size = frozen.chunk_plain_size;
-    let sealed_size = Some(frozen.sealed_size);
-
-    // ---- 2.1 秒传预检：命中就回 claim_token，不建任何目录（协商校验已在它之前）----
     let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-    if !request.force_upload {
-        let hit = services
-            .file_service
-            .attachment_exists_at(&sha256, trace)
-            .await
-            .map_err(RpcError::from)?;
-        if hit {
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            // 复用整包那条路径的秒传签发逻辑：一张 purpose=ClaimExisting 的 token。
-            let (claim_token, _, _) = services
-                .upload_token_service
-                .issue(
-                    now_secs,
-                    user_id,
-                    file_type,
-                    max_size,
-                    request.business_type.clone(),
-                    request.filename.clone(),
-                    crate::service::upload_token_service::UploadIdentity {
-                        plaintext_sha256: Some(sha256.clone()),
-                        plaintext_size: Some(request.plaintext_size),
-                        declared_size: sealed_size,
-                        mime_type: Some(request.mime_type.clone()),
-                        format_version: Some(attachment_format_version),
-                        encryption_key_id: attachment_key_id,
-                        chunk_plain_size: Some(chunk_plain_size),
-                    },
-                    crate::service::upload_token_service::UploadTokenPurpose::ClaimExisting,
-                    None,
-                )
-                .await
-                .map_err(|e| RpcError::internal(e.to_string()))?;
-            let response = FileRequestChunkedUploadTokenResponse {
+    let prepared = services
+        .prepare(
+            trace,
+            prepare::Request {
+                user: user_id,
+                kind: file_type,
+                max_size,
+                filename: request.filename,
+                business_type: request.business_type,
+                mode: Mode::Chunked {
+                    force_upload: request.force_upload,
+                },
+                identity: super::upload_identity(
+                    &frozen,
+                    request.plaintext_size,
+                    Some(sha256),
+                    request.mime_type,
+                ),
+            },
+        )
+        .await?;
+    let (input, upload_url, reserved_file_id) = match prepared {
+        Prepared::Credential {
+            token,
+            already_exists: true,
+            ..
+        } => {
+            return Ok(FileRequestChunkedUploadTokenResponse {
                 attachment_key: services.attachment_key.clone(),
                 already_exists: true,
-                claim_token: Some(claim_token),
+                claim_token: Some(token),
                 ..Default::default()
-            };
-            return Ok(response);
+            });
         }
-    }
-
-    // ---- 2.2 建会话 ----
-    let upload_url = services
-        .file_api_base_url
-        .filter(|base_url| !base_url.trim().is_empty())
-        .map(|base_url| format!("{}/files", base_url.trim_end_matches('/')));
-    if upload_url.is_none() && !services.file_service.private_completion() {
-        return Err(RpcError::internal("缺少配置: file_api_base_url，拒绝签发上传 token".to_string()));
-    }
-
-    let reserved_file_id = services.file_service.allocate_upload(trace).await?;
-    let input = frozen.reserve(privchat_file::plan::Reservation {
-        user: user_id,
-        file: reserved_file_id,
-        kind: file_type,
-        sha256,
-        business_type: request.business_type,
-        filename: request.filename,
-        mime_type: request.mime_type,
-        transport: transport.clone(),
-    });
-    let issued =
-        services.file_service.create_upload_session(input, trace).await?;
+        Prepared::Credential { .. } => {
+            return Err(RpcError::internal("invalid chunked credential"))
+        }
+        Prepared::Reservation {
+            file,
+            sha256,
+            upload_url,
+            kind,
+            filename,
+            business_type,
+            mime_type,
+        } => (
+            frozen.reserve(privchat_file::plan::Reservation {
+                user: user_id,
+                file,
+                kind,
+                sha256,
+                business_type,
+                filename,
+                mime_type,
+                transport: transport.clone(),
+            }),
+            upload_url,
+            file,
+        ),
+    };
+    let issued = services
+        .file_service
+        .create_upload_session(input, trace)
+        .await?;
 
     tracing::info!(
         "🎫 分片上传会话已建 upload_id={} 用户={} 大小={} 预留 file_id={}",
@@ -193,7 +211,13 @@ pub async fn issue_chunked_upload_token(
         reserved_file_id
     );
 
-    frozen.chunked_response(
-        issued, services.attachment_key.clone(), upload_url, transport, declared_transports,
-    ).map_err(RpcError::internal)
+    frozen
+        .chunked_response(
+            issued,
+            services.attachment_key.clone(),
+            upload_url,
+            transport,
+            declared_transports,
+        )
+        .map_err(RpcError::internal)
 }

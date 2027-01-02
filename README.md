@@ -814,6 +814,14 @@ Independent File workers use private staging and authenticated completion
 requests. They do not require PostgreSQL credentials. Both paths return the
 stored ciphertext metadata when concurrent uploads converge on one object.
 
+After File validates the transport and upload limits, both preparation RPCs
+use the same Logic code to choose a credential or reserve a file ID. A digest
+hit returns a claim credential without creating ownership. A forced chunked
+upload skips that lookup. On a miss, independent File supplies the endpoint
+for its own reservation. Embedded whole uploads use a reusable credential.
+`file/validate_token` never consumes the credential. Store failures return an
+RPC error so clients can distinguish them from an invalid token.
+
 For `file/upload_callback`, Logic checks the authenticated uploader and the
 exact file ID. Existing-file claims reuse the row returned for that credential
 without reading the upload volume. For embedded whole uploads, File reads

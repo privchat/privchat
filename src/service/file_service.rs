@@ -545,16 +545,8 @@ impl FileService {
         }
     }
 
-    pub(crate) async fn allocate_upload(&self, trace: uuid::Uuid) -> Result<u64> {
-        Ok(self.authority(trace)?.allocate().await?)
-    }
-
     pub async fn attachment_exists(&self, sha256: &str) -> Result<bool> {
         let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-        self.attachment_exists_at(sha256, trace).await
-    }
-
-    pub(crate) async fn attachment_exists_at(&self, sha256: &str, trace: uuid::Uuid) -> Result<bool> {
         let mut digest = [0; 32];
         hex::decode_to_slice(sha256, &mut digest)
             .map_err(|_| ServerError::Validation("Invalid attachment digest".into()))?;

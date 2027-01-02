@@ -213,6 +213,23 @@ mod attachment_key_tests {
     }
 }
 
+fn upload_identity(
+    frozen: &privchat_file::plan::FrozenCrypto,
+    size: i64,
+    digest: Option<String>,
+    mime_type: String,
+) -> privchat_logic::file_upload::credentials::UploadIdentity {
+    privchat_logic::file_upload::credentials::UploadIdentity {
+        plaintext_sha256: digest,
+        plaintext_size: Some(size),
+        declared_size: Some(frozen.sealed_size),
+        mime_type: Some(mime_type),
+        format_version: Some(frozen.format_version),
+        encryption_key_id: Some(frozen.encryption_key_id),
+        chunk_plain_size: Some(frozen.chunk_plain_size),
+    }
+}
+
 fn freeze_crypto(
     config: &crate::config::ServerConfig,
     plaintext_size: i64,
