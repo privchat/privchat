@@ -249,6 +249,18 @@ class ProjectionAudit:
             print("remote projection verified durable burst", count, flush=True)
             return
         assert scenario == "crash"
+        # The lost-ACK message must have gone through remote device admission.
+        # A projected message alone would also pass with local SQL admission.
+        permits = self.sql("""
+            SELECT count(*),count(*) FILTER (WHERE p.gid IS NULL)
+            FROM privchat_commit_log c
+            JOIN public.privchat_raft_admission_requests a
+              ON a.channel_id=c.channel_id AND c.server_msg_id=ANY(a.message_ids)
+            JOIN public.privchat_raft_admission_payloads b ON b.request_id=a.request_id
+              AND octet_length(b.digests)=32*cardinality(a.message_ids)
+            LEFT JOIN pg_catalog.pg_prepared_xacts p ON p.database=current_database() AND p.gid=a.gid
+            WHERE c.content->>'content' LIKE 'restart-ack-%'""")
+        assert permits == "1|1", "missing, duplicate or unreleased device permit"
         first, second = self.owners
         assert first[0] != second[0] and first[2] != second[2]
         assert all(a < b for a, b in zip(first[1], second[1]))

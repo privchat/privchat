@@ -77,6 +77,15 @@ impl Leadership {
 
 impl<F: Future<Output = Result<()>>> Service<F> {
     pub async fn remote(self, remote: Remote, writer: &impl WriterSession) -> Result<()> {
+        if remote.plans_enabled() {
+            let permits = privchat_internal::remote_projection::DevicePermits {
+                remote: remote.clone(),
+                term: self.owner.term,
+                retire: self.owner.retire,
+                claim: |id, term, entries| crate::reconciliation::bind_payloads(id, term, entries),
+            };
+            anyhow::ensure!(self.owner.client.permits.set(permits).is_ok(), "duplicate permit source");
+        }
         self.owner
             .coordinator()
             .remote::<storage::Reader>(self.projects, remote, writer, self.ingress)

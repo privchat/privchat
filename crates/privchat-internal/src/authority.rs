@@ -75,6 +75,10 @@ impl MessageProposal {
         })
     }
 
+    pub fn encoded(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub fn into_parts(self) -> (u64, Option<u64>, Vec<u8>) {
         (self.channel, self.sender, self.bytes)
     }
@@ -120,6 +124,11 @@ impl ProjectedTimeline {
 
 #[async_trait::async_trait]
 pub trait Authority: Send + Sync {
+    #[cfg(feature = "directory-link")]
+    fn device_permits(&self) -> Option<&crate::remote_projection::DevicePermits> {
+        None
+    }
+
     fn ingress_route(&self, _channel: u64) -> Option<ingress::Route> {
         None
     }

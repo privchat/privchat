@@ -28,6 +28,7 @@ pub struct Hooks {
 }
 
 pub struct Client {
+    pub(crate) permits: std::sync::OnceLock<privchat_internal::remote_projection::DevicePermits>,
     pub hooks: Hooks,
     pub leaders: directory::Leaders,
     pub waits: Vec<metrics::Waits>,
@@ -41,6 +42,10 @@ pub struct Client {
 }
 #[async_trait::async_trait]
 impl Authority for Client {
+    fn device_permits(&self) -> Option<&privchat_internal::remote_projection::DevicePermits> {
+        self.permits.get()
+    }
+
     fn ingress_route(&self, channel: u64) -> Option<privchat_internal::ingress::Route> {
         self.leaders
             .ingress(channel, self.persisted.len(), &self.routes)
@@ -420,6 +425,7 @@ async fn check_projected_write(
     let (_ahead, other) = watch::channel(999);
     let (projector, original) = watch::channel(40);
     let client = Client {
+        permits: Default::default(),
         hooks: Hooks {
             reached: || panic!("unexpected read barrier"),
         },

@@ -2528,7 +2528,7 @@ async fn check_device_permits(
         }
     };
     let batch = || prepare(vec![send(11,2), send(12,2)]);
-    assert!(call(Uuid::new_v4(), batch()).await.is_err());
+    assert_eq!(call(Uuid::new_v4(), batch()).await?, Reply::Unavailable);
     sqlx::query("UPDATE privchat_raft_projector SET recovered_term=7 WHERE slot=1")
         .execute(pool).await?;
     assert_eq!(call(Uuid::new_v4(),prepare(vec![send(11,2),send(12,1)])).await?,Reply::Stale(1));
@@ -2547,7 +2547,7 @@ async fn check_device_permits(
     assert_eq!(accepted.len(),2);
     assert!(accepted.iter().all(|v|v.recipients.contains(&sender)));
     assert_eq!(call(id,batch()).await?,Reply::Reconcile);
-    assert!(call(id,prepare(vec![send(12,2),send(11,2)])).await.is_err());
+    assert_eq!(call(id,prepare(vec![send(12,2),send(11,2)])).await?, Reply::Unavailable);
     assert!(blocked().await?);
     let claim = Claim { request: *id.as_bytes(), writer_term: 7, channel,
         messages: vec![(11,[5;32]),(12,[6;32])] };
@@ -2562,6 +2562,14 @@ async fn check_device_permits(
     assert_eq!(call(id,Action::Applied(claim)).await?,Reply::Released);
     assert!(!blocked().await?);
     assert_eq!(call(id,batch()).await?,Reply::Reconcile);
+    let refused = Uuid::new_v4();
+    assert!(matches!(call(refused,prepare(vec![send(16,2)])).await?,Reply::Prepared(_)));
+    let claim = Claim { request: *refused.as_bytes(), writer_term: 7, channel,
+        messages: vec![(16,[4;32])] };
+    assert_eq!(call(refused,Action::Bind(claim.clone())).await?,Reply::Bound);
+    assert!(blocked().await?);
+    assert_eq!(call(refused,Action::NotSubmitted(claim)).await?,Reply::Released);
+    assert!(!blocked().await?);
     sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1").bind(device).execute(pool).await?;
     eprintln!("verified single and paired permits, row locks, stale device, cancellation, binding and replay");
     Ok(())

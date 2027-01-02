@@ -5,6 +5,8 @@ pub(crate) mod application;
 pub(crate) mod channel_batch;
 pub mod create_group;
 pub(crate) mod device;
+mod device_permit;
+use device_permit::{Authorization, Payload as ProposalPayload};
 pub(crate) mod delivery;
 pub mod direct;
 pub use privchat_internal::ingress;
@@ -501,19 +503,26 @@ impl PgMessageRepository {
                     c.device_id == f.device && c.decision == "accepted"
                 })
         }).map(|f| DeviceFence { device: f.device, version: f.version });
-        let mut tx = Admission::begin(self.pool()).await.map_err(failure)?;
-        if let Some(guard) = sender_guard {
-            tx.lock_sender(guard, r.message.sender_id, r.message.channel_id).await?;
-        }
-        let (tx,image,result) = self.prepare_message(tx,r,fence,0,checked.prefix).await?;
+        let tx = if let Some(session) = fence.as_ref() {
+            let auth = DeviceFence { device: session.device, version: session.version };
+            Authorization::begin(self, &[(&r, auth)], checked.prefix.is_some()).await
+                .map_err(proposal_failure)?.ok_or_else(channel_batch::busy)?
+        } else {
+            let mut tx = Admission::begin(self.pool()).await.map_err(failure)?;
+            if let Some(guard) = sender_guard {
+                tx.lock_sender(guard, r.message.sender_id, r.message.channel_id).await?;
+            }
+            Authorization::Local(tx)
+        };
+        let (tx,image,result) = self.prepare_authorized(tx,r,fence,0,checked.prefix).await?;
+        let Image::V1(event) = image else { return Err(failure("expected device message")); };
+        let proposal = MessageProposal::from_event(&event).map_err(failure)?;
         // The channel worker outlives its callers. Only cancel before
         // handing off to Raft. An admitted write must resolve normally.
         if !still_waiting() {
             return Err(channel_batch::busy());
         }
-        let (_order, outcome) = tx.submit((_exclusive, _shared), async move {
-            image.submit().await
-        }).await;
+        let (_order, outcome) = tx.submit((_exclusive, _shared), ProposalPayload::One(proposal)).await;
         if let Err(error) = outcome {
             // Retain the channel and claim guards, but release the transaction
             // before waiting for the projector or checking the session again.
@@ -629,6 +638,7 @@ impl PgMessageRepository {
             Ok(Some(())))
     }
 
+    #[cfg(test)]
     pub(crate) async fn prepare_message(
         &self,
         tx: Admission,
@@ -637,6 +647,21 @@ impl PgMessageRepository {
         offset: i64,
         prefix: Option<(i64,i64)>,
     ) -> crate::error::Result<(Admission, Image, AtomicMessageCommitResult)> {
+        let (tx, image, result) = self.prepare_authorized(
+            Authorization::Local(tx), r, fence, offset, prefix,
+        ).await?;
+        let Authorization::Local(tx) = tx else { unreachable!() };
+        Ok((tx, image, result))
+    }
+
+    async fn prepare_authorized(
+        &self,
+        tx: Authorization,
+        r: AtomicMessageCommitRequest,
+        fence: Option<DeviceFence<'_>>,
+        offset: i64,
+        prefix: Option<(i64,i64)>,
+    ) -> crate::error::Result<(Authorization, Image, AtomicMessageCommitResult)> {
         let mut m = r.message;
         let local = m.local_message_id.unwrap_or_default();
         if !matches!(&r.event,CanonicalTimelineEvent::NewMessage(e) if e.message_type==m.message_type)
@@ -667,7 +692,7 @@ impl PgMessageRepository {
             attachments: &r.attachment_refs,
         };
         let mut tx = tx;
-        let (ty, version, recipients) = match tx.authorize(request, crate::config::is_system_user)
+        let (ty, version, recipients) = match tx.authorize(request)
             .await.map_err(failure)?
         {
             Decision::Accepted { channel_type, membership_version, recipients } =>

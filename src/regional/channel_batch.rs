@@ -262,15 +262,20 @@ impl PgMessageRepository {
         if jobs.iter().any(Pending::expired) {
             return Attempt::Serial(None);
         }
-        let mut tx = match super::Admission::begin(self.pool()).await {
-            Ok(tx) => tx,
-            Err(e) => return Attempt::Sent(Err(e.into())),
+        let mut tx = match Authorization::begin(
+            self,
+            &[(&first.request, first.fence()), (&second.request, second.fence())],
+            false,
+        ).await {
+            Ok(Some(tx)) => tx,
+            Ok(None) => return Attempt::Serial(None),
+            Err(e) => return Attempt::Sent(Err(e)),
         };
         let mut rows = Vec::with_capacity(jobs.len());
         let mut bytes = Vec::with_capacity(jobs.len());
         let mut size = 0;
         for (i, job) in jobs.iter().enumerate() {
-            let (next, image, result) = match self.prepare_message(
+            let (next, image, result) = match self.prepare_authorized(
                 tx,
                 job.request.clone(),
                 Some(job.fence()),
@@ -302,12 +307,7 @@ impl PgMessageRepository {
         if jobs.iter().any(Pending::expired) {
             return Attempt::Serial(None);
         }
-        let Some(authority) = ACTIVE.get() else {
-            return Attempt::Sent(Err(anyhow::anyhow!("authority missing")));
-        };
-        let (_order, result) = tx.submit(_guards, async move {
-            authority.replicate_series(bytes).await
-        }).await;
+        let (_order, result) = tx.submit(_guards, ProposalPayload::Pair(bytes)).await;
         Attempt::Sent(result.map(|_| rows))
     }
 }
@@ -575,3 +575,6 @@ mod tests {
         assert!(table.0.lock().unwrap().is_empty());
     }
 }
+
+#[cfg(all(test, unix))]
+mod remote_test;

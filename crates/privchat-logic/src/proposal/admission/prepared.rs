@@ -80,6 +80,10 @@ async fn database(conn: &mut PgConnection) -> Result<i64> {
     .await?)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("PostgreSQL refused PREPARE")]
+struct NotPrepared;
+
 impl Owner {
     pub fn new(cluster: &str, node: &str, boot: Uuid, term: i64) -> Result<Self> {
         ensure!(
@@ -184,7 +188,17 @@ impl Owner {
         sqlx::query(&format!("PREPARE TRANSACTION '{}'", ticket.gid()))
             .persistent(false)
             .execute(&mut *conn)
-            .await?;
+            .await
+            .map_err(|e| {
+                let refused = matches!(&e, sqlx::Error::Database(db)
+                    if matches!(db.code().as_deref(), Some("53200" | "55000")));
+                let error = anyhow::Error::new(e);
+                if refused {
+                    error.context(NotPrepared)
+                } else {
+                    error
+                }
+            })?;
         self.check_generation(conn).await?;
         guard.unlock().await?;
         Ok(Outcome::Prepared(ticket, accepted))

@@ -393,6 +393,9 @@ with ExitStack() as stack:
         env["PGPASSWORD"] = password
     run("initdb","-U","fixture","-D","pg",*auth,"--locale=C","-E","UTF8")
     pg_logging = []
+    if args.remote_projection:
+        # Same durable admission capacity on primary, restart and standby.
+        pg_logging.extend(["-c", "max_prepared_transactions=512"])
     if single_directory or (args.remote_projection and args.acceptance == "crash"):
         pg_logging.extend(["-c", "log_line_prefix=%a ", "-c", "log_parameter_max_length=0",
                        "-c", "log_parameter_max_length_on_error=0", "-c", "lc_messages=C"])

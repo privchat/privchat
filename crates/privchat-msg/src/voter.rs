@@ -169,6 +169,7 @@ pub(crate) async fn run_with<
         )?);
     }
     let client = Arc::new(Client {
+        permits: Default::default(),
         hooks,
         leaders,
         waits: nodes

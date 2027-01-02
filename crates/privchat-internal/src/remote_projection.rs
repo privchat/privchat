@@ -155,7 +155,20 @@ pub struct Remote {
     channel: Arc<Channel>,
     view: View,
 }
+/// Installed once on the elected Msg client, before opening ingress.
+#[derive(Clone)]
+pub struct DevicePermits {
+    pub remote: Remote,
+    pub term: u64,
+    pub retire: fn() -> !,
+    pub claim: fn([u8; 16], u64, &[&[u8]]) -> Result<crate::admission_claim::Claim>,
+}
+
 impl Remote {
+    pub fn plans_enabled(&self) -> bool {
+        self.view.remote_moderation_plans()
+    }
+
     pub fn new(view: View, settings: &Settings, seeds: Vec<SocketAddr>) -> Result<Self> {
         ensure!(
             !seeds.is_empty()

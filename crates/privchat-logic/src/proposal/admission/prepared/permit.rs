@@ -56,7 +56,22 @@ impl Owner {
                     request_id: q.id,
                     content_digest: *digest,
                 };
-                Ok(match self.prepare(pool, attempt, sends).await? {
+                let mut preparing = false;
+                let outcome = self
+                    .prepare_with(pool, attempt, sends, async {
+                        preparing = true;
+                        Ok(())
+                    })
+                    .await;
+                let outcome = match outcome {
+                    Ok(value) => value,
+                    Err(e) if !preparing || e.is::<NotPrepared>() => {
+                        tracing::warn!(error=%e, "device permit unavailable before durable admission");
+                        return Ok(Reply::Unavailable);
+                    }
+                    Err(e) => return Err(e),
+                };
+                Ok(match outcome {
                     Outcome::Reconcile(_) => Reply::Reconcile,
                     Outcome::Rejected(i, d) => match d {
                         Decision::StaleDevice => Reply::Stale(i.try_into()?),
@@ -96,9 +111,9 @@ impl Owner {
                     Binding::Replay => Reply::Reconcile,
                 })
             }
-            Action::Applied(_) | Action::Cancel => {
+            Action::Applied(_) | Action::NotSubmitted(_) | Action::Cancel => {
                 let ticket = self.registered(pool, q.id).await?;
-                let claim = if let Action::Applied(c) = &q.action {
+                let claim = if let Action::Applied(c) | Action::NotSubmitted(c) = &q.action {
                     Some(c)
                 } else {
                     None

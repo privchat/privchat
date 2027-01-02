@@ -21,6 +21,7 @@ pub enum Action {
     Bind(Claim),
     Cancel,
     Applied(Claim),
+    NotSubmitted(Claim),
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -38,6 +39,7 @@ pub struct Accepted {
 pub enum Reply {
     Prepared(Vec<Accepted>),
     Reconcile,
+    Unavailable,
     Stale(u8),
     Denied(u8, i64),
     InvalidFile(u8, i64),
@@ -59,6 +61,7 @@ impl Request {
             Action::Bind(_) => 2,
             Action::Cancel => 3,
             Action::Applied(_) => 4,
+            Action::NotSubmitted(_) => 5,
         }
     }
     fn identity(&self, b: &mut impl BufMut) {
@@ -66,7 +69,7 @@ impl Request {
         b.put_slice(self.id.as_bytes());
         b.put_u8(self.tag());
     }
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.term > 0 && !self.id.is_nil(),
             "invalid permit identity"
@@ -91,7 +94,7 @@ impl Request {
                     );
                 }
             }
-            Action::Bind(q) | Action::Applied(q) => ensure!(
+            Action::Bind(q) | Action::Applied(q) | Action::NotSubmitted(q) => ensure!(
                 q.request == *self.id.as_bytes()
                     && q.writer_term == self.term as u64
                     && q.channel > 0
@@ -131,7 +134,7 @@ impl Request {
                     }
                 }
             }
-            Action::Bind(q) | Action::Applied(q) => {
+            Action::Bind(q) | Action::Applied(q) | Action::NotSubmitted(q) => {
                 b.put_i64(q.channel);
                 b.put_u8(q.messages.len() as u8);
                 for (id, h) in &q.messages {
@@ -178,7 +181,7 @@ impl Request {
                     rows,
                 }
             }
-            2 | 4 => {
+            2 | 4 | 5 => {
                 let channel = r.number()?;
                 let mut messages = Vec::new();
                 for _ in 0..size(&mut r)? {
@@ -192,6 +195,8 @@ impl Request {
                 };
                 if tag == 2 {
                     Action::Bind(q)
+                } else if tag == 5 {
+                    Action::NotSubmitted(q)
                 } else {
                     Action::Applied(q)
                 }
@@ -220,6 +225,7 @@ impl Request {
                     }
                 }
             }
+            Reply::Unavailable => b.put_u8(6),
             Reply::Reconcile => b.put_u8(2),
             Reply::Stale(i) => b.extend([3, i]),
             Reply::Denied(i, v) => {
@@ -268,6 +274,7 @@ impl Request {
                 }
                 Reply::Prepared(accepted)
             }
+            (Action::Prepare { .. }, 6) => Reply::Unavailable,
             (Action::Prepare { .. } | Action::Bind(_), 2) => Reply::Reconcile,
             (Action::Prepare { rows, .. }, 3..=5) => {
                 let i = r.byte()?;
@@ -279,7 +286,7 @@ impl Request {
                 }
             }
             (Action::Bind(_), 1) => Reply::Bound,
-            (Action::Cancel | Action::Applied(_), 1) => Reply::Released,
+            (Action::Cancel | Action::Applied(_) | Action::NotSubmitted(_), 1) => Reply::Released,
             _ => bail!("invalid permit result"),
         };
         ensure!(r.0.is_empty(), "trailing permit receipt");
@@ -349,6 +356,7 @@ fn permit_binds_reply_to_operation_request_and_complete_batch() -> Result<()> {
         q.action.clone(),
         Action::Bind(claim.clone()),
         Action::Cancel,
+        Action::NotSubmitted(claim.clone()),
         Action::Applied(claim),
     ] {
         q.action = action;

@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 pub use privchat_internal::admission_claim::Claim;
 
 /// Hash the original WAL bytes, never a parsed and reserialized event.
-pub fn bind_payloads(request: [u8; 16], writer_term: u64, entries: &[Vec<u8>]) -> Result<Claim> {
+pub fn bind_payloads(request: [u8; 16], writer_term: u64, entries: &[impl AsRef<[u8]>]) -> Result<Claim> {
     ensure!(
         request != [0; 16] && writer_term > 0 && (1..=2).contains(&entries.len()),
         "invalid admission batch"
@@ -20,6 +20,7 @@ pub fn bind_payloads(request: [u8; 16], writer_term: u64, entries: &[Vec<u8>]) -
     let mut messages = Vec::with_capacity(entries.len());
     let mut previous = None;
     for data in entries {
+        let data = data.as_ref();
         let (channel, id, pts) =
             crate::image::message_identity(data)?.context("expected message entry")?;
         ensure!(id > 0, "invalid message identity");
