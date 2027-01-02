@@ -276,6 +276,8 @@ impl From<ServerError> for OpenError {
 /// [`SessionLock`] 保证。
 #[derive(Clone)]
 pub struct ChunkedSession {
+    // Never serialized. Only a caller holding the credential can publish a callback proof.
+    callback: Option<[u8; 32]>,
     upload_id: String,
     dir: PathBuf,
     manifest: Manifest,
@@ -431,6 +433,28 @@ pub fn remove_s3_anchor(session_root: &Path, upload_id: &str) -> Result<()> {
 }
 
 impl ChunkedSession {
+    pub fn callback_digest(&self) -> Result<[u8; 32]> {
+        self.callback.ok_or_else(|| ServerError::Validation("session has no callback credential".into()))
+    }
+
+    /// Only called after Logic verifies publication. Keep the lock in the blocking
+    /// task so cancellation cannot expose a partially removed session.
+    pub async fn cleanup_callback(root: PathBuf, token: String, user: u64, file: u64) -> Result<()> {
+        tokio::task::spawn_blocking(move || {
+            let session = match Self::open(&root, &token) {
+                Ok(session) => session,
+                Err(OpenError::Gone | OpenError::Expired) => return Ok(()),
+                Err(_) => return Err(ServerError::Validation("unable to reopen completed session".into())),
+            };
+            let Some(_lock) = session.try_lock()? else { return Ok(()) };
+            if session.manifest.uploader_id != user || session.manifest.reserved_file_id != file
+                || session.completed_file_id()? != Some(file) {
+                return Err(ServerError::Validation("completed session mismatch".into()));
+            }
+            session.discard()
+        }).await.map_err(|e| Self::blocking_panic("callback cleanup", e))?
+    }
+
     /// 建目录 + 写 manifest，**成功之后才**返回 token。
     ///
     /// 返回 `(session, token, expires_at)`。
@@ -510,6 +534,7 @@ impl ChunkedSession {
         let token = format!("{upload_id}.{secret}");
         Ok((
             Self {
+                callback: Some(sha2::Sha256::digest(token.as_bytes()).into()),
                 upload_id,
                 dir,
                 manifest,
@@ -535,6 +560,7 @@ impl ChunkedSession {
             return Err(OpenError::Expired);
         }
         Ok(Self {
+            callback: Some(sha2::Sha256::digest(raw_token.trim().as_bytes()).into()),
             upload_id: upload_id.to_string(),
             dir,
             manifest,
@@ -1364,7 +1390,7 @@ impl ExpiredS3 {
             return Ok(None);
         }
         Ok(Some(Self {
-            session: ChunkedSession { upload_id: id.to_owned(), dir, manifest },
+            session: ChunkedSession { callback: None, upload_id: id.to_owned(), dir, manifest },
             _lock: SessionLock { _file: file },
         }))
     }

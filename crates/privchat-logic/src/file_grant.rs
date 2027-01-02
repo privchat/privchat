@@ -41,7 +41,7 @@ pub async fn open_private(
             &opened.node,
             &grant,
             opened.expiry,
-            Some(callback),
+            callback,
         )
         .await?;
     }
@@ -54,7 +54,7 @@ pub(crate) async fn issue(
     node: &str,
     q: &Reservation,
     expiry: i64,
-    callback: Option<[u8; 32]>,
+    callback: [u8; 32],
 ) -> Result<()> {
     let bytes = q.encode()?;
     let mut tx = pool.begin().await?;
@@ -77,7 +77,7 @@ pub(crate) async fn issue(
     .bind(node)
     .bind(bytes.as_ref())
     .bind(expiry as f64)
-    .bind(callback.as_ref().map(|x| x.as_slice()))
+    .bind(callback.as_slice())
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -87,7 +87,7 @@ pub(crate) async fn issue(
             "SELECT EXISTS(SELECT 1
             FROM public.privchat_file_publication_grants WHERE file_id=$1 AND cluster=$2
             AND node=$3 AND identity=$4 AND expires_at=to_timestamp($5)
-            AND callback_sha256 IS NOT DISTINCT FROM $6
+            AND callback_sha256=$6
             AND expires_at>clock_timestamp() AND sealed IS NULL)",
         )
         .bind(q.input.reserved_file_id as i64)
@@ -95,7 +95,7 @@ pub(crate) async fn issue(
         .bind(node)
         .bind(bytes.as_ref())
         .bind(expiry as f64)
-        .bind(callback.as_ref().map(|x| x.as_slice()))
+        .bind(callback.as_slice())
         .fetch_one(&mut *tx)
         .await?;
         ensure!(same, "conflicting or expired grant");
@@ -114,7 +114,7 @@ pub(crate) async fn resolve(
     let identity = q.encode()?;
     let id = q.input.reserved_file_id;
     let mut tx = pool.begin().await?;
-    let (published, callback):(Option<Vec<u8>>, Option<Vec<u8>>)=sqlx::query_as("SELECT sealed,callback_sha256 FROM public.privchat_file_publication_grants
+    let (published, callback):(Option<Vec<u8>>, Vec<u8>)=sqlx::query_as("SELECT sealed,callback_sha256 FROM public.privchat_file_publication_grants
         WHERE file_id=$1 AND cluster=$2 AND node=$3 AND identity=$4 AND expires_at>clock_timestamp() FOR UPDATE")
         .bind(id as i64).bind(cluster).bind(node).bind(identity.as_ref()).fetch_one(&mut *tx).await?;
     let existing = FileUploadRepository::get_by_file_id_within(&mut tx, id).await?;
@@ -171,7 +171,7 @@ pub(crate) async fn resolve(
         ensure!(changed.rows_affected() == 1, "expired grant");
         (
             FileUploadRepository::new(Arc::new(pool.clone()))
-                .record_in(tx, upload, callback.as_deref())
+                .record_in(tx, upload, Some(callback.as_slice()))
                 .await?,
             c.sealed,
         )

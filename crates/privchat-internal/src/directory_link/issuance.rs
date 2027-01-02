@@ -32,7 +32,7 @@ pub enum Command<'a> {
         node: &'a str,
         generation: i64,
         expiry: i64,
-        callback: Option<[u8; 32]>,
+        callback: [u8; 32],
         reservation: Reservation,
     },
 }
@@ -94,12 +94,8 @@ pub fn decode(data: &[u8]) -> Result<(Token, Command<'_>)> {
                 digest: r.take(32)?.try_into()?,
             }
         }
-        tag @ (3 | 4) => {
-            let callback = if tag == 4 {
-                Some(r.take(32)?.try_into()?)
-            } else {
-                None
-            };
+        4 => {
+            let callback = r.take(32)?.try_into()?;
             let node = r.text()?;
             let generation = r.number()?;
             let expiry = r.number()?;
@@ -213,7 +209,7 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
                     node: "file-2",
                     generation: 2,
                     expiry: 99,
-                    callback: Some(callback),
+                    callback,
                     reservation: r,
                 },
             ) => {
@@ -239,7 +235,7 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
     let body = prefix.len() + 1 + 32;
     prefix.put_u8(3);
     prefix.put_slice(&modern[body..]);
-    assert!(matches!(decode(&prefix)?.1, Command::Grant { callback: None, .. }));
+    assert!(decode(&prefix).is_err(), "digest-free grants must be refused");
     assert!(Request::Callback { user: 0, file: 1, digest: [8; 32] }.encode(t).is_err());
     assert!(grant(0).encode(t).is_err());
     Ok(())

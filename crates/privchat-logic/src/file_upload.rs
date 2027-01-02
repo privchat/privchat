@@ -35,7 +35,7 @@ pub async fn object_exists(pool: &PgPool, digest: [u8; 32]) -> sqlx::Result<bool
 }
 
 /// Completed private uploads bind their original bearer digest to the uploader.
-/// Legacy rows retain owner-only replay. Claims always use the claim path.
+/// Missing proofs cannot establish possession. Claims always use the claim path.
 pub async fn matches_callback(
     pool: &PgPool,
     user: i64,
@@ -46,7 +46,7 @@ pub async fn matches_callback(
         SELECT 1 FROM public.privchat_file_uploads u
         JOIN public.privchat_attachment_objects o USING (object_id)
         WHERE u.file_id=$1 AND u.uploader_id=$2 AND u.claim_key_hash IS NULL
-        AND (u.callback_sha256 IS NULL OR u.callback_sha256=$3))")
+        AND u.callback_sha256=$3)")
         .bind(file)
         .bind(user)
         .bind(digest.as_slice())
@@ -379,13 +379,13 @@ impl FileUploadRepository {
 
     /// File has already published and verified the bytes. Resolve and
     /// commit the reference atomically without any call back to storage.
-    pub async fn record_published(&self, upload: PublishedUpload) -> Result<FileMetadata> {
+    pub async fn record_published(&self, upload: PublishedUpload, callback: Option<[u8; 32]>) -> Result<FileMetadata> {
         let tx = self
             .pool
             .begin()
             .await
             .map_err(|e| Self::map_lock_error("开启上传收敛事务失败", e))?;
-        self.record_in(tx, upload, None).await
+        self.record_in(tx, upload, callback.as_ref().map(|v| v.as_slice())).await
     }
     pub(crate) async fn record_in(
         &self,
@@ -398,7 +398,7 @@ impl FileUploadRepository {
 
     /// Embedded File performs byte I/O only. Never pass the transaction to the
     /// publisher. Cancellation or publication failure drops the pending placement.
-    pub async fn publish_with<E, F, Fut>(&self, upload: PublishedUpload, publish: F)
+    pub async fn publish_with<E, F, Fut>(&self, upload: PublishedUpload, callback: Option<[u8; 32]>, publish: F)
         -> std::result::Result<FileMetadata, E>
     where
         E: From<PlacementError>,
@@ -407,7 +407,7 @@ impl FileUploadRepository {
     {
         let tx = self.pool.begin().await
             .map_err(|e| Self::map_lock_error("开启上传收敛事务失败", e))?;
-        self.commit_upload(tx, upload, None, publish).await
+        self.commit_upload(tx, upload, callback.as_ref().map(|v| v.as_slice()), publish).await
     }
 
     async fn commit_upload<E, F, Fut>(

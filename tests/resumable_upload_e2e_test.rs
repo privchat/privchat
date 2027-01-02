@@ -356,6 +356,27 @@ async fn a_chunked_upload_completes_and_matches_byte_for_byte() {
     assert!(dir.join("completed.json").exists());
     assert!(!dir.join("parts").exists());
 
+    use privchat::rpc::file::upload_callback::complete_callback;
+    let files = &rig.state.file_service;
+    let other = rig.issue(UPLOADER_FLOW, &body_plain, &body).await;
+    assert!(complete_callback(files, UPLOADER_FLOW, &other, file_id).await.is_err());
+    assert!(complete_callback(files, UPLOADER_FLOW + 1, &token, file_id).await.is_err());
+    assert!(complete_callback(files, UPLOADER_FLOW, &token, file_id + 1).await.is_err());
+    assert!(dir.exists());
+
+    let session = ChunkedSession::open(&files.upload_session_root().unwrap(), &token).unwrap();
+    let lock = session.try_lock().unwrap().unwrap();
+    complete_callback(files, UPLOADER_FLOW, &token, file_id).await.unwrap();
+    assert!(dir.exists(), "busy cleanup must be deferred");
+    drop(lock);
+    complete_callback(files, UPLOADER_FLOW, &token, file_id).await.unwrap();
+    assert!(!dir.exists());
+    complete_callback(files, UPLOADER_FLOW, &token, file_id).await.unwrap();
+    assert!(complete_callback(files, UPLOADER_FLOW, &other, file_id).await.is_err());
+    sqlx::query("UPDATE privchat_file_uploads SET callback_sha256=NULL WHERE file_id=$1")
+        .bind(file_id as i64).execute(pool.as_ref()).await.unwrap();
+    assert!(complete_callback(files, UPLOADER_FLOW, &token, file_id).await.is_err());
+
     cleanup(&pool, &[UPLOADER_FLOW]).await;
 }
 

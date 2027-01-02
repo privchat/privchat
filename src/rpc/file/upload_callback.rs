@@ -210,11 +210,7 @@ pub async fn upload_callback(
     // 读回密文算出来，不采信客户端的说法。
     tracing::debug!("📤 文件上传完成回调: file_id={}", file_id);
 
-    // ---- 分片上传（RESUMABLE_UPLOAD_SPEC §3.3.1）：token 前半段就是 upload_id ----
-    //
-    // callback 不新增任何字段：拆 token → 定位会话 → 恒定时间验 secret →
-    // 核对 completed.json.file_id → 删目录。三种结果分开：身份不符**拒绝**；
-    // 目录已不在但行确实是本人的 → **幂等成功**；删目录 I/O 错 → 告警仍成功。
+    // Logic verifies the exact published credential even after File recycles the session.
     if crate::service::chunked_upload::looks_like_chunked_token(upload_token) {
         let file_id_num: u64 = file_id
             .parse()
@@ -225,10 +221,6 @@ pub async fn upload_callback(
     verify_non_chunked_callback(
         &services.file_service, &services.upload_token_service, crate::rpc::get_current_user_id(&ctx)?, upload_token, &file_id,
     ).await?;
-
-    // TODO: 记录文件元数据到数据库
-    // TODO: 更新用户配额
-    // TODO: 触发后续业务逻辑（如媒体处理、内容审核）
 
     Ok(json!({
         "success": true,
@@ -375,69 +367,31 @@ async fn chunked_callback(
     raw_token: &str,
     reported: u64,
 ) -> RpcResult<Value> {
-    use crate::service::chunked_upload::{ChunkedSession, OpenError};
-
     let caller = crate::rpc::get_current_user_id(ctx)?;
-    let ok = json!({ "success": true, "message": "文件上传成功" });
-    if services.file_service.private_completion() {
-        verify_published_callback(&services.file_service, caller, raw_token, reported).await?;
-        return Ok(ok);
-    }
-    let session_root = services
-        .file_service
-        .upload_session_root()
-        .map_err(|e| RpcError::internal(e.to_string()))?;
-    let session = match ChunkedSession::open(&session_root, raw_token) {
-        Ok(s) => s,
-        Err(OpenError::Malformed) => {
-            return Err(RpcError::validation("上传 token 无效".to_string()));
-        }
-        // 🔴 secret 不符：拒绝。目录在、凭据不对，就是别人的会话。
-        Err(OpenError::BadSecret) => {
-            warn!("❌ 分片上传回调 secret 不符（file_id={reported}）");
-            return Err(RpcError::validation("上传 token 无效".to_string()));
-        }
-        // Private owners keep the manifest on File. A missing local session
-        // alone never proves publication.
-        Err(OpenError::Gone) | Err(OpenError::Expired) => {
-            verify_published_callback(&services.file_service, caller, raw_token, reported).await?;
-            return Ok(ok);
-        }
-        Err(OpenError::Io(e)) => return Err(RpcError::internal(e.to_string())),
-    };
+    complete_callback(&services.file_service, caller, raw_token, reported).await?;
+    Ok(json!({ "success": true, "message": "文件上传成功" }))
+}
 
-    if caller == 0 || session.manifest().uploader_id != caller {
-        return Err(RpcError::validation("上传会话与登录用户不符"));
-    }
-    let expected = session
-        .completed_file_id_async()
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?
-        .ok_or_else(|| RpcError::validation("该次上传尚未完成，无法回调".to_string()))?;
-    check_callback_target_id(Some(expected), reported)
-        .map_err(|reason| RpcError::validation(reason.to_string()))?;
-    let meta = services
-        .file_service
-        .get_file_metadata(reported)
-        .await
-        .map_err(|e| RpcError::internal(e.to_string()))?
-        .ok_or_else(|| RpcError::validation("file_id 不存在".to_string()))?;
-    if !crate::http::routes::upload::manifest_matches(&session, &meta) {
-        return Err(RpcError::validation("file_id 与本次上传的身份不符".to_string()));
-    }
-
-    // 身份全对 → 删目录。删不掉只告警，交 24 小时扫描；不能因为清理临时文件失败
-    // 把一条已完成的消息判成发送失败。
-    match session.try_lock() {
-        Ok(Some(_lock)) => {
-            if let Err(e) = session.discard_async().await {
-                warn!("⚠️ 分片会话目录清理失败（交扫描兜底）: {e}");
+pub async fn complete_callback(
+    files: &crate::service::file_service::FileService,
+    caller: u64,
+    raw_token: &str,
+    reported: u64,
+) -> RpcResult<()> {
+    verify_published_callback(files, caller, raw_token, reported).await?;
+    if !files.private_completion() {
+        match files.upload_session_root() {
+            Ok(root) => {
+                if let Err(e) = privchat_file::chunked_upload::ChunkedSession::cleanup_callback(
+                    root, raw_token.to_owned(), caller, reported,
+                ).await {
+                    warn!(file_id = reported, error = %e, "File callback cleanup deferred");
+                }
             }
+            Err(_) => warn!(file_id = reported, "File callback cleanup root unavailable"),
         }
-        Ok(None) => warn!("⚠️ 分片会话被占用，本次不清理（交扫描兜底） upload_id={}", session.upload_id()),
-        Err(e) => warn!("⚠️ 分片会话锁不可用（交扫描兜底）: {e}"),
     }
-    Ok(ok)
+    Ok(())
 }
 
 #[cfg(test)]

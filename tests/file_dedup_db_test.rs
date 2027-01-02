@@ -1654,7 +1654,7 @@ async fn logic_returns_winning_ciphertext_and_rolls_back_conflicting_reservation
         },
     };
     let failed_digest = format!("{id:064x}");
-    let failed = uploads.publish_with(upload(failed_digest.clone()), |duplicate| async move {
+    let failed = uploads.publish_with(upload(failed_digest.clone()), None, |duplicate| async move {
         assert!(!duplicate);
         Err(privchat::error::ServerError::Internal("injected File publication failure".into()))
     }).await;
@@ -1664,12 +1664,12 @@ async fn logic_returns_winning_ciphertext_and_rolls_back_conflicting_reservation
 
     for embedded in [true, false] {
         let stored = if embedded {
-            uploads.publish_with(upload(SHA.to_owned()), |duplicate| async move {
+            uploads.publish_with(upload(SHA.to_owned()), None, |duplicate| async move {
                 assert!(duplicate);
                 Ok::<_, privchat::error::ServerError>(())
             }).await.unwrap()
         } else {
-            uploads.record_published(upload(SHA.to_owned())).await.unwrap()
+            uploads.record_published(upload(SHA.to_owned()), None).await.unwrap()
         };
         assert_eq!(stored.file_id, id);
         assert_eq!(stored.uploader_id, OTHER as u64);
@@ -1679,7 +1679,7 @@ async fn logic_returns_winning_ciphertext_and_rolls_back_conflicting_reservation
         assert_eq!(stored.object.encryption_key_id, 1);
     }
     let other_digest = format!("{id:064x}");
-    assert!(uploads.record_published(upload(other_digest.clone())).await.is_err());
+    assert!(uploads.record_published(upload(other_digest.clone()), None).await.is_err());
     assert!(uploads.find_object_by_plaintext_sha256(&other_digest).await.unwrap().is_none());
     cleanup(&pool).await;
 }

@@ -313,9 +313,9 @@ async fn exercise(mode: Mode) -> Result<()> {
             &rig.state.file_service.upload_session_root()?, ids, input, Some("file-1".into()))?;
         let identity = q.encode()?;
         q.input.transport = "proxy_offset_v1".into();
-        sqlx::query("INSERT INTO privchat_file_publication_grants(file_id,cluster,node,identity,expires_at)
-            VALUES ($1,$2,'file-1',$3,now()+interval '1 hour')")
-            .bind(id as i64).bind(&cluster).bind(q.encode()?.as_ref()).execute(pool.as_ref()).await?;
+        sqlx::query("INSERT INTO privchat_file_publication_grants(file_id,cluster,node,identity,expires_at,callback_sha256)
+            VALUES ($1,$2,'file-1',$3,now()+interval '1 hour',$4)")
+            .bind(id as i64).bind(&cluster).bind(q.encode()?.as_ref()).bind(session.callback_digest()?.as_slice()).execute(pool.as_ref()).await?;
         let sign = || client.post(format!("{base}/part-url")).header("X-Upload-Token", &bearer)
             .json(&json!({"parts":[{"part_number":1,"content_length":size,"checksum_sha256_hex":sha256_hex(&body)}]})).send();
         assert_eq!(sign().await?.status(), 503);

@@ -664,6 +664,7 @@ impl FileService {
                 stored_sha256,
             },
             fields,
+            None,
         )
         .await
     }
@@ -723,6 +724,7 @@ impl FileService {
                 stored_sha256,
             },
             fields,
+            Some(session.callback_digest()?),
         )
         .await
     }
@@ -783,6 +785,7 @@ impl FileService {
                     encryption_key_id: fields.encryption_key_id,
                 },
             },
+            Some(session.callback_digest()?),
         ).await?;
         // 窗口：PG 已提交、墓碑还没写（与整包/分片同一故障注入点）。
         crash_point("after_commit_before_tombstone");
@@ -798,6 +801,7 @@ impl FileService {
         &self,
         staged: StagedObject,
         fields: RecordFields,
+        callback: Option<[u8; 32]>,
     ) -> Result<FileMetadata> {
         let StagedObject {
             file_id,
@@ -847,7 +851,7 @@ impl FileService {
                 encryption_key_id,
             },
         };
-        self.file_upload_repo.publish_with(upload, |duplicate| async move {
+        self.file_upload_repo.publish_with(upload, callback, |duplicate| async move {
             // ---- 校验通过 → 发布 ----
             //
             // 📌 **这里没有持久化的状态机**，`UploadStatus` 只有 `WholeReceiving` 和
