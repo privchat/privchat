@@ -880,6 +880,17 @@ def verify_routed_handoff(lines, owners):
 
 # Used by both standalone SDK acceptance and the live call delivery fixture.
 CHANNEL_WRITER_GRANTS = """
+GRANT SELECT(channel_id,user_id,last_read_pts,sync_version,updated_at),
+      INSERT(user_id,channel_id,last_read_pts,updated_at,sync_version),
+      UPDATE(last_read_pts,last_read_message_id,updated_at,sync_version)
+      ON privchat_channel_read_cursor TO channel_writer;
+GRANT USAGE ON SEQUENCE privchat_channel_read_cursor_sync_version_seq TO channel_writer;
+GRANT UPDATE(unread_count) ON privchat_user_channels TO channel_writer;
+-- PostgreSQL requires an UPDATE privilege for FOR SHARE / FOR UPDATE.
+GRANT UPDATE(updated_at) ON privchat_channels,privchat_channel_pts TO channel_writer;
+GRANT SELECT(channel_id,user_id,joined_pts,left_pts) ON privchat_channel_membership_interval TO channel_writer;
+GRANT SELECT(event_id) ON privchat_message_dispatch_outbox TO channel_writer;
+GRANT SELECT(event_id,user_id) ON privchat_message_dispatch_recipient TO channel_writer;
 GRANT SELECT(id,pts,server_msg_id,local_message_id,channel_id,channel_type,message_type,content,
              server_timestamp,sender_id,sender_username,created_at,event_schema_version,canonical_event)
              ON privchat_commit_log TO channel_writer;
@@ -1232,3 +1243,31 @@ CREATE TRIGGER require_receipt_writer BEFORE INSERT OR UPDATE OF notify_batch ON
 CREATE TRIGGER require_message_writer BEFORE INSERT ON privchat_client_msg_registry
     FOR EACH ROW EXECUTE FUNCTION require_message_writer();
 """
+
+
+def verify_msg_writer_session(sql, previous=None):
+    """Exactly one restricted Msg backend must own the process-wide lock."""
+    key = 0x5052495643484154  # SINGLE_INSTANCE_ADVISORY_LOCK_KEY
+    rows = sql(f"""SELECT a.pid, a.backend_start, EXISTS (
+        SELECT FROM pg_locks l WHERE l.pid=a.pid AND l.database=a.datid
+          AND l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock'
+          AND l.objsubid=1 AND l.classid::bigint={key >> 32}
+          AND l.objid::bigint={key & 0xffffffff})
+        FROM pg_stat_activity a JOIN pg_roles r ON r.rolname=a.usename
+        WHERE a.usename='msg_guard' AND NOT r.rolsuper AND r.rolconnlimit=1""").splitlines()
+    if len(rows) != 1 or not rows[0].endswith("|t"):
+        raise RuntimeError("expected one restricted Msg connection holding the writer lock")
+    if previous is not None and rows[0] != previous:
+        raise RuntimeError("Msg writer session changed during split verification")
+    return rows[0]
+
+
+def verify_cursor_writer(log, offset):
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        data = stream.read()
+    writers = re.findall(
+        rb"(?mi)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+:\s+"
+        rb"INSERT INTO (?:public\.)?privchat_channel_read_cursor\b", data)
+    if set(writers) != {b"logic-channels"}:
+        raise ValueError("missing or unexpected read cursor writer")

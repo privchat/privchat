@@ -742,3 +742,29 @@ class FileRecovery(unittest.TestCase):
         self.new.poll.return_value = 1
         with self.assertRaisesRegex(RuntimeError, "replacement File exited"):
             self.probe.restore("file-1", 8)
+
+
+class MsgWriterSession(unittest.TestCase):
+    def test_requires_one_owner_and_no_reconnect(self):
+        from directory_fixture import verify_msg_writer_session
+        sql = Mock(return_value="11|start|t")
+        original = verify_msg_writer_session(sql)
+        self.assertEqual(verify_msg_writer_session(sql, original), original)
+        for rows in ("", "11|start|f", "11|start|t\n12|later|f",
+                     "12|start|t", "11|later|t"):
+            with self.subTest(rows=rows), self.assertRaises(RuntimeError):
+                verify_msg_writer_session(Mock(return_value=rows), original)
+
+
+class CursorWriter(unittest.TestCase):
+    def test_only_logic_writes_cursors_after_offset(self):
+        from directory_fixture import verify_cursor_writer
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp)/"postgres.log"
+            row = b"logic-channels LOG: execute s1: INSERT INTO privchat_channel_read_cursor\n"
+            wrong = row.replace(b"logic-channels", b"other")
+            log.write_bytes(wrong + row)
+            verify_cursor_writer(log, len(wrong))
+            for offset in (0, len(wrong + row)):
+                with self.assertRaises(ValueError):
+                    verify_cursor_writer(log, offset)

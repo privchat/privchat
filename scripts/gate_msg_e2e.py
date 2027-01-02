@@ -16,7 +16,7 @@ parser.add_argument("--live-topology", action="store_true", help="update the Msg
 parser.add_argument("--follower-ingress", action="store_true", help="cold start each Gate behind a single non-coordinator Msg")
 parser.add_argument("--reconnect-gates", type=int, choices=range(2, 17), help="isolated coordinator loss with one SDK workload per Gate")
 parser.add_argument("--transport", choices=["tcp","websocket","quic"], default="tcp")
-parser.add_argument("--phases", default="phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14")
+parser.add_argument("--phases")
 parser.add_argument("--proxy",choices=["v1","v2","xff"])
 parser.add_argument("--restart", action="store_true")
 parser.add_argument("--db-tests",action="store_true")
@@ -63,6 +63,10 @@ parser.add_argument("--remote-projection", action="store_true",
 parser.add_argument("--expire-soak", action="store_true",
                     help="expire all twelve SDK credentials and cut client TCP between two batches")
 args = parser.parse_args()
+if args.phases is None:
+    args.phases = "phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14"
+    if args.mode == "split" and not args.capacity:
+        args.phases += ",phase33"
 # The internal multi-Gate harness is shared by link probes and both split profiles.
 if args.mode == "split":
     if args.raft or args.raft_release or args.raft_groups != 1 or args.replace_voter or args.remote_projection:
@@ -669,6 +673,10 @@ with ExitStack() as stack:
                                    text=True, check=True, timeout=10)
                     return db["DATABASE_URL"].replace(f"fixture:{password}@", f"{role}:{secret}@")
 
+                # Msg may own the writer lock, but has no application table grants.
+                sql("CREATE ROLE msg_guard LOGIN CONNECTION LIMIT 1")
+                discovery_env["1"]["DATABASE_URL"] = role_url("msg_guard")
+
                 # Reuse one PostgreSQL backend across transactions. An IMMUTABLE
                 # wrapper around now() would freeze time at the first EXECUTE.
                 ticks = subprocess.check_output(
@@ -958,6 +966,9 @@ with ExitStack() as stack:
                     for i, endpoint in enumerate(endpoints, 1)]
             until(registered_routes, 30)
         if not args.raft: wait(server,"msg.log",lambda: up(msg))
+        if single_directory:
+            from directory_fixture import verify_msg_writer_session
+            writer_session = verify_msg_writer_session(sql)
         children.append(server)
         targets=[]
         if args.capacity == "link":
@@ -2056,7 +2067,11 @@ with ExitStack() as stack:
             summary = {label: output.count(label) for label in labels if label in output}
             with (tmp/"postgres.log").open("rb") as stream:
                 stream.seek(history_offset)
-                summary["permission_denials"] = stream.read().count(b"permission denied")
+                log_bytes = stream.read()
+                summary["permission_denials"] = log_bytes.count(b"permission denied")
+                summary["denied_objects"] = sorted(set(re.findall(
+                    r"^(logic-[a-z-]+|) .*permission denied for (?:table|sequence|function) ([a-z_0-9]+)",
+                    log_bytes.decode(errors="replace"), re.M)))
             from gate_msg_acceptance import logic_failures
             summary["logic_stages"] = logic_failures(tmp/"logic.log", logic_offset)
             raise RuntimeError(f"standalone SDK failed, exit={result.returncode}, diagnostics={summary}")
@@ -2067,6 +2082,10 @@ with ExitStack() as stack:
         from directory_fixture import verify_sdk_history
         verify_sdk_history(tmp/"postgres.log", history_offset, output)
         print("PASS standalone SDK history and PTS via Logic", flush=True)
+        if "phase33" in args.phases.split(","):
+            from directory_fixture import verify_cursor_writer
+            verify_cursor_writer(tmp/"postgres.log", history_offset)
+            print("PASS SDK mark-read and reconnect via Logic channel writer", flush=True)
         sdk_env.pop("PRIVCHAT_VERIFY_HISTORY")
     if args.mode=="multi" and args.transport!="quic":
         assert len(set(hits))==2, "both gates must accept clients"
@@ -2568,11 +2587,16 @@ with ExitStack() as stack:
         previous = writer_generation()
         from gate_msg_acceptance import seed_retention, verify_retention
         seed_retention(sql, regional=False)
+        verify_msg_writer_session(sql, writer_session)
         assert server.poll() is None and server is children[0]
         server.kill()
         assert server.wait(timeout=10) == -signal.SIGKILL
         server = children[0] = start_msg()
         until(lambda: registered() and writer_generation() > previous and up(msg), 65)
+        replacement_session = verify_msg_writer_session(sql)
+        if replacement_session == writer_session:
+            raise RuntimeError("replacement Msg reused the previous writer session")
+        writer_session = replacement_session
         until(lambda: sql("SELECT last_value FROM notice_attempt") == "2", 45)
         assert server.poll() is None
         print("PASS replacement Msg retried outstanding login notice", flush=True)
@@ -2776,9 +2800,11 @@ with ExitStack() as stack:
         system = admin_reader(db, admin, "system/")
         system("ready", 401, False)
         system("ready")
+        verify_msg_writer_session(sql, writer_session)
         logic.send_signal(signal.SIGSTOP)
         try:
             system("ready", 503)
+            verify_msg_writer_session(sql, writer_session)
             system("health")
             assert sql("SELECT 1") == "1"
         finally:
@@ -2794,6 +2820,8 @@ with ExitStack() as stack:
                 return False
 
         until(writer_recovered, 10)
+        verify_msg_writer_session(sql, writer_session)
+        print("PASS Msg retained one restricted writer session across File and Logic faults", flush=True)
         print("PASS writer outage fails readiness only and recovers", flush=True)
         reject_conflicting_sender(server)
     if args.mode == "monolith" and not args.capacity:
