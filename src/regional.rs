@@ -540,7 +540,6 @@ impl PgMessageRepository {
         local: u64,
     ) -> crate::error::Result<Option<privchat_internal::timeline::WireReceipt>> {
         use privchat_internal::timeline::WireReceipt;
-        use privchat_logic::projected_receipt;
         let regional = enabled();
         let view = if regional { self.receipt_view() } else { self.commit_view() };
         let result = if let Some(view) = view {
@@ -555,9 +554,9 @@ impl PgMessageRepository {
                     .map(|row| row.map(WireReceipt::Legacy))
             }
         } else if regional {
-            projected_receipt::wire(self.embedded_pool()?, sender as i64, device, local).await
+            self.embedded()?.wire_receipt(sender as i64, device, local).await
         } else {
-            projected_receipt::legacy(self.embedded_pool()?, sender as i64, device, local).await
+            self.embedded()?.legacy_receipt(sender as i64, device, local).await
                 .map(|row| row.map(WireReceipt::Legacy))
         };
         result.map_err(|_| crate::ServerError::ServiceUnavailable(
@@ -578,7 +577,7 @@ impl PgMessageRepository {
             };
             reader.projected_receipt(sender as i64, device, local).await
         } else {
-            privchat_logic::projected_receipt::lookup(self.embedded_pool()?, sender as i64, device, local).await
+            self.embedded()?.projected_receipt(sender as i64, device, local).await
         };
         result.map_err(|_| crate::ServerError::ServiceUnavailable(
             "projected receipt unavailable".into(),
@@ -620,7 +619,7 @@ impl PgMessageRepository {
                 };
                 reader.confirm_send(proof).await
             } else {
-                privchat_logic::projected_receipt::confirm_send(self.embedded_pool().ok()?, proof).await
+                self.embedded().ok()?.confirm_send(proof).await
             };
             confirmed.ok()?.then_some(())
         };

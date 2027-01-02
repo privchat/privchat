@@ -15,6 +15,8 @@ pub mod image;
 pub mod membership;
 pub mod message;
 pub mod message_commit;
+#[cfg(feature = "directory-link")]
+pub mod message_backend;
 pub mod message_read;
 pub mod message_search;
 pub mod history_page;

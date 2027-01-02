@@ -61,7 +61,7 @@ pub(crate) async fn record(
                 ensure!(current(), "delivery lease changed");
                 Ok::<_, anyhow::Error>(result)
             } else {
-                privchat_logic::delivery::lookup(repo.embedded_pool()?, q).await
+                repo.embedded()?.lookup_delivery(q).await
             }
         }
     };

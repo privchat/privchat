@@ -237,7 +237,7 @@ mod tests {
             .connect_lazy("postgres://localhost/unused")
             .unwrap();
         assert!(in_flight
-            .deny(&privchat_logic::moderation::Reads(&pool))
+            .deny(&privchat_logic::message_backend::Embedded::new(pool).moderation())
             .await
             .unwrap()
             .is_none());

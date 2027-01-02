@@ -171,9 +171,7 @@ impl DeviceFence<'_> {
                 .await
                 .map_err(failure)?
         } else {
-            privchat_logic::proposal::receipt_session(
-                repo.embedded_pool()?, sender as i64, device, self.version,
-            ).await.map_err(failure)?
+            repo.embedded()?.receipt_session(sender as i64, device, self.version).await.map_err(failure)?
         };
         active.then_some(()).ok_or_else(denied)
     }

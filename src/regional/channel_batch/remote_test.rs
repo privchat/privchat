@@ -188,7 +188,7 @@ async fn device_permits_without_msg_database() -> Result<()> {
     let no_pool = || -> Arc<sqlx::PgPool> { panic!("regional writer acquired Msg pool") };
     assert!(PgMessageRepository::bind(Some(view.clone()), false, no_pool).is_err());
     let repo = PgMessageRepository::bind(Some(view), true, no_pool)?;
-    assert!(repo.embedded_pool().is_err());
+    assert!(repo.embedded().is_err());
     let request = |id| {
         let mut message = Message::new(7, 41, format!("permit-{id}"), ContentMessageType::Text);
         message.message_id = id;
@@ -331,6 +331,16 @@ async fn device_permits_without_msg_database() -> Result<()> {
     .fetch_one(&pool)
     .await?;
     ensure!(count == 0, "permit leaked");
+    // A miss from a live authority and an unavailable authority must be distinct.
+    let key = "permit-disconnect-probe";
+    ensure!(repo.find_message_by_dedup_key(key).await?.is_none());
+    drop(logic);
+    let disconnected = tokio::time::timeout(
+        Duration::from_secs(15),
+        repo.find_message_by_dedup_key(key),
+    ).await?;
+    ensure!(disconnected.is_err(), "lost authority became a local lookup or a miss");
+    ensure!(repo.embedded().is_err());
     agent.shutdown().await;
     Ok(())
 }

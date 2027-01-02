@@ -117,7 +117,7 @@ pub struct RecoveryAudit {
     pub notified_sessions: Option<i32>,
 }
 
-pub struct Store<'a>(pub &'a PgPool);
+pub struct Store<'a>(pub(crate) &'a PgPool);
 impl Store<'_> {
     pub async fn claim_recovery_hint(
         &self,

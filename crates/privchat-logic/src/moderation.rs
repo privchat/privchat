@@ -2,7 +2,7 @@
 use anyhow::Result;
 use privchat_internal::moderation::{Audience, Moderation, Target};
 
-pub struct Reads<'a>(pub &'a sqlx::PgPool);
+pub struct Reads<'a>(pub(crate) &'a sqlx::PgPool);
 
 const MAX_FROZEN: usize = 65536;
 const ORDINARY: &str = "SELECT user_id, COALESCE(mute_until,0) FROM privchat_group_members

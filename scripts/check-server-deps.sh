@@ -68,6 +68,17 @@ else
     if [[ $status != 1 ]]; then exit "$status"; fi
 fi
 
+message_storage_pattern='embedded_pool|Embedded[[:space:]]*[(][[:space:]]*(Arc[[:space:]]*<[[:space:]]*)?(sqlx::)?PgPool'
+if grep -En "$message_storage_pattern" src/repository/message_repo.rs src/regional.rs \
+    src/regional/*.rs src/server/link.rs src/infra/metrics.rs \
+    src/service/committed_timeline_delivery_service.rs src/service/admin_service/group_join.rs; then
+    echo 'message storage handles belong in privchat-logic' >&2
+    exit 1
+else
+    status=$?
+    [[ $status == 1 ]] || exit "$status"
+fi
+
 # Projected message reads use the Logic port. Allocation and dispatch must
 # stay with the message transaction, including revoke and reaction appends.
 if grep -Ein 'insert[[:space:]]+into[[:space:]]+(public\.)?privchat_(channel_pts|commit_log|client_msg_registry|message_dispatch_outbox|message_dispatch_recipient|message_file_refs)([[:space:](]|$)' \

@@ -58,7 +58,7 @@ use privchat_internal::directory_agent::View;
 
 #[derive(Clone)]
 enum Backend {
-    Embedded(Arc<PgPool>),
+    Embedded(Embedded),
     Standalone(View),
     Regional(View),
 }
@@ -66,9 +66,12 @@ enum Backend {
 #[derive(Clone)]
 pub struct PgMessageRepository {
     backend: Backend,
+    #[cfg(test)]
+    fixture: Option<Arc<PgPool>>,
     pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
 }
 
+use privchat_logic::message_backend::{Embedded, Projected};
 use privchat_logic::message_commit;
 pub use privchat_logic::message_commit::{
     AtomicMessageCommitRequest, AtomicMessageCommitResult, ClientRegistryClaim,
@@ -103,7 +106,12 @@ use privchat_logic::timeline::PROJECT_CHANNEL_MESSAGE_HEAD_SQL;
 impl PgMessageRepository {
     /// 创建新的消息仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { backend: Backend::Embedded(pool), waiting: Default::default() }
+        Self {
+            backend: Backend::Embedded(Embedded::new((*pool).clone())),
+            #[cfg(test)]
+            fixture: Some(pool),
+            waiting: Default::default(),
+        }
     }
 
     pub fn bind(view: Option<View>, regional: bool, pool: impl FnOnce() -> Arc<PgPool>) -> anyhow::Result<Self> {
@@ -111,13 +119,18 @@ impl PgMessageRepository {
         anyhow::ensure!(view.remote_moderation() && view.remote_moderation_plans() == regional,
             "message authority mode mismatch");
         let backend = if regional { Backend::Regional(view) } else { Backend::Standalone(view) };
-        Ok(Self { backend, waiting: Default::default() })
+        Ok(Self {
+            backend,
+            #[cfg(test)]
+            fixture: None,
+            waiting: Default::default(),
+        })
     }
 
     pub(crate) fn retention(&self) -> privchat_logic::message_retention::Worker {
         use privchat_logic::message_retention::Worker;
         match &self.backend {
-            Backend::Embedded(pool) => Worker::Embedded((**pool).clone()),
+            Backend::Embedded(store) => store.retention(),
             Backend::Standalone(view) | Backend::Regional(view) => Worker::Linked(view.clone()),
         }
     }
@@ -149,16 +162,16 @@ impl PgMessageRepository {
         }, regional)))
     }
 
-    pub(crate) fn embedded_pool(&self) -> crate::error::Result<&PgPool> {
+    pub(crate) fn embedded(&self) -> crate::error::Result<&Embedded> {
         match &self.backend {
-            Backend::Embedded(pool) => Ok(pool),
+            Backend::Embedded(store) => Ok(store),
             _ => Err(crate::ServerError::ServiceUnavailable("Logic owns message storage".into())),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn pool(&self) -> &PgPool {
-        self.embedded_pool().expect("embedded fixture")
+        self.fixture.as_deref().expect("embedded fixture")
     }
 
     /// Persist a direct-message Delivered receipt. The INSERT itself verifies
@@ -201,17 +214,16 @@ impl PgMessageRepository {
             };
             privchat_logic::delivery::remote_standalone(&link, request, channel).await
         } else {
-            privchat_logic::delivery::standalone(self.embedded_pool().map_err(|e| DatabaseError::Database(e.to_string()))?, request, channel).await
+            self.embedded().map_err(|e| DatabaseError::Database(e.to_string()))?.record_delivery(request, channel).await
         };
         result.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
     }
 
-    pub(crate) fn projected_reads(&self) -> Result<privchat_logic::channel::entities::Reads<'_>, DatabaseError> {
-        use privchat_logic::channel::entities::Reads;
+    pub(crate) fn projected_reads(&self) -> Result<Projected<'_>, DatabaseError> {
         match &self.backend {
-            Backend::Embedded(pool) => Ok(Reads::Embedded(pool)),
+            Backend::Embedded(store) => Ok(store.reads()),
             _ => match self.configured_writer().map_err(|e| DatabaseError::Database(e.to_string()))? {
-                Some((link, _)) => Ok(Reads::Linked(link)),
+                Some((link, _)) => Ok(Projected::linked(link)),
                 None => Err(DatabaseError::Database("missing message authority".into())),
             },
         }
@@ -242,9 +254,7 @@ impl PgMessageRepository {
         match self.configured_writer().map_err(|_| unavailable())? {
             Some((remote, false)) => remote.submit_receipt(sender, device, local).await,
             Some((_, true)) => return Err(unavailable()),
-            None => privchat_logic::projected_receipt::standalone(
-                self.embedded_pool()?, sender, device, local,
-            ).await,
+            None => self.embedded()?.submit_receipt(sender, device, local).await,
         }.map_err(|e| {
             tracing::warn!(sender, local, error = %e, "submit receipt unavailable");
             unavailable()
@@ -310,7 +320,7 @@ impl PgMessageRepository {
             // A transport failure can follow COMMIT. Never reissue locally.
             return Ok(message_commit::wire::commit(remote, request, guard).await?);
         }
-        Ok(message_commit::standalone(self.embedded_pool().map_err(|e| DatabaseError::Database(e.to_string()))?, request, guard).await?)
+        Ok(self.embedded().map_err(|e| DatabaseError::Database(e.to_string()))?.commit(request, guard).await?)
     }
 
     /// Logic owns the full write set. The caller retains the outer transaction

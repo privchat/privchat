@@ -37,6 +37,14 @@ fi
                 self.assertIn("OpenDAL clients belong", self.run_tree("opendal", package).stderr)
         self.assertEqual(self.run_tree("opendal", "privchat-file").returncode, 0)
 
+    def test_embedded_message_storage_boundary(self):
+        script = Path(__file__).with_name("check-server-deps.sh").read_text()
+        rule = script.split("message_storage_pattern='", 1)[1].split("'", 1)[0]
+        for line, expected in (("repo.embedded_pool()?", 0), ("Embedded(Arc<sqlx::PgPool>)", 0),
+                               ("Embedded(PgPool)", 0), ("Embedded(Embedded)", 1)):
+            with self.subTest(line=line):
+                self.assertEqual(subprocess.run(["grep", "-Eq", rule], input=line, text=True).returncode, expected)
+
     def test_call_transaction_boundary(self):
         script = Path(__file__).with_name("check-server-deps.sh").read_text()
         rule = script.split("call_storage_pattern='", 1)[1].split("'", 1)[0]

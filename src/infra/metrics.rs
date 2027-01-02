@@ -153,7 +153,7 @@ pub(crate) async fn sample_dispatch_backlog(repo: &crate::repository::message_re
     let sample = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         match repo.configured_writer()? {
             Some((remote, regional)) => backlog::remote(&remote, regional).await,
-            None => backlog::sample(repo.embedded_pool()?).await,
+            None => repo.embedded()?.backlog().await,
         }
     }).await;
     let up = metrics::gauge!("privchat_timeline_dispatch_backlog_sample_ok");

@@ -188,7 +188,7 @@ impl DispatchOutboxStore {
         if let Some((remote, regional)) = self.remote_writer()? {
             return Ok(dispatch::recovery::claim(&remote, regional, request_id, event_id, user_id, key_fingerprint).await?);
         }
-        Ok(dispatch::Store(self.repository.embedded_pool()?)
+        Ok(self.repository.embedded()?.dispatch()
             .claim_recovery_hint(request_id, event_id, user_id, key_fingerprint)
             .await?)
     }
@@ -203,7 +203,7 @@ impl DispatchOutboxStore {
         if let Some((remote, regional)) = self.remote_writer()? {
             return Ok(dispatch::recovery::finish(&remote, regional, request_id, event_id, user_id, notified_sessions).await?);
         }
-        Ok(dispatch::Store(self.repository.embedded_pool()?)
+        Ok(self.repository.embedded()?.dispatch()
             .record_recovery_result(request_id, event_id, user_id, notified_sessions)
             .await?)
     }
@@ -269,7 +269,7 @@ impl DispatchOutboxStore {
                 .map_err(|e| ServerError::Database(format!("dispatch claim failed: {e}")));
         }
         let token = (rand::random::<u64>() & i64::MAX as u64) as i64;
-        Ok(dispatch::Store(self.repository.embedded_pool()?)
+        Ok(self.repository.embedded()?.dispatch()
             .claim(owner, limit, event_id, token)
             .await?)
     }
@@ -322,7 +322,7 @@ impl DispatchOutboxStore {
             dispatch::wire::remote(&remote, regional, &mut updates).await
                 .map_err(|e| ServerError::Database(format!("dispatch completion failed: {e}")))?
         } else {
-            dispatch::Store(self.repository.embedded_pool()?).complete(&updates).await?
+            self.repository.embedded()?.dispatch().complete(&updates).await?
         };
         Ok(updated
             .into_iter()
@@ -346,7 +346,7 @@ impl DispatchOutboxStore {
             return dispatch::wire::maintain(&remote, regional, task, limit).await
                 .map_err(|e| ServerError::Database(format!("dispatch maintenance failed: {e}")));
         }
-        let store = dispatch::Store(self.repository.embedded_pool()?);
+        let store = self.repository.embedded()?.dispatch();
         Ok(match task {
             Maintenance::Expire => store.expire_exhausted_leases(limit).await?,
             Maintenance::Reconcile => store.reconcile_terminal_parents(limit).await?,
@@ -714,7 +714,7 @@ impl CommittedTimelineDeliveryService {
             match &writer {
                 Some((remote, true)) => notices::remote(remote, request).await,
                 Some((remote, false)) => notices::remote_standalone(remote, request).await,
-                None => notices::execute(self.store.repository.embedded_pool()?, uuid::Uuid::nil(), request).await,
+                None => self.store.repository.embedded()?.notices(request).await,
             }
         };
         let batch = queue(Request::Claim).await?;

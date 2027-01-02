@@ -1,7 +1,7 @@
 //! Only expiring standalone client retry keys are eligible. Business keys and
 //! the regional client registry have independent lifetimes.
 #[cfg(feature = "directory-link")]
-use sqlx::PgPool;
+use crate::message_backend::Embedded;
 use sqlx::{Postgres, Transaction};
 
 pub const MESSAGE_DEDUP_RETENTION_SQL: &str = "WITH expired AS (
@@ -29,7 +29,7 @@ pub async fn batch(tx: &mut Transaction<'_, Postgres>) -> sqlx::Result<u32> {
 
 #[cfg(feature = "directory-link")]
 pub enum Worker {
-    Embedded(PgPool),
+    Embedded(Embedded),
     Linked(privchat_internal::directory_agent::View),
 }
 
@@ -46,12 +46,7 @@ impl Worker {
                     .expire_client_keys(view.remote_moderation_plans())
                     .await
             }
-            Self::Embedded(pool) => {
-                let mut tx = pool.begin().await?;
-                let count = batch(&mut tx).await?;
-                tx.commit().await?;
-                Ok(count)
-            }
+            Self::Embedded(store) => store.expire_batch().await,
         }
     }
 
