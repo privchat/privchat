@@ -57,7 +57,7 @@ printf '%s\n' "$kernel" | awk '
     END { if (!found || failed) exit 1 }'
 
 # Both deployments leave call SQL and transaction ownership to Logic.
-call_storage_pattern='privchat_call(s|_[[:alnum:]_]+)[^[:alnum:]_]|sqlx::(query|raw_sql)|[.]begin(_with)?[[:space:]]*[(]|(^|[^[:alnum:]_])Transaction([^[:alnum:]_]|$)'
+call_storage_pattern='embedded_pool|Embedded[(]PgPool[)]|privchat_call(s|_[[:alnum:]_]+)[^[:alnum:]_]|sqlx::(query|raw_sql)|[.]begin(_with)?[[:space:]]*[(]|(^|[^[:alnum:]_])Transaction([^[:alnum:]_]|$)'
 if grep -En "$call_storage_pattern" \
     src/rpc/call.rs src/rpc/call/*.rs src/service/call_service.rs src/service/call_service/*.rs \
     src/service/call_service/push/*.rs; then

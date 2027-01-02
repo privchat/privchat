@@ -31,31 +31,23 @@ mod tests {
         .bind(a)
         .execute(&mut *tx)
         .await?;
-        let fence = DeviceFence {
-            device: &device,
-            version: 1,
-        };
-        fence.check(&mut tx, a as u64).await?;
-        assert!(fence.check(&mut tx, b as u64).await.is_err());
+        let uuid = crate::auth::parse_device_id(&device)?;
+        assert!(proposal::session_active(&mut tx, a, uuid, 1).await?);
+        assert!(!proposal::session_active(&mut tx, b, uuid, 1).await?);
         sqlx::query("UPDATE privchat_devices SET session_version=2 WHERE user_id=$1")
             .bind(a)
             .execute(&mut *tx)
             .await?;
-        assert!(fence.check(&mut tx, a as u64).await.is_err());
-        let current = DeviceFence {
-            device: &device,
-            version: 2,
-        };
-        current.check(&mut tx, a as u64).await?;
+        assert!(!proposal::session_active(&mut tx, a, uuid, 1).await?);
+        assert!(proposal::session_active(&mut tx, a, uuid, 2).await?);
         sqlx::query("UPDATE privchat_devices SET session_state=1 WHERE user_id=$1")
             .bind(a)
             .execute(&mut *tx)
             .await?;
-        assert!(current.check(&mut tx, a as u64).await.is_err());
+        assert!(!proposal::session_active(&mut tx, a, uuid, 2).await?);
         let ch = 99334003_i64;
         sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id,created_at,updated_at) VALUES($1,0,$2,$3,1,1)")
             .bind(ch).bind(a).bind(b).execute(&mut *tx).await?;
-        let uuid = crate::auth::parse_device_id(&device)?;
         let session = |sender, version| Some(proposal::ProposalSession {
             sender, device: uuid, version,
         });
@@ -167,42 +159,23 @@ impl DeviceFence<'_> {
         sender: u64,
     ) -> crate::error::Result<()> {
         let view = if super::enabled() { repo.receipt_view() } else { repo.commit_view() };
-        if let Some(view) = view {
-            let denied =
-                || crate::error::ServerError::Unauthorized("Device session changed".into());
-            let device = crate::auth::parse_device_id(self.device).map_err(|_| denied())?;
+        let denied = || crate::error::ServerError::Unauthorized("Device session changed".into());
+        let device = crate::auth::parse_device_id(self.device).map_err(|_| denied())?;
+        let active = if let Some(view) = view {
             let remote = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
             };
-            return remote
+            remote
                 .receipt_session(sender as i64, self.version, device)
                 .await
                 .map_err(failure)?
-                .then_some(())
-                .ok_or_else(denied);
-        }
-        let mut tx = repo.embedded_pool()?.begin().await.map_err(failure)?;
-        self.check(&mut tx, sender).await?;
-        tx.rollback().await.map_err(failure)
-    }
-
-    pub(super) async fn check(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        sender: u64,
-    ) -> crate::error::Result<()> {
-        let denied = || crate::error::ServerError::Unauthorized("Device session changed".into());
-        let device = crate::auth::parse_device_id(self.device).map_err(|_| denied())?;
-        // Hold the row until the proposal receipt. A concurrent kick/version bump
-        // either precedes this read or waits until the submission is decided.
-        if !privchat_logic::proposal::session_active(tx, sender as i64, device, self.version)
-            .await
-            .map_err(failure)?
-        {
-            return Err(denied());
-        }
-        Ok(())
+        } else {
+            privchat_logic::proposal::receipt_session(
+                repo.embedded_pool()?, sender as i64, device, self.version,
+            ).await.map_err(failure)?
+        };
+        active.then_some(()).ok_or_else(denied)
     }
 }
 

@@ -45,6 +45,19 @@ pub async fn group_post_allowed(
         .unwrap_or(false))
 }
 
+/// Existing receipts only. Admission must retain the row lock until decision.
+pub async fn receipt_session(
+    pool: &PgPool,
+    sender: i64,
+    device: uuid::Uuid,
+    version: i64,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let active = session_active(&mut tx, sender, device, version).await?;
+    tx.rollback().await?;
+    Ok(active)
+}
+
 pub async fn session_active(
     tx: &mut Transaction<'_, Postgres>,
     sender: i64,

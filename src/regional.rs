@@ -24,6 +24,7 @@ pub(crate) mod submit_view;
 use submit_timing::{mark, Stage};
 use anyhow::{ensure, Context, Result};
 pub(crate) use send_policy::DeviceFence;
+#[cfg(test)]
 use sqlx::{Postgres, Transaction};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};

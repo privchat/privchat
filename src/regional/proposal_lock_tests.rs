@@ -42,6 +42,17 @@ async fn check(pool: &PgPool, schema: &str, device: Uuid) -> Result<()> {
         .max_connections(1)
         .connect_with(options)
         .await?;
+    let repo = super::PgMessageRepository::new(std::sync::Arc::new(admissions.clone()));
+    let id = device.to_string();
+    let fence = super::DeviceFence { device: &id, version: 2 };
+    fence.check_receipt(&repo, 41).await?;
+    for (sender, version) in [(42, 2), (41, 1)] {
+        let stale = super::DeviceFence { device: &id, version };
+        ensure!(matches!(
+            stale.check_receipt(&repo, sender).await,
+            Err(crate::error::ServerError::Unauthorized(_))
+        ));
+    }
     for pending in [false, true] {
         let mut writer = Admission::begin(&admissions).await?;
         let request = Send {

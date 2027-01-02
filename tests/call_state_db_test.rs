@@ -1215,9 +1215,9 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     first.rollback().await?;
 
     other.rollback().await?;
-    use privchat_logic::call_store::embedded::Runtime;
+    use privchat_logic::call_store::embedded::Store;
     let claim = || async {
-        let (runtime, _) = Runtime::begin(&pool, &service.config).await.unwrap();
+        let (runtime, _) = Store::from(pool.clone()).runtime(&service.config).await.unwrap();
         runtime.claim().await.unwrap()
     };
     let mut interrupted = claim().await.unwrap();

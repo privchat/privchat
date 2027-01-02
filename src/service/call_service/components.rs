@@ -42,12 +42,12 @@ impl CallService {
     }
 
     pub(crate) async fn embedded_runtime(&self) -> RpcResult<(store::embedded::Runtime, Self)> {
-        let pool = self.embedded_pool().ok_or_else(unavailable)?;
-        let (operation, managed) = store::embedded::Runtime::begin(pool, &self.config)
+        let store = self.embedded_store().ok_or_else(unavailable)?;
+        let (operation, managed) = store.runtime(&self.config)
             .await.map_err(error).map_err(RpcError::from)?;
         let runtime = match managed {
             None => self.clone(),
-            Some(config) => Self::from_environment(pool.clone(), config).map_err(|_| {
+            Some(config) => Self::from_environment(store.clone(), config).map_err(|_| {
                 RpcError::from_code(
                     privchat_protocol::ErrorCode::ServiceUnavailable,
                     "RTC runtime credentials unavailable".into(),
@@ -98,7 +98,7 @@ impl CallService {
                 .await
                 .map_err(|_| unavailable())?
         } else {
-            store::embedded::component(self.embedded_pool().ok_or_else(unavailable)?, &self.config, request).await
+            self.embedded_store().ok_or_else(unavailable)?.component(&self.config, request).await
         };
         Ok(result.map_err(error)?.into_json())
     }

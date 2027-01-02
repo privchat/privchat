@@ -114,7 +114,7 @@ impl CallService {
             };
             call_push::remote(&link, q, crate::regional::enabled()).await
         } else {
-            q.execute(self.embedded_pool().ok_or_else(unavailable)?).await
+            self.embedded_store().ok_or_else(unavailable)?.bind(q).await
         }
         .map_err(|_| unavailable())?;
         match result {
@@ -190,7 +190,7 @@ impl CallPushWorker {
         let attempts = self.service.config.push.max_attempts;
         match &self.provider {
             Some(provider) => {
-                call_push::dispatch(self.service.embedded_pool().ok_or_else(|| anyhow::anyhow!("missing embedded call backend"))?, provider.as_ref(), attempts).await
+                self.service.embedded_store().ok_or_else(|| anyhow::anyhow!("missing embedded call backend"))?.dispatch(provider.as_ref(), attempts).await
             }
             None => Ok(self.remote(attempts.try_into()?).await? == 1),
         }

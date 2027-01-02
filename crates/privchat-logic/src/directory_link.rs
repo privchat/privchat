@@ -1219,10 +1219,7 @@ impl ModerationService {
             Query::Device(sender, version, device) => {
                 let pool = self.planner.as_ref().or(self.commits.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("receipt session checks disabled"))?;
-                let mut tx = pool.begin().await?;
-                let active =
-                    crate::proposal::session_active(&mut tx, sender, device, version).await?;
-                tx.rollback().await?;
+                let active = crate::proposal::receipt_session(pool, sender, device, version).await?;
                 vec![1, u8::from(active)]
             }
             Query::Refusal(channel, sender) => {

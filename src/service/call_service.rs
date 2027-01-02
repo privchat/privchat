@@ -26,7 +26,7 @@ fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
 
 #[derive(Clone)]
 enum Backend {
-    Embedded(PgPool),
+    Embedded(store::embedded::Store),
     Linked(Option<View>),
 }
 
@@ -64,7 +64,7 @@ impl CallService {
         }
     }
 
-    fn embedded_pool(&self) -> Option<&PgPool> {
+    fn embedded_store(&self) -> Option<&store::embedded::Store> {
         match &self.backend {
             Backend::Embedded(pool) => Some(pool),
             Backend::Linked(_) => None,
@@ -77,11 +77,11 @@ impl CallService {
             tracing::error!("Local call configuration unavailable; calls disabled until a valid managed apply");
             let mut config = config;
             config.enabled = false;
-            Self { backend: Backend::Embedded(pool), config, credentials: None, turn_secret: None }
+            Self { backend: Backend::Embedded(pool.into()), config, credentials: None, turn_secret: None }
         })
     }
     pub fn new(
-        pool: PgPool,
+        pool: impl Into<store::embedded::Store>,
         config: CallConfig,
         credentials: Option<(String, String)>,
     ) -> anyhow::Result<Self> {
@@ -93,7 +93,7 @@ impl CallService {
         Self::with_peer_secret(pool, config, credentials, secret)
     }
     pub fn with_peer_secret(
-        pool: PgPool,
+        pool: impl Into<store::embedded::Store>,
         config: CallConfig,
         credentials: Option<(String, String)>,
         turn_secret: Option<String>,
@@ -116,13 +116,13 @@ impl CallService {
             );
         }
         Ok(Self {
-            backend: Backend::Embedded(pool),
+            backend: Backend::Embedded(pool.into()),
             config,
             credentials,
             turn_secret,
         })
     }
-    pub fn from_environment(pool: PgPool, config: CallConfig) -> anyhow::Result<Self> {
+    pub fn from_environment(pool: impl Into<store::embedded::Store>, config: CallConfig) -> anyhow::Result<Self> {
         let credentials = if config.enabled {
             Some((
                 std::env::var(&config.api_key_env).unwrap_or_default(),
@@ -306,7 +306,7 @@ impl CallService {
             link.call_sweep(crate::regional::enabled()).await.map_err(|_| unavailable())?;
             return Ok(());
         }
-        store::embedded::sweep(self.embedded_pool().ok_or_else(|| RpcError::internal("Missing embedded call backend"))?).await.map_err(Self::membership_error)
+        self.embedded_store().ok_or_else(|| RpcError::internal("Missing embedded call backend"))?.sweep().await.map_err(Self::membership_error)
     }
 
     fn media(&self) -> store::mutation::Media<'_> {

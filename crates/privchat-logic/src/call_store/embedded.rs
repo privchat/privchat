@@ -3,10 +3,41 @@ use super::{config::CallConfig, invite, mutation, peer, reads, rtc, PendingEffec
 use crate::call_push::MembershipError;
 use sqlx::PgPool;
 
+#[derive(Clone)]
+pub struct Store(PgPool);
+
+impl From<PgPool> for Store {
+    fn from(pool: PgPool) -> Self {
+        Self(pool)
+    }
+}
+
+impl Store {
+    pub async fn runtime(&self, local: &CallConfig) -> Result<(Runtime, Option<CallConfig>), rtc::Failure> {
+        Runtime::begin(&self.0, local).await
+    }
+
+    pub async fn sweep(&self) -> Result<(), MembershipError> {
+        sweep(&self.0).await
+    }
+
+    pub async fn component(&self, config: &CallConfig, request: rtc::Request) -> rtc::Outcome {
+        component(&self.0, config, request).await
+    }
+
+    pub async fn bind(&self, binding: crate::call_push::Binding) -> anyhow::Result<crate::call_push::Status> {
+        binding.execute(&self.0).await
+    }
+
+    pub async fn dispatch(&self, provider: &dyn crate::call_push::CallPushProvider, attempts: u32) -> anyhow::Result<bool> {
+        crate::call_push::dispatch(&self.0, provider, attempts).await
+    }
+}
+
 pub struct Runtime(Tx<'static>);
 
 impl Runtime {
-    pub async fn begin(
+    async fn begin(
         pool: &PgPool,
         local: &CallConfig,
     ) -> Result<(Self, Option<CallConfig>), rtc::Failure> {
@@ -97,7 +128,7 @@ impl Claim {
     }
 }
 
-pub async fn sweep(pool: &PgPool) -> Result<(), MembershipError> {
+async fn sweep(pool: &PgPool) -> Result<(), MembershipError> {
     let mut tx = pool.begin().await?;
     super::sweep_peer(&mut tx).await?;
     tx.commit().await?;
@@ -109,7 +140,7 @@ pub async fn sweep(pool: &PgPool) -> Result<(), MembershipError> {
     Ok(())
 }
 
-pub async fn component(pool: &PgPool, config: &CallConfig, request: rtc::Request) -> rtc::Outcome {
+async fn component(pool: &PgPool, config: &CallConfig, request: rtc::Request) -> rtc::Outcome {
     let mut tx = pool.begin().await?;
     let answer = rtc::execute(&mut tx, config, request, true).await?;
     tx.commit().await?;
