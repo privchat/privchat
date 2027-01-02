@@ -260,9 +260,7 @@ pub async fn issue_chunked_upload_token(
             RpcError::internal("S3 直传门禁状态不一致：选中了 transport 但接线缺失".to_string())
         })?;
         let file_path =
-            services
-                .file_service
-                .generate_file_path(&sha256, &file_type, &input.filename);
+            privchat_file::embedded::object_path(&sha256, &file_type, &input.filename);
         let (id, token, expiry) = wiring
             .issue(&session_root, &file_path, input)
             .await

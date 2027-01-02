@@ -32,7 +32,7 @@ use opendal::Operator;
 
 use privchat_file::download::SIGNED_URL_TTL;
 use privchat_file::attachment_verify::verify_staged_object;
-use privchat_file::publication::publish_verified;
+use privchat_file::embedded::{object_path, StagedObject};
 
 use crate::config::FileStorageSourceConfig;
 use crate::error::{Result, ServerError};
@@ -91,20 +91,6 @@ pub(crate) fn crash_point(name: &str) {
 #[cfg(not(debug_assertions))]
 #[inline(always)]
 pub(crate) fn crash_point(_name: &str) {}
-
-/// 已经落盘并**校验通过**的一份字节，等着被发布 + 落库。
-pub(crate) struct StagedObject {
-    pub file_id: u64,
-    /// 校验通过后要发布到的正式路径（由 `file_id` 决定，重试恒定）。
-    pub file_path: String,
-    /// 字节现在在哪（会话临时对象）。
-    pub staging_path: String,
-    pub source_id: u32,
-    pub file_type: FileType,
-    pub written: u64,
-    /// 服务端自己算出来的权威摘要。
-    pub stored_sha256: String,
-}
 
 /// 落库要写的那些业务字段。
 pub(crate) struct RecordFields {
@@ -555,7 +541,7 @@ impl FileService {
 
         // 正式路径按内容摘要算——开始上传时还不知道字节内容，只能等到这里。
         let final_path =
-            self.generate_file_path(&stored_sha256, &upload.file_type, &fields.filename);
+            object_path(&stored_sha256, &upload.file_type, &fields.filename);
 
         self.publish_and_record(
             StagedObject {
@@ -615,7 +601,7 @@ impl FileService {
         ).await?;
         let stored_sha256 = verified.sealed_sha256;
 
-        let file_path = self.generate_file_path(&stored_sha256, &file_type, &fields.filename);
+        let file_path = object_path(&stored_sha256, &file_type, &fields.filename);
 
         session.begin_publication().await?;
         self.publish_and_record(
@@ -710,15 +696,6 @@ impl FileService {
         callback: Option<[u8; 32]>,
     ) -> Result<FileMetadata> {
         self.require_embedded_storage()?;
-        let StagedObject {
-            file_id,
-            file_path: my_path,
-            staging_path,
-            source_id: my_source_id,
-            file_type,
-            written,
-            stored_sha256,
-        } = staged;
         let RecordFields {
             filename,
             mime_type,
@@ -739,55 +716,30 @@ impl FileService {
         crash_point("after_verify_before_publish");
 
         let upload = privchat_logic::file_upload::PublishedUpload {
-            file_id,
+            file_id: staged.file_id,
             uploader_id,
             uploader_ip,
             original_filename: filename,
-            file_type,
+            file_type: staged.file_type.clone(),
             mime_type,
             business_type,
             business_id,
             placement: UploadPlacement {
                 plaintext_sha256,
                 plaintext_size,
-                sealed_sha256: stored_sha256.clone(),
-                sealed_size: written,
-                my_path: my_path.clone(),
-                my_source_id: my_source_id as i32,
+                sealed_sha256: staged.stored_sha256.clone(),
+                sealed_size: staged.written,
+                my_path: staged.file_path.clone(),
+                my_source_id: staged.source_id as i32,
                 format_version,
                 encryption_key_id,
             },
         };
+        let op = self.operator_for_source(staged.source_id).await?;
+        let source = self.source_by_id(staged.source_id)
+            .ok_or_else(|| ServerError::Internal("missing upload source".into()))?;
         self.file_upload_repo.publish_with(upload, callback, |duplicate| async move {
-            // ---- 校验通过 → 发布 ----
-            //
-            // 📌 **这里没有持久化的状态机**，`UploadStatus` 只有 `WholeReceiving` 和
-            // `Completed`。整包路径不需要更细的状态：请求是一次性的 HTTP POST，崩溃之后
-            // 客户端**必然**要重发整个 body（它没有别的办法把字节再交给服务端一次）。
-            // 「已发布未提交」的恢复因此省掉的是**重复发布与重复插入**，不是重传——
-            // 断点续传是分片路径的事，别把那条承诺挂到这里。
-            //
-            // 🔴 **发布排在落库之前**：允许「对象在、记录不在」（孤儿由清理任务回收），
-            // 绝不允许「记录在、对象不在」（`file_id` 永久指向空）。
-            //
-            // 去重命中时**根本不发布**：字节已经有人存着了，这次的临时对象直接删掉。
-            if duplicate {
-                if let Ok(op) = self.operator_for_source(my_source_id).await {
-                    let _ = op.delete(&staging_path).await;
-                }
-                tracing::info!("⚡ 内容已存在，不发布新对象");
-            } else {
-                let op = self.operator_for_source(my_source_id).await?;
-                publish_verified(
-                    &op,
-                    self.local_root_of(my_source_id).as_deref(),
-                    &staging_path,
-                    &my_path,
-                    written,
-                    &stored_sha256,
-                ).await?;
-            }
-
+            staged.finish(&op, source, duplicate).await?;
             // 窗口二：对象已经在正式路径上了，事务还没提交。
             crash_point("after_publish_before_commit");
             Ok(())
@@ -941,72 +893,6 @@ impl FileService {
     /// 松的那个会放进来一批注定失败的上传。
     fn max_size_for_type(file_type: &FileType) -> usize {
         file_type.max_size_bytes() as usize
-    }
-
-    /// 本地存储源的根目录；非 local 返回 `None`。
-    fn local_root_of(&self, source_id: u32) -> Option<String> {
-        self.sources_by_id
-            .get(&source_id)
-            .filter(|s| s.storage_type == "local")
-            .map(|s| s.storage_root.clone())
-    }
-
-    /// 对象存储里的正式路径：`<类型>/<hash 前 2>/<hash 3-4>/<hash>.<ext>`。
-    ///
-    /// 🔴 用内容摘要而不是 file_id 命名。此前是 `images/<file_id>.<ext>`，file_id
-    /// 连续递增、桶又是公共读，任何人顺着数下去就能把全部附件拉走——服务端下发的
-    /// URL 签不签名都拦不住，因为攻击者根本不需要那条 URL。摘要猜不出来。
-    ///
-    /// 两级前缀分片是对象存储的常规做法：同一前缀下键太多会成为热点分区。
-    ///
-    /// ⚠️ 这里的 hash 是**密文**摘要，而每次上传用随机 CEK/nonce，所以同一份明文
-    /// 由不同人发会得到不同路径、各存一份。想真正只存一份得按明文寻址，那要改成
-    /// 收敛加密——代价是任何人猜中明文就能验证"系统里有没有这份文件"，对私密通信
-    /// 不划算。跨用户去重不在本次范围内（2026-08-31 拍板）。
-    /// 测试入口：`generate_file_path` 不读 `self` 的任何字段。
-    #[cfg(test)]
-    pub(crate) fn path_for_test(
-        content_sha256: &str,
-        file_type: &FileType,
-        filename: &str,
-    ) -> String {
-        let extension = filename.split('.').last().unwrap_or("bin");
-        let subdir = match file_type {
-            FileType::Image => "images",
-            FileType::Video => "videos",
-            FileType::Voice => "voices",
-            FileType::File => "files",
-            FileType::Other => "others",
-        };
-        let hash = content_sha256.to_ascii_lowercase();
-        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return format!("{}/{}.{}", subdir, hash, extension);
-        }
-        format!("{}/{}/{}/{}.{}", subdir, &hash[0..2], &hash[2..4], hash, extension)
-    }
-
-    pub(crate) fn generate_file_path(
-        &self,
-        content_sha256: &str,
-        file_type: &FileType,
-        filename: &str,
-    ) -> String {
-        let extension = filename.split('.').last().unwrap_or("bin");
-        let subdir = match file_type {
-            FileType::Image => "images",
-            FileType::Video => "videos",
-            FileType::Voice => "voices",
-            FileType::File => "files",
-            FileType::Other => "others",
-        };
-        let hash = content_sha256.to_ascii_lowercase();
-        // 摘要不合法就退回按类型平铺：宁可少一层分片，也不要拼出 `images//.jpg`
-        // 这种路径——那会让不同文件互相覆盖。
-        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            tracing::warn!("内容摘要不合法，正式路径退回不分片形态");
-            return format!("{}/{}.{}", subdir, hash, extension);
-        }
-        format!("{}/{}/{}/{}.{}", subdir, &hash[0..2], &hash[2..4], hash, extension)
     }
 
     /// Sign only the object snapshot already authorized by file/get_url.
@@ -1325,81 +1211,6 @@ mod signed_url_tests {
             SIGNED_URL_TTL >= std::time::Duration::from_secs(60),
             "太短会让大文件下到一半失效"
         );
-    }
-}
-
-#[cfg(test)]
-mod object_path_tests {
-    use crate::service::file_service::FileService;
-    use crate::model::file_upload::FileType;
-
-    fn path(hash: &str, t: FileType, name: &str) -> String {
-        // generate_file_path 不读 self 的任何字段，用未初始化的服务壳即可。
-        FileService::path_for_test(hash, &t, name)
-    }
-
-    const H: &str = "0bca076d514246b741d08a99b6a2d2ba6d62ae5848dbfa389ce86291c7cc0139";
-
-    /// 路径按内容摘要分两级前缀。file_id 连续可枚举，摘要不能。
-    #[test]
-    fn objects_are_addressed_by_content_digest() {
-        assert_eq!(
-            path(H, FileType::Image, "a.jpg"),
-            format!("images/0b/ca/{H}.jpg")
-        );
-    }
-
-    #[test]
-    fn each_file_type_gets_its_own_prefix() {
-        for (t, dir) in [
-            (FileType::Image, "images"),
-            (FileType::Video, "videos"),
-            (FileType::Voice, "voices"),
-            (FileType::File, "files"),
-            (FileType::Other, "others"),
-        ] {
-            assert!(path(H, t, "a.bin").starts_with(&format!("{dir}/0b/ca/")));
-        }
-    }
-
-    /// 摘要非法时必须退回可用形态，而不是拼出 `images//.jpg`——
-    /// 那种路径会让不同文件互相覆盖。
-    #[test]
-    fn a_malformed_digest_never_produces_a_colliding_path() {
-        for bad in ["", "xy", "not-a-hash", "0b"] {
-            let p = path(bad, FileType::Image, "a.jpg");
-            assert!(!p.contains("//"), "路径不得出现空段: {p}");
-            assert!(p.starts_with("images/"), "{p}");
-        }
-    }
-
-    /// 摘要大小写不敏感，但落盘一律小写：同一份内容不能因为大小写产生两个对象。
-    #[test]
-    fn digest_case_does_not_split_the_object() {
-        assert_eq!(
-            path(&H.to_uppercase(), FileType::Image, "a.jpg"),
-            path(H, FileType::Image, "a.jpg")
-        );
-    }
-}
-
-#[cfg(test)]
-mod storage_layout_tests {
-    use crate::model::file_upload::FileType;
-    use crate::service::file_service::FileService;
-
-    const H: &str = "73bf505e1efcddffe25fd73cfc4e48bed6cfbd989e801577b7482c508298d434";
-
-    /// 内置存储与对象存储**共用同一条 `file_path`**：本地源把它挂在 `storage_root`
-    /// 下、S3 源把它挂在桶前缀下，所以哈希目录形式对两者同时生效。磁盘上落成
-    /// `storage_root/images/73/bf/<hash>.png`——既不可枚举，也不会让单个目录堆
-    /// 几十万个文件。
-    #[test]
-    fn the_path_is_relative_so_both_backends_can_mount_it() {
-        let p = FileService::path_for_test(H, &FileType::Image, "a.png");
-        assert!(!p.starts_with('/'), "必须是相对路径，否则挂不到存储根下: {p}");
-        assert!(!p.contains(".."), "不得含上跳段: {p}");
-        assert_eq!(p, format!("images/73/bf/{H}.png"));
     }
 }
 

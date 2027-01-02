@@ -34,6 +34,22 @@ fn valid_key(key: &str) -> bool {
     !key.contains(['\\', '\0', ':']) && key.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+fn valid_staging(path: &str) -> bool {
+    valid_key(path) && path.starts_with("tmp/uploads/")
+}
+
+/// A committed duplicate needs no new bytes. A failed cleanup can be retried
+/// by the session sweeper, but never let a non-staging key reach delete.
+pub(crate) async fn discard_staging(op: &Operator, staging: &str) -> Result<()> {
+    if !valid_staging(staging) {
+        return Err(UploadError::Validation("无效的临时对象路径".into()));
+    }
+    if let Err(e) = op.delete(staging).await {
+        tracing::warn!(staging, error = %e, "清理重复上传的临时对象失败");
+    }
+    Ok(())
+}
+
 /// A retry may find an object published before the database commit.
 /// Only reuse matching bytes. Leave conflicting objects and staging intact.
 pub async fn publish_verified(
@@ -48,9 +64,7 @@ pub async fn publish_verified(
         if !verify_object(op, final_path, size, digest).await? {
             return Err(UploadError::Internal("正式路径已有不同内容，拒绝覆盖".into()));
         }
-        if let Err(e) = op.delete(staging).await {
-            tracing::warn!(staging, error = %e, "清理重复上传的临时对象失败");
-        }
+        discard_staging(op, staging).await?;
     }
     Ok(())
 }
@@ -81,8 +95,7 @@ async fn publish_object(
     staging: &str,
     final_path: &str,
 ) -> Result<PublishOutcome> {
-    if !valid_key(staging)
-        || !staging.starts_with("tmp/uploads/")
+    if !valid_staging(staging)
         || !valid_key(final_path)
         || final_path.starts_with("tmp/")
     {
