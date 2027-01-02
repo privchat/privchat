@@ -15,18 +15,129 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! RPC: 上传完成回调（内部 RPC）
-//!
-//! 由文件服务器调用，通知业务服务器文件上传完成
-
-use serde_json::{json, Value};
+//! Bind the authenticated RPC and File session adapter to Logic's callback policy.
+use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
+use crate::service::file_service::FileService;
+#[cfg(test)]
+use privchat_logic::file_upload::callback::{
+    authorise_callback, check_callback_target_id, CallbackLookup,
+};
+use privchat_logic::file_upload::{
+    authority::Authority,
+    callback::{self, CallbackError, Sessions},
+    credentials::UploadTokenService,
+};
+use serde_json::Value;
 use tracing::warn;
 
-use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
+fn authority(files: &FileService) -> RpcResult<Authority<'_>> {
+    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+    files
+        .authority(trace)
+        .map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))
+}
 
-use privchat_logic::file_upload::callback::{authorise_callback, CallbackError, publication_key};
-#[cfg(test)]
-use privchat_logic::file_upload::callback::{check_callback_target_id, CallbackLookup};
+fn rpc_error(error: CallbackError) -> RpcError {
+    match error {
+        CallbackError::Rejected(reason) => RpcError::validation(reason),
+        // The SDK must prepare a new session instead of permanently dropping the attachment.
+        CallbackError::SessionGone(reason) => RpcError::from_code(
+            privchat_protocol::ErrorCode::ServiceUnavailable,
+            reason.into(),
+        ),
+        CallbackError::Internal(_) => RpcError::internal("上传回调核验服务暂不可用"),
+    }
+}
+
+impl Sessions for FileService {
+    async fn evidence(
+        &self,
+        user: u64,
+        upload: &str,
+    ) -> Result<privchat_internal::file_upload::CompletionEvidence, CallbackError> {
+        if self.private_completion() {
+            return Err(CallbackError::Rejected("上传凭证不适用于此服务"));
+        }
+        let root = self
+            .upload_session_root()
+            .map_err(|_| CallbackError::Internal("session root unavailable".into()))?;
+        completion_evidence(Some(&root), user, upload).await
+    }
+
+    async fn cleanup(&self, user: u64, token: &str, file: u64) {
+        if self.private_completion() {
+            return;
+        }
+        match self.upload_session_root() {
+            Ok(root) => {
+                if privchat_file::chunked_upload::ChunkedSession::cleanup_callback(
+                    root,
+                    token.to_owned(),
+                    user,
+                    file,
+                )
+                .await
+                .is_err()
+                {
+                    warn!(file_id = file, "File callback cleanup deferred");
+                }
+            }
+            Err(_) => warn!(file_id = file, "File callback cleanup root unavailable"),
+        }
+    }
+}
+
+pub async fn upload_callback(
+    services: RpcServiceContext,
+    params: Value,
+    ctx: RpcContext,
+) -> RpcResult<Value> {
+    let caller = crate::rpc::get_current_user_id(&ctx)?;
+    let files = services.file_service.as_ref();
+    callback::handle(
+        &authority(files)?,
+        files,
+        &services.upload_token_service,
+        caller,
+        &params,
+    )
+    .await
+    .map_err(rpc_error)
+}
+
+pub async fn verify_non_chunked_callback(
+    files: &FileService,
+    tokens: &UploadTokenService,
+    caller: u64,
+    raw: &str,
+    file: &str,
+) -> RpcResult<()> {
+    callback::verify_credential(&authority(files)?, files, tokens, caller, raw, file)
+        .await
+        .map_err(rpc_error)
+}
+
+pub async fn verify_published_callback(
+    files: &FileService,
+    caller: u64,
+    raw: &str,
+    reported: u64,
+) -> RpcResult<()> {
+    callback::verify_published(&authority(files)?, caller, raw, reported)
+        .await
+        .map_err(rpc_error)
+}
+
+pub async fn complete_callback(
+    files: &FileService,
+    caller: u64,
+    raw: &str,
+    reported: u64,
+) -> RpcResult<()> {
+    callback::complete(&authority(files)?, files, caller, raw, reported)
+        .await
+        .map_err(rpc_error)
+}
 
 async fn completion_evidence(
     root: Option<&std::path::Path>,
@@ -37,213 +148,6 @@ async fn completion_evidence(
     privchat_file::upload_session::UploadSession::callback_evidence(root, user, upload_id)
         .await
         .map_err(|e| CallbackError::Internal(e.to_string()))
-}
-
-/// 上传完成回调
-pub async fn upload_callback(
-    services: RpcServiceContext,
-    params: Value,
-    ctx: RpcContext,
-) -> RpcResult<Value> {
-    // 解析参数
-    let upload_token = params
-        .get("token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| RpcError::validation("缺少 token 参数".to_string()))?;
-
-    let file_id = params["file_id"]
-        .as_str()
-        .ok_or_else(|| RpcError::validation("缺少 file_id 参数".to_string()))?
-        .to_string();
-
-    // 🔴 这个回调只需要 `token` 和 `file_id`。
-    //
-    // 以前它还**强制要求** file_url / file_size / mime_type，另收 thumbnail_url /
-    // original_size / width / height——然后一个都不用（全是 `let _x = ...`，
-    // file_size 只进了一行 debug 日志）。两个问题：
-    //
-    // 1. 客户端被迫上报 `file_url`，也就是**文件落在哪里**。那是服务端的知识：
-    //    对象 key 由服务端按内容摘要算（`object_key()`），上传地址、分片地址都由
-    //    服务端签发。让客户端回报存储位置，等于把存储布局规则泄进客户端，还给了
-    //    它一个本不该有的话语权。
-    // 2. 必填却不读的字段是纯粹的耦合：改一次存储形态，所有客户端都得跟着改，
-    //    而改错了也没有任何东西会发现——因为服务端根本不看。
-    //
-    // 定位这次上传靠的是 token（前半段就是 upload_id）+ 会话墓碑 + 正式行身份核对，
-    // 见 `authorise_callback`。文件的大小、类型、尺寸在 complete 时由服务端自己
-    // 读回密文算出来，不采信客户端的说法。
-    tracing::debug!("📤 文件上传完成回调: file_id={}", file_id);
-
-    // Logic verifies the exact published credential even after File recycles the session.
-    if crate::service::chunked_upload::looks_like_chunked_token(upload_token) {
-        let file_id_num: u64 = file_id
-            .parse()
-            .map_err(|_| RpcError::validation("file_id 不是合法数字".to_string()))?;
-        return chunked_callback(&services, &ctx, upload_token, file_id_num).await;
-    }
-
-    verify_non_chunked_callback(
-        &services.file_service, &services.upload_token_service, crate::rpc::get_current_user_id(&ctx)?, upload_token, &file_id,
-    ).await?;
-
-    Ok(json!({
-        "success": true,
-        "message": "文件上传成功",
-    }))
-}
-
-/// Validate the exact persisted result of a whole upload or existing-file claim.
-pub async fn verify_non_chunked_callback(
-    file_service: &crate::service::file_service::FileService,
-    tokens: &crate::service::upload_token_service::UploadTokenService,
-    caller: u64,
-    upload_token: &str,
-    file_id: &str,
-) -> RpcResult<()> {
-    // 🔴 **token 仍然有效是正常的，不是异常** —— 但无效必须拒绝。
-    //
-    // 这里原本把「token 还能验过」当告警、随后 `remove_token`，而验证失败只记一条
-    // warning 就照样返回成功。两条都不对：前者的语义建立在「一次性 5 分钟 token」上
-    //（现在 token 最长 24 小时、可复用，签名 token 服务端根本不存储，没有东西可删）；
-    // 后者等于**任何无效 token 都能拿到成功回调**。
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let token_info = tokens
-        .validate_any(now_secs, upload_token)
-        .await
-        .map_err(|err| match err {
-            privchat_logic::file_upload::credentials::CredentialError::Internal(_) =>
-                RpcError::internal("上传凭证服务暂不可用"),
-            _ => RpcError::validation("上传 token 无效".to_string()),
-        })?;
-
-    // 🔴 **不按 purpose 拒绝。**
-    //
-    // 秒传命中时 SDK 拿到的是 claim token，随后照常调这个回调
-    //（`plan_attachment_upload` 两条分支都会走到 `upload_callback`）。
-    // 按 `purpose != Upload` 拒绝，等于**每一次秒传都把附件判成发送失败**——
-    // 回调失败在 outbox 那边是终态。
-    //
-    // 这个回调保护的东西由下面的身份核对承担，与 token 用途无关。
-
-    // 🔴 `file_id` 必须**确实是这次上传的结果**，不能由调用方随口报一个。
-    // 判据取自**临时会话**（墓碑）+ 正式行身份，全部在 `authorise_callback` 里，
-    // 这里只负责把服务接进去。
-    let file_id_num: u64 = file_id
-        .parse()
-        .map_err(|_| RpcError::validation("file_id 不是合法数字".to_string()))?;
-    let session_root = if matches!(token_info.purpose, crate::service::upload_token_service::UploadTokenPurpose::ClaimExisting)
-        || file_service.private_completion() {
-        None
-    } else {
-        Some(file_service.upload_session_root().map_err(|e| RpcError::internal(e.to_string()))?)
-    };
-    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-    let lookup = file_service.authority(trace)
-        .map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?;
-    authorise_callback(
-        caller,
-        completion_evidence(session_root.as_deref(), token_info.user_id, &token_info.upload_id),
-        &token_info,
-        upload_token,
-        file_id_num,
-        &lookup,
-        |id| async move {
-            file_service
-                .get_file_metadata(id)
-                .await
-                .map_err(|e| e.to_string())
-        },
-    )
-    .await
-    .map_err(|e| match e {
-        CallbackError::Rejected(reason) => {
-            warn!("❌ 上传回调被拒: {reason}（file_id={file_id_num}）");
-            RpcError::validation(reason.to_string())
-        }
-        // 🔴 基础设施故障必须是 internal：标成 validation 等于告诉客户端
-        // 「别重试了」，一次数据库抖动就把这次回调永久判死。
-        // 🔴 **兼容期映射：会话丢失要让客户端「重跑整条流程」，而不是永久失败。**
-        //
-        // 语义上这是 `ResourceNotFound`，但**已发布的 SDK 不认这个码**：
-        // `is_retryable_server_code` 不含它，outbox 会把附件判成终态失败并丢掉密文缓存。
-        //
-        // 而「重跑整条 outbox 流程」恰好就是我们要的恢复动作——它会重新 prepare、
-        // 复用磁盘上那份 sealed blob 再传一次。所以这里回 `ServiceUnavailable`：
-        // 对现网 SDK 而言语义正确、行为正确，零客户端改动。
-        //
-        // 📌 等 SDK 学会认 `ResourceNotFound` 并主动重新 prepare 后，换回 not_found；
-        // 在那之前**不要**改，否则一次会话丢失就是一条附件永久发不出去。
-        CallbackError::SessionGone(reason) => {
-            warn!("🔁 上传会话不可恢复: {reason}（file_id={file_id_num}），让客户端重跑整条流程");
-            RpcError::from_code(privchat_protocol::ErrorCode::ServiceUnavailable, reason.to_string())
-        }
-        // 🔴 基础设施故障必须是 internal：标成 validation 等于告诉客户端
-        // 「别重试了」，一次数据库抖动就把这次回调永久判死。
-        CallbackError::Internal(detail) => {
-            warn!("💥 上传回调处理失败（可重试）: {detail}（file_id={file_id_num}）");
-            RpcError::internal(detail)
-        }
-    })?;
-
-    Ok(())
-}
-
-/// Verify the committed upload after the session has expired or lives on a private File volume.
-/// The caller must come from the authenticated RPC context.
-pub async fn verify_published_callback(
-    files: &crate::service::file_service::FileService,
-    caller: u64,
-    raw_token: &str,
-    reported: u64,
-) -> RpcResult<()> {
-    let invalid = || RpcError::validation("上传凭证与已发布文件不符");
-    let (user, file, digest) = publication_key(caller, reported, raw_token).ok_or_else(invalid)?;
-    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-    let accepted = files.authority(trace)
-        .map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?
-        .matches_callback(user, file, digest)
-        .await.map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?;
-    if !accepted {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-/// 分片上传的完成回调。
-async fn chunked_callback(
-    services: &RpcServiceContext,
-    ctx: &RpcContext,
-    raw_token: &str,
-    reported: u64,
-) -> RpcResult<Value> {
-    let caller = crate::rpc::get_current_user_id(ctx)?;
-    complete_callback(&services.file_service, caller, raw_token, reported).await?;
-    Ok(json!({ "success": true, "message": "文件上传成功" }))
-}
-
-pub async fn complete_callback(
-    files: &crate::service::file_service::FileService,
-    caller: u64,
-    raw_token: &str,
-    reported: u64,
-) -> RpcResult<()> {
-    verify_published_callback(files, caller, raw_token, reported).await?;
-    if !files.private_completion() {
-        match files.upload_session_root() {
-            Ok(root) => {
-                if let Err(e) = privchat_file::chunked_upload::ChunkedSession::cleanup_callback(
-                    root, raw_token.to_owned(), caller, reported,
-                ).await {
-                    warn!(file_id = reported, error = %e, "File callback cleanup deferred");
-                }
-            }
-            Err(_) => warn!(file_id = reported, "File callback cleanup root unavailable"),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

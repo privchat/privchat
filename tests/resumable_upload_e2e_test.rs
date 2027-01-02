@@ -376,12 +376,22 @@ async fn a_chunked_upload_completes_and_matches_byte_for_byte() {
     assert!(complete_callback(files, UPLOADER_FLOW, &token, file_id + 1).await.is_err());
     assert!(dir.exists());
 
+    use privchat_logic::file_upload::{authority::Authority, callback, FileUploadRepository};
+    let repo = FileUploadRepository::new(pool.clone());
+    let authority = Authority::Embedded(&repo);
+    let request = serde_json::json!({"token":token, "file_id":file_id.to_string(), "user_id":UPLOADER_FLOW});
+    let tokens = &rig.state.upload_token_service;
+    let rejected = callback::handle(&authority, files.as_ref(), tokens, UPLOADER_FLOW + 1, &request).await;
+    assert!(matches!(rejected, Err(callback::CallbackError::Rejected(_))));
+    assert!(dir.exists(), "unauthorized callback must not reclaim the session");
+
     let session = ChunkedSession::open(&files.upload_session_root().unwrap(), &token).unwrap();
     let lock = session.try_lock().unwrap().unwrap();
     complete_callback(files, UPLOADER_FLOW, &token, file_id).await.unwrap();
     assert!(dir.exists(), "busy cleanup must be deferred");
     drop(lock);
-    complete_callback(files, UPLOADER_FLOW, &token, file_id).await.unwrap();
+    let result = callback::handle(&authority, files.as_ref(), tokens, UPLOADER_FLOW, &request).await.unwrap();
+    assert_eq!(result, serde_json::json!({"success":true,"message":"文件上传成功"}));
     assert!(!dir.exists());
     complete_callback(files, UPLOADER_FLOW, &token, file_id).await.unwrap();
     assert!(complete_callback(files, UPLOADER_FLOW, &other, file_id).await.is_err());

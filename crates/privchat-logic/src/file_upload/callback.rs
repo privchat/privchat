@@ -17,7 +17,129 @@
 
 //! Authorization for whole uploads and existing-file claims.
 //! Evidence is lazy so claims never touch the upload volume.
+use super::{
+    authority::Authority,
+    credentials::{CredentialError, UploadTokenService},
+};
 use privchat_internal::file_upload::{CompletionEvidence, FileMetadata};
+use serde_json::{json, Value};
+
+/// Only File can inspect a session or reclaim its staging directory.
+/// A claim never calls either method, even for a missing or corrupt credential.
+pub trait Sessions: Sync {
+    fn evidence(
+        &self,
+        user: u64,
+        upload: &str,
+    ) -> impl std::future::Future<Output = Result<CompletionEvidence, CallbackError>> + Send;
+    fn cleanup(
+        &self,
+        user: u64,
+        token: &str,
+        file: u64,
+    ) -> impl std::future::Future<Output = ()> + Send;
+}
+
+pub async fn handle(
+    authority: &Authority<'_>,
+    sessions: &impl Sessions,
+    tokens: &UploadTokenService,
+    caller: u64,
+    params: &Value,
+) -> Result<Value, CallbackError> {
+    let raw = params
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or(CallbackError::Rejected("缺少 token 参数"))?;
+    let file = params
+        .get("file_id")
+        .and_then(Value::as_str)
+        .ok_or(CallbackError::Rejected("缺少 file_id 参数"))?;
+    if privchat_internal::file_upload::looks_like_chunked_token(raw) {
+        complete(authority, sessions, caller, raw, parse_id(file)?).await?;
+    } else {
+        verify_credential(authority, sessions, tokens, caller, raw, file).await?;
+    }
+    Ok(json!({"success":true,"message":"文件上传成功"}))
+}
+
+fn parse_id(file: &str) -> Result<u64, CallbackError> {
+    file.parse()
+        .map_err(|_| CallbackError::Rejected("file_id 不是合法数字"))
+}
+
+pub async fn verify_credential(
+    authority: &Authority<'_>,
+    sessions: &impl Sessions,
+    tokens: &UploadTokenService,
+    caller: u64,
+    raw: &str,
+    file: &str,
+) -> Result<(), CallbackError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CallbackError::Internal("invalid server clock".into()))?
+        .as_secs();
+    let info = tokens
+        .validate_any(now, raw)
+        .await
+        .map_err(|err| match err {
+            CredentialError::Internal(_) => {
+                CallbackError::Internal("credential store unavailable".into())
+            }
+            _ => CallbackError::Rejected("上传 token 无效"),
+        })?;
+    authorise_callback(
+        caller,
+        async { sessions.evidence(info.user_id, &info.upload_id).await },
+        &info,
+        raw,
+        parse_id(file)?,
+        authority,
+        |id| async move {
+            match authority {
+                Authority::Embedded(repo) => repo
+                    .get_by_file_id(id)
+                    .await
+                    .map_err(|_| "metadata unavailable".to_owned()),
+                Authority::Linked(..) => Err("remote uploads require publication proof".into()),
+            }
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn verify_published(
+    authority: &Authority<'_>,
+    caller: u64,
+    raw: &str,
+    reported: u64,
+) -> Result<(), CallbackError> {
+    let invalid = || CallbackError::Rejected("上传凭证与已发布文件不符");
+    let (user, file, digest) = publication_key(caller, reported, raw).ok_or_else(invalid)?;
+    if !authority
+        .matches_callback(user, file, digest)
+        .await
+        .map_err(|_| CallbackError::Internal("publication lookup unavailable".into()))?
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub async fn complete(
+    authority: &Authority<'_>,
+    sessions: &impl Sessions,
+    caller: u64,
+    raw: &str,
+    reported: u64,
+) -> Result<(), CallbackError> {
+    verify_published(authority, caller, raw, reported).await?;
+    sessions.cleanup(caller, raw, reported).await;
+    Ok(())
+}
+
 /// 回调失败的三类。**分类的依据是「客户端接下来该做什么」，不是错误发生在哪一层。**
 ///
 /// 🔴 只分两类不够，而且两次都错在同一个地方：

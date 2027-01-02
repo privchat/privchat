@@ -34,6 +34,37 @@ pub enum ClaimError {
     Placement(#[from] crate::placement::PlacementError),
 }
 
+/// Reply with the same public fields as a completed byte upload.
+pub async fn handle(
+    authority: &Authority<'_>,
+    tokens: &UploadTokenService,
+    user: u64,
+    params: &serde_json::Value,
+    access_url: impl FnOnce(&str, u32) -> String,
+) -> Result<serde_json::Value, ClaimError> {
+    let token = params
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ClaimError::Validation("token is required".into()))?;
+    let digest = params
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ClaimError::Validation("sha256 is required".into()))?;
+    let meta = claim_existing_file(authority, tokens, user, token, digest).await?;
+    Ok(serde_json::json!({
+        "file_id": meta.file_id,
+        "file_url": access_url(&meta.file_path(),meta.storage_source_id()),
+        "thumbnail_url": serde_json::Value::Null,
+        "file_size": meta.display_size(),
+        "original_size": meta.original_size,
+        "width": meta.width,
+        "height": meta.height,
+        "mime_type": meta.mime_type,
+        "uploaded_at": chrono::Utc::now().timestamp_millis(),
+        "storage_source_id": meta.storage_source_id(),
+    }))
+}
+
 /// token 的摘要，作为幂等键。
 pub fn claim_key_hash(token: &str) -> String {
     hex::encode(claim_key(token))
@@ -81,14 +112,20 @@ pub async fn claim_existing_file(
     // 一旦 `issue_mode` 切到 signed，预检命中签出的是 signed claim token，
     // 这里当场判「token 无效」——**秒传全线断掉**。
     // 迁移期漏掉一个验证点，效果和没迁一样。
+    let unavailable = || ClaimError::Placement(crate::placement::PlacementError::ServiceUnavailable(
+        "上传凭证服务暂不可用".into(),
+    ));
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_err(|_| unavailable())?;
     let token = token_service
         .validate_any(now_secs, token_str)
         .await
-        .map_err(|_| ClaimError::Validation("上传 token 无效或已过期".to_string()))?;
+        .map_err(|error| match error {
+            super::credentials::CredentialError::Internal(_) => unavailable(),
+            _ => ClaimError::Validation("上传 token 无效或已过期".into()),
+        })?;
 
     if token.purpose != UploadTokenPurpose::ClaimExisting {
         return Err(ClaimError::Validation(

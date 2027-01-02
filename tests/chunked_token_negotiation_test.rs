@@ -340,6 +340,7 @@ async fn ordering_case_core(rig: &Rig) {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_file_uploads WHERE uploader_id = $1")
         .bind(UPLOADER as i64).fetch_one(&*rig.pool).await.unwrap();
     assert_eq!(count, 1, "prepare must not create ownership records");
+    check_claim_and_callback(rig, &sha, plain.len() as i64).await;
 }
 
 fn whole_request(digest: Option<String>) -> privchat_protocol::rpc::FileRequestUploadTokenRequest {
@@ -443,4 +444,45 @@ async fn check_reservation_sequence(rig: &Rig, digest: &str) {
         }
     }
     db.close().await;
+}
+
+async fn check_claim_and_callback(rig: &Rig, digest: &str, size: i64) {
+    use privchat_logic::file_upload::{
+        authority::Authority, callback, claim,
+        credentials::{CredentialError, CredentialStore}, FileUploadRepository,
+    };
+    use privchat_logic::placement::PlacementError;
+    struct Offline;
+    #[async_trait::async_trait]
+    impl CredentialStore for Offline {
+        async fn setex(&self, _: &str, _: usize, _: &str) -> Result<(), CredentialError> {
+            panic!("unexpected credential write")
+        }
+        async fn get(&self, _: &str) -> Result<Option<String>, CredentialError> {
+            Err(CredentialError::Internal("offline".into()))
+        }
+    }
+    let offline = UploadTokenService::with_store(Arc::new(Offline));
+    let tokens = &rig.upload_token_service;
+    let repo = FileUploadRepository::new(rig.pool.clone());
+    let authority = Authority::Embedded(&repo);
+    let mut request = req(digest, None);
+    request.plaintext_size = size;
+    let response = issue_chunked_upload_token(&services(rig), UPLOADER, request).await.unwrap();
+    let raw = response.claim_token.unwrap();
+    let params = serde_json::json!({"token":raw,"sha256":digest,"user_id":123});
+    let url = |path: &str, source| rig.file_service.build_access_url(path, source);
+    let failed = claim::handle(&authority, &offline, UPLOADER, &params, url).await;
+    assert!(matches!(failed, Err(claim::ClaimError::Placement(PlacementError::ServiceUnavailable(_)))));
+    let claimed = claim::handle(&authority, tokens, UPLOADER, &params, url).await.unwrap();
+    let retry = claim::handle(&authority, &offline, UPLOADER, &params, url).await.unwrap();
+    let id = claimed["file_id"].as_u64().unwrap();
+    assert_eq!(retry["file_id"], id);
+    assert_eq!(retry["file_url"], claimed["file_url"]);
+    assert_eq!(claimed["file_size"], size);
+    let body = serde_json::json!({"token":raw, "file_id":id.to_string()});
+    let rejected = callback::handle(&authority, &rig.file_service, tokens, UPLOADER + 1, &body).await;
+    assert!(matches!(rejected, Err(callback::CallbackError::Rejected(_))));
+    let confirmed = callback::handle(&authority, &rig.file_service, tokens, UPLOADER, &body).await.unwrap();
+    assert_eq!(confirmed["success"], true);
 }
