@@ -219,6 +219,24 @@ impl Request<'_> {
             self.remote()?;
             return Ok(audience);
         }
-        crate::moderation::Reads(self.pool()?).load(channel, target).await
+        crate::moderation::Reads(self.pool()?)
+            .load(channel, target)
+            .await
+    }
+}
+
+impl Request<'_> {
+    pub async fn confirmed_refusal(&self, channel: i64, sender: i64) -> Result<i64> {
+        #[cfg(feature = "directory-link")]
+        if let Some(link) = self.remote()? {
+            ensure!(
+                self.regional(),
+                "refusal confirmation requires regional authority"
+            );
+            let version = link.confirmed_refusal(channel, sender).await?;
+            self.remote()?;
+            return Ok(version);
+        }
+        crate::proposal::confirmed_refusal(self.pool()?, channel, sender).await
     }
 }

@@ -137,7 +137,7 @@ pub(crate) async fn authorize_submit(
             | SendRefusal::ChannelForbidsPosting | SendRefusal::RoleCannotSend))
     {
         if let Err(error) = crate::regional::confirm_group_refusal(
-            deps.channel_service.moderation.get(), deps.channel_service.pool(), channel.id, sender_id,
+            &deps.channel_service, channel.id, sender_id,
         ).await {
             tracing::warn!(%error, channel_id=channel.id, "cannot confirm group refusal");
             return Err(SendRefusal::PolicyUnavailable);

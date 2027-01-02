@@ -117,14 +117,14 @@ async fn role_of(pool: &sqlx::PgPool, user_id: i64) -> Option<i16> {
     .expect("read role")
 }
 
-async fn patch_description(service: &ChannelService, description: Option<String>) -> Result<bool, String> {
+async fn patch_description(service: &ChannelService, pool: &sqlx::PgPool, description: Option<String>) -> Result<bool, String> {
     use privchat_protocol::rpc::group::group::{GroupProfilePatch, GroupUpdateRequest};
     let request = GroupUpdateRequest {
         group_id: GROUP_ID as u64,
         profile: GroupProfilePatch { name: None, description },
     };
     let (response, changed) = privchat::rpc::group::group::update::update_profile(
-        service.pool(), OWNER as u64, request,
+        pool, OWNER as u64, request,
     ).await.map_err(|e| format!("{e:?}"))?;
     service.invalidate_group_profile_cache(response.group_id).await;
     Ok(changed)
@@ -137,25 +137,25 @@ async fn group_profile_persists_preserves_omissions_and_clears_explicit_empty() 
         return;
     };
     seed(&pool).await;
-    assert!(patch_description(&service, Some("介绍".into())).await.expect("persist"));
+    assert!(patch_description(&service, &pool, Some("介绍".into())).await.expect("persist"));
     let row: (String, Option<String>, i64) = sqlx::query_as(
         "SELECT name, description, sync_version FROM privchat_groups WHERE group_id = $1",
     ).bind(GROUP_ID).fetch_one(pool.as_ref()).await.unwrap();
     assert_eq!(row.0, "role-authz");
     assert_eq!(row.1.as_deref(), Some("介绍"));
-    assert!(!patch_description(&service, Some("介绍".into())).await.expect("no-op"));
-    assert!(!patch_description(&service, None).await.expect("omitted"));
+    assert!(!patch_description(&service, &pool, Some("介绍".into())).await.expect("no-op"));
+    assert!(!patch_description(&service, &pool, None).await.expect("omitted"));
     let version: i64 = sqlx::query_scalar(
         "SELECT sync_version FROM privchat_groups WHERE group_id = $1",
     ).bind(GROUP_ID).fetch_one(pool.as_ref()).await.unwrap();
     assert_eq!(version, row.2, "no-op must not advance the sync cursor");
-    assert!(patch_description(&service, Some(String::new())).await.expect("clear"));
+    assert!(patch_description(&service, &pool, Some(String::new())).await.expect("clear"));
     let description: Option<String> = sqlx::query_scalar(
         "SELECT description FROM privchat_groups WHERE group_id = $1",
     ).bind(GROUP_ID).fetch_one(pool.as_ref()).await.unwrap();
     assert_eq!(description.as_deref(), Some(""));
     cleanup(&pool).await;
-    assert!(patch_description(&service, Some("missing".into())).await.is_err(), "missing groups cannot report a successful save");
+    assert!(patch_description(&service, &pool, Some("missing".into())).await.is_err(), "missing groups cannot report a successful save");
 }
 
 #[tokio::test]
@@ -170,7 +170,7 @@ async fn group_description_survives_a_new_service_instance() {
          VALUES ($1, 1, $1, now_millis(), now_millis())",
     ).bind(GROUP_ID).execute(pool.as_ref()).await.unwrap();
     assert!(service.get_channel(&(GROUP_ID as u64)).await.unwrap().metadata.description.is_none());
-    assert!(patch_description(&service, Some("persistent introduction".into())).await.unwrap());
+    assert!(patch_description(&service, &pool, Some("persistent introduction".into())).await.unwrap());
 
     let refreshed = service.get_channel(&(GROUP_ID as u64)).await.unwrap();
     assert_eq!(refreshed.metadata.description.as_deref(), Some("persistent introduction"));

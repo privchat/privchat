@@ -472,4 +472,5 @@ impl DirectRow {
     }
 }
 pub mod access;
+pub mod direct_access;
 pub mod room;

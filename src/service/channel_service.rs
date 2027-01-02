@@ -119,7 +119,6 @@ pub struct ChannelServiceStats {
 
 /// 频道服务（原会话服务）
 pub struct ChannelService {
-    access: privchat_logic::channel::access::Access,
     pub(crate) relationships: crate::regional::relationship::Writer,
     pub(crate) channel_writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) admin_reads: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
@@ -183,21 +182,9 @@ impl ChannelService {
 
     /// 创建新的会话服务
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
-        let writer = crate::regional::relationship::Writer::embedded(channel_repository.pool());
-        let access = privchat_logic::channel::access::Access::embedded(channel_repository.pool().clone());
-        Self::with_relationships(config, channel_repository, writer, access)
-    }
-
-    fn channel_request(&self) -> anyhow::Result<privchat_logic::channel::access::Request<'_>> {
-        self.access.request(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
-    }
-
-    pub(crate) fn with_relationships(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>,
-        relationships: crate::regional::relationship::Writer, access: privchat_logic::channel::access::Access) -> Self {
         Self {
             config,
-            access,
-            relationships,
+            relationships: crate::regional::relationship::Writer(channel_repository.relationships.clone()),
             channel_writer: Arc::default(),
             admin_reads: Arc::default(),
             moderation: Arc::default(),
@@ -229,21 +216,31 @@ impl ChannelService {
     }
 
     pub(crate) fn entity_reads(&self) -> privchat_logic::channel::entities::Reads<'_> {
-        self.access.entities(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
+        self.channel_repository.access.entities(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
     }
 
     pub(crate) fn sender_reads(&self) -> privchat_logic::identity::system_sender::Reads<'_> {
-        privchat_logic::identity::system_sender::Reads::bind(self.admin_reads.get().or_else(|| self.moderation.get()).map(|view| {
+        if let Some(view) = self.admin_reads.get() {
+            return privchat_logic::channel::entities::Reads::Linked(
                 privchat_internal::directory_link::moderation::Remote {
                     view,
                     trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                }
-            }), || self.pool())
+                },
+            );
+        }
+        self.entity_reads()
     }
 
-    /// 获取数据库连接池（用于事务操作）
-    pub fn pool(&self) -> &sqlx::PgPool {
-        self.channel_repository.pool()
+    pub(crate) fn channel_request(&self) -> anyhow::Result<privchat_logic::channel::access::Request<'_>> {
+        self.channel_repository.access.request(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &sqlx::PgPool {
+        match self.entity_reads() {
+            privchat_logic::channel::entities::Reads::Embedded(pool) => pool,
+            _ => panic!("test requires embedded channel fixture"),
+        }
     }
 
     pub(crate) fn channel_repository(&self) -> Arc<PgChannelRepository> {

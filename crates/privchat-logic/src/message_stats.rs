@@ -89,3 +89,13 @@ async fn utc_message_stats_boundaries() -> Result<()> {
     pool.close().await;
     Ok(())
 }
+
+impl crate::channel::entities::Reads<'_> {
+    pub async fn message_counts(&self) -> Result<Counts> {
+        #[cfg(feature = "directory-link")]
+        if let Some(link) = self.remote() {
+            return Counts::decode(&link.message_stats().await?);
+        }
+        read(self.pool()?).await
+    }
+}

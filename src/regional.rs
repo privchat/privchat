@@ -333,8 +333,7 @@ use privchat_logic::proposal::group_post_allowed;
 /// Order permission refusals with grants and revocations. Only authenticated
 /// group members reach this path. A stale cache refusal is retriable.
 pub(crate) async fn confirm_group_refusal(
-    view: Option<&privchat_internal::directory_agent::View>,
-    pool: &sqlx::PgPool,
+    channels: &crate::service::ChannelService,
     channel: u64,
     sender: u64,
 ) -> Result<()> {
@@ -346,13 +345,7 @@ pub(crate) async fn confirm_group_refusal(
     .await?;
     barrier().await?;
     let (channel, sender) = (i64::try_from(channel)?, i64::try_from(sender)?);
-    let membership_version = match view {
-        Some(view) => privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        }.confirmed_refusal(channel, sender).await?,
-        None => proposal::confirmed_refusal(pool, channel, sender).await?,
-    };
+    let membership_version = channels.channel_request()?.confirmed_refusal(channel, sender).await?;
     Image::SendDenied {
         channel,
         sender,

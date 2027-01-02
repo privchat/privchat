@@ -38,43 +38,45 @@ pub trait ChannelRepository: Send + Sync {
     ) -> Result<(Channel, bool), DatabaseError>;
 }
 
-/// 会话仓库 (PostgreSQL 实现)
+/// Channel and relationship requests are bound together before serving traffic.
 #[derive(Clone)]
 pub struct PgChannelRepository {
-    pub(crate) direct_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
-    pool: Arc<PgPool>,
+    pub(crate) access: privchat_logic::channel::access::Access,
+    pub(crate) relationships: privchat_logic::relationship::access::Access,
 }
 
 impl PgChannelRepository {
-    /// 创建新的会话仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
         Self {
-            pool,
-            direct_view: Default::default(),
+            access: privchat_logic::channel::access::Access::embedded((*pool).clone()),
+            relationships: privchat_logic::relationship::access::Access::embedded((*pool).clone()),
         }
     }
 
-    /// 获取数据库连接池（用于直接执行 SQL）
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
+    pub fn bind(
+        view: Option<privchat_internal::directory_agent::View>,
+        regional: bool,
+        pool: impl Fn() -> PgPool,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            access: privchat_logic::channel::access::Access::bind(view.clone(), regional, &pool)?,
+            relationships: privchat_logic::relationship::access::Access::bind(
+                view, regional, pool,
+            )?,
+        })
     }
 }
 
 impl ChannelRepository for PgChannelRepository {
     /// 根据ID查找会话
     async fn find_by_id(&self, channel_id: u64) -> Result<Option<Channel>, DatabaseError> {
-        use privchat_logic::channel::snapshot;
         let id = i64::try_from(channel_id).map_err(|e| DatabaseError::Database(e.to_string()))?;
-        let value = if let Some(view) = self.direct_view.get() {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            snapshot::remote(&remote, id, None).await
-        } else {
-            snapshot::load(&self.pool, id, None).await
-        }
-        .map_err(|e| DatabaseError::Database(format!("channel snapshot: {e}")))?;
+        let value = self
+            .access
+            .entities(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
+            .channel_snapshot(id, None)
+            .await
+            .map_err(|e| DatabaseError::Database(format!("channel snapshot: {e}")))?;
         Ok(value.map(|v| {
             let r = v.head;
             Channel::from_db_row(
@@ -101,38 +103,16 @@ impl ChannelRepository for PgChannelRepository {
         source: Option<&str>,
         source_id: Option<&str>,
     ) -> Result<(Channel, bool), DatabaseError> {
-        let (left, right) = if user1_id <= user2_id {
-            (user1_id, user2_id)
-        } else {
-            (user2_id, user1_id)
-        };
-
-        use privchat_logic::channel::DirectRow;
+        use privchat_logic::channel::direct_access::Direct;
+        let pair = self
+            .access
+            .request(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
+            .and_then(|store| Direct::new(store, user1_id, user2_id, source, source_id))
+            .map_err(|e| DatabaseError::Database(format!("Direct endpoint: {e}")))?;
         let (row, created) = if crate::regional::enabled() {
-            crate::regional::direct::get_or_create(
-                self.pool.as_ref(),
-                self.direct_view.get(),
-                left,
-                right,
-                source,
-                source_id,
-            )
-            .await
-        } else if let Some(view) = self.direct_view.get() {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            DirectRow::open_remote(&remote, left as i64, right as i64, source, source_id).await
+            crate::regional::direct::get_or_create(&pair).await
         } else {
-            DirectRow::open(
-                self.pool.as_ref(),
-                left as i64,
-                right as i64,
-                source,
-                source_id,
-            )
-            .await
+            pair.open().await
         }
         .map_err(|e| DatabaseError::Database(format!("open Direct: {e}")))?;
         let channel = Channel::from_db_row(

@@ -2897,15 +2897,7 @@ async fn lookup_direct_channel(
     }
     let (left, right) = (left as i64, right as i64);
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
-    let row = if let Some(view) = admin_read_view(&state) {
-        let remote = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        remote.direct_lookup(left, right).await
-    } else {
-        privchat_logic::channel::lookup_direct(state.channel_service.pool(), left, right).await
-    }
+    let row = state.channel_service.sender_reads().lookup_direct(left, right).await
     .map_err(|_| ServerError::Database("查找私聊频道失败".into()))?;
 
     let channel_id = row.ok_or_else(|| {
@@ -3063,21 +3055,9 @@ async fn message_counts(state: &AdminServerState) -> Result<Value> {
     let _scan = SCAN.try_acquire()
         .map_err(|_| ServerError::RateLimit("消息统计正在执行".into()))?;
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
-    let counts = if let Some(view) = admin_read_view(state) {
-        let remote = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        remote.message_stats().await.and_then(|data| message_stats::Counts::decode(&data))
-    } else {
-        message_stats::read(state.channel_service.pool()).await
-    };
+    let counts = state.channel_service.sender_reads().message_counts().await;
     counts.map(message_stats::Counts::json)
         .map_err(|_| ServerError::Database("获取消息统计失败".into()))
-}
-
-fn admin_read_view(state: &AdminServerState) -> Option<&privchat_internal::directory_agent::View> {
-    state.channel_service.admin_reads.get().or_else(|| state.channel_service.moderation.get())
 }
 
 async fn sender_reads(state: &AdminServerState) -> Result<privchat_logic::identity::system_sender::Reads<'_>> {
@@ -3160,20 +3140,11 @@ async fn resolve_channel_type_and_members(
     state: &AdminServerState,
     channel_id: u64,
 ) -> Result<(u8, Vec<u64>)> {
-    use privchat_logic::channel::snapshot;
     let id = i64::try_from(channel_id)
         .ok().filter(|id| *id > 0)
         .ok_or_else(|| ServerError::BadRequest("无效的频道 ID".into()))?;
     crate::regional::barrier().await.map_err(crate::regional::failure)?;
-    let result = if let Some(view) = admin_read_view(state) {
-        let remote = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        snapshot::remote_recipients(&remote, id).await
-    } else {
-        snapshot::recipients(state.channel_service.pool(), id).await
-    };
+    let result = state.channel_service.sender_reads().recipients(id).await;
     result.map_err(|_| ServerError::Database("查询频道收件人失败".into()))?
         .ok_or_else(|| ServerError::NotFound(format!("频道 {channel_id} 不存在")))
 }

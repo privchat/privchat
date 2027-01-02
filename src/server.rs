@@ -292,7 +292,6 @@ pub struct ChatServer {
     /// 用户仓库
     user_repository: Arc<UserRepository>,
     /// 会话仓库
-    channel_repository: Arc<PgChannelRepository>,
     notice_worker: Arc<crate::service::CommittedTimelineDeliveryService>,
     /// 消息仓库
     message_repository: Arc<PgMessageRepository>,
@@ -390,8 +389,6 @@ impl ChatServer {
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             // Shared by all standalone operations for this Msg boot.
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
-            anyhow::ensure!(self.channel_repository.direct_view.set(view.clone()).is_ok(),
-                "duplicate standalone Direct writer");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -432,7 +429,6 @@ impl ChatServer {
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
-            assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
@@ -539,11 +535,12 @@ impl ChatServer {
         // 📦 初始化 Repository 层
         info!("📦 初始化 Repository 层...");
         let pool = Arc::new(database.pool().clone());
-        let channel_access = privchat_logic::channel::access::Access::bind(
+        let channel_repository = Arc::new(PgChannelRepository::bind(
             session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
-        ).map_err(|e| ServerError::Configuration(e.to_string()))?;
+        ).map_err(|e| ServerError::Configuration(e.to_string()))?);
+        let channel_access = channel_repository.access.clone();
+        let relationships = channel_repository.relationships.clone();
         let user_repository = Arc::new(UserRepository::with_authority(channel_access.clone()));
-        let channel_repository = Arc::new(PgChannelRepository::new(pool.clone()));
         let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));
         info!("✅ Repository 层初始化完成");
 
@@ -593,9 +590,6 @@ impl ChatServer {
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
         let remote_calls = session_view.is_some();
-        let relationships = privchat_logic::relationship::access::Access::bind(
-            session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
-        ).map_err(|e| ServerError::Configuration(e.to_string()))?;
         let sessions = privchat_logic::identity::sessions::Sessions::bind(session_view, || pool.clone())
             .map_err(|e| ServerError::Configuration(e.to_string()))?;
         let device_manager_db = Arc::new(crate::auth::DeviceManagerDb::new(sessions.clone()));
@@ -815,7 +809,7 @@ impl ChatServer {
         let approval_service = Arc::new(crate::service::ApprovalService::new(approval_repo));
         // 创建会话服务（需要在其他服务之前创建，因为其他服务可能依赖它）
         info!("🔧 初始化会话服务...");
-        let channels = crate::service::ChannelService::with_relationships(Default::default(), channel_repository.clone(), writer, channel_access.clone());
+        let channels = crate::service::ChannelService::new(Default::default(), channel_repository);
         let channel_service = Arc::new(channels);
         // 新建 DM 的 channel 失效由 ChannelService 统一发（五个创建入口共用一条出口）。
         channel_service
@@ -1841,7 +1835,6 @@ impl ChatServer {
             auth_session_manager,
             database,
             user_repository,
-            channel_repository,
             notice_worker: committed_delivery_service,
             message_repository,
             security_service,

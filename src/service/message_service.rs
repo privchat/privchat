@@ -581,14 +581,7 @@ impl MessageService {
     // Management routes authenticate the service key before reaching this boundary.
     async fn admin_read(&self, query: AdminMessages) -> Result<(Vec<Value>, u32), ServerError> {
         crate::regional::barrier().await.map_err(crate::regional::failure)?;
-        let channels = &self.channel_service;
-        let remote = channels.admin_reads.get().or_else(|| channels.moderation.get())
-            .or_else(|| channels.channel_writer.get())
-            .map(|view| privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            });
-        privchat_logic::channel::entities::Reads::bind(remote, || channels.pool())
+        self.channel_service.sender_reads()
             .admin_messages(query).await.map_err(|e| ServerError::Database(format!("管理消息查询失败: {e}")))?
             .ok_or_else(|| ServerError::Validation("cursor anchor missing or in another channel".into()))
     }
