@@ -800,8 +800,11 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             let pin = Pin { actor: owner, group: g, channel: g, message, action: 1 };
             assert!(matches!(pins.pin(pin, true).await?, PinReply::Pinned(by, _) if by == owner));
             assert_eq!(pins.pin(Pin { action: 2, ..pin }, true).await?, PinReply::Removed);
+            Box::pin(check_push_devices(&pool, &pins, true)).await?;
             Box::pin(check_push_handoff(&pool, &push_link, g, owner, member)).await?;
             // The handoff changes the projector term and boot identity.
+            use privchat_logic::identity::push::registration::Action::Connected;
+            assert!(pins.change_push_device(77100778, "push-handset", Connected(true), true).await.is_err());
             assert!(push_link.writer_ready(true).await.is_err());
             assert!(pins.pin(pin, true).await.is_err());
             assert!(pins.revoke_room(g, owner, "late", 3000, true).await.is_err());
@@ -4782,6 +4785,7 @@ async fn check_admin_account(pool:&PgPool,reads:&privchat_logic::channel::entiti
     use privchat_logic::identity::account::admin::{Action,Command,Patch,Reply};
     let user=77100778;
     Box::pin(check_push_preferences(pool, reads, plan)).await?;
+    if !plan { Box::pin(check_push_devices(pool, reads, false)).await?; }
     let edit=|p|Command{user,action:Action::Edit(p)};
     let status=||edit(Patch{status:Some(2),..Default::default()});
     if reads.remote.is_some(){assert!(reads.administer(status(),!plan).await.is_err());}
@@ -4903,5 +4907,58 @@ async fn check_push_preferences(
     let row: (i64, String) = sqlx::query_as("SELECT version,value_json->>'other' FROM privchat_user_settings
         WHERE user_id=77100778 AND setting_key='notifications.push'").fetch_one(pool).await?;
     assert_eq!(row, (if plan {2} else {3}, "42".into()));
+    Ok(())
+}
+
+async fn check_push_devices(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    plan: bool,
+) -> Result<()> {
+    use privchat_logic::identity::push::{persist, registration::Action::*};
+    let user = 77100778;
+    let key = "push-handset";
+    let change = |action| reads.change_push_device(user, key, action, plan);
+    let register = || Register {platform:"ios".into(), vendor:"apns".into(), token:"original".into()};
+    if reads.remote.is_some() {
+        assert!(reads.change_push_device(user, key, register(), !plan).await.is_err());
+    }
+    assert!(reads.push_devices(user, Some("")).await.is_err());
+    for action in [register(), Update {armed:true,token:Some("new".into()),vendor:None,
+            locale:Some("zh".into()),sound:Some(false)},
+            Update {armed:true,token:None,vendor:None,locale:None,sound:None}] {
+        let before: Option<i64> = sqlx::query_scalar("SELECT push_revision FROM privchat_user_devices
+            WHERE user_id=77100778 AND device_id='push-handset'").fetch_optional(pool).await?;
+        let delta = change(action).await?;
+        assert_eq!(delta.is_some(), plan);
+        if let Some(image) = delta {
+            let mut tx = pool.begin().await?;
+            let current: Option<i64> = sqlx::query_scalar("SELECT push_revision FROM privchat_user_devices
+                WHERE user_id=77100778 AND device_id='push-handset'").fetch_optional(&mut *tx).await?;
+            assert_eq!(before,current);
+            persist(&image,&mut tx).await?;
+            persist(&image,&mut tx).await?;
+            tx.commit().await?;
+        }
+    }
+    assert!(change(Invalidate("original".into())).await?.is_none());
+    assert!(change(Connected(true)).await?.is_none());
+    let rows = reads.push_devices(user,None).await?;
+    assert_eq!(rows.len(),1);
+    let row = &rows[0];
+    assert!(row.device_id==key && row.push_token.as_deref()==Some("new")
+        && row.connected && !row.push_sound && row.locale.as_deref()==Some("zh"));
+    for action in [Invalidate("new".into()),Delete] {
+        let delta = change(action).await?;
+        assert_eq!(delta.is_some(),plan);
+        if let Some(image) = delta {
+            let mut tx = pool.begin().await?;
+            persist(&image,&mut tx).await?;
+            tx.commit().await?;
+        }
+        assert!(reads.push_devices(user,None).await?.is_empty());
+    }
+    assert!(change(Delete).await?.is_none());
+    assert!(reads.push_devices(user,Some(key)).await?.is_empty());
     Ok(())
 }

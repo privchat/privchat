@@ -1132,7 +1132,12 @@ class HistoryHandoff:
 MESSAGE_COMMIT_GRANTS = """
 CREATE ROLE message_writer LOGIN;
 GRANT SELECT(user_id,channel_id,is_muted,unread_count) ON privchat_user_channels TO message_writer;
-GRANT SELECT(user_id,apns_armed) ON privchat_user_devices TO message_writer;
+GRANT SELECT(user_id,device_id,device_type) ON privchat_devices TO message_writer;
+GRANT SELECT(id,user_id,device_id,platform,vendor,push_token,apns_armed,connected,locale,push_sound,push_revision),
+      INSERT(user_id,device_id,platform,vendor,push_token,apns_armed,locale,push_sound,updated_at),
+      UPDATE(platform,vendor,push_token,apns_armed,connected,locale,push_sound,push_revision,updated_at),
+      DELETE ON privchat_user_devices TO message_writer;
+GRANT USAGE ON SEQUENCE privchat_user_devices_id_seq TO message_writer;
 GRANT SELECT(user_id,setting_key,value_json,version,updated_at),
       INSERT(user_id,setting_key,value_json,version,updated_at),UPDATE(value_json,version,updated_at)
       ON privchat_user_settings TO message_writer;

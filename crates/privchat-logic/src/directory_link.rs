@@ -582,6 +582,7 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::PushDevice(..) => "push_device",
                 Query::PushRead(_) => "push_read",
                 Query::PushPreference(..) => "push_preference",
                 Query::Accounts(_) => "accounts",
@@ -1044,6 +1045,20 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::snapshot::serve(pool, channel, sender).await?
             }
+            Query::PushDevice(data, kind) => {
+                let pool = match kind {
+                    142 => self.commits.as_ref().or(self.planner.as_ref()),
+                    143 => self.commits.as_ref(),
+                    144 | 145 => self.planner.as_ref(),
+                    _ => None,
+                }.context("push device operation disabled")?;
+                if matches!(kind, 143 | 145) {
+                    login_writer::commit_command(pool, d, who, token,
+                        login_writer::Command::PushDevice(data, kind)).await?
+                } else {
+                    crate::identity::push::registration::local(pool, data, kind).await?
+                }
+            }
             Query::PushRead(data) => {
                 let pool = self.commits.as_ref().or(self.planner.as_ref()).context("push reads disabled")?;
                 crate::identity::push::context::serve(pool, data).await?
@@ -1426,7 +1441,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::PushPreference(..) | Query::Accounts(_) | Query::Administer(..) | Query::CreateAccount(..) | Query::VerifyBuiltin(_) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::PushDevice(..) | Query::PushPreference(..) | Query::Accounts(_) | Query::Administer(..) | Query::CreateAccount(..) | Query::VerifyBuiltin(_) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

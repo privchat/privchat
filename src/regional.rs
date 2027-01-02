@@ -12,7 +12,6 @@ pub mod order_wait;
 pub use privchat_internal::ingress_peer;
 pub(crate) mod login;
 pub(crate) mod membership;
-pub(crate) mod push;
 pub mod read_cursor;
 pub(crate) mod refresh;
 pub mod relationship;

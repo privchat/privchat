@@ -1,12 +1,12 @@
 //! Durable push preferences and device registrations. Never restore a live
 //! connection from a journal entry or use its timestamp for ordering.
 use anyhow::{ensure, Result};
-use privchat_internal::session_record::push::Stamp;
 pub use privchat_internal::session_record::push::{Device, Push};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 pub mod context;
 pub mod preference;
+pub mod registration;
 pub const PUSH_PREFERENCE_KEY: &str = "notifications.push";
 
 fn push_row(row: sqlx::postgres::PgRow) -> sqlx::Result<Device> {
@@ -93,56 +93,4 @@ WHERE p.id=$3 AND p.push_revision=$12-1")
         }
     }
     Ok(())
-}
-
-pub struct Pending {
-    user: i64,
-    device: Option<(String, Option<Stamp>)>,
-}
-impl Pending {
-    pub async fn begin(
-        tx: &mut Transaction<'_, Postgres>,
-        user: i64,
-        key: Option<&str>,
-    ) -> Result<Self> {
-        let device = if let Some(key) = key {
-            let previous = load(tx, user, key).await?.map(|d| d.stamp());
-            Some((key.to_owned(), previous))
-        } else {
-            None
-        };
-        sqlx::query("SAVEPOINT push_write")
-            .execute(&mut **tx)
-            .await?;
-        Ok(Self { user, device })
-    }
-    pub async fn prepare(self, tx: &mut Transaction<'_, Postgres>) -> Result<Option<Push>> {
-        let user = self.user;
-        let command = if let Some((key, previous)) = self.device {
-            let next = load(tx, user, &key).await?;
-            if next.as_ref().map(Device::stamp) == previous {
-                return Ok(None);
-            }
-            Push::Device {
-                user,
-                key,
-                previous,
-                next,
-            }
-        } else {
-            let (value,version,updated)=sqlx::query_as("SELECT value_json,version,updated_at FROM privchat_user_settings WHERE user_id=$1 AND setting_key=$2")
- .bind(user).bind(PUSH_PREFERENCE_KEY).fetch_one(&mut **tx).await?;
-            Push::Preference {
-                user,
-                value,
-                version,
-                updated,
-            }
-        };
-
-        sqlx::query("ROLLBACK TO SAVEPOINT push_write")
-            .execute(&mut **tx)
-            .await?;
-        Ok(Some(command))
-    }
 }

@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 ///
 /// 更新设备推送状态（前台/后台切换时调用）
 pub async fn handle(body: Value, services: RpcServiceContext, ctx: RpcContext) -> RpcResult<Value> {
-    tracing::debug!("RPC device/push/update 请求: {:?}", body);
 
     // 1. 解析请求
     let request: DevicePushUpdateRequest = serde_json::from_value(body)

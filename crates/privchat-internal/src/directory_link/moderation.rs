@@ -86,6 +86,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    PushDevice(&'a [u8], u8),
     PushRead(&'a [u8]),
     PushPreference(&'a [u8], u8),
     Accounts(&'a [u8]),
@@ -284,6 +285,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::PushDevice(data, kind) => {
+                ensure!((142..=145).contains(&kind) && (36..=65536).contains(&data.len()), "invalid push device request");
+                b.put_u8(kind);
                 b.put_slice(data);
             }
             Self::PushRead(data) => {
@@ -691,6 +697,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if (142..=145).contains(&kind) {
+            ensure!((36..=65536).contains(&r.0.len()), "invalid push device length");
+            return Ok((token, Self::PushDevice(r.0, kind)));
+        }
         if matches!(kind, 140 | 141) {
             ensure!(r.0.len() == if kind == 140 { 16 } else { 8 }, "invalid push read length");
             return Ok((token, Self::PushRead(r.0)));
@@ -1696,6 +1706,12 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn push_device(&self, data: &[u8], kind: u8) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::PushDevice(data, kind), self.trace).await?;
+        ensure!((36..=3145728).contains(&reply.len()), "push device request refused");
+        Ok(reply)
+    }
+
     pub async fn push_read(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::PushRead(data), self.trace).await?;
         ensure!(reply.starts_with(data) && reply.len() == if data.len() == 8 { 9 } else { 25 },
