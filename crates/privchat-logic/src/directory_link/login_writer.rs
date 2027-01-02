@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     ApprovalWrite(&'a [u8]),
+    Administer(&'a [u8]),
     CreateAccount(&'a [u8]),
     OwnProfile(&'a [u8]),
     BotFollow(&'a [u8]),
@@ -158,6 +159,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::Administer(data) => crate::identity::account::admin::serve(&mut tx, data, false).await?,
         Command::CreateAccount(data) => crate::identity::create::serve(&mut tx, data, false).await?,
         Command::OwnProfile(data) => crate::identity::account::profile::serve(&mut tx, data, false).await?,
         Command::BotFollow(data) => crate::channel::bot::serve(&mut tx, data, false).await?,

@@ -69,6 +69,7 @@ GRANT USAGE ON SEQUENCE privchat_bot_follow_id_seq TO message_writer;
 GRANT INSERT(direct_user1_id,direct_user2_id,create_source,create_source_id) ON privchat_channels TO message_writer;
 GRANT INSERT(user_id,username,password_hash,phone,email,display_name,avatar_url,user_type,status,privacy_settings,created_at,updated_at,last_active_at,business_system_id,qr_key) ON privchat_users TO message_writer;
 GRANT USAGE ON SEQUENCE privchat_users_user_id_seq TO message_writer;
+GRANT SELECT(user_id,user_type,status,phone,created_at,last_active_at,business_system_id),UPDATE(username,email,phone,status,last_active_at) ON privchat_users TO message_writer;
 GRANT SELECT(username,email,password_hash) ON privchat_users TO message_writer;
 GRANT SELECT(display_name,avatar_url,updated_at,sync_version),UPDATE(display_name,avatar_url,updated_at) ON privchat_users TO message_writer;
 GRANT SELECT(privacy_settings),UPDATE(privacy_settings) ON privchat_users TO message_writer;

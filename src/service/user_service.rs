@@ -20,7 +20,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::error::{DatabaseError, ServerError};
-use crate::model::user::{User, UserStatus};
+use crate::model::user::User;
 use crate::repository::UserRepository;
 
 /// admin 创建用户的参数集合
@@ -136,15 +136,7 @@ mod phone_validator_tests {
 /// `username` 走纯镜像语义：server 不做格式校验、保留词、频控（spec
 /// MODULE_MEMBER_PROFILE_SPEC §7.1）；只靠 DB UNIQUE 兜底，冲突回 409
 /// `OperationConflict`。application 层是真正的守门人。
-#[derive(Debug, Clone, Default)]
-pub struct UpdateUserAdminParams {
-    pub username: Option<String>,
-    pub display_name: Option<String>,
-    pub email: Option<String>,
-    pub phone: Option<String>,
-    pub avatar_url: Option<String>,
-    pub status: Option<i16>,
-}
+pub use privchat_logic::identity::account::admin::Patch as UpdateUserAdminParams;
 
 /// 用户服务
 ///
@@ -430,68 +422,9 @@ impl UserService {
         user_id: u64,
         params: UpdateUserAdminParams,
     ) -> Result<User, ServerError> {
-        let mut user = self
-            .find_by_id(user_id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(format!("用户 {} 不存在", user_id)))?;
-
-        let UpdateUserAdminParams {
-            username,
-            display_name,
-            email,
-            phone,
-            avatar_url,
-            status,
-        } = params;
-
-        if let Some(username) = username {
-            let trimmed = username.trim();
-            user.username = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-
-        if let Some(display_name) = display_name {
-            user.display_name = Some(display_name);
-        }
-
-        if let Some(email) = email {
-            let normalized_email = email.trim().to_lowercase();
-            if normalized_email.is_empty() {
-                user.email = None;
-            } else {
-                if let Some(existing) = self.find_by_email(&normalized_email).await? {
-                    if existing.id != user_id {
-                        return Err(ServerError::Validation(format!(
-                            "邮箱 {} 已存在",
-                            normalized_email
-                        )));
-                    }
-                }
-                user.email = Some(normalized_email);
-            }
-        }
-
-        if let Some(phone) = phone {
-            user.phone = Some(phone);
-        }
-        if let Some(avatar_url) = avatar_url {
-            user.avatar_url = Some(avatar_url);
-        }
-        if let Some(status) = status {
-            user.status = UserStatus::from_i16(status);
-        }
-
-        // updated_at 仅用于审计/展示；数据库 BEFORE UPDATE trigger 会分配单调
-        // sync_version，客户端实体增量同步只使用 sync_version，不能使用墙钟时间。
-        // profile 类字段不应 bump session_version；phone/密码等敏感字段的 session
-        // bump 走专门路径（spec AUTH_SPEC §2.5）。
-        user.updated_at = chrono::Utc::now();
-
-        match self.user_repository.update(&user).await {
-            Ok(_) => Ok(user),
+        match self.user_repository.patch_account(user_id, params).await {
+            Ok(user) => Ok(user),
+            Err(DatabaseError::NotFound(_)) => Err(ServerError::NotFound(format!("用户 {user_id} 不存在"))),
             Err(DatabaseError::DuplicateEntry(constraint)) => Err(ServerError::DuplicateEntry(
                 format!("UNIQUE 约束冲突: {}", constraint),
             )),
@@ -499,16 +432,12 @@ impl UserService {
         }
     }
 
-    /// admin 软删除用户：exists 前置校验 + 调 repository.delete。
+    /// Disable under the same row lock used to check existence.
     pub async fn delete_user_admin(&self, user_id: u64) -> Result<(), ServerError> {
-        if !self.exists(user_id).await? {
-            return Err(ServerError::NotFound(format!("用户 {} 不存在", user_id)));
-        }
-
-        self.user_repository
-            .delete(user_id)
-            .await
-            .map_err(|e| ServerError::Database(format!("删除用户失败: {}", e)))?;
+        self.user_repository.delete(user_id).await.map_err(|e| match e {
+            DatabaseError::NotFound(_) => ServerError::NotFound(format!("用户 {user_id} 不存在")),
+            other => ServerError::Database(format!("删除用户失败: {other}")),
+        })?;
 
         info!("✅ 用户已删除（软删除）: user_id={}", user_id);
         Ok(())

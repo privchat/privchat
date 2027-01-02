@@ -18,7 +18,8 @@
 //! 用户仓库 - PostgreSQL 实现
 
 use crate::error::DatabaseError;
-use crate::regional::account::{db_error, Write as AccountWrite};
+use crate::regional::account::db_error;
+use privchat_logic::identity::account::admin::{Action, Command, Patch, Reply, Updated};
 use crate::model::user::User;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -410,113 +411,40 @@ impl UserRepository {
         }
     }
 
-    /// 更新用户
-    pub async fn update(&self, user: &User) -> Result<User, DatabaseError> {
-        let (
-            user_id,
-            username,
-            password_hash,
-            phone,
-            email,
-            display_name,
-            avatar_url,
-            user_type,
-            status,
-            privacy_settings,
-            _created_at,
-            updated_at,
-            last_active_at,
-            business_system_id,
-        ) = user.to_db_values();
-
-        let mut write = AccountWrite::begin(&self.pool, Some(user_id)).await.map_err(db_error)?;
-        let rows_affected = sqlx::query!(
-            r#"
-            UPDATE privchat_users
-            SET
-                username = $2,
-                password_hash = $3,
-                phone = $4,
-                email = $5,
-                display_name = $6,
-                avatar_url = $7,
-                user_type = $8,
-                status = $9,
-                privacy_settings = $10,
-                updated_at = $11,
-                last_active_at = $12,
-                business_system_id = $13
-            WHERE user_id = $1
-            "#,
-            user_id,
-            username,
-            password_hash,
-            phone,
-            email,
-            display_name,
-            avatar_url,
-            user_type,
-            status,
-            serde_json::to_value(&privacy_settings)
-                .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-            updated_at,
-            last_active_at,
-            business_system_id,
-        )
-        .execute(&mut *write.tx)
-        .await
-        .map_err(|e| {
-            // PostgreSQL 23505 = unique_violation：转 DuplicateEntry，让 service 层透传成 409
-            // 主要触发字段：username / phone / email 的 UNIQUE 约束
-            if let sqlx::Error::Database(db_err) = &e {
-                if db_err.code().as_deref() == Some("23505") {
-                    return DatabaseError::DuplicateEntry(
-                        db_err.constraint().unwrap_or("unknown_unique").to_string(),
-                    );
-                }
-            }
-            DatabaseError::Database(format!("Failed to update user: {}", e))
-        })?;
-
-        if rows_affected.rows_affected() == 0 {
-            return Err(DatabaseError::NotFound("User not found".to_string()));
+    async fn administer(&self, user_id: u64, action: Action) -> Result<Box<Updated>, DatabaseError> {
+        use crate::regional::{self, SubmitImage};
+        let order = regional::order().await.map_err(db_error)?;
+        let cmd = Command { user: user_id as i64, action };
+        let (reply, delta) = self.account_operations().administer(cmd, order.is_some()).await.map_err(db_error)?;
+        if let Some(delta) = delta {
+            regional::Image::Account(Box::new(delta)).submit_projected().await.map_err(db_error)?;
         }
-
-        write.commit(user_id).await.map_err(db_error)?;
-        Ok(user.clone())
+        match reply {
+            Reply::Missing => Err(DatabaseError::NotFound("User not found".into())),
+            Reply::Duplicate(key) => Err(DatabaseError::DuplicateEntry(key)),
+            Reply::Applied(row) => Ok(row),
+        }
     }
 
-    /// 更新用户最后登录时间
-    pub async fn update_last_login(
-        &self,
-        user_id: u64,
-        _timestamp: u64,
-    ) -> Result<(), DatabaseError> {
-        let now = chrono::Utc::now().timestamp_millis();
-
-        let mut write = AccountWrite::begin(&self.pool, Some(user_id as i64)).await.map_err(db_error)?;
-        let rows_affected = sqlx::query(
-            r#"
-            UPDATE privchat_users
-            SET last_active_at = $2, updated_at = $2
-            WHERE user_id = $1
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(now)
-        .execute(&mut *write.tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to update last login: {}", e)))?;
-
-        if rows_affected.rows_affected() == 0 {
-            return Err(DatabaseError::NotFound("User not found".to_string()));
-        }
-
-        write.commit(user_id as i64).await.map_err(db_error)?;
-        Ok(())
+    pub async fn patch_account(&self, user_id: u64, patch: Patch) -> Result<User, DatabaseError> {
+        let row = self.administer(user_id, Action::Edit(patch)).await?;
+        let privacy = serde_json::from_str(&row.privacy).map_err(|e| db_error(e.into()))?;
+        Ok(User::from_db_row(
+            row.user_id, row.username, None, row.phone, row.email, row.display_name,
+            row.avatar_url, row.user_type, row.status, privacy, row.created_at,
+            row.updated_at, row.last_active_at, row.business_system_id,
+        ))
     }
 
-    /// 以单调 sync_version 作为集合型增量 cursor，获取相关用户资料。
+    pub async fn set_status(&self, user_id: u64, status: i16) -> Result<i16, DatabaseError> {
+        let patch = Patch { status: Some(status), ..Default::default() };
+        Ok(self.administer(user_id, Action::Edit(patch)).await?.previous_status)
+    }
+
+    pub async fn update_last_login(&self, user_id: u64, _timestamp: u64) -> Result<(), DatabaseError> {
+        self.administer(user_id, Action::Touch).await.map(|_| ())
+    }
+
     pub async fn find_related_since(
         &self,
         related_user_ids: &[u64],
@@ -873,22 +801,6 @@ impl UserRepository {
     ///
     /// 注意：这里使用软删除，将用户状态设置为禁用
     pub async fn delete(&self, user_id: u64) -> Result<(), DatabaseError> {
-        // 使用软删除：将用户状态设置为禁用（status = 2）
-        let mut write = AccountWrite::begin(&self.pool, Some(user_id as i64)).await.map_err(db_error)?;
-        sqlx::query!(
-            r#"
-            UPDATE privchat_users
-            SET status = 2, updated_at = $1
-            WHERE user_id = $2
-            "#,
-            chrono::Utc::now().timestamp_millis(),
-            user_id as i64,
-        )
-        .execute(&mut *write.tx)
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to delete user: {}", e)))?;
-
-        write.commit(user_id as i64).await.map_err(db_error)?;
-        Ok(())
+        self.set_status(user_id, 2).await.map(|_| ())
     }
 }

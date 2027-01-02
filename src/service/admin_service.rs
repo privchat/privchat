@@ -81,22 +81,13 @@ impl AdminService {
     /// 2. 撤销该用户的所有活跃设备
     /// 3. 断开所有在线连接
     pub async fn suspend_user(&self, user_id: u64, reason: &str) -> Result<SuspendUserResult> {
-        // 1. 查找用户
-        let mut user = self
-            .user_repository
-            .find_by_id(user_id)
+        let previous_status = self.user_repository
+            .set_status(user_id, UserStatus::Suspended.to_i16())
             .await
-            .map_err(|e| ServerError::Database(format!("查询用户失败: {}", e)))?
-            .ok_or_else(|| ServerError::NotFound(format!("用户 {} 不存在", user_id)))?;
-
-        let previous_status = user.status.to_i16();
-
-        // 2. 设置为 Suspended
-        user.status = UserStatus::Suspended;
-        self.user_repository
-            .update(&user)
-            .await
-            .map_err(|e| ServerError::Database(format!("更新用户状态失败: {}", e)))?;
+            .map_err(|e| match e {
+                crate::error::DatabaseError::NotFound(_) => ServerError::NotFound(format!("用户 {user_id} 不存在")),
+                other => ServerError::Database(format!("更新用户状态失败: {other}")),
+            })?;
 
         // 3. 撤销该用户的所有设备
         let revoked_devices = self
@@ -126,20 +117,13 @@ impl AdminService {
     ///
     /// 将用户状态恢复为 Active
     pub async fn unsuspend_user(&self, user_id: u64) -> Result<UnsuspendUserResult> {
-        let mut user = self
-            .user_repository
-            .find_by_id(user_id)
+        let previous_status = self.user_repository
+            .set_status(user_id, UserStatus::Active.to_i16())
             .await
-            .map_err(|e| ServerError::Database(format!("查询用户失败: {}", e)))?
-            .ok_or_else(|| ServerError::NotFound(format!("用户 {} 不存在", user_id)))?;
-
-        let previous_status = user.status.to_i16();
-
-        user.status = UserStatus::Active;
-        self.user_repository
-            .update(&user)
-            .await
-            .map_err(|e| ServerError::Database(format!("更新用户状态失败: {}", e)))?;
+            .map_err(|e| match e {
+                crate::error::DatabaseError::NotFound(_) => ServerError::NotFound(format!("用户 {user_id} 不存在")),
+                other => ServerError::Database(format!("更新用户状态失败: {other}")),
+            })?;
 
         info!("✅ 用户已解封: user_id={}", user_id);
 

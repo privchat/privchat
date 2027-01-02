@@ -336,7 +336,7 @@ async fn application_serializes_with_reverse_block_and_rechecks_after_wait() {
 async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
     use privchat_logic::relationship::{
         command::{execute, Action::*, Command, Outcome},
-        State,
+        load_state, persist,
     };
     let Some(pool) = open_test_pool().await else {
         anyhow::ensure!(std::env::var_os("PRIVCHAT_TEST_DATABASE_URL").is_none(), "test database unavailable");
@@ -363,22 +363,24 @@ async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
         (b, a, Remove),
         (b, a, Block(Some("test".into()))),
         (b, a, Unblock),
+        (a, b, AdminBefriend),
+        (b, a, Remove),
     ] {
         let q = Command::new(actor as u64, peer as u64, action.clone())?;
         let mut tx = pool.begin().await?;
-        let before = State::load(&mut tx, pair).await?;
+        let before = load_state(&mut tx, pair).await?;
         tx.rollback().await?;
         let (_, image) = execute(&pool, &q, true).await?;
         let image = image.expect("expected a transition");
         let mut tx = pool.begin().await?;
-        assert_eq!(State::load(&mut tx, pair).await?, before);
-        image.persist(&mut tx).await?;
-        let after = State::load(&mut tx, pair).await?;
+        assert_eq!(load_state(&mut tx, pair).await?, before);
+        persist(&image, &mut tx).await?;
+        let after = load_state(&mut tx, pair).await?;
         assert_ne!(after, before);
         tx.commit().await?;
         let mut tx = pool.begin().await?;
-        image.persist(&mut tx).await?;
-        assert_eq!(State::load(&mut tx, pair).await?, after);
+        persist(&image, &mut tx).await?;
+        assert_eq!(load_state(&mut tx, pair).await?, after);
         tx.commit().await?;
         use privchat_logic::relationship::policy::load;
         let forward = load(&pool, actor, peer, None).await?;
@@ -405,10 +407,11 @@ async fn relationship_plans_roll_back_then_replay_once() -> anyhow::Result<()> {
         match action {
             Apply { .. } => assert!(!forward.pending_in && reverse.pending_in),
             Reject | Recall => assert!(!forward.pending_in && !reverse.pending_in),
-            Accept | Alias(_) => assert!(forward.friends && !forward.removed),
+            Accept | Alias(_) | AdminBefriend => assert!(forward.friends && !forward.removed),
             Remove => assert!(!forward.friends && forward.removed),
             Block(_) => assert!(forward.outgoing && !forward.incoming && forward.removed),
             Unblock => assert!(!forward.outgoing && !forward.incoming && forward.removed),
+            ProvisionAssistant => unreachable!("assistant provisioning uses a dedicated system account"),
         }
     }
     let q = Command::new(a as u64, b as u64, apply)?;

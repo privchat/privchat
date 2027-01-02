@@ -954,6 +954,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let local_pages = EntityReads { pool: &pool, remote: None };
         let uid = owner as u64;
         Box::pin(check_account_creation(&pool,&pages,true)).await?;
+        Box::pin(check_admin_account(&pool,&pages,true)).await?;
         Box::pin(check_own_profile(&pool,&pages,true)).await?;
         Box::pin(check_bot(&pool,&pages,true)).await?;
         let gid = group_id as u64;
@@ -4198,6 +4199,7 @@ async fn restricted_membership_writer() -> Result<()> {
 async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::entities::Reads<'_>) -> Result<()> {
     use privchat_logic::membership::admin::{Action::*, Outcome::*};
     Box::pin(check_account_creation(pool,reads,false)).await?;
+    Box::pin(check_admin_account(pool,reads,false)).await?;
     Box::pin(check_own_profile(pool,reads,false)).await?;
     Box::pin(check_bot(pool,reads,false)).await?;
     Box::pin(check_privacy_writer(pool,reads)).await?;
@@ -4771,5 +4773,44 @@ async fn check_account_creation(pool:&PgPool, reads:&privchat_logic::channel::en
         let (a,b)=tokio::join!(reads.create_account(request(None,"test_case"),false), reads.create_account(request(None,"Test_Case"),false));
         assert!(matches!((a?,b?), (Outcome::Duplicate(_),Outcome::Created(..)) | (Outcome::Created(..),Outcome::Duplicate(_))));
     }
+    Ok(())
+}
+
+async fn check_admin_account(pool:&PgPool,reads:&privchat_logic::channel::entities::Reads<'_>,plan:bool)->Result<()>{
+    use privchat_logic::identity::account::admin::{Action,Command,Patch,Reply};
+    let user=77100778;
+    let edit=|p|Command{user,action:Action::Edit(p)};
+    let status=||edit(Patch{status:Some(2),..Default::default()});
+    if reads.remote.is_some(){assert!(reads.administer(status(),!plan).await.is_err());}
+    assert!(matches!(reads.administer(Command{user:77100779,action:Action::Touch},plan).await?,(Reply::Missing,None)));
+    assert!(matches!(reads.administer(edit(Patch{username:Some("AUTO_LOGIN".into()),..Default::default()}),plan).await?,(Reply::Duplicate(_),None)));
+    let name=||edit(Patch{display_name:Some("updated".into()),email:Some("  ".into()),..Default::default()});
+    if plan{
+        let (_,stale)=reads.administer(name(),true).await?;
+        let (Reply::Applied(row),Some(change))=reads.administer(status(),true).await? else{panic!("status preflight")};
+        assert_eq!((row.previous_status,row.status),(0,2));
+        assert_eq!(change.fields.len(),3);
+        assert_eq!(sqlx::query_scalar::<_,i16>("SELECT status FROM privchat_users WHERE user_id=$1").bind(user).fetch_one(pool).await?,0);
+        let mut tx=pool.begin().await?;
+        change.persist(&mut tx).await?;
+        change.persist(&mut tx).await?;
+        assert!(stale.unwrap().persist(&mut tx).await.is_err());
+        tx.commit().await?;
+        let (_,Some(change))=reads.administer(name(),true).await? else{panic!("patch preflight")};
+        let mut tx=pool.begin().await?;
+        change.persist(&mut tx).await?;
+        tx.commit().await?;
+    }else{
+        let (a,b)=tokio::join!(reads.administer(name(),false),reads.administer(status(),false));
+        assert!(matches!(a?,(Reply::Applied(_),None)));
+        let (Reply::Applied(row),None)=b? else{panic!("status update")};
+        assert_eq!(row.previous_status,0);
+    }
+    let (Reply::Applied(row),delta)=reads.administer(Command{user,action:Action::Touch},plan).await? else{panic!("touch")};
+    assert_eq!(delta.is_some(),plan);
+    assert_eq!(row.last_active_at,Some(row.updated_at));
+    assert_eq!(row.status,2);
+    assert_eq!(row.display_name.as_deref(),Some("updated"));
+    assert!(row.email.is_none());
     Ok(())
 }

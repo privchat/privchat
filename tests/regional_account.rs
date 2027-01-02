@@ -33,11 +33,13 @@ async fn ordered_creation_update_reuse_and_disable() -> Result<()> {
     let repo = UserRepository::new(Arc::new(source.clone()));
     let mut user = User::new(0, "account_alpha".into());
     user.password_hash = Some("fixture-verifier".into());
-    let mut first = repo.create(&user).await?;
+    let first = repo.create(&user).await?;
     assert!(repo.create(&user).await.is_err());
-    first.username = Some("account_beta".into());
-    first.display_name = Some("Updated".into());
-    repo.update(&first).await?;
+    repo.patch_account(first.id, privchat::service::UpdateUserAdminParams {
+        username: Some("account_beta".into()),
+        display_name: Some("Updated".into()),
+        ..Default::default()
+    }).await?;
     let other = repo.create(&user).await?;
     assert_ne!(first.id, other.id);
     repo.update_last_login(first.id, 123).await?;

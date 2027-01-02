@@ -86,6 +86,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    Administer(&'a [u8], bool),
     CreateAccount(&'a [u8], bool),
     VerifyBuiltin(&'a [u8]),
     OwnProfile(&'a [u8], bool),
@@ -280,6 +281,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::Administer(data, plan) => {
+                ensure!((12..=131072).contains(&data.len()), "invalid admin length");
+                b.put_u8(if plan {135} else {134});
                 b.put_slice(data);
             }
             Self::CreateAccount(data, plan) => {
@@ -667,6 +673,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if matches!(kind, 134|135) {
+            ensure!((12..=131072).contains(&r.0.len()), "invalid admin length");
+            return Ok((token, Self::Administer(r.0, kind==135)));
+        }
         if matches!(kind, 132|133) {
             ensure!((17..=131072).contains(&r.0.len()), "invalid creation length");
             return Ok((token, Self::CreateAccount(r.0, kind==133)));
@@ -1656,6 +1666,12 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn administer(&self, data: &[u8], plan: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::Administer(data,plan), self.trace).await?;
+        ensure!((1..=524288).contains(&reply.len()), "account update refused");
+        Ok(reply)
+    }
+
     pub async fn create_account(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::CreateAccount(data,plan), self.trace).await?;
         ensure!((18..=262144).contains(&reply.len()) && reply[..16] == data[..16]

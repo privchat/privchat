@@ -112,10 +112,7 @@ impl NewAccount {
 impl NewAccount {
     async fn execute(&self, tx: &mut Transaction<'_, Postgres>, plan: bool) -> Result<Reply> {
         ensure!(self.id.is_none_or(|id| id > 0), "invalid requested id");
-        // The baseline unique constraints are case-sensitive. Serialize equal folded keys.
-        sqlx::query("SELECT pg_advisory_xact_lock(k) FROM
- (SELECT DISTINCT hashtextextended(lower(v), 1537201) AS k FROM unnest(ARRAY[$1::text,$2::text]) v WHERE v IS NOT NULL ORDER BY k) keys")
- .bind(&self.username).bind(&self.email).execute(&mut **tx).await?;
+        lock_names(tx, self.username.as_deref(), self.email.as_deref()).await?;
         if let Some(reason) = self.conflict(tx).await? {
             return Ok(Reply::Duplicate(reason));
         }
@@ -238,4 +235,16 @@ impl crate::channel::entities::Reads<'_> {
         }
         Ok(outcome)
     }
+}
+
+pub(super) async fn lock_names(
+    tx: &mut Transaction<'_, Postgres>,
+    username: Option<&str>,
+    email: Option<&str>,
+) -> Result<()> {
+    // The baseline unique constraints are case-sensitive. Serialize equal folded keys.
+    sqlx::query("SELECT pg_advisory_xact_lock(k) FROM
+ (SELECT DISTINCT hashtextextended(lower(v), 1537201) AS k FROM unnest(ARRAY[$1::text,$2::text]) v WHERE v IS NOT NULL ORDER BY k) keys")
+ .bind(username).bind(email).execute(&mut **tx).await?;
+    Ok(())
 }
