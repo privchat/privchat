@@ -1,4 +1,4 @@
-//! Durable row locks for device sends on the authenticated projection link.
+//! Durable row locks for ordered sends on the authenticated projection link.
 mod payload;
 mod permit;
 mod registry;
@@ -12,6 +12,16 @@ use privchat_internal::admission_claim::Claim;
 pub use registry::{Attempt, Pending};
 use sqlx::{pool::PoolConnection, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
+use privchat_internal::directory_link::admissions::permit::Sender;
+
+#[derive(Debug)]
+struct SenderDenied;
+impl std::fmt::Display for SenderDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sender authorization changed")
+    }
+}
+impl std::error::Error for SenderDenied {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Owner {
@@ -140,17 +150,32 @@ impl Owner {
         requests: Vec<Send<'_>>,
         before_prepare: impl std::future::Future<Output = Result<()>>,
     ) -> Result<Outcome> {
+        self.prepare_sender(pool, attempt, requests, None, before_prepare).await
+    }
+
+    async fn prepare_sender(
+        self,
+        pool: &PgPool,
+        attempt: Attempt,
+        requests: Vec<Send<'_>>,
+        service: Option<Sender>,
+        before_prepare: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<Outcome> {
         ensure!((1..=2).contains(&requests.len()), "invalid admission batch");
         let channel = requests[0].channel;
         ensure!(
             channel > 0
                 && requests.iter().all(|r| r.channel == channel
-                    && r.device.is_some_and(|(id, v)| !id.is_nil() && v > 0)
+                    && match service {
+                        None => r.device.is_some_and(|(id, v)| !id.is_nil() && v > 0),
+                        Some(Sender::Device(..)) => false,
+                        Some(_) => requests.len() == 1 && r.device.is_none(),
+                    }
                     && (1..=i64::MAX as u64).contains(&r.sender)
                     && (1..=i64::MAX as u64).contains(&r.message)),
-            "invalid device admission"
+            "invalid sender admission"
         );
-        let (ticket, inserted) = self.register(pool, attempt, &requests).await?;
+        let (ticket, inserted) = self.register(pool, attempt, &requests, service).await?;
         if !inserted {
             return Ok(Outcome::Reconcile(ticket));
         }
@@ -167,10 +192,30 @@ impl Owner {
         .execute(&mut *conn)
         .await?;
         self.check_generation(conn).await?;
+        use crate::identity::system_sender;
+        let sender = requests[0].sender;
+        let allowed = match service {
+            Some(Sender::System) => system_sender::lock_authorized(conn, sender).await?,
+            Some(Sender::Assistant(owner)) => {
+                system_sender::lock_assistant(conn, owner.try_into()?, sender, channel as u64).await?
+            }
+            Some(Sender::Internal) | None => true,
+            Some(Sender::Device(..)) => unreachable!(),
+        };
+        if !allowed {
+            sqlx::query("ROLLBACK").execute(&mut *conn).await?;
+            guard.unlock().await?;
+            return Err(SenderDenied.into());
+        }
         let mut accepted = Vec::with_capacity(requests.len());
         let mut receipt_bytes = 28usize;
         for (i, request) in requests.into_iter().enumerate() {
-            let decision = check_in(conn, request, |_| false).await?;
+            // Only the built-in internal sender has the standalone membership exemption.
+            let decision = if matches!(service, Some(Sender::Internal)) {
+                check_in(conn, request, |id| id == crate::identity::SYSTEM_USER_ID).await?
+            } else {
+                check_in(conn, request, |_| false).await?
+            };
             if !matches!(&decision, Decision::Accepted { .. }) {
                 sqlx::query("ROLLBACK").execute(&mut *conn).await?;
                 guard.unlock().await?;

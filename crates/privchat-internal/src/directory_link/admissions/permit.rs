@@ -1,5 +1,12 @@
-//! Single-use device authorization on the authenticated projection link.
+//! Single-use sender authorization on the authenticated projection link.
 use super::*;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sender {
+    Device(Uuid, i64),
+    Internal,
+    System,
+    Assistant(i64),
+}
 pub const HEADER: &[u8] = b"PC/logic/permit/1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceSend {
@@ -7,8 +14,7 @@ pub struct DeviceSend {
     pub message: i64,
     pub kind: i16,
     pub pending_head: bool,
-    pub device: Uuid,
-    pub version: i64,
+    pub identity: Sender,
     pub files: Vec<i64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +46,7 @@ pub enum Reply {
     Prepared(Vec<Accepted>),
     Reconcile,
     Unavailable,
+    SenderDenied,
     Stale(u8),
     Denied(u8, i64),
     InvalidFile(u8, i64),
@@ -56,8 +63,13 @@ fn size(r: &mut Reader<'_>) -> Result<usize> {
 }
 impl Request {
     fn tag(&self) -> u8 {
-        match self.action {
-            Action::Prepare { .. } => 1,
+        match &self.action {
+            Action::Prepare { rows, .. } => match rows.first().map(|r| r.identity) {
+                Some(Sender::Internal) => 6,
+                Some(Sender::System) => 7,
+                Some(Sender::Assistant(_)) => 8,
+                _ => 1,
+            },
             Action::Bind(_) => 2,
             Action::Cancel => 3,
             Action::Applied(_) => 4,
@@ -86,11 +98,14 @@ impl Request {
                     ensure!(
                         row.sender > 0
                             && row.message > 0
-                            && row.version > 0
-                            && !row.device.is_nil()
+                            && match row.identity {
+                                Sender::Device(id, version) => !id.is_nil() && version > 0,
+                                Sender::Assistant(owner) => rows.len() == 1 && owner > 0,
+                                Sender::System | Sender::Internal => rows.len() == 1,
+                            }
                             && row.files.len() <= 255
                             && row.files.iter().all(|v| *v > 0),
-                        "invalid device send"
+                        "invalid sender permit"
                     );
                 }
             }
@@ -126,8 +141,14 @@ impl Request {
                     b.put_i64(row.message);
                     b.put_i16(row.kind);
                     b.put_u8(row.pending_head as u8);
-                    b.put_slice(row.device.as_bytes());
-                    b.put_i64(row.version);
+                    match row.identity {
+                        Sender::Device(id, version) => {
+                            b.put_slice(id.as_bytes());
+                            b.put_i64(version);
+                        }
+                        Sender::Assistant(owner) => b.put_i64(owner),
+                        Sender::Internal | Sender::System => {}
+                    }
                     b.put_u8(row.files.len() as u8);
                     for id in &row.files {
                         b.put_i64(*id);
@@ -153,7 +174,7 @@ impl Request {
         let id = r.id()?;
         let tag = r.byte()?;
         let action = match tag {
-            1 => {
+            1 | 6..=8 => {
                 let digest = r.take(32)?.try_into()?;
                 let channel = r.number()?;
                 let mut rows = Vec::new();
@@ -162,16 +183,20 @@ impl Request {
                     let message = r.number()?;
                     let kind = short(&mut r)?;
                     let pending_head = r.flag()?;
-                    let device = r.id()?;
-                    let version = r.number()?;
+                    let identity = match tag {
+                        1 => Sender::Device(r.id()?, r.number()?),
+                        6 => Sender::Internal,
+                        7 => Sender::System,
+                        8 => Sender::Assistant(r.number()?),
+                        _ => unreachable!(),
+                    };
                     let files = (0..r.byte()?).map(|_| r.number()).collect::<Result<_>>()?;
                     rows.push(DeviceSend {
                         sender,
                         message,
                         kind,
                         pending_head,
-                        device,
-                        version,
+                        identity,
                         files,
                     });
                 }
@@ -225,6 +250,7 @@ impl Request {
                     }
                 }
             }
+            Reply::SenderDenied => b.put_u8(7),
             Reply::Unavailable => b.put_u8(6),
             Reply::Reconcile => b.put_u8(2),
             Reply::Stale(i) => b.extend([3, i]),
@@ -274,6 +300,7 @@ impl Request {
                 }
                 Reply::Prepared(accepted)
             }
+            (Action::Prepare { .. }, 7) if matches!(self.tag(), 7 | 8) => Reply::SenderDenied,
             (Action::Prepare { .. }, 6) => Reply::Unavailable,
             (Action::Prepare { .. } | Action::Bind(_), 2) => Reply::Reconcile,
             (Action::Prepare { rows, .. }, 3..=5) => {
@@ -313,9 +340,8 @@ fn permit_binds_reply_to_operation_request_and_complete_batch() -> Result<()> {
     let id = Uuid::new_v4();
     let row = |message| DeviceSend {
         message,
-        device: Uuid::new_v4(),
+        identity: Sender::Device(Uuid::new_v4(), 1),
         sender: 2,
-        version: 1,
         kind: 0,
         pending_head: false,
         files: vec![12, 13],
@@ -329,6 +355,20 @@ fn permit_binds_reply_to_operation_request_and_complete_batch() -> Result<()> {
             rows: vec![row(9), row(10)],
         },
     };
+    for identity in [Sender::Internal, Sender::System, Sender::Assistant(33)] {
+        let mut one = q.clone();
+        let Action::Prepare { rows, .. } = &mut one.action else { unreachable!() };
+        rows[0].identity = identity;
+        assert!(one.validate().is_err());
+        let Action::Prepare { rows, .. } = &mut one.action else { unreachable!() };
+        rows.truncate(1);
+        assert_eq!(Request::decode(&one.encode(token)?)?.1, one);
+        if identity != Sender::Internal {
+            let denied = one.receipt(Reply::SenderDenied)?;
+            assert_eq!(one.answer(&denied)?, Reply::SenderDenied);
+            assert!(q.answer(&denied).is_err());
+        }
+    }
     let accepted = || Accepted {
         kind: 0,
         version: 7,

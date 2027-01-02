@@ -2,7 +2,7 @@
 //! No database fallback once the coordinator has installed a remote source.
 use super::*;
 use privchat_internal::{
-    directory_link::admissions::permit::{Action, DeviceSend, Reply, Request},
+    directory_link::admissions::permit::{Action, DeviceSend, Reply, Request, Sender},
     remote_projection::DevicePermits,
 };
 use proposal::admission::{Decision, Send as Input};
@@ -82,6 +82,46 @@ impl Authorization {
         let Some(source) = ACTIVE.get().and_then(|a| a.device_permits()) else {
             return Ok(Some(Self::Local(Admission::begin(repo.pool()).await?)));
         };
+        let rows = rows.iter().map(|(r, fence)| {
+            let device = crate::auth::parse_device_id(fence.device)
+                .map_err(|_| anyhow::anyhow!("invalid device"))?;
+            Ok((*r, Sender::Device(device, fence.version)))
+        }).collect::<Result<Vec<_>>>()?;
+        Self::remote(repo, source, &rows, pending_head).await
+    }
+
+    pub(super) async fn service(
+        repo: &PgMessageRepository,
+        r: &AtomicMessageCommitRequest,
+        guard: Option<SenderGuard>,
+        pending_head: bool,
+    ) -> crate::error::Result<Self> {
+        let Some(source) = ACTIVE.get().and_then(|a| a.device_permits()) else {
+            let mut tx = Admission::begin(repo.pool()).await.map_err(failure)?;
+            if let Some(guard) = guard {
+                tx.lock_sender(guard, r.message.sender_id, r.message.channel_id).await?;
+            }
+            return Ok(Self::Local(tx));
+        };
+        let identity = match guard {
+            None => Sender::Internal,
+            Some(SenderGuard::System) => Sender::System,
+            Some(SenderGuard::Assistant(owner)) => Sender::Assistant(owner.try_into().map_err(failure)?),
+            Some(SenderGuard::Device(..)) => return Err(failure("device requires a session fence")),
+        };
+        Self::remote(repo, source, &[(r, identity)], pending_head).await
+            .map_err(|e| match e.downcast::<privchat_logic::message_commit::CommitError>() {
+                Ok(error) => error.into(),
+                Err(other) => proposal_failure(other),
+            })?.ok_or_else(channel_batch::busy)
+    }
+
+    async fn remote(
+        repo: &PgMessageRepository,
+        source: &DevicePermits,
+        rows: &[(&AtomicMessageCommitRequest, Sender)],
+        pending_head: bool,
+    ) -> Result<Option<Self>> {
         ensure!(
             repo.receipt_view.get().is_some(),
             "missing Logic position planner"
@@ -90,7 +130,7 @@ impl Authorization {
         let channel = rows[0].0.message.channel_id.try_into()?;
         let mut hash = Sha256::new();
         let mut sends = Vec::with_capacity(rows.len());
-        for (r, fence) in rows {
+        for (r, identity) in rows {
             ensure!(
                 r.message.channel_id == rows[0].0.message.channel_id,
                 "mixed channels"
@@ -101,9 +141,7 @@ impl Authorization {
             sends.push(DeviceSend {
                 sender: r.message.sender_id.try_into()?,
                 message: r.message.message_id.try_into()?,
-                device: crate::auth::parse_device_id(fence.device)
-                    .map_err(|_| anyhow::anyhow!("invalid device"))?,
-                version: fence.version,
+                identity: *identity,
                 kind: crate::model::channel::ChannelType::from_wire_u8(r.channel_type as u8)
                     .context("invalid channel type")?
                     .to_i16(),
@@ -155,6 +193,11 @@ impl Authorization {
                         decisions,
                         lease: Some(Lease(Some(session))),
                     }));
+                }
+                Reply::SenderDenied => {
+                    return Err(privchat_logic::message_commit::CommitError::Authorization(
+                        "sender authorization changed".into(),
+                    ).into())
                 }
                 Reply::Unavailable => {
                     return Err(AdmissionRejected("Logic permit unavailable").into())

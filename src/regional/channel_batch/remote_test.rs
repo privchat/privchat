@@ -278,6 +278,53 @@ async fn device_permits_without_msg_database() -> Result<()> {
         .await?;
         ensure!(matches == 1, "wire binding did not cover submitted bytes");
     }
+    let server_request = |id| {
+        let mut r = request(id);
+        r.client_registry_claim = None;
+        r.message.local_message_id = None;
+        r.dedup_key = Some(format!("server-permit-{id}"));
+        r
+    };
+    let denied = tokio::time::timeout(Duration::from_secs(10),
+        repo.commit_admin_message(server_request(104), SenderGuard::System)).await?;
+    ensure!(matches!(denied, Err(crate::ServerError::Authorization(_))), "ordinary sender accepted as system");
+    ensure!(captured.try_recv().is_err());
+    for (id, guard) in [
+        (105, None),
+        (106, Some(SenderGuard::System)),
+        (107, Some(SenderGuard::Assistant(42))),
+    ] {
+        if id == 106 {
+            sqlx::query("UPDATE privchat_users SET user_type=1 WHERE user_id=41").execute(&pool).await?;
+        }
+        if id == 107 {
+            sqlx::raw_sql("UPDATE privchat_users SET user_type=3 WHERE user_id=41;
+                UPDATE privchat_channels SET create_source='personal_assistant',create_source_id='42'
+                WHERE channel_id=7").execute(&pool).await?;
+            let bad = tokio::time::timeout(Duration::from_secs(10),
+                repo.commit_admin_message(server_request(108), SenderGuard::Assistant(43))).await?;
+            ensure!(matches!(bad, Err(crate::ServerError::Authorization(_))), "wrong owner accepted");
+        }
+        let proposal = repo.propose_checked(server_request(id), None, || true, guard);
+        tokio::pin!(proposal);
+        tokio::select! {
+            data = captured.recv() => ensure!(data.unwrap().len() == 1),
+            result = &mut proposal => {
+                result?;
+                anyhow::bail!("service proposal returned before handoff");
+            }
+            _ = tokio::time::sleep(Duration::from_secs(15)) => anyhow::bail!("no service proposal {id}"),
+        }
+        if id != 105 {
+            let blocked = sqlx::query("SELECT 1 FROM privchat_users WHERE user_id=41 FOR UPDATE NOWAIT")
+                .fetch_one(&pool).await;
+            ensure!(matches!(blocked,Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("55P03")),
+                "administrative lock released before receipt");
+        }
+        capture.apply.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), proposal).await??;
+        sqlx::query("SELECT 1 FROM privchat_users WHERE user_id=41 FOR UPDATE NOWAIT").fetch_one(&pool).await?;
+    }
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_prepared_xacts WHERE database=current_database()",
     )

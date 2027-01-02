@@ -1,6 +1,6 @@
 //! An admission attempt has exactly one publisher, even if the reply to
 //! PREPARE is lost. A replay is evidence for reconciliation only.
-use super::{Owner, Payload, Ticket};
+use super::{Owner, Payload, Sender, Ticket};
 use crate::{message_commit::unique_file_ids_of, proposal::admission::Send};
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
@@ -23,20 +23,28 @@ pub struct Pending {
     pub payload: Payload,
 }
 
-fn fingerprint(attempt: Attempt, batch: &[Send<'_>]) -> Result<[u8; 32]> {
+fn fingerprint(attempt: Attempt, batch: &[Send<'_>], service: Option<Sender>) -> Result<[u8; 32]> {
     let mut h = Sha256::new();
-    h.update(b"privchat-admission-v1");
+    match service {
+        None => h.update(b"privchat-admission-v1"),
+        Some(Sender::Internal) => h.update(b"privchat-admission-internal-v1"),
+        Some(Sender::System) => h.update(b"privchat-admission-system-v1"),
+        Some(Sender::Assistant(owner)) => {
+            h.update(b"privchat-admission-assistant-v1");
+            h.update(owner.to_be_bytes());
+        }
+        Some(Sender::Device(..)) => anyhow::bail!("unexpected service identity"),
+    }
     h.update(attempt.content_digest);
     h.update([batch.len() as u8]);
     for row in batch {
-        let (device, version) = row
-            .device
-            .ok_or_else(|| anyhow::anyhow!("missing device"))?;
         h.update(row.channel.to_be_bytes());
         h.update(row.sender.to_be_bytes());
         h.update(row.message.to_be_bytes());
-        h.update(device.as_bytes());
-        h.update(version.to_be_bytes());
+        if let Some((device, version)) = row.device {
+            h.update(device.as_bytes());
+            h.update(version.to_be_bytes());
+        }
         h.update(
             row.expected_type
                 .ok_or_else(|| anyhow::anyhow!("missing channel type"))?
@@ -58,9 +66,10 @@ impl Owner {
         pool: &PgPool,
         attempt: Attempt,
         batch: &[Send<'_>],
+        service: Option<Sender>,
     ) -> Result<(Ticket, bool)> {
         ensure!(!attempt.request_id.is_nil(), "empty admission request");
-        let hash = fingerprint(attempt, batch)?;
+        let hash = fingerprint(attempt, batch, service)?;
         let channel = batch[0].channel;
         let ids: Vec<i64> = batch.iter().map(|r| r.message as i64).collect();
         ensure!(

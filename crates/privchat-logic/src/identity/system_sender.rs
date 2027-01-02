@@ -7,7 +7,7 @@ use sqlx::PgPool;
 /// Serialize new admin sends with changes to the sender's type. The caller
 /// holds this transaction through standalone commit or Raft submission.
 pub async fn lock_authorized(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::PgConnection,
     id: u64,
 ) -> Result<bool> {
     let id = i64::try_from(id)?;
@@ -16,7 +16,7 @@ pub async fn lock_authorized(
         "SELECT COALESCE(user_type IN (1,2),false) FROM privchat_users WHERE user_id=$1 FOR SHARE NOWAIT",
     )
     .bind(id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *tx)
     .await?;
     Ok(allowed == Some(true))
 }
@@ -43,7 +43,7 @@ pub async fn owner_channel(
 }
 
 pub async fn lock_assistant(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut sqlx::PgConnection,
     owner: u64,
     assistant: u64,
     channel: u64,
@@ -55,7 +55,7 @@ pub async fn lock_assistant(
         .bind(i64::try_from(owner)?)
         .bind(i64::try_from(assistant)?)
         .bind(crate::relationship::SOURCE)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?;
     Ok(id == Some(i64::try_from(channel)?))
 }

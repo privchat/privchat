@@ -2513,7 +2513,7 @@ async fn check_device_permits(
         VALUES($1,$2,'test',2)").bind(device).bind(sender).execute(pool).await?;
     let trace = Uuid::new_v4();
     let send = |message, version| DeviceSend {
-        sender, device, version, message, kind: 1, pending_head: false, files: vec![],
+        sender, identity: privchat_internal::directory_link::admissions::permit::Sender::Device(device, version), message, kind: 1, pending_head: false, files: vec![],
     };
     let call = |id, action| async move {
         remote.permit(&Request { term: 7, id, action }, trace).await

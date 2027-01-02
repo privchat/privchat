@@ -508,11 +508,7 @@ impl PgMessageRepository {
             Authorization::begin(self, &[(&r, auth)], checked.prefix.is_some()).await
                 .map_err(proposal_failure)?.ok_or_else(channel_batch::busy)?
         } else {
-            let mut tx = Admission::begin(self.pool()).await.map_err(failure)?;
-            if let Some(guard) = sender_guard {
-                tx.lock_sender(guard, r.message.sender_id, r.message.channel_id).await?;
-            }
-            Authorization::Local(tx)
+            Authorization::service(self, &r, sender_guard, checked.prefix.is_some()).await?
         };
         let (tx,image,result) = self.prepare_authorized(tx,r,fence,0,checked.prefix).await?;
         let Image::V1(event) = image else { return Err(failure("expected device message")); };

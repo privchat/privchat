@@ -25,6 +25,11 @@ impl Owner {
                 channel,
                 rows,
             } => {
+                q.validate()?;
+                let service = match rows[0].identity {
+                    Sender::Device(..) => None,
+                    identity => Some(identity),
+                };
                 // Admission only needs file ownership, not presentation roles.
                 let files: Vec<Vec<_>> = rows
                     .iter()
@@ -48,7 +53,10 @@ impl Owner {
                         message: row.message as u64,
                         expected_type: Some(row.kind),
                         pending_head: row.pending_head,
-                        device: Some((row.device, row.version)),
+                        device: match row.identity {
+                            Sender::Device(id, version) => Some((id, version)),
+                            _ => None,
+                        },
                         attachments,
                     })
                     .collect();
@@ -58,13 +66,14 @@ impl Owner {
                 };
                 let mut preparing = false;
                 let outcome = self
-                    .prepare_with(pool, attempt, sends, async {
+                    .prepare_sender(pool, attempt, sends, service, async {
                         preparing = true;
                         Ok(())
                     })
                     .await;
                 let outcome = match outcome {
                     Ok(value) => value,
+                    Err(e) if e.is::<SenderDenied>() => return Ok(Reply::SenderDenied),
                     Err(e) if !preparing || e.is::<NotPrepared>() => {
                         tracing::warn!(error=%e, "device permit unavailable before durable admission");
                         return Ok(Reply::Unavailable);
