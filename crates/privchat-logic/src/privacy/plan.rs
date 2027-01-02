@@ -80,12 +80,10 @@ pub async fn standalone(
         .map(|flags| UserPrivacySettings::from_flags(user, flags)))
 }
 
-pub(crate) async fn prepare(
-    pool: &sqlx::PgPool,
-    user: i64,
-    mask: u8,
-    values: u8,
-) -> Result<Vec<u8>> {
+type Snapshot = (i64, i64, i64, Value);
+
+async fn snapshot(pool: &sqlx::PgPool, user: i64, mask: u8, values: u8) -> Result<Option<Snapshot>> {
+    ensure!(user > 0 && values & !mask == 0, "invalid privacy plan");
     // One primary snapshot. Sequence gaps after a failed proposal are harmless.
     let row: Option<(i64, i64, i64, Value)> = sqlx::query_as(
         "SELECT sync_version, nextval('public.privchat_user_entity_sync_version_seq'),
@@ -96,14 +94,55 @@ pub(crate) async fn prepare(
     .bind(patch(mask, values))
     .fetch_optional(pool)
     .await?;
+    if let Some((previous, next, at, settings)) = &row {
+        ensure!(
+            *previous > 0 && next > previous && *at > 0 && settings.is_object(),
+            "invalid privacy predecessor"
+        );
+    }
+    Ok(row)
+}
+
+/// Called under the same account ordering guard as method 22.
+pub async fn embedded(
+    pool: &sqlx::PgPool,
+    user: u64,
+    update: &PrivacySettingsUpdate,
+) -> Result<Option<(Account, UserPrivacySettings)>> {
+    let (mask, values) = bits(update);
+    let id = i64::try_from(user)?;
+    let Some((previous, next, at, stored)) = snapshot(pool, id, mask, values).await? else {
+        return Ok(None);
+    };
+    let settings = UserPrivacySettings::from_stored(user, Some(stored.clone()))?;
+    let change = Account::privacy_change(id, previous, next, at, stored)?;
+    Ok(Some((change, settings)))
+}
+
+/// Standalone writes commit only after validating the complete merged document.
+pub async fn write(
+    pool: &sqlx::PgPool,
+    user: u64,
+    update: PrivacySettingsUpdate,
+) -> Result<Option<UserPrivacySettings>> {
+    ensure!(user > 0, "invalid privacy subject");
+    let mut tx = pool.begin().await?;
+    let result = super::patch(&mut tx, user, update).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub(crate) async fn prepare(
+    pool: &sqlx::PgPool,
+    user: i64,
+    mask: u8,
+    values: u8,
+) -> Result<Vec<u8>> {
+    let row = snapshot(pool, user, mask, values).await?;
     let mut reply = vec![if row.is_some() { 1 } else { 2 }];
     reply.extend_from_slice(&user.to_be_bytes());
     reply.extend_from_slice(&[mask, values]);
     if let Some((previous, next, at, settings)) = row {
-        ensure!(
-            previous > 0 && next > previous && at > 0 && settings.is_object(),
-            "invalid privacy predecessor"
-        );
         UserPrivacySettings::from_stored(user as u64, Some(settings.clone()))?;
         for n in [previous, next, at] {
             reply.extend_from_slice(&n.to_be_bytes());

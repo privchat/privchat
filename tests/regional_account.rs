@@ -45,6 +45,7 @@ async fn ordered_creation_update_reuse_and_disable() -> Result<()> {
     repo.update_last_login(first.id, 123).await?;
     repo.delete(other.id).await?;
     let mut fixed = User::new(12345, "account_fixed".into());
+    fixed.privacy_settings = serde_json::json!({"future_setting": 7});
     fixed.email = Some("fixed@example.invalid".into());
     repo.create_with_id(&fixed).await?;
     let mut duplicate = User::new(12345, "ACCOUNT_BETA".into());
@@ -67,8 +68,35 @@ async fn ordered_creation_update_reuse_and_disable() -> Result<()> {
         Err(privchat::error::DatabaseError::DuplicateEntry(reason))
             if reason == "Email already exists"
     ));
+    use privchat::service::{ChannelService, FriendService, PrivacyService, PrivacySettingsUpdate, QRCodeService};
+    use privchat_logic::privacy::plan;
+    let pool = Arc::new(source.clone());
+    let privacy = PrivacyService::new(
+        Arc::new(privchat::infra::CacheManager::new(privchat::config::CacheConfig::default()).await?),
+        Arc::new(ChannelService::new_with_repository(Arc::new(
+            privchat::repository::PgChannelRepository::new(pool.clone()),
+        ))),
+        Arc::new(FriendService::new(pool)),
+        Arc::new(QRCodeService::new()),
+    );
+    let update = PrivacySettingsUpdate {
+        allow_add_by_card: Some(false),
+        ..Default::default()
+    };
+    let before = rows(&source).await?;
+    assert!(plan::embedded(&source, fixed.id, &update).await?.is_some());
+    assert!(privacy.update_privacy_settings(i64::MAX as u64, update.clone()).await.is_err());
+    assert!(rows(&source).await? == before);
+    assert_eq!(recorder.log.lock().unwrap().len(), 6);
+    let result = privacy.update_privacy_settings(fixed.id, update.clone()).await?;
+    assert!(!result.allow_add_by_card);
     let log = recorder.log.lock().unwrap().clone();
-    assert_eq!(log.len(), 6);
+    assert_eq!(log.len(), 7);
+    let entry: serde_json::Value = serde_json::from_slice(&log[6])?;
+    let fields = &entry["Account"]["fields"];
+    assert_eq!(fields.as_object().unwrap().len(), 3);
+    assert_eq!(fields["privacy_settings"]["future_setting"], 7);
+    assert_eq!(fields["privacy_settings"]["allow_add_by_card"], false);
     for i in [1, 3, 4] {
         let entry: serde_json::Value = serde_json::from_slice(&log[i])?;
         assert!(entry["Account"]["fields"].get("password_hash").is_none());
@@ -87,6 +115,17 @@ async fn ordered_creation_update_reuse_and_disable() -> Result<()> {
             .await?,
         2
     );
+    // Exercise standalone Logic against the isolated replay store.
+    let saved = plan::write(&restore, fixed.id, update.clone()).await?.unwrap();
+    assert!(!saved.allow_add_by_card);
+    sqlx::query("UPDATE privchat_users SET privacy_settings = $1 WHERE user_id = $2")
+        .bind(serde_json::json!({"allow_search_by_phone": "invalid"}))
+        .bind(fixed.id as i64)
+        .execute(&restore).await?;
+    let malformed = rows(&restore).await?;
+    assert!(plan::write(&restore, fixed.id, update.clone()).await.is_err());
+    assert!(plan::embedded(&restore, fixed.id, &update).await.is_err());
+    assert!(rows(&restore).await? == malformed);
     for table in [
         "privchat_raft_cursor",
         "privchat_raft_routes",

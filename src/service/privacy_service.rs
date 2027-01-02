@@ -497,24 +497,12 @@ impl PrivacyService {
                 .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
         }
 
-        let mut write = crate::regional::account::Write::begin(self.channel_service.pool(), Some(user_id as i64))
-            .await
-            .map_err(|e| ServerError::Database(format!("开启隐私设置事务失败: {e}")))?;
-
-        let mut settings = match privacy::patch(&mut write.tx, user_id, updates).await {
-            Ok(Some(settings)) => settings,
-            Ok(None) => {
-                write.tx.rollback().await.ok();
-                return Err(ServerError::NotFound(format!("用户 {user_id} 不存在")));
-            }
-            Err(e) => {
-                write.tx.rollback().await.ok();
-                return Err(ServerError::Database(format!("写入隐私设置失败: {e}")));
-            }
-        };
-        write.commit(user_id as i64)
-            .await
-            .map_err(|e| ServerError::Database(format!("提交隐私设置失败: {e}")))?;
+        let mut settings = crate::regional::account::embedded_privacy(
+            self.channel_service.pool(), user_id, updates,
+        )
+        .await
+        .map_err(|e| ServerError::Database(format!("写入隐私设置失败: {e}")))?
+        .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")))?;
 
         settings.updated_at = Utc::now();
         Ok(settings)
