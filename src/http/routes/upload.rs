@@ -185,7 +185,7 @@ async fn receive_streaming(
                         Ok(Some(chunk)) => {
                             if let Err(e) = sink.write_chunk(chunk).await {
                                 sink.abort().await;
-                                fail!(upload, e);
+                                fail!(upload, e.into());
                             }
                         }
                         Ok(None) => break,

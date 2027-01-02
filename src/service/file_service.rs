@@ -31,8 +31,17 @@ use privchat_file::storage::Storage;
 use opendal::Operator;
 
 use privchat_file::download::SIGNED_URL_TTL;
-use privchat_file::attachment_verify::verify_staged_object;
-use privchat_file::embedded::{object_path, StagedObject};
+pub use privchat_file::embedded::StreamingUpload;
+use privchat_file::embedded::{PrepareError, StagedObject};
+
+impl From<PrepareError> for ServerError {
+    fn from(error: PrepareError) -> Self {
+        match error {
+            PrepareError::Upload(e) => e.into(),
+            PrepareError::Verify(e) => e.into(),
+        }
+    }
+}
 
 use crate::config::FileStorageSourceConfig;
 use crate::error::{Result, ServerError};
@@ -454,24 +463,16 @@ impl FileService {
         self.require_embedded_storage()?;
         let source_id = self.resolve_storage_source()?.id;
         let op = self.operator_for_source(source_id)?;
-        let (file_type, limit) = privchat_file::staging::upload_limits(
-            token_file_type, mime_type, token_max_size,
-        );
-
         // 🔴 崩溃重试要复用**同一个** file_id：会话把它记在 `state.json` 里，
         // 于是「上次其实已经落库了」在提交时表现为主键冲突而不是第二条记录。
         let file_id = match reserved_file_id {
             Some(id) => id,
             None => self.embedded_repository()?.next_file_id().await?,
         };
-        let stream =
-            privchat_file::staging::Stream::open(op, session_uid, session_upload_id, limit).await?;
-        Ok(StreamingUpload {
-            file_id,
-            source_id,
-            file_type,
-            stream,
-        })
+        Ok(StreamingUpload::open(
+            op, source_id, file_id, session_uid, session_upload_id,
+            token_file_type, mime_type, token_max_size,
+        ).await?)
     }
 
     /// P0-10 流式上传收尾：关闭 writer、定稿 hash、落库返回元数据。
@@ -499,17 +500,16 @@ impl FileService {
         // 🔴 校验要解密：没有密钥就证明不了身份，调用方必须 fail-closed 地取到它。
         site_key: &[u8],
     ) -> Result<FileMetadata> {
-        let staged = upload.stream.finish(declared_size).await?;
-
-        // 🔴 **首传校验：解开重算明文摘要。**
-        //
-        // 密文摘要只能证明字节没在传输中坏掉，证明不了
-        // "这串字节就是你声明的那份内容"——客户端每次封装用新的随机 nonce，密文摘要
-        // 不由内容唯一决定。不解密重算的话，任何登录用户都能用「文件 A 的摘要 +
-        // 文件 B 的密文」污染秒传映射。见 ATTACHMENT_ENCRYPTION_SPEC §3 第 5 步。
-        //
-        // 校验的是 **staging**：发布必须发生在校验之后，没验过的字节不能先出现在
-        // 别人可以引用的位置上。
+        let sealed_size = match declared_size {
+            Some(d) if d >= 0 => d as u64,
+            _ => match privchat_protocol::attachment_crypto::sealed_len(plaintext_size, chunk_plain_size) {
+                Ok(size) => size,
+                Err(e) => {
+                    upload.abort().await;
+                    return Err(ServerError::Internal(format!("冻结身份的密文长度算不出来: {e}")));
+                }
+            },
+        };
         let fields = RecordFields {
             filename,
             mime_type,
@@ -522,48 +522,15 @@ impl FileService {
             format_version,
             encryption_key_id,
             chunk_plain_size,
-            // token 冻结的密文长度；没签就按冻结的明文大小 + 块几何算——两者本来
-            // 一一对应，`verify_attachment` 还会再交叉核一次。
-            sealed_size: match declared_size {
-                Some(d) if d >= 0 => d as u64,
-                _ => privchat_protocol::attachment_crypto::sealed_len(
-                    plaintext_size,
-                    chunk_plain_size,
-                )
-                .map_err(|e| {
-                    ServerError::Internal(format!("冻结身份的密文长度算不出来: {e}"))
-                })?,
-            },
+            sealed_size,
         };
-
-        let stored_sha256 = staged.verify(&fields.frozen(), site_key).await?;
-
-        // 正式路径按内容摘要算——开始上传时还不知道字节内容，只能等到这里。
-        let final_path =
-            object_path(&stored_sha256, &upload.file_type, &fields.filename);
-
-        self.publish_and_record(
-            StagedObject {
-                file_id: upload.file_id,
-                file_path: final_path,
-                staging_path: staged.path,
-                source_id: upload.source_id,
-                file_type: upload.file_type.clone(),
-                written: staged.written,
-                stored_sha256,
-            },
-            fields,
-            None,
-        )
-        .await
+        let staged = upload.verify(declared_size, &fields.filename, &fields.frozen(), site_key).await?;
+        self.publish_and_record(staged, fields, None).await
     }
 
     /// 分片上传收尾（RESUMABLE_UPLOAD_SPEC §3.3 第 5 步）：拼接文件已由
     /// `ChunkedSession::assemble` 流式核验过大小与摘要，这里只负责把它交给与整包
     /// **同一条**发布 / 秒传去重 / 建行路径，用 `reserved_file_id` 建行。
-    ///
-    /// `session_dir` 是会话目录的绝对路径；发布走的是**相对存储根**的 staging 路径，
-    /// 所以这里把它换算成 `tmp/uploads/chunked/{upload_id}/body.complete.tmp`。
     pub(crate) async fn commit_chunked_upload(
         &self,
         session: &crate::service::chunked_upload::ChunkedSession,
@@ -573,50 +540,12 @@ impl FileService {
         // 🔴 与整包同理：拼接核过的是**密文**摘要，证明不了身份，必须解密重算。
         site_key: &[u8],
     ) -> Result<FileMetadata> {
-        let m = session.manifest();
-        let file_type = FileType::from_str(&m.file_type).unwrap_or(FileType::File);
-        let source = self.resolve_storage_source()?;
-        let source_id = source.id;
-        let staging_path = format!(
-            "tmp/uploads/chunked/{}/{}",
-            session.upload_id(),
-            session
-                .assembled_path()
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("body.complete.tmp")
-        );
-
-        // 🔴 校验在发布之前，对象仍在 staging。
-        //
-        // `assemble` 只核过区间齐全与**密文**摘要——那两项都不回答"这串字节是不是
-        // token 声明的那份内容"。proxy 路径漏掉这一步，它就是和整包等价的绕过入口。
-        //
-        // 失败不删 staging：分片会话是可重试的（客户端不必重传整份），拼接结果留给
-        // 会话自己的 abort / 过期扫描收拾。
+        let source_id = self.resolve_storage_source()?.id;
         let op = self.operator_for_source(source_id)?;
-        let verified = verify_staged_object(
-            &op, &staging_path, &fields.frozen(), site_key, written, &stored_sha256,
+        let (staged, callback) = StagedObject::verify_chunked(
+            &op, source_id, session, written, &stored_sha256, site_key,
         ).await?;
-        let stored_sha256 = verified.sealed_sha256;
-
-        let file_path = object_path(&stored_sha256, &file_type, &fields.filename);
-
-        session.begin_publication().await?;
-        self.publish_and_record(
-            StagedObject {
-                file_id: m.reserved_file_id,
-                file_path,
-                staging_path,
-                source_id,
-                file_type,
-                written,
-                stored_sha256,
-            },
-            fields,
-            Some(session.callback_digest()?),
-        )
-        .await
+        self.publish_and_record(staged, fields, Some(callback)).await
     }
 
     /// S3 直传的建行（RESUMABLE §8.5 第 7 步）：对象已由 MPU 发布在正式路径
@@ -715,27 +644,27 @@ impl FileService {
         crash_point("after_verify_before_publish");
 
         let upload = privchat_logic::file_upload::PublishedUpload {
-            file_id: staged.file_id,
+            file_id: staged.file_id(),
             uploader_id,
             uploader_ip,
             original_filename: filename,
-            file_type: staged.file_type.clone(),
+            file_type: staged.file_type().clone(),
             mime_type,
             business_type,
             business_id,
             placement: UploadPlacement {
                 plaintext_sha256,
                 plaintext_size,
-                sealed_sha256: staged.stored_sha256.clone(),
-                sealed_size: staged.written,
-                my_path: staged.file_path.clone(),
-                my_source_id: staged.source_id as i32,
+                sealed_sha256: staged.stored_sha256().to_owned(),
+                sealed_size: staged.written(),
+                my_path: staged.file_path().to_owned(),
+                my_source_id: staged.source_id() as i32,
                 format_version,
                 encryption_key_id,
             },
         };
-        let op = self.operator_for_source(staged.source_id)?;
-        let source = self.source_by_id(staged.source_id)
+        let op = self.operator_for_source(staged.source_id())?;
+        let source = self.source_by_id(staged.source_id())
             .ok_or_else(|| ServerError::Internal("missing upload source".into()))?;
         self.embedded_repository()?.publish_with(upload, callback, |duplicate| async move {
             staged.finish(&op, source, duplicate).await?;
@@ -1001,30 +930,6 @@ impl FileService {
             return format!("/{}", file_path);
         }
         format!("{{unsupported:storage_source_id={}}}", storage_source_id)
-    }
-}
-
-/// P0-10 流式上传句柄：由 `begin_streaming_upload` 创建，调用方按 chunk 喂数据，
-/// 全程只驻留单个 chunk 的内存。成功走 `commit_streaming_upload` 落库；
-/// 失败/校验不过必须调 `abort()` 清掉已写入的半文件。
-pub struct StreamingUpload {
-    pub file_id: u64,
-    pub source_id: u32,
-    file_type: FileType,
-    stream: privchat_file::staging::Stream,
-}
-
-impl StreamingUpload {
-    pub fn written(&self) -> u64 {
-        self.stream.written()
-    }
-
-    pub async fn write_chunk(&mut self, chunk: bytes::Bytes) -> Result<()> {
-        Ok(self.stream.write_chunk(chunk).await?)
-    }
-
-    pub async fn abort(self) {
-        self.stream.abort().await;
     }
 }
 

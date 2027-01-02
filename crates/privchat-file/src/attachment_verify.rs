@@ -48,6 +48,36 @@ pub struct VerifiedAttachment {
     pub sealed_sha256: String,
 }
 
+impl crate::chunked_upload::Manifest {
+    pub(crate) fn frozen_identity(&self) -> FrozenIdentity {
+        FrozenIdentity {
+            plaintext_sha256: self.plaintext_sha256.clone(),
+            plaintext_size: self.plaintext_size,
+            sealed_size: self.total_size,
+            format_version: self.format_version,
+            encryption_key_id: self.encryption_key_id,
+            chunk_plain_size: self.chunk_plain_size,
+        }
+    }
+}
+
+impl crate::chunked_upload::ChunkedSession {
+    /// Both embedded and standalone File verify the same manifest and staging key.
+    pub async fn verify_assembled(
+        &self,
+        op: &opendal::Operator,
+        key: &[u8],
+        written: u64,
+        digest: &str,
+    ) -> std::result::Result<(String, VerifiedAttachment), VerifyError> {
+        let path = format!("tmp/uploads/chunked/{}/body.complete.tmp", self.upload_id());
+        let verified = verify_staged_object(
+            op, &path, &self.manifest().frozen_identity(), key, written, digest,
+        ).await?;
+        Ok((path, verified))
+    }
+}
+
 /// 对外**只有一句话**，细节只进日志。
 ///
 /// 🔴 上一版把 protocol 的错误直接 `map_err` 出去，于是「不是附件 blob」

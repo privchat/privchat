@@ -3,7 +3,7 @@ use super::*;
 pub(super) mod direct;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use privchat_file::{
-    attachment_verify::{verify_staged_object, FrozenIdentity, VerifyError},
+    attachment_verify::VerifyError,
     chunked_upload::{AssembleError, NewSession, TRANSPORT_PROXY_OFFSET_V1},
     publication::publish_verified,
 };
@@ -216,19 +216,7 @@ async fn run(
                 })?;
                 (size, assembled)
             };
-            let staging = format!(
-                "tmp/uploads/chunked/{}/body.complete.tmp",
-                session.upload_id()
-            );
-            let frozen = FrozenIdentity {
-                plaintext_sha256: m.plaintext_sha256.clone(),
-                plaintext_size: m.plaintext_size,
-                sealed_size: m.total_size,
-                format_version: m.format_version,
-                encryption_key_id: m.encryption_key_id,
-                chunk_plain_size: m.chunk_plain_size,
-            };
-            let verified = verify_staged_object(&worker.op, &staging, &frozen, key, size, &assembled)
+            let (staging, verified) = session.verify_assembled(&worker.op, key, size, &assembled)
                 .await
                 .map_err(|e| match e {
                     VerifyError::Validation(_) => {

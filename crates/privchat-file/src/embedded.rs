@@ -3,18 +3,22 @@ use crate::{config::FileStorageSourceConfig, publication, Result, UploadError};
 use opendal::Operator;
 use privchat_internal::file_upload::FileType;
 
+#[path = "embedded_upload.rs"]
+mod upload;
+pub use upload::{PrepareError, StreamingUpload};
+
 /// 已经落盘并**校验通过**的一份字节，等着被发布 + 落库。
 pub struct StagedObject {
-    pub file_id: u64,
+    file_id: u64,
     /// 校验通过后要发布到的正式路径（按内容摘要生成，重试恒定）。
-    pub file_path: String,
+    file_path: String,
     /// 字节现在在哪（会话临时对象）。
-    pub staging_path: String,
-    pub source_id: u32,
-    pub file_type: FileType,
-    pub written: u64,
+    staging_path: String,
+    source_id: u32,
+    file_type: FileType,
+    written: u64,
     /// 服务端自己算出来的权威摘要。
-    pub stored_sha256: String,
+    stored_sha256: String,
 }
 
 impl StagedObject {

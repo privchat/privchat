@@ -572,14 +572,7 @@ async fn verify_final_object<P: Publication>(
     crate::attachment_verify::verify_attachment(
         reader,
         observed_size,
-        &crate::attachment_verify::FrozenIdentity {
-            plaintext_sha256: manifest.plaintext_sha256.clone(),
-            plaintext_size: manifest.plaintext_size,
-            sealed_size: manifest.total_size,
-            format_version: manifest.format_version,
-            encryption_key_id: manifest.encryption_key_id,
-            chunk_plain_size: manifest.chunk_plain_size,
-        },
+        &manifest.frozen_identity(),
         &site_key,
     )
     .await
