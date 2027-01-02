@@ -34,6 +34,27 @@ fn valid_key(key: &str) -> bool {
     !key.contains(['\\', '\0', ':']) && key.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// A retry may find an object published before the database commit.
+/// Only reuse matching bytes. Leave conflicting objects and staging intact.
+pub async fn publish_verified(
+    op: &Operator,
+    local_root: Option<&str>,
+    staging: &str,
+    final_path: &str,
+    size: u64,
+    digest: &str,
+) -> Result<()> {
+    if publish_object(op, local_root, staging, final_path).await? == PublishOutcome::AlreadyPresent {
+        if !verify_object(op, final_path, size, digest).await? {
+            return Err(UploadError::Internal("正式路径已有不同内容，拒绝覆盖".into()));
+        }
+        if let Err(e) = op.delete(staging).await {
+            tracing::warn!(staging, error = %e, "清理重复上传的临时对象失败");
+        }
+    }
+    Ok(())
+}
+
 /// 把校验通过的临时对象发布到正式路径。
 ///
 /// 🔴 **no-clobber**：正式路径已存在时**绝不覆盖**。它可能是上一次「已发布但 PG
@@ -54,7 +75,7 @@ fn valid_key(key: &str) -> bool {
 ///
 /// 非本地后端走**条件写**（`if_not_exists`），由后端保证「目标已存在就失败」；
 /// 后端不具备这个能力时报错，而不是假装发布成功。
-pub async fn publish_object(
+async fn publish_object(
     op: &Operator,
     local_root: Option<&str>,
     staging: &str,
@@ -434,6 +455,24 @@ mod publish_tests {
 
     /// 发布 = 把临时对象搬到正式路径，**并立即移除临时对象**。
     /// 清理不能只靠 callback：客户端可能上传成功后就离线了。
+    #[tokio::test]
+    async fn retries_reuse_only_matching_published_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let op = op_at(dir.path());
+        let root = dir.path().to_str();
+        let staging = "tmp/uploads/7/test/body.part";
+        let target = "files/content.bin";
+        write(&op, target, b"hello").await;
+        write(&op, staging, b"other").await;
+        assert!(super::publish_verified(&op, root, staging, target, 5, &digest(b"other")).await.is_err());
+        assert_eq!(op.read(target).await.unwrap().to_vec(), b"hello");
+        assert_eq!(op.read(staging).await.unwrap().to_vec(), b"other");
+        write(&op, staging, b"hello").await;
+        super::publish_verified(&op, root, staging, target, 5, &digest(b"hello")).await.unwrap();
+        assert!(!op.exists(staging).await.unwrap());
+        assert_eq!(op.read(target).await.unwrap().to_vec(), b"hello");
+    }
+
     #[tokio::test]
     async fn publishing_moves_the_staged_object_and_clears_it() {
         let dir = tempfile::tempdir().expect("tmp");

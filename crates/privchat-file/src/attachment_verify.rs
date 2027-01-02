@@ -218,6 +218,8 @@ pub async fn verify_staged_object(
     staging_path: &str,
     frozen: &FrozenIdentity,
     site_key: &[u8],
+    received_size: u64,
+    received_sha256: &str,
 ) -> Result<VerifiedAttachment> {
     let observed_size = op
         .stat(staging_path)
@@ -235,13 +237,17 @@ pub async fn verify_staged_object(
         tracing::warn!(staging_path, error = %e, "打开待校验对象流失败（可重试）");
         VerifyError::ServiceUnavailable("读取待校验附件失败".to_string())
     })?;
-    verify_attachment(
+    let verified = verify_attachment(
         tokio_util::io::StreamReader::new(Box::pin(stream)),
         observed_size,
         frozen,
         site_key,
     )
-    .await
+    .await?;
+    if received_size != observed_size || received_sha256 != verified.sealed_sha256 {
+        return Err(VerifyError::ServiceUnavailable("回读对象与上传内容不一致".into()));
+    }
+    Ok(verified)
 }
 
 #[cfg(test)]
@@ -267,6 +273,30 @@ mod tests {
 
     fn sealed(plain: &[u8]) -> Vec<u8> {
         ac::encrypt_attachment_with_chunk_size(plain, &key(), 1, CHUNK).unwrap()
+    }
+
+    #[tokio::test]
+    async fn staged_readback_must_match_received_size_and_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = opendal::services::Fs::default().root(dir.path().to_str().unwrap());
+        let op = opendal::Operator::new(fs).unwrap().finish();
+        let plain = b"readback";
+        let frozen = frozen_for(plain, CHUNK);
+        let blob = sealed(plain);
+        let size = blob.len() as u64;
+        let digest = hex::encode(Sha256::digest(&blob));
+        let path = "tmp/uploads/chunked/test/body.complete.tmp";
+        op.write(path, blob).await.unwrap();
+        for (n, hash) in [(size + 1, digest.as_str()), (size, "wrong")] {
+            assert!(matches!(
+                verify_staged_object(&op, path, &frozen, &key(), n, hash).await,
+                Err(VerifyError::ServiceUnavailable(_))
+            ));
+        }
+        // A failed multipart check must preserve the staged bytes for retry.
+        let verified = verify_staged_object(&op, path, &frozen, &key(), size, &digest)
+            .await.unwrap();
+        assert_eq!(verified.sealed_sha256, digest);
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ use opendal::Operator;
 use privchat_file::download::SIGNED_URL_TTL;
 use privchat_file::attachment_verify::verify_staged_object;
 use privchat_file::publication::{
-    create_dir_all_synced, fsync_dir, publish_object, verify_object, PublishOutcome,
+    create_dir_all_synced, fsync_dir, publish_verified,
 };
 
 use crate::config::FileStorageSourceConfig;
@@ -684,8 +684,9 @@ impl FileService {
         // 失败不删 staging：分片会话是可重试的（客户端不必重传整份），拼接结果留给
         // 会话自己的 abort / 过期扫描收拾。
         let op = self.operator_for_source(source_id).await?;
-        let verified = verify_staged_object(&op, &staging_path, &fields.frozen(), site_key).await?;
-        debug_assert_eq!(verified.sealed_sha256, stored_sha256);
+        let verified = verify_staged_object(
+            &op, &staging_path, &fields.frozen(), site_key, written, &stored_sha256,
+        ).await?;
         let stored_sha256 = verified.sealed_sha256;
 
         let file_path = self.generate_file_path(&stored_sha256, &file_type, &fields.filename);
@@ -850,41 +851,15 @@ impl FileService {
                 }
                 tracing::info!("⚡ 内容已存在，不发布新对象");
             } else {
-                match self
-                    .publish_staged(my_source_id, &staging_path, &my_path)
-                    .await?
-                {
-                    PublishOutcome::Published => {}
-                    // 🔴 **恢复窗口**：上一次「已发布、PG 未提交」就崩了。同盘发布之后
-                    // 临时对象已经不在，正式路径上却有东西。
-                    //
-                    // 流式核验大小与摘要：一致就直接继续落库（不重复发布、不覆盖）；
-                    // 不一致说明这个路径上是**别的内容**，报冲突——覆盖它就是拿新字节
-                    // 顶掉可能正被引用的文件。
-                    PublishOutcome::AlreadyPresent => {
-                        let same = self
-                            .verify_published(
-                                my_source_id,
-                                &my_path,
-                                written,
-                                &stored_sha256,
-                            )
-                            .await?;
-                        if !same {
-                            return Err(ServerError::Internal(format!(
-                                "正式路径 {} 上已有**不同内容**的对象，拒绝覆盖",
-                                my_path
-                            )));
-                        }
-                        // 一致：上次发布过了。把这次的临时对象清掉即可。
-                        if let Ok(op) = self.operator_for_source(my_source_id).await {
-                            let _ = op.delete(&staging_path).await;
-                        }
-                        tracing::info!(
-                            "♻️ 正式路径已存在且内容一致（上次已发布未提交），直接继续落库"
-                        );
-                    }
-                }
+                let op = self.operator_for_source(my_source_id).await?;
+                publish_verified(
+                    &op,
+                    self.local_root_of(my_source_id).as_deref(),
+                    &staging_path,
+                    &my_path,
+                    written,
+                    &stored_sha256,
+                ).await?;
             }
 
             // 窗口二：对象已经在正式路径上了，事务还没提交。
@@ -1042,39 +1017,12 @@ impl FileService {
         file_type.max_size_bytes() as usize
     }
 
-    /// 把校验通过的临时对象发布到正式路径（薄委托，语义见 [`publish_object`]）。
-    async fn publish_staged(
-        &self,
-        source_id: u32,
-        staging: &str,
-        final_path: &str,
-    ) -> Result<PublishOutcome> {
-        let op = self.operator_for_source(source_id).await?;
-        publish_object(&op, self.local_root_of(source_id).as_deref(), staging, final_path)
-            .await
-            .map_err(Into::into)
-    }
-
     /// 本地存储源的根目录；非 local 返回 `None`。
     fn local_root_of(&self, source_id: u32) -> Option<String> {
         self.sources_by_id
             .get(&source_id)
             .filter(|s| s.storage_type == "local")
             .map(|s| s.storage_root.clone())
-    }
-
-    /// 核验正式路径上的对象是不是这次要发布的东西（薄委托，见 [`verify_object`]）。
-    async fn verify_published(
-        &self,
-        source_id: u32,
-        final_path: &str,
-        expect_size: u64,
-        expect_sha256: &str,
-    ) -> Result<bool> {
-        let op = self.operator_for_source(source_id).await?;
-        verify_object(&op, final_path, expect_size, expect_sha256)
-            .await
-            .map_err(Into::into)
     }
 
     /// 对象存储里的正式路径：`<类型>/<hash 前 2>/<hash 3-4>/<hash>.<ext>`。

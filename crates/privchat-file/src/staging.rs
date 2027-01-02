@@ -28,10 +28,9 @@ impl Staged {
         identity: &FrozenIdentity,
         key: &[u8],
     ) -> std::result::Result<String, VerifyError> {
-        let result = verify_staged_object(&self.op, &self.path, identity, key).await;
+        let result = verify_staged_object(&self.op, &self.path, identity, key, self.written, &self.sha256).await;
         let error = match result {
-            Ok(v) if v.sealed_sha256 == self.sha256 => return Ok(v.sealed_sha256),
-            Ok(_) => VerifyError::ServiceUnavailable("回读对象与上传内容不一致".into()),
+            Ok(v) => return Ok(v.sealed_sha256),
             Err(e) => e,
         };
         if let Err(e) = self.op.delete(&self.path).await {

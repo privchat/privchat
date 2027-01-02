@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use privchat_file::{
     attachment_verify::{verify_staged_object, FrozenIdentity, VerifyError},
     chunked_upload::{AssembleError, NewSession, TRANSPORT_PROXY_OFFSET_V1},
-    publication::{publish_object, verify_object, PublishOutcome},
+    publication::publish_verified,
 };
 use privchat_internal::directory_link::publish::{Commit, Reservation};
 use std::collections::HashMap;
@@ -228,7 +228,7 @@ async fn run(
                 encryption_key_id: m.encryption_key_id,
                 chunk_plain_size: m.chunk_plain_size,
             };
-            let verified = verify_staged_object(&worker.op, &staging, &frozen, key)
+            let verified = verify_staged_object(&worker.op, &staging, &frozen, key, size, &assembled)
                 .await
                 .map_err(|e| match e {
                     VerifyError::Validation(_) => {
@@ -236,10 +236,7 @@ async fn run(
                     }
                     VerifyError::ServiceUnavailable(_) => Error::unavailable(),
                 })?;
-            if size != m.total_size
-                || verified.sealed_sha256 != assembled
-                || !s.lease.locally_ready()
-            {
+            if !s.lease.locally_ready() {
                 return Err(Error::unavailable());
             }
             let mut sealed = [0; 32];
@@ -250,16 +247,11 @@ async fn run(
                 .begin_publication()
                 .await
                 .map_err(|_| Error::storage())?;
-            let result = publish_object(&worker.op, Some(&worker.root), &staging, &path)
-                .await
-                .map_err(|_| Error::storage())?;
-            if result == PublishOutcome::AlreadyPresent
-                && !verify_object(&worker.op, &path, size, &verified.sealed_sha256)
-                    .await
-                    .map_err(|_| Error::storage())?
-            {
-                return Err(Error::storage());
-            }
+            publish_verified(
+                &worker.op, Some(&worker.root), &staging, &path, size, &verified.sealed_sha256,
+            )
+            .await
+            .map_err(|_| Error::storage())?;
             let commit = Commit {
                 sealed,
                 business_id,
