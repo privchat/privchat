@@ -8,6 +8,14 @@ for package in privchat privchat-gate privchat-msg privchat-core privchat-intern
     # Inspect the Msg-only protocol adapter too, even though Gate leaves it off.
     args=("${flags[@]}" -p "$package")
     if [[ "$package" == privchat-internal ]]; then args+=(--all-features); fi
+    if [[ "$package" != privchat-file ]]; then
+        direct=$(cargo "${args[@]}" --depth 1 --edges normal,build --prefix none --format '{p}')
+        printf '%s\n' "$direct" | awk -v package="$package" '
+            $1 == "opendal" {
+                print package ": OpenDAL clients belong in privchat-file" > "/dev/stderr"
+                exit 1
+            }'
+    fi
     tree=$(cargo "${args[@]}" --edges normal,build --prefix none --format '{p}')
     printf '%s\n' "$tree" | awk -v package="$package" '
         $1 == package { found = 1 }
@@ -75,7 +83,7 @@ fi
 # are owned by Logic even when embedded in the compatibility application.
 for rule in startup accounts file_backend; do
     case "$rule" in
-        file_backend) pattern='[.]delete[[:space:]]*[(]|publish_verified|fn generate_file_path|opendal::services::|Operator::new[[:space:]]*[(]|[.]lister_with[[:space:]]*[(]|fsync_dir[[:space:]]*[(]|create_dir_all_synced[[:space:]]*[(]'; files=(src/service/file_service.rs) ;;
+        file_backend) pattern='[.]delete[[:space:]]*[(]|publish_verified|fn generate_file_path|opendal::|Operator::new[[:space:]]*[(]|[.]lister_with[[:space:]]*[(]|fsync_dir[[:space:]]*[(]|create_dir_all_synced[[:space:]]*[(]'; files=(src/service/file_service.rs) ;;
         startup) pattern='sqlx::(query|raw_sql)'; files=(src/server.rs src/server/*.rs) ;;
         accounts) pattern='insert[[:space:]]+into[[:space:]]+(public\.)?privchat_users([[:space:](]|$)'; files=(src/repository/user_repo.rs) ;;
     esac

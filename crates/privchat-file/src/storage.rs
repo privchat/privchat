@@ -10,7 +10,7 @@ use tokio::sync::OnceCell;
 pub struct Storage(OnceCell<Clients>);
 
 struct Clients {
-    operators: HashMap<u32, Operator>,
+    operators: HashMap<u32, Source>,
     direct: Option<Arc<S3DirectUploadWiring>>,
     test_direct: std::sync::OnceLock<Arc<S3DirectUploadWiring>>,
 }
@@ -44,7 +44,13 @@ impl Storage {
                             )))
                         }
                     };
-                    operators.insert(id, op);
+                    operators.insert(
+                        id,
+                        Source {
+                            op,
+                            config: src.clone(),
+                        },
+                    );
                 }
                 let direct = sources
                     .get(&default_id)
@@ -62,8 +68,8 @@ impl Storage {
         Ok(())
     }
 
-    pub fn operator(&self, id: u32) -> Option<Operator> {
-        self.0.get()?.operators.get(&id).cloned()
+    pub fn source(&self, id: u32) -> Option<&Source> {
+        self.0.get()?.operators.get(&id)
     }
 
     pub fn direct(&self) -> Option<Arc<S3DirectUploadWiring>> {
@@ -89,6 +95,73 @@ impl Storage {
     }
 }
 
+use crate::{
+    chunked_upload::ChunkedSession,
+    embedded::{PrepareError, StagedObject, StreamingUpload},
+};
+use privchat_internal::file_upload::FileType;
+
+/// Bind each physical client to the exact source used to initialize it.
+pub struct Source {
+    op: Operator,
+    config: FileStorageSourceConfig,
+}
+
+impl Source {
+    pub async fn probe(&self) -> bool {
+        download::probe(&self.op).await
+    }
+
+    pub async fn read(&self, key: &str) -> Result<Vec<u8>> {
+        if self.config.storage_type != "s3" {
+            return download::read_object(&self.op, key).await;
+        }
+        let path = download::relative_path(self.config.path_prefix.as_deref(), key);
+        download::read_object(&self.op, &path).await
+    }
+
+    pub(crate) async fn sign(&self, key: &str) -> Result<(String, i64)> {
+        download::sign_read(&self.config, &self.op, key).await
+    }
+
+    pub async fn open(
+        &self,
+        file_id: u64,
+        uid: u64,
+        session: &str,
+        signed_type: Option<FileType>,
+        mime: &str,
+        token_limit: i64,
+    ) -> Result<StreamingUpload> {
+        StreamingUpload::open(
+            self.op.clone(),
+            self.config.id,
+            file_id,
+            uid,
+            session,
+            signed_type,
+            mime,
+            token_limit,
+        )
+        .await
+    }
+
+    pub async fn verify_chunked(
+        &self,
+        session: &ChunkedSession,
+        written: u64,
+        digest: &str,
+        site_key: &[u8],
+    ) -> std::result::Result<(StagedObject, [u8; 32]), PrepareError> {
+        StagedObject::verify_chunked(&self.op, self.config.id, session, written, digest, site_key)
+            .await
+    }
+
+    pub async fn publish(&self, staged: StagedObject, duplicate: bool) -> Result<()> {
+        staged.finish(&self.op, &self.config, duplicate).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,15 +184,15 @@ mod tests {
         ]);
         let storage = Storage::default();
         assert!(storage.initialize(&sources, 1, Some(3)).await.is_err());
-        assert!(storage.operator(1).is_none());
+        assert!(storage.source(1).is_none());
         sources.remove(&4);
         let init = || storage.initialize(&sources, 1, Some(3));
         let (a, b) = tokio::join!(init(), init());
         a.unwrap();
         b.unwrap();
         assert!(root.join("images").is_dir());
-        assert!(storage.operator(1).is_some());
-        assert!(storage.operator(2).is_none() && storage.operator(3).is_none());
+        assert!(storage.source(1).is_some());
+        assert!(storage.source(2).is_none() && storage.source(3).is_none());
         assert!(!dir.path().join("remote").exists());
         assert!(storage.direct().is_none());
         std::fs::remove_dir_all(&root).unwrap();

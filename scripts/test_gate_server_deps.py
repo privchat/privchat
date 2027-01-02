@@ -30,6 +30,13 @@ fi
                                   env=dict(os.environ, PATH=tmp+":"+os.environ["PATH"], DEP=dep, PACKAGE=package),
                                   text=True, capture_output=True)
 
+    def test_storage_client_is_file_only(self):
+        for package in ("privchat", "privchat-gate", "privchat-msg", "privchat-core",
+                        "privchat-internal", "privchat-logic"):
+            with self.subTest(package=package):
+                self.assertIn("OpenDAL clients belong", self.run_tree("opendal", package).stderr)
+        self.assertEqual(self.run_tree("opendal", "privchat-file").returncode, 0)
+
     def test_call_transaction_boundary(self):
         script = Path(__file__).with_name("check-server-deps.sh").read_text()
         rule = script.split("call_storage_pattern='", 1)[1].split("'", 1)[0]

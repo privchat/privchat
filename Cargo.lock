@@ -2532,7 +2532,6 @@ dependencies = [
  "msgtrans",
  "multer",
  "num-bigint",
- "opendal",
  "parking_lot 0.12.5",
  "percent-encoding",
  "privchat-file",

@@ -24,7 +24,7 @@ pub enum PrepareError {
 
 impl StreamingUpload {
     #[allow(clippy::too_many_arguments)]
-    pub async fn open(
+    pub(crate) async fn open(
         op: Operator,
         source_id: u32,
         file_id: u64,
@@ -78,7 +78,7 @@ impl StreamingUpload {
 
 impl StagedObject {
     // Failed chunk verification keeps the original session for retry or expiry.
-    pub async fn verify_chunked(
+    pub(crate) async fn verify_chunked(
         op: &Operator,
         source_id: u32,
         session: &ChunkedSession,

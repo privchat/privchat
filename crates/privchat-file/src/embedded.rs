@@ -23,7 +23,7 @@ pub struct StagedObject {
 
 impl StagedObject {
     /// Logic owns placement and commits only after this operation succeeds.
-    pub async fn finish(
+    pub(crate) async fn finish(
         self,
         op: &Operator,
         source: &FileStorageSourceConfig,

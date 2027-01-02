@@ -15,22 +15,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 文件服务 - 处理文件上传、存储和管理
-//!
-//! 基于 [OpenDAL](https://opendal.apache.org/) 统一对象存储抽象：本地 FS 与 S3/OSS/COS/MinIO/Garage 等
-//! 共用同一套 Operator API（write/read/delete），实现轻量、通用。
-//!
-//! 上传服务只负责存储，不做压缩/缩略图；类型、大小、业务等以请求上传 token 时的约定为准。
+//! 文件服务装配层。Logic 负责业务授权及元数据，File 负责存储、发布与签名。
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use privchat_file::storage::Storage;
 
-use opendal::Operator;
-
-use privchat_file::download::SIGNED_URL_TTL;
+use privchat_file::storage::Source;
 pub use privchat_file::embedded::StreamingUpload;
 use privchat_file::embedded::{PrepareError, StagedObject};
 
@@ -68,7 +60,7 @@ pub struct FileUrlResponse {
 
 pub use privchat_logic::file_access::{authorize_file_access, FileAccessFacts};
 
-/// 文件服务（多存储源，按 default_storage_source_id 选择；存储层统一用 OpenDAL Operator）
+/// 文件服务（多存储源，按 default_storage_source_id 选择）
 pub struct FileService {
     proxy_opener: std::sync::OnceLock<privchat_internal::file_open::Opener>,
     sources_by_id: HashMap<u32, FileStorageSourceConfig>,
@@ -390,7 +382,7 @@ impl FileService {
         self.sources_by_id.get(&id)
     }
 
-    /// 初始化：为每个存储源构建 OpenDAL Operator（Fs 或 S3），本地 FS 预创建子目录
+    /// 验证来源后由内嵌 File 初始化存储
     pub async fn init(&self) -> Result<()> {
         self.check_unique_sources()?;
         let Some(local) = &self.embedded else { return Ok(()); };
@@ -426,10 +418,10 @@ impl FileService {
     }
 
     pub(crate) async fn probe_default_object_store(&self) -> bool {
-        let Ok(operator) = self.operator_for_source(self.default_storage_source_id) else {
+        let Ok(source) = self.physical_source(self.default_storage_source_id) else {
             return false;
         };
-        privchat_file::download::probe(&operator).await
+        source.probe().await
     }
 
     /// 测试钩子：替换接线里的后端/探测为 fake（生产接线的构建逻辑仍走 `init`，
@@ -462,15 +454,15 @@ impl FileService {
     ) -> Result<StreamingUpload> {
         self.require_embedded_storage()?;
         let source_id = self.resolve_storage_source()?.id;
-        let op = self.operator_for_source(source_id)?;
+        let source = self.physical_source(source_id)?;
         // 🔴 崩溃重试要复用**同一个** file_id：会话把它记在 `state.json` 里，
         // 于是「上次其实已经落库了」在提交时表现为主键冲突而不是第二条记录。
         let file_id = match reserved_file_id {
             Some(id) => id,
             None => self.embedded_repository()?.next_file_id().await?,
         };
-        Ok(StreamingUpload::open(
-            op, source_id, file_id, session_uid, session_upload_id,
+        Ok(source.open(
+            file_id, session_uid, session_upload_id,
             token_file_type, mime_type, token_max_size,
         ).await?)
     }
@@ -541,9 +533,9 @@ impl FileService {
         site_key: &[u8],
     ) -> Result<FileMetadata> {
         let source_id = self.resolve_storage_source()?.id;
-        let op = self.operator_for_source(source_id)?;
-        let (staged, callback) = StagedObject::verify_chunked(
-            &op, source_id, session, written, &stored_sha256, site_key,
+        let source = self.physical_source(source_id)?;
+        let (staged, callback) = source.verify_chunked(
+            session, written, &stored_sha256, site_key,
         ).await?;
         self.publish_and_record(staged, fields, Some(callback)).await
     }
@@ -663,22 +655,20 @@ impl FileService {
                 encryption_key_id,
             },
         };
-        let op = self.operator_for_source(staged.source_id())?;
-        let source = self.source_by_id(staged.source_id())
-            .ok_or_else(|| ServerError::Internal("missing upload source".into()))?;
+        let source = self.physical_source(staged.source_id())?;
         self.embedded_repository()?.publish_with(upload, callback, |duplicate| async move {
-            staged.finish(&op, source, duplicate).await?;
+            source.publish(staged, duplicate).await?;
             // 窗口二：对象已经在正式路径上了，事务还没提交。
             crash_point("after_publish_before_commit");
             Ok(())
         }).await
     }
 
-    /// 按存储源取 Operator。
-    fn operator_for_source(&self, source_id: u32) -> Result<Operator> {
+    /// 独立部署禁止装配本地存储。
+    fn physical_source(&self, source_id: u32) -> Result<&Source> {
         self.require_embedded_storage()?;
-        self.embedded.as_ref().and_then(|local| local.storage.operator(source_id))
-            .ok_or_else(|| ServerError::Internal(format!("未找到存储源 id={source_id} 的 Operator")))
+        self.embedded.as_ref().and_then(|local| local.storage.source(source_id))
+            .ok_or_else(|| ServerError::Internal(format!("未初始化存储源 id={source_id}")))
     }
 
     fn authority(&self, trace: uuid::Uuid) -> Result<privchat_logic::file_upload::authority::Authority<'_>> {
@@ -815,26 +805,9 @@ impl FileService {
             .get_file_metadata(file_id)
             .await?
             .ok_or_else(|| ServerError::NotFound("文件不存在".to_string()))?;
-        let op = self.operator_for_source(metadata.storage_source_id())?;
-        Ok(privchat_file::download::read_object(&op, &metadata.file_path()).await?)
+        Ok(self.physical_source(metadata.storage_source_id())?.read(&metadata.file_path()).await?)
     }
 
-    /// 对象存储的短期签名读地址。
-    ///
-    /// 本地文件源没有签名概念（由我们自己的 HTTP 服务出，走同一套鉴权），
-    /// 保持原来的直链。S3/COS 源签一条短期 URL：过期后直链自然失效，
-    /// 顺序枚举也就拿不到东西。
-    ///
-    /// 🔴 **对象存储签名失败就报错，不回落到未签名直链。**
-    ///
-    /// 原来失败时会发一条未签名地址并打 warn。那在两种桶上都是错的：私有桶下它注定
-    /// 403——客户端拿到一个"成功"的响应，然后下载失败，故障点离成因很远（8-31 生产
-    /// 那次就是这个形态）；公共读桶下它绕开了访问限制，把本该短期有效的地址变成长期
-    /// 直链，可枚举窗口重新打开。
-    ///
-    /// 两种情况下"发一个用不了或不该发的地址"都比"明确失败"更糟：前者是静默的。
-    ///
-    /// 本地文件源没有签名概念（由我们自己的 HTTP 服务出，走同一套鉴权），保持直链。
     async fn presigned_read_url(
         &self,
         file_path: &str,
@@ -844,36 +817,11 @@ impl FileService {
             "暂时无法生成下载地址，请稍后重试".to_string(),
         );
         let source = self.sources_by_id.get(&storage_source_id).ok_or_else(unavailable)?;
-        if let Some(owner) = self.remote_file_issuer() {
-            if !owner.remote_read(storage_source_id) {
-                return Err(unavailable());
-            }
-        }
-        if source.storage_type == "file_node" {
-            if let Some(signer) = self.proxy_opener.get().filter(|o| o.remote_read(storage_source_id)) {
-                let base = source.base_url.as_deref().ok_or_else(unavailable)?;
-                let scope = privchat_file::download::node_scope(storage_source_id, base);
-                let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-                return signer.sign_read(storage_source_id, scope, file_path, trace, Some(base))
-                    .await.map_err(|_| unavailable());
-            }
-        }
-        if matches!(source.storage_type.as_str(), "local" | "file_node") {
-            return Ok((
-                self.build_access_url(file_path, storage_source_id),
-                Utc::now().timestamp() + SIGNED_URL_TTL.as_secs() as i64,
-            ));
-        }
-        if let Some(signer) = self.proxy_opener.get().filter(|o| o.remote_read(storage_source_id)) {
-            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-            return signer.sign_read(storage_source_id, privchat_file::download::scope(source), file_path, trace, None)
-                .await.map_err(|_| unavailable());
-        }
-        let op = self.operator_for_source(storage_source_id).map_err(|_| unavailable())?;
-        privchat_file::download::sign_read(source, &op, file_path).await.map_err(|_| {
-            tracing::error!("签名读地址失败 source_id={storage_source_id}");
-            unavailable()
-        })
+        privchat_file::download::authorized_url(
+            source, file_path, self.proxy_opener.get(),
+            self.embedded.as_ref().map(|local| &local.storage),
+            || crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        ).await.map_err(|_| unavailable())
     }
 
     fn path_prefix_of(&self, storage_source_id: u32) -> Option<&str> {
@@ -885,51 +833,11 @@ impl FileService {
             .filter(|p| !p.is_empty())
     }
 
-    /// 把库里存的 key 补成**桶内完整路径**（含 path_prefix）。
-    ///
-    /// 与 [`privchat_file::download::relative_path`] 互为反向：那个是给 operator 用的（root 已经
-    /// 是前缀，要去掉），这个是给拼绝对 URL 用的（base_url 指向桶根，要带上）。
-    ///
-    /// 两条上传路径存进库的形状不一致——S3 直传把前缀拼进了 key，代理路径没有——所以
-    /// 两边都得判一次。少了这一步，配上 path_prefix 之后老行拼出来的地址会指向搬走
-    /// 之前的位置：对象还在，地址却 404，而且上传、发送、入库全程不报错。
-    fn storage_absolute_path(&self, file_path: &str, storage_source_id: u32) -> String {
-        apply_storage_prefix(self.path_prefix_of(storage_source_id), file_path)
-    }
-
     pub fn build_access_url(&self, file_path: &str, storage_source_id: u32) -> String {
-        let file_path = &self.storage_absolute_path(file_path, storage_source_id);
-        if let Some(src) = self.sources_by_id.get(&storage_source_id) {
-            if let Some(base_url) = &src.base_url {
-                let base = base_url.trim_end_matches('/');
-                // base_url 已包含完整路径，直接拼接 file_path
-                return format!("{}/{}", base, file_path);
-            }
-            // 🔴 s3 源漏配 base_url 时按寻址方式推导，别回相对路径。
-            //
-            // 实测过一次：Weey 的 s3 源没配 base_url，这里回了 `/images/1.webp`，
-            // 客户端拿到这串**当然拉不动**——消息发得出去、桶里也有对象，收件人只看到
-            // 一个「[图片]」占位，而且链路上任何一处都没有报错。配置漏项不该表现成
-            // 一条静默坏掉的下载链路。
-            if src.storage_type == "s3" {
-                if let (Some(endpoint), Some(bucket)) = (&src.endpoint, &src.bucket) {
-                    let endpoint = endpoint.trim_end_matches('/');
-                    let (scheme, host) = match endpoint.split_once("://") {
-                        Some((s, h)) => (s, h),
-                        None => ("https", endpoint),
-                    };
-                    // 与上传侧同一套寻址口径（配置注释：virtual = 虚拟主机寻址，
-                    // 腾讯云 COS 禁 path-style）。
-                    return if src.addressing_style.as_deref() == Some("virtual") {
-                        format!("{scheme}://{bucket}.{host}/{file_path}")
-                    } else {
-                        format!("{scheme}://{host}/{bucket}/{file_path}")
-                    };
-                }
-            }
-            return format!("/{}", file_path);
+        match self.sources_by_id.get(&storage_source_id) {
+            Some(src) => privchat_file::download::access_url(src, file_path),
+            None => format!("{{unsupported:storage_source_id={storage_source_id}}}"),
         }
-        format!("{{unsupported:storage_source_id={}}}", storage_source_id)
     }
 }
 
@@ -1050,7 +958,7 @@ pub fn size_check_target(declared_digest: Option<&str>, declared_size: Option<i6
 
 #[cfg(test)]
 mod signed_url_tests {
-    use super::SIGNED_URL_TTL;
+    use privchat_file::download::SIGNED_URL_TTL;
 
     #[tokio::test]
     async fn duplicate_source_cannot_create_a_volume() {
@@ -1075,7 +983,7 @@ mod signed_url_tests {
         })).unwrap();
         let service = super::FileService::new(vec![source.clone()], 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone()));
         service.init().await.unwrap();
-        assert!(service.operator_for_source(17).is_err());
+        assert!(service.physical_source(17).is_err());
         let (url, _) = service.presigned_read_url("images/ab/cd/object.bin",17).await.unwrap();
         assert_eq!(url, "https://two.invalid/files/images/ab/cd/object.bin");
         assert!(service.presigned_read_url("images/ab/cd/object.bin",18).await.is_err());
@@ -1097,57 +1005,6 @@ mod signed_url_tests {
             SIGNED_URL_TTL >= std::time::Duration::from_secs(60),
             "太短会让大文件下到一半失效"
         );
-    }
-}
-
-/// 补上桶内前缀，得到**桶内完整路径**。用于拼绝对 URL（base_url 指向桶根）。
-pub(crate) fn apply_storage_prefix(prefix: Option<&str>, file_path: &str) -> String {
-    match prefix {
-        Some(p) if !file_path.starts_with(&format!("{p}/")) => {
-            format!("{p}/{}", file_path.trim_start_matches('/'))
-        }
-        _ => file_path.to_string(),
-    }
-}
-
-#[cfg(test)]
-mod storage_prefix_tests {
-    use super::apply_storage_prefix;
-    use privchat_file::download::relative_path as strip_storage_prefix;
-
-    /// 库里存着两种形状：S3 直传把前缀拼进了 key，代理上传没有。两条读路径都必须
-    /// 同时吃下这两种，否则总有一半对象取不到。
-    ///
-    /// 生产实测（2026-09-09）：给 server 配上 `path_prefix = "chat"` 并把对象搬进
-    /// `chat/` 之后，两种形状的行同时存在于同一张表里。
-    #[test]
-    fn both_stored_shapes_resolve_to_the_same_object() {
-        let prefix = Some("chat");
-        let bare = "images/95/a7/95a7.webp";
-        let prefixed = "chat/images/95/a7/95a7.webp";
-
-        // operator 侧：root 已是 chat，两者都要还原成相对路径
-        assert_eq!(strip_storage_prefix(prefix, bare), bare);
-        assert_eq!(strip_storage_prefix(prefix, prefixed), bare);
-
-        // URL 侧：base_url 指向桶根，两者都要补成完整路径
-        assert_eq!(apply_storage_prefix(prefix, bare), prefixed);
-        assert_eq!(apply_storage_prefix(prefix, prefixed), prefixed);
-    }
-
-    /// 没配前缀时两个函数都必须是恒等变换——否则未启用前缀的部署会被平白改坏。
-    #[test]
-    fn without_a_prefix_both_directions_are_identity() {
-        let p = "images/95/a7/95a7.webp";
-        assert_eq!(strip_storage_prefix(None, p), p);
-        assert_eq!(apply_storage_prefix(None, p), p);
-    }
-
-    /// 前缀是完整的一段，不能靠字符串前缀误伤同名开头的目录。
-    #[test]
-    fn a_prefix_matches_whole_segments_only() {
-        // `chatty/` 不是 `chat/` 下的东西,补前缀时必须当成没带前缀处理
-        assert_eq!(apply_storage_prefix(Some("chat"), "chatty/x.png"), "chat/chatty/x.png");
     }
 }
 
