@@ -5,23 +5,8 @@ use super::{
     credentials::{CredentialError, UploadIdentity, UploadTokenPurpose, UploadTokenService},
 };
 use crate::placement::PlacementError;
-use privchat_internal::file_upload::FileType;
+use privchat_internal::file_upload::{UploadAdmission, UploadMode, UploadReservation};
 use serde_json::{json, Value};
-
-pub enum Mode {
-    Whole,
-    Chunked { force_upload: bool },
-}
-
-pub struct Request {
-    pub user: u64,
-    pub kind: FileType,
-    pub max_size: i64,
-    pub business_type: String,
-    pub filename: Option<String>,
-    pub identity: UploadIdentity,
-    pub mode: Mode,
-}
 
 pub enum Prepared {
     Credential {
@@ -31,13 +16,8 @@ pub enum Prepared {
         upload_url: Option<String>,
     },
     Reservation {
-        file: u64,
-        sha256: String,
+        reservation: UploadReservation,
         upload_url: Option<String>,
-        kind: FileType,
-        filename: Option<String>,
-        mime_type: String,
-        business_type: String,
     },
 }
 
@@ -65,14 +45,15 @@ pub async fn prepare(
     tokens: &UploadTokenService,
     private: bool,
     base: Option<&str>,
-    request: Request,
+    user: u64,
+    request: UploadAdmission,
 ) -> Result<Prepared, Error> {
-    if request.user == 0 || request.user > i64::MAX as u64 {
+    if user == 0 || user > i64::MAX as u64 {
         return Err(Error::Invalid("无效的上传用户"));
     }
-    let whole = matches!(request.mode, Mode::Whole);
-    let force = matches!(request.mode, Mode::Chunked { force_upload: true });
-    let digest = request.identity.plaintext_sha256.as_deref();
+    let whole = matches!(request.mode, UploadMode::Whole);
+    let force = matches!(request.mode, UploadMode::Chunked { force_upload: true });
+    let digest = request.plaintext_sha256.as_deref();
     let already_exists = match digest {
         Some(raw) => {
             let mut bytes = [0; 32];
@@ -99,21 +80,21 @@ pub async fn prepare(
     };
     if reserve {
         let sha256 = request
-            .identity
             .plaintext_sha256
             .ok_or(Error::Invalid("缺少明文摘要"))?;
-        let mime_type = request
-            .identity
-            .mime_type
-            .ok_or(Error::Invalid("缺少文件类型"))?;
+        let mime_type = request.mime_type;
         return Ok(Prepared::Reservation {
-            file: authority.allocate().await?,
-            sha256,
             upload_url,
-            kind: request.kind,
-            filename: request.filename,
-            business_type: request.business_type,
-            mime_type,
+            reservation: UploadReservation {
+                user,
+                file: authority.allocate().await?,
+                sha256,
+                kind: request.kind,
+                filename: request.filename,
+                business_type: request.business_type,
+                mime_type,
+                transport: request.transport.into(),
+            },
         });
     }
     let purpose = if already_exists {
@@ -124,12 +105,20 @@ pub async fn prepare(
     let (token, _, expires_at) = tokens
         .issue(
             now()?,
-            request.user,
+            user,
             request.kind,
             request.max_size,
             request.business_type,
             request.filename,
-            request.identity,
+            UploadIdentity {
+                plaintext_sha256: request.plaintext_sha256,
+                plaintext_size: Some(request.plaintext_size),
+                declared_size: Some(request.sealed_size),
+                mime_type: Some(request.mime_type),
+                format_version: Some(request.format_version),
+                encryption_key_id: Some(request.encryption_key_id),
+                chunk_plain_size: Some(request.chunk_plain_size),
+            },
             purpose,
             None,
         )

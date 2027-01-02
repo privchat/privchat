@@ -210,3 +210,37 @@ pub fn parse_chunked_token(raw: &str) -> Option<(&str, &str)> {
 pub fn looks_like_chunked_token(raw: &str) -> bool {
     parse_chunked_token(raw).is_some()
 }
+
+/// In-process File → Logic handoff. No uploader, credentials or key material.
+pub struct UploadAdmission {
+    pub kind: FileType,
+    pub max_size: i64,
+    pub filename: Option<String>,
+    pub business_type: String,
+    pub mime_type: String,
+    pub plaintext_size: i64,
+    pub plaintext_sha256: Option<String>,
+    pub sealed_size: i64,
+    pub format_version: u8,
+    pub encryption_key_id: u8,
+    pub chunk_plain_size: u32,
+    pub mode: UploadMode,
+    pub transport: &'static str,
+}
+
+pub enum UploadMode {
+    Whole,
+    Chunked { force_upload: bool },
+}
+
+/// Logic binds the authenticated uploader before File opens a session.
+pub struct UploadReservation {
+    pub user: u64,
+    pub file: u64,
+    pub kind: FileType,
+    pub sha256: String,
+    pub business_type: String,
+    pub filename: Option<String>,
+    pub mime_type: String,
+    pub transport: String,
+}

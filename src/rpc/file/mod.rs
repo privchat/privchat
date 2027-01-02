@@ -213,31 +213,13 @@ mod attachment_key_tests {
     }
 }
 
-fn upload_identity(
-    frozen: &privchat_file::plan::FrozenCrypto,
-    size: i64,
-    digest: Option<String>,
-    mime_type: String,
-) -> privchat_logic::file_upload::credentials::UploadIdentity {
-    privchat_logic::file_upload::credentials::UploadIdentity {
-        plaintext_sha256: digest,
-        plaintext_size: Some(size),
-        declared_size: Some(frozen.sealed_size),
-        mime_type: Some(mime_type),
-        format_version: Some(frozen.format_version),
-        encryption_key_id: Some(frozen.encryption_key_id),
-        chunk_plain_size: Some(frozen.chunk_plain_size),
+fn preflight_error(error: privchat_file::preflight::Error) -> crate::rpc::RpcError {
+    use privchat_file::preflight::Error;
+    match error {
+        Error::Rejected(reason) => admission_error(reason),
+        Error::Crypto(message) => crate::rpc::RpcError::internal(message),
+        Error::InvalidType(_) => crate::rpc::RpcError::validation(error.to_string()),
     }
-}
-
-fn freeze_crypto(
-    config: &crate::config::ServerConfig,
-    plaintext_size: i64,
-) -> Result<privchat_file::plan::FrozenCrypto, String> {
-    privchat_file::plan::freeze_crypto(
-        config.attachment_keys.first().map(|(id, _)| *id),
-        plaintext_size,
-    )
 }
 
 fn admission_error(error: privchat_file::admission::Rejection) -> crate::rpc::RpcError {

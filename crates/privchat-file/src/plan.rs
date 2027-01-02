@@ -10,16 +10,7 @@ pub struct FrozenCrypto {
     pub sealed_size: i64,
 }
 
-pub struct Reservation {
-    pub user: u64,
-    pub file: u64,
-    pub kind: FileType,
-    pub sha256: String,
-    pub business_type: String,
-    pub filename: Option<String>,
-    pub mime_type: String,
-    pub transport: String,
-}
+pub use privchat_internal::file_upload::UploadReservation as Reservation;
 
 pub fn freeze_crypto(key: Option<u8>, size: i64) -> Result<FrozenCrypto, String> {
     let encryption_key_id = key.ok_or("服务端未配置附件加密密钥（[[attachment.keys]]）")?;

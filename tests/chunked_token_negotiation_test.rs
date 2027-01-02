@@ -383,3 +383,33 @@ async fn whole_upload_is_bound_to_session_and_validation_is_read_only() {
     assert!(issue_whole(&missing, UPLOADER, whole_request(None)).await.is_err());
     assert!(issue_whole(&svc, 0, whole_request(None)).await.is_err());
 }
+
+#[test]
+fn preflight_requires_server_key_and_respects_the_storage_mode() {
+    use privchat_file::{chunked_upload::S3DirectGate, preflight::{Error, Policy}};
+    let digest = fresh_hash("preflight");
+    let mut policy = Policy { s3: S3DirectGate { open: false }, key_id: None };
+    assert!(matches!(policy.whole(whole_request(None)), Err(Error::Crypto(_))));
+    assert!(matches!(policy.chunked(req(&digest, None)), Err(Error::Crypto(_))));
+    policy.s3.open = true;
+    assert!(matches!(policy.whole(whole_request(None)), Err(Error::Rejected(_))));
+    assert!(matches!(policy.chunked(req(&digest, None)), Err(Error::Rejected(_))));
+    policy.key_id = Some(5);
+    let s3 = policy.chunked(req(&digest, Some(vec!["s3_multipart_v1"]))).unwrap();
+    assert_eq!(s3.admission.transport, "s3_multipart_v1");
+    assert_eq!(s3.transport.selected, s3.admission.transport);
+    assert!(s3.transport.declared);
+    policy.s3.open = false;
+    let whole = policy.whole(whole_request(Some(digest.to_uppercase()))).unwrap();
+    let chunked = policy.chunked(req(&digest, None)).unwrap();
+    assert_eq!(whole.admission.transport, privchat_internal::file_open::WHOLE);
+    assert_eq!(chunked.admission.transport, "proxy_offset_v1");
+    assert!(!chunked.transport.declared);
+    for admission in [whole.admission, chunked.admission, s3.admission] {
+        assert_eq!(admission.plaintext_sha256.as_ref(), Some(&digest));
+        assert_eq!(admission.encryption_key_id, 5);
+        assert_eq!(admission.sealed_size, whole.frozen.sealed_size);
+        assert_eq!(admission.chunk_plain_size, whole.frozen.chunk_plain_size);
+        assert_eq!(admission.format_version, whole.frozen.format_version);
+    }
+}

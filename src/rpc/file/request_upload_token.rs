@@ -20,7 +20,6 @@
 use serde_json::Value;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
-use crate::service::FileType;
 use privchat_protocol::rpc::{FileRequestUploadTokenRequest, FileRequestUploadTokenResponse};
 
 /// 请求上传 token
@@ -52,83 +51,18 @@ pub async fn issue_whole(
     user_id: u64,
     request: FileRequestUploadTokenRequest,
 ) -> RpcResult<FileRequestUploadTokenResponse> {
-    let file_type_str = &request.file_type;
-    let file_size = request.plaintext_size;
-    let mime_type = request.mime_type;
-    let business_type = request.business_type;
-    let filename = request.filename;
-
-    let file_type = FileType::from_str(file_type_str)
-        .ok_or_else(|| RpcError::validation(format!("无效的文件类型: {}", file_type_str)))?;
-
-    tracing::debug!(
-        "📥 用户 {} 请求上传许可: 类型={}, 大小={} bytes, 业务={}",
-        user_id,
-        file_type_str,
-        file_size,
-        business_type
-    );
-
-    // ---- §8.2 单一数据面：整包端点属于内置面（第三十轮修订，判据 35）----
-    // 🔴 最先校验，与分片 token 同口径：S3 面下整包一律拒绝，不接收字节、不建会话。
-    // 判定复用 select_transport 的数据面判据（whole_file_allowed），不在这里另写一份。
-    crate::service::chunked_upload::whole_file_allowed(
-        &crate::service::chunked_upload::S3DirectGate {
-            open: services.file_service.s3_direct().is_some()
-                || services.file_service.independent_s3(),
-        },
-    )
-    .map_err(|_| {
-        RpcError::validation(
-            "不支持该上传模式：服务端已配置 S3 直传，客户端必须声明 s3_multipart_v1".to_string(),
-        )
-    })?;
-
-    let (max_size, digest) = privchat_file::admission::whole(
-        &file_type,
-        file_size,
-        filename.as_deref(),
-        request.plaintext_sha256.as_deref(),
-    )
-    .map_err(super::admission_error)?;
-
-    use privchat_logic::file_upload::prepare::{Mode, Prepared, Request};
-    let frozen = super::freeze_crypto(services.config, file_size).map_err(RpcError::internal)?;
+    use privchat_logic::file_upload::prepare::Prepared;
+    let plan = services
+        .policy()
+        .whole(request)
+        .map_err(super::preflight_error)?;
+    let frozen = plan.frozen;
+    let max_size = plan.admission.max_size;
     let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-    let prepared = services
-        .prepare(
-            trace,
-            Request {
-                user: user_id,
-                kind: file_type,
-                max_size,
-                filename,
-                business_type,
-                mode: Mode::Whole,
-                identity: super::upload_identity(&frozen, file_size, digest, mime_type),
-            },
-        )
-        .await?;
+    let prepared = services.prepare(trace, user_id, plan.admission).await?;
     match prepared {
-        Prepared::Reservation {
-            file,
-            sha256,
-            kind,
-            filename,
-            business_type,
-            mime_type,
-            ..
-        } => {
-            let input = frozen.reserve(privchat_file::plan::Reservation {
-                user: user_id,
-                file,
-                kind,
-                sha256,
-                business_type,
-                filename,
-                mime_type,
-                transport: privchat_internal::file_open::WHOLE.into(),
-            });
+        Prepared::Reservation { reservation, .. } => {
+            let input = frozen.reserve(reservation);
             let issued = services
                 .file_service
                 .create_upload_session(input, trace)

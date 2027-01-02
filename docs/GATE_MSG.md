@@ -219,6 +219,8 @@ msgtrans 请求，沿用 mTLS、Msg 实例租约、现有服务发现与 metadat
 整包和分片 RPC 在秒传查询之前调用 `privchat_file::admission`，检查明文大小、文件名（最多 255 字节）和摘要格式。超限返回 `FileTooLarge`。
 `privchat_file::plan` 在查重前根据当前密钥 ID 和明文长度确定附件格式、分块大小与密文总长度。新建整包私有会话和分片会话时，File 库用同一组参数生成会话与签发响应。独立 File 收到 Open 后，在占用上传 ID 或创建 S3 分片上传前，按协议重新计算密文长度，拒绝格式版本、分块大小或总长度不合法的请求。
 
+整包和分片申请共用 [File 准入契约](https://github.com/zoujiaqing/privchat-docs/blob/adb06b526193af80b0b3006078041e68b2a237af/spec/02-server/FILE_SERVER_SPEC.md)。`privchat_file::preflight` 在查重前校验请求与传输能力，冻结加密参数。`UploadAdmission` 不含用户和密钥材料。Logic 使用认证会话中的用户签发凭证或生成 `UploadReservation`，File 使用预留信息创建会话。两种结构只在进程内传递。拆分部署仍经 Msg 接收申请，独立 File 负责实际上传。
+
 上传凭证签发、校验和秒传认领规则归属 `privchat_logic::file_upload`。签名凭证只走签名校验，UUID 凭证通过宿主注入的共享存储读取。认领先按当前用户和凭证摘要查询已完成结果，未命中才校验新建权限、用途、用户和内容摘要。两步共用同一元数据服务和 traceId。查重、分配文件 ID 和认领记录由 Logic 的元数据接口处理。
 
 根包仍装配 RPC、密钥配置与 Redis 连接，并编排查重、文件 ID 申请和非私有整包签发。当前 RPC 入口在本进程调用 Logic 库，拆分模式的元数据操作经已有内部通道发给独立 Logic。Gate 路由没有变化。
