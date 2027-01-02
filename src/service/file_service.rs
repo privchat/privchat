@@ -553,33 +553,13 @@ impl FileService {
             Some(id) => id,
             None => self.file_upload_repo.next_file_id().await?,
         };
-        // 🔴 正式路径要等内容摘要算出来才能定（按内容寻址），而流式上传开始时
-        // 字节还没读完。这里先留空，`finish_streaming_upload` 拿到 stored_sha256
-        // 后再算——反正字节本来就先写会话临时对象、校验通过才发布。
-        let file_path = String::new();
-
-        // 🔴 **字节先写会话临时对象，校验通过后才发布到正式路径。**
-        //
-        // 早先直接对着正式路径开 writer：崩溃重试会覆盖一个可能已被提交记录引用的
-        // 对象，失败时 `abort()` 还会把它删掉。会话临时路径与正式对象在**同一个
-        // operator 根**下，所以发布是一次同盘 rename，不多一次拷贝。
-        let staging_path = Self::staging_path(session_uid, session_upload_id);
-        let writer = op
-            .writer(&staging_path)
-            .await
-            .map_err(|e| ServerError::Internal(format!("打开存储 writer 失败: {}", e)))?;
-
+        let stream =
+            privchat_file::staging::Stream::open(op, session_uid, session_upload_id, limit).await?;
         Ok(StreamingUpload {
             file_id,
-            file_path,
-            staging_path,
             source_id,
             file_type,
-            op,
-            writer: Some(writer),
-            hasher: <sha2::Sha256 as sha2::Digest>::new(),
-            written: 0,
-            limit,
+            stream,
         })
     }
 
@@ -587,7 +567,7 @@ impl FileService {
     #[allow(clippy::too_many_arguments)]
     pub async fn commit_streaming_upload(
         &self,
-        mut upload: StreamingUpload,
+        upload: StreamingUpload,
         filename: String,
         mime_type: String,
         uploader_id: u64,
@@ -608,42 +588,11 @@ impl FileService {
         // 🔴 校验要解密：没有密钥就证明不了身份，调用方必须 fail-closed 地取到它。
         site_key: &[u8],
     ) -> Result<FileMetadata> {
-        let mut writer = upload
-            .writer
-            .take()
-            .ok_or_else(|| ServerError::Internal("上传流已关闭".to_string()))?;
-        writer
-            .close()
-            .await
-            .map_err(|e| ServerError::Internal(format!("存储写入收尾失败: {}", e)))?;
-
-        // 落盘字节的 SHA-256，由**服务端**边写边算。
-        //
-        // 🔴 它是**存储事实**，不是身份：记在对象行上用来核对"桶里那串字节还是不是
-        // 当初发布的那串"。去重不看它——同一份明文每次封装都用新的随机 nonce，
-        // 密文摘要按定义无法跨用户命中，拿它当判重键等于秒传只对"自己重发自己"生效。
-        //
-        // 判重键是**明文**摘要，由下面的首传校验解密重算得到（`verify_staged_object`）。
-        // 客户端在 prepare 报的那个值只是预检：让调用方自己声明"我这份字节叫什么"，
-        // 等于允许他用别人的名字占位。
-        let stored_sha256 = hex::encode(sha2::Digest::finalize(upload.hasher));
-
-        if let Some(declared_size) = declared_size {
-            if declared_size != upload.written as i64 {
-                // 删的是**临时对象**：这一刻正式路径上什么都没有，字节还没发布。
-                if let Ok(op) = self.operator_for_source(upload.source_id).await {
-                    let _ = op.delete(&upload.staging_path).await;
-                }
-                return Err(ServerError::Validation(format!(
-                    "上传字节数与 prepare 阶段声明的不一致：声明 {declared_size}，实际 {}",
-                    upload.written
-                )));
-            }
-        }
+        let staged = upload.stream.finish(declared_size).await?;
 
         // 🔴 **首传校验：解开重算明文摘要。**
         //
-        // 密文摘要（上面那个 `stored_sha256`）只能证明字节没在传输中坏掉，证明不了
+        // 密文摘要只能证明字节没在传输中坏掉，证明不了
         // "这串字节就是你声明的那份内容"——客户端每次封装用新的随机 nonce，密文摘要
         // 不由内容唯一决定。不解密重算的话，任何登录用户都能用「文件 A 的摘要 +
         // 文件 B 的密文」污染秒传映射。见 ATTACHMENT_ENCRYPTION_SPEC §3 第 5 步。
@@ -676,27 +625,7 @@ impl FileService {
             },
         };
 
-        let verified = match verify_staged_object(
-            &upload.op,
-            &upload.staging_path,
-            &fields.frozen(),
-            site_key,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                // 删的是**临时对象**：正式路径从头到尾没被碰过。整包路径崩了客户端
-                // 本来就要重发整个 body，留着这份半成品没有意义。
-                if let Ok(op) = self.operator_for_source(upload.source_id).await {
-                    let _ = op.delete(&upload.staging_path).await;
-                }
-                return Err(e.into());
-            }
-        };
-        // 🔴 落库用**回读算出来的**密文摘要：它和真正会被发布的那串字节同源。
-        debug_assert_eq!(verified.sealed_sha256, stored_sha256);
-        let stored_sha256 = verified.sealed_sha256;
+        let stored_sha256 = staged.verify(&fields.frozen(), site_key).await?;
 
         // 正式路径按内容摘要算——开始上传时还不知道字节内容，只能等到这里。
         let final_path =
@@ -706,10 +635,10 @@ impl FileService {
             StagedObject {
                 file_id: upload.file_id,
                 file_path: final_path,
-                staging_path: upload.staging_path.clone(),
+                staging_path: staged.path,
                 source_id: upload.source_id,
                 file_type: upload.file_type.clone(),
-                written: upload.written,
+                written: staged.written,
                 stored_sha256,
             },
             fields,
@@ -1113,14 +1042,6 @@ impl FileService {
         file_type.max_size_bytes() as usize
     }
 
-    /// 会话临时对象在 operator 里的相对路径。
-    ///
-    /// 与 [`Self::upload_session_root`] 指的是同一个目录，只是这里用 operator 相对路径
-    /// 表达——发布因此是同一文件系统内的 rename，不需要复制。
-    fn staging_path(uid: u64, upload_id: &str) -> String {
-        format!("tmp/uploads/{uid}/{upload_id}/body.part")
-    }
-
     /// 把校验通过的临时对象发布到正式路径（薄委托，语义见 [`publish_object`]）。
     async fn publish_staged(
         &self,
@@ -1375,66 +1296,22 @@ impl FileService {
 /// 失败/校验不过必须调 `abort()` 清掉已写入的半文件。
 pub struct StreamingUpload {
     pub file_id: u64,
-    /// 校验通过后要发布到的**正式**路径（由 `file_id` 决定，重试恒定）。
-    pub file_path: String,
-    /// 字节先落在这里（会话临时对象）。与正式路径同一个 operator 根。
-    pub staging_path: String,
     pub source_id: u32,
     file_type: FileType,
-    op: Operator,
-    writer: Option<opendal::Writer>,
-    /// 🔴 内容摘要必须是 **SHA-256**，不能用 `DefaultHasher`。
-    ///
-    /// `DefaultHasher` 是 SipHash：标准库明确写着**不保证跨 Rust 版本稳定**，
-    /// 只有 64 位，也不是密码学摘要。拿它当文件内容标识，秒传会在某次工具链升级后
-    /// 集体失配（同一个文件算出不同值 → 全量重传），碰撞也不是理论问题。
-    hasher: sha2::Sha256,
-    written: u64,
-    limit: u64,
+    stream: privchat_file::staging::Stream,
 }
 
 impl StreamingUpload {
-    /// 已写入字节数（加密结构等收尾校验用）。
     pub fn written(&self) -> u64 {
-        self.written
+        self.stream.written()
     }
 
-    /// 写入一个 chunk：先做累计大小硬顶校验（超限即时失败，不再继续收 body），
-    /// 同步推进增量 hash。
     pub async fn write_chunk(&mut self, chunk: bytes::Bytes) -> Result<()> {
-        self.written = self.written.saturating_add(chunk.len() as u64);
-        if self.written > self.limit {
-            return Err(ServerError::Validation(format!(
-                "文件大小超过限制: {} > {} bytes",
-                self.written, self.limit
-            )));
-        }
-        sha2::Digest::update(&mut self.hasher, &chunk);
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| ServerError::Internal("上传流已关闭".to_string()))?;
-        writer
-            .write(chunk)
-            .await
-            .map_err(|e| ServerError::Internal(format!("存储写入失败: {}", e)))
+        Ok(self.stream.write_chunk(chunk).await?)
     }
 
-    /// 中止上传：尽力关闭 writer 并删除已写入的半文件（不落库）。
-    pub async fn abort(mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            let _ = writer.close().await;
-        }
-        // 🔴 删的是**临时对象**。中止时字节还没发布，正式路径上要么什么都没有、
-        // 要么是上一次成功发布的那份——后者绝不能碰。早先这里删 `file_path`，
-        // 于是一次失败的重试会把一个已被提交记录引用的对象删掉。
-        if let Err(e) = self.op.delete(&self.staging_path).await {
-            tracing::warn!(
-                "⚠️ 清理中止上传的临时对象失败 path={}: {}",
-                self.staging_path,
-                e
-            );
-        }
+    pub async fn abort(self) {
+        self.stream.abort().await;
     }
 }
 
