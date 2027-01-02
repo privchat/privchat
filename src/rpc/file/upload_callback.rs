@@ -76,7 +76,8 @@ impl CallbackError {
 ///
 /// 两条之后再叠一层 `matches_file`（属主/类型/摘要/大小）作纵深防御。
 async fn authorise_callback<F, Fut>(
-    session_root: &std::path::Path,
+    caller: u64,
+    session_root: Option<&std::path::Path>,
     token: &crate::service::upload_token_service::ValidatedUploadToken,
     raw_token: &str,
     reported: u64,
@@ -91,6 +92,9 @@ where
 {
     use crate::service::upload_token_service::UploadTokenPurpose;
 
+    if caller == 0 || caller != token.user_id {
+        return Err(CallbackError::Rejected("上传凭证与登录用户不符"));
+    }
     let expected = match token.purpose {
         UploadTokenPurpose::ClaimExisting => {
             // 这次 claim 的精确结果：幂等键由**收到的那份凭证**派生。
@@ -104,7 +108,7 @@ where
         UploadTokenPurpose::Upload => {
             // 🔴 `open_existing`：恢复类入口不得惰性建目录。
             let session = crate::service::upload_session::UploadSession::open_existing(
-                session_root,
+                session_root.ok_or(CallbackError::Rejected("上传凭证不适用于此服务"))?,
                 token.user_id,
                 &token.upload_id,
             )
@@ -219,7 +223,7 @@ pub async fn upload_callback(
     }
 
     verify_non_chunked_callback(
-        &services.file_service, &services.upload_token_service, upload_token, &file_id,
+        &services.file_service, &services.upload_token_service, crate::rpc::get_current_user_id(&ctx)?, upload_token, &file_id,
     ).await?;
 
     // TODO: 记录文件元数据到数据库
@@ -236,6 +240,7 @@ pub async fn upload_callback(
 pub async fn verify_non_chunked_callback(
     file_service: &crate::service::file_service::FileService,
     tokens: &crate::service::upload_token_service::UploadTokenService,
+    caller: u64,
     upload_token: &str,
     file_id: &str,
 ) -> RpcResult<()> {
@@ -275,16 +280,20 @@ pub async fn verify_non_chunked_callback(
     let file_id_num: u64 = file_id
         .parse()
         .map_err(|_| RpcError::validation("file_id 不是合法数字".to_string()))?;
-    let session_root = file_service
-        .upload_session_root()
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+    let session_root = if matches!(token_info.purpose, crate::service::upload_token_service::UploadTokenPurpose::ClaimExisting)
+        || file_service.private_completion() {
+        None
+    } else {
+        Some(file_service.upload_session_root().map_err(|e| RpcError::internal(e.to_string()))?)
+    };
     let lookup = RepoLookup {
         files: file_service,
         claimed: std::sync::OnceLock::new(),
     };
     let cached = &lookup.claimed;
     authorise_callback(
-        &session_root,
+        caller,
+        session_root.as_deref(),
         &token_info,
         upload_token,
         file_id_num,
@@ -368,12 +377,16 @@ async fn chunked_callback(
 ) -> RpcResult<Value> {
     use crate::service::chunked_upload::{ChunkedSession, OpenError};
 
+    let caller = crate::rpc::get_current_user_id(ctx)?;
+    let ok = json!({ "success": true, "message": "文件上传成功" });
+    if services.file_service.private_completion() {
+        verify_published_callback(&services.file_service, caller, raw_token, reported).await?;
+        return Ok(ok);
+    }
     let session_root = services
         .file_service
         .upload_session_root()
         .map_err(|e| RpcError::internal(e.to_string()))?;
-    let ok = json!({ "success": true, "message": "文件上传成功" });
-
     let session = match ChunkedSession::open(&session_root, raw_token) {
         Ok(s) => s,
         Err(OpenError::Malformed) => {
@@ -387,13 +400,15 @@ async fn chunked_callback(
         // Private owners keep the manifest on File. A missing local session
         // alone never proves publication.
         Err(OpenError::Gone) | Err(OpenError::Expired) => {
-            let caller = crate::rpc::get_current_user_id(ctx)?;
             verify_published_callback(&services.file_service, caller, raw_token, reported).await?;
             return Ok(ok);
         }
         Err(OpenError::Io(e)) => return Err(RpcError::internal(e.to_string())),
     };
 
+    if caller == 0 || session.manifest().uploader_id != caller {
+        return Err(RpcError::validation("上传会话与登录用户不符"));
+    }
     let expected = session
         .completed_file_id_async()
         .await
@@ -538,7 +553,8 @@ mod tests {
     ) -> Result<FileMetadata, super::CallbackError> {
         let lookup = Claims(None);
         authorise_callback(
-            root,
+            42,
+            Some(root),
             &token_with_purpose(UploadTokenPurpose::Upload),
             RAW_TOKEN,
             reported,
@@ -549,14 +565,15 @@ mod tests {
     }
 
     async fn run_claim(
-        root: &std::path::Path,
+        caller: u64,
         claimed: Option<u64>,
         reported: u64,
         found: Option<FileMetadata>,
     ) -> Result<FileMetadata, super::CallbackError> {
         let lookup = Claims(claimed);
         authorise_callback(
-            root,
+            caller,
+            None,
             &token_with_purpose(UploadTokenPurpose::ClaimExisting),
             RAW_TOKEN,
             reported,
@@ -613,20 +630,18 @@ mod tests {
     /// 而回调失败在 outbox 那边是终态。
     #[tokio::test]
     async fn a_claim_callback_needs_no_session() {
-        let r = tempfile::tempdir().expect("tmp");
-        assert!(run_claim(r.path(), Some(900), 900, Some(meta())).await.is_ok());
-        assert!(!r.path().join("42").join(UPLOAD_ID).exists());
+        assert!(run_claim(42, Some(900), 900, Some(meta())).await.is_ok());
+        assert!(run_claim(43, Some(900), 900, Some(meta())).await.unwrap_err().is_rejected());
     }
 
     /// 🔴 但**不能**退化成「内容相同就行」：同一份内容允许有多条独立记录，
     /// 判据必须是**这次 claim** 产生的那一条（`claim_key_hash` 唯一确定）。
     #[tokio::test]
     async fn a_claim_callback_must_name_the_row_this_claim_created() {
-        let r = tempfile::tempdir().expect("tmp");
         // 这次 claim 产生的是 900；调用方却报同用户、同内容的另一条 901。
         let mut same_content = meta();
         same_content.file_id = 901;
-        let err = run_claim(r.path(), Some(900), 901, Some(same_content))
+        let err = run_claim(42, Some(900), 901, Some(same_content))
             .await
             .expect_err("同内容的另一条记录必须被拒");
         assert!(err.is_rejected(), "实际: {err:?}");
@@ -634,8 +649,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_claim_callback_without_a_claim_record_is_refused() {
-        let r = tempfile::tempdir().expect("tmp");
-        let err = run_claim(r.path(), None, 900, Some(meta())).await.expect_err("必须失败");
+        let err = run_claim(42, None, 900, Some(meta())).await.expect_err("必须失败");
         assert!(err.is_rejected(), "实际: {err:?}");
     }
 
@@ -643,7 +657,8 @@ mod tests {
     async fn a_failing_claim_lookup_is_internal_not_a_rejection() {
         let r = tempfile::tempdir().expect("tmp");
         let err = authorise_callback(
-            r.path(),
+            42,
+            Some(r.path()),
             &token_with_purpose(UploadTokenPurpose::ClaimExisting),
             RAW_TOKEN,
             900,
@@ -694,7 +709,8 @@ mod tests {
         completed_session(r.path(), 900);
         let lookup = Claims(None);
         let err = authorise_callback(
-            r.path(),
+            42,
+            Some(r.path()),
             &token_with_purpose(UploadTokenPurpose::Upload),
             RAW_TOKEN,
             900,
@@ -715,7 +731,8 @@ mod tests {
 
         // 抖动 → 可重试
         let transient = authorise_callback(
-            r.path(),
+            42,
+            Some(r.path()),
             &token_with_purpose(UploadTokenPurpose::Upload),
             RAW_TOKEN,
             900,

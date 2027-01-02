@@ -1009,36 +1009,6 @@ impl FileService {
         Ok(self.file_upload_repo.get_by_file_id(file_id).await?)
     }
 
-    pub async fn update_business(
-        &self,
-        file_id: u64,
-        business_type: &str,
-        business_id: &str,
-    ) -> Result<bool> {
-        Ok(self.file_upload_repo
-            .update_business(file_id, business_type, business_id)
-            .await?)
-    }
-
-    pub async fn list_file_ids_by_business(
-        &self,
-        business_type: &str,
-        business_id: &str,
-    ) -> Result<Vec<u64>> {
-        Ok(self.file_upload_repo
-            .list_file_ids_by_business(business_type, business_id)
-            .await?)
-    }
-
-    pub async fn verify_file_ownership(&self, file_id: u64, user_id: u64) -> Result<bool> {
-        Ok(self
-            .file_upload_repo
-            .get_by_file_id(file_id)
-            .await?
-            .map(|m| m.uploader_id == user_id)
-            .unwrap_or(false))
-    }
-
     /// 直接物理删除文件——**已停用**（MEDIA_REFERENCE_AND_FORWARD_SPEC §8.2）。
     ///
     /// 共享引用模型下「我上传的文件我能删」不成立：一个文件可能同时被原消息和

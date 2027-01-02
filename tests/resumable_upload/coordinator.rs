@@ -381,6 +381,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 verify_non_chunked_callback(
                     service,
                     &rig.state.upload_token_service,
+                    claimant,
                     raw,
                     &claimed.file_id.to_string(),
                 )
@@ -389,11 +390,15 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                 ensure!(verify_non_chunked_callback(
                     service,
                     &rig.state.upload_token_service,
+                    claimant,
                     raw,
                     &id.to_string()
                 )
                 .await
                 .is_err());
+                ensure!(verify_non_chunked_callback(
+                    service, &rig.state.upload_token_service, *uid, raw, &claimed.file_id.to_string()
+                ).await.is_err());
                 // A lost response must still be recoverable with a fresh token store.
                 let empty = Arc::new(UploadTokenService::new());
                 let replay = claim_existing_file(service, &empty, claimant, raw, digest).await?;

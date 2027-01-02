@@ -80,29 +80,6 @@ impl FileUploadRepository {
         Ok(self.0.get_by_file_id(file_id).await?)
     }
 
-    pub async fn list_file_ids_by_business(
-        &self,
-        business_type: &str,
-        business_id: &str,
-    ) -> Result<Vec<u64>> {
-        Ok(self
-            .0
-            .list_file_ids_by_business(business_type, business_id)
-            .await?)
-    }
-
-    pub async fn update_business(
-        &self,
-        file_id: u64,
-        business_type: &str,
-        business_id: &str,
-    ) -> Result<bool> {
-        Ok(self
-            .0
-            .update_business(file_id, business_type, business_id)
-            .await?)
-    }
-
     pub async fn reference_count(&self, file_id: u64) -> Result<i64> {
         Ok(self.0.reference_count(file_id).await?)
     }
