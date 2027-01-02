@@ -777,6 +777,25 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             );
             assert!(matches!(remote.recover(8,vec![1,5]).await, Err(e) if e.is::<FenceLost>()));
             let alternate = Projector::new(lease.clone(), &settings("msg"), vec![closed, addr])?;
+            if admission_fixture(&pool).await? {
+                let before: Vec<(i16, i64)> = sqlx::query_as(
+                    "SELECT slot,recovered_term FROM privchat_raft_projector ORDER BY slot")
+                    .fetch_all(&pool).await?;
+                let refused = with_prepared(&pool, "pcadm1:", remote.recover(8, vec![1, 4])).await;
+                assert!(matches!(refused, Err(e) if e.is::<FenceLost>()));
+                let after: Vec<(i16, i64)> = sqlx::query_as(
+                    "SELECT slot,recovered_term FROM privchat_raft_projector ORDER BY slot")
+                    .fetch_all(&pool).await?;
+                assert_eq!(before.len(), 2);
+                assert_eq!(before, after);
+                let unchanged: i64 = sqlx::query_scalar(
+                    "SELECT last_value FROM privchat_user_devices_id_seq",
+                )
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(unchanged, high);
+                eprintln!("verified admission gate at two-group recovery");
+            }
             let routes = alternate.recover(8, vec![1, 4]).await?.directory().await?;
             assert_eq!(routes.len(), 4096);
             assert!(routes
@@ -2453,6 +2472,32 @@ async fn extended_membership(
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
+async fn with_prepared<T>(
+    pool: &PgPool,
+    prefix: &str,
+    run: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    assert!(matches!(prefix, "pcadm1:" | "other:"));
+    let gid = format!("{prefix}{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(&format!("BEGIN; SELECT 1; PREPARE TRANSACTION '{gid}'"))
+        .execute(pool).await?;
+    let result = run.await;
+    // ROLLBACK must still find our ticket. Bootstrap may never release it.
+    sqlx::raw_sql(&format!("ROLLBACK PREPARED '{gid}'")).execute(pool).await?;
+    result
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn admission_fixture(pool: &PgPool) -> Result<bool> {
+    let enabled: bool = sqlx::query_scalar("SELECT current_setting('max_prepared_transactions')::int > 0")
+        .fetch_one(pool).await?;
+    if !enabled {
+        eprintln!("SKIP admission bootstrap injection: max_prepared_transactions=0");
+    }
+    Ok(enabled)
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
 async fn check_remote_bootstrap(
     remote: &privchat_logic::remote_projection::Remote,
     db: &str,
@@ -2482,6 +2527,15 @@ async fn check_remote_bootstrap(
         let (start, _, _) = start.fence(1, "b".into(), 7, 0, empty).await?;
         Ok::<_, anyhow::Error>(start)
     };
+    if admission_fixture(pool).await? {
+        let refused = with_prepared(pool, "pcadm1:", Startup::open(&source, 2, async { Ok(()) })).await;
+        assert!(matches!(refused, Err(e) if e.is::<FenceLost>()));
+        let interrupted = build().await?;
+        let refused = with_prepared(pool, "pcadm1:", interrupted.finish()).await;
+        assert!(matches!(refused, Err(e) if e.is::<FenceLost>()));
+        with_prepared(pool, "other:", build()).await?;
+        eprintln!("verified admission gate at bootstrap probe and binding");
+    }
     let a = build().await?;
     let duplicate = build().await?;
     let absent: bool = sqlx::query_scalar("SELECT to_regclass('privchat_raft_cursor') IS NULL")

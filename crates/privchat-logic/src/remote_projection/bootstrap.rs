@@ -49,6 +49,25 @@ pub(crate) async fn check_writer(conn: &mut sqlx::PgConnection, key: i64) -> Res
     Ok(())
 }
 
+// An applied prefix cannot prove that an individual admission was resolved.
+// Consult the system catalog even when the application schema is brand new,
+// the admission role differs, or a control record has gone missing.
+pub(super) async fn require_settled(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<()> {
+    let drained: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(crate::single_instance_guard::WRITER_DRAIN)
+        .fetch_one(&mut **tx)
+        .await?;
+    ensure!(drained, FenceLost("admission drain incomplete"));
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM pg_catalog.pg_prepared_xacts
+          WHERE database=current_database() AND starts_with(gid,'pcadm1:'))",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    ensure!(!pending, FenceLost("unresolved regional admissions"));
+    Ok(())
+}
+
 impl Service {
     pub(crate) async fn bootstrap(
         &self,
@@ -67,6 +86,10 @@ impl Service {
                 .fetch_one(&mut *conn)
                 .await?;
         if q.proofs.is_empty() {
+            use sqlx::Acquire;
+            let mut probe = conn.begin().await?;
+            require_settled(&mut probe).await?;
+            probe.commit().await?;
             if !exists {
                 return q.receipt(true, &vec![(0, q.term); q.groups]);
             }
@@ -99,6 +122,7 @@ impl Service {
             Ok(())
         })
         .await?;
+        require_settled(&mut startup.tx).await?;
         let slots: Vec<_> = q
             .proofs
             .iter()

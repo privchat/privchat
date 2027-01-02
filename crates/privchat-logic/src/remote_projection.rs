@@ -125,6 +125,7 @@ impl Service {
         let (token, q) = Recovery::decode(data)?;
         d.require_projector(who, token).await?;
         let mut tx = self.0 .0.begin().await?;
+        bootstrap::require_settled(&mut tx).await?;
         // Lock in the same slot order as bootstrap, before touching bindings.
         let cursors: Vec<(i16, i64, i64)> = sqlx::query_as(
             "SELECT slot,term,persisted FROM public.privchat_raft_cursor ORDER BY slot FOR UPDATE",
