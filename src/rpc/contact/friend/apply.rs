@@ -29,14 +29,6 @@ pub async fn handle(
     services: RpcServiceContext,
     ctx: crate::rpc::RpcContext,
 ) -> RpcResult<Value> {
-    tracing::debug!("🔧 处理 好友申请 请求: {:?}", body);
-
-    // 在 body 被 move 之前提取额外的字段（用于兼容性）
-    let phone = body
-        .get("phone")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
     // ✨ 使用协议层类型自动反序列化
     let mut request: FriendApplyRequest = serde_json::from_value(body)
         .map_err(|e| RpcError::validation(format!("请求参数格式错误: {}", e)))?;
@@ -70,33 +62,23 @@ pub async fn handle(
                     "查看凭证已过期,请重新打开对方资料".to_string(),
                 )
             })?;
-        if grant.viewer_id != from_user_id || grant.target_id != target_user_id {
-            return Err(RpcError::forbidden(
-                "Profile view grant does not match this request".to_string(),
-            ));
-        }
-        if !grant.can_add_friend {
-            return Err(match grant.deny_reason.as_deref() {
-                Some("group_policy") => RpcError::from_code(
-                    privchat_protocol::ErrorCode::GroupAddFriendDisabled,
-                    "该群不允许成员互相添加好友".to_string(),
-                ),
-                Some("personal_privacy") => RpcError::from_code(
-                    privchat_protocol::ErrorCode::GroupAddFriendPersonalDisabled,
-                    "对方不允许通过此方式添加好友".to_string(),
-                ),
-                Some("already_friend") => RpcError::from_code(
-                    privchat_protocol::ErrorCode::AlreadyFriends,
-                    "你们已经是好友".to_string(),
-                ),
-                _ => RpcError::forbidden("Cannot add this user as friend".to_string()),
-            });
-        }
-        // 黑名单 apply 时刻重验(§2.5.1 定案的唯一非快照项)。
-        if access.blocked {
-            return Err(blocked_request());
-        }
-        let grant_source = build_request_source(&grant.source_type, &grant.source_id);
+        use privchat_logic::privacy::profile::Denial;
+        use privchat_protocol::ErrorCode;
+        grant.authorize(grant_id, from_user_id, target_user_id, access.blocked)
+            .map_err(|denial| match denial {
+                Denial::Expired => RpcError::from_code(ErrorCode::ProfileViewGrantExpired,
+                    "查看凭证已过期,请重新打开对方资料".into()),
+                Denial::Mismatch => RpcError::forbidden("Profile view grant does not match this request"),
+                Denial::Group => RpcError::from_code(ErrorCode::GroupAddFriendDisabled,
+                    "该群不允许成员互相添加好友".into()),
+                Denial::Personal => RpcError::from_code(ErrorCode::GroupAddFriendPersonalDisabled,
+                    "对方不允许通过此方式添加好友".into()),
+                Denial::AlreadyFriends => RpcError::from_code(ErrorCode::AlreadyFriends,
+                    "你们已经是好友".into()),
+                Denial::Forbidden => RpcError::forbidden("Cannot add this user as friend"),
+                Denial::Blocked => blocked_request(),
+            })?;
+        let grant_source = grant.request_source();
         return finish_apply(
             services,
             from_user_id,
@@ -107,204 +89,35 @@ pub async fn handle(
         .await;
     }
 
-    // 解析来源信息
-    let (source_str, source_id_str) = (request.source.as_deref(), request.source_id.as_deref());
-
-    tracing::debug!(
-        "🔍 [DEBUG] source_str={:?}, source_id_str={:?}",
-        source_str,
-        source_id_str
-    );
-
-    // 构建 UserDetailSource 用于验证（和 detail 接口使用相同的验证逻辑）
-    let detail_source = if let (Some(source_str), Some(source_id_str)) = (source_str, source_id_str)
-    {
-        tracing::debug!(
-            "✅ [DEBUG] 进入 if let 分支: source={}, source_id={}",
-            source_str,
-            source_id_str
-        );
-        Some(match source_str {
-            "search" => {
-                let search_session_id = source_id_str.parse::<u64>().map_err(|_| {
-                    RpcError::validation(format!("Invalid search_session_id: {}", source_id_str))
-                })?;
-                crate::model::privacy::UserDetailSource::Search { search_session_id }
-            }
-            "group" => {
-                let group_id = source_id_str.parse::<u64>().map_err(|_| {
-                    RpcError::validation(format!("Invalid group_id: {}", source_id_str))
-                })?;
-                crate::model::privacy::UserDetailSource::Group { group_id }
-            }
-            "card_share" => {
-                let share_id = source_id_str.parse::<u64>().map_err(|_| {
-                    RpcError::validation(format!("Invalid share_id: {}", source_id_str))
-                })?;
-                crate::model::privacy::UserDetailSource::CardShare { share_id }
-            }
-            "friend" => {
-                let friend_id = source_id_str.parse::<u64>().map_err(|_| {
-                    RpcError::validation(format!("Invalid friend_id: {}", source_id_str))
-                })?;
-                crate::model::privacy::UserDetailSource::Friend {
-                    friend_id: Some(friend_id),
-                }
-            }
-            "qrcode" => {
-                // source_id = qr_key。客户端扫码后打开资料页拿到的就是它
-                // （PrivChatNavGraph 的 `"qrcode" to qrKey`），而这里原本没有对应分支，
-                // 整条「扫码加好友」因此被白名单一律拒掉（生产日志里的 10100）。
-                crate::model::privacy::UserDetailSource::Qrcode {
-                    qr_key: source_id_str.to_string(),
-                }
-            }
-            "conversation" => {
-                // 在 1v1 / 群聊里点开对方资料 → 添加好友。
-                // source_id = 来源 channel_id（server 校验 from_user_id 与对方在该 channel 共存）。
-                let channel_id = source_id_str.parse::<u64>().map_err(|_| {
-                    RpcError::validation(format!("Invalid channel_id: {}", source_id_str))
-                })?;
-                crate::model::privacy::UserDetailSource::Conversation { channel_id }
-            }
-            _ => {
-                return Err(RpcError::validation(format!(
-                    "Invalid source type: {}. Must be one of: search, group, qrcode, card_share, friend, conversation",
-                    source_str
-                )));
-            }
-        })
-    } else {
-        // 🔴 这里曾有一条后门：body 顶层带个 `qrcode` 字段（任意字符串）就把
-        // detail_source 置成 None，从而**跳过全部来源校验**，注释写的是
-        // 「扫码来源不需要验证（扫码本身就是验证）」。
-        //
-        // 但扫码发生在客户端，服务端看见的只是一个字符串。而 FriendApplyRequest
-        // 的字段里根本没有 `qrcode`——任何正常客户端都发不出这个形状，能触发它的
-        // 只有手工构造的 JSON。于是它不是兼容性，是「报一个 qrcode 就能无视对方
-        // 隐私设置加任何人」。
-        //
-        // 扫码现在按正经来源走 `source=qrcode` + `source_id=qr_key`，由
-        // privacy_service 验 qr_key 的真伪与归属（与其它来源同一个判定点）。
-        return Err(RpcError::validation(
-            "source and source_id are required (same as detail interface)".to_string(),
-        ));
+    let (Some(kind), Some(id)) = (request.source.as_deref(), request.source_id.as_deref()) else {
+        return Err(RpcError::validation("source and source_id are required (same as detail interface)"));
     };
-
-    // 验证来源（和 detail 接口相同的裁决:真伪 Err;加好友权限按 verdict 映射
-    // 错误码——group_policy→20311 / personal_privacy→20312。老客户端(无
-    // grant_id)由此获得与凭证路径一致的判定,单一判定点在 privacy_service）。
-    if let Some(detail_source) = detail_source {
-        match services
-            .privacy_service
-            .detail_access_with_friendship(
-                from_user_id,
-                target_user_id,
-                detail_source.clone(),
-                access.friend,
-            )
-            .await
-        {
-            Ok(verdict) => {
-                if !verdict.can_add_friend && !verdict.is_friend {
-                    return Err(match verdict.deny_reason {
-                        Some("group_policy") => RpcError::from_code(
-                            privchat_protocol::ErrorCode::GroupAddFriendDisabled,
-                            "该群不允许成员互相添加好友".to_string(),
-                        ),
-                        Some("personal_privacy") => RpcError::from_code(
-                            privchat_protocol::ErrorCode::GroupAddFriendPersonalDisabled,
-                            "对方不允许通过此方式添加好友".to_string(),
-                        ),
-                        _ => RpcError::forbidden("Cannot add this user as friend".to_string()),
-                    });
-                }
-                tracing::debug!("✅ 来源验证通过: {} -> {}", from_user_id, target_user_id);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "❌ 来源验证失败: {} -> {}: {}",
-                    from_user_id,
-                    target_user_id,
-                    e
-                );
-                return Err(RpcError::forbidden(format!(
-                    "Source validation failed: {}",
-                    e
-                )));
-            }
-        }
+    let source = crate::model::privacy::UserDetailSource::for_application(kind, id)
+        .map_err(RpcError::validation)?;
+    let verdict = services.privacy_service
+        .detail_access_with_friendship(from_user_id, target_user_id, source.clone(), access.friend)
+        .await
+        .map_err(|e| RpcError::forbidden(format!("Source validation failed: {}", e)))?;
+    if !verdict.can_add_friend && !verdict.is_friend {
+        return Err(match verdict.deny_reason {
+            Some("group_policy") => RpcError::from_code(
+                privchat_protocol::ErrorCode::GroupAddFriendDisabled,
+                "该群不允许成员互相添加好友".into(),
+            ),
+            Some("personal_privacy") => RpcError::from_code(
+                privchat_protocol::ErrorCode::GroupAddFriendPersonalDisabled,
+                "对方不允许通过此方式添加好友".into(),
+            ),
+            _ => RpcError::forbidden("Cannot add this user as friend"),
+        });
     }
-
-    // 构建 FriendRequestSource（用于存储）
-    let source: Option<crate::model::privacy::FriendRequestSource> =
-        if let (Some(source_str), Some(source_id_str)) = (source_str, source_id_str) {
-            match source_str {
-                "search" => {
-                    let search_session_id = source_id_str.parse::<u64>().unwrap_or(0);
-                    Some(crate::model::privacy::FriendRequestSource::Search { search_session_id })
-                }
-                "group" => {
-                    let group_id = source_id_str.parse::<u64>().unwrap_or(0);
-                    Some(crate::model::privacy::FriendRequestSource::Group { group_id })
-                }
-                "card_share" => {
-                    let share_id = source_id_str.parse::<u64>().unwrap_or(0);
-                    Some(crate::model::privacy::FriendRequestSource::CardShare { share_id })
-                }
-                "friend" => {
-                    // friend 来源在 FriendRequestSource 中没有对应项，使用 search 作为占位
-                    let search_session_id = source_id_str.parse::<u64>().unwrap_or(0);
-                    Some(crate::model::privacy::FriendRequestSource::Search { search_session_id })
-                }
-                "qrcode" => Some(crate::model::privacy::FriendRequestSource::Qrcode {
-                    qrcode: source_id_str.to_string(),
-                }),
-                "conversation" => {
-                    let channel_id = source_id_str.parse::<u64>().unwrap_or(0);
-                    Some(crate::model::privacy::FriendRequestSource::Conversation { channel_id })
-                }
-                _ => {
-                    tracing::warn!("⚠️ 未知的来源类型: {}, 忽略来源信息", source_str);
-                    None
-                }
-            }
-        } else if let Some(phone_str) = phone {
-            Some(crate::model::privacy::FriendRequestSource::Phone { phone: phone_str })
-        } else {
-            None
-        };
-
+    let source = source.into_request_source();
     if access.blocked {
         return Err(blocked_request());
     }
     finish_apply(services, from_user_id, target_user_id, message, source).await
 }
 
-/// 由来源快照(grant.source_type/source_id 或 legacy source 参数)构建落库用
-/// FriendRequestSource。
-fn build_request_source(
-    source_type: &str,
-    source_id: &str,
-) -> Option<crate::model::privacy::FriendRequestSource> {
-    use crate::model::privacy::FriendRequestSource as S;
-    let id = source_id.parse::<u64>().unwrap_or(0);
-    match source_type {
-        "search" => Some(S::Search {
-            search_session_id: id,
-        }),
-        "group" => Some(S::Group { group_id: id }),
-        "card_share" => Some(S::CardShare { share_id: id }),
-        // friend 来源在 FriendRequestSource 中没有对应项，使用 search 作为占位
-        "friend" => Some(S::Search {
-            search_session_id: id,
-        }),
-        "conversation" => Some(S::Conversation { channel_id: id }),
-        _ => None,
-    }
-}
-
-/// 申请落库 + 双路 push + 实体失效(凭证路径与 legacy 路径共用尾段)。
 fn blocked_request() -> RpcError {
     RpcError::from_code(
         privchat_protocol::ErrorCode::UserInBlacklist,

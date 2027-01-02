@@ -530,6 +530,57 @@ mod tests {
             .bind(target as i64).execute(svc.channel_service.pool()).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn detail_projection_and_grant_share_the_authenticated_viewer_and_access_snapshot() {
+        use crate::model::privacy::SearchType;
+        use privchat_logic::privacy::profile::Failure;
+        use privchat_protocol::rpc::account::user::AccountUserDetailRequest;
+
+        let Some(svc) = open_service().await else { return };
+        let (viewer, target) = (940_671, 940_672);
+        ensure_user(&svc, viewer, "viewer_671").await;
+        ensure_user(&svc, target, "subject_672").await;
+        let pool = svc.channel_service.pool();
+        sqlx::query("UPDATE privchat_users SET phone='123456789',email='subject672@example.org' WHERE user_id=$1")
+            .bind(target as i64).execute(pool).await.unwrap();
+        let reads = svc.channel_service.entity_reads();
+        // Even a prefilled request cannot replace the authenticated viewer.
+        let request = |source: &str, source_id: String| AccountUserDetailRequest {
+            user_id: target, target_user_id: target, source: source.into(), source_id,
+        };
+        let (own, _) = reads.profile_detail(target, request("self", String::new()), &svc, || 1)
+            .await.unwrap();
+        assert_eq!(own["phone"], "123456789");
+        assert_eq!(own["email"], "subject672@example.org");
+        assert_eq!(own["username"], "subject_672");
+        let denied = reads.profile_detail(viewer, request("self", String::new()), &svc,
+            || panic!("issued grant for forged source")).await;
+        assert!(matches!(denied, Err(Failure::Access(ServerError::Forbidden(_)))));
+
+        let record = svc.cache_manager.create_search_record(viewer, target, Some(SearchType::Phone))
+            .await.unwrap();
+        let by_phone = || request("search", record.search_session_id.to_string());
+        let (peer, grant) = reads.profile_detail(viewer, by_phone(), &svc, || u64::MAX).await.unwrap();
+        assert_eq!(peer["username"], "");
+        assert!(peer["email"].is_null() && peer["phone"].is_null());
+        assert_eq!(peer["grant_id"], u64::MAX.to_string());
+        assert!(peer["can_add_friend"] == true && grant.can_add_friend);
+        assert_eq!((grant.viewer_id, grant.target_id), (viewer, target));
+
+        sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id) VALUES($1,$2)")
+            .bind(target as i64).bind(viewer as i64).execute(pool).await.unwrap();
+        let (blocked, grant) = reads.profile_detail(viewer, by_phone(), &svc, || 3).await.unwrap();
+        assert_eq!(blocked["deny_reason"], "blacklist");
+        assert_eq!(grant.deny_reason.as_deref(), Some("blacklist"));
+        assert_eq!(blocked["can_send_message"], false);
+        assert_eq!(blocked["can_add_friend"], false);
+        assert!(!grant.can_add_friend);
+        sqlx::query("DELETE FROM privchat_blacklist WHERE user_id=$1 AND blocked_user_id=$2")
+            .bind(target as i64).bind(viewer as i64).execute(pool).await.unwrap();
+        sqlx::query("DELETE FROM privchat_users WHERE user_id IN ($1,$2)")
+            .bind(target as i64).bind(viewer as i64).execute(pool).await.unwrap();
+    }
+
     async fn create_dm(svc: &PrivacyService, a: u64, b: u64) -> u64 {
         let resp = svc
             .channel_service

@@ -18,6 +18,7 @@
 #[cfg(feature = "directory-link")]
 mod access;
 pub mod detail;
+pub mod profile;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 

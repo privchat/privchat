@@ -3,6 +3,9 @@
 #[path = "directory/difference.rs"]
 mod difference;
 #[cfg(all(unix, feature = "directory-link"))]
+#[path = "directory/profile.rs"]
+mod profile;
+#[cfg(all(unix, feature = "directory-link"))]
 #[path = "directory/catalog.rs"]
 mod catalog;
 use anyhow::Result;
@@ -5083,6 +5086,7 @@ async fn check_account_reads(pool:&PgPool,reads:&privchat_logic::channel::entiti
     sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key,user_type,status,phone,email,created_at)
         SELECT $1::bigint+i,'paging_test_'||i,'paging_test_'||i,(i%2)::smallint,(i%3)::smallint,'800'||i,'paging'||i||'@test.invalid',1770000000000
         FROM generate_series(1,60) i").bind(start).execute(pool).await?;
+    Box::pin(profile::verify(pool, reads, (start+2) as u64, (start+4) as u64)).await?;
     let id=start+1;
     for q in [Id(id),Username("PAGING_TEST_1".into()),Email("PAGING1@test.invalid".into()),Phone("8001".into())] {
         let Answer::Rows(rows)=reads.accounts(q).await? else{panic!("missing row")};

@@ -15,11 +15,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::model::privacy::UserDetailSource;
 use crate::rpc::error::{RpcError, RpcResult};
-use crate::rpc::{helpers, RpcServiceContext};
-use privchat_protocol::rpc::account::user::{AccountUserDetailRequest, DetailSourceType};
-use serde_json::{json, Value};
+use crate::rpc::RpcServiceContext;
+use privchat_logic::privacy::profile::Failure;
+use privchat_protocol::rpc::account::user::AccountUserDetailRequest;
+use serde_json::Value;
 
 /// 处理 获取用户详情 请求
 ///
@@ -31,215 +31,37 @@ pub async fn handle(
     services: RpcServiceContext,
     ctx: crate::rpc::RpcContext,
 ) -> RpcResult<Value> {
-    tracing::debug!("🔧 处理获取用户详情请求: {:?}", body);
-
-    // ✨ 使用协议层类型自动反序列化
-    let mut request: AccountUserDetailRequest = serde_json::from_value(body)
+    let request: AccountUserDetailRequest = serde_json::from_value(body)
         .map_err(|e| RpcError::validation(format!("请求参数格式错误: {}", e)))?;
-
-    // 从 ctx 填充 user_id（搜索者）
-    request.user_id = crate::rpc::get_current_user_id(&ctx)?;
-
-    let searcher_id = request.user_id;
-    let user_id = request.target_user_id;
-    let missing = || RpcError::not_found(format!("User '{}' not found", user_id));
-    let origin = match (request.source.as_str(), request.source_id.parse::<u64>().ok()) {
-        ("conversation", Some(id)) => i64::try_from(id).unwrap_or(0),
-        ("friend", Some(id)) if id == user_id => -1,
-        _ => 0,
-    };
-    let query = privchat_internal::moderation::AccountDetailQuery {
-        viewer: i64::try_from(searcher_id).map_err(|_| missing())?,
-        target: i64::try_from(user_id).map_err(|_| missing())?,
-        origin,
-        mode: 0,
-    };
-    if user_id == 0 {
-        return Err(missing());
-    }
-    crate::regional::barrier().await.map_err(|e| RpcError::internal(e.to_string()))?;
+    let viewer = crate::rpc::get_current_user_id(&ctx)?;
+    let target = request.target_user_id;
+    crate::regional::barrier()
+        .await
+        .map_err(|e| RpcError::internal(e.to_string()))?;
     let reads = services.channel_service.entity_reads();
-    let access_snapshot = reads.detail_access(query).await
-        .map_err(|_| RpcError::internal("profile visibility unavailable".to_string()))?
-        .ok_or_else(missing)?;
-    let owner_assistant = access_snapshot.owner_assistant;
-    let source_str = &request.source;
-    let source_id = &request.source_id;
-
-    // 使用协议层枚举解析来源类型
-    let source_type = DetailSourceType::from_str(source_str).ok_or_else(|| {
-        RpcError::validation(format!(
-            "Invalid source type: {}. Must be one of: search, group, friend, card_share, qrcode, friend_pending, conversation, self",
-            source_str
-        ))
-    })?;
-
-    // 构建来源对象
-    let source = match source_type {
-        DetailSourceType::Search => {
-            let search_session_id = source_id.parse::<u64>().map_err(|_| {
-                RpcError::validation(format!("Invalid search_session_id: {}", source_id))
-            })?;
-            UserDetailSource::Search { search_session_id }
-        }
-        DetailSourceType::Group => {
-            let group_id = source_id
-                .parse::<u64>()
-                .map_err(|_| RpcError::validation(format!("Invalid group_id: {}", source_id)))?;
-            UserDetailSource::Group { group_id }
-        }
-        DetailSourceType::Friend => {
-            let friend_id = source_id
-                .parse::<u64>()
-                .map_err(|_| RpcError::validation(format!("Invalid friend_id: {}", source_id)))?;
-            UserDetailSource::Friend {
-                friend_id: Some(friend_id),
+    let (response, grant) = reads
+        .profile_detail(
+            viewer,
+            request,
+            services.privacy_service.as_ref(),
+            crate::infra::next_message_id,
+        )
+        .await
+        .map_err(|e| match e {
+            Failure::Missing => RpcError::not_found(format!("User '{}' not found", target)),
+            Failure::Invalid(message) => RpcError::validation(message),
+            Failure::Probe => RpcError::internal("profile visibility unavailable"),
+            Failure::Access(e @ crate::error::ServerError::ServiceUnavailable(_)) => {
+                RpcError::from(e)
             }
-        }
-        DetailSourceType::CardShare => {
-            let share_id = source_id
-                .parse::<u64>()
-                .map_err(|_| RpcError::validation(format!("Invalid share_id: {}", source_id)))?;
-            UserDetailSource::CardShare { share_id }
-        }
-        DetailSourceType::Qrcode => UserDetailSource::Qrcode {
-            qr_key: source_id.to_string(),
-        },
-        DetailSourceType::FriendPending => UserDetailSource::Friend { friend_id: None },
-        DetailSourceType::Conversation => {
-            let channel_id = source_id
-                .parse::<u64>()
-                .map_err(|_| RpcError::validation(format!("Invalid channel_id: {}", source_id)))?;
-            UserDetailSource::Conversation { channel_id }
-        }
-        // 本人查本人：source_id 不参与判定（真伪由 ctx 里的 searcher_id 与 target 相等决定，
-        // 客户端说了不算）。
-        DetailSourceType::SelfProfile => UserDetailSource::SelfProfile,
-    };
-
-    // 验证访问权限 + 取加好友判定(PROFILE_VISIBILITY §2.5:查看与添加分离)
-    let access = if owner_assistant {
-        Ok(crate::service::privacy_service::DetailAccessVerdict {
-            is_friend: access_snapshot.friend,
-            can_add_friend: false,
-            deny_reason: Some("personal_assistant"),
-            username_unlocked: false,
-        })
-    } else {
-        services
-            .privacy_service
-            .detail_access_with_friendship(searcher_id, user_id, source, access_snapshot.friend)
-            .await
-    };
-    match access {
-        Ok(verdict) => {
-            let reveal = searcher_id == user_id || verdict.is_friend || verdict.username_unlocked;
-            match reads.authorized_detail(query, access_snapshot, reveal).await {
-                Ok(Some(user_profile)) => {
-                    let profile_sync_version = user_profile.sync_version;
-                    let is_friend = access_snapshot.friend;
-                    let is_follow = user_profile.followed;
-                    let uid = user_id;
-                    let is_self = searcher_id == uid;
-
-                    // Logic rechecked both directions and privacy with this profile.
-                    let blocked = access_snapshot.blocked;
-                    let can_send_message = user_profile.can_send;
-                    let can_add_friend = !is_self && !blocked && verdict.can_add_friend;
-                    let deny_reason: Option<&str> = if is_self {
-                        None
-                    } else if blocked {
-                        Some("blacklist")
-                    } else {
-                        verdict.deny_reason
-                    };
-
-                    // 字段投影(D1/D2):username 仅 本人/好友/by_username 搜索来源;
-                    // 其余回空串(滚动兼容:老客户端解析不炸,且天然清洗本地旧缓存)。
-                    // phone/email 只有本人可见——此前对任意查看者裸奔,一并收口。
-                    let username_visible = username_visible(
-                        is_self,
-                        verdict.is_friend || verdict.username_unlocked,
-                        user_profile.user_type,
-                    );
-                    let projected_username = if username_visible {
-                        user_profile.username.clone()
-                    } else {
-                        String::new()
-                    };
-
-                    // 签发查看凭证(§2.5.1):friend/apply 凭 grant_id 放行。
-                    let grant = crate::model::privacy::ProfileViewGrant::new(
-                        searcher_id,
-                        uid,
-                        source_str.clone(),
-                        source_id.clone(),
-                        can_add_friend,
-                        deny_reason.map(|r| r.to_string()),
-                        verdict.username_unlocked,
-                    );
-                    if let Err(e) = services.cache_manager.save_profile_view_grant(&grant).await {
-                        // 凭证落库失败不阻断查看;客户端 apply 会走旧 source 路径。
-                        tracing::warn!("⚠️ 查看凭证保存失败(降级旧路径): {}", e);
-                    }
-
-                    Ok(json!({
-                        "user_id": uid,
-                        "username": projected_username, // 账号(按可见性投影)
-                        "nickname": user_profile.nickname, // 昵称
-                        "avatar_url": user_profile.avatar_url, // 头像
-                        "phone": if is_self { user_profile.phone.clone() } else { None }, // 仅本人
-                        "email": if is_self { user_profile.email.clone() } else { None }, // 仅本人
-                        "user_type": user_profile.user_type, // 用户类型（0 普通 1 系统 2 机器人）
-                        "is_friend": is_friend, // ✨ 是否好友
-                        "can_send_message": can_send_message, // ✨ 是否有权限发消息
-                        "can_add_friend": can_add_friend, // ✨ 服务端算好的能力位(§2.5)
-                        "deny_reason": deny_reason, // group_policy/personal_privacy/blacklist/already_friend
-                        "grant_id": grant.grant_id.to_string(), // 查看凭证(§2.5.1,u64 走字符串防 JS 精度)
-                        "is_follow": is_follow, // ✨ 是否已关注 Bot（仅 user_type=2 有意义）
-                        "source_type": source_str, // 本次查看的来源类型
-                        "source_id": source_id, // 本次查看的来源 ID
-                        // 这份资料在 user 实体序列里的位置,与上面字段同一次读取。
-                        // 客户端据此把详情放进和实体增量同一条版本轴比较。
-                        "sync_version": profile_sync_version,
-                    }))
-                }
-                Ok(None) => Err(RpcError::not_found(format!("User '{}' not found", user_id))),
-                Err(e) => {
-                    tracing::error!("Failed to get user profile: {}", e);
-                    Err(RpcError::internal("Database error".to_string()))
-                }
+            Failure::Access(e) => RpcError::forbidden(format!("Access denied: {}", e)),
+            Failure::Read(e) => {
+                tracing::error!("Failed to get user profile: {}", e);
+                RpcError::internal("Database error")
             }
-        }
-        Err(e @ crate::error::ServerError::ServiceUnavailable(_)) => Err(RpcError::from(e)),
-        Err(e) => {
-            tracing::warn!("❌ 权限验证失败: {} -> {}: {}", searcher_id, user_id, e);
-            Err(RpcError::forbidden(format!("Access denied: {}", e)))
-        }
+        })?;
+    if let Err(e) = services.cache_manager.save_profile_view_grant(&grant).await {
+        tracing::warn!("Failed to cache profile view grant: {}", e);
     }
-}
-
-/// Whether a profile detail shows the account (username): to the user themself, and to a friend or a
-/// viewer who found them by that username (PROFILE_VISIBILITY D1/D2). A personal assistant has no
-/// account to show (ACCOUNT_IDENTITY_SPEC 6.5): its username is a generated internal handle, so even
-/// its owner — who may read its detail and is its friend — gets an empty one.
-fn username_visible(is_self: bool, friend_or_unlocked: bool, user_type: i16) -> bool {
-    is_self || (friend_or_unlocked && user_type != helpers::USER_TYPE_PERSONAL_ASSISTANT)
-}
-
-#[cfg(test)]
-mod username_visibility_tests {
-    use super::*;
-
-    #[test]
-    fn a_personal_assistant_never_shows_its_internal_handle_to_its_owner() {
-        assert!(!username_visible(false, true, helpers::USER_TYPE_PERSONAL_ASSISTANT));
-    }
-
-    #[test]
-    fn friends_and_self_still_see_an_ordinary_username() {
-        assert!(username_visible(false, true, 0));
-        assert!(username_visible(true, false, 0));
-        assert!(!username_visible(false, false, 0));
-    }
+    Ok(response)
 }
