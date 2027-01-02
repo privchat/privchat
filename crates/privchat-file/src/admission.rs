@@ -1,7 +1,7 @@
 //! Preflight before deduplication, allocation or storage access.
 use privchat_internal::file_upload::FileType;
 
-pub const MAX_FILENAME_BYTES: usize = 255;
+pub use privchat_internal::file_upload::MAX_FILENAME_BYTES;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum Rejection {

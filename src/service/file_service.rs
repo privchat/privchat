@@ -537,7 +537,7 @@ impl FileService {
             .ok_or_else(|| ServerError::Internal(format!("未初始化存储源 id={source_id}")))
     }
 
-    fn authority(&self, trace: uuid::Uuid) -> Result<privchat_logic::file_upload::authority::Authority<'_>> {
+    pub(crate) fn authority(&self, trace: uuid::Uuid) -> Result<privchat_logic::file_upload::authority::Authority<'_>> {
         use privchat_logic::file_upload::authority::Authority;
         match self.remote_file_issuer() {
             Some(owner) => Ok(Authority::Linked(owner, trace)),

@@ -19,6 +19,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum UTF-8 byte length shared by upload credentials and File admission.
+pub const MAX_FILENAME_BYTES: usize = 255;
+
 /// 文件类型（存储层分类）
 ///
 /// 与消息类型分层：Image / Video / Voice 各自有独立的尺寸限制、存储目录、

@@ -1020,7 +1020,7 @@ impl ChatServer {
         // `[upload.token].issue_mode` 决定，缺省 `legacy_uuid` = 行为与今天一致。
         // 配置没有热更，所以回滚是「改配置 + 重启」（RESUMABLE_UPLOAD_SPEC §5.2.4）。
         let upload_token_service = Arc::new(
-            crate::service::UploadTokenService::new_with_redis(redis_client.clone())
+            crate::service::UploadTokenService::with_store(redis_client.clone())
                 .with_signing(config.upload_token.clone()),
         );
         info!(

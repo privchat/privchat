@@ -740,3 +740,7 @@ impl FileUploadRepository {
 
 #[cfg(feature = "directory-link")]
 pub mod authority;
+pub mod upload_token;
+pub mod credentials;
+#[cfg(feature = "directory-link")]
+pub mod claim;

@@ -31,7 +31,7 @@ use jsonwebtoken::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::service::upload_token_service::{UploadPlan, UploadTokenPurpose};
+use super::credentials::{UploadPlan, UploadTokenPurpose};
 
 /// JWT header `typ`。与登录 token 分家的第一道闸。
 pub const TOKEN_TYP: &str = "upload";
@@ -49,7 +49,7 @@ pub const MAX_TTL_SECS: u64 = 86_400;
 /// 而 `original_filename` 列是 `VARCHAR(512)`。真放 512 字节进去，单张 token 就会
 /// 突破 1KB 预算，弱网上每个 64KiB 请求都要多背这一份。255 是 POSIX `NAME_MAX`，
 /// 对展示名绰绰有余。
-pub use privchat_file::admission::MAX_FILENAME_BYTES;
+pub use privchat_internal::file_upload::MAX_FILENAME_BYTES;
 
 /// 典型 token 的体积预算（字节）。
 ///
@@ -235,7 +235,7 @@ impl UploadTokenClaims {
             encryption_key_id: None,
             sealed_blob_size: None,
             mime_type: None,
-                        node_id: None,
+            node_id: None,
             upload_base_url: None,
             plan: None,
             iat: 0,
@@ -379,7 +379,7 @@ pub fn validate_claims(claims: &UploadTokenClaims) -> Result<(), IssueError> {
     if claims.purpose().is_none() {
         return Err(IssueError::BadClaims);
     }
-    if crate::model::file_upload::FileType::from_str(&claims.ft).is_none() {
+    if privchat_internal::file_upload::FileType::from_str(&claims.ft).is_none() {
         return Err(IssueError::BadClaims);
     }
     if claims.mx <= 0 {
@@ -451,15 +451,21 @@ pub fn sign(
     validate_claims(&claims)?;
 
     let kid = cfg.default_kid.clone();
-    let secret = cfg.resolve_secret(Some(&kid)).ok_or(IssueError::UnknownKid)?;
+    let secret = cfg
+        .resolve_secret(Some(&kid))
+        .ok_or(IssueError::UnknownKid)?;
 
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some(kid);
     // 🔴 `typ` 走 header：不解析 claims 就能把登录 token 挡在门外。
     header.typ = Some(TOKEN_TYP.to_string());
 
-    encode(&header, &claims, &EncodingKey::from_secret(secret.as_bytes()))
-        .map_err(|_| IssueError::EncodeFailed)
+    encode(
+        &header,
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|_| IssueError::EncodeFailed)
 }
 
 /// 这串字符串**看起来**像不像一张 JWT。
@@ -636,7 +642,10 @@ mod tests {
         let token = sign(&c, now(), claims()).expect("sign");
         let mut stripped = cfg();
         stripped.keys.remove("upload-v1");
-        assert_eq!(verify(&stripped, now(), &token).unwrap_err(), UploadTokenError::UnknownKid);
+        assert_eq!(
+            verify(&stripped, now(), &token).unwrap_err(),
+            UploadTokenError::UnknownKid
+        );
     }
 
     #[test]
@@ -647,7 +656,10 @@ mod tests {
         forged
             .keys
             .insert("upload-v1".to_string(), "another-secret".to_string());
-        assert_eq!(verify(&forged, now(), &token).unwrap_err(), UploadTokenError::InvalidSignature);
+        assert_eq!(
+            verify(&forged, now(), &token).unwrap_err(),
+            UploadTokenError::InvalidSignature
+        );
     }
 
     /// `typ` 是与登录 token 分家的第一道闸：没有它，任何一张同密钥域的 JWT
@@ -663,7 +675,10 @@ mod tests {
         cl.iat = now();
         cl.exp = cl.iat + 600;
         let token = encode(&header, &cl, &EncodingKey::from_secret(secret.as_bytes())).unwrap();
-        assert_eq!(verify(&c, now(), &token).unwrap_err(), UploadTokenError::WrongTyp);
+        assert_eq!(
+            verify(&c, now(), &token).unwrap_err(),
+            UploadTokenError::WrongTyp
+        );
     }
 
     /// `aud` 是第二道闸。room_ticket 的 verifier 关掉了它——这条测试就是
@@ -680,7 +695,10 @@ mod tests {
         cl.iat = now();
         cl.exp = cl.iat + 600;
         let token = encode(&header, &cl, &EncodingKey::from_secret(secret.as_bytes())).unwrap();
-        assert_eq!(verify(&c, now(), &token).unwrap_err(), UploadTokenError::WrongAudience);
+        assert_eq!(
+            verify(&c, now(), &token).unwrap_err(),
+            UploadTokenError::WrongAudience
+        );
     }
 
     /// 签名对不代表有效期合理：签发侧配错就可能签出超长期 token，
@@ -696,14 +714,20 @@ mod tests {
         cl.iat = now();
         cl.exp = cl.iat + MAX_TTL_SECS * 365; // 一年
         let token = encode(&header, &cl, &EncodingKey::from_secret(secret.as_bytes())).unwrap();
-        assert_eq!(verify(&c, now(), &token).unwrap_err(), UploadTokenError::TtlTooLong);
+        assert_eq!(
+            verify(&c, now(), &token).unwrap_err(),
+            UploadTokenError::TtlTooLong
+        );
     }
 
     #[test]
     fn signing_refuses_a_ttl_above_the_hard_cap() {
         let mut c = cfg();
         c.ttl_secs = MAX_TTL_SECS + 1;
-        assert_eq!(sign(&c, now(), claims()).unwrap_err(), IssueError::TtlTooLong);
+        assert_eq!(
+            sign(&c, now(), claims()).unwrap_err(),
+            IssueError::TtlTooLong
+        );
     }
 
     /// 大小为 0 会让完成时的「声明 vs 实际」复核退化成和 0 比对。
