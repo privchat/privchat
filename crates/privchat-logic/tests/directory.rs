@@ -2511,7 +2511,10 @@ async fn check_remote_bootstrap(
     let source = (remote.clone(), 7);
     // Even an authenticated voter cannot install a new writer by registration alone.
     assert!(matches!(Startup::open(&source,2,async{Ok(())}).await,Err(e) if e.is::<FenceLost>()));
+    assert!(matches!(remote.admissions(7).await, Err(e) if e.is::<FenceLost>()));
     remote.mark_writer(&guard, 7).await?;
+    assert_eq!(remote.admissions(7).await?.count(), 0);
+    assert!(matches!(remote.admissions(8).await, Err(e) if e.is::<FenceLost>()));
     assert!(
         Startup::open(&source, 2, async { anyhow::bail!("missing WAL") })
             .await
@@ -2528,6 +2531,32 @@ async fn check_remote_bootstrap(
         Ok::<_, anyhow::Error>(start)
     };
     if admission_fixture(pool).await? {
+        let dbid: i64 = sqlx::query_scalar(
+            "SELECT oid::bigint FROM pg_database WHERE datname=current_database()",
+        ).fetch_one(pool).await?;
+        for term in [6, 7] {
+            let request = Uuid::new_v4();
+            let gid = format!("pcadm1:{dbid}:42:{}:{term}:{}", Uuid::new_v4().simple(), request.simple());
+            sqlx::query("INSERT INTO public.privchat_raft_admission_requests
+                (request_id,gid,fingerprint,channel_id,message_ids) VALUES ($1,$2,$3,77,ARRAY[11,12])")
+                .bind(request).bind(&gid).bind(vec![1u8; 32]).execute(pool).await?;
+            sqlx::query("INSERT INTO public.privchat_raft_admission_payloads VALUES ($1,$2)")
+                .bind(request).bind(vec![9u8; 64]).execute(pool).await?;
+            sqlx::raw_sql(&format!("BEGIN; SELECT 1; PREPARE TRANSACTION '{gid}'"))
+                .execute(pool).await?;
+            let receipt = remote.admissions(7).await;
+            sqlx::raw_sql(&format!("ROLLBACK PREPARED '{gid}'")).execute(pool).await?;
+            if term == 7 {
+                assert!(matches!(receipt, Err(e) if e.is::<FenceLost>()));
+            } else {
+                let receipt = receipt?;
+                assert_eq!(receipt.count(), 1);
+                assert_eq!(receipt.bound, vec![privchat_internal::admission_claim::Claim {
+                    request: *request.as_bytes(), writer_term: 6, channel: 77,
+                    messages: vec![(11, [9; 32]), (12, [9; 32])],
+                }]);
+            }
+        }
         let refused = with_prepared(pool, "pcadm1:", Startup::open(&source, 2, async { Ok(()) })).await;
         assert!(matches!(refused, Err(e) if e.is::<FenceLost>()));
         let interrupted = build().await?;

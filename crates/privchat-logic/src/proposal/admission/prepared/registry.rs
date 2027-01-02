@@ -159,7 +159,14 @@ impl Owner {
             .await?;
         ensure!(drained, "writer drain incomplete");
         let db = super::database(&mut tx).await?;
-        let pending = scan(&mut tx, db, None).await?;
+        // An empty installation need not have admission tables yet.
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_catalog.pg_prepared_xacts
+             WHERE database=current_database() AND starts_with(gid,'pcadm1:')",
+        ).fetch_one(&mut *tx).await?;
+        ensure!(count <= 4096, "oversize recovery inventory");
+        let pending = if count == 0 { Vec::new() } else { scan(&mut tx, db, None).await? };
+        ensure!(pending.len() == count as usize, "inventory changed during recovery");
         super::check_writer(&mut tx, self.marker).await?;
         tx.commit().await?;
         Ok(pending)

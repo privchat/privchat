@@ -712,6 +712,7 @@ fn publication_frame_has_no_optional_identity_fields() {
     q.file_id = u64::MAX;
     assert!(q.encode(token).is_err());
 }
+pub mod admissions;
 pub mod bootstrap;
 pub mod catalog;
 pub mod moderation;

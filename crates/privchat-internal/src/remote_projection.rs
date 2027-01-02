@@ -416,6 +416,19 @@ impl Remote {
         guard.mark_projection(self, term.try_into()?).await
     }
     async fn handshake(&self, q: &Request, trace: Uuid) -> Result<(bool, Vec<(i64, i64)>)> {
+        self.startup_call(|c, token| async move { c.bootstrap(q, token, trace).await }).await
+    }
+
+    pub async fn admissions(&self, term: u64) -> Result<crate::directory_link::admissions::Inventory> {
+        let trace = Uuid::new_v4();
+        let term = i64::try_from(term)?;
+        self.startup_call(|c, token| async move { c.admissions(term, token, trace).await }).await
+    }
+
+    async fn startup_call<T, F: Future<Output = Result<T>> + Send>(
+        &self,
+        call: impl Fn(Arc<Client>, crate::directory::Token) -> F + Send,
+    ) -> Result<T> {
         let run = async {
             let mut attempts = self.channel.seeds.len().max(2);
             loop {
@@ -428,7 +441,7 @@ impl Remote {
                 let result = match self.client(0).await {
                     Err(e) => Err(e),
                     Ok(c) => {
-                        let result = c.bootstrap(q, token, trace).await;
+                        let result = call(c.clone(), token).await;
                         if result.is_err() {
                             self.invalidate(0, &c).await;
                         }

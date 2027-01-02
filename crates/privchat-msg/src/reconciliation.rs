@@ -65,14 +65,17 @@ impl Leadership {
     /// Only available before bind consumes the elected leadership.
     pub async fn reconcile(&self, claims: Vec<Claim>) -> Result<Evidence> {
         bootstrap::validate_serving(&self.projects, self.term, &self.client.persisted)?;
-        let configs = self
-            .projects
-            .iter()
-            .map(|p| p.0.clone())
-            .collect::<Vec<_>>();
-        let term = self.term;
-        tokio::task::spawn_blocking(move || scan(&configs, term, &claims)).await?
+        reconcile(&self.projects, self.term, claims).await
     }
+}
+
+pub(crate) async fn reconcile(
+    projects: &[bootstrap::Projector],
+    term: u64,
+    claims: Vec<Claim>,
+) -> Result<Evidence> {
+    let configs = projects.iter().map(|p| p.0.clone()).collect::<Vec<_>>();
+    tokio::task::spawn_blocking(move || scan(&configs, term, &claims)).await?
 }
 
 fn boundary(reader: &Reader, c: &Config, term: u64) -> Result<Boundary> {

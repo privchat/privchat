@@ -69,6 +69,30 @@ pub(super) async fn require_settled(tx: &mut sqlx::Transaction<'_, sqlx::Postgre
 }
 
 impl Service {
+    pub(crate) async fn admissions(
+        &self,
+        d: &Directory,
+        who: &Principal,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        use crate::proposal::admission::prepared::{Owner, Payload};
+        use privchat_internal::directory_link::admissions;
+        let (token, term) = admissions::request(data)?;
+        d.require_projector(who, token).await?;
+        let owner = Owner::new(d.cluster(), &who.node, token.boot, term)?;
+        let mut result = admissions::Inventory::default();
+        for row in owner.recovery_inventory(&self.0 .0).await? {
+            ensure!(row.ticket.writer_term() < term, FenceLost("non-prior admission"));
+            match row.payload {
+                Payload::Bound(q) => result.bound.push(q),
+                Payload::Closed => result.closed += 1,
+                Payload::Unbound => result.unbound += 1,
+            }
+        }
+        d.require_projector(who, token).await?;
+        result.encode(term)
+    }
+
     pub(crate) async fn bootstrap(
         &self,
         d: &Directory,

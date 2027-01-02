@@ -193,6 +193,10 @@ impl Owner {
 }
 
 impl Ticket {
+    pub(crate) fn writer_term(self) -> i64 {
+        self.owner.term
+    }
+
     fn gid(self) -> String {
         format!(
             "{}{}",
