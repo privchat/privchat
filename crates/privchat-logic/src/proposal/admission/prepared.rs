@@ -1,0 +1,342 @@
+//! Durable row locks for device sends. No wire entry point until the
+//! coordinator can reconcile unsettled tickets against every Raft group.
+use super::{check_in, Decision, Send};
+use crate::remote_projection::bootstrap::{check_writer, marker};
+use anyhow::{ensure, Result};
+use sqlx::{pool::PoolConnection, PgConnection, PgPool, Postgres};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    marker: i64,
+    boot: Uuid,
+    term: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    owner: Owner,
+    database: i64,
+    nonce: Uuid,
+}
+
+pub enum Outcome {
+    Rejected(usize, Decision),
+    Prepared(Ticket, Vec<Decision>),
+}
+
+// SQLx transactions cannot be ended by PREPARE. Close any connection with
+// unknown protocol state on cancellation, rather than recycling an open BEGIN.
+struct Preparing(Option<PoolConnection<Postgres>>);
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.as_mut() {
+            conn.close_on_drop();
+        }
+    }
+}
+
+async fn database(conn: &mut PgConnection) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT oid::bigint FROM pg_catalog.pg_database WHERE datname=current_database()",
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+impl Owner {
+    pub fn new(cluster: &str, node: &str, boot: Uuid, term: i64) -> Result<Self> {
+        ensure!(
+            !cluster.is_empty() && !node.is_empty() && !boot.is_nil() && term > 0,
+            "invalid writer generation"
+        );
+        Ok(Self {
+            marker: marker(cluster, node, boot, term),
+            boot,
+            term,
+        })
+    }
+    fn prefix(self, db: i64) -> String {
+        format!(
+            "pcadm1:{db}:{}:{}:{}:",
+            self.marker,
+            self.boot.simple(),
+            self.term
+        )
+    }
+    pub async fn pending(self, pool: &PgPool) -> Result<Vec<Ticket>> {
+        let mut conn = pool.acquire().await?;
+        let db = database(&mut conn).await?;
+        let prefix = self.prefix(db);
+        let rows:Vec<String>=sqlx::query_scalar("SELECT gid FROM pg_catalog.pg_prepared_xacts WHERE database=current_database() AND owner=current_user AND starts_with(gid,$1)")
+            .bind(&prefix).fetch_all(&mut *conn).await?;
+        rows.into_iter()
+            .map(|gid| {
+                let nonce = Uuid::parse_str(
+                    gid.strip_prefix(&prefix)
+                        .ok_or_else(|| anyhow::anyhow!("invalid scope"))?,
+                )?;
+                let ticket = Ticket {
+                    owner: self,
+                    database: db,
+                    nonce,
+                };
+                ensure!(
+                    ticket.gid() == gid && !nonce.is_nil(),
+                    "noncanonical admission ticket"
+                );
+                Ok(ticket)
+            })
+            .collect()
+    }
+
+    async fn check_generation(self, conn: &mut PgConnection) -> Result<()> {
+        // Do not hold projector metadata locks across PREPARE. A successor
+        // needs these rows to fence the generation before recovering tickets.
+        let (cluster, node): (String, String) = sqlx::query_as(
+            "SELECT p.cluster,p.node FROM public.privchat_raft_projector p
+             JOIN public.privchat_raft_cursor c USING(slot,term)
+             WHERE p.slot=1 AND p.boot=$1 AND p.term=$2 AND p.recovered_term=p.term",
+        )
+        .bind(self.boot)
+        .bind(self.term)
+        .fetch_one(&mut *conn)
+        .await?;
+        ensure!(
+            self.marker == marker(&cluster, &node, self.boot, self.term),
+            "wrong projector"
+        );
+        check_writer(conn, self.marker).await
+    }
+
+    pub async fn prepare(self, pool: &PgPool, requests: Vec<Send<'_>>) -> Result<Outcome> {
+        ensure!((1..=2).contains(&requests.len()), "invalid admission batch");
+        let channel = requests[0].channel;
+        ensure!(
+            channel > 0
+                && requests.iter().all(|r| r.channel == channel
+                    && r.device.is_some_and(|(id, v)| !id.is_nil() && v > 0)
+                    && (1..=i64::MAX as u64).contains(&r.sender)
+                    && (1..=i64::MAX as u64).contains(&r.message)),
+            "invalid device admission"
+        );
+        let mut guard = Preparing(Some(pool.acquire().await?));
+        let conn = &mut **guard.0.as_mut().unwrap();
+        sqlx::raw_sql("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout='500ms'; SET LOCAL synchronous_commit=on; SET LOCAL search_path=pg_catalog,public,pg_temp").execute(&mut *conn).await?;
+        self.check_generation(conn).await?;
+        let mut accepted = Vec::with_capacity(requests.len());
+        for (i, request) in requests.into_iter().enumerate() {
+            let decision = check_in(conn, request, |_| false).await?;
+            if !matches!(&decision, Decision::Accepted { .. }) {
+                sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await?;
+                drop(guard.0.take());
+                return Ok(Outcome::Rejected(i, decision));
+            }
+            accepted.push(decision);
+        }
+        let ticket = Ticket {
+            owner: self,
+            database: database(conn).await?,
+            nonce: Uuid::new_v4(),
+        };
+        self.check_generation(conn).await?;
+        // Always render from typed fields. Never interpolate a catalog string.
+        sqlx::raw_sql(&format!("PREPARE TRANSACTION '{}'", ticket.gid()))
+            .execute(&mut *conn)
+            .await?;
+        drop(guard.0.take());
+        Ok(Outcome::Prepared(ticket, accepted))
+    }
+
+    /// Only after the caller has established the outcome or fenced the old
+    /// generation. Expiry and connection loss are never release proofs.
+    pub async fn release_resolved(self, pool: &PgPool, ticket: Ticket) -> Result<()> {
+        ensure!(self == ticket.owner, "wrong admission generation");
+        let mut conn = pool.acquire().await?;
+        ensure!(
+            ticket.database == database(&mut conn).await?,
+            "wrong admission database"
+        );
+        sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", ticket.gid()))
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+}
+
+impl Ticket {
+    fn gid(self) -> String {
+        format!(
+            "{}{}",
+            self.owner.prefix(self.database),
+            self.nonce.simple()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::single_instance_guard::SINGLE_INSTANCE_ADVISORY_LOCK_KEY;
+    use std::process::Command;
+
+    struct Cluster(tempfile::TempDir);
+    impl Cluster {
+        fn ctl(&self) -> Command {
+            let mut cmd = Command::new("pg_ctl");
+            cmd.arg("-D").arg(self.0.path().join("db")).arg("-w");
+            cmd
+        }
+        fn start(&self) -> Result<()> {
+            let root = self.0.path();
+            ensure!(
+                self.ctl()
+                    .arg("-l")
+                    .arg(root.join("log"))
+                    .arg("-o")
+                    .arg(format!(
+                        "-h '' -k {} -c max_prepared_transactions=1",
+                        root.display()
+                    ))
+                    .arg("start")
+                    .status()?
+                    .success(),
+                "start private cluster"
+            );
+            Ok(())
+        }
+    }
+    impl Drop for Cluster {
+        fn drop(&mut self) {
+            let _ = self.ctl().args(["-m", "fast", "stop"]).status();
+        }
+    }
+
+    async fn blocked(pool: &PgPool) -> Result<bool> {
+        match sqlx::query("SELECT 1 FROM privchat_channels FOR UPDATE NOWAIT")
+            .fetch_one(pool)
+            .await
+        {
+            Ok(_) => Ok(false),
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => Ok(true),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "creates an isolated PostgreSQL cluster with initdb and pg_ctl"]
+    async fn durable_admission_survives_crash() -> Result<()> {
+        let cluster = Cluster(
+            tempfile::Builder::new()
+                .prefix("pc-lock-")
+                .tempdir_in("/tmp")?,
+        );
+        ensure!(
+            Command::new("initdb")
+                .args(["-A", "trust", "-U", "fixture", "-D"])
+                .arg(cluster.0.path().join("db"))
+                .output()?
+                .status
+                .success(),
+            "initdb failed"
+        );
+        cluster.start()?;
+        let options = sqlx::postgres::PgConnectOptions::new()
+            .socket(cluster.0.path())
+            .username("fixture")
+            .database("postgres")
+            .port(5432);
+        let connect = || {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(3)
+                .connect_with(options.clone())
+        };
+        let pool = connect().await?;
+        sqlx::raw_sql("CREATE TABLE privchat_channels(channel_id bigint, channel_type smallint,membership_version bigint,direct_user1_id bigint,direct_user2_id bigint);
+            CREATE TABLE privchat_devices(user_id bigint,device_id uuid,session_state smallint,session_version bigint);
+            CREATE TABLE privchat_channel_participants(channel_id bigint,user_id bigint,left_at bigint);
+            CREATE TABLE privchat_users(user_id bigint,status int);
+            INSERT INTO privchat_users VALUES(41,0);
+            CREATE TABLE privchat_raft_projector(slot int,cluster text,node text,boot uuid,term bigint,recovered_term bigint);
+            CREATE TABLE privchat_raft_cursor(slot int,term bigint);
+            INSERT INTO privchat_raft_cursor VALUES(1,1);
+            INSERT INTO privchat_channels VALUES(7,2,1,NULL,NULL),(8,2,1,NULL,NULL);
+            INSERT INTO privchat_channel_participants VALUES(7,41,NULL),(8,41,NULL);").execute(&pool).await?;
+        let device = Uuid::new_v4();
+        sqlx::query("INSERT INTO privchat_devices VALUES(41,$1,0,2)")
+            .bind(device)
+            .execute(&pool)
+            .await?;
+        let boot = Uuid::new_v4();
+        sqlx::query("INSERT INTO privchat_raft_projector VALUES(1,'test','msg',$1,1,1)")
+            .bind(boot)
+            .execute(&pool)
+            .await?;
+        let owner = Owner::new("test", "msg", boot, 1)?;
+        let other = Owner::new("test", "msg", boot, 2)?;
+        let send = |message, version| Send {
+            channel: 7,
+            sender: 41,
+            message,
+            expected_type: Some(2),
+            pending_head: false,
+            device: Some((device, version)),
+            attachments: &[],
+        };
+        ensure!(owner.prepare(&pool, vec![send(1, 2)]).await.is_err());
+        let mut writer = pool.acquire().await?;
+        for key in [SINGLE_INSTANCE_ADVISORY_LOCK_KEY, owner.marker] {
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(key)
+                .execute(&mut *writer)
+                .await?;
+        }
+        ensure!(matches!(
+            owner.prepare(&pool, vec![send(1, 2), send(2, 1)]).await?,
+            Outcome::Rejected(1, Decision::StaleDevice)
+        ));
+        ensure!(!blocked(&pool).await? && owner.pending(&pool).await?.is_empty());
+        let Outcome::Prepared(ticket, rows) =
+            owner.prepare(&pool, vec![send(1, 2), send(2, 2)]).await?
+        else {
+            anyhow::bail!("expected prepared batch")
+        };
+        ensure!(rows.len() == 2 && blocked(&pool).await?);
+        // One durable slot is configured. A second, non-conflicting channel
+        // must fail at PREPARE and never strand its own row lock.
+        let second = Send {
+            channel: 8,
+            ..send(3, 2)
+        };
+        let Err(error) = owner.prepare(&pool, vec![second]).await else {
+            anyhow::bail!("capacity exceeded")
+        };
+        ensure!(
+            matches!(error.downcast_ref::<sqlx::Error>(),Some(sqlx::Error::Database(e)) if e.code().as_deref()==Some("53200"))
+        );
+        sqlx::query("SELECT 1 FROM privchat_channels WHERE channel_id=8 FOR UPDATE NOWAIT")
+            .fetch_one(&pool)
+            .await?;
+        sqlx::query("SELECT 1 FROM privchat_raft_projector FOR UPDATE NOWAIT")
+            .fetch_one(&pool)
+            .await?;
+        ensure!(owner.pending(&pool).await? == vec![ticket]);
+        drop(writer);
+        pool.close().await;
+        ensure!(cluster
+            .ctl()
+            .args(["-m", "immediate", "stop"])
+            .status()?
+            .success());
+        cluster.start()?;
+        let fresh = connect().await?;
+        ensure!(blocked(&fresh).await?);
+        ensure!(other.pending(&fresh).await?.is_empty());
+        ensure!(other.release_resolved(&fresh, ticket).await.is_err());
+        ensure!(owner.pending(&fresh).await? == vec![ticket]);
+        owner.release_resolved(&fresh, ticket).await?;
+        ensure!(!blocked(&fresh).await? && owner.pending(&fresh).await?.is_empty());
+        fresh.close().await;
+        Ok(())
+    }
+}

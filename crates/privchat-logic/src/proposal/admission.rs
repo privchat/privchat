@@ -1,6 +1,8 @@
 //! Shared admission under the caller's ORDER guard. Successful proposals
 //! retain all row locks through the apply receipt, including across a batch.
-use super::{lock_recipients, send_allowed, ProposalSession};
+#[cfg(feature = "directory-link")]
+pub mod prepared;
+use super::{lock_recipients_in, send_allowed_in, ProposalSession};
 use crate::{file_upload::lock_bindable, message_commit::unique_file_ids_of};
 use privchat_protocol::MediaRef;
 use sqlx::{Postgres, Transaction};
@@ -35,13 +37,21 @@ pub async fn check(
     request: Send<'_>,
     is_system_user: fn(u64) -> bool,
 ) -> anyhow::Result<Decision> {
+    check_in(tx, request, is_system_user).await
+}
+
+async fn check_in(
+    tx: &mut sqlx::PgConnection,
+    request: Send<'_>,
+    is_system_user: fn(u64) -> bool,
+) -> anyhow::Result<Decision> {
     let sender = request.sender as i64;
     let session = request.device.map(|(device, version)| ProposalSession {
         sender,
         device,
         version,
     });
-    let Some((channel_type, membership_version, recipients)) = lock_recipients(
+    let Some((channel_type, membership_version, recipients)) = lock_recipients_in(
         tx,
         request.channel,
         request.expected_type,
@@ -53,7 +63,7 @@ pub async fn check(
         return Ok(Decision::StaleDevice);
     };
     if !is_system_user(request.sender)
-        && !send_allowed(tx, request.channel, sender, channel_type, &recipients).await?
+        && !send_allowed_in(tx, request.channel, sender, channel_type, &recipients).await?
     {
         return Ok(Decision::Denied { membership_version });
     }

@@ -136,6 +136,16 @@ pub async fn lock_recipients(
     pending_head: bool,
     session: Option<ProposalSession>,
 ) -> Result<Option<(i16, i64, Vec<i64>)>> {
+    lock_recipients_in(tx, ch, expected_type, pending_head, session).await
+}
+
+async fn lock_recipients_in(
+    tx: &mut sqlx::PgConnection,
+    ch: i64,
+    expected_type: Option<i16>,
+    pending_head: bool,
+    session: Option<ProposalSession>,
+) -> Result<Option<(i16, i64, Vec<i64>)>> {
     // The projection may already be updating non-key channel head columns.
     // ORDER excludes policy changes and the channel guard serializes sends.
     let (ty, version, a, b): (i16, i64, Option<i64>, Option<i64>) = if let Some(session) = session {
@@ -149,7 +159,7 @@ pub async fn lock_recipients(
             .bind(session.sender)
             .bind(session.device)
             .bind(session.version)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await?;
         match row {
             None => return Ok(None),
@@ -162,7 +172,7 @@ pub async fn lock_recipients(
         } else {
             "SELECT channel_type,membership_version,direct_user1_id,direct_user2_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE"
         };
-        sqlx::query_as(sql).bind(ch).fetch_one(&mut **tx).await?
+        sqlx::query_as(sql).bind(ch).fetch_one(&mut *tx).await?
     };
     // Use a fresh statement snapshot after acquiring the channel lock.
     if expected_type != Some(ty) {
@@ -171,9 +181,9 @@ pub async fn lock_recipients(
     let mut recipients:Vec<i64>=match ty {
             0=>[a,b].into_iter().flatten().collect(),
             1=>sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
-                .bind(ch).fetch_all(&mut **tx).await?,
+                .bind(ch).fetch_all(&mut *tx).await?,
             _=>sqlx::query_scalar("SELECT user_id FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL ORDER BY user_id FOR SHARE")
-                .bind(ch).fetch_all(&mut **tx).await?,
+                .bind(ch).fetch_all(&mut *tx).await?,
         };
     recipients.dedup();
     Ok(Some((ty, version, recipients)))
@@ -211,6 +221,16 @@ pub async fn send_allowed(
     ty: i16,
     recipients: &[i64],
 ) -> Result<bool> {
+    send_allowed_in(tx, channel, sender, ty, recipients).await
+}
+
+async fn send_allowed_in(
+    tx: &mut sqlx::PgConnection,
+    channel: i64,
+    sender: i64,
+    ty: i16,
+    recipients: &[i64],
+) -> Result<bool> {
     if !recipients.contains(&sender) {
         return Ok(false);
     }
@@ -223,13 +243,13 @@ pub async fn send_allowed(
         return direct_allowed(tx, channel, sender, peer).await;
     }
     if ty != 1 {
-        return active_sender(tx, sender).await;
+        return active_sender_in(tx, sender).await;
     }
     let decision = sqlx::query_as::<_, (bool, Option<i32>)>(GROUP_SEND)
         .bind(channel)
         .bind(sender)
         .bind(chrono::Utc::now().timestamp_millis())
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?;
     // No membership row is a denial. A NULL policy on an existing row
     // is a data error and must never produce a replicated SendDenied.
@@ -241,7 +261,7 @@ pub async fn send_allowed(
 }
 
 async fn direct_allowed(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut sqlx::PgConnection,
     channel: i64,
     sender: i64,
     peer: i64,
@@ -263,7 +283,7 @@ async fn direct_allowed(
            AND (c.direct_user1_id,c.direct_user2_id) IN (($1,$2),($2,$1))
          FOR SHARE OF s,p")
         .bind(sender).bind(peer).bind(channel).bind(crate::relationship::SOURCE)
-        .fetch_optional(&mut **tx).await?.unwrap_or_default();
+        .fetch_optional(&mut *tx).await?.unwrap_or_default();
     if blocked || privacy.is_null() {
         return Ok(false);
     }
@@ -279,10 +299,14 @@ async fn direct_allowed(
 }
 
 pub async fn active_sender(tx: &mut Transaction<'_, Postgres>, sender: i64) -> Result<bool> {
+    active_sender_in(tx, sender).await
+}
+
+async fn active_sender_in(tx: &mut sqlx::PgConnection, sender: i64) -> Result<bool> {
     let active: Option<bool> =
         sqlx::query_scalar("SELECT status=0 FROM privchat_users WHERE user_id=$1 FOR SHARE")
             .bind(sender)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await?;
     Ok(active == Some(true))
 }
