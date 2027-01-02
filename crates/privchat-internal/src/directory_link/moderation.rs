@@ -53,6 +53,7 @@ pub enum Query<'a> {
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
+    Room(&'a [u8], u8),
     Pin(&'a [u8], bool),
     GroupProfile(&'a [u8], bool),
     UserQr(&'a [u8], bool),
@@ -389,6 +390,11 @@ impl<'a> Query<'a> {
                 b.put_i64(user);
                 b.put_i64(after);
             }
+            Self::Room(data, method) => {
+                ensure!((111..=114).contains(&method) && (1..=262144).contains(&data.len()), "invalid Room request");
+                b.put_u8(method);
+                b.put_slice(data);
+            }
             Self::Pin(data, regional) => {
                 ensure!(data.len() == 33, "invalid pin request");
                 b.put_u8(if regional { 110 } else { 109 });
@@ -683,6 +689,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 49 | 50) {
             ensure!((1..=4096).contains(&r.0.len()), "invalid call binding");
             return Ok((token, Self::CallBinding(r.0, kind == 49)));
+        }
+        if (111..=114).contains(&kind) {
+            ensure!((1..=262144).contains(&r.0.len()), "invalid Room request");
+            return Ok((token, Self::Room(r.0, kind)));
         }
         if matches!(kind, 109 | 110) {
             ensure!(r.0.len() == 33, "invalid pin request");
@@ -1436,6 +1446,11 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::ChannelIndex(user, after), self.trace)
             .await
+    }
+    pub async fn room(&self, data: &[u8], method: u8) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::Room(data, method), self.trace).await?;
+        ensure!((1..=4096).contains(&reply.len()), "invalid Room response");
+        Ok(reply)
     }
     pub async fn pin(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::Pin(data, regional), self.trace).await?;

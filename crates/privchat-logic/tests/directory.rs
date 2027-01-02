@@ -496,6 +496,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             pool: &pool,
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
+        assert!(inactive.register_room(123, true, 100, false).await.is_err());
         assert!(inactive.pin(privchat_logic::channel::pin::Request {
             actor: 1, group: 1, channel: 0, message: 0, action: 0,
         }, false).await.is_err());
@@ -781,6 +782,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             let pins = privchat_logic::channel::entities::Reads {
                 pool: &pool, remote: Some(Remote { view: &lease, trace: Uuid::new_v4() }),
             };
+            Box::pin(check_room_authority(&pins, g, true)).await?;
             use privchat_logic::channel::pin::{Request as Pin, Reply as PinReply};
             let message = g + 5_000_000_000_000;
             sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content) VALUES ($1,$2,$3,88111,1,'regional pin')")
@@ -792,6 +794,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             // The handoff changes the projector term and boot identity.
             assert!(push_link.writer_ready(true).await.is_err());
             assert!(pins.pin(pin, true).await.is_err());
+            assert!(pins.revoke_room(g, owner, "late", 3000, true).await.is_err());
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_group_pinned_messages WHERE group_id=$1 AND message_id=$2")
                 .bind(g).bind(message).fetch_one(&pool).await?;
             assert_eq!(count, 0);
@@ -3430,6 +3433,7 @@ async fn check_group_qr(
             .await?;
     }
     if remote.is_some() {
+        Box::pin(check_room_authority(&reads, group as i64, false)).await?;
         Box::pin(check_pins(pool, &reads, group as i64)).await?;
     }
     assert!(matches!(reads.group_qr(Q::Get(group, member)).await?, R::Key(k) if k==old));
@@ -3917,5 +3921,35 @@ async fn check_pins(pool: &PgPool, reads: &privchat_logic::channel::entities::Re
     sqlx::query("DELETE FROM privchat_group_members WHERE group_id=$1 AND user_id=$2")
         .bind(group).bind(admin).execute(pool).await?;
     sqlx::query("DELETE FROM privchat_messages WHERE message_id=$1").bind(group).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_room_authority(
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    channel: i64,
+    regional: bool,
+) -> Result<()> {
+    assert!(!reads.room_policy(channel, regional).await?);
+    reads.register_room(channel, true, 100, regional).await?;
+    reads.register_room(channel, false, 101, regional).await?;
+    assert!(reads.room_policy(channel, regional).await?);
+    assert_eq!(reads.revoke_room(channel, 7, "a", 2000, regional).await?, 2000);
+    assert_eq!(reads.revoke_room(channel, 7, "a", 1500, regional).await?, 2000);
+    let mut pairs = vec![(7, "b".to_string()); 257];
+    pairs[0] = (7, "a".into());
+    pairs[255] = (8, "a".into());
+    pairs[256] = (7, "a".into());
+    let times = reads.room_cutoffs(channel, &pairs, regional).await?;
+    assert_eq!(times[0], Some(2000));
+    assert!(times[1..256].iter().all(Option::is_none));
+    assert_eq!(times[256], Some(2000));
+    reads.revoke_room(channel, 7, "", 1800, regional).await?;
+    let times = reads.room_cutoffs(channel, &pairs, regional).await?;
+    assert_eq!(times[0], Some(2000));
+    assert!(times[1..255].iter().all(|t| *t == Some(1800)));
+    assert_eq!(times[255], None);
+    assert_eq!(times[256], Some(2000));
+    assert!(reads.revoke_room(channel, 7, "bad", -1, regional).await.is_err());
     Ok(())
 }

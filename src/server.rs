@@ -389,6 +389,8 @@ impl ChatServer {
             if let Some(repo) = &self.presence_state_store.db_repo {
                 repo.configure(view.clone(), false)?;
             }
+            anyhow::ensure!(self.room_access.authority.set((view.clone(), false)).is_ok(),
+                "duplicate Room authority");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -441,6 +443,7 @@ impl ChatServer {
             if let Some(repo) = &self.presence_state_store.db_repo {
                 repo.configure(view.clone(), true).expect("duplicate presence configuration");
             }
+            assert!(self.room_access.authority.set((view.clone(), true)).is_ok(), "duplicate Room authority");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
         self.msg_directory = directory;

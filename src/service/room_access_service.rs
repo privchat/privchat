@@ -47,6 +47,7 @@ pub struct RoomGrant {
 
 pub struct RoomAccessService {
     pool: Arc<PgPool>,
+    pub(crate) authority: std::sync::OnceLock<(privchat_internal::directory_agent::View, bool)>,
     subscribe_manager: Arc<SubscribeManager>,
     mutation: Mutex<()>,
     /// session → (channel → grant)。只记录经票据校验进入的订阅。
@@ -86,6 +87,7 @@ impl RoomAccessService {
     ) -> Self {
         Self {
             pool,
+            authority: Default::default(),
             subscribe_manager,
             mutation: Mutex::new(()),
             grants: DashMap::new(),
@@ -93,18 +95,21 @@ impl RoomAccessService {
         }
     }
 
+    fn store(&self) -> (privchat_logic::channel::entities::Reads<'_>, bool) {
+        let authority = self.authority.get();
+        let remote = authority.map(|(view, _)| privchat_internal::directory_link::moderation::Remote {
+            view,
+            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+        });
+        (privchat_logic::channel::entities::Reads { pool: &self.pool, remote },
+         authority.is_some_and(|(_, regional)| *regional))
+    }
+
     /// 创建 Room 时登记策略。
     pub async fn set_ticket_required(&self, channel_id: u64, required: bool) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO privchat_room_policies (channel_id, ticket_required, created_at) VALUES ($1, $2, $3)
-             ON CONFLICT (channel_id) DO NOTHING",
-        )
-        .bind(channel_id as i64)
-        .bind(required)
-        .bind(now_ms())
-        .execute(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("room policy insert: {e}")))?;
+        let (store, regional) = self.store();
+        store.register_room(channel_id as i64, required, now_ms(), regional).await
+            .map_err(|e| ServerError::Database(format!("room policy insert: {e}")))?;
         self.policies.remove(&channel_id);
         Ok(())
     }
@@ -114,15 +119,9 @@ impl RoomAccessService {
         if let Some(v) = self.policies.get(&channel_id) {
             return *v;
         }
-        let row: std::result::Result<Option<(bool,)>, _> = sqlx::query_as(
-            "SELECT ticket_required FROM privchat_room_policies WHERE channel_id = $1",
-        )
-        .bind(channel_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await;
-        match row {
-            Ok(v) => {
-                let required = v.map(|r| r.0).unwrap_or(false);
+        let (store, regional) = self.store();
+        match store.room_policy(channel_id as i64, regional).await {
+            Ok(required) => {
                 // An absent policy can be registered by another server later.
                 if required {
                     self.policies.insert(channel_id, true);
@@ -144,19 +143,10 @@ impl RoomAccessService {
         device_id: &str,
         ticket_iat_secs: u64,
     ) -> bool {
-        let rows: std::result::Result<Vec<(i64,)>, _> = sqlx::query_as(
-            "SELECT revoked_at FROM privchat_room_access_revocations
-              WHERE channel_id = $1 AND user_id = $2 AND device_id IN ($3, '')",
-        )
-        .bind(channel_id as i64)
-        .bind(user_id as i64)
-        .bind(device_id)
-        .fetch_all(self.pool.as_ref())
-        .await;
-        match rows {
-            Ok(rows) => rows
-                .iter()
-                .any(|(at,)| issued_before_revocation(ticket_iat_secs, *at)),
+        let (store, regional) = self.store();
+        let pair = [(user_id as i64, device_id.to_owned())];
+        match store.room_cutoffs(channel_id as i64, &pair, regional).await {
+            Ok(times) => times[0].is_some_and(|at| issued_before_revocation(ticket_iat_secs, at)),
             Err(e) => {
                 warn!(
                     "room revocation lookup failed channel={} user={}: {}",
@@ -243,40 +233,21 @@ impl RoomAccessService {
             return Vec::new();
         }
         let requires_grant = room_only || self.ticket_required(channel_id).await;
-        let users: Vec<i64> = candidates
-            .iter()
-            .filter_map(|(_, g)| g.as_ref())
-            .map(|g| g.user_id as i64)
-            .collect();
-        let revocations = if users.is_empty() {
-            Vec::new()
-        } else {
-            match sqlx::query_as::<_, (i64, String, i64)>(
-                "SELECT user_id, device_id, revoked_at FROM privchat_room_access_revocations
-                 WHERE channel_id=$1 AND user_id=ANY($2)",
-            )
-            .bind(channel_id as i64)
-            .bind(&users)
-            .fetch_all(self.pool.as_ref())
-            .await
-            {
-                Ok(rows) => rows,
-                Err(e) => {
-                    warn!(
-                        "room delivery authorization unavailable channel={}: {}",
-                        channel_id, e
-                    );
-                    return Vec::new();
-                }
+        let pairs: Vec<_> = candidates.iter().filter_map(|(_, g)| g.as_ref())
+            .map(|g| (g.user_id as i64, g.device_id.clone())).collect();
+        let (store, regional) = self.store();
+        let mut cutoffs = match store.room_cutoffs(channel_id as i64, &pairs, regional).await {
+            Ok(times) => times.into_iter(),
+            Err(e) => {
+                warn!("room delivery authorization unavailable channel={}: {}", channel_id, e);
+                return Vec::new();
             }
         };
-        let revoked: HashMap<(u64, String), i64> = revocations
-            .into_iter()
-            .map(|(u, d, at)| ((u as u64, d), at))
-            .collect();
         let _guard = self.mutation.lock().expect("room grant lock");
         let mut result = Vec::new();
         for (session, grant) in candidates {
+            // Consume before skipping stale subscriptions to preserve query order.
+            let cutoff = grant.as_ref().and_then(|_| cutoffs.next().expect("validated Room batch"));
             if !self
                 .subscribe_manager
                 .is_subscribed(&session, channel_id)
@@ -291,11 +262,7 @@ impl RoomAccessService {
             let valid = match grant {
                 Some(ref g) => {
                     g.expires_at > now_secs()
-                        && [&g.device_id, &String::new()].into_iter().all(|device| {
-                            revoked
-                                .get(&(g.user_id, device.clone()))
-                                .is_none_or(|at| !issued_before_revocation(g.issued_at, *at))
-                        })
+                        && cutoff.is_none_or(|at| !issued_before_revocation(g.issued_at, at))
                 }
                 None => !requires_grant,
             };
@@ -369,20 +336,9 @@ impl RoomAccessService {
             ));
         }
         let device = device_id.unwrap_or("");
-        let (cutoff,): (i64,) = sqlx::query_as(
-            "INSERT INTO privchat_room_access_revocations (channel_id, user_id, device_id, revoked_at)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (channel_id, user_id, device_id) DO UPDATE SET revoked_at =
-                 GREATEST(privchat_room_access_revocations.revoked_at, EXCLUDED.revoked_at)
-             RETURNING revoked_at",
-        )
-        .bind(channel_id as i64)
-        .bind(user_id as i64)
-        .bind(device)
-        .bind(revoked_before_ms)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| ServerError::Database(format!("room revocation insert: {e}")))?;
+        let (store, regional) = self.store();
+        let cutoff = store.revoke_room(channel_id as i64, user_id as i64, device, revoked_before_ms, regional)
+            .await.map_err(|e| ServerError::Database(format!("room revocation insert: {e}")))?;
 
         let _guard = self.mutation.lock().expect("room grant lock");
         let sessions: Vec<_> = self
