@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::{Uuid, Variant};
 
+/// Built-in sender of internal timeline notices, not an arbitrary system account.
+pub const SYSTEM_USER_ID: u64 = 1;
+
 /// Length of the canonical hyphenated form.
 const CANONICAL_LEN: usize = 36;
 

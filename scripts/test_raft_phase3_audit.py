@@ -66,6 +66,7 @@ class FileEvidence(unittest.TestCase):
             "PASS Gate catalog RTC public fields, reload, invalid config and mismatch gate-1",
             "PASS Gate catalog auth, list, detail, mismatch, disconnect and full offer fallback gate-1",
             "PASS standalone SDK history and PTS via Logic",
+            "PASS SDK mark-read and reconnect via Logic channel writer",
             "PASS standalone Msg issuer lease before test issuer startup",
             "PASS standalone Logic login writes with dedicated role",
             "PASS replacement Msg retried outstanding login notice",
@@ -88,6 +89,7 @@ class FileEvidence(unittest.TestCase):
             "PASS SDK chunked upload resume metadata and dedup through Msg",
             "PASS SDK upload excluded expired File owner and pair recovered",
             "PASS call summary retained ID and PTS across Msg restart",
+            "PASS standalone submit receipt lookup via Logic",
             "PASS independent Logic message writer enforced by PostgreSQL",
             "PASS standalone Logic call effect poll with dedicated role",
             "PASS standalone Logic call sweep with dedicated role",
@@ -99,7 +101,10 @@ class FileEvidence(unittest.TestCase):
             "PASS Logic retention after writer replacement preserves live and business keys",
             "PASS standalone committed heads and message counts 12",
             "PASS standalone discovery and two File publications",
-            "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed",
+            "PASS Msg retained one restricted writer session across File and Logic faults",
+            "PASS writer outage fails readiness only and recovers",
+            "PASS Msg rejected conflicting system account before Gate ingress",
+            "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14,phase33 passed",
         ]
         with self.assertRaises(ValueError):
             audit.verify_standalone(rows[:1] + ["PASS standalone Logic call effect poll with dedicated role"] + rows[1:], "phase3-123")

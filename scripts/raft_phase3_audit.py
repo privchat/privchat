@@ -161,6 +161,7 @@ def verify_standalone(lines, profile):
         raise ValueError("missing or premature login notice retry")
     rollback = "PASS Logic outbox failure rolled back message and PTS"
     sdk_history = "PASS standalone SDK history and PTS via Logic"
+    cursor = "PASS SDK mark-read and reconnect via Logic channel writer"
     catalog = [
         f"{check} gate-{node}"
         for node in (0, 1)
@@ -172,7 +173,7 @@ def verify_standalone(lines, profile):
         raise ValueError("missing or inconsistent Gate catalog evidence")
     if not lines.index(clock) < lines.index(catalog[0]) or not lines.index(catalog[-1]) < lines.index(sdk_history):
         raise ValueError("catalog checks outside standalone startup")
-    checkpoints = [clock, sdk_history, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels] + [
+    checkpoints = [clock, sdk_history, cursor, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels] + [
         f"remote File owners 2 bytes each {size} published {count} claimed {count}"
         for size, count in [(65536, 0), (131072, 1), (196608, 3)]
     ]
@@ -181,6 +182,7 @@ def verify_standalone(lines, profile):
               "PASS SDK chunked upload resume metadata and dedup through Msg",
               "PASS SDK upload excluded expired File owner and pair recovered",
               "PASS call summary retained ID and PTS across Msg restart",
+              "PASS standalone submit receipt lookup via Logic",
               "PASS independent Logic message writer enforced by PostgreSQL",
               "PASS standalone Logic call effect poll with dedicated role",
               "PASS standalone Logic call sweep with dedicated role",
@@ -192,7 +194,10 @@ def verify_standalone(lines, profile):
               "PASS Logic retention after writer replacement preserves live and business keys",
               heads[0],
               "PASS standalone discovery and two File publications",
-              "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14 passed"]
+              "PASS Msg retained one restricted writer session across File and Logic faults",
+              "PASS writer outage fails readiness only and recovers",
+              "PASS Msg rejected conflicting system account before Gate ingress",
+              "multi tcp None phase1,phase2,phase3,phase4,phase5,phase8,phase11,phase12,phase13,phase14,phase33 passed"]
     if (lines[:1] != [f"isolated {profile} release"]
             or lines.count("PASS File owner resumed original session after SIGKILL") != 1
             or lines.count("PASS SDK upload excluded expired File owner and pair recovered") != 1
@@ -200,11 +205,11 @@ def verify_standalone(lines, profile):
             or lines.count("PASS standalone Logic call effect poll with dedicated role") != 1
             or any(lines.count(marker) != 1 for marker in suffix)
             or lines.count("PASS standalone Logic call sweep with dedicated role") != 1
-            or [line for line in lines if line in (clock, sdk_history, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
+            or [line for line in lines if line in (clock, sdk_history, cursor, lease, writes, replacement, timing[0], retry, history, notice, demotion, rollback, assistant, admin, direct, channels) or line.startswith("remote File owners")] != checkpoints
             or lines.count("PASS signed HTTPS File downloads and byte ranges on three objects") != 1
             or lines[-len(suffix):] != suffix):
         raise ValueError("incomplete standalone discovery or publication evidence")
-    return dict(gates=2, msg=1, logic=1, files=2, catalog_gates=2, catalog_rtc_gates=2, catalog_full_offer_fallback=True, remote_direct=True, remote_channels=True, remote_history=True, sdk_phases=10, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
+    return dict(gates=2, msg=1, logic=1, files=2, catalog_gates=2, catalog_rtc_gates=2, catalog_full_offer_fallback=True, remote_direct=True, remote_channels=True, remote_history=True, sdk_phases=11, sdk_uploads=1, signed_downloads=3, published=4, claimed=3,
                 remote_call_sweep=True, delegated_assistant=True, checked_channels=int(heads[0].split()[-1]),
                 login_retry_ms=[int(match[1]), int(match[2])])
 
@@ -242,7 +247,8 @@ def check_preflight(root):
     }
     evidence["remote-pg"] = evidence["remote-projection"]
     evidence["remote-routed"] = evidence["remote-projection"] + [
-        "directory follower restored ", "directory replacement pools "]
+        "directory follower restored ", "directory replacement pools ",
+        "PASS restricted Msg writer moved with coordinator and promoted PG"]
     from phase3_file import verify as verify_file, verify_download, verify_directory
     timings = {"file_cases": verify_file((root/"file.log").read_text().splitlines(), root.name)}
     timings["standalone"] = verify_standalone((root/"standalone.log").read_text().splitlines(), root.name)

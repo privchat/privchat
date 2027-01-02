@@ -62,8 +62,9 @@ async fn check_in(
     else {
         return Ok(Decision::StaleDevice);
     };
-    if !is_system_user(request.sender)
-        && !send_allowed_in(tx, request.channel, sender, channel_type, &recipients).await?
+    if recipients.is_empty()
+        || (!is_system_user(request.sender)
+            && !send_allowed_in(tx, request.channel, sender, channel_type, &recipients).await?)
     {
         return Ok(Decision::Denied { membership_version });
     }

@@ -296,7 +296,12 @@ def upload_handoff(backend, switch, upload):
                 if self.path != "/api/app/files/status" or not state.offset or state.cut:
                     raise ValueError("invalid handoff point")
                 state.cut = state.offset
-                switch()
+                try:
+                    switch()
+                except Exception as error:
+                    # Propagate only the exception type across the HTTP thread.
+                    state.switch_failure = type(error).__name__
+                    raise
             elif self.path != "/api/app/files/complete" or not 0 < state.cut < state.offset:
                 raise ValueError("missing post-handoff chunk")
             body = self.rfile.read(size)
@@ -328,6 +333,7 @@ def upload_handoff(backend, switch, upload):
         digest = None
         offset = cut = 0
         completed = failed = False
+        switch_failure = None
 
         def handle_error(self, request, client_address):
             self.failed = True  # Never log headers, token or response body.
@@ -336,10 +342,15 @@ def upload_handoff(backend, switch, upload):
         thread = threading.Thread(target=server.serve_forever, args=(.05,))
         thread.start()
         try:
-            upload(server.server_port)
-        finally:
-            server.shutdown()
-            thread.join()
+            try:
+                upload(server.server_port)
+            finally:
+                server.shutdown()
+                thread.join()
+        except Exception:
+            if server.switch_failure:
+                raise RuntimeError(f"coordinator handoff failed ({server.switch_failure})") from None
+            raise
         if server.failed or not server.completed:
             raise RuntimeError("missing contiguous File transfer across coordinator change")
         print("PASS SDK upload token and offset survived coordinator change", flush=True)

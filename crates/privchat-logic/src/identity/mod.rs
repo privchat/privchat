@@ -16,7 +16,7 @@ pub const USER_TYPE_PERSONAL_ASSISTANT: i16 = 3;
 pub const USER_TYPE_SYSTEM: i16 = 1;
 
 /// Sender of server-generated group timeline notices.
-pub const SYSTEM_USER_ID: u64 = 1;
+pub use privchat_internal::identity_record::SYSTEM_USER_ID;
 
 #[cfg(feature = "directory-link")]
 pub mod sessions;

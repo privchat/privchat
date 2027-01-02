@@ -995,7 +995,7 @@ where
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
     let position = matches!(query, Query::Position(..));
-    let dial_only = matches!(query, Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) | Query::ExpireClientKeys(_));
+    let dial_only = matches!(query, Query::SystemSender(_) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) | Query::ExpireClientKeys(_));
     let mut retry = seeds > 1
         && (dial_only || snapshot || position || matches!(query, Query::Heads(..) | Query::LegacyReceipt(..) | Query::SubmitReceipt(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
@@ -1271,6 +1271,8 @@ async fn snapshot_reconnect_is_bounded_and_fenced() {
         (&Query::Position(1, 2), 2, false, false, 1),
         (&Query::Position(1, 2), 2, true, true, 1),
         (&Query::Position(1, 2), 1, true, false, 1),
+        (&Query::SystemSender(b"check"), 2, true, false, 1),
+        (&Query::SystemSender(b"check"), 2, true, true, 1),
         (&Query::MessageStats, 2, true, false, 1),
         (&Query::HistorySearch(b"query"), 2, true, false, 1),
         (&Query::HistorySearch(b"query"), 2, true, true, 1),
@@ -1533,6 +1535,9 @@ async fn message_stats_dials_one_backup_only_before_sending() {
     use crate::directory_link::moderation::Query;
     use std::cell::Cell;
     for (query, seeds, current, expected) in [
+        (Query::SystemSender(b"check"), 1, true, 1),
+        (Query::SystemSender(b"check"), 3, true, 2),
+        (Query::SystemSender(b"check"), 2, false, 1),
         (Query::MessageStats, 1, true, 1),
         (Query::MessageStats, 3, true, 2),
         (Query::MessageStats, 2, false, 1),

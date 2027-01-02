@@ -7,7 +7,7 @@ from phase3_upload import upload_handoff
 
 
 class UploadHandoff(unittest.TestCase):
-    def exercise(self, *, offset=3, token="first", finish=True, resume=True):
+    def exercise(self, *, offset=3, token="first", finish=True, resume=True, switch=None):
         client = http.client.HTTPConnection
         events = []
 
@@ -36,8 +36,15 @@ class UploadHandoff(unittest.TestCase):
             response = connection.getresponse.return_value
             response.status = 200
             response.read.return_value = b"{}"
-            upload_handoff(7777, lambda: events.append("switch"), sdk)
+            upload_handoff(7777, switch or (lambda: events.append("switch")), sdk)
         self.assertEqual(events, ["PUT", "switch", "GET", "PUT", "POST"])
+
+    def test_failed_switch_reports_only_category(self):
+        def unavailable():
+            raise TimeoutError("private fixture details")
+
+        with self.assertRaisesRegex(RuntimeError, r"^coordinator handoff failed \(TimeoutError\)$"):
+            self.exercise(switch=unavailable)
 
     def test_status_runs_on_replacement(self):
         self.exercise()

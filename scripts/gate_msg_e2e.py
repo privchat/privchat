@@ -662,6 +662,14 @@ with ExitStack() as stack:
                                   files={node: f"{host}:{port()}" for node in file_ports}, backup=backup, split_clients=split_soak,
                                   msg_issuer=single_directory or routed_crash, routed=routed_split)
             logic_env = dict(db)
+            if routed_crash:
+                # One SQL session shared as a budget across all three voters.
+                # The role is physically replicated before the forced PG failover.
+                sql("CREATE ROLE msg_guard LOGIN CONNECTION LIMIT 1")
+                guard_url = db["DATABASE_URL"].replace("fixture@", "msg_guard@")
+                for voter in range(1, args.raft_voters + 1):
+                    discovery_env[str(voter)]["DATABASE_URL"] = (
+                        f"{guard_url}?application_name=msg-voter-{voter}")
             if single_directory:
                 def role_url(role):
                     if not args.capacity:
@@ -904,6 +912,8 @@ with ExitStack() as stack:
                             {f"1|{name}" for name in keys} | {"2|1", "2|2", "2|3",
                             "3|file-1", "3|file-2", "4|issuer"} | ({"4|msg-issuer"} if routed_crash else set()))
                     until(renewed, 25)
+                    if routed_crash:
+                        verify_msg_writer_session(sql, writer_session, voter=args.leader)
                     print("remote Logic replaced and leases renewed", flush=True)
             if file_ports:
                 from phase3_upload import UploadProbe
@@ -966,9 +976,9 @@ with ExitStack() as stack:
                     for i, endpoint in enumerate(endpoints, 1)]
             until(registered_routes, 30)
         if not args.raft: wait(server,"msg.log",lambda: up(msg))
-        if single_directory:
+        if single_directory or routed_crash:
             from directory_fixture import verify_msg_writer_session
-            writer_session = verify_msg_writer_session(sql)
+            writer_session = verify_msg_writer_session(sql, voter=args.leader if routed_crash else None)
         children.append(server)
         targets=[]
         if args.capacity == "link":
@@ -1343,6 +1353,11 @@ with ExitStack() as stack:
         if routed_crash:
             until(registered_routes, 45)
             term = until(lambda: routed_recovery(True), 30)
+            replacement = verify_msg_writer_session(sql, voter=args.leader)
+            if replacement == writer_session:
+                raise RuntimeError("writer was not replaced after coordinator and PG failover")
+            writer_session = replacement
+            print("PASS restricted Msg writer moved with coordinator and promoted PG", flush=True)
             print("directory replacement pools", args.leader, term, flush=True)
         if args.single_seed:
             replacement = seeds[args.leader-1]
@@ -1630,16 +1645,35 @@ with ExitStack() as stack:
                 old = args.leader
                 previous = issuer_generation()
                 assert previous > original_issuer
+                verify_msg_writer_session(sql, writer_session, voter=old)
                 voters[old].kill()
                 assert voters[old].wait(timeout=8) == -signal.SIGKILL
                 def elected():
                     return next((i for i, v in voters.items() if i != old and v.poll() is None
                                  and up(int(seeds[i-1].split(":")[1]))), None)
-                args.leader = until(elected, 30)
+                def handoff_step(name, predicate, budget):
+                    started = time.monotonic()
+                    try:
+                        value = until(predicate, budget)
+                    except Exception:
+                        print("File handoff failed", name, flush=True)
+                        raise
+                    print("File handoff step", name, "ms", round((time.monotonic()-started)*1000), flush=True)
+                    return value
+                args.leader = handoff_step("election", elected, 30)
                 launch(old)
-                until(registered_routes, 30)
-                until(lambda: issuer_generation() > previous, 30)
-                until(lambda: replacement_routes(tmp, endpoints, args.leader, term, complete=True), 30)
+                # A killed voter cannot release its 30 s directory lease.
+                # Include registration backoff, but never reset the recovery
+                # deadline for the issuer and Gate pools.
+                recovery_deadline = time.monotonic() + 45
+                for name, check in (
+                    ("registration", registered_routes),
+                    ("issuer", lambda: issuer_generation() > previous),
+                    ("routes", lambda: replacement_routes(
+                        tmp, endpoints, args.leader, term, complete=True)),
+                ):
+                    handoff_step(name, check, recovery_deadline - time.monotonic())
+                verify_msg_writer_session(sql, voter=args.leader)
                 print("File handoff coordinator", old, args.leader, flush=True)
             upload_handoff(file_ports["file-1"], switch_upload_owner, lambda port:
                 sdk_upload(tmp, sdk.with_name("chunked"), {**env, **sdk_env},

@@ -745,6 +745,17 @@ class FileRecovery(unittest.TestCase):
 
 
 class MsgWriterSession(unittest.TestCase):
+    def test_only_elected_voter_may_own_the_session(self):
+        from directory_fixture import verify_msg_writer_session
+        sql = Mock(return_value="msg-voter-2|11|start|t")
+        original = verify_msg_writer_session(sql, voter=2)
+        with self.assertRaises(RuntimeError):
+            verify_msg_writer_session(sql, voter=1)
+        sql.return_value = "msg-voter-1|12|later|t"
+        with self.assertRaises(RuntimeError):
+            verify_msg_writer_session(sql, original, voter=1)
+        self.assertNotEqual(verify_msg_writer_session(sql, voter=1), original)
+
     def test_requires_one_owner_and_no_reconnect(self):
         from directory_fixture import verify_msg_writer_session
         sql = Mock(return_value="11|start|t")

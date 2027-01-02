@@ -291,7 +291,13 @@ impl Request {
                     let n = u32::from_be_bytes(r.take(4)?.try_into()?) as usize;
                     ensure!(kind == row.kind && n <= r.0.len() / 8, "bad recipient list");
                     let recipients = (0..n).map(|_| r.number()).collect::<Result<Vec<_>>>()?;
-                    ensure!(recipients.contains(&row.sender), "missing sender");
+                    // Match Logic admission using the original authenticated request.
+                    // A built-in notice does not add its author to the audience.
+                    let notice = rows.len() == 1
+                        && row.identity == Sender::Internal
+                        && row.sender == crate::identity_record::SYSTEM_USER_ID as i64;
+                    ensure!(!recipients.is_empty(), "empty audience");
+                    ensure!(notice || recipients.contains(&row.sender), "missing sender");
                     accepted.push(Accepted {
                         kind,
                         version,
@@ -414,5 +420,50 @@ fn permit_binds_reply_to_operation_request_and_complete_batch() -> Result<()> {
     q.id = Uuid::new_v4();
     assert!(q.answer(&released).is_err());
     assert!(q.encode(token).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn permit_only_exempts_the_builtin_internal_sender() -> Result<()> {
+    for (identity, sender, allowed) in [
+        (Sender::Internal, 1, true),
+        (Sender::Internal, 2, false),
+        (Sender::System, 1, false),
+        (Sender::Device(Uuid::new_v4(), 1), 1, false),
+        (Sender::Assistant(3), 1, false),
+    ] {
+        let q = Request {
+            term: 3,
+            id: Uuid::new_v4(),
+            action: Action::Prepare {
+                channel: 4,
+                digest: [4; 32],
+                rows: vec![DeviceSend {
+                    message: 9,
+                    sender,
+                    identity,
+                    kind: 0,
+                    pending_head: false,
+                    files: vec![],
+                }],
+            },
+        };
+        q.validate()?;
+        for recipients in [vec![], vec![7, 8], vec![sender, 8]] {
+            let valid = !recipients.is_empty() && (allowed || recipients.contains(&sender));
+            let reply = || Reply::Prepared(vec![Accepted {
+                kind: 0,
+                version: 7,
+                recipients: recipients.clone(),
+            }]);
+            let decoded = q.answer(&q.receipt(reply())?);
+            if valid {
+                assert_eq!(decoded?, reply());
+            } else {
+                assert!(decoded.is_err());
+            }
+        }
+    }
     Ok(())
 }

@@ -1245,10 +1245,10 @@ CREATE TRIGGER require_message_writer BEFORE INSERT ON privchat_client_msg_regis
 """
 
 
-def verify_msg_writer_session(sql, previous=None):
+def verify_msg_writer_session(sql, previous=None, *, voter=None):
     """Exactly one restricted Msg backend must own the process-wide lock."""
     key = 0x5052495643484154  # SINGLE_INSTANCE_ADVISORY_LOCK_KEY
-    rows = sql(f"""SELECT a.pid, a.backend_start, EXISTS (
+    rows = sql(f"""SELECT a.application_name, a.pid, a.backend_start, EXISTS (
         SELECT FROM pg_locks l WHERE l.pid=a.pid AND l.database=a.datid
           AND l.locktype='advisory' AND l.granted AND l.mode='ExclusiveLock'
           AND l.objsubid=1 AND l.classid::bigint={key >> 32}
@@ -1257,6 +1257,8 @@ def verify_msg_writer_session(sql, previous=None):
         WHERE a.usename='msg_guard' AND NOT r.rolsuper AND r.rolconnlimit=1""").splitlines()
     if len(rows) != 1 or not rows[0].endswith("|t"):
         raise RuntimeError("expected one restricted Msg connection holding the writer lock")
+    if voter is not None and rows[0].partition("|")[0] != f"msg-voter-{voter}":
+        raise RuntimeError("writer lock does not belong to the elected Msg voter")
     if previous is not None and rows[0] != previous:
         raise RuntimeError("Msg writer session changed during split verification")
     return rows[0]
