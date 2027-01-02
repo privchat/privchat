@@ -392,6 +392,7 @@ pub async fn standalone(
     Ok(result)
 }
 
+pub mod revoke;
 #[cfg(feature = "directory-link")]
 pub mod wire;
 
@@ -856,6 +857,9 @@ pub async fn append_event(
     tx: &mut Transaction<'_, Postgres>,
     request: &AtomicTimelineEventRequest,
 ) -> Result<ServerCommit, CommitError> {
+    if matches!(&request.event, CanonicalTimelineEvent::Revoke(_)) {
+        return Err(CommitError::Authorization("revoke requires an authorized command".into()));
+    }
     append_mutation(tx, request, true).await
 }
 
@@ -865,6 +869,9 @@ pub async fn plan_event(
     tx: &mut Transaction<'_, Postgres>,
     request: &AtomicTimelineEventRequest,
 ) -> Result<ServerCommit, CommitError> {
+    if matches!(&request.event, CanonicalTimelineEvent::Revoke(_)) {
+        return Err(CommitError::Authorization("revoke requires an authorized command".into()));
+    }
     append_mutation(tx, request, false).await
 }
 

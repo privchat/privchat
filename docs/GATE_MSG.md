@@ -63,6 +63,9 @@ PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-releas
 ```sql
 GRANT SELECT(unread_count,updated_at), UPDATE(unread_count,updated_at)
     ON privchat_user_channels TO message_writer;
+GRANT UPDATE(revoked,revoked_at,revoked_by,updated_at) ON privchat_messages TO message_writer;
+GRANT SELECT(channel_id,user_id,last_read_pts) ON privchat_channel_read_cursor TO message_writer;
+GRANT SELECT(channel_id,user_id,joined_pts,left_pts) ON privchat_channel_membership_interval TO message_writer;
 ```
 
 验收覆盖并发重复发送、接收者去重、写入失败回滚、撤回、独立 Logic 限权写入，

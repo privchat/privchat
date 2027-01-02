@@ -28,19 +28,19 @@ use std::sync::Arc;
 use chrono::Utc;
 use privchat_protocol::{
     CanonicalTimelineEvent, ContentMessageType, MessageMetadata, MessagePayloadEnvelope,
-    NewMessageEvent, RevokeEvent,
+    NewMessageEvent,
 };
 use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::error::ServerError;
-use crate::model::channel::MemberRole;
+use privchat_logic::message_commit::revoke::{Request as RevokeRequest, Refusal};
 use crate::model::message::Message;
 use crate::model::pts::UserMessageIndex;
-use crate::repository::{AtomicMessageCommitRequest, MessageRepository, PgMessageRepository};
+use crate::repository::{AtomicMessageCommitRequest, PgMessageRepository};
 use privchat_logic::admin_messages::Request as AdminMessages;
 use crate::service::message_history_service::MessageHistoryService;
-use crate::service::sync::get_global_sync_service;
+
 use crate::service::{ChannelService, OfflineQueueService, UnreadCountService};
 
 /// 撤回时限（秒）——普通用户在此窗口内才能撤回自己的消息；群主/管理员不受限。
@@ -49,18 +49,7 @@ use crate::service::{ChannelService, OfflineQueueService, UnreadCountService};
 /// 承载，可经 `[message] recall_time_limit_secs` 配置覆盖；配置为 `0` 表示不限制时效。
 pub const DEFAULT_REVOKE_TIME_LIMIT_SECS: i64 = 172800; // 48h
 
-/// 撤回时效判定（纯函数，便于单测）。
-///
-/// - `limit_secs <= 0`：不限制时效，永远允许（按权限）撤回 → 返回 `true`
-/// - `limit_secs > 0`：仅当 `now_ts - msg_ts <= limit_secs` 时允许
-///
-/// 仅约束"普通发送者撤回自己消息"的场景；群主/管理员豁免在调用方判断。
-pub fn recall_allowed_by_time(limit_secs: i64, now_ts: i64, msg_ts: i64) -> bool {
-    if limit_secs <= 0 {
-        return true;
-    }
-    now_ts - msg_ts <= limit_secs
-}
+pub use privchat_logic::message_commit::revoke::recall_allowed_by_time;
 
 /// 撤回超时的人类可读错误信息（按秒/分/时自动选择单位）。
 fn format_recall_timeout_message(limit_secs: i64) -> String {
@@ -477,122 +466,49 @@ impl MessageService {
             .map_err(|e| ServerError::Internal(format!("发送单聊系统消息失败: {}", e)))
     }
 
-    /// RPC 入口——带权限与时限校验的撤回（`rpc/message/revoke.rs` 使用）。
-    ///
-    /// - 发送者或群主/管理员可撤回
-    /// - 普通发送者受 [`DEFAULT_REVOKE_TIME_LIMIT_SECS`] 限制
-    /// - 权限通过后进入 [`revoke_message_core`] 执行完整副作用编排
     pub async fn revoke_message_with_auth(
-        &self,
-        message_id: u64,
-        channel_id: u64,
-        user_id: u64,
-    ) -> std::result::Result<RevokedMessageSummary, ServerError> {
-        let message = self
-            .message_repository
-            .find_by_id(message_id)
-            .await
-            .map_err(|e| ServerError::Database(format!("查询消息失败: {}", e)))?
-            .ok_or_else(|| ServerError::NotFound("消息不存在".to_string()))?;
-
-        if message.channel_id != channel_id {
-            return Err(ServerError::NotFound("消息不存在".to_string()));
-        }
-
-        if message.revoked {
-            return Err(ServerError::Validation("消息已被撤回".to_string()));
-        }
-
-        let is_sender = message.sender_id == user_id;
-        let is_admin = self
-            .channel_service
-            .get_channel(&channel_id)
-            .await
-            .ok()
-            .and_then(|ch| ch.members.get(&user_id).map(|m| m.role))
-            .map(|role| matches!(role, MemberRole::Owner | MemberRole::Admin))
-            .unwrap_or(false);
-
-        if !is_sender && !is_admin {
-            return Err(ServerError::Forbidden(
-                "只有发送者或群管理员可以撤回消息".to_string(),
-            ));
-        }
-
-        // 普通发送者受撤回时效限制；群主/管理员不受限。
-        // recall_time_limit_secs <= 0 表示不限制时效（配置 [message] recall_time_limit_secs = 0）。
-        if is_sender && !is_admin {
-            let now_ts = Utc::now().timestamp();
-            let msg_ts = message.created_at.timestamp();
-            if !recall_allowed_by_time(self.recall_time_limit_secs, now_ts, msg_ts) {
-                return Err(ServerError::Validation(format_recall_timeout_message(
-                    self.recall_time_limit_secs,
-                )));
-            }
-        }
-
-        self.revoke_message_core(message, user_id).await
+        &self, message_id: u64, channel_id: u64, user_id: u64,
+    ) -> Result<RevokedMessageSummary, ServerError> {
+        let request = RevokeRequest::client(message_id, channel_id, user_id,
+            crate::infra::next_message_id(), self.recall_time_limit_secs);
+        self.revoke_message_core(message_id, user_id, request).await
     }
 
-    /// Admin 入口——跳过发送者/时限校验，仅做"消息存在且未撤回"前置。
-    ///
-    /// `admin_revoker_id` 必须是真实管理员上下文的用户 ID，禁止传 0。系统级默认
-    /// 使用 [`crate::config::SYSTEM_USER_ID`]。
-    pub async fn revoke_message_admin(
-        &self,
-        message_id: u64,
-        admin_revoker_id: u64,
-    ) -> std::result::Result<RevokedMessageSummary, ServerError> {
-        debug_assert!(
-            admin_revoker_id != 0,
-            "revoke_message_admin 禁止使用 0 作为 revoker_id，请传入真实管理员或 SYSTEM_USER_ID"
-        );
-
-        let message = self
-            .message_repository
-            .find_by_id(message_id)
-            .await
-            .map_err(|e| ServerError::Database(format!("查询消息失败: {}", e)))?
-            .ok_or_else(|| ServerError::NotFound(format!("消息 {} 不存在", message_id)))?;
-
-        if message.revoked {
-            return Err(ServerError::Validation("消息已被撤回".to_string()));
-        }
-
-        self.revoke_message_core(message, admin_revoker_id)
-            .await
+    /// Only the service-key authenticated admin route may use this entry.
+    pub(crate) async fn revoke_message_admin(
+        &self, message_id: u64, admin_revoker_id: u64,
+    ) -> Result<RevokedMessageSummary, ServerError> {
+        let request = RevokeRequest::admin(message_id, admin_revoker_id, crate::infra::next_message_id());
+        self.revoke_message_core(message_id, admin_revoker_id, request).await
     }
 
-    /// Commit the revoke before running best-effort cache and notification work.
     async fn revoke_message_core(
-        &self,
-        message: crate::model::message::Message,
-        revoker_id: u64,
-    ) -> std::result::Result<RevokedMessageSummary, ServerError> {
-        let message_id = message.message_id;
-        let channel_id = message.channel_id;
-        let channel_type = self
-            .channel_service
-            .get_channel(&channel_id)
-            .await?
-            .channel_type
-            .to_wire_u8();
-        let sync_service = get_global_sync_service().ok_or_else(|| {
-            ServerError::ServiceUnavailable("Timeline service unavailable".to_string())
-        })?;
-        let revoked_at_ms = Utc::now().timestamp_millis();
-        sync_service
-            .append_server_event_commit(
-                channel_id,
-                channel_type,
-                CanonicalTimelineEvent::Revoke(RevokeEvent {
-                    target_server_message_id: message_id,
-                    revoked_by: revoker_id,
-                    revoked_at: revoked_at_ms,
-                }),
-                revoker_id,
-            )
-            .await?;
+        &self, message_id: u64, revoker_id: u64, request: RevokeRequest,
+    ) -> Result<RevokedMessageSummary, ServerError> {
+        use crate::regional::{self, SubmitImage as _};
+        let committed = {
+            let order = regional::order().await.map_err(regional::failure)?;
+            let remote = self.message_repository.configured_writer()
+                .map_err(regional::failure)?.map(|(link, _)| link);
+            let reads = privchat_logic::channel::entities::Reads {
+                pool: self.message_repository.pool(), remote,
+            };
+            let accepted = reads.revoke(request, order.is_some()).await
+                .map_err(regional::failure)?.map_err(|reason| match reason {
+                    Refusal::Missing => ServerError::NotFound("消息不存在".into()),
+                    Refusal::Denied => ServerError::Forbidden("只有当前成员中的发送者或群管理员可以撤回消息".into()),
+                    Refusal::Already => ServerError::Validation("消息已被撤回".into()),
+                    Refusal::Expired => ServerError::Validation(format_recall_timeout_message(self.recall_time_limit_secs)),
+                })?;
+            if let Some(image) = &accepted.image {
+                image.submit().await.map_err(regional::failure)?;
+            }
+            accepted
+        };
+        let channel_id = committed.channel;
+        let channel_type = committed.kind;
+        let revoked_at_ms = committed.at;
+        self.delivery_service.schedule_event(committed.event);
 
         // Logic discounts the badge in the same transaction as the revoke.
         // 2. 发布 MessageRevoked 事件
@@ -601,7 +517,7 @@ impl MessageService {
                 message_id,
                 conversation_id: channel_id,
                 revoker_id,
-                timestamp: Utc::now().timestamp(),
+                timestamp: revoked_at_ms.div_euclid(1000),
             };
             if let Err(e) = event_bus.publish(event) {
                 warn!("⚠️ 发布 MessageRevoked 事件失败: {}", e);

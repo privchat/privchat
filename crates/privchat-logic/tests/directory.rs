@@ -962,6 +962,19 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             }
             assert!(remote.admin_messages(&[255;12]).await.is_err());
         }
+        {
+            use privchat_logic::message_commit::revoke::{Request as Revoke,Refusal};
+            let command=Revoke::client(gid,gid,uid,77222221,0);
+            assert!(pages.revoke(command,false).await.is_err());
+            assert!(matches!(pages.revoke(Revoke::client(gid,gid,member as u64,77222222,0),true).await?,Err(Refusal::Denied)));
+            let planned=pages.revoke(command,true).await?.unwrap();
+            let mut tx=pool.begin().await?;
+            let revoked=|| sqlx::query_scalar::<_,bool>("SELECT revoked FROM privchat_messages WHERE message_id=$1").bind(group_id);
+            assert!(!revoked().fetch_one(&mut *tx).await?);
+            planned.image.unwrap().persist(&mut tx).await?;
+            assert!(revoked().fetch_one(&mut *tx).await?);
+            tx.rollback().await?;
+        }
         let searcher = member as u64;
         use privchat_logic::history_page::Request as History;
         let window = History::around(searcher, gid, gid, 0, 0);
@@ -1972,6 +1985,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             trace,
         };
         let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
+        assert!(gate_search.revoke(privchat_logic::message_commit::revoke::Request::admin(gid,uid,77222223),true).await.is_err());
         assert!(gate_search.admin_messages(privchat_logic::admin_messages::Request::Detail(gid)).await.is_err());
         assert!(gate_search.group_settings(gid, member as u64).await.is_err());
         assert!(gate_search.group_policy(gid).await.is_err());
@@ -4241,5 +4255,124 @@ async fn check_create_group(pool:&PgPool, reads:&privchat_logic::channel::entiti
         FROM privchat_groups g JOIN privchat_channels c USING(group_id) WHERE g.group_id=$1 AND c.channel_id=$1")
         .bind(group.channel).fetch_one(pool).await?;
     assert_eq!(counts,(2,2,2,2,2,2));
+    Box::pin(check_revoke(pool,reads,group.channel)).await?;
+    Ok(())
+}
+
+async fn check_revoke(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    channel: i64,
+) -> Result<()> {
+    use privchat_logic::message_commit::revoke::{Refusal::*, Request};
+    let (owner, peer) = (77100001u64, 77100003u64);
+    let target = 77333101u64;
+    sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content,created_at)
+        VALUES ($1,$2,$3,1,1,'revoke test',now_millis()-120000),($1+1,$2,$4,2,1,'other',now_millis())")
+        .bind(target as i64).bind(channel).bind(peer as i64).bind(owner as i64).execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO privchat_channel_pts(channel_id,current_pts,created_at,updated_at)
+        VALUES($1,2,now_millis(),now_millis()) ON CONFLICT(channel_id) DO UPDATE SET current_pts=2",
+    )
+    .bind(channel)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE privchat_user_channels SET unread_count=1 WHERE channel_id=$1 AND user_id=$2",
+    )
+    .bind(channel)
+    .bind(owner as i64)
+    .execute(pool)
+    .await?;
+    let client = |user, limit| Request::client(target, channel as u64, user, target + 2, limit);
+    assert!(matches!(
+        reads.revoke(client(peer, 1), false).await?,
+        Err(Expired)
+    ));
+    assert!(matches!(
+        reads.revoke(client(77100002, 0), false).await?,
+        Err(Denied)
+    ));
+    let other = Request::client(target + 1, channel as u64, peer, target + 3, 0);
+    assert!(matches!(reads.revoke(other, false).await?, Err(Denied)));
+    assert!(reads
+        .revoke(Request::client(target, 0, peer, target + 2, 0), false)
+        .await
+        .is_err());
+    if reads.remote.is_some() {
+        assert!(reads.revoke(client(owner, 1), true).await.is_err());
+    }
+    let change = |role: i16, left: Option<i64>| {
+        sqlx::query(
+            "UPDATE privchat_group_members SET role=$3,left_at=$4 WHERE group_id=$1 AND user_id=$2",
+        )
+        .bind(channel)
+        .bind(peer as i64)
+        .bind(role)
+        .bind(left)
+        .execute(pool)
+    };
+    change(1, None).await?;
+    let mut downgrade = pool.begin().await?;
+    sqlx::query("SELECT channel_id FROM privchat_channels WHERE channel_id=$1 FOR UPDATE")
+        .bind(channel)
+        .fetch_one(&mut *downgrade)
+        .await?;
+    sqlx::query("UPDATE privchat_group_members SET role=2 WHERE group_id=$1 AND user_id=$2")
+        .bind(channel)
+        .bind(peer as i64)
+        .execute(&mut *downgrade)
+        .await?;
+    let pending = reads.revoke(other, false);
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = &mut pending => panic!("revoke completed before demotion committed"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+    }
+    downgrade.commit().await?;
+    assert!(matches!(pending.await?, Err(Denied)));
+    change(2, Some(1)).await?;
+    assert!(matches!(
+        reads.revoke(client(peer, 0), false).await?,
+        Err(Denied)
+    ));
+    change(2, None).await?;
+    let check = || {
+        sqlx::query_as::<_, (bool, i64, i32, i64)>(
+            "SELECT m.revoked,p.current_pts,u.unread_count,
+        (SELECT count(*) FROM privchat_message_dispatch_outbox o WHERE o.channel_id=m.channel_id)
+        FROM privchat_messages m JOIN privchat_channel_pts p USING(channel_id)
+        JOIN privchat_user_channels u USING(channel_id) WHERE m.message_id=$1 AND u.user_id=$2",
+        )
+        .bind(target as i64)
+        .bind(owner as i64)
+        .fetch_one(pool)
+    };
+    sqlx::query("ALTER TABLE privchat_message_dispatch_outbox ADD CONSTRAINT reject_revoke CHECK(event_kind<>2) NOT VALID")
+        .execute(pool).await?;
+    assert!(reads.revoke(client(owner, 1), false).await.is_err());
+    sqlx::query("ALTER TABLE privchat_message_dispatch_outbox DROP CONSTRAINT reject_revoke")
+        .execute(pool)
+        .await?;
+    assert_eq!(check().await?, (false, 2, 1, 0));
+    let accepted = reads.revoke(client(owner, 1), false).await?.unwrap();
+    assert_eq!(
+        (accepted.channel, accepted.kind, accepted.pts),
+        (channel as u64, 2, 3)
+    );
+    assert!(accepted.image.is_none());
+    assert!(matches!(
+        reads.revoke(client(owner, 1), false).await?,
+        Err(Already)
+    ));
+    assert_eq!(check().await?, (true, 3, 0, 1));
+    assert_eq!(
+        reads
+            .revoke(Request::admin(target + 1, owner, target + 3), false)
+            .await?
+            .unwrap()
+            .pts,
+        4
+    );
     Ok(())
 }

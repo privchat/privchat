@@ -84,6 +84,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    Revoke(&'a [u8], bool),
     AdminMessages(&'a [u8]),
     MessageStats,
     SystemSender(&'a [u8]),
@@ -267,6 +268,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::Revoke(data, plan) => {
+                ensure!(data.len()==41, "invalid revoke command");
+                b.put_u8(if plan {121} else {120});
                 b.put_slice(data);
             }
             Self::AdminMessages(data) => {
@@ -656,6 +662,10 @@ impl<'a> Query<'a> {
         if kind == 73 {
             ensure!((1..=512).contains(&r.0.len()), "invalid history search size");
             return Ok((token, Self::HistorySearch(r.0)));
+        }
+        if matches!(kind,120|121) {
+            ensure!(r.0.len()==41,"invalid revoke command");
+            return Ok((token, Self::Revoke(r.0,kind==121)));
         }
         if kind == 119 {
             ensure!((1..=8192).contains(&r.0.len()), "invalid admin message request");
@@ -1555,6 +1565,12 @@ impl Remote<'_> {
             direct_plan_shape(&reply),
             "direct plan unavailable"
         );
+        Ok(reply)
+    }
+    pub async fn revoke(&self, data:&[u8], plan:bool) -> Result<Bytes> {
+        let reply=self.view.moderation_call(Query::Revoke(data,plan),self.trace).await?;
+        ensure!((46..=3*MAX_COMMIT).contains(&reply.len()) && reply.starts_with(data)
+            && reply[41]==u8::from(plan),"revoke refused or mismatched");
         Ok(reply)
     }
     pub async fn admin_messages(&self, data: &[u8]) -> Result<Bytes> {

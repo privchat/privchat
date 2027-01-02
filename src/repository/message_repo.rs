@@ -21,6 +21,7 @@ use crate::regional::SubmitImage as _;
 use crate::error::DatabaseError;
 use crate::model::message::Message;
 use privchat_protocol::rpc::sync::ServerCommit;
+#[cfg(test)]
 use privchat_protocol::CanonicalTimelineEvent;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
@@ -258,12 +259,8 @@ impl PgMessageRepository {
             message_commit::append_event(&mut tx, &request).await?
         };
         if crate::regional::enabled() {
-            let revoke = match &request.event {
-                CanonicalTimelineEvent::Revoke(r) => Some((r.target_server_message_id as i64, r.revoked_at, r.revoked_by as i64)),
-                _ => None,
-            };
             let event_id = commit.event_id.ok_or_else(|| DatabaseError::Database("missing event ID".into()))? as i64;
-            let image = crate::regional::Image::capture(&mut tx, event_id, revoke, None)
+            let image = crate::regional::Image::capture(&mut tx, event_id, None, None)
                 .await.map_err(crate::regional::failure)?;
             image.submit().await.map_err(crate::regional::failure)?;
             drop(tx);
@@ -1032,10 +1029,9 @@ mod atomic_dispatch_tests {
             server_timestamp: now.timestamp_millis(),
         };
 
-        // Dispatch validates the type after the update and commit insert, so this
-        // forces a failure late enough to exercise transaction rollback.
-        let error = repo.append_timeline_event_atomic(revoke(1)).await.unwrap_err();
-        assert!(error.to_string().contains("channel type mismatch"), "{error}");
+        // The generic mutation API must not authorize a revoke.
+        let error = repo.append_timeline_event_atomic(revoke(2)).await.unwrap_err();
+        assert!(error.to_string().contains("authorized command"), "{error}");
         let counts = || {
             sqlx::query_as::<_, (i64, i64)>(
                 "SELECT COUNT(*), COUNT(o.event_id) FROM privchat_commit_log c
@@ -1048,9 +1044,12 @@ mod atomic_dispatch_tests {
         assert_eq!(counts().await.unwrap(), (0, 0));
         assert!(!repo.find_by_id(MESSAGE_ID).await.unwrap().unwrap().revoked);
 
-        let committed = repo.append_timeline_event_atomic(revoke(2)).await.unwrap();
+        let reads = privchat_logic::channel::entities::Reads {pool:repo.pool(),remote:None};
+        let req = privchat_logic::message_commit::revoke::Request::client(
+            MESSAGE_ID,GROUP_ID as u64,OWNER_ID as u64,revoke_id,0);
+        let committed = reads.revoke(req,false).await.unwrap().unwrap();
         assert_eq!(committed.pts, original.message.pts.unwrap() as u64 + 1, "failure must not consume a pts");
-        assert!(repo.append_timeline_event_atomic(revoke(2)).await.is_err());
+        assert!(matches!(reads.revoke(req,false).await.unwrap(),Err(privchat_logic::message_commit::revoke::Refusal::Already)));
         assert_eq!(counts().await.unwrap(), (1, 1));
         sqlx::query("DELETE FROM privchat_commit_log WHERE server_msg_id = $1")
             .bind(revoke_id as i64)
@@ -1341,18 +1340,10 @@ mod atomic_dispatch_tests {
             "group messages have no Delivered in v1"
         );
 
-        let at = Utc::now().timestamp_millis();
-        repo.append_timeline_event_atomic(AtomicTimelineEventRequest {
-            channel_id: GROUP_ID as u64,
-            channel_type: 2,
-            sender_id: OWNER_ID as u64,
-            sender_username: None,
-            server_timestamp: at,
-            server_msg_id: MESSAGE_ID + 10,
-            event: CanonicalTimelineEvent::Revoke(privchat_protocol::RevokeEvent {
-                target_server_message_id: MESSAGE_ID, revoked_by: OWNER_ID as u64, revoked_at: at,
-            }),
-        }).await.unwrap();
+        let reads = privchat_logic::channel::entities::Reads {pool:repo.pool(),remote:None};
+        let revoke = |target,id| reads.revoke(privchat_logic::message_commit::revoke::Request::admin(
+            target, OWNER_ID as u64,id),false);
+        revoke(MESSAGE_ID,MESSAGE_ID+10).await.unwrap().unwrap();
         let remaining: i32 = sqlx::query_scalar(
             "SELECT unread_count FROM privchat_user_channels WHERE channel_id=$1 AND user_id=$2")
             .bind(GROUP_ID).bind(MEMBER_ID).fetch_one(repo.pool()).await.unwrap();
@@ -1387,7 +1378,7 @@ mod atomic_dispatch_tests {
         for pts in 5..=9 {
             if pts == 6 || pts == 7 {
                 sqlx::query("UPDATE privchat_group_members SET left_at=$3 WHERE group_id=$1 AND user_id=$2")
-                    .bind(GROUP_ID).bind(LATE_MEMBER_ID).bind((pts==6).then_some(at))
+                    .bind(GROUP_ID).bind(LATE_MEMBER_ID).bind((pts==6).then_some(Utc::now().timestamp_millis()))
                     .execute(repo.pool()).await.unwrap();
             }
             subsequent.message.message_id = MESSAGE_ID + 100 + pts;
@@ -1401,14 +1392,7 @@ mod atomic_dispatch_tests {
             .bind(GROUP_ID).execute(repo.pool()).await.unwrap();
         assert_eq!(advance(5).await.unwrap().unwrap().1, 3);
         for (target, expected) in [(6,3),(7,2)] {
-            repo.append_timeline_event_atomic(AtomicTimelineEventRequest {
-                channel_id: GROUP_ID as u64, channel_type: 2, sender_id: OWNER_ID as u64,
-                sender_username: None, server_timestamp: at, server_msg_id: MESSAGE_ID + 200 + target,
-                event: CanonicalTimelineEvent::Revoke(privchat_protocol::RevokeEvent {
-                    target_server_message_id: MESSAGE_ID + 100 + target,
-                    revoked_by: OWNER_ID as u64, revoked_at: at,
-                }),
-            }).await.unwrap();
+            revoke(MESSAGE_ID+100+target,MESSAGE_ID+200+target).await.unwrap().unwrap();
             assert_eq!(badge_count(repo.pool(), LATE_MEMBER_ID, channel).await.unwrap(), expected);
         }
         assert_eq!(advance(8).await.unwrap().unwrap().1, 1);

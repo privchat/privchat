@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     ApprovalWrite(&'a [u8]),
+    Revoke(&'a [u8]),
     CommitGroup(&'a [u8]),
     StandaloneMember(&'a [u8]),
     Room(&'a [u8], u8),
@@ -151,6 +152,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::Revoke(data) => crate::message_commit::revoke::serve(&mut tx, data, false).await?,
         Command::CommitGroup(data) => crate::channel::GroupIntent::write_reply(&mut tx, data).await?,
         Command::StandaloneMember(data) => crate::membership::admin::serve(&mut tx, data).await?,
         Command::Room(data, method) => crate::channel::room::serve(&mut tx, data, method).await?,
