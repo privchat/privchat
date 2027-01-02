@@ -109,7 +109,7 @@ pub async fn load(pool: &PgPool, user: i64, read: Read) -> Result<Rows> {
 }
 
 #[cfg(feature = "directory-link")]
-mod link {
+pub(crate) mod link {
     use super::*;
     use bincode::Options;
     use sha2::{Digest, Sha256};
@@ -124,7 +124,7 @@ mod link {
 
     // No session state or database transaction survives a directory request.
     // Only multi-frame results need a content check across SQL snapshots.
-    fn fragment(key: &[u8], data: &[u8], offset: usize) -> Result<Vec<u8>> {
+    pub(crate) fn fragment(key: &[u8], data: &[u8], offset: usize) -> Result<Vec<u8>> {
         ensure!(
             offset % CHUNK == 0 && offset < data.len(),
             "invalid relationship offset"
@@ -147,12 +147,12 @@ mod link {
     }
 
     #[derive(Default)]
-    struct Assembly {
-        data: Vec<u8>,
+    pub(crate) struct Assembly {
+        pub(crate) data: Vec<u8>,
         expected: Option<(usize, [u8; 32])>,
     }
     impl Assembly {
-        fn append(&mut self, key: &[u8], reply: &[u8]) -> Result<bool> {
+        pub(crate) fn append(&mut self, key: &[u8], reply: &[u8]) -> Result<bool> {
             let tail = reply
                 .strip_prefix(key)
                 .ok_or_else(|| anyhow::anyhow!("wrong relationship query"))?;

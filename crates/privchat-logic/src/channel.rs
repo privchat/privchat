@@ -32,6 +32,7 @@ pub mod cursors;
 pub mod detail;
 pub mod heads;
 pub mod preference;
+pub mod catalog;
 pub mod entities;
 pub mod index;
 pub mod snapshot;

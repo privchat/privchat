@@ -793,12 +793,12 @@ async fn list_groups(
     let page = params
         .get("page")
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1);
+        .unwrap_or(1).max(1);
     let page_size = params
         .get("page_size")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(20)
-        .min(100);
+        .clamp(1, 100);
 
     let (group_list, total) = state
         .channel_service
@@ -2805,8 +2805,8 @@ async fn list_user_channels(
 ) -> ApiResult<dto::ListChannelsResponse> {
     verify_service_key(&headers, &state).await?;
 
-    let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20).min(100);
+    let page = params.page.unwrap_or(1).max(1);
+    let page_size = params.page_size.unwrap_or(20).clamp(1, 100);
 
     let result = state
         .channel_service
@@ -2969,8 +2969,8 @@ async fn list_channel_participants(
 ) -> ApiResult<serde_json::Value> {
     verify_service_key(&headers, &state).await?;
 
-    let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20).min(100);
+    let page = params.page.unwrap_or(1).max(1);
+    let page_size = params.page_size.unwrap_or(20).clamp(1, 100);
 
     let result = state
         .channel_service

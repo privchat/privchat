@@ -783,6 +783,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 pool: &pool, remote: Some(Remote { view: &lease, trace: Uuid::new_v4() }),
             };
             Box::pin(check_assistant(&pool, &push_link, true)).await?;
+            Box::pin(check_catalog(&pins, g, true)).await?;
             Box::pin(check_room_authority(&pins, g, true)).await?;
             use privchat_logic::channel::pin::{Request as Pin, Reply as PinReply};
             let message = g + 5_000_000_000_000;
@@ -3435,6 +3436,7 @@ async fn check_group_qr(
     }
     if remote.is_some() {
         Box::pin(check_assistant(pool, reads.remote.as_ref().unwrap(), false)).await?;
+        Box::pin(check_catalog(&reads, group as i64, false)).await?;
         Box::pin(check_room_authority(&reads, group as i64, false)).await?;
         Box::pin(check_pins(pool, &reads, group as i64)).await?;
     }
@@ -4035,6 +4037,57 @@ async fn check_admin_friends(
         };
         assert!(total > 0);
         assert_eq!(rows.len(), usize::from(page == 1));
+    }
+    Ok(())
+}
+
+async fn check_catalog(
+    reads: &privchat_logic::channel::entities::Reads<'_>, group: i64, regional: bool,
+) -> Result<()> {
+    use privchat_logic::channel::{catalog::{Query::*,Reply},entities::Reads};
+    let local = Reads {pool: reads.pool, remote: None};
+    let direct = privchat_logic::channel::lookup_direct(reads.pool, 77100001, 77100002).await?.unwrap();
+    let member: i64 = sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id LIMIT 1")
+        .bind(group).fetch_one(reads.pool).await?;
+    for q in [Groups(1,100), Group(group), Channel(group), Channel(direct), Channels(1,10,None,None),
+        Channels(1,10,Some(0),Some(77100001)), Members(group,1,200), Participants(group,1,100),
+        Participants(direct,1,100), UserGroups(member), Stats, Groups(u32::MAX,100), Group(i64::MAX)] {
+        let remote = reads.catalog(q,regional).await?;
+        assert_eq!(remote,local.catalog(q,regional).await?,"{q:?}");
+        match (q,remote) {
+            (Participants(id,..),Reply::Members(rows,n)) if id==direct => {
+                assert_eq!(n,2);
+                assert_eq!(rows.iter().map(|r|r.user_id).collect::<Vec<_>>(),[77100001,77100002]);
+            }
+            (Members(..)|Participants(..),Reply::Members(_,n))=>assert!(n>0),
+            (Group(id),Reply::Channels(_,n))=>assert_eq!(n,u32::from(id==group)),
+            (Channels(_,_,_,Some(_)),Reply::Channels(rows,n))=>{assert_eq!(n,1);assert_eq!(rows[0].channel_id,direct);}
+            (UserGroups(_),Reply::UserGroups(rows))=>assert!(rows.iter().any(|r|r.group_id==group)),
+            _=>{}
+        }
+    }
+    // An imported channel can have a different ID from its group.
+    let gid = 77100100i64;
+    let cid = gid + 1;
+    sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'catalog',77100001,'catalog_fixture')")
+        .bind(gid).execute(reads.pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES($1,1,$2)")
+        .bind(cid).bind(gid).execute(reads.pool).await?;
+    sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role,joined_at,left_at)
+        VALUES($1,77100001,0,10,NULL),($1,77100003,2,10,20)")
+        .bind(gid).execute(reads.pool).await?;
+    for q in [Participants(cid,1,100), Members(gid,1,100)] {
+        let Reply::Members(rows,1) = reads.catalog(q,regional).await? else {
+            anyhow::bail!("expected only the active owner");
+        };
+        assert_eq!(rows[0].user_id,77100001);
+    }
+    let Reply::UserGroups(groups) = reads.catalog(UserGroups(77100003),regional).await? else {
+        anyhow::bail!("expected user group list");
+    };
+    assert!(!groups.iter().any(|r|r.group_id==gid));
+    for q in [Groups(0,1),Members(group,1,201),Channel(-1),Channels(1,10,None,Some(0))] {
+        assert!(reads.catalog(q,regional).await.is_err());
     }
     Ok(())
 }

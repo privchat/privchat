@@ -912,7 +912,7 @@ GRANT USAGE ON SEQUENCE privchat_channels_channel_id_seq TO channel_writer;
 GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,last_message_at,sync_version) ON privchat_channels TO channel_writer;
 GRANT SELECT(group_id,status,name,description,avatar_url,owner_id,member_count,created_at,updated_at,sync_version,allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,max_members,settings) ON privchat_groups TO channel_writer;
 GRANT SELECT(group_id,user_id,role,nickname,mute_until,joined_at,left_at,updated_at,sync_version) ON privchat_group_members TO channel_writer;
-GRANT SELECT(channel_id,user_id,left_at,nickname,permissions,mute_until,joined_at) ON privchat_channel_participants TO channel_writer;
+GRANT SELECT(channel_id,user_id,role,left_at,nickname,permissions,mute_until,joined_at) ON privchat_channel_participants TO channel_writer;
 GRANT SELECT(channel_id,user_id,is_pinned,is_muted,is_hidden,unread_count,updated_at,sync_version),
       INSERT(channel_id,user_id,is_pinned,is_muted,is_hidden,updated_at,sync_version),
       UPDATE(is_pinned,is_muted,is_hidden,updated_at,sync_version) ON privchat_user_channels TO channel_writer;
