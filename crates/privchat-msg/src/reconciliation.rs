@@ -9,12 +9,35 @@ use raft::prelude::EntryType;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-pub struct Claim {
-    pub request: [u8; 16],
-    pub writer_term: u64,
-    pub channel: i64,
-    /// Server message ID and digest of the exact encoded V1 entry data.
-    pub messages: Vec<(i64, [u8; 32])>,
+pub use privchat_internal::admission_claim::Claim;
+
+/// Hash the original WAL bytes, never a parsed and reserialized event.
+pub fn bind_payloads(request: [u8; 16], writer_term: u64, entries: &[Vec<u8>]) -> Result<Claim> {
+    ensure!(
+        request != [0; 16] && writer_term > 0 && (1..=2).contains(&entries.len()),
+        "invalid admission batch"
+    );
+    let mut messages = Vec::with_capacity(entries.len());
+    let mut previous = None;
+    for data in entries {
+        let (channel, id, pts) =
+            crate::image::message_identity(data)?.context("expected message entry")?;
+        ensure!(id > 0, "invalid message identity");
+        if let Some((ch, prior, old)) = previous {
+            ensure!(
+                ch == channel && pts.checked_sub(1) == Some(prior) && id != old,
+                "nonconsecutive admission batch"
+            );
+        }
+        messages.push((id, Sha256::digest(data).into()));
+        previous = Some((channel, pts, id));
+    }
+    Ok(Claim {
+        request,
+        writer_term,
+        channel: previous.context("empty admission")?.0,
+        messages,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +248,28 @@ mod tests {
     }
 
     #[test]
+    fn binds_exact_bytes_only_for_an_ordered_batch() -> Result<()> {
+        let q = bind_payloads([2; 16], 2, &[row(2), row(3)])?;
+        assert_eq!(q, claim(&[2, 3]));
+        let mut padded = row(2);
+        padded.push(b' ');
+        let different = bind_payloads([2; 16], 2, &[padded, row(3)])?;
+        assert_ne!(q.messages[0].1, different.messages[0].1);
+        assert_eq!(q.messages[1], different.messages[1]);
+        for entries in [
+            vec![],
+            vec![row(1), row(1)],
+            vec![row(1), row(3)],
+            vec![row(1), row(2), row(3)],
+            vec![br#""Rejected""#.to_vec()],
+        ] {
+            assert!(bind_payloads([1; 16], 2, &entries).is_err());
+        }
+        assert!(bind_payloads([0; 16], 2, &[row(1)]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn two_native_journals_preserve_only_the_applied_prefix() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut c: Config = serde_json::from_value(json!({
@@ -285,7 +330,8 @@ mod tests {
         ensure!(scan(&configs, 3, &[claim(&[1])]).is_err(), "unbound group");
         second.save(&b[3..], hard(6, 4), &b[3..], &Default::default())?;
         let verify = || -> Result<()> {
-            let result = scan(&configs, 3, &[claim(&[1]), claim(&[2, 3]), claim(&[4])])?;
+            let bound = bind_payloads([2; 16], 2, &[row(2), row(3)])?;
+            let result = scan(&configs, 3, &[claim(&[1]), bound, claim(&[4])])?;
             ensure!(
                 result.boundaries
                     == [

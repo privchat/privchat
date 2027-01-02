@@ -1,6 +1,6 @@
 //! An admission attempt has exactly one publisher, even if the reply to
 //! PREPARE is lost. A replay is evidence for reconciliation only.
-use super::{Owner, Ticket};
+use super::{Owner, Payload, Ticket};
 use crate::{message_commit::unique_file_ids_of, proposal::admission::Send};
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
@@ -20,6 +20,7 @@ pub struct Pending {
     pub request_id: Uuid,
     pub channel: i64,
     pub messages: Vec<i64>,
+    pub payload: Payload,
 }
 
 fn fingerprint(attempt: Attempt, batch: &[Send<'_>]) -> Result<[u8; 32]> {
@@ -186,17 +187,27 @@ async fn scan(
 ) -> Result<Vec<Pending>> {
     let prefix = scope.map_or_else(|| "pcadm1:".to_owned(), |owner| owner.prefix(db));
     // Never silently skip an orphan or a different database role during recovery.
-    let rows = sqlx::query_as::<_, (String, Option<Uuid>, Option<i64>, Option<Vec<i64>>)>(
-        "SELECT p.gid,r.request_id,r.channel_id,r.message_ids
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<Uuid>,
+            Option<i64>,
+            Option<Vec<i64>>,
+            Option<Vec<u8>>,
+        ),
+    >(
+        "SELECT p.gid,r.request_id,r.channel_id,r.message_ids,b.digests
          FROM pg_catalog.pg_prepared_xacts p LEFT JOIN public.privchat_raft_admission_requests r
          ON r.gid=p.gid AND r.role_name=p.owner AND p.owner=current_user
+         LEFT JOIN public.privchat_raft_admission_payloads b ON b.request_id=r.request_id
          WHERE p.database=current_database() AND starts_with(p.gid,$1)",
     )
     .bind(prefix)
     .fetch_all(conn)
     .await?;
     rows.into_iter()
-        .map(|(gid, id, ch, ids)| {
+        .map(|(gid, id, ch, ids, bytes)| {
             let (Some(request_id), Some(channel), Some(messages)) = (id, ch, ids) else {
                 anyhow::bail!("unregistered prepared admission or wrong role")
             };
@@ -205,6 +216,7 @@ async fn scan(
                 ticket: owner.parse_ticket(db, &gid)?,
                 request_id,
                 channel,
+                payload: Payload::decode(bytes, owner, request_id, channel, &messages)?,
                 messages,
             })
         })

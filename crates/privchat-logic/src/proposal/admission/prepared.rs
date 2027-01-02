@@ -1,10 +1,13 @@
 //! Durable row locks for device sends. No wire entry point until the
 //! coordinator can reconcile unsettled tickets against every Raft group.
+mod payload;
 mod registry;
 use super::{check_in, Decision, Send};
 use crate::remote_projection::bootstrap::{check_writer, marker};
 use crate::single_instance_guard::WRITER_DRAIN;
 use anyhow::{ensure, Result};
+pub use payload::{Binding, Payload};
+use privchat_internal::admission_claim::Claim;
 pub use registry::{Attempt, Pending};
 use sqlx::{pool::PoolConnection, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
@@ -173,25 +176,15 @@ impl Owner {
 
     /// Only after the caller has established the outcome or fenced the old
     /// generation. Expiry and connection loss are never release proofs.
-    pub async fn release_resolved(self, pool: &PgPool, ticket: Ticket) -> Result<()> {
+    pub async fn release_resolved(
+        self,
+        pool: &PgPool,
+        ticket: Ticket,
+        bound: Option<&Claim>,
+    ) -> Result<()> {
         ensure!(self == ticket.owner, "wrong admission generation");
         let mut conn = pool.acquire().await?;
-        ensure!(
-            ticket.database == database(&mut conn).await?,
-            "wrong admission database"
-        );
-        let registered: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_prepared_xacts p
-             JOIN public.privchat_raft_admission_requests r ON r.gid=p.gid AND r.role_name=p.owner
-             WHERE p.database=current_database() AND p.owner=current_user AND p.gid=$1)",
-        )
-        .bind(ticket.gid())
-        .fetch_one(&mut *conn)
-        .await?;
-        ensure!(
-            registered,
-            "missing admission registration or prepared transaction"
-        );
+        ticket.seal(&mut conn, bound, true).await?;
         sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", ticket.gid()))
             .execute(&mut *conn)
             .await?;
@@ -302,6 +295,11 @@ mod tests {
         ))
         .execute(&pool)
         .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/022_raft_admission_payloads.sql"
+        ))
+        .execute(&pool)
+        .await?;
         let attempt = || Attempt {
             request_id: Uuid::new_v4(),
             content_digest: [42; 32],
@@ -360,12 +358,43 @@ mod tests {
             }
             _ => anyhow::bail!("expected exactly one admission"),
         };
+        let claim = Claim {
+            request: *original.request_id.as_bytes(),
+            writer_term: 1,
+            channel: 7,
+            messages: vec![(1, [1; 32]), (2, [2; 32])],
+        };
+        ensure!(owner.pending(&pool).await?[0].payload == Payload::Unbound);
+        ensure!(owner
+            .release_resolved(&pool, ticket, Some(&claim))
+            .await
+            .is_err());
+        let mut reversed = claim.clone();
+        reversed.messages.reverse();
+        ensure!(owner.bind_payloads(&pool, ticket, &reversed).await.is_err());
+        let (a, b) = tokio::join!(
+            owner.bind_payloads(&pool, ticket, &claim),
+            owner.bind_payloads(&pool, ticket, &claim)
+        );
+        ensure!(matches!(
+            (a?, b?),
+            (Binding::First, Binding::Replay) | (Binding::Replay, Binding::First)
+        ));
+        let mut conflict = claim.clone();
+        conflict.messages[1].1[0] ^= 1;
+        ensure!(owner.bind_payloads(&pool, ticket, &conflict).await.is_err());
+        ensure!(owner.release_resolved(&pool, ticket, None).await.is_err());
+        ensure!(owner
+            .release_resolved(&pool, ticket, Some(&conflict))
+            .await
+            .is_err());
         let expected = || {
             vec![Pending {
                 ticket,
                 request_id: original.request_id,
                 channel: 7,
                 messages: vec![1, 2],
+                payload: Payload::Bound(claim.clone()),
             }]
         };
         ensure!(owner
@@ -419,9 +448,12 @@ mod tests {
         let fresh = connect().await?;
         ensure!(blocked(&fresh).await?);
         ensure!(other.pending(&fresh).await?.is_empty());
-        ensure!(other.release_resolved(&fresh, ticket).await.is_err());
+        ensure!(other
+            .release_resolved(&fresh, ticket, Some(&claim))
+            .await
+            .is_err());
         ensure!(owner.pending(&fresh).await? == expected());
-        owner.release_resolved(&fresh, ticket).await?;
+        owner.release_resolved(&fresh, ticket, Some(&claim)).await?;
         ensure!(!blocked(&fresh).await? && owner.pending(&fresh).await?.is_empty());
         let mut writer = fresh.acquire().await?;
         for key in [SINGLE_INSTANCE_ADVISORY_LOCK_KEY, owner.marker] {
@@ -461,7 +493,7 @@ mod tests {
         .execute(&fresh)
         .await?;
         ensure!(owner.pending(&fresh).await.is_err());
-        ensure!(owner.release_resolved(&fresh, orphan).await.is_err());
+        ensure!(owner.release_resolved(&fresh, orphan, None).await.is_err());
         ensure!(blocked(&fresh).await?);
         sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", orphan.gid()))
             .execute(&fresh)
@@ -531,12 +563,28 @@ mod tests {
             .to_string()
             .contains("unresolved earlier admission generation"));
         // The test never submitted the original batch to Raft.
-        owner.release_resolved(&fresh, pending[0].ticket).await?;
+        owner
+            .release_resolved(&fresh, pending[0].ticket, None)
+            .await?;
         let Outcome::Prepared(new_ticket, _) = other.prepare(&fresh, next, unrelated()).await?
         else {
             anyhow::bail!("successor blocked after resolution")
         };
-        other.release_resolved(&fresh, new_ticket).await?;
+        let mut conn = fresh.acquire().await?;
+        new_ticket.seal(&mut conn, None, true).await?;
+        drop(conn);
+        ensure!(other.pending(&fresh).await?[0].payload == Payload::Closed);
+        let late = Claim {
+            request: *next.request_id.as_bytes(),
+            writer_term: 2,
+            channel: 8,
+            messages: vec![(3, [3; 32])],
+        };
+        ensure!(other
+            .bind_payloads(&fresh, new_ticket, &late)
+            .await
+            .is_err());
+        other.release_resolved(&fresh, new_ticket, None).await?;
         ensure!(other.recovery_inventory(&fresh).await?.is_empty());
         // Cancellation before PREPARE must retire the session and release
         // both the row lock and the shared drain lock, without issuing a ticket.

@@ -595,6 +595,7 @@ pub mod identity_record;
 pub mod relationship_record;
 #[cfg(feature = "identity-records")]
 pub mod session_record;
+pub mod admission_claim;
 pub mod timeline;
 /// Opt-in diagnostics shared by the Gate and Msg binaries.
 pub mod timing;
