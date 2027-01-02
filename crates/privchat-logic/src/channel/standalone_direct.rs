@@ -32,12 +32,7 @@ impl DirectRow {
                 && source_id.is_none_or(|s| s.chars().count() <= 256 && !s.contains('\0')),
             "invalid Direct request"
         );
-        // Keep the old repository's lock key during a standalone upgrade.
-        let key = (left << 32) ^ (right & 0xffff_ffff);
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
+        lock_pair(tx,left,right).await?;
         // Keep account access read-only for the standalone channel writer.
         let users: Vec<(i64, i16)> = sqlx::query_as(
             "SELECT user_id,user_type FROM privchat_users
@@ -103,4 +98,10 @@ impl DirectRow {
         ensure!(row.sync_version > 0, "invalid Direct version");
         Ok((row, data[0] == 2))
     }
+}
+
+pub(super) async fn lock_pair(tx: &mut Transaction<'_,Postgres>, left:i64, right:i64) -> Result<()> {
+    let key = (left << 32) ^ (right & 0xffff_ffff);
+    sqlx::query("SELECT pg_advisory_xact_lock($1)").bind(key).execute(&mut **tx).await?;
+    Ok(())
 }

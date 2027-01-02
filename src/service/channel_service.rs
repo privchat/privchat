@@ -1563,6 +1563,13 @@ impl ChannelService {
         Ok((channel_id, created))
     }
 
+    pub(crate) async fn publish_bot_direct(&self, user: u64, bot: u64, channel: u64, created: bool) {
+        self.direct_channel_index.write().await.insert(Self::make_direct_key(user, bot), channel);
+        if created {
+            self.announce_direct_channel_created(user, bot, channel).await;
+        }
+    }
+
     pub async fn get_or_create_direct_channel(
         &self,
         user_id: u64,

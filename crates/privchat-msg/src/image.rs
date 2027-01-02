@@ -77,6 +77,7 @@ enum Operation {
     GroupProfile(Box<group_record::GroupProfile>),
     GroupJoinNotice(Box<group_record::GroupJoinNotice>),
     CreateGroup(Box<channel_record::CreateGroup>),
+    BotFollow(Box<channel_record::BotFollow>),
     CreateDirect(channel_record::CreateDirect),
     RepairDirect(channel_record::RepairDirect),
     Preference(channel_record::Preference),
@@ -167,6 +168,10 @@ fn inspect(operation: Operation) -> Result<(Effects, Metadata)> {
             change.validate()?;
             Some(change.channel as u64)
         }
+        Operation::BotFollow(change) => {
+            change.validate()?;
+            Some(change.channel as u64)
+        }
         Operation::CreateDirect(change) => {
             change.validate()?;
             Some(change.channel as u64)
@@ -252,6 +257,19 @@ mod tests {
     use crate::storage::suffix::Timeline;
     use crate::storage::Reader;
     type Decoder = RemoteDecoder<Reader>;
+
+    #[test]
+    fn bot_follow_is_bound_to_the_direct_partition() -> Result<()> {
+        let raw = br#"{"BotFollow":{"user":9,"bot":12,"channel":45,"id":4,"at":10,"follow":false,"previous":[1,45],"direct":"Existing"}}"#;
+        let (effects,meta)=common(raw)?;
+        assert!(effects.requires_projection && effects.position.is_none());
+        assert_eq!(meta.partition,Some(channel_partition(45)));
+        assert_eq!(Decoder::decode(raw.to_vec())?.into_wire()?,raw);
+        let mut bad: serde_json::Value=serde_json::from_slice(raw)?;
+        bad["BotFollow"]["previous"][1]=46.into();
+        assert!(common(&serde_json::to_vec(&bad)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn search_policy_requires_projection_and_no_pts() -> Result<()> {

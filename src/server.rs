@@ -391,6 +391,7 @@ impl ChatServer {
             }
             anyhow::ensure!(self.room_access.authority.set((view.clone(), false)).is_ok(),
                 "duplicate Room authority");
+            anyhow::ensure!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account writer");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -435,6 +436,7 @@ impl ChatServer {
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
+            assert!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account planner");
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.login_log_repository.planner.set(view.clone()).is_ok(), "duplicate login planner configuration");
             self.device_manager_db.sessions.configure(view.clone()).expect("duplicate session configuration");
@@ -1740,9 +1742,6 @@ impl ChatServer {
             )),
         );
 
-        // Bot follow 关系仓库（spec SERVICE_ACCOUNT_FOLLOW_SPEC §4）
-        let bot_follow_repository =
-            Arc::new(crate::repository::BotFollowRepository::new(pool.clone()));
 
         // 初始化 RPC 系统
         info!("🔧 初始化 RPC 系统...");
@@ -1784,7 +1783,6 @@ impl ChatServer {
             user_service.clone(),
             qr_login_service.clone(),
             qr_login_publisher.clone(),
-            bot_follow_repository.clone(),
             server_event_client.clone(),
         );
         crate::rpc::init_rpc_system(rpc_services).await?;

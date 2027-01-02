@@ -86,6 +86,8 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    OwnProfile(&'a [u8], bool),
+    BotFollow(&'a [u8], bool),
     Reaction(&'a [u8], u8),
     Revoke(&'a [u8], bool),
     AdminMessages(&'a [u8]),
@@ -276,6 +278,16 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::OwnProfile(data, plan) => {
+                ensure!((10..=65536).contains(&data.len()), "invalid profile size");
+                b.put_u8(if plan {130} else {129});
+                b.put_slice(data);
+            }
+            Self::BotFollow(data, plan) => {
+                ensure!(data.len()==17 && data[16]<=1, "invalid bot request");
+                b.put_u8(if plan {128} else {127});
                 b.put_slice(data);
             }
             Self::Reaction(data, method) => {
@@ -643,6 +655,14 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if matches!(kind,129|130) {
+            ensure!((10..=65536).contains(&r.0.len()), "invalid profile size");
+            return Ok((token, Self::OwnProfile(r.0,kind==130)));
+        }
+        if matches!(kind,127|128) {
+            ensure!(r.0.len()==17 && r.0[16]<=1, "invalid bot request");
+            return Ok((token, Self::BotFollow(r.0,kind==128)));
+        }
         if kind == 126 {
             let op = r.byte()?;
             ensure!(op <= 2 && r.0.is_empty(), "invalid search policy");
@@ -1616,6 +1636,20 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn own_profile(&self, data: &[u8], plan: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::OwnProfile(data,plan), self.trace).await?;
+        ensure!(reply.len()<=192*1024 && reply.starts_with(data)
+            && reply.get(data.len())==Some(&u8::from(plan)), "profile refused or mismatched");
+        Ok(reply)
+    }
+
+    pub async fn bot_follow(&self, data: &[u8], plan: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::BotFollow(data,plan), self.trace).await?;
+        ensure!((22..=4096).contains(&reply.len()) && reply.starts_with(data)
+            && reply[17]==u8::from(plan), "bot operation refused or mismatched");
+        Ok(reply)
+    }
+
     pub async fn reaction(&self, data: &[u8], method: u8) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::Reaction(data, method), self.trace).await?;
         ensure!(reply.len() <= 3 * MAX_COMMIT && reply.starts_with(data)

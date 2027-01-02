@@ -26,6 +26,7 @@ mod standalone_direct;
 mod ready_direct;
 mod group_plan;
 pub mod account_detail;
+pub mod bot;
 pub mod device_list;
 pub mod account_search;
 pub mod cursors;

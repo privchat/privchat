@@ -31,43 +31,15 @@ pub async fn handle(
         return Err(RpcError::validation("bot_user_id 不能为 0".to_string()));
     }
 
-    let existing = services
-        .bot_follow_repository
-        .find(user_id, bot_user_id)
-        .await
-        .map_err(|e| RpcError::internal(format!("查询 bot follow 关系失败: {}", e)))?;
-
-    let existing = match existing {
-        Some(rec) if rec.is_followed() => rec,
-        _ => {
-            // 没有 follow 关系或已 unfollow — 幂等返回。
-            let response = BotUnfollowResponse {
-                bot_user_id,
-                channel_id: 0,
-                unfollowed: false,
-            };
-            return Ok(json!(response));
-        }
-    };
-
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let affected = services
-        .bot_follow_repository
-        .set_unfollowed(user_id, bot_user_id, now_ms)
-        .await
-        .map_err(|e| RpcError::internal(format!("更新 bot follow 关系失败: {}", e)))?;
-
-    if affected == 0 {
-        // 并发翻转过；视作 idempotent。
-        let response = BotUnfollowResponse {
+    let (channel_id, changed, now_ms) =
+        super::change(&services, user_id, bot_user_id, false).await?;
+    if !changed {
+        return Ok(json!(BotUnfollowResponse {
             bot_user_id,
-            channel_id: existing.channel_id as u64,
-            unfollowed: false,
-        };
-        return Ok(json!(response));
+            channel_id,
+            unfollowed: false
+        }));
     }
-
-    let channel_id = existing.channel_id as u64;
 
     // Emit server event `bot.unfollowed` — best-effort fire-and-forget
     // (spec SERVER_EVENT_DISPATCH_SPEC §6)。

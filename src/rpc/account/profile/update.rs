@@ -20,28 +20,7 @@ use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
 use serde_json::{json, Value};
 
-/// 昵称上限。按**字符**算，不是字节：按字节算的话中文只能填三分之一。
-pub const DISPLAY_NAME_MAX_CHARS: usize = 32;
-
-/// 校验并归一化昵称。`Ok(None)` = 清空昵称。
-pub fn normalize_display_name(raw: &str) -> Result<Option<String>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().count() > DISPLAY_NAME_MAX_CHARS {
-        return Err(format!(
-            "昵称最多 {} 个字符（当前 {}）",
-            DISPLAY_NAME_MAX_CHARS,
-            trimmed.chars().count()
-        ));
-    }
-    // 控制字符会把一行昵称变成多行、或在列表里伪造空白，UI 层挡不干净。
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("昵称不能包含控制字符".to_string());
-    }
-    Ok(Some(trimmed.to_string()))
-}
+pub use privchat_logic::identity::account::profile::{normalize_display_name, DISPLAY_NAME_MAX_CHARS};
 
 fn optional_str(body: &Value, key: &str) -> Option<String> {
     body.get(key)
@@ -90,8 +69,7 @@ pub async fn handle(
         ));
     }
 
-    let user_service = crate::service::UserService::new(services.user_repository.clone());
-    let updated = user_service
+    let updated = services.user_service
         .update_own_profile(
             user_id,
             // 外层 Option = 本次改不改；内层 = 改成什么（None 表示清空）。
@@ -112,10 +90,10 @@ pub async fn handle(
 
     Ok(json!({
         "status": "success",
-        "user_id": updated.id.to_string(),
+        "user_id": user_id.to_string(),
         "display_name": updated.display_name,
         "avatar_url": updated.avatar_url,
-        "timestamp": chrono::Utc::now().timestamp_millis(),
+        "timestamp": updated.updated_at,
     }))
 }
 

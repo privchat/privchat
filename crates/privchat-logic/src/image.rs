@@ -62,6 +62,7 @@ pub enum Image {
     LoginAudit(login::LoginAudit),
     Device(Box<device::DeviceChange>),
     Relationship(Box<relationship::Relationship>),
+    BotFollow(Box<privchat_internal::channel_record::BotFollow>),
     CreateDirect(channel::CreateDirect),
     Membership(membership::Membership),
     Mute {
@@ -103,6 +104,7 @@ impl Image {
             Self::Relationship(r) => r.key(),
             Self::Preference(c) => u64::try_from(c.channel)?,
             Self::RepairDirect(c) => u64::try_from(c.channel)?,
+            Self::BotFollow(c) => u64::try_from(c.channel)?,
             Self::CreateDirect(c) => u64::try_from(c.channel)?,
             Self::CreateGroup(c) => u64::try_from(c.channel)?,
             Self::Delivered(r) => r.channel_id,
@@ -170,6 +172,7 @@ impl Image {
         if let Self::PlatformSearch { at, .. } = self {
             anyhow::ensure!(*at > 0, "invalid platform setting timestamp");
         }
+        if let Self::BotFollow(c) = self { return c.validate(); }
         if let Self::Account(a) = self {
             return a.validate();
         }
@@ -226,6 +229,7 @@ impl Image {
             }
             Self::GroupProfile(p) => persist_profile(p, tx).await,
             Self::Push(p) => push::persist(p, tx).await,
+            Self::BotFollow(c) => channel::bot::persist(c,tx).await,
             Self::Account(a) => a.persist(tx).await,
             Self::PlatformSearch { enabled, at } => {
                 crate::privacy::persist_search(tx,*enabled,*at).await?;

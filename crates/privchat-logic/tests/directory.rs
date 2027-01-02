@@ -953,6 +953,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let pages = EntityReads { pool: &pool, remote: Some(Remote { view: &lease, trace }) };
         let local_pages = EntityReads { pool: &pool, remote: None };
         let uid = owner as u64;
+        Box::pin(check_own_profile(&pool,&pages,true)).await?;
+        Box::pin(check_bot(&pool,&pages,true)).await?;
         let gid = group_id as u64;
         sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content)
             VALUES ($1,$1,$2,1,0,repeat('x',80)||'needle红包'||repeat('y',80))")
@@ -2015,6 +2017,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(gate_search.revoke(privchat_logic::message_commit::revoke::Request::admin(gid,uid,77222223),true).await.is_err());
         assert!(gate_search.admin_messages(privchat_logic::admin_messages::Request::Detail(gid)).await.is_err());
         assert!(gate_search.group_settings(gid, member as u64).await.is_err());
+        assert!(gate_search.bot_follow(privchat_logic::channel::bot::Request{user:77100661,bot:77100662,follow:false},true).await.is_err());
         assert!(gate_search.group_policy(gid).await.is_err());
         assert!(gate_search.history_page(first_page).await.is_err());
         assert!(gate_search.visible_heads(searcher, &many).await.is_err());
@@ -4191,6 +4194,8 @@ async fn restricted_membership_writer() -> Result<()> {
 
 async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::entities::Reads<'_>) -> Result<()> {
     use privchat_logic::membership::admin::{Action::*, Outcome::*};
+    Box::pin(check_own_profile(pool,reads,false)).await?;
+    Box::pin(check_bot(pool,reads,false)).await?;
     Box::pin(check_privacy_writer(pool,reads)).await?;
     let (g, owner, peer) = (77100110i64, 77100001i64, 77100003i64);
     sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'members',$2,'members_fixture')")
@@ -4493,5 +4498,230 @@ async fn check_privacy_writer(
     .fetch_one(pool)
     .await?;
     assert_eq!(unknown, 42);
+    Ok(())
+}
+
+async fn check_bot(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    regional: bool,
+) -> Result<()> {
+    use privchat_internal::channel_record::BotDirect;
+    use privchat_logic::{
+        channel::bot::{Outcome, Request},
+        image::Image,
+    };
+    let q = Request {
+        user: 77100661,
+        bot: 77100662,
+        follow: true,
+    };
+    let off = Request { follow: false, ..q };
+    for (id, kind) in [(q.user, 0i16), (q.bot, 2)] {
+        sqlx::query("INSERT INTO privchat_users(user_id,user_type,status,username,qr_key) VALUES($1,$2,0,$3,$3)")
+            .bind(id).bind(kind).bind(format!("bot_{id}")).execute(pool).await?;
+    }
+    let run = |q| reads.bot_follow(q, regional);
+    assert!(matches!(run(off).await?, Outcome::NotFollowing));
+    assert!(matches!(
+        run(Request { bot: 77100663, ..q }).await?,
+        Outcome::Missing
+    ));
+    assert!(matches!(
+        run(Request {
+            user: q.bot,
+            bot: q.user,
+            ..q
+        })
+        .await?,
+        Outcome::NotBot
+    ));
+    assert!(run(Request { user: q.bot, ..q }).await.is_err());
+    if reads.remote.is_some() {
+        assert!(reads.bot_follow(q, !regional).await.is_err());
+    }
+    let count = || {
+        sqlx::query_scalar::<_,i64>("SELECT count(*) FROM privchat_channels WHERE direct_user1_id=$1 AND direct_user2_id=$2")
+        .bind(q.user).bind(q.bot).fetch_one(pool)
+    };
+    sqlx::query("ALTER TABLE privchat_bot_follow ADD CONSTRAINT deny_test_bot CHECK(bot_user_id<>77100662) NOT VALID").execute(pool).await?;
+    assert!(run(q).await.is_err());
+    sqlx::query("ALTER TABLE privchat_bot_follow DROP CONSTRAINT deny_test_bot")
+        .execute(pool)
+        .await?;
+    assert_eq!(count().await?, 0);
+    let first = if regional {
+        let Outcome::Apply(first) = run(q).await? else {
+            panic!("missing bot plan")
+        };
+        assert_eq!(count().await?, 0);
+        first
+    } else {
+        let (a, b) = tokio::try_join!(run(q), run(q))?;
+        match (a, b) {
+            (Outcome::Apply(c), Outcome::Already { channel, .. })
+            | (Outcome::Already { channel, .. }, Outcome::Apply(c)) => {
+                assert_eq!(c.channel, channel);
+                c
+            }
+            _ => panic!("duplicate bot subscription"),
+        }
+    };
+    assert!(first.changed() && matches!(first.direct, BotDirect::New(_)));
+    let project = |change| async move {
+        if regional {
+            let data = serde_json::to_vec(&Image::BotFollow(Box::new(change)))?;
+            let image: Image = serde_json::from_slice(&data)?;
+            let mut tx = pool.begin().await?;
+            image.persist(&mut tx).await?;
+            tx.commit().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    project(first.clone()).await?;
+    assert_eq!(count().await?, 1);
+    let channel = first.channel;
+    assert!(matches!(run(q).await?,Outcome::Already{channel:c,..} if c==channel));
+    sqlx::query(
+        "UPDATE privchat_user_channels SET is_pinned=true WHERE channel_id=$1 AND user_id=$2",
+    )
+    .bind(channel)
+    .bind(q.user)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM privchat_user_channels WHERE channel_id=$1 AND user_id=$2")
+        .bind(channel)
+        .bind(q.bot)
+        .execute(pool)
+        .await?;
+    let Outcome::Apply(repair) = run(q).await? else {
+        panic!("missing repair")
+    };
+    assert!(!repair.changed() && matches!(repair.direct, BotDirect::Repair(_)));
+    project(repair).await?;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, bool)>(
+            "SELECT count(*),bool_or(is_pinned) FROM privchat_user_channels WHERE channel_id=$1"
+        )
+        .bind(channel)
+        .fetch_one(pool)
+        .await?,
+        (2, true)
+    );
+    sqlx::query("UPDATE privchat_users SET status=1 WHERE user_id=$1")
+        .bind(q.bot)
+        .execute(pool)
+        .await?;
+    assert!(matches!(run(q).await?, Outcome::Disabled));
+    let Outcome::Apply(cancel) = run(off).await? else {
+        panic!("missing unfollow")
+    };
+    assert_eq!(cancel.id, first.id);
+    project(cancel.clone()).await?;
+    assert!(matches!(run(off).await?, Outcome::NotFollowing));
+    if regional {
+        assert!(project(cancel).await.is_err());
+    }
+    sqlx::query("UPDATE privchat_users SET status=0 WHERE user_id=$1")
+        .bind(q.bot)
+        .execute(pool)
+        .await?;
+    let Outcome::Apply(revive) = run(q).await? else {
+        panic!("missing revive")
+    };
+    assert!(revive.changed() && revive.id == first.id && revive.channel == channel);
+    project(revive).await?;
+    assert_eq!(count().await?, 1);
+    Ok(())
+}
+
+async fn check_own_profile(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    regional: bool,
+) -> Result<()> {
+    use privchat_logic::identity::account::profile::Request;
+    let user = 77100777i64;
+    sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key,avatar_url,privacy_settings) VALUES($1,'my_profile','my_profile','old',jsonb_build_object('future',42))")
+        .bind(user).execute(pool).await?;
+    let name = || Request {
+        user,
+        display_name: Some("  昵称  ".into()),
+        avatar_url: None,
+    };
+    let avatar = || Request {
+        user,
+        display_name: None,
+        avatar_url: Some("new".into()),
+    };
+    if reads.remote.is_some() {
+        assert!(reads.own_profile(name(), !regional).await.is_err());
+    }
+    assert!(reads
+        .own_profile(
+            Request {
+                user: i64::MAX,
+                ..name()
+            },
+            regional
+        )
+        .await?
+        .is_none());
+    assert!(reads
+        .own_profile(
+            Request {
+                display_name: Some("x".repeat(33)),
+                ..name()
+            },
+            regional
+        )
+        .await
+        .is_err());
+    let row = || {
+        sqlx::query_as::<_,(Option<String>,String,i64,i32)>("SELECT display_name,avatar_url,sync_version,(privacy_settings->>'future')::int FROM privchat_users WHERE user_id=$1").bind(user).fetch_one(pool)
+    };
+    let before = row().await?;
+    if regional {
+        let (profile, delta) = reads.own_profile(name(), true).await?.unwrap();
+        assert_eq!(profile.display_name.as_deref(), Some("昵称"));
+        assert_eq!(profile.avatar_url.as_deref(), Some("old"));
+        assert_eq!(row().await?, before);
+        let change = delta.unwrap();
+        assert_eq!(change.fields.len(), 3);
+        assert!(change.fields.contains_key("display_name"));
+        let stale = reads.own_profile(avatar(), true).await?.unwrap().1.unwrap();
+        let mut tx = pool.begin().await?;
+        change.persist(&mut tx).await?;
+        tx.commit().await?;
+        let mut tx = pool.begin().await?;
+        assert!(stale.persist(&mut tx).await.is_err());
+        tx.rollback().await?;
+        let next = reads.own_profile(avatar(), true).await?.unwrap().1.unwrap();
+        let mut tx = pool.begin().await?;
+        next.persist(&mut tx).await?;
+        tx.commit().await?;
+    } else {
+        let (a, b) = tokio::try_join!(
+            reads.own_profile(name(), false),
+            reads.own_profile(avatar(), false)
+        )?;
+        assert!(a.unwrap().1.is_none() && b.unwrap().1.is_none());
+    }
+    let (n, a, v, extra) = row().await?;
+    assert_eq!(n.as_deref(), Some("昵称"));
+    assert_eq!(a, "new");
+    assert!(v > before.2 && extra == 42);
+    let (cleared, _) = reads
+        .own_profile(
+            Request {
+                display_name: Some(" ".into()),
+                ..name()
+            },
+            regional,
+        )
+        .await?
+        .unwrap();
+    assert!(cleared.display_name.is_none());
+    assert_eq!(cleared.avatar_url.as_deref(), Some("new"));
     Ok(())
 }

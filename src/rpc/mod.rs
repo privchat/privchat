@@ -161,8 +161,6 @@ pub struct RpcServiceContext {
     pub qr_login_service: Arc<QrLoginService>,
     /// 扫码登录的 unauth 推送 publisher（spec QR_API §5）
     pub qr_login_publisher: Arc<QrLoginPublisher>,
-    /// Bot follow 关系仓库
-    pub bot_follow_repository: Arc<crate::repository::BotFollowRepository>,
     /// Server event 通用出站 client (spec SERVER_EVENT_DISPATCH_SPEC §3)；
     /// `None` = 未配 `[server_event]` 表，业务点会跳过 best-effort 通知。
     /// 任何 server 内部 emit 的事件（bot.followed / bot.unfollowed / ...）都通过它。
@@ -208,7 +206,6 @@ impl RpcServiceContext {
         user_service: Arc<UserService>,
         qr_login_service: Arc<QrLoginService>,
         qr_login_publisher: Arc<QrLoginPublisher>,
-        bot_follow_repository: Arc<crate::repository::BotFollowRepository>,
         server_event_client: Option<Arc<crate::server_event::ServerEventClient>>,
     ) -> Self {
         Self {
@@ -249,7 +246,6 @@ impl RpcServiceContext {
             user_service,
             qr_login_service,
             qr_login_publisher,
-            bot_follow_repository,
             server_event_client,
         }
     }

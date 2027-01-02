@@ -64,12 +64,28 @@ PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-releas
 GRANT SELECT(unread_count,updated_at), UPDATE(unread_count,updated_at)
     ON privchat_user_channels TO message_writer;
 GRANT UPDATE(revoked,revoked_at,revoked_by,updated_at) ON privchat_messages TO message_writer;
+GRANT SELECT,INSERT,UPDATE(channel_id,status,followed_at,unfollowed_at,updated_at) ON privchat_bot_follow TO message_writer;
+GRANT USAGE ON SEQUENCE privchat_bot_follow_id_seq TO message_writer;
+GRANT INSERT(direct_user1_id,direct_user2_id,create_source,create_source_id) ON privchat_channels TO message_writer;
+GRANT SELECT(display_name,avatar_url,updated_at,sync_version),UPDATE(display_name,avatar_url,updated_at) ON privchat_users TO message_writer;
 GRANT SELECT(privacy_settings),UPDATE(privacy_settings) ON privchat_users TO message_writer;
 GRANT SELECT(key,value,updated_at),INSERT,UPDATE(value,updated_at) ON privchat_platform_settings TO message_writer;
 GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_message_reactions TO message_writer;
 GRANT SELECT(channel_id,user_id,last_read_pts) ON privchat_channel_read_cursor TO message_writer;
 GRANT SELECT(channel_id,user_id,joined_pts,left_pts) ON privchat_channel_membership_interval TO message_writer;
 ```
+
+### Bot 关注与个人资料
+
+四服务单 Msg 需在同一组 Logic 上配置频道读写与消息写者，并同时启用
+`PRIVCHAT_REMOTE_CHANNELS=1` 和 `PRIVCHAT_REMOTE_MESSAGE_COMMIT=1`。
+Bot 关注在单个事务内创建或修复私聊并更新关注关系，账号搜索和详情读取相同主库。
+取消关注保留私聊。个人资料仅允许本人改昵称、头像，字段缺省保持原值，空白清空。
+Logic 错误不回退到 Msg 本地数据库。
+
+单 Region 启用前必须统一更新支持 `BotFollow` 的投票节点、Logic 投影器和恢复工具。
+关注记录与私聊按频道分区投影，资料更新沿用分区 0 的 `Account` 增量。
+两者均不分配聊天 PTS。客户端 RPC 保持原有请求和响应结构。
 
 ### 隐私设置与用户名搜索
 

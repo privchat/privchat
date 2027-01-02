@@ -32,6 +32,8 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     ApprovalWrite(&'a [u8]),
+    OwnProfile(&'a [u8]),
+    BotFollow(&'a [u8]),
     Reaction(&'a [u8]),
     Privacy(i64, u8, u8),
     PlatformSearch(bool),
@@ -155,6 +157,8 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::OwnProfile(data) => crate::identity::account::profile::serve(&mut tx, data, false).await?,
+        Command::BotFollow(data) => crate::channel::bot::serve(&mut tx, data, false).await?,
         Command::Reaction(data) => crate::message_commit::reaction::serve(&mut tx, data, 122).await?,
         Command::Privacy(user,mask,values) => crate::privacy::plan::commit(&mut tx,user,mask,values).await?,
         Command::PlatformSearch(enabled) => {

@@ -137,3 +137,57 @@ impl Preference {
         Ok(())
     }
 }
+
+/// A Bot subscription and its Direct channel share one projection boundary.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BotFollow {
+    pub user: i64,
+    pub bot: i64,
+    pub channel: i64,
+    pub id: i64,
+    pub at: i64,
+    pub follow: bool,
+    /// Status and channel of the existing subscription, if any.
+    pub previous: Option<(i16, i64)>,
+    pub direct: BotDirect,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum BotDirect {
+    Existing,
+    New(CreateDirect),
+    Repair(RepairDirect),
+}
+
+impl BotFollow {
+    pub fn changed(&self) -> bool {
+        self.previous.map(|p| p.0) != Some(i16::from(self.follow))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.user > 0 && self.bot > 0 && self.user != self.bot
+            && self.channel > 0 && self.id > 0 && self.at > 0, "invalid bot subscription");
+        if let Some((status, channel)) = self.previous {
+            ensure!(matches!(status, 0 | 1) && channel > 0, "invalid bot predecessor");
+        }
+        if !self.follow {
+            ensure!(self.previous == Some((1,self.channel)) && matches!(self.direct,BotDirect::Existing),
+                "invalid unfollow");
+        }
+        let pair = (self.user.min(self.bot), self.user.max(self.bot), self.channel);
+        match &self.direct {
+            BotDirect::New(d) => {
+                d.validate()?;
+                ensure!((d.left,d.right,d.channel)==pair && d.source.as_deref()==Some("bot_follow")
+                    && d.source_id.is_none(), "invalid bot direct");
+            }
+            BotDirect::Repair(d) => {
+                d.validate()?;
+                ensure!((d.left,d.right,d.channel)==pair, "invalid bot repair");
+            }
+            BotDirect::Existing => ensure!(self.changed() || self.previous != Some((1,self.channel)),
+                "redundant bot record"),
+        }
+        Ok(())
+    }
+}

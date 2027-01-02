@@ -1,5 +1,6 @@
 //! All accounts share one logical partition so release and reuse of a unique
 //! username, phone, email or QR key replay in their original order.
+pub mod profile;
 use anyhow::{ensure, Result};
 use privchat_internal::identity_record::{self as record, version, Row};
 use serde::{Deserialize, Serialize};

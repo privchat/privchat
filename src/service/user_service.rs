@@ -405,38 +405,22 @@ impl UserService {
         user_id: u64,
         display_name: Option<String>,
         avatar_url: Option<String>,
-    ) -> Result<User, ServerError> {
-        let mut user = self
-            .find_by_id(user_id)
-            .await?
-            .ok_or_else(|| ServerError::NotFound(format!("用户 {} 不存在", user_id)))?;
-
-        if let Some(display_name) = display_name {
-            let trimmed = display_name.trim();
-            user.display_name = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
+    ) -> Result<privchat_logic::identity::account::profile::Profile, ServerError> {
+        use crate::regional::{self, SubmitImage};
+        use privchat_logic::identity::account::profile::Request;
+        let order = regional::order().await.map_err(regional::failure)?;
+        let request = Request {
+            user: user_id.try_into().map_err(regional::failure)?,
+            display_name,
+            avatar_url,
+        };
+        let (profile, delta) = self.user_repository.account_operations()
+            .own_profile(request, order.is_some()).await.map_err(regional::failure)?
+            .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")))?;
+        if let Some(delta) = delta {
+            regional::Image::Account(Box::new(delta)).submit_projected().await.map_err(regional::failure)?;
         }
-        if let Some(avatar_url) = avatar_url {
-            let trimmed = avatar_url.trim();
-            user.avatar_url = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-        }
-
-        // 与 update_user_admin 同样的理由：sync_version 由 DB trigger 分配，
-        // 客户端增量同步只看它，这里的 updated_at 仅用于审计。
-        user.updated_at = chrono::Utc::now();
-
-        self.user_repository
-            .update(&user)
-            .await
-            .map(|_| user)
-            .map_err(|e| ServerError::Database(format!("更新个人资料失败: {}", e)))
+        Ok(profile)
     }
 
     /// `username` 不做业务校验（spec MODULE_MEMBER_PROFILE_SPEC §7.1）；

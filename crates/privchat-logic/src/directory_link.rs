@@ -263,6 +263,13 @@ impl ModerationService {
              AND has_table_privilege('privchat_platform_settings','INSERT')
              AND has_column_privilege('privchat_platform_settings','value','UPDATE')
              AND has_column_privilege('privchat_platform_settings','updated_at','UPDATE')
+             AND has_column_privilege('privchat_users','display_name','UPDATE')
+             AND has_column_privilege('privchat_users','avatar_url','UPDATE')
+             AND has_column_privilege('privchat_users','sync_version','SELECT')
+             AND has_table_privilege('privchat_bot_follow','SELECT')
+             AND has_table_privilege('privchat_bot_follow','INSERT')
+             AND has_column_privilege('privchat_bot_follow','status','UPDATE')
+             AND has_sequence_privilege('privchat_bot_follow_id_seq','USAGE')
              AND has_table_privilege('privchat_messages','INSERT')
              AND has_table_privilege('privchat_message_dedup','DELETE')
              AND has_any_column_privilege('privchat_message_dedup','UPDATE')
@@ -575,6 +582,8 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::OwnProfile(..) => "own_profile",
+                Query::BotFollow(..) => "bot_follow",
                 Query::Reaction(..) => "reaction",
                 Query::Revoke(..) => "revoke",
                 Query::CommitGroup(..) => "commit_group",
@@ -1029,6 +1038,22 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::snapshot::serve(pool, channel, sender).await?
             }
+            Query::OwnProfile(data,true) => {
+                let pool = self.planner.as_ref().context("profile planner disabled")?;
+                crate::identity::account::profile::preview(pool,data).await?
+            }
+            Query::OwnProfile(data,false) => {
+                let pool = self.commits.as_ref().context("profile writer disabled")?;
+                login_writer::commit_command(pool,d,who,token,login_writer::Command::OwnProfile(data)).await?
+            }
+            Query::BotFollow(data,true) => {
+                let pool = self.planner.as_ref().context("bot planner disabled")?;
+                crate::channel::bot::preview(pool,data).await?
+            }
+            Query::BotFollow(data,false) => {
+                let pool = self.commits.as_ref().context("bot writer disabled")?;
+                login_writer::commit_command(pool,d,who,token,login_writer::Command::BotFollow(data)).await?
+            }
             Query::Reaction(data,122) => {
                 let pool = self.commits.as_ref().context("reaction writer disabled")?;
                 login_writer::commit_command(pool,d,who,token,login_writer::Command::Reaction(data)).await?
@@ -1347,7 +1372,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

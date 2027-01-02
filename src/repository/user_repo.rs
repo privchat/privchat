@@ -28,6 +28,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct UserRepository {
     pool: Arc<PgPool>,
+    pub(crate) account_writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
 }
 
 pub struct RelatedUserSyncEntry {
@@ -47,7 +48,17 @@ pub struct GroupMemberUserProjection {
 impl UserRepository {
     /// 创建新的用户仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool }
+        Self { pool, account_writer: Arc::default() }
+    }
+
+    pub(crate) fn account_operations(&self) -> privchat_logic::channel::entities::Reads<'_> {
+        privchat_logic::channel::entities::Reads {
+            pool: &self.pool,
+            remote: self.account_writer.get().map(|view| privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            }),
+        }
     }
 
     /// 根据ID查找用户
