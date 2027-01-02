@@ -4120,7 +4120,12 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     sqlx::query("INSERT INTO privchat_channel_participants(channel_id,user_id,role) VALUES($1,$2,0)")
         .bind(g).bind(owner).execute(pool).await?;
     let write = |user, action| reads.standalone_member(g,user,action);
-    assert_eq!(write(peer, Add).await?, Applied);
+    assert_eq!(write(peer, Invite {admin:false, inviter:peer}).await?, Denied);
+    assert_eq!(write(peer, Invite {admin:true, inviter:owner}).await?, Applied);
+    assert_eq!(write(peer, Kick(77100002)).await?, Denied);
+    assert_eq!(write(peer, Kick(owner)).await?, Applied);
+    assert_eq!(write(peer, Invite {admin:false, inviter:owner}).await?, Applied);
+    assert_eq!(write(peer, Invite {admin:true, inviter:peer}).await?, Denied);
     assert_eq!(write(peer, Add).await?, Duplicate);
     assert_eq!(write(owner, Remove).await?, Invalid);
     assert_eq!(write(peer, Role {admin:true, operator:Some(peer)}).await?, Denied);

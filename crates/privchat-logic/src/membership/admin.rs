@@ -16,6 +16,8 @@ pub enum Outcome {
 #[derive(Clone, Copy)]
 pub enum Action {
     Add,
+    Invite { admin: bool, inviter: i64 },
+    Kick(i64),
     Remove,
     Role { admin: bool, operator: Option<i64> },
     Transfer(i64),
@@ -24,6 +26,14 @@ pub enum Action {
 impl Action {
     fn encode(self, group: i64, user: i64) -> Result<[u8; 25]> {
         let (op, actor) = match self {
+            Self::Invite { admin, inviter } => {
+                ensure!(inviter > 0, "invalid inviter");
+                (if admin { 8 } else { 7 }, inviter)
+            }
+            Self::Kick(actor) => {
+                ensure!(actor > 0, "invalid moderator");
+                (9, actor)
+            }
             Self::Add => (1, 0),
             Self::Remove => (2, 0),
             Self::Role { admin, operator } => {
@@ -60,30 +70,56 @@ async fn apply(tx: &mut Transaction<'_, Postgres>, data: &[u8]) -> Result<Outcom
             && match op {
                 1 | 2 => user > 0 && actor == 0,
                 3 | 4 => user > 0 && actor >= 0,
-                5 => user > 0 && actor > 0,
+                5 | 7..=9 => user > 0 && actor > 0,
                 6 => user == 0 && actor == 0,
                 _ => false,
             },
         "invalid membership command"
     );
-    let state:Option<(i64,Option<i16>)>=sqlx::query_as("SELECT g.owner_id,
-        (SELECT role FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL)
+    let state: Option<i64> = sqlx::query_scalar(
+        "SELECT g.owner_id
         FROM privchat_channels c JOIN privchat_groups g USING(group_id)
-        WHERE c.channel_id=$1 AND c.group_id=$1 AND c.channel_type=1 FOR UPDATE OF c,g")
-        .bind(group).bind(user).fetch_optional(&mut **tx).await?;
-    let Some((owner, role)) = state else {
+        WHERE c.channel_id=$1 AND c.group_id=$1 AND c.channel_type=1 FOR UPDATE OF c,g",
+    )
+    .bind(group)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(owner) = state else {
         return Ok(Outcome::Missing);
     };
+    // A lock wait may span a membership change. Read roles in a fresh
+    // READ COMMITTED statement after acquiring both parent locks.
+    let role: Option<i16> = sqlx::query_scalar(
+        "SELECT role FROM privchat_group_members
+        WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL",
+    )
+    .bind(group)
+    .bind(user)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if matches!(op, 7..=9) {
+        let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_group_members m
+            JOIN privchat_groups g USING(group_id) WHERE m.group_id=$1 AND m.user_id=$2 AND m.left_at IS NULL
+            AND (m.role IN (0,1) OR ($3 AND g.allow_member_invite)))")
+            .bind(group).bind(actor).bind(op==7).fetch_one(&mut **tx).await?;
+        if !allowed || (op == 8 && owner != actor) {
+            return Ok(Outcome::Denied);
+        }
+    }
     let change = match op {
-        1 if role.is_some() => return Ok(Outcome::Duplicate),
+        1 | 7 | 8 if role.is_some() => return Ok(Outcome::Duplicate),
+        7 | 8 => Change::Join {
+            role: if op == 8 { 1 } else { 2 },
+            inviter: Some(actor),
+        },
         1 => Change::Join {
             role: 2,
             inviter: None,
         },
         3..=5 if actor != 0 && actor != owner => return Ok(Outcome::Denied),
-        2..=5 if user == owner || role == Some(0) => return Ok(Outcome::Invalid),
-        2..=4 if role.is_none() => return Ok(Outcome::Missing),
-        2 => Change::Leave,
+        2..=5 | 9 if user == owner || role == Some(0) => return Ok(Outcome::Invalid),
+        2..=4 | 9 if role.is_none() => return Ok(Outcome::Missing),
+        2 | 9 => Change::Leave,
         3 | 4 => Change::Role {
             role: if op == 3 { 1 } else { 2 },
             operator: (actor > 0).then_some(actor),
@@ -95,7 +131,7 @@ async fn apply(tx: &mut Transaction<'_, Postgres>, data: &[u8]) -> Result<Outcom
     };
     let target = if op == 6 { owner } else { user };
     let Some(plan) = Membership::plan(tx, group, target, change).await? else {
-        return Ok(if op == 1 {
+        return Ok(if matches!(op, 1 | 7 | 8) {
             Outcome::Duplicate
         } else {
             Outcome::Missing

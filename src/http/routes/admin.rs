@@ -2648,15 +2648,7 @@ async fn create_group(
     // Raft creates the initial members atomically with the group.
     if !crate::regional::enabled() {
         for &uid in &initial_members {
-            state
-                .channel_service
-                .add_participant(group_id, uid, crate::model::channel::MemberRole::Member)
-                .await
-                .map_err(|e| ServerError::Database(format!("初始成员 {} 入库失败: {}", uid, e)))?;
-            state
-                .channel_service
-                .add_member_to_group(group_id, uid)
-                .await?;
+            state.channel_service.add_member_admin(group_id, uid).await?;
         }
     }
     info!(

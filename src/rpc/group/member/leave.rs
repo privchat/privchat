@@ -70,7 +70,8 @@ pub async fn handle(
         .leave_channel(group_id, user_id)
         .await
     {
-        Ok(_) => {
+        Ok(false) => Err(RpcError::not_found("成员已退出")),
+        Ok(true) => {
             tracing::debug!("✅ 用户 {} 成功退出群组 {}", user_id, group_id);
             let publisher = EntityInvalidationPublisher::new(services.connection_manager.clone());
             if let Err(error) = publisher

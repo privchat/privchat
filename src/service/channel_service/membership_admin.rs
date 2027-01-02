@@ -10,6 +10,47 @@ fn id(v: u64) -> Result<i64> {
 
 impl ChannelService {
     async fn change_membership(&self, group: u64, user: u64, action: Action) -> Result<()> {
+        match self.apply_membership(group, user, action).await? {
+            Outcome::Applied => Ok(()),
+            Outcome::Duplicate => Err(ServerError::Validation("用户已是群组成员".into())),
+            Outcome::Missing => Err(ServerError::NotFound("群组或活跃成员不存在".into())),
+            Outcome::Denied => Err(ServerError::PermissionDenied("无权变更群成员".into())),
+            Outcome::Invalid => Err(ServerError::Validation(
+                "群主或目标成员不符合变更条件".into(),
+            )),
+        }
+    }
+    pub(crate) async fn invite_member(
+        &self,
+        group: u64,
+        user: u64,
+        inviter: u64,
+        admin: bool,
+    ) -> Result<()> {
+        self.change_membership(
+            group,
+            user,
+            Action::Invite {
+                admin,
+                inviter: id(inviter)?,
+            },
+        )
+        .await
+    }
+    pub(crate) async fn kick_member(&self, group: u64, user: u64, operator: u64) -> Result<()> {
+        self.change_membership(group, user, Action::Kick(id(operator)?))
+            .await
+    }
+    pub(super) async fn ordinary_membership(
+        &self,
+        group: u64,
+        user: u64,
+        join: bool,
+    ) -> Result<bool> {
+        let action = if join { Action::Add } else { Action::Remove };
+        Ok(self.apply_membership(group, user, action).await? == Outcome::Applied)
+    }
+    async fn apply_membership(&self, group: u64, user: u64, action: Action) -> Result<Outcome> {
         let group_id = id(group)?;
         let target = if matches!(action, Action::Dissolve) {
             0
@@ -21,7 +62,11 @@ impl ChannelService {
                 role: 2,
                 inviter: None,
             },
-            Action::Remove => Change::Leave,
+            Action::Remove | Action::Kick(_) => Change::Leave,
+            Action::Invite { admin, inviter } => Change::Join {
+                role: if admin { 1 } else { 2 },
+                inviter: Some(inviter),
+            },
             Action::Role { admin, operator } => Change::Role {
                 role: if admin { 1 } else { 2 },
                 operator,
@@ -50,10 +95,18 @@ impl ChannelService {
             } else {
                 user
             };
-            if self.regional_membership(group, subject, change).await? {
-                return Ok(());
+            let moderator = if let Action::Kick(actor) = action {
+                Some(actor as u64)
+            } else {
+                None
+            };
+            if self
+                .ordered_membership(group, subject, change, moderator)
+                .await?
+            {
+                return Ok(Outcome::Applied);
             }
-            if matches!(action, Action::Add) {
+            if matches!(action, Action::Add | Action::Invite { .. }) {
                 Outcome::Duplicate
             } else {
                 Outcome::Missing
@@ -69,15 +122,7 @@ impl ChannelService {
             }
             result
         };
-        match outcome {
-            Outcome::Applied => Ok(()),
-            Outcome::Duplicate => Err(ServerError::Validation("用户已是群组成员".into())),
-            Outcome::Missing => Err(ServerError::NotFound("群组或活跃成员不存在".into())),
-            Outcome::Denied => Err(ServerError::PermissionDenied("仅当前群主可操作".into())),
-            Outcome::Invalid => Err(ServerError::Validation(
-                "群主或目标成员不符合变更条件".into(),
-            )),
-        }
+        Ok(outcome)
     }
     pub async fn dissolve_group_admin(&self, group_id: u64) -> Result<()> {
         self.change_membership(group_id, 0, Action::Dissolve).await

@@ -236,32 +236,8 @@ pub async fn handle(
                             joined_members.push(uid);
                             continue;
                         }
-                        let participant = services
-                            .channel_service
-                            .add_participant(
-                                actual_channel_id,
-                                uid,
-                                crate::model::channel::MemberRole::Member,
-                            )
-                            .await;
-                        if let Err(e) = participant {
-                            tracing::error!("❌ 初始成员入库失败 uid={}: {}", uid, e);
-                            failed_members.push(uid);
-                            continue;
-                        }
-                        if let Err(e) = services
-                            .channel_service
-                            .add_member_to_group(actual_channel_id, uid)
-                            .await
-                        {
-                            // 半截状态：participant 写进去了、group_members 没有。
-                            // 没有可用的回滚接口，至少要让它在日志里显形并算作失败，
-                            // 不能计入群成员数。
-                            tracing::error!(
-                                "❌ 初始成员加入群频道失败 uid={}（participant 已写入，成员状态不一致）: {}",
-                                uid,
-                                e
-                            );
+                        if let Err(e) = services.channel_service.add_member_admin(actual_channel_id, uid).await {
+                            tracing::error!(uid, %e, "initial group membership failed");
                             failed_members.push(uid);
                             continue;
                         }

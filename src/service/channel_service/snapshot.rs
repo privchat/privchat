@@ -8,7 +8,7 @@ impl ChannelService {
             .is_some_and(|(ch, _)| ch.is_member(viewer)))
     }
 
-    pub(super) async fn regional_snapshot(
+    pub(crate) async fn regional_snapshot(
         &self,
         channel_id: u64,
     ) -> Result<Option<Channel>> {

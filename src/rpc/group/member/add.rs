@@ -89,72 +89,14 @@ pub async fn handle(
         }
     }
 
-    // 确定成员角色
-    let member_role = match role.to_lowercase().as_str() {
-        "admin" => crate::model::channel::MemberRole::Admin,
-        "owner" => crate::model::channel::MemberRole::Owner,
-        _ => crate::model::channel::MemberRole::Member,
+    let admin = match role.to_ascii_lowercase().as_str() {
+        "admin" => true,
+        "member" => false,
+        _ => return Err(RpcError::validation("仅可邀请普通成员或管理员")),
     };
-
-    let added = if crate::regional::enabled() {
-        services.channel_service.regional_membership(group_id, user_id,
-            crate::regional::membership::Change::Join {
-                role: member_role.to_i16(), inviter: Some(inviter_id as i64),
-            }).await.and_then(|inserted| {
-                if inserted { Ok(()) } else { Err(crate::error::ServerError::Validation("already a group member".into())) }
-            })
-    } else {
-        // ✨ 先添加到数据库的参与者表（通过 channel_service）
-        if let Err(e) = services
-            .channel_service
-            .add_participant(group_id, user_id, member_role)
-            .await
-        {
-            tracing::warn!("⚠️ 添加参与者到数据库失败: {}，继续添加到频道", e);
-        }
-
-        // 添加成员到群组频道（内存）
-        services
-            .channel_service
-            .add_member_to_group(group_id, user_id)
-            .await
-    };
+    let added = services.channel_service.invite_member(group_id,user_id,inviter_id,admin).await;
     match added {
-        Ok(_) => {
-            tracing::debug!("✅ 成功添加成员 {} 到群组 {}", user_id, group_id);
-
-            // ✨ 如果指定了 admin 或 owner 角色，设置成员角色
-            let channel_role = match member_role {
-                crate::model::channel::MemberRole::Owner => {
-                    crate::model::channel::MemberRole::Owner
-                }
-                crate::model::channel::MemberRole::Admin => {
-                    crate::model::channel::MemberRole::Admin
-                }
-                crate::model::channel::MemberRole::Member => {
-                    crate::model::channel::MemberRole::Member
-                }
-            };
-
-            if !crate::regional::enabled() && member_role != crate::model::channel::MemberRole::Member {
-                match services
-                    .channel_service
-                    .set_member_role(&group_id, &user_id, channel_role)
-                    .await
-                {
-                    Ok(_) => {
-                        tracing::debug!("✅ 成功设置成员 {} 角色为 {:?}", user_id, role);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "⚠️ 设置成员 {} 角色失败: {}，成员已添加但角色为普通成员",
-                            user_id,
-                            e
-                        );
-                    }
-                }
-            }
-
+        Ok(()) => {
             // 入群系统消息——按 SYSTEM_MESSAGE_SPEC §5：
             //   - inviter == 0 / inviter == invitee：template = "system.member_joined"  refs = [{user, 加入者}]
             //   - inviter != invitee：               template = "system.member_invited" refs = [{user, 邀请者}, {user, 加入者}]

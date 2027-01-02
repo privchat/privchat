@@ -73,7 +73,7 @@ pub async fn handle(
     // 移除成员
     match services
         .channel_service
-        .leave_channel(group_id, user_id)
+        .kick_member(group_id, user_id, operator_id)
         .await
     {
         Ok(_) => {
