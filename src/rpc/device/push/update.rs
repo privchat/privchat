@@ -18,19 +18,16 @@
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcContext;
 use crate::rpc::RpcServiceContext;
-use privchat_protocol::rpc::device::{DevicePushUpdateRequest, DevicePushUpdateResponse};
+use privchat_protocol::rpc::device::DevicePushUpdateResponse;
 use serde_json::{json, Value};
 
 /// RPC Handler: device/push/update
 ///
 /// 更新设备推送状态（前台/后台切换时调用）
 pub async fn handle(body: Value, services: RpcServiceContext, ctx: RpcContext) -> RpcResult<Value> {
-
-    // 1. 解析请求
-    let request: DevicePushUpdateRequest = serde_json::from_value(body)
-        .map_err(|e| RpcError::validation(format!("请求参数格式错误: {}", e)))?;
-
-    crate::auth::validate_device_id(&request.device_id)?;
+    let request =
+        privchat_logic::identity::push::registration::parse_update(body, ctx.device_id.as_deref())
+            .map_err(RpcError::validation)?;
 
     // 2. 获取当前用户 ID
     let user_id = crate::rpc::get_current_user_id(&ctx)?;

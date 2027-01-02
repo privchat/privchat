@@ -183,8 +183,10 @@ to publish [friendship and blacklist checks](docs/GATE_SERVICE_ROUTING.md#option
 adds methods 19 and 24 for deployments with bounded lists. Add [blacklist writes](docs/GATE_SERVICE_ROUTING.md#optional-standalone-blacklist-writes)
 with `PRIVCHAT_LOGIC_CATALOG_BLOCK_WRITE=1` after enabling contact checks.
 Enable [device push status](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-status)
-with `PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS=1`. With all switches enabled the
-probe reports fourteen methods.
+with `PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS=1`. With status enabled, add
+[current-device updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-registration)
+with `PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE=1`. The full probe reports fifteen methods.
+Every deployment requires `device/push/update` to name the authenticated device.
 Leave contact, privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.
 

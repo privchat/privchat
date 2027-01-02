@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
             if full {
                 REQUEST_IDS
             } else if push {
-                &[74, 75, 76, 94, 95]
+                &[73, 74, 75, 76, 94, 95]
             } else if privacy {
                 &[19, 20, 22, 23, 24, 25, 83, 84, 94, 95]
             } else if rtc {
@@ -98,6 +98,7 @@ async fn main() -> Result<()> {
                     .timeout(Duration::from_secs(5)),
             )
         };
+        let auth_device = auth.device_info.device_id.clone();
         let auth = send(
             MessageType::AuthorizationRequest,
             offer.metadata(),
@@ -142,6 +143,22 @@ async fn main() -> Result<()> {
             ensure!(result.code==0 && reply.metadata().is_empty(),"push status denied {}", result.code);
             let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
             ensure!(data==serde_json::json!({"devices":[],"user_push_enabled":false}),"unexpected new account push status");
+            let update = "device/push/update";
+            let write = session.request_metadata(1,update).map_err(|_|anyhow::anyhow!("missing push update route"))?;
+            for (device,armed,expected) in [
+                (uuid::Uuid::new_v4().to_string(),true,ErrorCode::InvalidParams.code() as i32),
+                (auth_device.clone(),true,0),(auth_device.clone(),false,0)
+            ] {
+                let body=serde_json::json!({"device_id":device,"user_id":1,"apns_armed":armed,"vendor":"apns","push_token":"probe-only"});
+                let payload=encode_message(&RpcRequest {route:update.into(),body:serde_json::to_vec(&body)?})?;
+                let reply=send(MessageType::RpcRequest,write.to_vec(),payload).await?;
+                let result:RpcResponse=decode_message(reply.payload())?;
+                ensure!(result.code==expected && reply.metadata().is_empty(),"push update code {}",result.code);
+                if expected==0 {
+                    let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
+                    ensure!(data==serde_json::json!({"device_id":device,"apns_armed":armed,"user_push_enabled":armed}),"wrong push update response");
+                }
+            }
             let route = "device/push/preference/get";
             let metadata = session.request_metadata(1, route)
                 .map_err(|_| anyhow::anyhow!("missing push preference route"))?;

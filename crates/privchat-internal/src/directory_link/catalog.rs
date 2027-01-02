@@ -19,6 +19,7 @@ pub const GATE_METHODS: &[Method] = &[
     methods::CONTACT_BLACKLIST_LIST,
     methods::CONTACT_FRIEND_CHECK,
     methods::CONTACT_BLACKLIST_CHECK,
+    methods::DEVICE_PUSH_UPDATE,
     methods::DEVICE_PUSH_STATUS,
     methods::DEVICE_PUSH_PREFERENCE_GET,
     methods::DEVICE_PUSH_PREFERENCE_UPDATE,
@@ -40,6 +41,7 @@ pub fn block_write(method: u16) -> bool {
 
 pub fn requires_writer(method: u16) -> bool {
     block_write(method)
+        || method == methods::DEVICE_PUSH_UPDATE.id()
         || method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()
         || method == methods::ACCOUNT_PRIVACY_UPDATE.id()
 }

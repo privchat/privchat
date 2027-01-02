@@ -23,11 +23,11 @@ impl Default for PushContext {
     }
 }
 
+pub(super) const ENABLED: &str = "SELECT COUNT(*) > 0 AND COUNT(*) = COUNT(*) FILTER (WHERE apns_armed)
+        FROM privchat_user_devices WHERE user_id=$1";
+
 async fn enabled(pool: &PgPool, user: i64) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT COUNT(*) > 0 AND COUNT(*) = COUNT(*) FILTER (WHERE apns_armed)
-        FROM privchat_user_devices WHERE user_id=$1",
-    )
+    Ok(sqlx::query_scalar(ENABLED)
     .bind(user)
     .fetch_one(pool)
     .await?)

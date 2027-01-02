@@ -889,6 +889,7 @@ with ExitStack() as stack:
                         raise AssertionError("Logic did not reject direct push reads with a planner")
                     print("PASS Logic refuses direct push reads with a regional planner", flush=True)
                     logic_env["PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS"] = "1"
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE"] = "1"
                     invalid = subprocess.run(
                         [binary/"privchat-logic", "--reads", "--config-file", "logic.json"],
                         cwd=tmp, env={**env, **logic_env,
@@ -1048,19 +1049,23 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (14 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (15 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=14" in (tmp/(node+".log")).read_text())
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=15" in (tmp/(node+".log")).read_text())
                     probe = binary/"examples/raft_native_probe"
                     offset = (tmp/"postgres.log").stat().st_size
                     run(probe,str(t),pin,"--catalog-push")
                     with (tmp/"postgres.log").open("rb") as stream:
                         stream.seek(offset)
-                        owners = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* bound push status \*/", stream.read())
+                        queries = stream.read()
+                        owners = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* bound push status \*/", queries)
+                        updates = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: INSERT INTO privchat_user_devices AS p\(user_id,device_id,platform,vendor,push_token,apns_armed", queries)
+                        if updates != [b"logic-messages"] * 2:
+                            raise AssertionError(f"unexpected push update writes {updates}")
                     if owners != [b"logic-channels"]:
                         raise AssertionError(f"unexpected push status queries {owners}")
-                    print("PASS Gate direct push status, preference reads, patch merge and mismatched update denial",node,flush=True)
+                    print("PASS Gate direct push update, status, preference reads, patch merge and mismatched update denial",node,flush=True)
                     contact_offset = (tmp/"postgres.log").stat().st_size
                     run(probe,str(t),pin,"--catalog-privacy",sql("SELECT user_id FROM privchat_users WHERE user_type=0 ORDER BY user_id LIMIT 1"))
                     with (tmp/"postgres.log").open("rb") as stream:

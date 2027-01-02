@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/51b43c501be2c6ba5a73b42b926560fc753b0b8c/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/98bcbbd3a2c18ef8ac78bc05f6390efbbb314186/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
 
 ### Selective SDK routing
 
@@ -73,6 +73,23 @@ if either direction has status 1. The blacklist query only reports whether
 the caller blocked the peer. The body cannot override the authenticated user.
 Missing sessions and database failures return errors. Relationship writes stay on Msg by default. To withdraw both methods, unset the switch,
 restart Logic and reconnect clients.
+
+### Optional standalone push registration
+
+For method 73 (`device/push/update`), every deployment now requires the
+canonical UUID of the current authenticated device. Requests targeting a
+different device fail with InvalidParams. A client changing registration
+must use the session on that device.
+
+Upgrade Gate, Msg and Logic. Enable method 74, configure directory discovery
+and the standalone `PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL` writer and set
+`PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE=1` on Logic. Raft keeps the Msg path.
+Logic locks the bound device, updates the registration and reads the account
+flag in the same transaction. The device revision advances on each successful
+update. Omitting a token preserves the stored value. The reply contains
+only the device ID, armed flag and account flag. After an uncertain outcome
+read method 74 before deciding on a new update. To withdraw direct updates
+unset the switch, restart Logic and reconnect clients.
 
 ### Optional standalone push status
 
@@ -169,7 +186,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/51b43c501be2c6ba5a73b42b926560fc753b0b8c/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/98bcbbd3a2c18ef8ac78bc05f6390efbbb314186/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|

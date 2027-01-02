@@ -137,7 +137,7 @@ pub async fn preferences(
     let link = view.connect_catalog(&cfg).await?;
     assert_eq!(
         link.publication().ids(),
-        &[19, 20, 22, 23, 24, 25, 74, 75, 76, 83, 84, 94, 95]
+        &[19, 20, 22, 23, 24, 25, 73, 74, 75, 76, 83, 84, 94, 95]
     );
     let user = 77835621i64;
     let device = Uuid::new_v4();
@@ -455,6 +455,45 @@ pub async fn preferences(
         writer.boot_id(),
     )
     .await?;
+    let registration = |armed: bool| {
+        let mut body =
+            serde_json::json!({"user_id":1,"device_id":device,"apns_armed":armed,"vendor":"apns"});
+        if armed {
+            body["push_token"] = serde_json::json!("fixture-push");
+            body["locale"] = serde_json::json!("zh");
+            body["push_sound"] = serde_json::json!(false);
+        }
+        encode_message(&RpcRequest {
+            route: "device/push/update".into(),
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+        .unwrap()
+        .into()
+    };
+    let state = || {
+        sqlx::query_as::<_,(i64,bool,bool,bool)>("SELECT push_revision,apns_armed,push_token='fixture-push',locale='zh' AND NOT push_sound FROM privchat_user_devices WHERE user_id=$1 AND device_id=$2")
+        .bind(user).bind(device.to_string()).fetch_one(pool)
+    };
+    for (armed, revision) in [(true, 1), (false, 2)] {
+        let raw = link
+            .forward_on(
+                Some(&target),
+                73,
+                &origin,
+                Uuid::new_v4(),
+                budget,
+                registration(armed),
+                || true,
+            )
+            .await?;
+        let response: RpcResponse = decode_message(&raw)?;
+        assert_eq!(response.code, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response.data.unwrap())?,
+            serde_json::json!({"device_id":device,"apns_armed":armed,"user_push_enabled":armed})
+        );
+        assert_eq!(state().await?, (revision, armed, true, true));
+    }
     let block = |add: bool| {
         encode_message(&RpcRequest {
             route: if add {
@@ -539,6 +578,19 @@ pub async fn preferences(
         .await
         .is_err());
     assert!(!blocked().await?);
+    assert!(link
+        .forward_on(
+            Some(&target),
+            73,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            registration(true),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(state().await?, (2, false, true, true));
 
     assert!(link
         .forward_on(
@@ -616,6 +668,19 @@ pub async fn preferences(
         .await
         .is_err());
     assert!(!blocked().await?);
+    assert!(link
+        .forward_on(
+            Some(&target),
+            73,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            registration(true),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(state().await?, (2, false, true, true));
     writer.set_ready(true);
     tokio::time::timeout(Duration::from_secs(15), async {
         while view.targets().is_empty() || !writer.locally_ready() {
@@ -691,8 +756,25 @@ pub async fn preferences(
         .await
         .is_err());
     assert!(!blocked().await?);
+    assert!(link
+        .forward_on(
+            Some(&target),
+            73,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            registration(true),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(state().await?, (2, false, true, true));
     sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
         .bind(other)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_user_devices WHERE user_id=$1")
+        .bind(user)
         .execute(pool)
         .await?;
     link.shutdown().await?;

@@ -125,6 +125,18 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_registration(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none() && self.commits.is_some(),
+            "standalone writer required"
+        );
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_registration()?;
+        Ok(self)
+    }
+
     pub fn with_catalog_push_write(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none() && self.commits.is_some(),
@@ -319,7 +331,7 @@ async fn fenced_write(
         directory::Role,
         gate_routes::methods::{
             ACCOUNT_PRIVACY_UPDATE, CONTACT_BLACKLIST_ADD, CONTACT_BLACKLIST_REMOVE,
-            DEVICE_PUSH_PREFERENCE_UPDATE,
+            DEVICE_PUSH_PREFERENCE_UPDATE, DEVICE_PUSH_UPDATE,
         },
     };
     use privchat_protocol::ErrorCode;
@@ -331,7 +343,9 @@ async fn fenced_write(
     let privacy = req.method == ACCOUNT_PRIVACY_UPDATE.id();
     use crate::relationship::command::{commit_checked, Action, Command, Outcome};
     use privchat_protocol::rpc::{BlacklistAddRequest, BlacklistRemoveRequest};
-    let method = if req.method == CONTACT_BLACKLIST_ADD.id() {
+    let method = if req.method == DEVICE_PUSH_UPDATE.id() {
+        DEVICE_PUSH_UPDATE
+    } else if req.method == CONTACT_BLACKLIST_ADD.id() {
         CONTACT_BLACKLIST_ADD
     } else if req.method == CONTACT_BLACKLIST_REMOVE.id() {
         CONTACT_BLACKLIST_REMOVE
@@ -348,11 +362,15 @@ async fn fenced_write(
         .encode();
     }
     enum Change {
+        Registration(privchat_protocol::rpc::device::DevicePushUpdateRequest),
         Relationship(Command),
         Privacy(crate::privacy::PrivacySettingsUpdate),
         Push(privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest),
     }
-    let parsed = if method == CONTACT_BLACKLIST_ADD || method == CONTACT_BLACKLIST_REMOVE {
+    let parsed = if method == DEVICE_PUSH_UPDATE {
+        crate::identity::push::registration::parse_update(input.body, Some(&binding.device))
+            .map(Change::Registration)
+    } else if method == CONTACT_BLACKLIST_ADD || method == CONTACT_BLACKLIST_REMOVE {
         let args = if method == CONTACT_BLACKLIST_ADD {
             serde_json::from_value::<BlacklistAddRequest>(input.body)
                 .map(|q| (q.blocked_user_id, Action::Block(None)))
@@ -432,6 +450,9 @@ async fn fenced_write(
     .fetch_one(&mut *tx)
     .await?;
     let value = match patch {
+        Change::Registration(q) => {
+            crate::identity::push::registration::update_bound(&mut tx, binding, q).await?
+        }
         Change::Relationship(command) => match commit_checked(&mut tx, &command).await? {
             Outcome::Changed(_) => serde_json::Value::Bool(true),
             Outcome::Permanent => {

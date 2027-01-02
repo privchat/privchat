@@ -138,6 +138,9 @@ async fn main() -> Result<()> {
     let privacy_write = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE");
     ensure!(privacy_write.as_ref().is_none_or(|v| v == "1" && catalog_privacy.is_some() && commits.is_some()),
         "PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE requires privacy reads and standalone message commits");
+    let registration = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE");
+    ensure!(registration.as_ref().is_none_or(|v| v == "1" && catalog_status.is_some() && commits.is_some()),
+        "PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE requires direct status and standalone message commits");
     let push_write = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE");
     ensure!(push_write.as_ref().is_none_or(|v| v == "1" && catalog_push.is_some() && commits.is_some()),
         "PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE requires push reads and standalone message commits");
@@ -194,6 +197,7 @@ async fn main() -> Result<()> {
         if catalog.is_some() { service = service.with_catalog()?; }
         if catalog_status.is_some() { service = service.with_catalog_status().await?; }
         if catalog_push.is_some() { service = service.with_catalog_push()?; }
+        if registration.is_some() { service = service.with_catalog_registration()?; }
         if push_write.is_some() { service = service.with_catalog_push_write()?; }
         if lists.is_some() { service = service.with_catalog_lists().await?; }
         if contacts.is_some() { service = service.with_catalog_contacts().await?; }

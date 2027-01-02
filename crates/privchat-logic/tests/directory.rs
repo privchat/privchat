@@ -428,6 +428,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .env("DATABASE_URL", &directory_db)
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_RPC")
                 .envs((moderation || standalone).then_some(("PRIVCHAT_LOGIC_CATALOG_RPC","1")))
+                .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE")
+                .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE")

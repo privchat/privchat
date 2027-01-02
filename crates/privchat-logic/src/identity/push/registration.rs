@@ -161,6 +161,57 @@ enum Outcome {
     Plan(Option<(i64, i64)>, Option<Device>),
 }
 
+/// A registration can redirect notifications. Only the authenticated device may change it.
+pub fn parse_update(
+    body: serde_json::Value,
+    device: Option<&str>,
+) -> Result<privchat_protocol::rpc::device::DevicePushUpdateRequest, String> {
+    let q: privchat_protocol::rpc::device::DevicePushUpdateRequest = serde_json::from_value(body)
+        .map_err(|_| "invalid push registration".to_owned())?;
+    if crate::identity::device_id::parse_canonical(&q.device_id).is_none()
+        || device != Some(q.device_id.as_str())
+    {
+        return Err("device_id must match the authenticated device".into());
+    }
+    if clean(&q.vendor).is_some_and(|v| PushVendor::from_str(v).is_none())
+        || clean(&q.locale).is_some_and(|s| s.chars().count() > 16)
+    {
+        return Err("invalid push vendor or locale".into());
+    }
+    Ok(q)
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn update_bound(
+    tx: &mut Transaction<'_, Postgres>,
+    binding: &privchat_internal::Binding,
+    q: privchat_protocol::rpc::device::DevicePushUpdateRequest,
+) -> Result<serde_json::Value> {
+    ensure!(binding.device == q.device_id, "wrong push device");
+    let user = i64::try_from(binding.user)?;
+    let request = Request {
+        nonce: [0; 16],
+        user,
+        key: q.device_id,
+        action: Action::Update {
+            armed: q.apns_armed,
+            token: q.push_token,
+            vendor: q.vendor,
+            locale: q.locale,
+            sound: q.push_sound,
+        },
+    };
+    request.validate(WRITE)?;
+    ensure!(request.write(tx).await?, "push registration failed");
+    let user_push_enabled = sqlx::query_scalar(super::context::ENABLED)
+        .bind(user).fetch_one(&mut **tx).await?;
+    Ok(serde_json::to_value(privchat_protocol::rpc::device::DevicePushUpdateResponse {
+        device_id: request.key,
+        apns_armed: q.apns_armed,
+        user_push_enabled,
+    })?)
+}
+
 impl Request {
     fn validate(&self, kind: u8) -> Result<()> {
         ensure!(
