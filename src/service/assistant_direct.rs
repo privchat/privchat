@@ -35,12 +35,11 @@ pub async fn authorized_pair(
 pub use privchat_logic::relationship::owner_can_read_detail;
 
 pub async fn ensure(pool: &PgPool, owner: u64, assistant: u64) -> Result<(u64, bool), ServerError> {
-    provision(&Default::default(), pool, owner, assistant).await
+    provision(&crate::regional::relationship::Writer::embedded(pool), owner, assistant).await
 }
 
 pub(crate) async fn provision(
     writer: &crate::regional::relationship::Writer,
-    pool: &PgPool,
     owner: u64,
     assistant: u64,
 ) -> Result<(u64, bool), ServerError> {
@@ -56,7 +55,7 @@ pub(crate) async fn provision(
     }
     use privchat_logic::relationship::command::{Action, Outcome};
     match writer
-        .change(pool, owner, assistant, Action::ProvisionAssistant)
+        .change(owner, assistant, Action::ProvisionAssistant)
         .await?
     {
         Outcome::Provisioned(id, created) => Ok((id as u64, created)),

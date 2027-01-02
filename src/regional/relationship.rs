@@ -1,78 +1,55 @@
 //! Hold the regional ordering guard through pair projection.
 use super::*;
 use crate::error::Result as ServiceResult;
-pub use privchat_logic::relationship::Relationship;
 use privchat_logic::relationship as storage;
+pub use privchat_logic::relationship::Relationship;
+#[cfg(test)]
 use sqlx::PgPool;
+use storage::access::{Access, Request};
+use storage::command::{Action, Command, Outcome};
 
-use privchat_internal::directory_agent::View;
-use storage::command::{self, Action, Command, Outcome};
-
-#[derive(Default, Clone)]
-pub(crate) struct Writer(pub(crate) std::sync::Arc<std::sync::OnceLock<(View, bool)>>);
+#[derive(Clone)]
+pub(crate) struct Writer(pub(crate) Access);
 
 impl Writer {
+    pub(crate) fn embedded(pool: &sqlx::PgPool) -> Self {
+        Self(Access::embedded(pool.clone()))
+    }
+
+    pub(crate) fn request(&self) -> Request<'_> {
+        self.0
+            .request(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
+    }
+
     pub(crate) async fn read(
         &self,
-        pool: &PgPool,
         user: u64,
         query: storage::read::Read,
     ) -> ServiceResult<storage::read::Rows> {
         let user = i64::try_from(user).map_err(failure)?;
-        let Some((view, regional)) = self.0.get() else {
-            return storage::read::load(pool, user, query)
-                .await
-                .map_err(failure);
-        };
-        let link = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        let grant = view.projection_grant().map_err(failure)?;
-        let rows = storage::read::remote(&link, user, query, *regional)
-            .await
-            .map_err(failure)?;
-        if !view.locally_ready() || view.projection_grant().ok() != Some(grant) {
-            return Err(failure("relationship list lease changed"));
-        }
-        Ok(rows)
+        self.request().read(user, query).await.map_err(failure)
     }
 
     // The caller retains the existing regional read/submit barrier. Reentering
     // the ordering lock here would deadlock a submit against a queued writer.
-    pub(crate) async fn policy(
-        &self,
-        pool: &PgPool,
-        a: u64,
-        b: u64,
-    ) -> ServiceResult<storage::policy::Policy> {
-        self.channel_policy(pool, a, b, None).await
+    pub(crate) async fn policy(&self, a: u64, b: u64) -> ServiceResult<storage::policy::Policy> {
+        self.channel_policy(a, b, None).await
     }
 
     pub(crate) async fn channel_policy(
-        &self, pool: &PgPool, a: u64, b: u64, channel: Option<u64>,
+        &self,
+        a: u64,
+        b: u64,
+        channel: Option<u64>,
     ) -> ServiceResult<storage::policy::Policy> {
         let channel = channel.map(i64::try_from).transpose().map_err(failure)?;
         let a = i64::try_from(a).map_err(failure)?;
         let b = i64::try_from(b).map_err(failure)?;
-        let Some((view, regional)) = self.0.get() else {
-            return storage::policy::load(pool, a, b, channel).await.map_err(failure);
-        };
-        let link = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        let grant = view.projection_grant().map_err(failure)?;
-        let data = link.pair_policy(a, b, *regional, channel).await.map_err(failure)?;
-        if !view.locally_ready() || view.projection_grant().ok() != Some(grant) {
-            return Err(failure("relationship read lease changed"));
-        }
-        storage::policy::Policy::decode(&data, a, b, channel).map_err(failure)
+        self.request().policy(a, b, channel).await.map_err(failure)
     }
 
     pub(crate) async fn change(
         &self,
-        pool: &PgPool,
         actor: u64,
         peer: u64,
         action: Action,
@@ -80,23 +57,7 @@ impl Writer {
         let q = Command::new(actor, peer, action).map_err(failure)?;
         let guard = order().await.map_err(failure)?;
         let plan = guard.is_some();
-        let (result, image) = if let Some((view, expected)) = self.0.get() {
-            if *expected != plan {
-                return Err(failure("relationship authority mode changed"));
-            }
-            let link = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            let grant = view.projection_grant().map_err(failure)?;
-            let reply = command::remote(&link, &q, plan).await.map_err(failure)?;
-            if !view.locally_ready() || view.projection_grant().ok() != Some(grant) {
-                return Err(failure("relationship lease changed"));
-            }
-            reply
-        } else {
-            command::execute(pool, &q, plan).await.map_err(failure)?
-        };
+        let (result, image) = self.request().change(&q, plan).await.map_err(failure)?;
         if let Some(change) = image {
             Image::Relationship(Box::new(change))
                 .submit_projected()
@@ -117,12 +78,11 @@ impl Writer {
 
     pub(crate) async fn changed(
         &self,
-        pool: &PgPool,
         actor: u64,
         peer: u64,
         action: Action,
     ) -> ServiceResult<bool> {
-        match self.change(pool, actor, peer, action).await? {
+        match self.change(actor, peer, action).await? {
             Outcome::Changed(changed) => Ok(changed),
             Outcome::NotFriends => Err(crate::error::ServerError::Validation(
                 "不是好友关系，无法设置备注".into(),

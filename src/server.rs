@@ -392,11 +392,6 @@ impl ChatServer {
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
             anyhow::ensure!(self.channel_repository.direct_view.set(view.clone()).is_ok(),
                 "duplicate standalone Direct writer");
-            anyhow::ensure!(self.friend_service.writer.0.set((view.clone(), false)).is_ok(),
-                "duplicate standalone relationship writer");
-            if let Some(repo) = &self.presence_state_store.db_repo {
-                repo.configure(view.clone(), false)?;
-            }
             anyhow::ensure!(self.room_access.authority.set((view.clone(), false)).is_ok(),
                 "duplicate Room authority");
             anyhow::ensure!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account writer");
@@ -443,10 +438,6 @@ impl ChatServer {
             assert!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account planner");
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
-            assert!(self.friend_service.writer.0.set((view.clone(), true)).is_ok(), "duplicate relationship planner");
-            if let Some(repo) = &self.presence_state_store.db_repo {
-                repo.configure(view.clone(), true).expect("duplicate presence configuration");
-            }
             assert!(self.room_access.authority.set((view.clone(), true)).is_ok(), "duplicate Room authority");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
@@ -607,6 +598,9 @@ impl ChatServer {
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
         let remote_calls = session_view.is_some();
+        let relationships = privchat_logic::relationship::access::Access::bind(
+            session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
+        ).map_err(|e| ServerError::Configuration(e.to_string()))?;
         let sessions = privchat_logic::identity::sessions::Sessions::bind(session_view, || pool.clone())
             .map_err(|e| ServerError::Configuration(e.to_string()))?;
         let device_manager_db = Arc::new(crate::auth::DeviceManagerDb::new(sessions.clone()));
@@ -810,12 +804,11 @@ impl ChatServer {
         let mut message_dispatcher = MessageDispatcher::new();
 
         // 创建好友服务
-        let friend_service = Arc::new(crate::service::FriendService::new(pool.clone()));
-
-        // 创建黑名单服务
-        let mut blacklist_service = crate::service::BlacklistService::new(pool.clone(), cache_manager.clone());
-        blacklist_service.writer = friend_service.writer.clone();
-        let blacklist_service = Arc::new(blacklist_service);
+        let writer = crate::regional::relationship::Writer(relationships.clone());
+        let friend_service = Arc::new(crate::service::FriendService { writer: writer.clone() });
+        let blacklist_service = Arc::new(crate::service::BlacklistService::with_writer(
+            writer.clone(), cache_manager.clone(),
+        ));
         info!("✅ 黑名单服务初始化完成");
 
         // 创建二维码服务
@@ -829,10 +822,9 @@ impl ChatServer {
         let approval_service = Arc::new(crate::service::ApprovalService::new(approval_repo));
         // 创建会话服务（需要在其他服务之前创建，因为其他服务可能依赖它）
         info!("🔧 初始化会话服务...");
-        let mut channels = crate::service::ChannelService::new_with_repository(channel_repository.clone());
+        let mut channels = crate::service::ChannelService::with_relationships(Default::default(), channel_repository.clone(), writer);
         channels.moderation = moderation;
         channels.channel_writer = approval_writer;
-        channels.relationships = friend_service.writer.clone();
         let channel_service = Arc::new(channels);
         // 新建 DM 的 channel 失效由 ChannelService 统一发（五个创建入口共用一条出口）。
         channel_service
@@ -1067,7 +1059,7 @@ impl ChatServer {
         // 创建在线状态管理器
         info!("🔧 初始化在线状态管理器...");
         let presence_repository =
-            Arc::new(crate::repository::PresenceRepository::new((*pool).clone()));
+            Arc::new(crate::repository::PresenceRepository(relationships));
         let presence_state_store = crate::infra::PresenceStateStore::new(
             crate::infra::PresenceStateStoreConfig::default(),
             Some(presence_repository),

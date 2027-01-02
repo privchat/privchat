@@ -182,9 +182,15 @@ impl ChannelService {
 
     /// 创建新的会话服务
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
+        let writer = crate::regional::relationship::Writer::embedded(channel_repository.pool());
+        Self::with_relationships(config, channel_repository, writer)
+    }
+
+    pub(crate) fn with_relationships(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>,
+        relationships: crate::regional::relationship::Writer) -> Self {
         Self {
             config,
-            relationships: Default::default(),
+            relationships,
             channel_writer: Arc::default(),
             admin_reads: Arc::default(),
             moderation: Arc::default(),
@@ -346,7 +352,7 @@ impl ChannelService {
     ) -> Result<(Vec<serde_json::Value>, u32)> {
         use privchat_logic::relationship::read::{Read, Rows};
         let query = Read::DirectPage(page.max(1), page_size.clamp(1, 100));
-        let Rows::DirectPage(rows, total) = self.relationships.read(self.pool(), 0, query).await? else {
+        let Rows::DirectPage(rows, total) = self.relationships.read(0, query).await? else {
             return Err(ServerError::Database("invalid Direct page".into()));
         };
         let total = u32::try_from(total).map_err(|_| ServerError::Database("Direct count overflow".into()))?;
@@ -359,30 +365,15 @@ impl ChannelService {
     /// 管理端按已有私聊会话列出对方，独立于当前好友状态。
     pub async fn get_user_friends_admin(&self, user_id: u64) -> Result<Vec<u64>> {
         use privchat_logic::relationship::read::{Read, Rows};
-        let Rows::DirectPeers(ids) = self.relationships.read(self.pool(), user_id, Read::DirectPeers).await? else {
+        let Rows::DirectPeers(ids) = self.relationships.read(user_id, Read::DirectPeers).await? else {
             return Err(ServerError::Database("invalid Direct peers".into()));
         };
         Ok(ids.into_iter().map(|id| id as u64).collect())
     }
 
-    fn presence_client(&self) -> Option<privchat_logic::presence::link::Client<'_>> {
-        let regional = self.moderation.get();
-        let view = regional.or_else(|| self.channel_writer.get())?;
-        Some(privchat_logic::presence::link::Client {
-            regional: regional.is_some(),
-            link: privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            },
-        })
-    }
-
     pub(crate) async fn visible_presence_peers(&self, viewer: u64, targets: &[u64])
         -> anyhow::Result<std::collections::HashSet<u64>> {
-        match self.presence_client() {
-            Some(client) => client.visible(viewer, targets).await,
-            None => privchat_logic::presence::visible_peers(self.pool(), viewer, targets).await.map_err(Into::into),
-        }
+        self.relationships.request().visible(viewer, targets).await
     }
 
     /// 判断两个用户之间是否存在可承载 Presence 可见性的合法直聊会话。
@@ -394,10 +385,7 @@ impl ChannelService {
 
     /// 获取某个用户相关的可发布 Presence 的直聊 channelId 列表。
     pub async fn list_presence_channels_for_user(&self, user_id: u64) -> Result<Vec<u64>> {
-        match self.presence_client() {
-            Some(client) => client.channels(user_id).await,
-            None => privchat_logic::presence::direct_channels(self.pool(), user_id).await.map_err(Into::into),
-        }
+        self.relationships.request().channels(user_id).await
             .map_err(|e| ServerError::Database(format!("查询 Presence 关联会话失败: {}", e)))
     }
 
@@ -409,7 +397,7 @@ impl ChannelService {
             return Err(ServerError::Validation("不能添加自己为好友".to_string()));
         }
 
-        self.relationships.changed(self.pool(), user1_id, user2_id,
+        self.relationships.changed(user1_id, user2_id,
             privchat_logic::relationship::command::Action::AdminBefriend).await?;
         // direct channel 建立 + 完整 side-effect 编排收敛到主路径
         let (channel_id, created) = self
@@ -1550,7 +1538,7 @@ impl ChannelService {
 
     pub async fn ensure_assistant_direct(&self, owner: u64, assistant: u64) -> Result<(u64, bool)> {
         let (channel_id, created) =
-            crate::service::assistant_direct::provision(&self.relationships, self.pool(), owner, assistant).await?;
+            crate::service::assistant_direct::provision(&self.relationships, owner, assistant).await?;
         // Provisioning/status repair is not an explicit chat-open action. Preserve hidden state.
         if self.get_channel_opt(channel_id).await.is_none() {
             self.create_private_chat_with_id(owner, assistant, channel_id).await?;

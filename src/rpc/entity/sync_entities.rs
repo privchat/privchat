@@ -106,7 +106,7 @@ pub async fn handle(body: Value, services: RpcServiceContext, ctx: RpcContext) -
                 .await
                 .map_err(|e| RpcError::internal(e.to_string()))?;
             services.friend_service.sync_friend_page(
-                user_id, since_version, limit, services.channel_service.entity_reads(),
+                user_id, since_version, limit,
             ).await.map_err(|e| RpcError::internal(format!("好友同步失败: {}", e)))?
         }
         "user" => {

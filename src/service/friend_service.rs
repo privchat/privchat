@@ -80,14 +80,12 @@ use privchat_logic::relationship::command::{Action, Outcome};
 /// 好友服务
 pub struct FriendService {
     pub(crate) writer: crate::regional::relationship::Writer,
-    /// 数据库连接池
-    pool: Arc<PgPool>,
 }
 
 impl FriendService {
     /// 创建新的好友服务
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool, writer: Default::default() }
+        Self { writer: crate::regional::relationship::Writer::embedded(&pool) }
     }
 
     /// 发送好友请求
@@ -122,7 +120,7 @@ impl FriendService {
 
         let (source, source_id) = source_to_strings(&source);
         let action = Action::Apply { message, source, source_id };
-        match self.writer.change(&self.pool, from_user_id, to_user_id, action).await? {
+        match self.writer.change(from_user_id, to_user_id, action).await? {
             Outcome::Applied(now) => Ok(now as u64),
             Outcome::AlreadyFriends => Err(ServerError::Duplicate("Already friends".into())),
             _ => Err(ServerError::Database("invalid application outcome".into())),
@@ -151,7 +149,7 @@ impl FriendService {
     pub async fn reject_friend_request(&self, user_id: u64, from_user_id: u64) -> Result<bool> {
         info!("🛑 用户 {} 拒绝来自 {} 的好友申请", user_id, from_user_id);
 
-        self.writer.changed(&self.pool, user_id, from_user_id, Action::Reject).await
+        self.writer.changed(user_id, from_user_id, Action::Reject).await
     }
 
     /// 撤回好友申请——requester 自己把 pending(0) row 改成 Recalled(4)。
@@ -168,12 +166,12 @@ impl FriendService {
             requester_id, target_user_id
         );
 
-        self.writer.changed(&self.pool, requester_id, target_user_id, Action::Recall).await
+        self.writer.changed(requester_id, target_user_id, Action::Recall).await
     }
 
     /// 检查接受好友申请的状态
     pub async fn check_accept_state(&self, user_id: u64, from_user_id: u64) -> FriendAcceptState {
-        match self.writer.policy(&self.pool, user_id, from_user_id).await {
+        match self.writer.policy(user_id, from_user_id).await {
             Ok(pair) if pair.friends => FriendAcceptState::AlreadyFriends,
             Ok(pair) if pair.pending_in => FriendAcceptState::Pending,
             _ => FriendAcceptState::Expired,
@@ -188,7 +186,7 @@ impl FriendService {
     ) -> Result<AcceptFriendRequestResult> {
         info!("✅ 用户 {} 接受来自 {} 的好友请求", user_id, from_user_id);
 
-        match self.writer.change(&self.pool, user_id, from_user_id, Action::Accept).await? {
+        match self.writer.change(user_id, from_user_id, Action::Accept).await? {
             Outcome::Accepted(source, id) => Ok(AcceptFriendRequestResult::Accepted(source_from_strings(source, id))),
             Outcome::AlreadyFriends => Ok(AcceptFriendRequestResult::AlreadyFriends),
             Outcome::Expired => Err(ServerError::NotFound("Friend request expired".into())),
@@ -200,7 +198,7 @@ impl FriendService {
     pub async fn get_friends(&self, user_id: u64) -> Result<Vec<u64>> {
         info!("📋 获取用户 {} 的好友列表", user_id);
 
-        let Rows::Friends(rows) = self.writer.read(&self.pool, user_id, Read::Friends).await? else {
+        let Rows::Friends(rows) = self.writer.read(user_id, Read::Friends).await? else {
             return Err(ServerError::Database("invalid friend list".into()));
         };
         Ok(rows.into_iter().map(|id| id as u64).collect())
@@ -210,7 +208,7 @@ impl FriendService {
     pub async fn remove_friend(&self, user_id: u64, friend_id: u64) -> Result<()> {
         info!("🗑️ 用户 {} 删除好友 {}", user_id, friend_id);
 
-        self.writer.changed(&self.pool, user_id, friend_id, Action::Remove).await?;
+        self.writer.changed(user_id, friend_id, Action::Remove).await?;
         Ok(())
     }
 
@@ -223,19 +221,19 @@ impl FriendService {
 
     /// 检查是否是好友（保留数据库错误）
     pub async fn try_is_friend(&self, user_id: u64, friend_id: u64) -> Result<bool> {
-        Ok(self.writer.policy(&self.pool, user_id, friend_id).await?.friends)
+        Ok(self.writer.policy(user_id, friend_id).await?.friends)
     }
 
     /// 两人是否曾是好友、而关系已被删除（`remove_friend` 把双向记录都置为 2）。
     /// 保留数据库错误：吞成 false 会让被删的人重新能发消息。
     pub async fn try_friendship_removed(&self, user_id: u64, friend_id: u64) -> Result<bool> {
-        Ok(self.writer.policy(&self.pool, user_id, friend_id).await?.removed)
+        Ok(self.writer.policy(user_id, friend_id).await?.removed)
     }
 
     /// 获取与某用户的好友关系（用于列表返回 source_type/source_id）
     pub async fn get_friendship(&self, user_id: u64, friend_id: u64) -> Option<Friendship> {
         let Rows::Friendship(Some(row)) = self.writer
-            .read(&self.pool, user_id, Read::Friendship(friend_id as i64)).await.ok()? else {
+            .read(user_id, Read::Friendship(friend_id as i64)).await.ok()? else {
             return None;
         };
         Some(Friendship::from_db_row(
@@ -251,7 +249,7 @@ impl FriendService {
         alias: Option<String>,
     ) -> Result<bool> {
         // 先检查好友关系
-        self.writer.changed(&self.pool, user_id, friend_id, Action::Alias(alias)).await
+        self.writer.changed(user_id, friend_id, Action::Alias(alias)).await
     }
 
     /// 获取待处理的好友申请列表（接收到的）
@@ -264,7 +262,7 @@ impl FriendService {
     }
 
     async fn requests(&self, user_id: u64, query: Read) -> Result<Vec<FriendRequest>> {
-        let Rows::Requests(rows) = self.writer.read(&self.pool, user_id, query).await? else {
+        let Rows::Requests(rows) = self.writer.read(user_id, query).await? else {
             return Err(ServerError::Database("invalid friend requests".into()));
         };
         Ok(rows
@@ -314,14 +312,11 @@ impl FriendService {
         _user_repository: &Arc<UserRepository>,
         _cache_manager: &Arc<CacheManager>,
     ) -> Result<privchat_protocol::rpc::sync::SyncEntitiesResponse> {
-        self.sync_friend_page(user_id, since_version, limit, privchat_logic::channel::entities::Reads {
-            pool: self.pool.as_ref(), remote: None,
-        }).await
+        self.sync_friend_page(user_id, since_version, limit).await
     }
 
     pub(crate) async fn sync_friend_page(
         &self, user_id: u64, since_version: Option<u64>, limit: u32,
-        reads: privchat_logic::channel::entities::Reads<'_>,
     ) -> Result<privchat_protocol::rpc::sync::SyncEntitiesResponse> {
         use privchat_protocol::rpc::sync::{
             FriendSyncFriendPayload, FriendSyncPayload, FriendSyncUserPayload,
@@ -332,7 +327,7 @@ impl FriendService {
         let since_v = since_version.unwrap_or(0);
 
         // Read both versions in one PostgreSQL snapshot. The profile cache can lag.
-        let (page, has_more_rows) = reads.friends(user_id, since_v, limit as u8).await
+        let (page, has_more_rows) = self.writer.request().friends(user_id, since_v, limit as u8).await
             .map_err(|e| ServerError::Database(format!("friend sync page: {e}")))?;
 
         let mut items = Vec::with_capacity(page.len());

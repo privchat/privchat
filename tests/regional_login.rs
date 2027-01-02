@@ -235,11 +235,13 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     // The replay test installs a process-wide Authority. Keep this independent
     // fixture outside its proposal path, even when both run in one process.
     let mut req = login_request(Uuid::new_v4());
-    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'linux')")
-        .bind(req.device_id)
-        .bind(req.user_id)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'linux')",
+    )
+    .bind(req.device_id)
+    .bind(req.user_id)
+    .execute(&pool)
+    .await?;
     let tmp = tempfile::tempdir()?;
     let path = |name: &str| tmp.path().join(name);
     let mut params = CertificateParams::new(Vec::<String>::new())?;
@@ -302,6 +304,15 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     use privchat_logic::identity::{refresh::store::Command as Refresh, sessions::Sessions};
     let sessions = Sessions::bind(Some(view.clone()), no_pool)?;
     let plans = Sessions::bind(Some(planner.clone()), no_pool)?;
+    use privchat_logic::relationship::{
+        access::Access,
+        command::{Action, Command as Change, Outcome},
+        read::{Read, Rows},
+    };
+    let no_local = || -> PgPool { panic!("remote relationships acquired a Msg pool") };
+    assert!(Access::bind(Some(view.clone()), true, no_local).is_err());
+    let relations = Access::bind(Some(view.clone()), false, no_local)?;
+    let regional_relations = Access::bind(Some(planner.clone()), true, no_local)?;
     let regional = Mode::Planner(planner).bind(no_pool)?;
     assert!(regional.create(req.clone(), true, trace).await.is_err());
     assert!(writer
@@ -320,6 +331,45 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     let guard = SingleInstanceGuard::acquire(&db.url()).await?;
     privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", view.boot_id())
         .await?;
+    const PEER: u64 = USER + 1;
+    sqlx::query(
+        "INSERT INTO privchat_users(user_id,username,qr_key) VALUES($1,'audit_peer','audit_peer')",
+    )
+    .bind(PEER as i64)
+    .execute(&pool)
+    .await?;
+    let add = Change::new(USER, PEER, Action::AdminBefriend)?;
+    assert!(relations.request(trace).change(&add, true).await.is_err());
+    assert!(matches!(
+        relations.request(trace).change(&add, false).await?,
+        (Outcome::Changed(true), None)
+    ));
+    let friends = relations
+        .request(trace)
+        .read(USER as i64, Read::Friends)
+        .await?;
+    assert!(matches!(friends, Rows::Friends(ref ids) if ids == &[PEER as i64]));
+    let (page, more) = relations.request(trace).friends(USER, 0, 10).await?;
+    assert!(!more && page.iter().any(|r| r.peer_id == PEER as i64));
+    let block = Change::new(USER, PEER, Action::Block(None))?;
+    relations.request(trace).change(&block, false).await?;
+    assert!(
+        relations
+            .request(trace)
+            .policy(USER as i64, PEER as i64, None)
+            .await?
+            .outgoing
+    );
+    relations
+        .request(trace)
+        .change(&Change::new(USER, PEER, Action::Unblock)?, false)
+        .await?;
+    relations
+        .request(trace)
+        .observe(&[(USER, 10), (USER, 30)])
+        .await?;
+    relations.request(trace).update(USER, 20).await?;
+    assert_eq!(relations.request(trace).last_seen(USER).await?, Some(30));
     let version = sessions
         .session(req.user_id, req.device_id, trace)
         .await?
@@ -382,6 +432,14 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         .await
         .is_err());
     assert!(sessions.refresh(&lookup, false, trace).await.is_err());
+    assert!(relations.request(trace).friends(USER, 0, 10).await.is_err());
+    assert!(relations
+        .request(trace)
+        .change(&block, false)
+        .await
+        .is_err());
+    assert!(relations.request(trace).last_seen(USER).await.is_err());
+    assert!(relations.request(trace).update(USER, 40).await.is_err());
     req.token_jti = "offline-login".into();
     assert!(writer.create(req.clone(), false, trace).await.is_err());
     assert!(writer.history(detail.clone(), trace).await.is_err());
@@ -411,6 +469,24 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         }
     })
     .await?;
+    assert!(matches!(
+        regional_relations
+            .request(trace)
+            .change(&block, true)
+            .await?,
+        (Outcome::Changed(true), Some(_))
+    ));
+    assert!(
+        !regional_relations
+            .request(trace)
+            .policy(USER as i64, PEER as i64, None)
+            .await?
+            .outgoing
+    );
+    assert_eq!(
+        regional_relations.request(trace).last_seen(USER).await?,
+        Some(30)
+    );
     req.token_jti = "regional-preview".into();
     let before = rows(&pool).await?;
     let preview = regional

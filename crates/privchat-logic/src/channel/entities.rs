@@ -350,6 +350,32 @@ LIMIT $4
     Ok((page, more))
 }
 
+fn friend_query(user: u64, since: u64, limit: u8) -> Result<EntityQuery> {
+    let q = EntityQuery {
+        user: user.try_into()?,
+        since: since.try_into()?,
+        scope: 0,
+        kind: 5,
+        limit,
+    };
+    q.check()?;
+    Ok(q)
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn remote_friends(
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    user: u64,
+    since: u64,
+    limit: u8,
+) -> Result<(Vec<FriendRow>, bool)> {
+    let q = friend_query(user, since, limit)?;
+    let (Page::Friend(rows), more) = decode(q, &remote.entities(q).await?)? else {
+        anyhow::bail!("wrong page kind")
+    };
+    Ok((rows, more))
+}
+
 pub struct Reads<'a> {
     pub pool: &'a PgPool,
     #[cfg(feature = "directory-link")]
@@ -370,13 +396,7 @@ impl Reads<'_> {
         since: u64,
         limit: u8,
     ) -> Result<(Vec<FriendRow>, bool)> {
-        let q = EntityQuery {
-            user: user.try_into()?,
-            since: since.try_into()?,
-            scope: 0,
-            kind: 5,
-            limit,
-        };
+        let q = friend_query(user, since, limit)?;
         let (Page::Friend(rows), more) = self.read(q).await? else {
             anyhow::bail!("wrong page kind")
         };

@@ -45,7 +45,6 @@ pub struct BlacklistEntry {
 /// 掉一次就是「我明明拉黑了他，他还能发」。
 pub struct BlacklistService {
     pub(crate) writer: crate::regional::relationship::Writer,
-    pool: Arc<sqlx::PgPool>,
     cache_manager: Arc<CacheManager>,
 }
 
@@ -53,10 +52,13 @@ impl BlacklistService {
     /// 创建新的黑名单服务
     pub fn new(pool: Arc<sqlx::PgPool>, cache_manager: Arc<CacheManager>) -> Self {
         Self {
-            pool,
             cache_manager,
-            writer: Default::default(),
+            writer: crate::regional::relationship::Writer::embedded(&pool),
         }
+    }
+
+    pub(crate) fn with_writer(writer: crate::regional::relationship::Writer, cache_manager: Arc<CacheManager>) -> Self {
+        Self { writer, cache_manager }
     }
 
     /// 添加用户到黑名单
@@ -81,7 +83,7 @@ impl BlacklistService {
             ));
         }
 
-        self.writer.changed(&self.pool, user_id, blocked_user_id,
+        self.writer.changed(user_id, blocked_user_id,
             privchat_logic::relationship::command::Action::Block(reason.clone())).await?;
 
         info!("✅ 用户 {} 已将 {} 加入黑名单", user_id, blocked_user_id);
@@ -102,7 +104,7 @@ impl BlacklistService {
     /// # Returns
     /// 是否成功移除
     pub async fn remove_from_blacklist(&self, user_id: u64, blocked_user_id: u64) -> Result<bool> {
-        self.writer.changed(&self.pool, user_id, blocked_user_id,
+        self.writer.changed(user_id, blocked_user_id,
             privchat_logic::relationship::command::Action::Unblock).await
     }
 
@@ -115,7 +117,7 @@ impl BlacklistService {
     /// # Returns
     /// 是否在黑名单中
     pub async fn is_blocked(&self, user_id: u64, target_user_id: u64) -> Result<bool> {
-        Ok(self.writer.policy(&self.pool, user_id, target_user_id).await?.outgoing)
+        Ok(self.writer.policy(user_id, target_user_id).await?.outgoing)
     }
 
     /// 获取用户的黑名单列表
@@ -130,7 +132,7 @@ impl BlacklistService {
     }
 
     async fn entries(&self, user_id: u64, query: Read) -> Result<Vec<BlacklistEntry>> {
-        let Rows::Blocks(rows) = self.writer.read(&self.pool, user_id, query).await? else {
+        let Rows::Blocks(rows) = self.writer.read(user_id, query).await? else {
             return Err(crate::error::ServerError::Database("invalid blacklist".into()));
         };
         Ok(rows
@@ -169,11 +171,11 @@ impl BlacklistService {
     pub(crate) async fn direct_policy(
         &self, sender: u64, peer: u64, channel: u64,
     ) -> Result<privchat_logic::relationship::policy::Policy> {
-        self.writer.channel_policy(&self.pool, sender, peer, Some(channel)).await
+        self.writer.channel_policy(sender, peer, Some(channel)).await
     }
 
     pub(crate) async fn policy(&self, a: u64, b: u64) -> Result<privchat_logic::relationship::policy::Policy> {
-        self.writer.policy(&self.pool, a, b).await
+        self.writer.policy(a, b).await
     }
 
     /// 获取黑名单统计信息
@@ -184,7 +186,7 @@ impl BlacklistService {
     /// # Returns
     /// 黑名单数量
     pub async fn get_blacklist_count(&self, user_id: u64) -> Result<usize> {
-        let Rows::Count(count) = self.writer.read(&self.pool, user_id, Read::Count).await? else {
+        let Rows::Count(count) = self.writer.read(user_id, Read::Count).await? else {
             return Err(crate::error::ServerError::Database("invalid blacklist count".into()));
         };
         Ok(count as usize)
@@ -210,6 +212,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("连接测试数据库失败（{url}）: {e}")),
         );
         let cache = Arc::new(CacheManager::new(CacheConfig::default()).await.ok()?);
+        ensure_users(&pool).await;
         Some(BlacklistService::new(pool, cache))
     }
 
@@ -225,7 +228,7 @@ mod tests {
 
     /// 落库之后多了一条真实约束：黑名单行有指向用户表的外键。
     /// 内存实现时不存在这个约束——这正是「持久化」与「进程内 map」的区别之一。
-    async fn ensure_users(service: &BlacklistService) {
+    async fn ensure_users(pool: &sqlx::PgPool) {
         for uid in [A, B] {
             sqlx::query(
                 r#"
@@ -237,14 +240,13 @@ mod tests {
             .bind(uid as i64)
             .bind(format!("bl_{uid}"))
             .bind(crate::rpc::qr::generate_qr_key())
-            .execute(service.pool.as_ref())
+            .execute(pool)
             .await
             .expect("ensure user");
         }
     }
 
     async fn reset(service: &BlacklistService) {
-        ensure_users(service).await;
         for (u, t) in [(A, B), (B, A)] {
             let _ = service.remove_from_blacklist(u, t).await;
         }

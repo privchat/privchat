@@ -2,6 +2,8 @@
 //! Execute existing business SQL speculatively, freezing trigger-generated versions.
 mod assistant;
 pub use assistant::{ensure_assistant_participants, owner_can_read_detail};
+#[cfg(feature = "directory-link")]
+pub mod access;
 pub mod command;
 pub mod policy;
 pub mod read;

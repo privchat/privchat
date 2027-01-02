@@ -173,7 +173,7 @@ impl MessageService {
         let pair = self.channel_service.sender_reads().pair(owner, assistant).await?;
         if !matches!(pair, privchat_logic::identity::system_sender::Pair::Provisioned { owner: o, channel: c }
             if o as u64 == owner && c as u64 == channel)
-            || !self.channel_service.relationships.policy(self.channel_service.pool(), owner, assistant).await?.friends {
+            || !self.channel_service.relationships.policy(owner, assistant).await?.friends {
             return Err(ServerError::Authorization("assistant friendship required".into()).into());
         }
         self.send_message(ServerSendMessageRequest {
