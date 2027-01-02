@@ -69,7 +69,7 @@ pub(super) async fn require_settled(tx: &mut sqlx::Transaction<'_, sqlx::Postgre
 }
 
 impl Service {
-    pub(crate) async fn admissions(
+    pub(crate) async fn recover_admissions(
         &self,
         d: &Directory,
         who: &Principal,
@@ -81,7 +81,7 @@ impl Service {
         d.require_projector(who, token).await?;
         let owner = Owner::new(d.cluster(), &who.node, token.boot, term)?;
         let mut result = admissions::Inventory::default();
-        for row in owner.recovery_inventory(&self.0 .0).await? {
+        for row in owner.recover_unbound(&self.0 .0).await? {
             ensure!(row.ticket.writer_term() < term, FenceLost("non-prior admission"));
             match row.payload {
                 Payload::Bound(q) => result.bound.push(q),

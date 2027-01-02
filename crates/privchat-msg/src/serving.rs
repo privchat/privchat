@@ -33,7 +33,7 @@ impl Coordinator<'_> {
         let term = self.term;
         bootstrap::validate_serving(&projects, term, self.reads.persisted)?;
         remote.mark_writer(writer, term).await?;
-        let inventory = remote.admissions(term).await?;
+        let inventory = remote.recover_admissions(term).await?;
         let count = inventory.count();
         if count != 0 {
             let mut matched = 0;

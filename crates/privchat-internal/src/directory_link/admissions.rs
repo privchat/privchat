@@ -1,6 +1,6 @@
 use super::*;
 use crate::{admission_claim::Claim, ports::FenceLost};
-pub const HEADER: &[u8] = b"PC/logic/admissions/1";
+pub const HEADER: &[u8] = b"PC/logic/admissions/2";
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct Inventory {
@@ -97,7 +97,7 @@ impl Inventory {
     }
 }
 impl Client {
-    pub async fn admissions(&self, term: i64, token: Token, trace: Uuid) -> Result<Inventory> {
+    pub async fn recover_admissions(&self, term: i64, token: Token, trace: Uuid) -> Result<Inventory> {
         let mut b = BytesMut::new();
         put_token(&mut b, token);
         b.put_i64(term);

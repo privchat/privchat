@@ -150,6 +150,36 @@ impl Owner {
     /// The successor owns the primary and marker after the writer drain.
     /// The projector itself may still point at the previous generation.
     pub async fn recovery_inventory(self, pool: &PgPool) -> Result<Vec<Pending>> {
+        self.inventory(pool, false).await
+    }
+
+    pub(crate) async fn recover_unbound(self, pool: &PgPool) -> Result<Vec<Pending>> {
+        let pending = self.inventory(pool, true).await?;
+        if pending
+            .iter()
+            .all(|p| matches!(p.payload, Payload::Bound(_)))
+        {
+            return Ok(pending);
+        }
+        // Empty seals are durable. Cancellation, a concurrent retry or a lost
+        // response can only leave closed tickets for the next pass.
+        {
+            let mut conn = pool.acquire().await?;
+            for row in pending {
+                if matches!(row.payload, Payload::Bound(_)) {
+                    continue;
+                }
+                super::check_writer(&mut conn, self.marker).await?;
+                sqlx::query(&format!("ROLLBACK PREPARED '{}'", row.ticket.gid()))
+                    .persistent(false)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+        self.recovery_inventory(pool).await
+    }
+
+    async fn inventory(self, pool: &PgPool, close: bool) -> Result<Vec<Pending>> {
         let mut tx = pool.begin().await?;
         super::check_writer(&mut tx, self.marker).await?;
         // Refuse a partial view even when the caller races the startup drain.
@@ -163,10 +193,48 @@ impl Owner {
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_catalog.pg_prepared_xacts
              WHERE database=current_database() AND starts_with(gid,'pcadm1:')",
-        ).fetch_one(&mut *tx).await?;
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         ensure!(count <= 4096, "oversize recovery inventory");
-        let pending = if count == 0 { Vec::new() } else { scan(&mut tx, db, None).await? };
-        ensure!(pending.len() == count as usize, "inventory changed during recovery");
+        let pending = if count == 0 {
+            Vec::new()
+        } else {
+            scan(&mut tx, db, None).await?
+        };
+        ensure!(
+            pending.len() == count as usize,
+            "inventory changed during recovery"
+        );
+        if close {
+            ensure!(
+                pending.iter().all(|row| row.ticket.owner.term < self.term),
+                privchat_internal::ports::FenceLost("non-prior admission")
+            );
+            let ids: Vec<_> = pending
+                .iter()
+                .filter(|row| row.payload == Payload::Unbound)
+                .map(|row| row.request_id)
+                .collect();
+            if !ids.is_empty() {
+                // Binding also takes the shared drain lock. Any unexpected
+                // unique conflict aborts the whole close, never overwrites.
+                sqlx::query("SET LOCAL synchronous_commit=on")
+                    .execute(&mut *tx)
+                    .await?;
+                let inserted = sqlx::query(
+                    "INSERT INTO public.privchat_raft_admission_payloads(request_id,digests)
+                     SELECT id, ''::bytea FROM unnest($1::uuid[]) AS u(id)",
+                )
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
+                ensure!(
+                    inserted.rows_affected() == ids.len() as u64,
+                    "incomplete admission close"
+                );
+            }
+        }
         super::check_writer(&mut tx, self.marker).await?;
         tx.commit().await?;
         Ok(pending)

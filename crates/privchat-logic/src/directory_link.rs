@@ -1400,7 +1400,7 @@ impl SessionHandler for Handler {
             };
             let call = async {
                 if selector == ADMISSIONS {
-                    return service.admissions(&self.directory, &who, packet.payload()).await;
+                    return service.recover_admissions(&self.directory, &who, packet.payload()).await;
                 }
                 if selector == BOOTSTRAP {
                     return service

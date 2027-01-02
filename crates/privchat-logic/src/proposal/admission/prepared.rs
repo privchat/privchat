@@ -566,10 +566,11 @@ mod tests {
         ensure!(err
             .to_string()
             .contains("unresolved earlier admission generation"));
-        // The test never submitted the original batch to Raft.
-        owner
-            .release_resolved(&fresh, pending[0].ticket, None)
-            .await?;
+        // A failed postcheck left a real row lock but no payload. The
+        // successor must close the permit before releasing that lock.
+        ensure!(other.recover_unbound(&fresh).await?.is_empty());
+        ensure!(!blocked(&fresh).await?);
+        ensure!(other.recover_unbound(&fresh).await?.is_empty());
         let Outcome::Prepared(new_ticket, _) = other.prepare(&fresh, next, unrelated()).await?
         else {
             anyhow::bail!("successor blocked after resolution")

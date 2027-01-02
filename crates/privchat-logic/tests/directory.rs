@@ -2511,10 +2511,10 @@ async fn check_remote_bootstrap(
     let source = (remote.clone(), 7);
     // Even an authenticated voter cannot install a new writer by registration alone.
     assert!(matches!(Startup::open(&source,2,async{Ok(())}).await,Err(e) if e.is::<FenceLost>()));
-    assert!(matches!(remote.admissions(7).await, Err(e) if e.is::<FenceLost>()));
+    assert!(matches!(remote.recover_admissions(7).await, Err(e) if e.is::<FenceLost>()));
     remote.mark_writer(&guard, 7).await?;
-    assert_eq!(remote.admissions(7).await?.count(), 0);
-    assert!(matches!(remote.admissions(8).await, Err(e) if e.is::<FenceLost>()));
+    assert_eq!(remote.recover_admissions(7).await?.count(), 0);
+    assert!(matches!(remote.recover_admissions(8).await, Err(e) if e.is::<FenceLost>()));
     assert!(
         Startup::open(&source, 2, async { anyhow::bail!("missing WAL") })
             .await
@@ -2534,29 +2534,55 @@ async fn check_remote_bootstrap(
         let dbid: i64 = sqlx::query_scalar(
             "SELECT oid::bigint FROM pg_database WHERE datname=current_database()",
         ).fetch_one(pool).await?;
-        for term in [6, 7] {
+        let prepare = |term: i64, digest: Option<Vec<u8>>| async move {
             let request = Uuid::new_v4();
             let gid = format!("pcadm1:{dbid}:42:{}:{term}:{}", Uuid::new_v4().simple(), request.simple());
             sqlx::query("INSERT INTO public.privchat_raft_admission_requests
                 (request_id,gid,fingerprint,channel_id,message_ids) VALUES ($1,$2,$3,77,ARRAY[11,12])")
                 .bind(request).bind(&gid).bind(vec![1u8; 32]).execute(pool).await?;
-            sqlx::query("INSERT INTO public.privchat_raft_admission_payloads VALUES ($1,$2)")
-                .bind(request).bind(vec![9u8; 64]).execute(pool).await?;
+            if let Some(bytes) = digest {
+                sqlx::query("INSERT INTO public.privchat_raft_admission_payloads VALUES ($1,$2)")
+                    .bind(request).bind(bytes).execute(pool).await?;
+            }
             sqlx::raw_sql(&format!("BEGIN; SELECT 1; PREPARE TRANSACTION '{gid}'"))
                 .execute(pool).await?;
-            let receipt = remote.admissions(7).await;
-            sqlx::raw_sql(&format!("ROLLBACK PREPARED '{gid}'")).execute(pool).await?;
-            if term == 7 {
-                assert!(matches!(receipt, Err(e) if e.is::<FenceLost>()));
-            } else {
-                let receipt = receipt?;
-                assert_eq!(receipt.count(), 1);
-                assert_eq!(receipt.bound, vec![privchat_internal::admission_claim::Claim {
-                    request: *request.as_bytes(), writer_term: 6, channel: 77,
-                    messages: vec![(11, [9; 32]), (12, [9; 32])],
-                }]);
+            Ok::<_, anyhow::Error>((request, gid))
+        };
+        let (request, bound) = prepare(6, Some(vec![9; 64])).await?;
+        let capacity: i32 = sqlx::query_scalar("SELECT current_setting('max_prepared_transactions')::int")
+            .fetch_one(pool).await?;
+        if capacity >= 4 {
+            let (unbound, _) = prepare(5, None).await?;
+            let (closed, _) = prepare(6, Some(Vec::new())).await?;
+            let (_, current) = prepare(7, None).await?;
+            let refused = remote.recover_admissions(7).await;
+            sqlx::raw_sql(&format!("ROLLBACK PREPARED '{current}'")).execute(pool).await?;
+            assert!(matches!(refused, Err(e) if e.is::<FenceLost>()));
+            let changed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM public.privchat_raft_admission_payloads WHERE request_id=$1)",
+            ).bind(unbound).fetch_one(pool).await?;
+            assert!(!changed);
+            for _ in 0..2 {
+                assert_eq!(remote.recover_admissions(7).await?.count(), 1);
             }
+            let sealed: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM public.privchat_raft_admission_payloads
+                 WHERE request_id IN ($1,$2) AND octet_length(digests)=0",
+            ).bind(unbound).bind(closed).fetch_one(pool).await?;
+            assert_eq!(sealed, 2);
+            eprintln!("verified mixed takeover, durable close and retry");
+        } else {
+            eprintln!("SKIP mixed takeover: needs four prepared transactions");
         }
+        let receipt = remote.recover_admissions(7).await;
+        sqlx::raw_sql(&format!("ROLLBACK PREPARED '{bound}'")).execute(pool).await?;
+        let receipt = receipt?;
+        assert_eq!(receipt.count(), 1);
+        assert_eq!(receipt.bound, vec![privchat_internal::admission_claim::Claim {
+            request: *request.as_bytes(), writer_term: 6, channel: 77,
+            messages: vec![(11, [9; 32]), (12, [9; 32])],
+        }]);
+        assert_eq!(remote.recover_admissions(7).await?.count(), 0);
         let refused = with_prepared(pool, "pcadm1:", Startup::open(&source, 2, async { Ok(()) })).await;
         assert!(matches!(refused, Err(e) if e.is::<FenceLost>()));
         let interrupted = build().await?;

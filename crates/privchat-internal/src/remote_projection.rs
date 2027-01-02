@@ -419,10 +419,10 @@ impl Remote {
         self.startup_call(|c, token| async move { c.bootstrap(q, token, trace).await }).await
     }
 
-    pub async fn admissions(&self, term: u64) -> Result<crate::directory_link::admissions::Inventory> {
+    pub async fn recover_admissions(&self, term: u64) -> Result<crate::directory_link::admissions::Inventory> {
         let trace = Uuid::new_v4();
         let term = i64::try_from(term)?;
-        self.startup_call(|c, token| async move { c.admissions(term, token, trace).await }).await
+        self.startup_call(|c, token| async move { c.recover_admissions(term, token, trace).await }).await
     }
 
     async fn startup_call<T, F: Future<Output = Result<T>> + Send>(
