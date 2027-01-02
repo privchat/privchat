@@ -15,16 +15,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! 用户仓库 - PostgreSQL 实现
+//! 用户仓库 - Logic 适配器
 
 use crate::error::DatabaseError;
+use crate::model::user::User;
 use crate::regional::account::db_error;
 use privchat_logic::identity::account::admin::{Action, Command, Patch, Reply, Updated};
-use crate::model::user::User;
 use sqlx::PgPool;
 use std::sync::Arc;
 
-/// 用户仓库 (PostgreSQL 实现)
+/// 用户仓库
 #[derive(Clone)]
 pub struct UserRepository {
     pool: Arc<PgPool>,
@@ -36,336 +36,95 @@ pub struct RelatedUserSyncEntry {
     pub sync_version: u64,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct GroupMemberUserProjection {
-    pub user_id: i64,
-    pub username: Option<String>,
-    pub display_name: Option<String>,
-    pub avatar_url: Option<String>,
-    pub user_type: i16,
+pub use privchat_logic::identity::account::read::Member as GroupMemberUserProjection;
+use privchat_logic::identity::account::read::{Answer, Query, Row};
+
+fn user(r: Row) -> Result<User, DatabaseError> {
+    let privacy = serde_json::from_str(&r.privacy).map_err(|e| db_error(e.into()))?;
+    Ok(User::from_db_row(
+        r.user_id,
+        r.username,
+        None,
+        r.phone,
+        r.email,
+        r.display_name,
+        r.avatar_url,
+        r.user_type,
+        r.status,
+        privacy,
+        r.created_at,
+        r.updated_at,
+        r.last_active_at,
+        r.business_system_id,
+    ))
+}
+
+fn unexpected() -> DatabaseError {
+    DatabaseError::Database("unexpected Logic account reply".into())
 }
 
 impl UserRepository {
     /// 创建新的用户仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool, account_writer: Arc::default() }
+        Self {
+            pool,
+            account_writer: Arc::default(),
+        }
     }
 
     pub(crate) fn account_operations(&self) -> privchat_logic::channel::entities::Reads<'_> {
         privchat_logic::channel::entities::Reads {
             pool: &self.pool,
-            remote: self.account_writer.get().map(|view| privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            remote: self.account_writer.get().map(|view| {
+                privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+                }
             }),
         }
     }
 
-    /// 根据ID查找用户
-    pub async fn find_by_id(&self, user_id: u64) -> Result<Option<User>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let row = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT 
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE user_id = $1
-            "#,
-        )
-        .bind(user_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query user: {}", e)))?;
-
-        match row {
-            Some(r) => Ok(Some(User::from_db_row(
-                r.user_id,
-                r.username,
-                r.password_hash,
-                r.phone,
-                r.email,
-                r.display_name,
-                r.avatar_url,
-                r.user_type.unwrap_or(0),
-                r.status.unwrap_or(0),
-                r.privacy_settings
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                r.created_at,
-                r.updated_at,
-                r.last_active_at,
-                r.business_system_id,
-            ))),
-            None => Ok(None),
-        }
+    async fn query(&self, q: Query) -> Result<Answer, DatabaseError> {
+        self.account_operations()
+            .accounts(q)
+            .await
+            .map_err(db_error)
     }
 
-    /// Batch profile projection for a group roster. One roster request must not
-    /// degrade into one database query per member.
+    async fn one(&self, q: Query) -> Result<Option<User>, DatabaseError> {
+        let Answer::Rows(mut rows) = self.query(q).await? else {
+            return Err(unexpected());
+        };
+        rows.pop().map(user).transpose()
+    }
+    pub async fn find_by_id(&self, user_id: u64) -> Result<Option<User>, DatabaseError> {
+        self.one(Query::Id(user_id as i64)).await
+    }
+    pub async fn find_by_username(&self, username: &str) -> Result<Option<User>, DatabaseError> {
+        self.one(Query::Username(username.into())).await
+    }
+    pub async fn find_by_email(&self, email: &str) -> Result<Option<User>, DatabaseError> {
+        self.one(Query::Email(email.into())).await
+    }
+    pub async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, DatabaseError> {
+        self.one(Query::Phone(phone.into())).await
+    }
+
     pub async fn find_group_member_projections(
         &self,
         user_ids: &[u64],
     ) -> Result<Vec<GroupMemberUserProjection>, DatabaseError> {
-        if user_ids.is_empty() {
-            return Ok(Vec::new());
+        let mut ids: Vec<_> = user_ids.iter().map(|i| *i as i64).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rows = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(200) {
+            let Answer::Members(page) = self.query(Query::Members(batch.to_vec())).await? else {
+                return Err(unexpected());
+            };
+            rows.extend(page);
         }
-        let ids = user_ids.iter().map(|id| *id as i64).collect::<Vec<_>>();
-        sqlx::query_as::<_, GroupMemberUserProjection>(
-            r#"
-            SELECT
-                user_id,
-                username,
-                display_name,
-                avatar_url,
-                -- 字面量必须同型：`0` 是 INT4，会把 smallint 列的结果类型抬成 INT4，
-                -- 而 sqlx 按声明的 i16 解码 → 运行期 decode 失败。编译和单测都看不见
-                -- 这个提升（它发生在 Postgres 侧），只有连真实库才会炸。
-                COALESCE(user_type, 0::SMALLINT) AS user_type
-            FROM privchat_users
-            WHERE user_id = ANY($1::BIGINT[])
-            "#,
-        )
-        .bind(&ids)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            DatabaseError::Database(format!("Failed to batch query group member profiles: {e}"))
-        })
-    }
-
-    /// 根据用户名查找用户
-    pub async fn find_by_username(&self, username: &str) -> Result<Option<User>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let row = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT 
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE LOWER(username) = LOWER($1)
-            "#,
-        )
-        .bind(username)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query user by username: {}", e)))?;
-
-        match row {
-            Some(r) => Ok(Some(User::from_db_row(
-                r.user_id,
-                r.username,
-                r.password_hash,
-                r.phone,
-                r.email,
-                r.display_name,
-                r.avatar_url,
-                r.user_type.unwrap_or(0),
-                r.status.unwrap_or(0),
-                r.privacy_settings
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                r.created_at,
-                r.updated_at,
-                r.last_active_at,
-                r.business_system_id,
-            ))),
-            None => Ok(None),
-        }
-    }
-
-    /// 根据手机号查找用户（v1.2 service API 幂等检测用）。
-    ///
-    /// `phone` 必须是已规范化（trim）后的字符串；不做大小写折叠（手机号本身是数字）。
-    pub async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let row = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE phone = $1
-            "#,
-        )
-        .bind(phone)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query user by phone: {}", e)))?;
-
-        match row {
-            Some(r) => Ok(Some(User::from_db_row(
-                r.user_id,
-                r.username,
-                r.password_hash,
-                r.phone,
-                r.email,
-                r.display_name,
-                r.avatar_url,
-                r.user_type.unwrap_or(0),
-                r.status.unwrap_or(0),
-                r.privacy_settings
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                r.created_at,
-                r.updated_at,
-                r.last_active_at,
-                r.business_system_id,
-            ))),
-            None => Ok(None),
-        }
-    }
-
-    /// 根据邮箱查找用户
-    pub async fn find_by_email(&self, email: &str) -> Result<Option<User>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let row = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT 
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE LOWER(email) = LOWER($1)
-            "#,
-        )
-        .bind(email)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query user by email: {}", e)))?;
-
-        match row {
-            Some(r) => Ok(Some(User::from_db_row(
-                r.user_id,
-                r.username,
-                r.password_hash,
-                r.phone,
-                r.email,
-                r.display_name,
-                r.avatar_url,
-                r.user_type.unwrap_or(0),
-                r.status.unwrap_or(0),
-                r.privacy_settings
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                r.created_at,
-                r.updated_at,
-                r.last_active_at,
-                r.business_system_id,
-            ))),
-            None => Ok(None),
-        }
+        Ok(rows)
     }
 
     /// 创建用户
@@ -397,12 +156,19 @@ impl UserRepository {
             business: user.business_system_id.clone(),
         };
         let order = regional::order().await.map_err(db_error)?;
-        let outcome = self.account_operations().create_account(account, order.is_some()).await.map_err(db_error)?;
+        let outcome = self
+            .account_operations()
+            .create_account(account, order.is_some())
+            .await
+            .map_err(db_error)?;
         match outcome {
             Outcome::Duplicate(reason) => Err(DatabaseError::DuplicateEntry(reason)),
             Outcome::Created(created, change) => {
                 if let Some(delta) = change {
-                    regional::Image::Account(Box::new(delta)).submit_projected().await.map_err(db_error)?;
+                    regional::Image::Account(Box::new(delta))
+                        .submit_projected()
+                        .await
+                        .map_err(db_error)?;
                 }
                 let mut result = user.clone();
                 result.id = created as u64;
@@ -411,13 +177,27 @@ impl UserRepository {
         }
     }
 
-    async fn administer(&self, user_id: u64, action: Action) -> Result<Box<Updated>, DatabaseError> {
+    async fn administer(
+        &self,
+        user_id: u64,
+        action: Action,
+    ) -> Result<Box<Updated>, DatabaseError> {
         use crate::regional::{self, SubmitImage};
         let order = regional::order().await.map_err(db_error)?;
-        let cmd = Command { user: user_id as i64, action };
-        let (reply, delta) = self.account_operations().administer(cmd, order.is_some()).await.map_err(db_error)?;
+        let cmd = Command {
+            user: user_id as i64,
+            action,
+        };
+        let (reply, delta) = self
+            .account_operations()
+            .administer(cmd, order.is_some())
+            .await
+            .map_err(db_error)?;
         if let Some(delta) = delta {
-            regional::Image::Account(Box::new(delta)).submit_projected().await.map_err(db_error)?;
+            regional::Image::Account(Box::new(delta))
+                .submit_projected()
+                .await
+                .map_err(db_error)?;
         }
         match reply {
             Reply::Missing => Err(DatabaseError::NotFound("User not found".into())),
@@ -430,18 +210,39 @@ impl UserRepository {
         let row = self.administer(user_id, Action::Edit(patch)).await?;
         let privacy = serde_json::from_str(&row.privacy).map_err(|e| db_error(e.into()))?;
         Ok(User::from_db_row(
-            row.user_id, row.username, None, row.phone, row.email, row.display_name,
-            row.avatar_url, row.user_type, row.status, privacy, row.created_at,
-            row.updated_at, row.last_active_at, row.business_system_id,
+            row.user_id,
+            row.username,
+            None,
+            row.phone,
+            row.email,
+            row.display_name,
+            row.avatar_url,
+            row.user_type,
+            row.status,
+            privacy,
+            row.created_at,
+            row.updated_at,
+            row.last_active_at,
+            row.business_system_id,
         ))
     }
 
     pub async fn set_status(&self, user_id: u64, status: i16) -> Result<i16, DatabaseError> {
-        let patch = Patch { status: Some(status), ..Default::default() };
-        Ok(self.administer(user_id, Action::Edit(patch)).await?.previous_status)
+        let patch = Patch {
+            status: Some(status),
+            ..Default::default()
+        };
+        Ok(self
+            .administer(user_id, Action::Edit(patch))
+            .await?
+            .previous_status)
     }
 
-    pub async fn update_last_login(&self, user_id: u64, _timestamp: u64) -> Result<(), DatabaseError> {
+    pub async fn update_last_login(
+        &self,
+        user_id: u64,
+        _timestamp: u64,
+    ) -> Result<(), DatabaseError> {
         self.administer(user_id, Action::Touch).await.map(|_| ())
     }
 
@@ -454,347 +255,64 @@ impl UserRepository {
         if related_user_ids.is_empty() {
             return Ok(Vec::new());
         }
-
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            sync_version: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let ids: Vec<i64> = related_user_ids.iter().map(|id| *id as i64).collect();
-        let rows = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                sync_version,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE user_id = ANY($1::BIGINT[])
-              AND sync_version > $2
-            ORDER BY sync_version ASC, user_id ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(&ids)
-        .bind(since_version as i64)
-        .bind(limit.clamp(1, 200) as i64)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            DatabaseError::Database(format!("Failed to query related users since: {}", e))
-        })?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| RelatedUserSyncEntry {
-                sync_version: r.sync_version as u64,
-                user: User::from_db_row(
-                    r.user_id,
-                    r.username,
-                    r.password_hash,
-                    r.phone,
-                    r.email,
-                    r.display_name,
-                    r.avatar_url,
-                    r.user_type.unwrap_or(0),
-                    r.status.unwrap_or(0),
-                    r.privacy_settings
-                        .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                    r.created_at,
-                    r.updated_at,
-                    r.last_active_at,
-                    r.business_system_id,
-                ),
+        let ids = related_user_ids.iter().map(|i| *i as i64).collect();
+        let q = Query::Related(ids, since_version as i64, limit.clamp(1, 200));
+        let Answer::Rows(rows) = self.query(q).await? else {
+            return Err(unexpected());
+        };
+        rows.into_iter()
+            .map(|r| {
+                Ok(RelatedUserSyncEntry {
+                    sync_version: r.sync_version as u64,
+                    user: user(r)?,
+                })
             })
-            .collect())
+            .collect()
     }
-
-    /// 获取所有用户（分页，管理 API）。`user_type=Some(n)` 时按 user_type 过滤。
+    pub async fn page(
+        &self,
+        page: u32,
+        size: u32,
+        kind: Option<i16>,
+        status: Option<i16>,
+        search: Option<String>,
+    ) -> Result<(Vec<User>, u32), DatabaseError> {
+        let Answer::Page(rows, n) = self
+            .query(Query::Page {
+                page,
+                size,
+                kind,
+                status,
+                search,
+            })
+            .await?
+        else {
+            return Err(unexpected());
+        };
+        Ok((rows.into_iter().map(user).collect::<Result<_, _>>()?, n))
+    }
     pub async fn find_all_paginated(
         &self,
         page: u32,
         page_size: u32,
         user_type: Option<i16>,
     ) -> Result<(Vec<User>, u32), DatabaseError> {
-        let offset = (page - 1) * page_size;
-
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        // user_type 可选过滤；不传时返回所有 type。SQL 用 ($3::int2 IS NULL OR user_type = $3) 简化分支。
-        let rows = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE ($3::int2 IS NULL OR user_type = $3)
-            ORDER BY created_at DESC
-            LIMIT $1 OFFSET $2
-            "#,
-        )
-        .bind(page_size as i64)
-        .bind(offset as i64)
-        .bind(user_type)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query users: {}", e)))?;
-
-        let users: Vec<User> = rows
-            .into_iter()
-            .map(|r| {
-                User::from_db_row(
-                    r.user_id,
-                    r.username,
-                    r.password_hash,
-                    r.phone,
-                    r.email,
-                    r.display_name,
-                    r.avatar_url,
-                    r.user_type.unwrap_or(0),
-                    r.status.unwrap_or(0),
-                    r.privacy_settings
-                        .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                    r.created_at,
-                    r.updated_at,
-                    r.last_active_at,
-                    r.business_system_id,
-                )
-            })
-            .collect();
-
-        // 统计总数（与过滤条件一致）
-        let total_result: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM privchat_users WHERE ($1::int2 IS NULL OR user_type = $1)",
-        )
-        .bind(user_type)
-        .fetch_one(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to count users: {}", e)))?;
-
-        let total = total_result.0 as u32;
-
-        Ok((users, total))
+        self.page(page, page_size, user_type, None, None).await
     }
-
-    /// 获取所有用户
-    pub async fn find_all(&self) -> Result<Vec<User>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let rows = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT 
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            ORDER BY created_at DESC
-            "#,
-        )
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to query users: {}", e)))?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                User::from_db_row(
-                    r.user_id,
-                    r.username,
-                    r.password_hash,
-                    r.phone,
-                    r.email,
-                    r.display_name,
-                    r.avatar_url,
-                    r.user_type.unwrap_or(0),
-                    r.status.unwrap_or(0),
-                    r.privacy_settings
-                        .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                    r.created_at,
-                    r.updated_at,
-                    r.last_active_at,
-                    r.business_system_id,
-                )
-            })
-            .collect())
-    }
-
-    /// 搜索用户
     pub async fn search(&self, query: &str) -> Result<Vec<User>, DatabaseError> {
-        let search_pattern = format!("%{}%", query);
-
-        #[derive(sqlx::FromRow)]
-        struct UserRow {
-            user_id: i64,
-            username: Option<String>,
-            password_hash: Option<String>,
-            phone: Option<String>,
-            email: Option<String>,
-            display_name: Option<String>,
-            avatar_url: Option<String>,
-            user_type: Option<i16>,
-            status: Option<i16>,
-            privacy_settings: Option<serde_json::Value>,
-            created_at: i64,
-            updated_at: i64,
-            last_active_at: Option<i64>,
-            business_system_id: Option<String>,
-        }
-
-        let rows = sqlx::query_as::<_, UserRow>(
-            r#"
-            SELECT 
-                user_id,
-                username,
-                password_hash,
-                phone,
-                email,
-                display_name,
-                avatar_url,
-                user_type,
-                status,
-                privacy_settings,
-                created_at,
-                updated_at,
-                last_active_at,
-                business_system_id
-            FROM privchat_users
-            WHERE 
-                LOWER(username) LIKE LOWER($1)
-                OR LOWER(display_name) LIKE LOWER($1)
-            ORDER BY created_at DESC
-            LIMIT 50
-            "#,
-        )
-        .bind(search_pattern)
-        .fetch_all(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("Failed to search users: {}", e)))?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                User::from_db_row(
-                    r.user_id,
-                    r.username,
-                    r.password_hash,
-                    r.phone,
-                    r.email,
-                    r.display_name,
-                    r.avatar_url,
-                    r.user_type.unwrap_or(0),
-                    r.status.unwrap_or(0),
-                    r.privacy_settings
-                        .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                    r.created_at,
-                    r.updated_at,
-                    r.last_active_at,
-                    r.business_system_id,
-                )
-            })
-            .collect())
+        Ok(self.page(1, 50, None, None, Some(query.into())).await?.0)
     }
-
-    /// 获取用户数量
     pub async fn count(&self) -> Result<usize, DatabaseError> {
-        let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM privchat_users")
-            .fetch_one(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to count users: {}", e)))?;
-
-        Ok(row.0 as usize)
+        let Answer::Count(n) = self.query(Query::Count).await? else {
+            return Err(unexpected());
+        };
+        n.try_into().map_err(|_| unexpected())
     }
-
-    /// 检查用户是否存在
     pub async fn exists(&self, user_id: u64) -> Result<bool, DatabaseError> {
-        let row: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM privchat_users WHERE user_id = $1")
-            .bind(user_id as i64)
-            .fetch_optional(self.pool.as_ref())
-            .await
-            .map_err(|e| {
-                DatabaseError::Database(format!("Failed to check user existence: {}", e))
-            })?;
-
-        Ok(row.is_some())
+        let Answer::Exists(yes) = self.query(Query::Exists(user_id as i64)).await? else {
+            return Err(unexpected());
+        };
+        Ok(yes)
     }
 
     /// 删除用户（管理 API）

@@ -605,23 +605,11 @@ async fn list_users(
 ) -> ApiResult<Value> {
     verify_service_key(&headers, &state).await?;
 
-    let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20).min(100); // 最大 100
-
-    let (users, total) = if let Some(ref search) = params.search {
-        // 搜索路径：先按关键字搜，再在内存里按 user_type 过滤（v1 简化；后续可下沉 SQL）。
-        let mut users = state.user_service.search(search).await?;
-        if let Some(ut) = params.user_type {
-            users.retain(|u| u.user_type == ut);
-        }
-        let total = users.len() as u32;
-        (users, total)
-    } else {
-        state
-            .user_service
-            .find_all_paginated(page, page_size, params.user_type)
-            .await?
-    };
+    let page = params.page.unwrap_or(1).max(1);
+    let page_size = params.page_size.unwrap_or(20).clamp(1, 100);
+    let (users, total) = state.user_service
+        .admin_page(page, page_size, params.user_type, params.status, params.search)
+        .await?;
 
     let user_list: Vec<Value> = users
         .into_iter()

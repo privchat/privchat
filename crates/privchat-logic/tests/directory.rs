@@ -955,6 +955,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let uid = owner as u64;
         Box::pin(check_account_creation(&pool,&pages,true)).await?;
         Box::pin(check_admin_account(&pool,&pages,true)).await?;
+        Box::pin(check_account_reads(&pool,&pages)).await?;
         Box::pin(check_own_profile(&pool,&pages,true)).await?;
         Box::pin(check_bot(&pool,&pages,true)).await?;
         let gid = group_id as u64;
@@ -4200,6 +4201,7 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     use privchat_logic::membership::admin::{Action::*, Outcome::*};
     Box::pin(check_account_creation(pool,reads,false)).await?;
     Box::pin(check_admin_account(pool,reads,false)).await?;
+    Box::pin(check_account_reads(pool,reads)).await?;
     Box::pin(check_own_profile(pool,reads,false)).await?;
     Box::pin(check_bot(pool,reads,false)).await?;
     Box::pin(check_privacy_writer(pool,reads)).await?;
@@ -4812,5 +4814,35 @@ async fn check_admin_account(pool:&PgPool,reads:&privchat_logic::channel::entiti
     assert_eq!(row.status,2);
     assert_eq!(row.display_name.as_deref(),Some("updated"));
     assert!(row.email.is_none());
+    Ok(())
+}
+
+async fn check_account_reads(pool:&PgPool,reads:&privchat_logic::channel::entities::Reads<'_>)->Result<()> {
+    use privchat_logic::identity::account::read::{Query::*,Answer};
+    let start=77111000i64;
+    sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key,user_type,status,phone,email,created_at)
+        SELECT $1::bigint+i,'paging_test_'||i,'paging_test_'||i,(i%2)::smallint,(i%3)::smallint,'800'||i,'paging'||i||'@test.invalid',1770000000000
+        FROM generate_series(1,60) i").bind(start).execute(pool).await?;
+    let id=start+1;
+    for q in [Id(id),Username("PAGING_TEST_1".into()),Email("PAGING1@test.invalid".into()),Phone("8001".into())] {
+        let Answer::Rows(rows)=reads.accounts(q).await? else{panic!("missing row")};
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].user_id,id);
+    }
+    assert!(matches!(reads.accounts(Exists(id)).await?,Answer::Exists(true)));
+    assert!(matches!(reads.accounts(Exists(start)).await?,Answer::Exists(false)));
+    assert!(matches!(reads.accounts(Count).await?,Answer::Count(n) if n>=60));
+    let page=|page|Page{page,size:3,kind:Some(1),status:Some(1),search:Some("PAGING_TEST_".into())};
+    let Answer::Page(rows,n)=reads.accounts(page(1)).await? else{panic!("missing page")};
+    assert_eq!(n,10);
+    assert_eq!(rows.iter().map(|r|r.user_id-start).collect::<Vec<_>>(),[55,49,43]);
+    assert!(matches!(reads.accounts(page(5)).await?,Answer::Page(v,10) if v.is_empty()));
+    assert!(reads.accounts(page(0)).await.is_err());
+    let Answer::Members(rows)=reads.accounts(Members(vec![id,id+1,start])).await? else{panic!("missing members")};
+    assert_eq!(rows.len(),2);
+    let Answer::Rows(rows)=reads.accounts(Related(vec![id,id+1],0,1)).await? else{panic!("missing profiles")};
+    assert_eq!(rows.len(),1);
+    let next=Related(vec![id,id+1],rows[0].sync_version,1);
+    assert!(matches!(reads.accounts(next).await?,Answer::Rows(v) if v.len()==1 && v[0].user_id!=rows[0].user_id));
     Ok(())
 }

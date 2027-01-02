@@ -582,6 +582,7 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::Accounts(_) => "accounts",
                 Query::Administer(..) => "admin_account",
                 Query::CreateAccount(..) => "create_account",
                 Query::VerifyBuiltin(_) => "verify_builtin",
@@ -1041,6 +1042,10 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::snapshot::serve(pool, channel, sender).await?
             }
+            Query::Accounts(data) => {
+                let pool = self.commits.as_ref().or(self.planner.as_ref()).context("account reads disabled")?;
+                crate::identity::account::read::serve(pool,data).await?
+            }
             Query::Administer(data,true) => {
                 let pool = self.planner.as_ref().context("account planner disabled")?;
                 let mut tx = pool.begin().await?;
@@ -1403,7 +1408,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::Administer(..) | Query::CreateAccount(..) | Query::VerifyBuiltin(_) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::Accounts(_) | Query::Administer(..) | Query::CreateAccount(..) | Query::VerifyBuiltin(_) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

@@ -186,6 +186,12 @@ impl UserService {
             .map_err(|e| ServerError::Database(format!("搜索用户失败: {}", e)))
     }
 
+    pub async fn admin_page(
+        &self, page: u32, size: u32, kind: Option<i16>, status: Option<i16>, search: Option<String>,
+    ) -> Result<(Vec<User>, u32), ServerError> {
+        self.user_repository.page(page, size, kind, status, search).await.map_err(map_db_error_query)
+    }
+
     pub async fn find_all_paginated(
         &self,
         page: u32,
