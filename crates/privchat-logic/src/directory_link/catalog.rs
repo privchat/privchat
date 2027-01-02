@@ -34,6 +34,22 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_push(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none(),
+            "push reads require Msg projection barrier in Raft mode"
+        );
+        let pool = self
+            .channels
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing standalone channels"))?;
+        self.catalog
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("catalog disabled"))?
+            .enable_push(pool);
+        Ok(self)
+    }
+
     pub async fn with_catalog_rtc(mut self) -> Result<Self> {
         let (pool, config) = self
             .mutations
@@ -80,8 +96,11 @@ impl ModerationService {
             .as_ref()
             .or(self.channels.as_ref())
             .ok_or_else(|| anyhow::anyhow!("no device pool"))?;
-        // Privacy checks the device and loads its owner's settings atomically.
-        if req.method != privchat_internal::gate_routes::methods::ACCOUNT_PRIVACY_GET.id() {
+        // Both settings reads bind the device and value in the same SQL statement.
+        use privchat_internal::gate_routes::methods::{
+            ACCOUNT_PRIVACY_GET, DEVICE_PUSH_PREFERENCE_GET,
+        };
+        if ![ACCOUNT_PRIVACY_GET.id(), DEVICE_PUSH_PREFERENCE_GET.id()].contains(&req.method) {
             ensure!(
                 crate::identity::device::session(pool, user, device).await? == Some((version, 0)),
                 "inactive device"

@@ -128,7 +128,7 @@ pub async fn exercise(
 
 pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<()> {
     let link = view.connect_catalog(&cfg).await?;
-    assert_eq!(link.publication().ids(), &[83, 94, 95]);
+    assert_eq!(link.publication().ids(), &[75, 83, 94, 95]);
     let user = 77835621i64;
     let device = Uuid::new_v4();
     sqlx::query(
@@ -165,6 +165,7 @@ pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<
         .unwrap()
         .into()
     };
+    let push = "device/push/preference/get";
     let read = "account/privacy/get";
     let budget = Duration::from_secs(2);
     let data = link
@@ -175,6 +176,26 @@ pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<
     let value: serde_json::Value = serde_json::from_slice(&reply.data.unwrap())?;
     assert_eq!(value["user_id"], user);
     assert_eq!(value["allow_add_by_card"], false);
+    for preview in [true, false] {
+        if !preview {
+            sqlx::query("INSERT INTO privchat_user_settings(user_id,setting_key,value_json,version,updated_at) VALUES($1,'notifications.push',$2,1,1)")
+                .bind(user).bind(serde_json::json!({"showPreview":false,"globalMute":true})).execute(pool).await?;
+        }
+        let raw = link
+            .forward(75, &origin, Uuid::new_v4(), budget, frame(push), || true)
+            .await?;
+        let response: RpcResponse = decode_message(&raw)?;
+        assert_eq!(response.code, 0);
+        let body: serde_json::Value = serde_json::from_slice(&response.data.unwrap())?;
+        assert_eq!(
+            body,
+            serde_json::json!({"show_preview":preview,"global_mute":!preview})
+        );
+    }
+    assert!(link
+        .forward(76, &origin, Uuid::new_v4(), budget, frame(push), || true)
+        .await
+        .is_err());
     assert!(value["updated_at"].is_i64());
     let wrong = link
         .forward(
@@ -194,6 +215,10 @@ pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<
         .is_err());
     origin.binding.as_mut().unwrap().epoch = 2;
     assert!(link
+        .forward(75, &origin, Uuid::new_v4(), budget, frame(push), || true)
+        .await
+        .is_err());
+    assert!(link
         .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
         .await
         .is_err());
@@ -206,7 +231,15 @@ pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<
         .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
         .await
         .is_err());
+    assert!(link
+        .forward(75, &origin, Uuid::new_v4(), budget, frame(push), || true)
+        .await
+        .is_err());
     link.shutdown().await?;
+    sqlx::query("DELETE FROM privchat_user_settings WHERE user_id=$1")
+        .bind(user)
+        .execute(pool)
+        .await?;
     sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
         .bind(device)
         .execute(pool)

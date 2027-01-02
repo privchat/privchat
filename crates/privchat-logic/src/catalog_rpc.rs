@@ -8,7 +8,8 @@ use privchat_internal::{
     },
     gate_routes::{
         methods::{
-            ACCOUNT_PRIVACY_GET, CALL_CAPABILITIES, STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST,
+            ACCOUNT_PRIVACY_GET, CALL_CAPABILITIES, DEVICE_PUSH_PREFERENCE_GET,
+            STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST,
         },
         slot_by_id, Method, Publication, Service, HANDLER_METHODS,
     },
@@ -61,6 +62,7 @@ fn unavailable_method() -> (ErrorCode, String) {
 pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
+    push: Option<sqlx::PgPool>,
     privacy: Option<sqlx::PgPool>,
     rtc: Option<(sqlx::PgPool, CallConfig)>,
 }
@@ -69,6 +71,7 @@ impl CatalogEndpoint {
         Self {
             catalog: StickerService::new(),
             published: Publication::local(Service::Logic, STICKERS, allow),
+            push: None,
             privacy: None,
             rtc: None,
         }
@@ -91,6 +94,11 @@ impl CatalogEndpoint {
         self.publish();
     }
 
+    pub(crate) fn enable_push(&mut self, pool: &sqlx::PgPool) {
+        self.push = Some(pool.clone());
+        self.publish();
+    }
+
     fn publish(&mut self) {
         let mut bound = if self.rtc.is_some() {
             PUBLIC_READS
@@ -98,6 +106,9 @@ impl CatalogEndpoint {
             STICKERS
         }
         .to_vec();
+        if self.push.is_some() {
+            bound.push(DEVICE_PUSH_PREFERENCE_GET);
+        }
         if self.privacy.is_some() {
             bound.push(ACCOUNT_PRIVACY_GET);
         }
@@ -147,6 +158,13 @@ impl CatalogEndpoint {
             .filter(|_| self.published.check_rpc(id, &request.route).is_ok())
             .map(|i| HANDLER_METHODS[i]);
         let result = match method {
+            Some(DEVICE_PUSH_PREFERENCE_GET) => {
+                let pool = self
+                    .push
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("push route disabled"))?;
+                Ok(crate::identity::push::preference::bound_get(pool, binding).await?)
+            }
             Some(ACCOUNT_PRIVACY_GET) => {
                 let pool = self
                     .privacy

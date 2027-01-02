@@ -82,6 +82,33 @@ fn rpc_patch_preserves_omissions() {
     );
 }
 
+/// Missing settings use the product defaults. Missing active sessions must never do so.
+#[cfg(feature = "directory-link")]
+pub(crate) async fn bound_get(
+    pool: &PgPool,
+    binding: &privchat_internal::Binding,
+) -> Result<Value> {
+    let user = i64::try_from(binding.user)?;
+    let version = i64::try_from(binding.epoch)?;
+    let device = uuid::Uuid::parse_str(&binding.device)?;
+    ensure!(
+        user > 0 && version > 0 && !device.is_nil() && device.to_string() == binding.device,
+        "invalid binding"
+    );
+    let stored: Option<Value> = sqlx::query_scalar(
+        "SELECT s.value_json FROM privchat_devices d
+         LEFT JOIN privchat_user_settings s ON s.user_id=d.user_id AND s.setting_key=$4
+         WHERE d.user_id=$1 AND d.device_id=$2 AND d.session_version=$3 AND d.session_state=0",
+    )
+    .bind(user)
+    .bind(device)
+    .bind(version)
+    .bind(PUSH_PREFERENCE_KEY)
+    .fetch_one(pool)
+    .await?;
+    Ok(PushPreference::from_json(stored.as_ref()).rpc_response())
+}
+
 const READ: u8 = 137;
 const WRITE: u8 = 138;
 const PLAN: u8 = 139;

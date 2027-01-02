@@ -880,6 +880,7 @@ def verify_routed_handoff(lines, owners):
 
 # Used by both standalone SDK acceptance and the live call delivery fixture.
 CHANNEL_WRITER_GRANTS = """
+GRANT SELECT(user_id,setting_key,value_json) ON privchat_user_settings TO channel_writer;
 GRANT SELECT(channel_id,user_id,last_read_pts,sync_version,updated_at),
       INSERT(user_id,channel_id,last_read_pts,updated_at,sync_version),
       UPDATE(last_read_pts,last_read_message_id,updated_at,sync_version)

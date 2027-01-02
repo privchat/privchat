@@ -13,6 +13,7 @@ pub const STICKERS: &[Method] = &[
 ];
 pub const GATE_READS: &[Method] = &[
     methods::CALL_CAPABILITIES,
+    methods::DEVICE_PUSH_PREFERENCE_GET,
     methods::ACCOUNT_PRIVACY_GET,
     STICKERS[0],
     STICKERS[1],

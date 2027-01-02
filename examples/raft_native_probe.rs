@@ -65,18 +65,21 @@ async fn main() -> Result<()> {
     auth.properties
         .insert("user_id".into(), account.user_id.to_string());
     let mode = std::env::args().nth(3).unwrap_or_default();
+    let push = mode == "--catalog-push";
     let privacy = mode == "--catalog-privacy";
     let full = mode == "--catalog-full";
     let rtc = matches!(
         mode.as_str(),
         "--catalog-rtc" | "--catalog-disabled" | "--catalog-invalid"
     );
-    if full || rtc || privacy || mode == "--catalog" {
+    if full || rtc || push || privacy || mode == "--catalog" {
         use privchat_protocol::rpc::routing::{Offer, REQUEST_IDS};
         let offer = Offer::new(
             1,
             if full {
                 REQUEST_IDS
+            } else if push {
+                &[75, 94, 95]
             } else if privacy {
                 &[83, 94, 95]
             } else if rtc {
@@ -126,6 +129,26 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         let session = session.ok_or_else(|| anyhow::anyhow!("missing catalog confirmation"))?;
+        if push {
+            let route = "device/push/preference/get";
+            let metadata = session.request_metadata(1, route)
+                .map_err(|_| anyhow::anyhow!("missing push preference route"))?;
+            let payload = |route: &str| encode_message(&RpcRequest {
+                route: route.into(),
+                body: br#"{"user_id":0,"global_mute":true}"#.to_vec(),
+            });
+            let reply = send(MessageType::RpcRequest, metadata.to_vec(), payload(route)?).await?;
+            ensure!(reply.metadata().is_empty(), "internal push metadata leaked");
+            let result: RpcResponse = decode_message(reply.payload())?;
+            ensure!(result.code == 0, "push preference read failed {}", result.code);
+            let data: serde_json::Value = serde_json::from_slice(&result.data.unwrap_or_default())?;
+            ensure!(data == serde_json::json!({"show_preview":true,"global_mute":false}),
+                "wrong push preference defaults");
+            let wrong = send(MessageType::RpcRequest, metadata.to_vec(), payload("device/push/preference/update")?).await?;
+            let refused: RpcResponse = decode_message(wrong.payload())?;
+            ensure!(refused.code == ErrorCode::ResourceNotFound.code() as i32 && refused.data.is_none(),
+                "push update dispatched via read route");
+        }
         if privacy {
             let route = "account/privacy/get";
             let metadata = session.request_metadata(1, route)
