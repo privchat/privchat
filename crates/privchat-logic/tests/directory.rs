@@ -782,6 +782,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             let pins = privchat_logic::channel::entities::Reads {
                 pool: &pool, remote: Some(Remote { view: &lease, trace: Uuid::new_v4() }),
             };
+            Box::pin(check_assistant(&pool, &push_link, true)).await?;
             Box::pin(check_room_authority(&pins, g, true)).await?;
             use privchat_logic::channel::pin::{Request as Pin, Reply as PinReply};
             let message = g + 5_000_000_000_000;
@@ -3433,6 +3434,7 @@ async fn check_group_qr(
             .await?;
     }
     if remote.is_some() {
+        Box::pin(check_assistant(pool, reads.remote.as_ref().unwrap(), false)).await?;
         Box::pin(check_room_authority(&reads, group as i64, false)).await?;
         Box::pin(check_pins(pool, &reads, group as i64)).await?;
     }
@@ -3951,5 +3953,46 @@ async fn check_room_authority(
     assert_eq!(times[255], None);
     assert_eq!(times[256], Some(2000));
     assert!(reads.revoke_room(channel, 7, "bad", -1, regional).await.is_err());
+    Ok(())
+}
+
+async fn check_assistant(
+    pool: &PgPool,
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    regional: bool,
+) -> Result<()> {
+    use privchat_logic::relationship::command::{remote, Action, Command, Outcome};
+    let owner = 77100001;
+    let assistant = owner + 1;
+    for (id, kind) in [(owner, 0i16), (assistant, 3), (owner + 2, 0)] {
+        sqlx::query("INSERT INTO privchat_users(user_id,user_type,status,username,qr_key) VALUES($1,$2,0,$3,$4)")
+            .bind(id as i64).bind(kind).bind(format!("assistant_{id}")).bind(format!("qr_{id}"))
+            .execute(pool).await?;
+    }
+    let cmd = Command::new(owner, assistant, Action::ProvisionAssistant)?;
+    let (outcome, image) = remote(link, &cmd, regional).await?;
+    let Outcome::Provisioned(channel, true) = outcome else {
+        anyhow::bail!("expected new assistant channel");
+    };
+    let lookup = || privchat_logic::identity::system_sender::owner_channel(pool, owner, assistant);
+    if regional {
+        assert_eq!(lookup().await?, None);
+        let mut tx = pool.begin().await?;
+        privchat_logic::relationship::persist(&image.unwrap(), &mut tx).await?;
+        tx.commit().await?;
+    } else {
+        assert!(image.is_none());
+    }
+    assert_eq!(lookup().await?, Some(channel as u64));
+    sqlx::query("UPDATE privchat_user_channels SET is_hidden=true WHERE channel_id=$1 AND user_id=$2")
+        .bind(channel).bind(owner as i64).execute(pool).await?;
+    let (retry, image) = remote(link, &cmd, regional).await?;
+    assert!(retry == Outcome::Provisioned(channel, false) && image.is_none());
+    let hidden: bool = sqlx::query_scalar("SELECT is_hidden FROM privchat_user_channels WHERE channel_id=$1 AND user_id=$2")
+        .bind(channel).bind(owner as i64).fetch_one(pool).await?;
+    assert!(hidden);
+    let other = Command::new(owner + 2, assistant, Action::ProvisionAssistant)?;
+    let (denied, image) = remote(link, &other, regional).await?;
+    assert!(denied == Outcome::AssistantDenied && image.is_none());
     Ok(())
 }

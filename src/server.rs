@@ -824,6 +824,7 @@ impl ChatServer {
         let mut channels = crate::service::ChannelService::new_with_repository(channel_repository.clone());
         channels.moderation = moderation;
         channels.channel_writer = approval_writer;
+        channels.relationships = friend_service.writer.clone();
         let channel_service = Arc::new(channels);
         // 新建 DM 的 channel 失效由 ChannelService 统一发（五个创建入口共用一条出口）。
         channel_service

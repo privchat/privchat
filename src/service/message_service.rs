@@ -180,9 +180,10 @@ impl MessageService {
 
     /// Once-per-relationship ordinary IM; the atomic commit creates its existing dispatch outbox.
     pub async fn send_assistant_welcome(&self, owner: u64, assistant: u64, channel: u64) -> anyhow::Result<ServerSendMessageResult> {
-        if crate::service::assistant_direct::owner_channel(self.channel_service.pool(), owner, assistant).await?
-            != Some(channel) || !crate::service::FriendService::new(Arc::new(self.channel_service.pool().clone()))
-            .try_is_friend(owner, assistant).await? {
+        let pair = self.channel_service.sender_reads().pair(owner, assistant).await?;
+        if !matches!(pair, privchat_logic::identity::system_sender::Pair::Provisioned { owner: o, channel: c }
+            if o as u64 == owner && c as u64 == channel)
+            || !self.channel_service.relationships.policy(self.channel_service.pool(), owner, assistant).await?.friends {
             return Err(ServerError::Authorization("assistant friendship required".into()).into());
         }
         self.send_message(ServerSendMessageRequest {

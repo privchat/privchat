@@ -1,7 +1,7 @@
 //! A pair is the atomic unit for reciprocal friendships and directional blocks.
 //! Execute existing business SQL speculatively, freezing trigger-generated versions.
 mod assistant;
-pub use assistant::ensure_assistant_participants;
+pub use assistant::{ensure_assistant_participants, owner_can_read_detail};
 pub mod command;
 pub mod policy;
 pub mod read;

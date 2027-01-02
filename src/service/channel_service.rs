@@ -118,6 +118,7 @@ pub struct ChannelServiceStats {
 
 /// 频道服务（原会话服务）
 pub struct ChannelService {
+    pub(crate) relationships: crate::regional::relationship::Writer,
     pub(crate) channel_writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) admin_reads: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) moderation: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
@@ -182,6 +183,7 @@ impl ChannelService {
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
         Self {
             config,
+            relationships: Default::default(),
             channel_writer: Arc::default(),
             admin_reads: Arc::default(),
             moderation: Arc::default(),
@@ -3553,11 +3555,7 @@ impl ChannelService {
 
     pub async fn ensure_assistant_direct(&self, owner: u64, assistant: u64) -> Result<(u64, bool)> {
         let (channel_id, created) =
-            crate::service::assistant_direct::ensure(self.pool(), owner, assistant).await?;
-        // The regional relationship command already includes both user rows.
-        if !regional::enabled() {
-            self.ensure_user_channel_rows(channel_id, &[owner, assistant]).await?;
-        }
+            crate::service::assistant_direct::provision(&self.relationships, self.pool(), owner, assistant).await?;
         // Provisioning/status repair is not an explicit chat-open action. Preserve hidden state.
         if self.get_channel_opt(channel_id).await.is_none() {
             self.create_private_chat_with_id(owner, assistant, channel_id).await?;

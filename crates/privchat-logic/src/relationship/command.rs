@@ -38,6 +38,7 @@ pub enum Action {
     Alias(Option<String>),
     Block(Option<String>),
     Unblock,
+    ProvisionAssistant,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -50,6 +51,8 @@ pub enum Outcome {
     NotFriends,
     Blocked,
     Permanent,
+    Provisioned(i64, bool),
+    AssistantDenied,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -79,6 +82,13 @@ impl Command {
         );
         Ok(())
     }
+    async fn commit_local(&self, tx: &mut Transaction<'_, Postgres>) -> Result<Outcome> {
+        let outcome = self.apply(tx).await?;
+        if let Outcome::Provisioned(id, _) = outcome {
+            super::assistant::participants(tx, self.actor, self.peer, id).await?;
+        }
+        Ok(outcome)
+    }
     fn pair(&self) -> [i64; 2] {
         [self.actor.min(self.peer), self.actor.max(self.peer)]
     }
@@ -91,6 +101,7 @@ impl Command {
         }
         let now = chrono::Utc::now().timestamp_millis();
         let changed = match &self.action {
+            ProvisionAssistant => return super::assistant::provision(tx,a,b).await,
             Apply {
                 message,
                 source,
@@ -218,6 +229,41 @@ fn codec() -> impl Options {
 fn validate(q: &Command, plan: bool, (outcome, image): &Reply) -> Result<()> {
     use Action::*;
     use Outcome::*;
+    if matches!(q.action, ProvisionAssistant) {
+        let Provisioned(id, created) = outcome else {
+            ensure!(
+                matches!(outcome, AssistantDenied) && image.is_none(),
+                "invalid assistant rejection"
+            );
+            return Ok(());
+        };
+        ensure!(*id > 0, "invalid assistant channel");
+        if let Some(change) = image {
+            change.validate()?;
+            ensure!(
+                plan && change.pair == q.pair()
+                    && change.after.blocks.is_empty()
+                    && change.after.friends.len() == 2
+                    && change.after.friends.iter().all(|r| r.status == Some(1)
+                        && r.source.as_deref() == Some(SOURCE)
+                        && r.source_id.as_deref() == Some(q.actor.to_string().as_str())),
+                "invalid assistant relationship"
+            );
+            if let Some(binding) = &change.assistant {
+                ensure!(
+                    binding.owner == q.actor
+                        && binding.direct.channel_id == *id
+                        && binding.previous.is_none() == *created,
+                    "invalid assistant binding"
+                );
+            } else {
+                ensure!(!created, "missing assistant binding");
+            }
+        } else {
+            ensure!(!plan || !created, "missing assistant plan");
+        }
+        return Ok(());
+    }
     ensure!(
         matches!(
             (&q.action, outcome),
@@ -327,7 +373,7 @@ pub async fn execute(pool: &PgPool, q: &Command, plan: bool) -> Result<Reply> {
             lock_pair(&mut tx, q.pair()),
         )
         .await??;
-        let result = (q.apply(&mut tx).await?, None);
+        let result = (q.commit_local(&mut tx).await?, None);
         validate(q, false, &result)?;
         tx.commit().await?;
         return Ok(result);
@@ -335,9 +381,18 @@ pub async fn execute(pool: &PgPool, q: &Command, plan: bool) -> Result<Reply> {
     sqlx::query("SET LOCAL lock_timeout='200ms'")
         .execute(&mut *tx)
         .await?;
-    let pending = Pending::begin(&mut tx, q.pair(), false).await?;
+    let pending = Pending::begin(
+        &mut tx,
+        q.pair(),
+        matches!(q.action, Action::ProvisionAssistant),
+    )
+    .await?;
     let outcome = q.apply(&mut tx).await?;
-    let image = pending.prepare(&mut tx, None).await?;
+    let binding = match outcome {
+        Outcome::Provisioned(id, _) => Some((q.actor, id)),
+        _ => None,
+    };
+    let image = pending.prepare(&mut tx, binding).await?;
     if let Some(change) = &image {
         super::persist(change, &mut tx).await?
     }
@@ -352,7 +407,7 @@ pub(crate) async fn standalone(tx: &mut Transaction<'_, Postgres>, data: &[u8]) 
     let q: Command = codec().deserialize(data)?;
     q.check()?;
     lock_pair(tx, q.pair()).await?;
-    let result: Reply = (q.apply(tx).await?, None);
+    let result: Reply = (q.commit_local(tx).await?, None);
     validate(&q, false, &result)?;
     encode_reply(&q, false, result)
 }
@@ -379,11 +434,40 @@ pub async fn remote(
 // Use a fixed tuple for positional encoding of ordinary pair transitions.
 #[cfg(feature = "directory-link")]
 fn encode_reply(q: &Command, plan: bool, (outcome, image): Reply) -> Result<Vec<u8>> {
+    if matches!(q.action, Action::ProvisionAssistant) {
+        return Ok(codec().serialize(&(
+            q,
+            plan,
+            outcome,
+            image.map(|r| (r.before, r.after, r.assistant)),
+        ))?);
+    }
     Ok(codec().serialize(&(q, plan, outcome, image.map(|r| (r.before, r.after))))?)
 }
 
 #[cfg(feature = "directory-link")]
 fn decode_reply(q: &Command, plan: bool, data: &[u8]) -> Result<Reply> {
+    if matches!(q.action, Action::ProvisionAssistant) {
+        type Plan = (
+            super::State,
+            super::State,
+            Option<privchat_internal::relationship_record::Binding>,
+        );
+        let (echo, planned, outcome, image): (Command, bool, Outcome, Option<Plan>) =
+            codec().deserialize(data)?;
+        ensure!(echo == *q && planned == plan, "mismatched assistant reply");
+        let reply = (
+            outcome,
+            image.map(|(before, after, assistant)| Relationship {
+                pair: q.pair(),
+                before,
+                after,
+                assistant,
+            }),
+        );
+        validate(q, plan, &reply)?;
+        return Ok(reply);
+    }
     let (echo, planned, outcome, image): (
         Command,
         bool,

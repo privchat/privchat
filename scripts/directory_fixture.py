@@ -889,7 +889,8 @@ GRANT SELECT(id,call_id,user_id,device_id,kind,expires_at,status,attempts,next_a
       ON privchat_call_push_outbox TO channel_writer;
 GRANT USAGE ON SEQUENCE privchat_call_push_outbox_id_seq TO channel_writer;
 GRANT SELECT(user_id,device_id,vendor,apns_armed,push_token) ON privchat_user_devices TO channel_writer;
-GRANT UPDATE(updated_at) ON privchat_channels TO channel_writer;
+GRANT UPDATE(updated_at,create_source,create_source_id) ON privchat_channels TO channel_writer;
+GRANT UPDATE(updated_at) ON privchat_users TO channel_writer;
 GRANT SELECT(qr_key,allow_member_post,forbid_forward),UPDATE(allow_search,join_policy,allow_member_invite,allow_member_add_friend,all_muted,allow_member_post,forbid_forward,description,settings,max_members,updated_at) ON privchat_groups TO channel_writer;
 GRANT USAGE ON SEQUENCE privchat_group_sync_version_seq TO channel_writer;
 GRANT SELECT(permissions),UPDATE(updated_at) ON privchat_group_members TO channel_writer;

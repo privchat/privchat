@@ -134,28 +134,17 @@ impl Writer {
 
 pub(crate) struct PairWrite {
     pub(crate) tx: Transaction<'static, Postgres>,
-    pair: [i64; 2],
     pending: Option<Pending>,
     _order: Option<OrderGuard>,
 }
 impl PairWrite {
     pub(crate) async fn begin(pool: &PgPool, a: u64, b: u64) -> ServiceResult<Self> {
-        Self::open(pool, a, b, false).await
-    }
-    pub(crate) async fn begin_assistant(
-        pool: &PgPool,
-        owner: u64,
-        assistant: u64,
-    ) -> ServiceResult<Self> {
-        Self::open(pool, owner, assistant, true).await
-    }
-    async fn open(pool: &PgPool, a: u64, b: u64, assistant: bool) -> ServiceResult<Self> {
         let guard = order().await.map_err(failure)?;
         let mut tx = pool.begin().await.map_err(failure)?;
         let pair = [a.min(b) as i64, a.max(b) as i64];
         let pending = if guard.is_some() {
             Some(
-                Pending::begin(&mut tx, pair, assistant)
+                Pending::begin(&mut tx, pair, false)
                     .await
                     .map_err(failure)?,
             )
@@ -171,23 +160,16 @@ impl PairWrite {
         };
         Ok(Self {
             tx,
-            pair,
             pending,
             _order: guard,
         })
     }
-    pub(crate) async fn commit(self) -> ServiceResult<()> {
-        self.finish(None).await
-    }
-    pub(crate) async fn commit_assistant(self, owner: u64, channel: i64) -> ServiceResult<()> {
-        self.finish(Some((owner as i64, channel))).await
-    }
-    async fn finish(mut self, binding: Option<(i64, i64)>) -> ServiceResult<()> {
+    pub(crate) async fn commit(mut self) -> ServiceResult<()> {
         let Some(pending) = self.pending else {
             return self.tx.commit().await.map_err(failure);
         };
         let Some(change) = pending
-            .prepare(&mut self.tx, binding)
+            .prepare(&mut self.tx, None)
             .await
             .map_err(failure)?
         else {
