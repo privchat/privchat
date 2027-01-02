@@ -17,6 +17,7 @@ while [[ $1 != -p ]]; do shift; done
 if [[ $2 == privchat-internal && " $* " != *" --all-features "* ]]; then exit 9; fi
 echo "$2 v0.1.0"
 if [[ $2 == privchat-msg && "$PACKAGE" == kernel && " $* " == *" --no-default-features "* ]]; then
+    [[ " $* " == *" --edges normal,build,dev "* ]] || exit 9
     echo "$DEP v1.2.3 (*)"
 fi
 if [[ $2 == "$PACKAGE" ]]; then

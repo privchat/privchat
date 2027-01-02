@@ -4,10 +4,10 @@
 #[cfg(test)]
 use privchat_msg as kernel;
 #[cfg(test)]
-#[path = "../runtime.rs"]
+#[path = "../../../crates/privchat-msg/src/runtime.rs"]
 mod runtime;
 #[cfg(test)]
-#[path = "../voter.rs"]
+#[path = "../../../crates/privchat-msg/src/voter.rs"]
 pub(super) mod voter;
 #[cfg(test)]
 use runtime::{coordinator, drive_groups};
@@ -28,9 +28,10 @@ mod coordinator_read;
 
 // Compile the same WAL with test-only fault hooks for binary recovery fixtures.
 #[cfg(test)]
+#[path = "../../../crates/privchat-msg/src/region/wal.rs"]
 mod wal;
 #[cfg(test)]
-#[path = "../storage.rs"]
+#[path = "../../../crates/privchat-msg/src/storage.rs"]
 mod storage;
 #[cfg(test)]
 use privchat_msg::{config, log_context, projector, archive::validate_snapshot};
@@ -106,10 +107,10 @@ use privchat_msg::batching::Answer;
 use privchat_msg::batching::Call;
 
 #[cfg(test)]
-#[path = "../window.rs"]
+#[path = "../../../crates/privchat-msg/src/window.rs"]
 mod window;
 #[cfg(test)]
-#[path = "../client.rs"]
+#[path = "../../../crates/privchat-msg/src/client.rs"]
 mod client;
 #[cfg(not(test))]
 use privchat_msg::client;

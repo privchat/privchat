@@ -28,8 +28,8 @@ for package in privchat privchat-gate privchat-msg privchat-core privchat-intern
         }'
 done
 
-# The compatibility server still links Logic transitively. Msg may use SQL
-# fixtures in tests, but must never open its own production database connection.
+# Only the compatibility binary may link the root adapter. Cross-role
+# PostgreSQL tests live under tests/raft, outside the kernel dependency graph.
 direct=$(cargo "${flags[@]}" -p privchat-msg --depth 1 --edges normal,build --prefix none --format '{p}')
 printf '%s\n' "$direct" | awk '
     $1 ~ /^(sqlx|sqlx-postgres|tokio-postgres|postgres|redis|privchat-logic|privchat-file)$/ {
@@ -39,7 +39,7 @@ printf '%s\n' "$direct" | awk '
     END { if (failed) exit 1 }'
 
 # Audit the library's transitive graph separately from its default binary.
-kernel=$(cargo "${flags[@]}" -p privchat-msg --no-default-features --edges normal,build --prefix none --format '{p}')
+kernel=$(cargo "${flags[@]}" -p privchat-msg --no-default-features --edges normal,build,dev --prefix none --format '{p}')
 printf '%s\n' "$kernel" | awk '
     $1 == "privchat-msg" { found = 1 }
     $1 ~ /^(privchat|privchat-logic|privchat-file|privchat-gate|sqlx|sqlx-postgres|tokio-postgres|postgres|redis)$/ {
@@ -60,7 +60,7 @@ else
     if [[ $status != 1 ]]; then exit "$status"; fi
 fi
 
-# The compatibility repository still owns reads. Allocation and dispatch must
+# Projected message reads use the Logic port. Allocation and dispatch must
 # stay with the message transaction, including revoke and reaction appends.
 if grep -Ein 'insert[[:space:]]+into[[:space:]]+(public\.)?privchat_(channel_pts|commit_log|client_msg_registry|message_dispatch_outbox|message_dispatch_recipient|message_file_refs)([[:space:](]|$)' \
     src/repository/message_repo.rs; then

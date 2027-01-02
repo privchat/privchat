@@ -14,7 +14,7 @@ pub(super) async fn repair_sequences(pool: &ProjectionStore, term: u64) -> Resul
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/common/mod.rs"]
+#[path = "../../common/mod.rs"]
 mod scratch;
 
 #[cfg(test)]
@@ -52,7 +52,7 @@ mod tests {
     #[test]
     fn archived_channel_records_and_live_placement_match_logic() -> Result<()> {
         use privchat_msg::image::placement;
-        for line in include_str!("../../tests/fixtures/channel-records.jsonl").lines() {
+        for line in include_str!("../../../crates/privchat-msg/tests/fixtures/channel-records.jsonl").lines() {
             let image: Image = serde_json::from_str(line)?;
             image.validate()?;
             assert_eq!(serde_json::to_string(&image)?, line);

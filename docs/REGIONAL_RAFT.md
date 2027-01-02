@@ -1,5 +1,12 @@
 # 单 Region 多 Gate + 多 Msg Raft
 
+跨角色故障测试由 `tests/raft` 组装，复用 Msg 的 WAL 和投票节点源码。
+执行 `cargo test --locked -p privchat-raft-tests --test regional -- --test-threads=1`。
+数据库恢复用例由 `scripts/raft-marker-recovery.sh` 单独创建隔离库。
+Msg 内核用 `cargo test --locked -p privchat-msg --no-default-features --lib` 验证。
+测试包不产生发布程序。默认 Msg 程序仍通过根包装配应用。
+
+
 适用于隔离环境的 Phase 3 实验部署。仅 privchat-msg 安装 Raft 运行时。单体与未设置 `PRIVCHAT_RAFT_CONFIG` 的拆分版继续走原来的 PostgreSQL 事务。不要在已有生产库上试启动。首次选主会在库中创建区域绑定，之后普通模式拒绝连接该库。
 
 ## 协调者启动边界
@@ -383,7 +390,7 @@ PostgreSQL 是唯一业务数据库。每个选民为每个 Raft 组独占一份
 
 重写开始前和临时文件同步完成后各核对一次原 WAL 的长度，Unix 上同时核对设备号和 inode。发现文件被替换或长度异常时停止发布，保留现场。复核与重命名之间仍有窗口，必须保证投票目录由当前进程独占，禁止在线覆盖或还原 WAL。进程在重命名前异常退出可能留下临时文件，重启只读取正式的 `raft.wal`。排查磁盘占用时应先停机并确认恢复基线，不得用临时文件覆盖正式日志。
 
-执行 `cargo test --locked -p privchat-msg process_exit_during_` 可分别复测本地检查点裁剪和远端快照安装。每项都用独立子进程，在临时文件同步后、原子替换后、父目录同步后三处分别退出。父进程重新打开原投票目录，校验任期、投票、成员、日志后缀和快照，再追加并重开。此测试保留操作系统缓存，只覆盖进程退出，不代表物理掉电测试。
+执行 `cargo test --locked -p privchat-raft-tests --test regional process_exit_during_` 可分别复测本地检查点裁剪和远端快照安装。每项都用独立子进程，在临时文件同步后、原子替换后、父目录同步后三处分别退出。父进程重新打开原投票目录，校验任期、投票、成员、日志后缀和快照，再追加并重开。此测试保留操作系统缓存，只覆盖进程退出，不代表物理掉电测试。
 
 旧 SQLite 选民目录不支持原地升级。保留原始选民目录、归档和 PostgreSQL 一致备份，禁止删库后用同一身份空启动。没有自动迁移器，已有集群应继续使用原版本直至离线迁移经过验证。新部署使用空目录，移除旧的 `journal_mode` 和 `PRIVCHAT_RAFT_GROUP_COMMIT` 设置。
 热点页缓存按组均分节点 16 MiB 的序列化数据额度，每组最多 64 页，键包含会话、路由版本、已落库前缀、ReadIndex 和客户端游标。命中仍需重新获得多数派读位置并校验当前成员资格。缓存竞争时直接走日志。节点最多并行处理 8 个日志页，命中和未命中都持有额度至混合查询结束，单次日志读取等待上限 250 ms。
@@ -1082,13 +1089,13 @@ Refresh 与 Device 按同一用户路由。每条命令携带前一操作 ID 和
 
 非协调组的跟随者完成本地持久化后，若相邻组仍在刷盘且有空闲工作名额，可以在本轮再接收一次日志通道队首的提交通知。此通知必须是发给本票、来自同任期当前 Leader 的非拒绝空 AppendEntries。前一条日志位置和提交位置均须等于本票尚未应用的已持久化尾部，日志任期、当前任期及持久化任期相同。要求 Leader 是当前投票成员，本票无待处理 Ready、成员变更或联合配置。收到后仍交给 raft-rs 验证并按序应用，禁止直接修改提交位置。此路径不接纳新正文，不跳过同通道的其他帧。若控制通道正等待慢盘期限，两条通道分别保留队首及其额度，互不占用对方的接收队列。
 
-这次处理与下述 Leader 追加响应共用每组每轮一个额外工作名额，已排队的其他组优先。并行写盘任务总数仍不超过四个。`privchat_raft_journal_overlapping_commits_total` 统计已取出并交给跟随者处理的提交通知次数，不能作为成功 ACK 数。用 `cargo test --locked -p privchat-msg newly_persisted_follower` 可验证在相邻组保持阻塞期间完成应用。
+这次处理与下述 Leader 追加响应共用每组每轮一个额外工作名额，已排队的其他组优先。并行写盘任务总数仍不超过四个。`privchat_raft_journal_overlapping_commits_total` 统计已取出并交给跟随者处理的提交通知次数，不能作为成功 ACK 数。用 `cargo test --locked -p privchat-raft-tests --test regional newly_persisted_follower` 可验证在相邻组保持阻塞期间完成应用。
 
 若还有其他组正在刷盘，已完成本地持久化的 Leader 每轮最多提前处理一次成功的 AppendEntries 响应。必须无待处理 Ready、无成员变更和联合配置，且本票任期已持久化。只检查控制通道队首，要求响应来自当前投票成员、目标为本票、任期匹配、索引等于本地日志末尾且高于该成员已知的匹配位置。快照传输中的成员不适用。队首不匹配时保留消息与额度，其他组完成刷盘后可以重新检查同一队首。
 
 上一轮已经完成 WAL 追加且本轮没有新 Ready 的组也能使用空闲工作名额。Leader 必须保留符合下文限制的连续普通批次提示。允许重新检查控制通道暂存的队首，拒绝帧或不匹配的帧阻塞本通道，不能跳过。读帧与追加响应分别计数。非协调组跟随者如果在四个工作名额全被占用前就有待提交的持久前缀，首个任务返回后仍可处理与该前缀完全匹配的空提交通知。处理新追加或转发提案时清除旧候选，处理成功与否仍由 Raft 决定。
 
-`privchat_raft_journal_previous_tail_completions_total` 统计本轮未执行过日志工作且在相邻组刷盘期间通过上述追加响应或收尾提交通知路径取出的帧，是 overlapping_responses 和 overlapping_commits 两项合计的子集。它不包括在正常接收阶段已由空闲跟随者直接接收的提交。用 `cargo test --locked -p privchat-msg previous_round` 验证在暂停相邻组写入时完成应用。
+`privchat_raft_journal_previous_tail_completions_total` 统计本轮未执行过日志工作且在相邻组刷盘期间通过上述追加响应或收尾提交通知路径取出的帧，是 overlapping_responses 和 overlapping_commits 两项合计的子集。它不包括在正常接收阶段已由空闲跟随者直接接收的提交。用 `cargo test --locked -p privchat-raft-tests --test regional previous_round` 验证在暂停相邻组写入时完成应用。
 
 默认到本轮刷盘开始后 100 毫秒才允许上述处理。若上次成功保存的追加批次从当前应用水位的下一条开始、同任期连续排列，且每条都是普通业务记录，则在任期和批尾索引与响应匹配时可立即处理。最多 32 条，全部 Entry 的 protobuf 编码长度合计不超过 256 KiB。消息与送达回执可以同批，整批共用一个处理名额。调度只记录保存时的应用水位、任期和批尾索引，重启不恢复此提示。水位变化、空记录、成员变更、控制记录、超限批次都不能使用该提示。实际写盘仍由 Ready 和 WAL 保存逻辑独立判断。
 

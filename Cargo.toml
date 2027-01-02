@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/privchat-*"]
+members = ["crates/privchat-*", "tests/raft"]
 default-members = ["."]
 resolver = "2"
 

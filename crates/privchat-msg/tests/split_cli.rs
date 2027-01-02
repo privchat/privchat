@@ -14,8 +14,8 @@ fn split_init_runs_without_a_server_or_database() -> anyhow::Result<()> {
     let config = dir.path().join("config.toml");
     let first = fs::read_to_string(&config)?;
     assert!(!first.contains("CHANGE_ME"));
-    let cfg = privchat::config::ServerConfig::from_toml_file(&config)?;
-    let key = dir.path().join(cfg.tls_key_path.unwrap());
+    let cfg: toml::Value = toml::from_str(&first)?;
+    let key = dir.path().join(cfg["gateway"]["tls"]["key"].as_str().unwrap());
     let original = fs::read(&key)?;
     assert!(!original.is_empty());
     assert!(cmd.status()?.success());

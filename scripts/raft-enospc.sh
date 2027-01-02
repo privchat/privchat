@@ -21,7 +21,7 @@ hdiutil create -size 32m -fs HFS+ -volname PrivChatTest "$work/wal.dmg"
 hdiutil attach "$work/wal.dmg" -nobrowse -owners on -mountpoint "$volume"
 touch "$work/attached"
 printf isolated-wal >"$volume/.privchat-test"
-PRIVCHAT_TEST_WAL_VOLUME="$volume" cargo test --locked -p privchat-msg \
+PRIVCHAT_TEST_WAL_VOLUME="$volume" cargo test --locked -p privchat-raft-tests --test regional \
     region::disk::tests::full_volume_rejects_append_and_recovers_previous_commit \
     -- --exact --ignored --nocapture 2>&1 | tee "$work/result.log"
 grep -q '^test result: ok. 1 passed; 0 failed;' "$work/result.log"

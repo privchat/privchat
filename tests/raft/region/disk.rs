@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn old_voter_recovers_migrated_timeline_then_applies_committed_tail() -> Result<()> {
         let fixture = Fixture::new();
-        let original = include_bytes!("../../tests/fixtures/5afe47f-wal.bin");
+        let original = include_bytes!("../../../crates/privchat-msg/tests/fixtures/5afe47f-wal.bin");
         std::fs::write(&fixture.0, original)?;
         std::fs::write(fixture.0.with_file_name("owner"), [])?;
         {

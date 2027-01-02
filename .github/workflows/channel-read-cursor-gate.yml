@@ -11,6 +11,7 @@ on:
       - "src/regional.rs"
       - "src/regional/**"
       - "crates/privchat-msg/**"
+      - "tests/raft/**"
       - "crates/privchat-internal/**"
       - "crates/privchat-logic/**"
       - "scripts/check-server-deps.sh"
@@ -34,6 +35,7 @@ on:
       - "src/regional.rs"
       - "src/regional/**"
       - "crates/privchat-msg/**"
+      - "tests/raft/**"
       - "crates/privchat-internal/**"
       - "crates/privchat-logic/**"
       - "scripts/check-server-deps.sh"
@@ -146,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/raft-coordinator-reads.log"
-          RUSTC_WRAPPER= cargo test --locked -p privchat-msg --bin privchat-msg \
+          RUSTC_WRAPPER= cargo test --locked -p privchat-raft-tests --test regional \
             region::difference::tests:: -- --test-threads=1 --format=pretty | tee "$log"
           # Cargo succeeds even when a stale filter selects no tests.
           grep -Fx 'test region::difference::tests::batch_heads_reuse_one_view_and_require_consistent_journal_indexes ... ok' "$log"

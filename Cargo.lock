@@ -2710,13 +2710,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "slog",
- "sqlx",
  "tempfile",
  "tokio",
  "tokio-util",
  "toml",
  "tracing",
- "url",
 ]
 
 [[package]]
@@ -2733,6 +2731,34 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "privchat-raft-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "fs2",
+ "futures",
+ "libc",
+ "privchat",
+ "privchat-internal",
+ "privchat-msg",
+ "prost",
+ "raft",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slog",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
 ]
 
 [[package]]

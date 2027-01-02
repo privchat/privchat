@@ -16,10 +16,10 @@ mode.add_argument("--partition",action="store_true")
 flags=[]
 args=parser.parse_args()
 if args.partition or args.snapshot_loss or args.projector_exit:
-    artifacts=subprocess.check_output(["cargo","test","--locked","-p","privchat-msg",
+    artifacts=subprocess.check_output(["cargo","test","--locked","-p","privchat-raft-tests","--test","regional",
         "--no-run","--message-format=json-render-diagnostics"],cwd=root,text=True)
     nodes=[row["executable"] for row in map(json.loads,artifacts.splitlines())
-           if row.get("executable") and row["target"]["name"]=="privchat-msg" and row["profile"]["test"]]
+           if row.get("executable") and row["target"]["name"]=="regional" and row["profile"]["test"]]
     assert len(nodes)==1,nodes
     flags=["--partition-fixture",nodes[0]]
     if args.projector_exit:
