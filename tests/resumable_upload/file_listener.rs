@@ -462,7 +462,8 @@ async fn exercise(mode: Mode) -> Result<()> {
                 let storage = reqwest::Client::builder().no_proxy().add_root_certificate(store_ca).build()?;
                 let right = format!("http://{other}/api/app/files");
                 assert_ne!(first.upload_url, next.upload_url);
-                for (index, response) in [first, next].into_iter().enumerate() {
+                let mut published = None;
+                for response in [first, next] {
                     assert_eq!(response.transport.as_deref(), Some("s3_multipart_v1"));
                     let bearer = response.upload_token.unwrap();
                     let (url, wrong, root) = match response.upload_url.as_deref() {
@@ -471,7 +472,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                         _ => anyhow::bail!("unknown owner"),
                     };
                     assert_ne!(client.get(format!("{wrong}/status")).header("X-Upload-Token",&bearer).send().await?.status(),200);
-                    if index == 1 {
+                    if url == &base {
                         assert_eq!(abort(url,&bearer).await?.status(),200);
                         continue;
                     }
@@ -521,10 +522,59 @@ async fn exercise(mode: Mode) -> Result<()> {
                         privchat_internal::trace_header::encode(file_read::HEADER, uuid::Uuid::new_v4())?
                     ).timeout(Duration::from_secs(4))).await?;
                     let (signed,_) = file_read::parse_reply(&wire, issued as i64)?;
-                    let downloaded = storage.get(signed).send().await?;
+                    let downloaded = storage.get(&signed).send().await?;
                     assert!(downloaded.status().is_success(), "signed GET failed: {}", downloaded.status());
                     assert_eq!(sha256_hex(&downloaded.bytes().await?),sha256_hex(&sealed));
+                    published = Some((session, signed));
                 }
+
+                // Exercise the actual startup sweep. Simulate a lost local receipt
+                // and a grant purged after publication, plus two unfinished MPUs.
+                let (published, signed) = published.unwrap();
+                let mut pending = Vec::new();
+                for _ in 0..4 {
+                    let r = issue().await.unwrap();
+                    let token = r.upload_token.unwrap();
+                    if r.upload_url.as_deref() == Some("https://two.invalid/api/app/files") {
+                        pending.push(ChunkedSession::open(&second_sessions, &token).unwrap());
+                    } else {
+                        assert_eq!(abort(&base, &token).await?.status(), 200);
+                    }
+                }
+                assert_eq!(pending.len(), 2);
+                drop(second);
+                fs::remove_file(published.dir().join("completed.json"))?;
+                for session in [&published, &pending[0], &pending[1]] {
+                    let manifest = session.dir().join("manifest.json");
+                    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+                    m["expires_at"] = json!(1);
+                    fs::write(manifest, serde_json::to_vec(&m)?)?;
+                }
+                sqlx::query("DELETE FROM privchat_file_publication_grants WHERE file_id=$1")
+                    .bind(published.manifest().reserved_file_id as i64).execute(pool.as_ref()).await?;
+                sqlx::query("UPDATE privchat_file_publication_grants SET expires_at=now()-interval '1 minute' WHERE file_id=$1")
+                    .bind(pending[0].manifest().reserved_file_id as i64).execute(pool.as_ref()).await?;
+                let _restarted = start_second()?;
+                tokio::time::timeout(Duration::from_secs(55), async {
+                    while published.dir().exists() || pending[0].dir().exists() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }).await.context("owner failed to retire expired sessions")?;
+                let source = serde_json::from_value(file_cfg["control"]["read_sources"][0].clone())?;
+                let ca = reqwest::Certificate::from_pem(&fs::read(std::env::var("PRIVCHAT_S3_LIVE_CA")?)?)?;
+                let wiring = privchat_file::multipart::S3DirectUploadWiring::with_ca(&source, Some(ca))?;
+                for (i, session) in pending.iter().enumerate() {
+                    let (_, _, reference) = privchat_file::s3_control::s3_reference_of(session.manifest())?;
+                    let parts = wiring.backend.list_parts(&reference).await;
+                    if i == 0 {
+                        assert!(matches!(parts, Err(privchat_file::numbered_parts::NumberedPartError::NoSuchUpload)));
+                    } else {
+                        assert!(session.dir().is_dir() && parts.is_ok(), "live grant must block cleanup");
+                        wiring.backend.abort(&reference).await.unwrap();
+                    }
+                }
+                let bytes = storage.get(&signed).send().await?.error_for_status()?.bytes().await?;
+                assert_eq!(sha256_hex(&bytes), sha256_hex(&sealed));
                 assert_eq!(rig.rows_of(&pool,uid).await,1);
                 cleanup(&pool,&[uid]).await;
                 return Ok(());

@@ -281,6 +281,7 @@ async fn main() -> Result<()> {
             .route("/api/app/files/complete", post(complete::complete))
             .route("/api/app/files/upload", post(complete::upload).layer(axum::extract::DefaultBodyLimit::max(limit)));
     }
+    let retirement = publication.clone();
     let service = Service {
         worker: worker.clone(),
         publication,
@@ -329,10 +330,12 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     continue;
                 };
-                if let Some(wiring) = &direct {
-                    wiring.recover_owned_anchors(&volume, &node, &|| {
-                        view.locally_ready() && view.projection_grant().ok() == Some(grant)
-                    }).await;
+                if let (Some(wiring), Some(logic)) = (&direct, &retirement) {
+                    let active = || view.locally_ready() && view.projection_grant().ok() == Some(grant);
+                    wiring.recover_owned_anchors(&volume, &node, &active).await;
+                    if let Err(e) = complete::direct::sweep(&volume, &node, wiring, logic, &view, &active).await {
+                        eprintln!("File S3 maintenance interrupted: {e}");
+                    }
                 }
                 let owner = node.clone();
                 let root = volume.clone();

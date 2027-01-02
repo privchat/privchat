@@ -738,6 +738,17 @@ impl PublicationClient {
         .await?
         .context("issuance denied")
     }
+    pub async fn retire_s3(
+        &self,
+        view: &View,
+        query: &crate::directory_link::publish::Reservation,
+        expires: i64,
+        trace: Uuid,
+    ) -> Result<crate::directory_link::publish::Retirement> {
+        self.call(view, |client, grant| async move {
+            client.retire_s3(query, expires, grant, trace).await
+        }).await
+    }
     pub async fn publish(
         &self,
         view: &View,

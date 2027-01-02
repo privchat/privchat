@@ -1103,7 +1103,7 @@ fn sweep_proxy(
 
 /// abort MPU 并用 `ListParts` 确认清空（RESUMABLE §8.7 判据 20，第十六轮评审 P1）：
 /// abort 后确认，残留继续 abort，上限 3 轮。返回 `true` = 已确认清空。
-async fn abort_until_confirmed(
+pub(crate) async fn abort_until_confirmed(
     backend: &std::sync::Arc<dyn super::numbered_parts::NumberedPartBackend>,
     reference: &super::numbered_parts::UploadReference,
     active: &(dyn Fn() -> bool + Sync),
@@ -1329,6 +1329,81 @@ async fn s3_expired_session_ready(
             tracing::warn!("扫描器：删除 final 对象失败（目录保留，下一轮重试）: {e}");
             Ok(false)
         }
+    }
+}
+
+/// Pin the manifest for the entire remote retirement check and object cleanup.
+pub struct ExpiredS3 {
+    session: ChunkedSession,
+    _lock: SessionLock,
+}
+
+impl ExpiredS3 {
+    pub fn acquire(root: &Path, id: &str, node: &str) -> Result<Option<Self>> {
+        if !valid_upload_id(id) || node.is_empty() {
+            return Ok(None);
+        }
+        let dir = chunked_root(root).join(id);
+        let lock = dir.join("session.lock");
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            || !std::fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file())
+        {
+            return Ok(None);
+        }
+        let file = File::open(lock).map_err(|e| ServerError::Internal(e.to_string()))?;
+        if !flock_nb(&file)? || !matches!(s3_anchor_path(root, id).try_exists(), Ok(false)) {
+            return Ok(None);
+        }
+        let Some(manifest) = read_json::<Manifest>(&dir.join("manifest.json"))? else {
+            return Ok(None);
+        };
+        if manifest.file_node.as_deref() != Some(node)
+            || manifest.transport != TRANSPORT_S3_MULTIPART_V1
+            || manifest.expires_at <= 0 || now_secs() <= manifest.expires_at
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            session: ChunkedSession { upload_id: id.to_owned(), dir, manifest },
+            _lock: SessionLock { _file: file },
+        }))
+    }
+
+    pub fn session(&self) -> &ChunkedSession {
+        &self.session
+    }
+
+    pub async fn retire(
+        self,
+        wiring: &crate::multipart::S3DirectUploadWiring,
+        decision: privchat_internal::directory_link::publish::Retirement,
+        active: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool> {
+        use privchat_internal::directory_link::publish::Retirement;
+        let m = self.session.manifest();
+        let (size, parts, reference) = crate::s3_control::s3_reference_of(m)?;
+        if m.storage_source_id != Some(wiring.source_id) || reference.bucket != wiring.bucket
+            || reference.provider_upload_id.is_empty() || m.total_size == 0
+            || (size, parts) != s3_part_geometry(m.total_size)
+            || !abort_until_confirmed(&wiring.backend, &reference, active).await
+        {
+            return Ok(false);
+        }
+        if decision == Retirement::Unreferenced {
+            match wiring.probe.head(&reference).await {
+                Ok(None) => {}
+                Ok(Some(head)) if head.privchat_upload_id.as_deref() == Some(self.session.upload_id())
+                    && !head.etag.is_empty() && active() => {
+                    if !matches!(wiring.probe.delete_if_match(&reference, &head.etag).await, Ok(true)) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        if !active() { return Ok(false); }
+        self.session.discard_durably()?;
+        Ok(true)
     }
 }
 

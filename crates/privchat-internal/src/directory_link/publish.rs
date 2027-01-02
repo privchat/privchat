@@ -3,6 +3,7 @@ use super::*;
 use crate::file_open::{field, take, text, NewSession};
 
 pub const HEADER: &[u8] = b"PC/logic/file-publish/1";
+pub const RETIRE: &[u8] = b"PC/logic/file-retire/1";
 pub const LIMIT: usize = 12 * 1024;
 pub struct Reservation {
     pub upload: [u8; 16],
@@ -182,7 +183,34 @@ pub fn decode(data: &[u8]) -> Result<(Token, Reservation, Option<Commit>)> {
     ensure!(r.0.is_empty(), "trailing publication data");
     Ok((token, q, commit))
 }
+pub fn decode_retirement(data: &[u8]) -> Result<(Token, Reservation, i64)> {
+    ensure!((8..=LIMIT).contains(&data.len()), "invalid retirement length");
+    let (frame, expiry) = data.split_at(data.len() - 8);
+    let (token, query, commit) = decode(frame)?;
+    let expires = i64::from_be_bytes(expiry.try_into()?);
+    ensure!(commit.is_none() && expires > 0 && query.input.transport == crate::file_open::S3,
+        "invalid retirement query");
+    Ok((token, query, expires))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Retirement {
+    Referenced,
+    Unreferenced,
+}
+
 impl Client {
+    pub(crate) async fn retire_s3(&self, q: &Reservation, expires: i64, token: Token, trace: Uuid) -> Result<Retirement> {
+        let mut request = encode(token, q, None)?.to_vec();
+        request.extend_from_slice(&expires.to_be_bytes());
+        let reply = self.traced_request(RETIRE, trace, request.into(), DEADLINE / 2).await?;
+        match &reply[..] {
+            [1] => Ok(Retirement::Referenced),
+            [2] => Ok(Retirement::Unreferenced),
+            _ => anyhow::bail!("retirement not confirmed"),
+        }
+    }
+
     pub(crate) async fn publish(
         &self,
         q: &Reservation,
@@ -257,6 +285,13 @@ fn publish_wire_requires_exact_frames() {
     let decoded = Reservation::decode(&wire).unwrap();
     assert_eq!(decoded.input.transport, crate::file_open::S3);
     assert_eq!(decoded.path(None).unwrap(), decoded.path(Some(&c.sealed)).unwrap());
+    for (commit, expiry) in [(None, 1i64), (Some(&c), 1), (None, 0)] {
+        let mut request = encode(t, &direct, commit).unwrap().to_vec();
+        request.extend_from_slice(&expiry.to_be_bytes());
+        assert_eq!(decode_retirement(&request).is_ok(), commit.is_none() && expiry > 0);
+        request.pop();
+        assert!(decode_retirement(&request).is_err());
+    }
     let mut extra = wire.to_vec();
     extra.push(b'W');
     assert!(Reservation::decode(&extra).is_err());

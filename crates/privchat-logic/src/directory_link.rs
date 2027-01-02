@@ -110,6 +110,15 @@ impl PublicationService {
             None => Ok(vec![2]),
         }
     }
+    async fn retire_s3(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<Vec<u8>> {
+        let _permit = self.permits.try_acquire()?;
+        let pool = self.writer.as_ref().ok_or_else(|| anyhow::anyhow!("publication disabled"))?;
+        let (token, query, expires) = privchat_internal::directory_link::publish::decode_retirement(wire)?;
+        d.require_live_owner(who, token).await?;
+        let keep = crate::file_grant::referenced_after_expiry(pool, d.cluster(), &who.node, query, expires).await?;
+        d.require_live_owner(who, token).await?;
+        Ok(vec![if keep { 1 } else { 2 }])
+    }
     async fn check(&self, d: &Directory, who: &Principal, wire: &[u8]) -> Result<bool> {
         let _permit = self.permits.try_acquire()?;
         let (token, q) = privchat_internal::directory_link::Publication::decode(wire)?;
@@ -1326,9 +1335,9 @@ impl SessionHandler for Handler {
         }
         use privchat_internal::directory_link::claim::HEADER as CLAIM;
         use privchat_internal::directory_link::issuance::HEADER as ISSUE;
-        use privchat_internal::directory_link::publish::HEADER as PUBLISH;
+        use privchat_internal::directory_link::publish::{HEADER as PUBLISH, RETIRE};
         use privchat_internal::directory_link::download::HEADER as DOWNLOAD;
-        let request = [ISSUE, PUBLISH, CLAIM, DOWNLOAD].into_iter().find_map(|selector| {
+        let request = [ISSUE, PUBLISH, CLAIM, DOWNLOAD, RETIRE].into_iter().find_map(|selector| {
             trace_header::decode(selector, packet.metadata())
                 .ok()
                 .map(|t| (selector, t))
@@ -1337,7 +1346,9 @@ impl SessionHandler for Handler {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             let response = match (&self.publication, who) {
                 (Some(service), Some(who)) => tokio::time::timeout(DEADLINE / 2, async {
-                    if selector == DOWNLOAD {
+                    if selector == RETIRE {
+                        service.retire_s3(&self.directory, &who, packet.payload()).await
+                    } else if selector == DOWNLOAD {
                         service.download(&self.directory, &who, packet.payload()).await
                     } else if selector == CLAIM {
                         service.claim(&self.directory, &who, packet.payload()).await

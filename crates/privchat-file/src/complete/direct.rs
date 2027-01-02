@@ -272,3 +272,57 @@ pub async fn finish(
     owner.active()?;
     response(owner.worker, locked.session().manifest(), &receipt.value)
 }
+
+pub async fn sweep(
+    root: &std::path::Path,
+    node: &str,
+    wiring: &S3DirectUploadWiring,
+    logic: &PublicationClient,
+    view: &View,
+    active: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    use privchat_file::chunked_upload::ExpiredS3;
+    let mut entries = tokio::fs::read_dir(chunked_root(root)).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if !active() {
+            break;
+        }
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let volume = root.to_owned();
+        let owner = node.to_owned();
+        let locked =
+            tokio::task::spawn_blocking(move || ExpiredS3::acquire(&volume, &id, &owner)).await?;
+        let expired = match locked {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error=%e,"retaining unreadable File session");
+                continue;
+            }
+        };
+        let session = expired.session();
+        let m = session.manifest();
+        let Ok(q) = reservation(session, wiring.source_id) else {
+            continue;
+        };
+        let Ok(path) = q.path(None) else { continue };
+        if m.storage_source_id != Some(wiring.source_id)
+            || m.bucket.as_ref() != Some(&wiring.bucket)
+            || m.final_key.as_ref() != Some(&wiring.object_key(&path))
+            || !active()
+        {
+            continue;
+        }
+        let trace = uuid::Uuid::new_v4();
+        let Ok(decision) = logic.retire_s3(view, &q, m.expires_at, trace).await else {
+            tracing::warn!(traceId=%trace.simple(),"File retained S3 session pending retirement approval");
+            continue;
+        };
+        if !matches!(expired.retire(wiring, decision, active).await, Ok(true)) {
+            tracing::warn!(traceId=%trace.simple(),"File retained S3 session pending cleanup");
+        }
+    }
+    Ok(())
+}

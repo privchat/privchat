@@ -183,3 +183,35 @@ pub(crate) async fn resolve(
         uploaded_at: stored.uploaded_at,
     }))
 }
+
+/// Serialize with resolve() before reading object coordinates. A purged grant
+/// does not imply that an object is unreferenced. Dedup can outlive its uploader.
+pub(crate) async fn referenced_after_expiry(
+    pool: &PgPool, cluster: &str, node: &str, q: Reservation, expires: i64,
+) -> Result<bool> {
+    let identity = q.encode()?;
+    let path = q.path(None)?;
+    let id = i64::try_from(q.input.reserved_file_id)?;
+    let mut tx = pool.begin().await?;
+    let expired: bool = sqlx::query_scalar("SELECT to_timestamp($1) < clock_timestamp()")
+        .bind(expires as f64).fetch_one(&mut *tx).await?;
+    ensure!(expired, "session still live");
+    let authorized: Option<bool> = sqlx::query_scalar(
+        "SELECT cluster=$2 AND node=$3 AND identity=$4 AND expires_at < clock_timestamp()
+         FROM public.privchat_file_publication_grants WHERE file_id=$1 FOR UPDATE",
+    ).bind(id).bind(cluster).bind(node).bind(identity.as_ref()).fetch_optional(&mut *tx).await?;
+    ensure!(authorized != Some(false), "live or mismatched grant");
+    if let Some(row) = FileUploadRepository::get_by_file_id_within(&mut tx, q.input.reserved_file_id).await? {
+        ensure!(row.uploader_id == q.input.uploader_id
+            && row.file_type.as_str() == q.input.file_type
+            && row.object.plaintext_size == q.input.plaintext_size
+            && row.object.plaintext_sha256.eq_ignore_ascii_case(&q.input.plaintext_sha256),
+            "publication identity mismatch");
+    }
+    let referenced: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects
+          WHERE storage_source_id=$1 AND file_path=$2)",
+    ).bind(q.source as i32).bind(path).fetch_one(&mut *tx).await?;
+    tx.rollback().await?;
+    Ok(referenced)
+}

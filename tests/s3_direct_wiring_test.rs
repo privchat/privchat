@@ -681,3 +681,40 @@ async fn orphan_anchor_is_fenced_by_node_source_bucket_and_lease() {
     assert_eq!(rig.backend.abort_count(), 1);
     assert!(chunked_upload::read_s3_anchor(&root, &id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn retirement_obeys_owner_expiry_lock_and_lease_after_abort() {
+    use chunked_upload::ExpiredS3;
+    use privchat_internal::directory_link::publish::Retirement;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let rig = make_rig(true).await;
+    let wiring = rig.file_service.s3_direct().unwrap();
+    let root = rig.file_service.upload_session_root().unwrap();
+    let (session, _, _) = ChunkedSession::create_for_owner(
+        &root,
+        chunked_upload::new_session_ids(),
+        bound_session(),
+        Some("file-a".into()),
+    ).unwrap();
+    let acquire = |node| ExpiredS3::acquire(&root, session.upload_id(), node).unwrap();
+    assert!(acquire("file-a").is_none());
+    let path = session.dir().join("manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["expires_at"] = serde_json::json!(1);
+    std::fs::write(path, manifest.to_string()).unwrap();
+    assert!(acquire("file-b").is_none());
+    let held = session.try_lock().unwrap().unwrap();
+    assert!(acquire("file-a").is_none());
+    drop(held);
+    let retire = || acquire("file-a").unwrap();
+    assert!(!retire().retire(&wiring, Retirement::Unreferenced, &|| false).await.unwrap());
+    assert_eq!(rig.backend.abort_count(), 0);
+    let calls = AtomicUsize::new(0);
+    assert!(!retire().retire(&wiring, Retirement::Unreferenced,
+        &|| calls.fetch_add(1, Ordering::SeqCst) == 0).await.unwrap());
+    assert_eq!(rig.backend.abort_count(), 1);
+    assert!(session.dir().exists());
+    assert!(retire().retire(&wiring, Retirement::Unreferenced, &|| true).await.unwrap());
+    assert!(!session.dir().exists());
+}
