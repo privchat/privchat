@@ -44,7 +44,7 @@ use crate::config::ServerConfig;
 use crate::infra::{
     CacheManager, ConnectionManager, MessageRouter, SubscribeManager, TypingRateLimiter,
 };
-use crate::model::pts::{PtsGenerator, UserMessageIndex};
+use crate::model::pts::UserMessageIndex;
 use crate::repository::UserRepository;
 use crate::service::qr_login_service::QrLoginService;
 use crate::service::sync::SyncService;
@@ -130,7 +130,6 @@ pub struct RpcServiceContext {
     pub qrcode_service: Arc<QRCodeService>,
     pub approval_service: Arc<ApprovalService>,
     pub reaction_service: Arc<ReactionService>,
-    pub pts_generator: Arc<PtsGenerator>,
     pub offline_queue_service: Arc<OfflineQueueService>,
     pub user_message_index: Arc<UserMessageIndex>,
     /// JWT 服务 - 用于签发和验证 JWT token
@@ -194,7 +193,6 @@ impl RpcServiceContext {
         qrcode_service: Arc<QRCodeService>,
         approval_service: Arc<ApprovalService>,
         reaction_service: Arc<ReactionService>,
-        pts_generator: Arc<PtsGenerator>,
         offline_queue_service: Arc<OfflineQueueService>,
         user_message_index: Arc<UserMessageIndex>,
         jwt_service: Arc<crate::auth::TokenService>,
@@ -237,7 +235,6 @@ impl RpcServiceContext {
             qrcode_service,
             approval_service,
             reaction_service,
-            pts_generator,
             offline_queue_service,
             user_message_index,
             jwt_service,

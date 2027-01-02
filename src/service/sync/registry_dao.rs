@@ -39,7 +39,8 @@ impl ClientMsgRegistryDao {
     /// CODEX-8：幂等命名空间 = (sender_id, device_id, local_message_id)。sender/device 来自认证
     /// 会话（服务端权威）。此前按 local_message_id 单列全局判重 —— 客户端雪花 worker 位空间小，
     /// 跨用户/跨设备碰撞会把后到的消息静默判重成前者（丢消息）。
-    pub async fn check_duplicate(
+    #[cfg(test)]
+    async fn check_duplicate(
         &self,
         sender_id: u64,
         device_id: &str,
@@ -89,121 +90,6 @@ impl ClientMsgRegistryDao {
         )))
     }
 
-    /// 注册 local_message_id（幂等占位，命名空间 = sender+device+lmid，见 [check_duplicate]）。
-    pub async fn register(
-        &self,
-        local_message_id: u64,
-        server_msg_id: u64,
-        pts: u64,
-        channel_id: u64,
-        channel_type: u8,
-        sender_id: u64,
-        device_id: &str,
-        decision: &str, // "accepted" | "transformed" | "rejected"
-    ) -> Result<()> {
-        debug!(
-            "注册 local_message_id: sender_id={}, device_id={}, local_message_id={}, server_msg_id={}, pts={}",
-            sender_id, device_id, local_message_id, server_msg_id, pts
-        );
-
-        let now = chrono::Utc::now().timestamp_millis();
-
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_client_msg_registry
-            (local_message_id, server_msg_id, pts, channel_id, channel_type, sender_id, device_id, decision, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (sender_id, device_id, local_message_id) DO NOTHING
-            "#,
-        )
-        .bind(local_message_id as i64)
-        .bind(server_msg_id as i64)
-        .bind(pts as i64)
-        .bind(channel_id as i64)
-        .bind(channel_type as i16)
-        .bind(sender_id as i64)
-        .bind(device_id)
-        .bind(decision)
-        .bind(now)
-        .execute(self.db.pool())
-        .await
-        .map_err(|e| {
-            error!("注册 local_message_id 失败: local_message_id={}, error={}", local_message_id, e);
-            crate::error::ServerError::Database(format!("Failed to register local_message_id: {}", e))
-        })?;
-
-        Ok(())
-    }
-
-    /// 清理旧数据（定期任务）
-    ///
-    /// 清理 N 天前的记录
-    pub async fn cleanup_old_records(&self, days: i64) -> Result<u64> {
-        let cutoff = chrono::Utc::now().timestamp_millis() - days * 24 * 3600 * 1000;
-
-        debug!("清理旧注册记录: cutoff={}", cutoff);
-
-        let result = sqlx::query!(
-            "DELETE FROM privchat_client_msg_registry WHERE created_at < $1",
-            cutoff
-        )
-        .execute(self.db.pool())
-        .await
-        .map_err(|e| {
-            error!("清理旧注册记录失败: cutoff={}, error={}", cutoff, e);
-            crate::error::ServerError::Database(format!("Failed to cleanup old records: {}", e))
-        })?;
-
-        let deleted = result.rows_affected();
-        debug!("✅ 清理完成: 删除 {} 条记录", deleted);
-
-        Ok(deleted)
-    }
-
-    /// 批量检查是否重复（同 [check_duplicate] 的 sender+device 命名空间）
-    pub async fn batch_check_duplicate(
-        &self,
-        sender_id: u64,
-        device_id: &str,
-        local_message_ids: Vec<u64>,
-    ) -> Result<Vec<(u64, bool)>> {
-        if local_message_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let ids: Vec<i64> = local_message_ids.iter().map(|id| *id as i64).collect();
-
-        #[derive(sqlx::FromRow)]
-        struct RegistryRow {
-            local_message_id: i64,
-        }
-
-        let rows = sqlx::query_as::<_, RegistryRow>(
-            "SELECT local_message_id FROM privchat_client_msg_registry \
-             WHERE sender_id = $1 AND device_id = $2 AND local_message_id = ANY($3)",
-        )
-        .bind(sender_id as i64)
-        .bind(device_id)
-        .bind(&ids)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(|e| {
-            error!("批量检查重复失败: error={}", e);
-            crate::error::ServerError::Database(format!("Failed to batch check duplicate: {}", e))
-        })?;
-
-        let existing: std::collections::HashSet<u64> = rows
-            .into_iter()
-            .map(|r| r.local_message_id as u64)
-            .collect();
-
-        let results: Vec<(u64, bool)> = local_message_ids
-            .into_iter()
-            .map(|id| (id, existing.contains(&id)))
-            .collect();
-
-        Ok(results)
-    }
 }
 
 #[cfg(test)]

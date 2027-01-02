@@ -729,9 +729,6 @@ impl ChatServer {
         // 🔧 初始化 pts 同步系统（需要在 OfflineMessageWorker 之前创建）
         info!("🔧 初始化 pts 同步系统...");
 
-        // 1. 创建 PtsGenerator
-        let pts_generator = Arc::new(crate::model::pts::PtsGenerator::new());
-        info!("✅ PtsGenerator 创建完成");
 
         // 1.5. 创建 UserMessageIndex（用于 pts -> message_id 映射）
         let user_message_index = Arc::new(crate::model::pts::UserMessageIndex::new());
@@ -922,7 +919,6 @@ impl ChatServer {
             message_history_service.clone(),
             channel_service.clone(),
             blacklist_service.clone(),
-            pts_generator.clone(),
             privacy_service.clone(),
             friend_service.clone(),
             mention_service.clone(),
@@ -1685,13 +1681,6 @@ impl ChatServer {
         info!("✅ PushWorker 后台任务已启动（带设备查询 + 撤销/取消检查）");
         info!("✅ Push 系统初始化完成（Phase 3）");
 
-        // 创建 SyncCache（使用 redis_client 的 clone）
-        let sync_cache = Arc::new(crate::service::sync::SyncCache::new(redis_client.clone()));
-        info!("✅ SyncCache 创建完成");
-
-        // 创建 DAO
-        let commit_dao = Arc::new(crate::service::sync::CommitLogDao::new(database.clone()));
-        let pts_dao = Arc::new(crate::service::sync::ChannelPtsDao::new(database.clone()));
         let registry_dao = Arc::new(crate::service::sync::ClientMsgRegistryDao::new(
             database.clone(),
         ));
@@ -1699,11 +1688,7 @@ impl ChatServer {
 
         // 创建 SyncService
         let sync_service = Arc::new(crate::service::sync::SyncService::new(
-            pts_generator.clone(),
-            commit_dao,
-            pts_dao,
             registry_dao,
-            sync_cache,
             channel_service.clone(),
             unread_count_service.clone(),
             message_repository.clone(),
@@ -1732,7 +1717,6 @@ impl ChatServer {
                 device_manager_db.clone(),
                 offline_worker.clone(),
                 message_router.clone(),
-                pts_generator.clone(),
                 offline_queue_service.clone(),
                 unread_count_service.clone(),
                 auth_session_manager.clone(),
@@ -1788,7 +1772,6 @@ impl ChatServer {
             qrcode_service.clone(),
             approval_service.clone(),
             reaction_service.clone(),
-            pts_generator.clone(),
             offline_queue_service.clone(),
             user_message_index.clone(),
             jwt_service.clone(),

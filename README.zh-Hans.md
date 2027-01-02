@@ -892,7 +892,7 @@ privchat/
 
 #### pts 同步机制
 **核心特性**：
-- ✅ PtsGenerator：全局 pts 生成器（原子操作，线程安全）
+- ✅ 时间线提交时按频道分配 PTS
 - ✅ MessageWithPts：带 pts 的消息结构
 - ✅ DeviceSyncState：设备同步状态
 - ✅ OfflineQueueService：离线消息队列服务（Redis List，100条上限）
@@ -901,9 +901,9 @@ privchat/
 - ✅ 批量推送：支持批量推送逻辑（100条限制）
 
 **高级特性** ⭐：
-- ✅ **幂等性检查**：local_message_id 去重机制，防止重复提交
+- ✅ 按发送者、设备和非零 local_message_id 去重
 - ✅ **间隙检测**：自动检测客户端和服务端的 pts 间隙
-- ✅ **Redis 缓存**：两级缓存（内存 + Redis），极致性能
+- ✅ Logic 校验访问权限，从 PostgreSQL 读取历史，按需合并 Raft 已应用的日志。Redis 仍用于离线队列和未读缓存。
 - ✅ **Commit Log**：完整的提交日志系统，支持历史查询
 - ✅ **Fan-out 机制**：实时推送给在线用户
 - ✅ **批量查询**：支持批量获取多个频道的 pts

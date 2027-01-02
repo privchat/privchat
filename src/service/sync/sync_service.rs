@@ -15,12 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Phase 8: pts-Based 同步服务（完整实现版本）
-///
-/// 职责：
-/// - 处理客户端提交命令（sync/submit）
-/// - 提供差异拉取（sync/get_difference）
-/// - 管理 pts 分配和间隙检测
+// Logic owns durable commits and authorized difference reads.
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,10 +23,9 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
-use super::{ChannelPtsDao, ClientMsgRegistryDao, CommitLogDao, SyncCache};
+use super::ClientMsgRegistryDao;
 use crate::error::Result;
 use crate::model::message::Message;
-use crate::model::pts::PtsGenerator;
 use crate::repository::{
     AtomicMessageCommitRequest, AtomicTimelineEventRequest, ClientRegistryClaim,
     PgMessageRepository,
@@ -40,15 +34,12 @@ use crate::service::{ChannelService, CommittedTimelineDeliveryService, UnreadCou
 
 // 重新导出协议类型
 use privchat_protocol::rpc::sync::{
-    BatchGetChannelPtsRequest, BatchGetChannelPtsResponse, ChannelPtsInfo, ClientSubmitRequest,
-    ClientSubmitResponse, GetChannelPtsRequest, GetChannelPtsResponse, GetDifferenceRequest,
-    GetDifferenceResponse, SenderInfo, ServerCommit, ServerDecision,
+    ClientSubmitRequest, ClientSubmitResponse, SenderInfo, ServerCommit, ServerDecision,
 };
 use privchat_protocol::{CanonicalTimelineEvent, ContentMessageType, MessageMetadata};
 
 const UNREAD_BATCH_QUEUE_CAPACITY: usize = 4_096;
 const UNREAD_BATCH_INTERVAL: Duration = Duration::from_millis(100);
-const POST_COMMIT_CACHE_QUEUE_CAPACITY: usize = 4_096;
 
 struct UnreadResolveRequest {
     channel_id: u64,
@@ -141,42 +132,6 @@ impl UnreadIncrementBatcher {
     }
 }
 
-#[derive(Clone)]
-struct PostCommitCacheWriter {
-    tx: mpsc::Sender<ServerCommit>,
-}
-
-impl PostCommitCacheWriter {
-    fn new(cache: Arc<SyncCache>) -> Self {
-        let (tx, mut rx) = mpsc::channel::<ServerCommit>(POST_COMMIT_CACHE_QUEUE_CAPACITY);
-        tokio::spawn(async move {
-            while let Some(commit) = rx.recv().await {
-                if let Err(error) = cache.cache_pts(commit.channel_id, commit.pts).await {
-                    warn!(
-                        channel_id = commit.channel_id,
-                        %error,
-                        "post-commit pts cache update failed"
-                    );
-                }
-                if let Err(error) = cache.cache_commit(&commit).await {
-                    warn!(
-                        event_id = commit.event_id,
-                        %error,
-                        "post-commit timeline cache update failed"
-                    );
-                }
-            }
-        });
-        Self { tx }
-    }
-
-    fn enqueue(&self, commit: ServerCommit) {
-        if let Err(error) = self.tx.try_send(commit) {
-            warn!(%error, "post-commit cache queue unavailable");
-        }
-    }
-}
-
 fn merge_unread_increment(pending: &mut HashMap<u64, HashMap<u64, u64>>, item: UnreadIncrement) {
     let channel = pending.entry(item.channel_id).or_default();
     for user_id in item.user_ids {
@@ -220,26 +175,13 @@ impl SubmitOutcome {
 
 /// 同步服务（完整版本）⭐
 pub struct SyncService {
-    /// pts 生成器（内存中维护）
-    pts_generator: Arc<PtsGenerator>,
-
-    /// Commit Log DAO
-    commit_dao: Arc<CommitLogDao>,
-
-    /// Channel pts DAO
-    pts_dao: Arc<ChannelPtsDao>,
-
     /// 客户端消息号注册表 DAO
     registry_dao: Arc<ClientMsgRegistryDao>,
-
-    /// Redis 缓存
-    cache: Arc<SyncCache>,
 
     /// 频道服务（获取成员列表）
     channel_service: Arc<ChannelService>,
 
     unread_increment_batcher: UnreadIncrementBatcher,
-    post_commit_cache_writer: PostCommitCacheWriter,
 
     /// Canonical message/commit/outbox transaction boundary.
     message_repository: Arc<PgMessageRepository>,
@@ -249,11 +191,7 @@ pub struct SyncService {
 impl SyncService {
     /// 创建同步服务
     pub fn new(
-        pts_generator: Arc<PtsGenerator>,
-        commit_dao: Arc<CommitLogDao>,
-        pts_dao: Arc<ChannelPtsDao>,
         registry_dao: Arc<ClientMsgRegistryDao>,
-        cache: Arc<SyncCache>,
         channel_service: Arc<ChannelService>,
         unread_count_service: Arc<UnreadCountService>,
         message_repository: Arc<PgMessageRepository>,
@@ -261,16 +199,10 @@ impl SyncService {
     ) -> Self {
         let unread_increment_batcher =
             UnreadIncrementBatcher::new(channel_service.clone(), unread_count_service.clone());
-        let post_commit_cache_writer = PostCommitCacheWriter::new(cache.clone());
         Self {
-            pts_generator,
-            commit_dao,
-            pts_dao,
             registry_dao,
-            cache,
             channel_service,
             unread_increment_batcher,
-            post_commit_cache_writer,
             message_repository,
             delivery_service,
         }
@@ -312,37 +244,10 @@ impl SyncService {
                 }
                 other => crate::error::ServerError::Database(other.to_string()),
             })?;
-        if let Err(error) = self.cache_committed_commit(&commit).await {
-            tracing::warn!(channel_id, %error, "failed to refresh committed timeline cache");
-        }
         if let Some(event_id) = commit.event_id {
             self.delivery_service.schedule_event(event_id);
         }
         Ok(commit)
-    }
-
-    /// 为既有业务消息分配下一个可用 pts（以数据库为准）
-    ///
-    /// 用于发送链路先写业务消息、后写同步 commit 的场景，
-    /// 避免进程重启后仅依赖内存计数器导致 pts 回退。
-    pub async fn allocate_next_pts(&self, channel_id: u64) -> Result<u64> {
-        let pts = self.pts_dao.allocate_pts(channel_id).await?;
-        self.pts_generator.set_pts(channel_id, pts).await;
-        self.cache.cache_pts(channel_id, pts).await?;
-        Ok(pts)
-    }
-
-    /// DB 事务已经提交 commit 后，仅刷新本进程内存 pts 与 Redis sync cache。
-    ///
-    /// 普通发送链路会在同一个 DB transaction 内完成消息写入、pts 分配和 commit log 写入；
-    /// 这里不能再次写 commit，否则会重复写入 timeline event。
-    pub async fn cache_committed_commit(&self, commit: &ServerCommit) -> Result<()> {
-        self.pts_generator
-            .set_pts(commit.channel_id, commit.pts)
-            .await;
-        self.cache.cache_pts(commit.channel_id, commit.pts).await?;
-        self.cache.cache_commit(commit).await?;
-        Ok(())
     }
 
     fn normalize_submit_content_type(command_type: &str) -> ContentMessageType {
@@ -427,23 +332,7 @@ impl SyncService {
     // RPC 处理方法
     // ============================================================
 
-    /// 处理客户端提交命令 ⭐
-    ///
-    /// RPC: sync/submit
-    ///
-    /// 流程：
-    /// 1. 幂等性检查（local_message_id 去重）
-    /// 2. 权限验证
-    /// 3. 获取服务器当前 pts
-    /// 4. 检测间隙
-    /// 5. 分配新的 pts（数据库原子操作）
-    /// 6. 生成 server_msg_id
-    /// 7. 构造 ServerCommit
-    /// 8. 保存到数据库（Commit Log）
-    /// 9. 缓存到 Redis
-    /// 10. 投递已提交 timeline event（在线连接或离线队列）
-    /// 11. 返回同步响应
-    /// 12. 返回响应
+    /// sync/submit 共用消息提交事务。仅首次插入调度投递，重试返回原回执。
     pub async fn handle_client_submit(
         &self,
         req: ClientSubmitRequest,
@@ -462,8 +351,7 @@ impl SyncService {
     ) -> Result<Option<ClientSubmitResponse>> {
         // 1. 幂等性快路径检查（CODEX-8：(sender, device, local_message_id) 三元组）。
         //    local_message_id=0 = 协议约定「无幂等键」，不参与 dedup（否则同 sender+device 的所有 0
-        //    值请求共享一行 → 第一条后全部被误判重、静默丢消息）。真正的 exactly-once 由下方
-        //    commit_dao.allocate_commit_and_claim 的**事务内 claim** 保证（并发/崩溃兜底）。
+        //    值请求共享一行 → 第一条后全部被误判重、静默丢消息）。最终判重由消息事务完成。
         if req.local_message_id == 0 {
             return Ok(None);
         }
@@ -562,13 +450,6 @@ impl SyncService {
         let now = chrono::Utc::now();
         let (message, attachment_refs, canonical_event) =
             Self::message_from_submit(&req, sender_id, server_msg_id, now)?;
-        let (_, commit_content) = canonical_event
-            .to_legacy_commit(req.channel_id, req.channel_type)
-            .map_err(|error| {
-                crate::error::ServerError::Protocol(format!(
-                    "sync/submit legacy projection failed: {error}"
-                ))
-            })?;
         let tx_result = self
             .message_repository
             .commit_with_device(AtomicMessageCommitRequest {
@@ -608,34 +489,11 @@ impl SyncService {
         }
 
         self.channel_service.cache_committed_head(message.channel_id, tx_result.head).await;
-        let commit = ServerCommit {
-            event_id: tx_result.event_id,
-            pts: new_pts,
-            server_msg_id: message.message_id,
-            local_message_id: message.local_message_id,
-            channel_id: message.channel_id,
-            channel_type: req.channel_type,
-            message_type: message.message_type.as_str().to_string(),
-            content: commit_content,
-            server_timestamp: message.created_at.timestamp_millis(),
-            sender_id,
-            sender_info: self.get_sender_info(sender_id).await.ok(),
-            event_schema_version: tx_result.event_schema_version,
-            canonical_event: tx_result.canonical_event,
-        };
-
-        // 同步到内存 PtsGenerator（可选，提高性能）
-        self.pts_generator.set_pts(req.channel_id, new_pts).await;
-
-        // PostgreSQL commit_log + message projection + dispatch outbox are the
-        // authority. Redis is a rebuildable acceleration layer and must not
-        // delay or fail a request after the authoritative transaction commits.
-        self.post_commit_cache_writer.enqueue(commit.clone());
         // Publish diagnostics before immediate fanout without waiting for readers.
         crate::infra::delivery_trace::global_trace_store().try_commit(
             message.message_id, req.channel_id, sender_id, new_pts,
         );
-        if let Some(event_id) = commit.event_id {
+        if let Some(event_id) = tx_result.event_id {
             self.delivery_service.schedule_event(event_id);
         }
 
@@ -653,72 +511,6 @@ impl SyncService {
 
         Ok(outcome)
     }
-
-    /// RPC: sync/get_difference
-    pub async fn handle_get_difference(
-        &self,
-        req: GetDifferenceRequest,
-    ) -> Result<GetDifferenceResponse> {
-        load_difference_page(&self.pts_dao, &self.commit_dao, &self.cache, &req).await
-    }
-
-    /// 处理获取频道 pts 请求 ⭐
-    ///
-    /// RPC: sync/get_channel_pts
-    pub async fn handle_get_channel_pts(
-        &self,
-        req: GetChannelPtsRequest,
-    ) -> Result<GetChannelPtsResponse> {
-        let current_pts = self.pts_dao.get_current_pts(req.channel_id).await?;
-
-        debug!(
-            "获取频道 pts: channel_id={}, channel_type={}, pts={}",
-            req.channel_id, req.channel_type, current_pts
-        );
-
-        Ok(GetChannelPtsResponse { current_pts })
-    }
-
-    /// 处理批量获取频道 pts 请求 ⭐
-    ///
-    /// RPC: sync/batch_get_channel_pts
-    pub async fn handle_batch_get_channel_pts(
-        &self,
-        req: BatchGetChannelPtsRequest,
-    ) -> Result<BatchGetChannelPtsResponse> {
-        let mut channel_pts_list = Vec::new();
-        let mut channel_type_map = std::collections::HashMap::new();
-
-        // 批量查询（优化：可以使用一次数据库查询）
-        let channels: Vec<u64> = req
-            .channels
-            .iter()
-            .map(|c| {
-                channel_type_map.insert(c.channel_id, c.channel_type);
-                c.channel_id
-            })
-            .collect();
-
-        let pts_results = self.pts_dao.batch_get_current_pts(channels).await?;
-
-        for (channel_id, current_pts) in pts_results {
-            channel_pts_list.push(ChannelPtsInfo {
-                channel_id,
-                channel_type: channel_type_map.get(&channel_id).copied().unwrap_or(0),
-                current_pts,
-            });
-        }
-
-        debug!("批量获取 {} 个频道的 pts", channel_pts_list.len());
-
-        Ok(BatchGetChannelPtsResponse {
-            channel_pts_map: channel_pts_list,
-        })
-    }
-
-    // ============================================================
-    // 辅助方法
-    // ============================================================
 
     /// 生成消息 ID（使用 snowflake）
     async fn generate_msg_id(&self) -> u64 {
@@ -748,79 +540,6 @@ fn submit_watermark(assigned: u64, inserted: bool, client_pts: u64) -> (u64, boo
     // lookup can miss a concurrent commit between admission and allocation.
     let head = assigned.saturating_sub(1);
     (head, client_pts < head.saturating_sub(1))
-}
-
-fn continuous_page_end(req: &GetDifferenceRequest, commits: &[ServerCommit]) -> Option<u64> {
-    commits.iter().try_fold(req.last_pts, |previous, commit| {
-        (previous.checked_add(1) == Some(commit.pts)
-            && commit.channel_id == req.channel_id
-            && commit.channel_type == req.channel_type)
-            .then_some(commit.pts)
-    })
-}
-
-async fn load_difference_page(
-    pts_dao: &ChannelPtsDao,
-    commit_dao: &CommitLogDao,
-    cache: &SyncCache,
-    req: &GetDifferenceRequest,
-) -> Result<GetDifferenceResponse> {
-    use crate::error::ServerError;
-
-    let limit = req.limit.unwrap_or(100).max(1);
-    let current_pts = pts_dao.get_current_pts(req.channel_id).await?;
-    if req.last_pts > current_pts {
-        return Err(ServerError::ChannelResyncRequired(format!(
-            "client last_pts {} is ahead of server current_pts {} for channel {}",
-            req.last_pts, current_pts, req.channel_id
-        )));
-    }
-
-    let cached = if req.last_pts == current_pts {
-        None
-    } else {
-        match cache.query_commits_from_cache(req.channel_id, req.last_pts, limit).await {
-            Ok(page) => page,
-            Err(error) => {
-                warn!(channel_id = req.channel_id, %error, "difference cache unavailable; using PostgreSQL");
-                None
-            }
-        }
-    };
-    let commits = match cached {
-        Some(page)
-            if !page.is_empty()
-                && continuous_page_end(req, &page).is_some_and(|end| end <= current_pts) =>
-        {
-            page
-        }
-        _ if req.last_pts == current_pts => Vec::new(),
-        _ => commit_dao.query_commits(req.channel_id, req.last_pts, limit).await?,
-    };
-
-    if current_pts > req.last_pts
-        && commits.first().is_none_or(|first| Some(first.pts) != req.last_pts.checked_add(1))
-    {
-        if commit_dao.has_commit_at_or_before(req.channel_id, req.last_pts).await? {
-            warn!(channel_id = req.channel_id, last_pts = req.last_pts, "gap inside retained timeline");
-            return Err(ServerError::ServiceUnavailable("Gap inside retained timeline".into()));
-        }
-        return Err(ServerError::ChannelResyncRequired(format!(
-            "message history window unavailable: channel={} last_pts={} current_pts={}",
-            req.channel_id, req.last_pts, current_pts
-        )));
-    }
-    let end = continuous_page_end(req, &commits).ok_or_else(|| {
-        warn!(channel_id = req.channel_id, last_pts = req.last_pts, "invalid authoritative difference page");
-        ServerError::ServiceUnavailable("Invalid authoritative difference page".into())
-    })?;
-    // PostgreSQL can commit between its watermark read and its page query.
-    let current_pts = current_pts.max(end);
-    Ok(GetDifferenceResponse {
-        commits,
-        current_pts,
-        has_more: end < current_pts,
-    })
 }
 
 #[cfg(test)]
@@ -908,103 +627,4 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires isolated PostgreSQL and Redis"]
-    async fn difference_recovers_a_missing_cached_revoke_from_postgres() {
-        use super::*;
-        use crate::infra::{redis::RedisClient, Database};
-
-        let url = crate::require_test_database_url().expect("isolated PostgreSQL required");
-        let db = Arc::new(Database::new(&url).await.unwrap());
-        let redis_url = std::env::var("PRIVCHAT_TEST_REDIS_URL").expect("isolated Redis required");
-        let redis = Arc::new(RedisClient::new(&crate::config::RedisConfig {
-            url: redis_url,
-            pool_size: 2,
-            min_idle: 1,
-            connection_timeout_secs: 3,
-            command_timeout_ms: 3000,
-            idle_timeout_secs: 30,
-        }).await.unwrap());
-        let cache = SyncCache::new(redis.clone());
-        let dao = CommitLogDao::new(db.clone());
-        let pts_dao = ChannelPtsDao::new(db.clone());
-        let channel_id = 987_678_321u64;
-        let sender = 987_678_322i64;
-        let key = format!("commit_log:{channel_id}");
-        redis.del(&key).await.unwrap();
-        sqlx::query("DELETE FROM privchat_commit_log WHERE channel_id = $1")
-            .bind(channel_id as i64).execute(db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO privchat_users (user_id, username, display_name, qr_key) VALUES ($1, 'gap-test', 'Gap Test', 'gap-test') ON CONFLICT (user_id) DO NOTHING")
-            .bind(sender).execute(db.pool()).await.unwrap();
-        sqlx::query("INSERT INTO privchat_channel_pts (channel_id, current_pts, created_at, updated_at) VALUES ($1, 103, 0, 0) ON CONFLICT (channel_id) DO UPDATE SET current_pts = 103")
-            .bind(channel_id as i64).execute(db.pool()).await.unwrap();
-
-        for pts in [101, 102, 103] {
-            let commit = ServerCommit {
-                event_id: None, pts, server_msg_id: pts, local_message_id: None,
-                channel_id, channel_type: 1, sender_id: sender as u64, sender_info: None,
-                message_type: if pts == 102 { "message.revoke" } else { "text" }.into(),
-                content: if pts == 102 {
-                    serde_json::json!({"message_id": 101, "revoked_by": sender, "revoke": true})
-                } else {
-                    serde_json::json!({"content": "message"})
-                },
-                server_timestamp: 1000, event_schema_version: None, canonical_event: None,
-            };
-            dao.save_commit(&commit).await.unwrap();
-            if pts != 102 {
-                cache.cache_commit(&commit).await.unwrap();
-            }
-        }
-        cache.cache_pts(channel_id, 101).await.unwrap();
-        let cached = cache.query_commits_from_cache(channel_id, 100, 200).await.unwrap().unwrap();
-        assert_eq!(cached.iter().map(|c| c.pts).collect::<Vec<_>>(), [101, 103]);
-        let req = GetDifferenceRequest { channel_id, channel_type: 1, last_pts: 100, limit: Some(200) };
-        let page = load_difference_page(&pts_dao, &dao, &cache, &req).await.unwrap();
-        assert_eq!(page.commits.iter().map(|c| c.pts).collect::<Vec<_>>(), [101, 102, 103]);
-        assert!(matches!(page.commits[1].resolve_canonical_event().event, Some(CanonicalTimelineEvent::Revoke(_))));
-        assert!(!page.has_more);
-        // Redis may survive a PostgreSQL restore. It cannot move the server watermark.
-        cache.cache_commit(&page.commits[1]).await.unwrap();
-        let mut future = page.commits[2].clone();
-        future.pts = 104;
-        future.server_msg_id = 104;
-        cache.cache_commit(&future).await.unwrap();
-        let restored = load_difference_page(&pts_dao, &dao, &cache, &req).await.unwrap();
-        assert_eq!(restored.current_pts, 103);
-        assert_eq!(restored.commits.last().unwrap().pts, 103);
-        redis.del(&key).await.unwrap();
-        for commit in [&page.commits[0], &page.commits[2]] {
-            cache.cache_commit(commit).await.unwrap();
-        }
-
-        sqlx::query("DELETE FROM privchat_commit_log WHERE channel_id = $1 AND pts = 102")
-            .bind(channel_id as i64).execute(db.pool()).await.unwrap();
-        assert!(matches!(
-            load_difference_page(&pts_dao, &dao, &cache, &req).await,
-            Err(crate::error::ServerError::ServiceUnavailable(_))
-        ));
-        let next_page = GetDifferenceRequest { last_pts: 101, ..req };
-        assert!(matches!(
-            load_difference_page(&pts_dao, &dao, &cache, &next_page).await,
-            Err(crate::error::ServerError::ServiceUnavailable(_))
-        ));
-        redis.del(&key).await.unwrap();
-        sqlx::query("DELETE FROM privchat_commit_log WHERE channel_id = $1")
-            .bind(channel_id as i64).execute(db.pool()).await.unwrap();
-        sqlx::query("DELETE FROM privchat_channel_pts WHERE channel_id = $1")
-            .bind(channel_id as i64).execute(db.pool()).await.unwrap();
-        sqlx::query("DELETE FROM privchat_users WHERE user_id = $1")
-            .bind(sender).execute(db.pool()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_idempotency() {
-        // 测试幂等性
-    }
-
-    #[tokio::test]
-    async fn test_gap_detection() {
-        // 测试间隙检测
-    }
 }

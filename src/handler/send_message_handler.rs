@@ -19,7 +19,6 @@ use crate::context::RequestContext;
 use crate::error::ServerError;
 use crate::handler::MessageHandler;
 use crate::infra::SessionManager as AuthSessionManager;
-use crate::model::pts::PtsGenerator;
 use crate::repository::{AtomicMessageCommitRequest, PgMessageRepository};
 use crate::service::message_history_service::{MessageHistoryRecord, MessageHistoryService};
 use crate::service::sync::get_global_sync_service;
@@ -75,8 +74,6 @@ pub struct SendMessageHandler {
     channel_service: Arc<crate::service::ChannelService>,
     /// 黑名单服务（用于拦截被拉黑用户的消息）
     blacklist_service: Arc<crate::service::BlacklistService>,
-    /// ✨ pts 生成器
-    pts_generator: Arc<PtsGenerator>,
     /// ✨ 消息去重服务
     /// ✨ 隐私服务（用于检查非好友消息权限）
     privacy_service: Arc<crate::service::PrivacyService>,
@@ -132,7 +129,6 @@ impl SendMessageHandler {
         message_history_service: Arc<MessageHistoryService>,
         channel_service: Arc<crate::service::ChannelService>,
         blacklist_service: Arc<crate::service::BlacklistService>,
-        pts_generator: Arc<PtsGenerator>,
         privacy_service: Arc<crate::service::PrivacyService>,
         friend_service: Arc<crate::service::FriendService>,
         mention_service: Arc<crate::service::MentionService>,
@@ -146,7 +142,6 @@ impl SendMessageHandler {
             message_history_service,
             channel_service,
             blacklist_service,
-            pts_generator,
             privacy_service,
             friend_service,
             mention_service,
@@ -531,9 +526,6 @@ impl MessageHandler for SendMessageHandler {
             message_type: content_message_type,
             payload: canonical_payload,
         });
-        let (_, commit_content) = canonical_event
-            .to_legacy_commit(channel_id, channel_type_code)
-            .map_err(|error| ServerError::Protocol(format!("构造兼容消息投影失败: {error}")))?;
         let tx_result = match self
             .message_repository
             .commit_with_device(AtomicMessageCommitRequest {
@@ -583,8 +575,7 @@ impl MessageHandler for SendMessageHandler {
             message,
             inserted,
             event_id,
-            event_schema_version,
-            canonical_event,
+            ..
         } = tx_result;
         let pts = message.pts.unwrap_or(0).max(0) as u64;
         let message_record = Self::message_to_history_record(&message);
@@ -614,37 +605,6 @@ impl MessageHandler for SendMessageHandler {
             "✅ SendMessageHandler: 消息/PTS/Commit 已事务化保存 message_id={}, pts={}",
             message.message_id, pts
         );
-
-        let commit = privchat_protocol::rpc::sync::ServerCommit {
-            event_id,
-            pts,
-            server_msg_id: message.message_id,
-            local_message_id: Some(send_message_request.local_message_id),
-            channel_id,
-            channel_type: channel_type_code,
-            message_type: content_message_type.as_str().to_string(),
-            content: commit_content,
-            server_timestamp: message.created_at.timestamp_millis(),
-            sender_id: from_uid,
-            sender_info: None,
-            event_schema_version,
-            canonical_event,
-        };
-
-        if let Some(sync_service) = get_global_sync_service() {
-            if let Err(e) = sync_service.cache_committed_commit(&commit).await {
-                warn!(
-                    "⚠️ SendMessageHandler: 事务提交后刷新 sync cache 失败 channel_id={} message_id={} pts={} error={}",
-                    channel_id, message.message_id, pts, e
-                );
-            }
-        } else {
-            self.pts_generator.set_pts(channel_id, pts).await;
-            warn!(
-                "⚠️ SendMessageHandler: SyncService 未就绪，commit 已落库但跳过 Redis sync cache channel_id={} message_id={}",
-                channel_id, message.message_id
-            );
-        }
 
         if channel.channel_type == crate::model::channel::ChannelType::Direct {
             if let Some(client) = self.server_event_client.clone() {

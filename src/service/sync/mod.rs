@@ -15,25 +15,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub mod commit_dao;
-pub mod pts_dao;
+#[cfg(test)]
+mod difference_tests;
 pub mod registry_dao;
-pub mod sync_cache;
-/// Phase 8: 同步服务模块
-///
-/// 模块组织：
-/// - sync_service: 核心同步服务（RPC 处理）
-/// - commit_dao: Commit Log 数据库操作
-/// - pts_dao: Channel pts 数据库操作
-/// - registry_dao: 客户端消息号注册表操作
-/// - sync_cache: Redis 缓存操作
 pub mod sync_service;
 
-// 重新导出
-pub use commit_dao::CommitLogDao;
-pub use pts_dao::ChannelPtsDao;
 pub use registry_dao::ClientMsgRegistryDao;
-pub use sync_cache::SyncCache;
 pub use sync_service::SyncService;
 
 use std::sync::{Arc, OnceLock};

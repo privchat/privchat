@@ -20,7 +20,7 @@ use crate::auth::{
 };
 use crate::context::RequestContext;
 use crate::handler::MessageHandler;
-use crate::model::pts::{PtsGenerator, UserMessageIndex};
+use crate::model::pts::UserMessageIndex;
 use crate::service::{
     ChannelService, MessageService, NotificationService, OfflineQueueService, PresenceService,
     ServerSendMessageRequest, UnreadCountService,
@@ -41,7 +41,6 @@ pub struct ConnectMessageHandler {
     offline_worker: Arc<crate::infra::OfflineMessageWorker>,
     message_router: Arc<crate::infra::MessageRouter>,
     // ✨ 新增：pts 和离线消息支持
-    pts_generator: Arc<PtsGenerator>,
     offline_queue_service: Arc<OfflineQueueService>,
     unread_count_service: Arc<UnreadCountService>,
     // ✨ 新增：认证会话管理（用于 RPC 权限控制）
@@ -71,7 +70,6 @@ impl ConnectMessageHandler {
         device_manager_db: Arc<DeviceManagerDb>, // ✨ 新增参数
         offline_worker: Arc<crate::infra::OfflineMessageWorker>,
         message_router: Arc<crate::infra::MessageRouter>,
-        pts_generator: Arc<PtsGenerator>,
         offline_queue_service: Arc<OfflineQueueService>,
         unread_count_service: Arc<UnreadCountService>,
         auth_session_manager: Arc<crate::infra::SessionManager>,
@@ -94,7 +92,6 @@ impl ConnectMessageHandler {
             device_manager_db, // ✨ 新增
             offline_worker,
             message_router,
-            pts_generator,
             offline_queue_service,
             unread_count_service,
             auth_session_manager,

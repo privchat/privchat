@@ -142,7 +142,7 @@ impl Message {
             message_id: 0, // 需要调用者设置
             channel_id,
             sender_id,
-            pts: None, // 由 PtsGenerator 生成
+            pts: None, // 由时间线事务分配
             local_message_id: None,
             content,
             message_type,
@@ -284,7 +284,7 @@ impl Message {
             message_id: 0, // 需要调用者设置
             channel_id,
             sender_id,
-            pts: None, // 由 PtsGenerator 生成
+            pts: None, // 由时间线事务分配
             local_message_id: None,
             content,
             message_type,

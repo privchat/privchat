@@ -812,7 +812,8 @@ A missing anchor alone cannot prove the upload was never issued.
 - list, revoke, revoke_all, update_name, kick_device, kick_other_devices
 
 #### pts sync
-- PtsGenerator, MessageWithPts, DeviceSyncState, OfflineQueueService, UnreadCountService; idempotency, gap detection, Redis cache, Commit Log, Fan-out, batch query; RPCs: `sync/get_channel_pts`, `sync/get_difference`, `sync/submit`, `sync/batch_get_channel_pts`
+- Timeline commits assign PTS per channel. Logic reads authorized history from PostgreSQL and merges the applied Raft suffix when needed. Redis remains in use for offline delivery and unread caching.
+- Sync RPCs include `sync/get_channel_pts`, `sync/get_difference`, `sync/submit` and `sync/batch_get_channel_pts`.
 
 #### QR, service API, and server integration
 - QR login scene lifecycle and unauth push pipeline

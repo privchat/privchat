@@ -28,82 +28,8 @@
 /// 3. 隔离性：一个频道的消息不影响其他频道的 pts
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-
-/// pts 生成器（per-channel）⭐
-#[derive(Debug, Clone)]
-pub struct PtsGenerator {
-    /// 每个频道的 pts 计数器
-    counters: Arc<RwLock<HashMap<u64, Arc<AtomicU64>>>>,
-}
-
-impl PtsGenerator {
-    /// 创建新的 pts 生成器
-    pub fn new() -> Self {
-        Self {
-            counters: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    /// 生成下一个 pts（原子操作，线程安全）⭐
-    ///
-    /// # 参数
-    /// - channel_id: 频道 ID
-    pub async fn next_pts(&self, channel_id: u64) -> u64 {
-        let mut counters = self.counters.write().await;
-        let counter = counters
-            .entry(channel_id)
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
-        counter.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// 批量分配 pts 区间，返回起始值
-    /// pts 范围 = [返回值, 返回值 + count - 1]
-    pub async fn allocate_range(&self, channel_id: u64, count: u64) -> u64 {
-        if count == 0 {
-            return 0;
-        }
-        let mut counters = self.counters.write().await;
-        let counter = counters
-            .entry(channel_id)
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
-        counter.fetch_add(count, Ordering::SeqCst) + 1
-    }
-
-    /// 获取当前 pts（不递增）
-    pub async fn current_pts(&self, channel_id: u64) -> u64 {
-        let counters = self.counters.read().await;
-        counters
-            .get(&channel_id)
-            .map(|c| c.load(Ordering::SeqCst))
-            .unwrap_or(0)
-    }
-
-    /// 设置 pts（用于初始化或恢复）
-    pub async fn set_pts(&self, channel_id: u64, pts: u64) {
-        let mut counters = self.counters.write().await;
-        let counter = counters
-            .entry(channel_id)
-            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
-        counter.store(pts, Ordering::SeqCst);
-    }
-
-    /// 批量初始化（从数据库恢复）
-    pub async fn init_from_db(&self, channel_pts_map: HashMap<u64, u64>) {
-        let mut counters = self.counters.write().await;
-        for (channel_id, pts) in channel_pts_map {
-            counters.insert(channel_id, Arc::new(AtomicU64::new(pts)));
-        }
-    }
-}
-
-impl Default for PtsGenerator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// 带 pts 的消息（用于多设备同步）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,26 +302,6 @@ impl Default for UnreadCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn test_pts_generator() {
-        let generator = PtsGenerator::new();
-
-        // 测试生成 pts
-        let pts1 = generator.next_pts(1001).await;
-        assert_eq!(pts1, 1);
-
-        let pts2 = generator.next_pts(1001).await;
-        assert_eq!(pts2, 2);
-
-        // 不同用户的 pts 独立
-        let pts3 = generator.next_pts(1002).await;
-        assert_eq!(pts3, 1);
-
-        // 获取当前 pts
-        let current = generator.current_pts(1001).await;
-        assert_eq!(current, 2);
-    }
 
     #[tokio::test]
     async fn test_device_sync_state() {

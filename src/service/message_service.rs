@@ -201,7 +201,7 @@ impl MessageService {
 
     fn prepare_server_message(
         req: &ServerSendMessageRequest,
-    ) -> anyhow::Result<(AtomicMessageCommitRequest, Value)> {
+    ) -> anyhow::Result<AtomicMessageCommitRequest> {
         let now = Utc::now();
         let message_id = crate::infra::next_message_id();
         let typed_metadata = MessageMetadata::from_json_value(req.message_type, &req.metadata);
@@ -222,9 +222,6 @@ impl MessageService {
                 links: privchat_protocol::MessageLink::list_from_metadata(&req.metadata),
             },
         });
-        let (_, commit_content) = canonical_event
-            .to_legacy_commit(req.channel_id, req.channel_type)
-            .map_err(|error| anyhow::anyhow!("构造兼容消息投影失败: {error}"))?;
         let message = Message {
             message_id,
             channel_id: req.channel_id,
@@ -245,18 +242,15 @@ impl MessageService {
             // 发送时固定明细截止时间：之后调大配置不会重新开放旧名单（§6.5.4）。
             read_detail_expires_at: None,
         };
-        Ok((
-            AtomicMessageCommitRequest {
-                message,
-                dedup_key: req.dedup_key.clone(),
-                client_registry_claim: None,
-                attachment_refs,
-                channel_type: i16::from(req.channel_type),
-                event: canonical_event,
-                sender_username: None,
-            },
-            commit_content,
-        ))
+        Ok(AtomicMessageCommitRequest {
+            message,
+            dedup_key: req.dedup_key.clone(),
+            client_registry_claim: None,
+            attachment_refs,
+            channel_type: i16::from(req.channel_type),
+            event: canonical_event,
+            sender_username: None,
+        })
     }
 
     /// Persists a group notice with the caller's business mutation. No dispatch before commit.
@@ -266,7 +260,7 @@ impl MessageService {
         group_id: u64,
         content: String,
     ) -> anyhow::Result<u64> {
-        let (request, _) = Self::prepare_server_message(&ServerSendMessageRequest {
+        let request = Self::prepare_server_message(&ServerSendMessageRequest {
             channel_id: group_id,
             sender_id: crate::config::SYSTEM_USER_ID,
             content,
@@ -350,7 +344,7 @@ impl MessageService {
                 return Err(ServerError::Validation("assistant reply requires dedup_key".into()).into());
             }
         }
-        let (request, commit_content) = Self::prepare_server_message(&req)?;
+        let request = Self::prepare_server_message(&req)?;
         let tx_result = if require_role || assistant_owner.is_some() {
             use crate::regional::SenderGuard;
             let guard = assistant_owner.map_or(SenderGuard::System, SenderGuard::Assistant);
@@ -378,32 +372,6 @@ impl MessageService {
         let event_id = tx_result
             .event_id
             .ok_or_else(|| anyhow::anyhow!("inserted message is missing event_id"))?;
-        let commit = privchat_protocol::rpc::sync::ServerCommit {
-            event_id: Some(event_id),
-            pts,
-            server_msg_id: message.message_id,
-            local_message_id: None,
-            channel_id: message.channel_id,
-            channel_type: req.channel_type,
-            message_type: message.message_type.as_str().to_string(),
-            content: commit_content,
-            server_timestamp: message.created_at.timestamp_millis(),
-            sender_id: message.sender_id,
-            sender_info: None,
-            event_schema_version: tx_result.event_schema_version,
-            canonical_event: tx_result.canonical_event,
-        };
-        if let Some(sync_service) = get_global_sync_service() {
-            if let Err(error) = sync_service.cache_committed_commit(&commit).await {
-                warn!(
-                    channel_id = message.channel_id,
-                    message_id = message.message_id,
-                    %error,
-                    "cache committed server message failed"
-                );
-            }
-        }
-
         // 4. 写入 user_message_index + 5. 更新未读计数
         let receivers: Vec<u64> = req
             .recipient_user_ids
@@ -823,7 +791,7 @@ mod page_link_tests {
             dedup_key: Some("service-notice:2:3:key".into()),
             attachment_refs_override: None,
         };
-        let stored = MessageService::prepare_server_message(&request).unwrap().0.message;
+        let stored = MessageService::prepare_server_message(&request).unwrap().message;
         request.metadata = serde_json::json!({"b": true, "a": 1});
         request.verify_replay(&stored).unwrap();
         for change in 0..5 {
@@ -851,7 +819,7 @@ mod page_link_tests {
             dedup_key: None,
             attachment_refs_override: None,
         };
-        let (commit, _) = MessageService::prepare_server_message(&req).unwrap();
+        let commit = MessageService::prepare_server_message(&req).unwrap();
         match commit.event {
             CanonicalTimelineEvent::NewMessage(event) => event.payload.links,
             other => panic!("unexpected event {other:?}"),
