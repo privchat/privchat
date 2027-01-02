@@ -323,3 +323,27 @@ async fn completed_session_no_longer_signs() {
     assert_eq!(json["code"], 20614);
     assert!(rig.fake.calls().is_empty(), "已完成的会话不该再触达 backend");
 }
+
+#[tokio::test]
+async fn stale_signers_merge_declarations_and_completion_refreshes_after_lock() {
+    use privchat_file::s3_control::{part_urls, Locked};
+    let rig = rig().await;
+    let (_, token) = create_s3_session(&rig).await;
+    let root = rig.state.file_service.upload_session_root().unwrap();
+    let open = || ChunkedSession::open(&root, &token).unwrap();
+    // All three requests authenticated before the first signer wrote its digest.
+    let first = open();
+    let second = open();
+    let completion = open();
+    for (session, number, hex) in [(first, 1, "12".repeat(32)), (second, 2, "34".repeat(32))] {
+        let body = serde_json::from_value(serde_json::json!({"parts":[{
+            "part_number":number, "content_length":PART_SIZE, "checksum_sha256_hex":hex
+        }]})).unwrap();
+        part_urls(session, Some(rig.fake.as_ref()), body).await.unwrap();
+    }
+    let locked = Locked::acquire(completion, std::time::Duration::ZERO).await.unwrap();
+    let digests = &locked.session().manifest().part_digests;
+    assert_eq!(digests, &open().manifest().part_digests);
+    assert_eq!(digests[&1], b64_of_hex(&"12".repeat(32)));
+    assert_eq!(digests[&2], b64_of_hex(&"34".repeat(32)));
+}

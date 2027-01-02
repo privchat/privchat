@@ -151,7 +151,7 @@ pub fn s3_part_geometry(total_size: u64) -> (u64, u32) {
 ///
 /// 判据：本结构 ∪ complete 请求体（cek / business_id / encryption_version）必须覆盖
 /// `file_service::RecordFields` 的每一个字段（`uploader_ip` 取自 complete 请求本身）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     /// Stable owner, independent of the process lease. Older manifests are unbound.
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -577,6 +577,21 @@ impl ChunkedSession {
         }
     }
 
+    /// Refresh mutable declarations after waiting for the session lock. Never
+    /// silently switch the authenticated upload to a different object.
+    pub(crate) fn refresh_locked(&mut self) -> Result<bool> {
+        let Some(mut latest) = read_json::<Manifest>(&self.dir.join("manifest.json"))? else {
+            return Ok(false);
+        };
+        let digests = std::mem::take(&mut latest.part_digests);
+        self.manifest.part_digests.clear();
+        if self.manifest != latest || now_secs() > latest.expires_at {
+            return Ok(false);
+        }
+        self.manifest.part_digests = digests;
+        Ok(true)
+    }
+
     /// 已完成？
     pub fn completed_file_id(&self) -> Result<Option<u64>> {
         Ok(read_json::<Completed>(&self.dir.join("completed.json"))?.map(|c| c.file_id))
@@ -924,16 +939,6 @@ impl ChunkedSession {
         tokio::task::spawn_blocking(move || s.write_completed(file_id))
             .await
             .map_err(|e| Self::blocking_panic("写完成墓碑", e))?
-    }
-
-    /// [`Self::record_part_digests`] 的异步版。
-    /// 🔴 in-memory 突变只发生在 clone 上：调用方（part-url 签发路径）写盘成功后
-    /// 立即返回，不依赖突变后的 manifest，落盘结果才是权威。
-    pub async fn record_part_digests_async(&self, decls: Vec<(u32, String)>) -> Result<()> {
-        let mut s = self.clone();
-        tokio::task::spawn_blocking(move || s.record_part_digests(&decls))
-            .await
-            .map_err(|e| Self::blocking_panic("写逐片摘要声明", e))?
     }
 
     /// [`Self::drop_payload`] 的异步版（remove_dir_all 对多片会话可能很慢）。

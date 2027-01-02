@@ -15,20 +15,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! S3 直传的 status/complete/abort 分流（RESUMABLE_UPLOAD_SPEC §8.3/§8.5，
-//! 实现顺序第 3 步）。
-//!
-//! 端点路径不新增：服务端读 `manifest.transport` 分流，proxy 路径一行不动。
+//! 内嵌 S3 完成、对象恢复和发布。分片签名、状态与中止由 privchat_file::s3_control 处理。
 //! 🔴 complete 的 409/412 恢复动作必须取自 [`complete_recovery_for`]（冻结语义
 //! 唯一真源），不得按 HTTP 码猜。
 
 use std::sync::Arc;
 
+use privchat_file::s3_control::{missing_complement, ranges_from_parts, s3_reference_of};
 use privchat_protocol::ErrorCode as E;
 
 use crate::error::ServerError;
 use crate::http::{ApiEnvelope, ApiResult, FileServerState};
-use crate::service::chunked_upload::{ChunkedSession, Manifest, Range};
+use crate::service::chunked_upload::ChunkedSession;
 use crate::service::final_object_probe::{FinalObjectHead, FinalObjectProbe, ProbeError};
 use crate::service::numbered_parts::{
     check_part_geometry, complete_recovery_for, CompletedPart, CompleteRecovery,
@@ -36,40 +34,13 @@ use crate::service::numbered_parts::{
 };
 
 use super::upload::{
-    chunked_completed_response, client_ip_from_headers, coded, lock_or_busy, manifest_matches,
-    upload_response_of, ChunkedStatusResponse, CompleteRequest, UploadResponse,
+    chunked_completed_response, client_ip_from_headers, coded, manifest_matches,
+    upload_response_of, CompleteRequest, UploadResponse,
 };
 
 /// 20618：会话作废，客户端废弃它从零重新申请（HTTP 422，终局）。
 fn restart_required(msg: impl Into<String>) -> ServerError {
     coded(E::UploadRestartRequired, 422, msg)
-}
-
-/// manifest 平铺字段 → MPU 引用。🔴 五个字段作为整体原子使用（§8.7），
-/// 缺一即会话半建，按内部错误处理。part-url 与三个分流共用这一处提取。
-pub(super) fn s3_reference_of(
-    manifest: &Manifest,
-) -> Result<(u64, u32, UploadReference), ServerError> {
-    match (
-        manifest.part_size,
-        manifest.total_parts,
-        manifest.bucket.as_deref(),
-        manifest.final_key.as_deref(),
-        manifest.provider_upload_id.as_deref(),
-    ) {
-        (Some(part_size), Some(total_parts), Some(bucket), Some(final_key), Some(pid)) => Ok((
-            part_size,
-            total_parts,
-            UploadReference {
-                bucket: bucket.to_string(),
-                final_key: final_key.to_string(),
-                provider_upload_id: pid.to_string(),
-            },
-        )),
-        _ => Err(ServerError::Internal(
-            "S3 会话缺少 part_size/total_parts/bucket/final_key/provider_upload_id".to_string(),
-        )),
-    }
 }
 
 fn numbered_backend(
@@ -99,65 +70,6 @@ fn list_err(e: &NumberedPartError, ctx: &str) -> ServerError {
     }
 }
 
-/// `ListParts` → received 区间（§8.3）：🔴 换算前逐片校验——几何异常
-/// （part_number 越界 / 长度不符）的片一律视为缺失（不进 received，留给
-/// 客户端重传），不得产出语义不明的区间。🔴 第二十九轮：换算依据只有几何证据，
-/// 不依赖逐片 checksum 回读（COS 的 ListParts 不回逐片摘要）。
-fn ranges_from_parts(
-    parts: &[crate::service::numbered_parts::ListedPart],
-    part_size: u64,
-    total_parts: u32,
-    total_size: u64,
-) -> Vec<Range> {
-    let mut ranges: Vec<Range> = parts
-        .iter()
-        .filter(|p| {
-            check_part_geometry(p.part_number, p.size, total_parts, part_size, total_size)
-                .is_ok()
-        })
-        .map(|p| Range {
-            offset: (p.part_number as u64 - 1) * part_size,
-            length: p.size,
-        })
-        .collect();
-    ranges.sort_by_key(|r| r.offset);
-    // 相邻合并（与 ChunkedSession::status 同口径）；重复片号按最后写入者覆盖，
-    // 这里只保留并集端点，防御性处理。
-    let mut merged: Vec<Range> = Vec::new();
-    for r in ranges {
-        match merged.last_mut() {
-            Some(last) if last.offset + last.length >= r.offset => {
-                let end = (last.offset + last.length).max(r.offset + r.length);
-                last.length = end - last.offset;
-            }
-            _ => merged.push(r),
-        }
-    }
-    merged
-}
-
-/// received 的补集 = missing（与 `ChunkedSession::status` 同口径）。
-fn missing_complement(received: &[Range], total_size: u64) -> Vec<Range> {
-    let mut missing = Vec::new();
-    let mut cursor = 0u64;
-    for r in received {
-        if r.offset > cursor {
-            missing.push(Range {
-                offset: cursor,
-                length: r.offset - cursor,
-            });
-        }
-        cursor = cursor.max(r.offset + r.length);
-    }
-    if cursor < total_size {
-        missing.push(Range {
-            offset: cursor,
-            length: total_size - cursor,
-        });
-    }
-    missing
-}
-
 /// 建行/复用前的强制幂等 abort：`NoSuchUpload` 视为成功；🔴 其他失败不得
 /// 吞掉（第十五轮评审 P1）——abort 失败仍建行写墓碑，等于把「清理失败」
 /// 记成「上传完成」，旧 MPU 与预签名 URL 会一直存活。失败回可重试 5xx，
@@ -171,91 +83,6 @@ async fn must_abort(
         Err(e) => Err(ServerError::Internal(format!(
             "幂等 abort MPU 失败，会话保留，请稍后重试: {e:?}"
         ))),
-    }
-}
-
-/// `GET /files/status` 的 S3 分支（§8.3）。🔴 不改 status 协议：客户端断点
-/// 恢复逻辑零改动。
-pub(super) async fn s3_status(
-    state: &FileServerState,
-    session: &ChunkedSession,
-) -> ApiResult<ChunkedStatusResponse> {
-    // flock 保护服务端动作（§8.4）：与 part-url 签发/complete/abort 互斥。
-    let _lock = lock_or_busy(session).await?;
-    let total = session.manifest().total_size;
-
-    if session.completed_file_id_async().await?.is_some() {
-        return Ok(ApiEnvelope::ok(ChunkedStatusResponse {
-            received: vec![Range { offset: 0, length: total }],
-            missing: vec![],
-            received_bytes: total,
-            total_size: total,
-            completed: true,
-        }));
-    }
-
-    let (part_size, total_parts, reference) = s3_reference_of(session.manifest())?;
-    let backend = numbered_backend(state)?;
-
-    match backend.list_parts(&reference).await {
-        Ok(parts) => {
-            let received = ranges_from_parts(&parts, part_size, total_parts, total);
-            let missing = missing_complement(&received, total);
-            let received_bytes: u64 = received.iter().map(|r| r.length).sum();
-            Ok(ApiEnvelope::ok(ChunkedStatusResponse {
-                received,
-                missing,
-                received_bytes,
-                total_size: total,
-                completed: false,
-            }))
-        }
-        Err(NumberedPartError::NoSuchUpload) => {
-            // MPU 已关闭：🔴 status 只报告字节状态，不建行/不写墓碑/不做删除
-            // （建行需要 complete 体里的 CEK/business_id/encryption_version）。
-            let probe = object_probe(state)?;
-            match probe.head(&reference).await {
-                Err(e) => Err(probe_err(e, "HEAD final key 失败")),
-                Ok(None) => Err(coded(
-                    E::UploadSessionGone,
-                    410,
-                    "分片上传已被关闭，请重新申请 token 从头上传",
-                )),
-                Ok(Some(head)) => {
-                    if head.privchat_upload_id.as_deref() != Some(session.upload_id()) {
-                        tracing::error!(
-                            "final key 上对象 metadata 不属于会话 {}，保留对象人工排查",
-                            session.upload_id()
-                        );
-                        return Err(ServerError::Internal(
-                            "final key 上存在不属于当前会话的对象，已保留，请人工排查".to_string(),
-                        ));
-                    }
-                    if head.content_length == total {
-                        // 字节已齐：照常 complete（带 CEK）走 §8.5 第 3 步真正恢复。
-                        Ok(ApiEnvelope::ok(ChunkedStatusResponse {
-                            received: vec![Range { offset: 0, length: total }],
-                            missing: vec![],
-                            received_bytes: total,
-                            total_size: total,
-                            completed: false,
-                        }))
-                    } else {
-                        // 🔴 长度不符不得把明显不完整的对象报告成完整。
-                        tracing::warn!(
-                            "final key 对象长度 {} 与声明 {total} 不符（会话 {}），回可重试错误",
-                            head.content_length,
-                            session.upload_id()
-                        );
-                        Err(ServerError::Internal(format!(
-                            "final key 上对象长度 {} 与声明 {total} 不符，不能报告为完整，请重试",
-                            head.content_length
-                        )))
-                    }
-                }
-            }
-        }
-        Err(e) => Err(list_err(&e, "ListParts 失败")),
     }
 }
 
@@ -704,68 +531,6 @@ async fn record_and_finish(
         session.drop_payload_async().await;
     }
     Ok(metadata)
-}
-
-/// `POST /files/abort` 的 S3 分支（§8.3）。🔴 顺序冻结：先 S3 abort +
-/// ListParts 确认清空，**才删本地目录**；S3 调用失败会话保持可重试，绝不先
-/// 置本地终态。
-pub(super) async fn s3_abort(
-    state: &FileServerState,
-    session: &ChunkedSession,
-) -> ApiResult<serde_json::Value> {
-    let (_, _, reference) = s3_reference_of(session.manifest())?;
-    let backend = numbered_backend(state)?;
-
-    // AbortMultipartUpload（NoSuchUpload 视为成功）。
-    match backend.abort(&reference).await {
-        Ok(()) | Err(NumberedPartError::NoSuchUpload) => {}
-        Err(e) => {
-            return Err(ServerError::Internal(format!(
-                "中止分片上传失败，会话保留，请稍后重试: {e:?}"
-            )))
-        }
-    }
-
-    // 🔴 用 ListParts 确认清理：返回空或 NoSuchUpload 都算成功；仍有 part 则
-    // 继续 abort（in-flight UploadPart 可能在 abort 后仍写入成功）。
-    let mut confirmed = false;
-    for attempt in 0..3u32 {
-        if attempt > 0 {
-            match backend.abort(&reference).await {
-                Ok(()) | Err(NumberedPartError::NoSuchUpload) => {}
-                Err(e) => {
-                    return Err(ServerError::Internal(format!(
-                        "重试中止分片上传失败，会话保留，请稍后重试: {e:?}"
-                    )))
-                }
-            }
-        }
-        match backend.list_parts(&reference).await {
-            Ok(parts) if parts.is_empty() => {
-                confirmed = true;
-                break;
-            }
-            Ok(_) => continue,
-            Err(NumberedPartError::NoSuchUpload) => {
-                confirmed = true;
-                break;
-            }
-            Err(e) => {
-                return Err(ServerError::Internal(format!(
-                    "确认分片清理失败，会话保留，请稍后重试: {e:?}"
-                )))
-            }
-        }
-    }
-    if !confirmed {
-        return Err(ServerError::Internal(
-            "分片上传多次中止后仍有残留 part，会话保留，请稍后重试".to_string(),
-        ));
-    }
-
-    // 确认清空后才删本地目录。
-    session.discard_async().await?;
-    Ok(ApiEnvelope::ok(serde_json::json!({ "aborted": true })))
 }
 
 /// S3 三条发布路径共用的首传校验。

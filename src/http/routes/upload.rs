@@ -588,138 +588,16 @@ async fn put_chunk(
         .map(ApiEnvelope::ok).map_err(proxy_error)
 }
 
-/// `POST /api/app/files/part-url` 请求体（RESUMABLE §8.3）：批量 ≤ 100。
-#[derive(Debug, Deserialize)]
-struct PartUrlRequest {
-    parts: Vec<PartUrlItem>,
-}
+use privchat_file::s3_control::{self, Locked, PartUrlRequest, PartUrlResponse};
 
-#[derive(Debug, Deserialize)]
-struct PartUrlItem {
-    part_number: u32,
-    content_length: u64,
-    /// 64 位 hex，与 `X-Chunk-SHA256` 同口径；服务端转 RFC 4648 Base64 签进 URL。
-    checksum_sha256_hex: String,
-}
-
-/// 🔴 通用响应结构：客户端不硬编码头名，PUT 时原样发送 `required_headers`。
-#[derive(Debug, Serialize)]
-struct PartUrlResponse {
-    parts: Vec<SignedPart>,
-}
-
-#[derive(Debug, Serialize)]
-struct SignedPart {
-    part_number: u32,
-    url: String,
-    required_headers: std::collections::BTreeMap<String, String>,
-}
-
-/// `POST /api/app/files/part-url` —— 仅 S3 会话可调：批量预签名 UploadPart URL。
-///
-/// 🔴 端点与 transport 强绑定（RESUMABLE §8.3）：proxy 会话调它回 `UploadModeConflict`
-/// （20616，终局失败）；S3 会话绝不落本地 part 文件。checksum 编码冻结：hex →
-/// RFC 4648 标准 Base64（保留 padding，禁 base64url）→ 签入 `x-amz-checksum-sha256`。
 async fn part_urls(
     State(state): State<FileServerState>,
     headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<PartUrlRequest>,
 ) -> ApiResult<PartUrlResponse> {
-    use crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1;
-    use crate::service::numbered_parts::{
-        check_part_geometry, checksum_b64_from_hex, NumberedPartError,
-        MAX_PARTS_PER_REQUEST, PART_URL_TTL_SECS,
-    };
-    use privchat_protocol::ErrorCode as E;
-
     let session = open_session(&state, &headers)?;
-
-    // 🔴 串用即终局：proxy 会话的分片字节只能走 PUT /files/chunk。
-    if session.manifest().transport != TRANSPORT_S3_MULTIPART_V1 {
-        return Err(coded(
-            E::UploadModeConflict,
-            409,
-            "该会话是 proxy_offset_v1：分片字节只能走 PUT /files/chunk",
-        ));
-    }
-    // flock 保护服务端动作（RESUMABLE §8.4）：签发与 status/complete/abort 互斥；
-    // 客户端直传 S3 的过程不在保护范围，同一 part_number 多张未过期 URL 是接受行为。
-    let _lock = lock_or_busy(&session).await?;
-    // 🔴 完成墓碑必须在**拿到锁之后**查：锁前查、锁后签的话，complete 可以在两者
-    // 之间完成，这里就会给已关闭的 MPU 签出无效 URL（第十二轮评审 P1）。
-    if session.completed_file_id_async().await?.is_some() {
-        return Err(coded(E::UploadSessionCompleted, 409, "该上传已完成"));
-    }
-
-    let manifest = session.manifest();
-    // spec 冻结的 manifest 平铺字段：与分片参数作为整体原子使用（提取逻辑与
-    // status/complete/abort 分流共用一处）。
-    let (part_size, total_parts, reference) = super::upload_s3::s3_reference_of(manifest)?;
-
-    if body.parts.is_empty() || body.parts.len() > MAX_PARTS_PER_REQUEST {
-        return Err(coded(
-            E::InvalidParams,
-            400,
-            format!("parts 必须非空且单次最多 {MAX_PARTS_PER_REQUEST} 片"),
-        ));
-    }
-
-    let backend = state.numbered_part_backend.as_ref().ok_or_else(|| {
-        ServerError::Internal("直传后端未配置（direct_upload 门禁未接入）".to_string())
-    })?;
-
-    let mut out = Vec::with_capacity(body.parts.len());
-    // 第二十九轮：签发成功的逐片声明摘要，统一在签发后写入 manifest。
-    let mut decls: Vec<(u32, String)> = Vec::with_capacity(body.parts.len());
-    for item in body.parts {
-        // 几何校验同 chunk 端点口径：part_number ∈ [1, total_parts]、非末片 = part_size、
-        // 末片 = 余数。
-        check_part_geometry(item.part_number, item.content_length, total_parts, part_size, manifest.total_size)
-            .map_err(|m| coded(E::UploadChunkNotAligned, 400, m))?;
-        let checksum_b64 = checksum_b64_from_hex(&item.checksum_sha256_hex)
-            .map_err(|m| coded(E::InvalidParams, 400, m))?;
-        let url = backend
-            .sign_part_url(
-                &reference,
-                item.part_number,
-                item.content_length,
-                &checksum_b64,
-                PART_URL_TTL_SECS,
-            )
-            .await
-            .map_err(|e| match e {
-                // MPU 已关闭：会话无法继续，客户端重新申请 token 从零传。
-                // NoSuchUpload 不是归属证明，这里不做任何删除（RESUMABLE §2.2）。
-                NumberedPartError::NoSuchUpload => coded(
-                    E::UploadSessionGone,
-                    410,
-                    "分片上传已被关闭，请重新申请 token 从头上传",
-                ),
-                // 签发阶段不该出现的两种 complete 语义错误：不当成可重试。
-                NumberedPartError::Conflict | NumberedPartError::PreconditionFailed => {
-                    ServerError::Internal(format!("预签名分片遇到意外错误: {e:?}"))
-                }
-                NumberedPartError::Backend(m) => {
-                    ServerError::Internal(format!("预签名分片失败: {m}"))
-                }
-            })?;
-        // 第二十九轮：声明摘要记入 manifest（Complete 组装来源，§8.5 第 4 步）；
-        // 支持逐片校验的后端仍由签名头在传输时强制，不支持的（COS）靠整文件回读兜底。
-        decls.push((item.part_number, checksum_b64.clone()));
-        let mut required_headers = std::collections::BTreeMap::new();
-        required_headers.insert("x-amz-checksum-sha256".to_string(), checksum_b64);
-        out.push(SignedPart {
-            part_number: item.part_number,
-            url,
-            required_headers,
-        });
-    }
-    // 🔴 写失败必须报错：Complete 体依赖这些声明组装，丢下来 complete 永远过不去；
-    // 此刻客户端还没拿到 URL、未传任何字节，重试无损。
-    session.record_part_digests_async(decls).await.map_err(|e| {
-        ServerError::Internal(format!("逐片摘要声明落盘失败，请重试: {e}"))
-    })?;
-    Ok(ApiEnvelope::ok(PartUrlResponse { parts: out }))
+    s3_control::part_urls(session, state.numbered_part_backend.as_deref(), body)
+        .await.map(ApiEnvelope::ok).map_err(proxy_error)
 }
 
 /// `GET /api/app/files/status` —— 进程重启、换网络、隔天回来，都靠它接上。
@@ -733,7 +611,8 @@ async fn upload_status(
     }
     // 按 manifest.transport 分流（§8.3）：status 协议不变，客户端零改动。
     if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
-        return super::upload_s3::s3_status(&state, &session).await;
+        return s3_control::status(session, state.numbered_part_backend.as_deref(), state.final_object_probe.as_deref())
+            .await.map(ApiEnvelope::ok).map_err(proxy_error);
     }
     privchat_file::proxy::status(&session).await.map(ApiEnvelope::ok).map_err(proxy_error)
 }
@@ -819,12 +698,12 @@ async fn complete_upload(
     use privchat_protocol::ErrorCode as E;
     let session = open_session(&state, &headers)?;
     let extra = body.map(|axum::Json(b)| b).unwrap_or_default();
-    let _lock = lock_or_busy(&session).await?;
-
     // 按 manifest.transport 分流（§8.5）：S3 分支全程持同一把锁。
     if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
-        return super::upload_s3::s3_complete(&state, &session, extra, &headers).await;
+        let locked = Locked::acquire(session, std::time::Duration::from_secs(2)).await.map_err(proxy_error)?;
+        return super::upload_s3::s3_complete(&state, locked.session(), extra, &headers).await;
     }
+    let _lock = lock_or_busy(&session).await?;
 
     // 1. 墓碑
     if let Some(existing) = session.completed_file_id_async().await? {
@@ -932,14 +811,27 @@ async fn abort_upload(
         privchat_file::proxy::abort(session).await.map_err(proxy_error)?;
         return Ok(ApiEnvelope::ok(serde_json::json!({ "aborted": true })));
     }
-    // 拿不到锁 → 409 busy，不强删别人脚下的目录。
-    let Some(_lock) = session.try_lock()? else {
-        return Err(coded(
-            privchat_protocol::ErrorCode::UploadSessionBusy,
-            409,
-            "该上传正被另一个请求占用，无法中止，请稍后重试",
-        ));
-    };
+    if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
+        let locked = Locked::acquire(session, std::time::Duration::ZERO)
+            .await.map_err(proxy_error)?;
+        check_abortable(&state, locked.session()).await?;
+        let backend = state.numbered_part_backend.as_deref()
+            .ok_or_else(|| ServerError::Internal("直传后端未配置".into()))?;
+        s3_control::abort_after_publication_check(locked, backend).await.map_err(proxy_error)?;
+        return Ok(ApiEnvelope::ok(serde_json::json!({"aborted": true})));
+    }
+    let _guard = session.try_lock()?.ok_or_else(|| coded(
+        privchat_protocol::ErrorCode::UploadSessionBusy, 409, "该上传正被另一个请求占用，无法中止，请稍后重试"
+    ))?;
+    check_abortable(&state, &session).await?;
+    if session.publication_started()? {
+        return Err(coded(privchat_protocol::ErrorCode::UploadSessionBusy, 409, "请重试 complete"));
+    }
+    session.discard_async().await?;
+    Ok(ApiEnvelope::ok(serde_json::json!({ "aborted": true })))
+}
+
+async fn check_abortable(state: &FileServerState, session: &ChunkedSession) -> Result<(), ServerError> {
     if session.completed_file_id_async().await?.is_some() {
         return Err(coded(
             privchat_protocol::ErrorCode::UploadSessionCompleted,
@@ -952,13 +844,5 @@ async fn abort_upload(
     if state.file_service.get_file_metadata(session.manifest().reserved_file_id).await?.is_some() {
         return Err(coded(privchat_protocol::ErrorCode::UploadSessionCompleted, 409, "该上传已完成"));
     }
-    // 按 manifest.transport 分流（§8.3）：先 S3 abort + 确认清空，才删目录。
-    if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
-        return super::upload_s3::s3_abort(&state, &session).await;
-    }
-    if session.publication_started()? {
-        return Err(coded(privchat_protocol::ErrorCode::UploadSessionBusy, 409, "请重试 complete"));
-    }
-    session.discard_async().await?;
-    Ok(ApiEnvelope::ok(serde_json::json!({ "aborted": true })))
+    Ok(())
 }
