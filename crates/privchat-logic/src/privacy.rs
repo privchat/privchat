@@ -243,15 +243,22 @@ pub(crate) const PLATFORM_KEY_USERNAME_SEARCHABLE: &str = "privacy.username_sear
 
 pub async fn username_searchable(pool: &sqlx::PgPool) -> Result<Option<bool>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT (value #>> '{}')::boolean FROM privchat_platform_settings WHERE key = $1",
+        "SELECT CASE WHEN jsonb_typeof(value)='boolean' THEN value::boolean END FROM privchat_platform_settings WHERE key = $1",
     )
     .bind(PLATFORM_KEY_USERNAME_SEARCHABLE)
     .fetch_optional(pool)
     .await
 }
-pub async fn set_username_searchable(
-    pool: &sqlx::PgPool,
+pub async fn set_username_searchable(pool: &sqlx::PgPool, enabled: bool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    persist_search(&mut tx, enabled, Utc::now().timestamp_millis()).await?;
+    tx.commit().await
+}
+
+pub(crate) async fn persist_search(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     enabled: bool,
+    at: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
             "INSERT INTO privchat_platform_settings (key, value, updated_at)
@@ -260,8 +267,8 @@ pub async fn set_username_searchable(
         )
         .bind(PLATFORM_KEY_USERNAME_SEARCHABLE)
         .bind(enabled)
-        .bind(Utc::now().timestamp_millis())
-        .execute(pool)
+        .bind(at)
+        .execute(&mut **tx)
         .await?;
     Ok(())
 }

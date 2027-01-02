@@ -57,6 +57,12 @@ enum Operation {
     LoginAudit(Box<session_record::LoginAudit>),
     Push(Box<session_record::push::Push>),
     Account(Box<identity_record::Account>),
+    PlatformSearch {
+        // Msg verifies the wire type. Logic consumes the value during projection.
+        #[serde(rename = "enabled")]
+        _enabled: bool,
+        at: i64,
+    },
     Refresh(Box<identity_record::Refresh>),
     Mute {
         channel: i64,
@@ -125,6 +131,11 @@ fn inspect(operation: Operation) -> Result<(Effects, Metadata)> {
         Operation::Push(push) => {
             push.validate()?;
             Some(push.user() as u64)
+        }
+        Operation::PlatformSearch { at, .. } => {
+            anyhow::ensure!(at > 0, "invalid platform setting timestamp");
+            boundary = true;
+            Some(0)
         }
         Operation::Account(account) => {
             account.validate()?;
@@ -241,6 +252,19 @@ mod tests {
     use crate::storage::suffix::Timeline;
     use crate::storage::Reader;
     type Decoder = RemoteDecoder<Reader>;
+
+    #[test]
+    fn search_policy_requires_projection_and_no_pts() -> Result<()> {
+        let raw = br#"{"PlatformSearch":{"enabled":false,"at":7}}"#;
+        let (effects, meta) = common(raw)?;
+        assert!(effects.requires_projection && effects.position.is_none());
+        assert!(meta.boundary);
+        assert_eq!(meta.partition, Some(channel_partition(0)));
+        assert_eq!(Decoder::decode(raw.to_vec())?.into_wire()?, raw);
+        assert!(common(br#"{"PlatformSearch":{"enabled":true,"at":0}}"#).is_err());
+        assert!(common(br#"{"PlatformSearch":{"at":1}}"#).is_err());
+        Ok(())
+    }
 
     #[test]
     fn pair_replay_preserves_legacy_tags_and_rejects_cross_pair_rows() -> Result<()> {

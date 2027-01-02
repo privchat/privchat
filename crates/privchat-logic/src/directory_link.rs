@@ -255,6 +255,14 @@ impl ModerationService {
         let ready: bool = sqlx::query_scalar(
             "SELECT (SELECT bool_and(has_table_privilege('privchat_message_reactions',perm))
                 FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS perm)
+             AND has_column_privilege('privchat_users','privacy_settings','SELECT')
+             AND has_column_privilege('privchat_users','privacy_settings','UPDATE')
+             AND has_column_privilege('privchat_platform_settings','key','SELECT')
+             AND has_column_privilege('privchat_platform_settings','value','SELECT')
+             AND has_column_privilege('privchat_platform_settings','updated_at','SELECT')
+             AND has_table_privilege('privchat_platform_settings','INSERT')
+             AND has_column_privilege('privchat_platform_settings','value','UPDATE')
+             AND has_column_privilege('privchat_platform_settings','updated_at','UPDATE')
              AND has_table_privilege('privchat_messages','INSERT')
              AND has_table_privilege('privchat_message_dedup','DELETE')
              AND has_any_column_privilege('privchat_message_dedup','UPDATE')
@@ -639,12 +647,25 @@ impl ModerationService {
                 let heads = crate::channel::heads::visible(pool, &ids, user).await?;
                 privchat_internal::directory_link::moderation::heads_reply(user, &ids, &heads)?
             }
+            Query::PlatformSearch(0) => {
+                let pool = self.planner.as_ref().or(self.commits.as_ref()).context("search policy unavailable")?;
+                let enabled = crate::privacy::username_searchable(pool).await?.unwrap_or(true);
+                vec![0, u8::from(enabled)]
+            }
+            Query::PlatformSearch(op) => {
+                let pool = self.commits.as_ref().context("platform writer disabled")?;
+                login_writer::commit_command(pool,d,who,token,login_writer::Command::PlatformSearch(op == 2)).await?
+            }
+            Query::PrivacyWrite(user,mask,values) => {
+                let pool = self.commits.as_ref().context("privacy writer disabled")?;
+                login_writer::commit_command(pool,d,who,token,login_writer::Command::Privacy(user,mask,values)).await?
+            }
             Query::PrivacyPlan(user, mask, values) => {
                 let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("privacy planner disabled"))?;
                 crate::privacy::plan::prepare(pool, user, mask, values).await?
             }
             Query::Privacy(user) => {
-                let pool = self.planner.as_ref().ok_or_else(|| anyhow::anyhow!("privacy planner disabled"))?;
+                let pool = self.planner.as_ref().or(self.commits.as_ref()).context("privacy reads disabled")?;
                 let prefs = crate::privacy::load(pool, user as u64)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("missing privacy subject"))?;

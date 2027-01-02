@@ -511,6 +511,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             target: Selector::Id("before-writer".into()), reason: "test".into(), at: 100,
         };
         assert!(store::remote(&remote, &revoke, false).await.is_err());
+        assert!(remote.platform_search(Some(false)).await.is_err());
+        assert!(remote.privacy_write(77100555, 1, 1).await.is_err());
         let guard = privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
         privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", lease.boot_id()).await?;
         Box::pin(check_standalone_receipts(&pool, &remote)).await?;
@@ -520,6 +522,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let local = privchat_logic::channel::entities::Reads { pool: &pool, remote: None };
         assert_eq!(local.badge(i64::MAX, None).await?, 0);
         assert!(inactive.badge(i64::MAX, None).await.is_err());
+        assert!(remote.platform_search(None).await.is_err());
+        assert!(remote.platform_search(Some(false)).await.is_err());
+        assert!(remote.privacy_write(77100555, 1, 1).await.is_err());
         assert!(inactive.admin_messages(privchat_logic::admin_messages::Request::Detail(1)).await.is_err());
         msg.shutdown().await;
         gate.shutdown().await;
@@ -832,6 +837,16 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let login_request = audit_planning(&pool, &remote, member).await?;
         use privchat_logic::privacy;
         let subject = member as u64;
+        assert!(remote.platform_search(None).await?);
+        assert!(remote.platform_search(Some(false)).await.is_err());
+        assert!(remote.privacy_write(member,1,1).await.is_err());
+        let setting = privchat_logic::image::Image::PlatformSearch { enabled:false, at:1234 };
+        assert_eq!(setting.partition()?,0);
+        let mut tx = pool.begin().await?;
+        setting.persist(&mut tx).await?;
+        assert_eq!(sqlx::query_scalar::<_,bool>("SELECT (value #>> '{}')::boolean FROM privchat_platform_settings WHERE key='privacy.username_searchable'").fetch_one(&mut *tx).await?,false);
+        tx.rollback().await?;
+        assert!(remote.platform_search(None).await?);
         let original = privacy::remote(&remote, subject).await?;
         assert!(original.allow_receive_message_from_non_friend);
         let change = |value: serde_json::Value| {
@@ -2030,6 +2045,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(wrong.wire_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.projected_receipt(member, receipt_device, 1).await.is_err());
         assert!(wrong.visible_heads(member, &channels).await.is_err());
+        assert!(wrong.platform_search(None).await.is_err());
         assert!(privacy::remote(&wrong, subject).await.is_err());
         assert!(privacy::plan::remote(&wrong, subject, &patch).await.is_err());
         Box::pin(check_profile(&pool, &pages, true)).await?;
@@ -4175,6 +4191,7 @@ async fn restricted_membership_writer() -> Result<()> {
 
 async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::entities::Reads<'_>) -> Result<()> {
     use privchat_logic::membership::admin::{Action::*, Outcome::*};
+    Box::pin(check_privacy_writer(pool,reads)).await?;
     let (g, owner, peer) = (77100110i64, 77100001i64, 77100003i64);
     sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'members',$2,'members_fixture')")
         .bind(g).bind(owner).execute(pool).await?;
@@ -4408,5 +4425,73 @@ async fn check_revoke(
             .pts,
         7
     );
+    Ok(())
+}
+
+async fn check_privacy_writer(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+) -> Result<()> {
+    use privchat_logic::privacy::{self, PrivacySettingsUpdate};
+    let user = 77100555u64;
+    sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key,privacy_settings) VALUES($1,'privacy_fixture','privacy_fixture',jsonb_build_object('future',42))")
+        .bind(user as i64).execute(pool).await?;
+    let one = PrivacySettingsUpdate {
+        allow_search_by_username: Some(false),
+        ..Default::default()
+    };
+    let two = PrivacySettingsUpdate {
+        allow_search_by_phone: Some(false),
+        ..Default::default()
+    };
+    if let Some(link) = &reads.remote {
+        assert!(link.platform_search(None).await?);
+        assert!(!link.platform_search(Some(false)).await?);
+        assert!(!link.platform_search(None).await?);
+        assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
+        assert!(link.platform_search(Some(true)).await?);
+        assert!(reads.search(77100001, "privacy_fixture").await?.is_some());
+        sqlx::query("UPDATE privchat_platform_settings SET value='null'::jsonb WHERE key='privacy.username_searchable'").execute(pool).await?;
+        assert!(link.platform_search(None).await.is_err());
+        assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
+        assert!(link.platform_search(Some(true)).await?);
+        assert!(privacy::plan::remote(link, user, &one).await.is_err());
+        assert!(privacy::plan::standalone(link, i64::MAX as u64, &one)
+            .await?
+            .is_none());
+        let (a, b) = tokio::try_join!(
+            privacy::plan::standalone(link, user, &one),
+            privacy::plan::standalone(link, user, &two)
+        )?;
+        assert!(!a.unwrap().allow_search_by_username && !b.unwrap().allow_search_by_phone);
+        let saved = privacy::remote(link, user).await?;
+        assert!(!saved.allow_search_by_username && !saved.allow_search_by_phone);
+        assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
+    } else {
+        privacy::set_username_searchable(reads.pool, false).await?;
+        assert_eq!(privacy::username_searchable(reads.pool).await?, Some(false));
+        privacy::set_username_searchable(reads.pool, true).await?;
+        let mut tx = reads.pool.begin().await?;
+        assert!(
+            !privacy::patch(&mut tx, user, one)
+                .await?
+                .unwrap()
+                .allow_search_by_username
+        );
+        assert!(
+            !privacy::patch(&mut tx, user, two)
+                .await?
+                .unwrap()
+                .allow_search_by_phone
+        );
+        tx.commit().await?;
+    }
+    let unknown: i32 = sqlx::query_scalar(
+        "SELECT (privacy_settings->>'future')::int FROM privchat_users WHERE user_id=$1",
+    )
+    .bind(user as i64)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(unknown, 42);
     Ok(())
 }

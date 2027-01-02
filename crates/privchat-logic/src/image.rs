@@ -23,7 +23,7 @@ impl privchat_internal::ports::EmbeddedImage for Image {
     }
 
     fn batch_boundary(&self) -> bool {
-        matches!(self, Self::Account(_))
+        matches!(self, Self::Account(_) | Self::PlatformSearch { .. })
     }
 
     fn projection_partition(&self, single_group: bool) -> Result<Option<usize>> {
@@ -57,6 +57,7 @@ pub enum Image {
     GroupProfile(Box<GroupProfile>),
     Push(Box<push::Push>),
     Account(Box<account::Account>),
+    PlatformSearch { enabled: bool, at: i64 },
     Refresh(Box<refresh::Refresh>),
     LoginAudit(login::LoginAudit),
     Device(Box<device::DeviceChange>),
@@ -98,7 +99,7 @@ impl Image {
             Self::Refresh(r) => u64::try_from(r.user())?,
             Self::LoginAudit(log) => u64::try_from(log.user())?,
             Self::Device(d) => u64::try_from(d.user())?,
-            Self::Account(_) => 0,
+            Self::Account(_) | Self::PlatformSearch { .. } => 0,
             Self::Relationship(r) => r.key(),
             Self::Preference(c) => u64::try_from(c.channel)?,
             Self::RepairDirect(c) => u64::try_from(c.channel)?,
@@ -166,6 +167,9 @@ impl Image {
         if let Self::Device(d) = self {
             return d.validate();
         }
+        if let Self::PlatformSearch { at, .. } = self {
+            anyhow::ensure!(*at > 0, "invalid platform setting timestamp");
+        }
         if let Self::Account(a) = self {
             return a.validate();
         }
@@ -223,6 +227,10 @@ impl Image {
             Self::GroupProfile(p) => persist_profile(p, tx).await,
             Self::Push(p) => push::persist(p, tx).await,
             Self::Account(a) => a.persist(tx).await,
+            Self::PlatformSearch { enabled, at } => {
+                crate::privacy::persist_search(tx,*enabled,*at).await?;
+                Ok(())
+            }
             Self::Refresh(r) => r.persist(tx).await,
             Self::LoginAudit(log) => {
                 login::persist(log, tx).await?;

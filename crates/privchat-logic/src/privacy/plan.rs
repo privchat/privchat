@@ -32,7 +32,7 @@ fn bits(update: &PrivacySettingsUpdate) -> (u8, u8) {
     (mask, values)
 }
 
-fn patch(mask: u8, values: u8) -> Value {
+fn fields(mask: u8, values: u8) -> PrivacySettingsUpdate {
     let field = |bit: u8| (mask & bit != 0).then_some(values & bit != 0);
     PrivacySettingsUpdate {
         allow_add_by_group: field(1),
@@ -44,7 +44,40 @@ fn patch(mask: u8, values: u8) -> Value {
         allow_view_by_non_friend: field(64),
         allow_receive_message_from_non_friend: field(128),
     }
-    .to_patch_json()
+}
+
+fn patch(mask: u8, values: u8) -> Value {
+    fields(mask, values).to_patch_json()
+}
+
+pub(crate) async fn commit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user: i64,
+    mask: u8,
+    values: u8,
+) -> Result<Vec<u8>> {
+    ensure!(user > 0 && values & !mask == 0, "invalid privacy command");
+    let settings = super::patch(tx, user as u64, fields(mask, values)).await?;
+    let mut reply = vec![if settings.is_some() { 1 } else { 2 }];
+    reply.extend_from_slice(&user.to_be_bytes());
+    reply.extend_from_slice(&[
+        mask,
+        values,
+        settings.as_ref().map_or(0, UserPrivacySettings::flags),
+    ]);
+    Ok(reply)
+}
+
+pub async fn standalone(
+    link: &Remote<'_>,
+    user: u64,
+    update: &PrivacySettingsUpdate,
+) -> Result<Option<UserPrivacySettings>> {
+    let (mask, values) = bits(update);
+    Ok(link
+        .privacy_write(i64::try_from(user)?, mask, values)
+        .await?
+        .map(|flags| UserPrivacySettings::from_flags(user, flags)))
 }
 
 pub(crate) async fn prepare(

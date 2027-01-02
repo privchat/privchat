@@ -23,7 +23,6 @@ use crate::model::privacy::{UserDetailSource, UserPrivacySettings};
 use crate::service::ChannelService;
 use crate::service::FriendService;
 use chrono::Utc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 /// detail 访问裁决(PROFILE_VISIBILITY §2.5):来源真伪已通过,
@@ -83,10 +82,7 @@ pub struct PrivacyService {
     channel_service: Arc<ChannelService>,
     friend_service: Arc<FriendService>,
     qrcode_service: Arc<crate::service::QRCodeService>,
-    /// 平台级「按用户名搜索」开关的内存镜像(真源 privchat_platform_settings)。
-    platform_username_searchable: AtomicBool,
-    /// 0=未加载 1=已加载(懒加载一次,admin 更新时同步刷新)
-    platform_loaded: AtomicU8,
+
 }
 
 impl PrivacyService {
@@ -101,38 +97,36 @@ impl PrivacyService {
             channel_service,
             friend_service,
             qrcode_service,
-            platform_username_searchable: AtomicBool::new(true),
-            platform_loaded: AtomicU8::new(0),
         }
     }
 
-    /// 平台级:是否开放按用户名搜索(D4 顶层;默认 true)。懒加载 DB 一次,
-    /// admin 更新时写库并同步内存,多实例部署下其它实例最迟重启后收敛
-    /// (单实例 fail-closed 部署模型下即时生效)。
-    pub async fn platform_username_searchable(&self) -> bool {
-        if self.platform_loaded.load(Ordering::Acquire) == 0 {
-            let loaded = privacy::username_searchable(self.channel_service.pool())
-                .await
-                .ok()
-                .flatten();
-            if let Some(v) = loaded {
-                self.platform_username_searchable
-                    .store(v, Ordering::Release);
-            }
-            self.platform_loaded.store(1, Ordering::Release);
+    /// A missing row uses the search query's default. An unavailable primary never does.
+    pub async fn platform_username_searchable(&self) -> Result<bool> {
+        let _view = crate::regional::projected_view().await.map_err(crate::regional::failure)?;
+        if let Some(remote) = self.channel_service.entity_reads().remote {
+            return remote.platform_search(None).await.map_err(|_| {
+                ServerError::ServiceUnavailable("Logic platform policy unavailable".into())
+            });
         }
-        self.platform_username_searchable.load(Ordering::Acquire)
+        privacy::username_searchable(self.channel_service.pool()).await
+            .map(|value| value.unwrap_or(true))
+            .map_err(|e| ServerError::Database(format!("read platform privacy setting: {e}")))
     }
 
-    /// admin:更新平台级用户名搜索开关(写库 + 刷内存)。
     pub async fn set_platform_username_searchable(&self, enabled: bool) -> Result<()> {
-        privacy::set_username_searchable(self.channel_service.pool(), enabled)
-            .await
-            .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}")))?;
-        self.platform_username_searchable
-            .store(enabled, Ordering::Release);
-        self.platform_loaded.store(1, Ordering::Release);
-        Ok(())
+        use crate::regional::{self, SubmitImage as _};
+        let order = regional::order().await.map_err(regional::failure)?;
+        if order.is_some() {
+            return regional::Image::PlatformSearch { enabled, at: Utc::now().timestamp_millis() }
+                .submit_projected().await.map_err(regional::failure);
+        }
+        if let Some(remote) = self.channel_service.entity_reads().remote {
+            return remote.platform_search(Some(enabled)).await.map(|_| ()).map_err(|_| {
+                ServerError::ServiceUnavailable("Logic platform writer unavailable".into())
+            });
+        }
+        privacy::set_username_searchable(self.channel_service.pool(), enabled).await
+            .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}")))
     }
 
     /// 评估查看用户资料的权限(PROFILE_VISIBILITY §2.5)。
@@ -454,11 +448,8 @@ impl PrivacyService {
         &self,
         user_id: u64,
     ) -> Result<UserPrivacySettings> {
-        if let Some(view) = self.channel_service.moderation.get() {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
+        let _view = crate::regional::projected_view().await.map_err(crate::regional::failure)?;
+        if let Some(remote) = self.channel_service.entity_reads().remote {
             return privacy::remote(&remote, user_id).await.map_err(|_| {
                 ServerError::ServiceUnavailable("Logic privacy read unavailable".into())
             });
@@ -497,6 +488,12 @@ impl PrivacyService {
             return crate::regional::account::update_privacy(view, user_id, &updates)
                 .await
                 .map_err(|_| ServerError::ServiceUnavailable("Logic privacy plan unavailable".into()))?
+                .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
+        }
+
+        if let Some(remote) = self.channel_service.entity_reads().remote {
+            return privacy::plan::standalone(&remote, user_id, &updates).await
+                .map_err(|_| ServerError::ServiceUnavailable("Logic privacy writer unavailable".into()))?
                 .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
         }
 
@@ -595,6 +592,13 @@ mod tests {
         )));
         let friend_service = Arc::new(FriendService::new(pool));
         PrivacyService::new(cache, channel_service, friend_service, test_qrcode_service())
+    }
+
+    #[tokio::test]
+    async fn failed_platform_read_never_installs_a_permissive_default() {
+        let svc = broken_service().await;
+        assert!(svc.platform_username_searchable().await.is_err());
+        assert!(svc.platform_username_searchable().await.is_err());
     }
 
     async fn issue_user_qr(

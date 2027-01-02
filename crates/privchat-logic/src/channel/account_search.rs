@@ -86,7 +86,7 @@ async fn load(pool: &PgPool, viewer: i64, query: &str) -> Result<Option<Hit>> {
         EXISTS(SELECT 1 FROM privchat_bot_follow WHERE user_id=$1 AND bot_user_id=u.user_id AND status=1) AS followed
         FROM (
             SELECT user_id,1 AS kind FROM privchat_users WHERE LOWER(username)=LOWER($2)
-                AND COALESCE((SELECT (value #>> '{}')::boolean FROM privchat_platform_settings WHERE key=$5),true)
+                AND COALESCE((SELECT value='true'::jsonb FROM privchat_platform_settings WHERE key=$5),true)
             UNION ALL SELECT user_id,2 FROM privchat_users WHERE user_id=$3
             UNION ALL SELECT user_id,3 FROM privchat_users WHERE phone=$4
             UNION ALL SELECT user_id,4 FROM privchat_users WHERE LOWER(email)=LOWER($2)

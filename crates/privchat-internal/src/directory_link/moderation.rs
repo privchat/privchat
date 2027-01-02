@@ -30,6 +30,8 @@ pub enum Query<'a> {
     SubmitReceipt(i64, &'a str, u64),
     Receipt(i64, &'a str, u64),
     Heads(i64, Vec<i64>),
+    PrivacyWrite(i64, u8, u8),
+    PlatformSearch(u8),
     PrivacyPlan(i64, u8, u8),
     Privacy(i64),
     Position(i64, i64),
@@ -142,8 +144,13 @@ impl<'a> Query<'a> {
                     b.put_i64(id);
                 }
             }
-            Self::PrivacyPlan(user, mask, values) => {
-                b.put_u8(22);
+            Self::PlatformSearch(op) => {
+                ensure!(op <= 2, "invalid search policy operation");
+                b.put_u8(126);
+                b.put_u8(op);
+            }
+            Self::PrivacyPlan(user, mask, values) | Self::PrivacyWrite(user, mask, values) => {
+                b.put_u8(if matches!(self, Self::PrivacyWrite(..)) {125} else {22});
                 b.put_i64(user);
                 b.put_u8(mask);
                 b.put_u8(values);
@@ -636,6 +643,11 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 126 {
+            let op = r.byte()?;
+            ensure!(op <= 2 && r.0.is_empty(), "invalid search policy");
+            return Ok((token, Self::PlatformSearch(op)));
+        }
         if matches!(kind, 76 | 77) {
             ensure!((4..=MAX_CHANGE).contains(&r.0.len()), "invalid presence size");
             return Ok((token, Self::Presence(r.0, kind == 77)));
@@ -911,14 +923,15 @@ impl<'a> Query<'a> {
             validate_heads(a, &ids)?;
             return Ok((token, Self::Heads(a, ids)));
         }
-        if kind == 22 {
+        if kind == 22 || kind == 125 {
             let mask = r.byte()?;
             let values = r.byte()?;
             ensure!(
                 a > 0 && values & !mask == 0 && r.0.is_empty(),
                 "invalid privacy plan"
             );
-            return Ok((token, Self::PrivacyPlan(a, mask, values)));
+            return Ok((token, if kind == 22 {Self::PrivacyPlan(a, mask, values)}
+                else {Self::PrivacyWrite(a, mask, values)}));
         }
         if kind == 32 {
             ensure!(a > 0 && r.0.is_empty(), "invalid recipient channel");
@@ -1296,6 +1309,32 @@ fn decode_privacy(reply: &[u8], user: i64) -> Result<u8> {
 }
 
 impl Remote<'_> {
+    pub async fn platform_search(&self, update: Option<bool>) -> Result<bool> {
+        let op = update.map_or(0, |enabled| 1 + u8::from(enabled));
+        let grant = if update.is_some() { Some(self.view.projection_grant()?) } else { None };
+        let reply = self.view.moderation_call(Query::PlatformSearch(op), self.trace).await?;
+        ensure!(reply.len() == 2 && reply[0] == op && reply[1] <= 1, "invalid platform policy reply");
+        let enabled = reply[1] == 1;
+        if let Some(grant) = grant {
+            ensure!(update == Some(enabled) && self.view.locally_ready()
+                && grant == self.view.projection_grant()?, "platform writer changed");
+        }
+        Ok(enabled)
+    }
+
+    pub async fn privacy_write(&self, user: i64, mask: u8, values: u8) -> Result<Option<u8>> {
+        let grant = self.view.projection_grant()?;
+        let reply = self.view.moderation_call(Query::PrivacyWrite(user,mask,values), self.trace).await?;
+        ensure!(self.view.locally_ready() && grant == self.view.projection_grant()?, "privacy writer changed");
+        ensure!(reply.len()==12 && reply[1..9]==user.to_be_bytes() && reply[9..11]==[mask,values],
+            "privacy write mismatch");
+        match reply[0] {
+            1 if reply[11] & mask == values => Ok(Some(reply[11])),
+            2 if reply[11] == 0 => Ok(None),
+            _ => anyhow::bail!("invalid privacy write result"),
+        }
+    }
+
     pub async fn privacy_plan(&self, user: i64, mask: u8, values: u8) -> Result<Bytes> {
         self.view
             .moderation_call(Query::PrivacyPlan(user, mask, values), self.trace)
@@ -2326,6 +2365,14 @@ fn privacy_wire_binds_the_user_and_rejects_invalid_frames() -> Result<()> {
         lease: Uuid::new_v4(),
         generation: 1,
     };
+    let write = Query::PrivacyWrite(9, 3, 2).encode(token)?;
+    assert!(matches!(Query::decode(&write)?.1,Query::PrivacyWrite(9,3,2)));
+    assert!(Query::PrivacyWrite(9,1,2).encode(token).is_err());
+    assert!(Query::PlatformSearch(3).encode(token).is_err());
+    let mut op = Query::PlatformSearch(2).encode(token)?.to_vec();
+    assert!(matches!(Query::decode(&op)?.1,Query::PlatformSearch(2)));
+    op.push(1);
+    assert!(Query::decode(&op).is_err());
     let mut plan = Query::PrivacyPlan(9, 3, 2).encode(token)?.to_vec();
     assert!(matches!(
         Query::decode(&plan)?.1,

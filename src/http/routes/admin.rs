@@ -3379,11 +3379,11 @@ async fn get_privacy_config(
 ) -> ApiResult<Value> {
     verify_service_key(&headers, &state).await?;
     Ok(ApiEnvelope::ok(json!({
-        "username_searchable": state.privacy_service.platform_username_searchable().await,
+        "username_searchable": state.privacy_service.platform_username_searchable().await?,
     })))
 }
 
-/// 更新平台级隐私配置(写 privchat_platform_settings + 刷内存)。
+/// 更新平台级隐私配置。
 async fn update_privacy_config(
     State(state): State<AdminServerState>,
     headers: HeaderMap,

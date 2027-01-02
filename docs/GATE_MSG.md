@@ -64,10 +64,26 @@ PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-releas
 GRANT SELECT(unread_count,updated_at), UPDATE(unread_count,updated_at)
     ON privchat_user_channels TO message_writer;
 GRANT UPDATE(revoked,revoked_at,revoked_by,updated_at) ON privchat_messages TO message_writer;
+GRANT SELECT(privacy_settings),UPDATE(privacy_settings) ON privchat_users TO message_writer;
+GRANT SELECT(key,value,updated_at),INSERT,UPDATE(value,updated_at) ON privchat_platform_settings TO message_writer;
 GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_message_reactions TO message_writer;
 GRANT SELECT(channel_id,user_id,last_read_pts) ON privchat_channel_read_cursor TO message_writer;
 GRANT SELECT(channel_id,user_id,joined_pts,left_pts) ON privchat_channel_membership_interval TO message_writer;
 ```
+
+### 隐私设置与用户名搜索
+
+四服务单 Msg 同时开启 `PRIVCHAT_REMOTE_CHANNELS=1` 和
+`PRIVCHAT_REMOTE_MESSAGE_COMMIT=1`。Logic 使用消息写者连接处理个人隐私和平台开关，
+账号搜索使用频道连接。两个连接指向同一个 PostgreSQL 主库。只配置远程频道而缺少
+消息写者时，隐私命令返回不可用，禁止通过 Msg 本地库绕过租约。
+平台配置缺行时默认允许用户名搜索，值必须是 JSON 布尔值。损坏的值阻止用户名命中，
+管理读取报错，修正后立即生效。
+
+单 Region 的平台开关新增 `PlatformSearch` WAL 记录。启用管理写入前统一更新所有
+Msg 投票节点、Logic 投影器和恢复工具。旧版无法解码包含此记录的日志。该记录与
+账号变更共用分区 0，投影完成后管理请求才返回，不分配频道 PTS。
+
 
 验收覆盖并发重复发送、接收者去重、写入失败回滚、撤回、独立 Logic 限权写入，
 以及区域双组切主后的未读与游标核对。独立压测须复核大群事务持锁和发送 P99。

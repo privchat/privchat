@@ -33,6 +33,8 @@ pub(super) async fn commit(
 pub(super) enum Command<'a> {
     ApprovalWrite(&'a [u8]),
     Reaction(&'a [u8]),
+    Privacy(i64, u8, u8),
+    PlatformSearch(bool),
     Revoke(&'a [u8]),
     CommitGroup(&'a [u8]),
     StandaloneMember(&'a [u8]),
@@ -154,6 +156,11 @@ pub(super) async fn commit_command(
     let mut invalid = None;
     let reply = match command {
         Command::Reaction(data) => crate::message_commit::reaction::serve(&mut tx, data, 122).await?,
+        Command::Privacy(user,mask,values) => crate::privacy::plan::commit(&mut tx,user,mask,values).await?,
+        Command::PlatformSearch(enabled) => {
+            crate::privacy::persist_search(&mut tx, enabled, chrono::Utc::now().timestamp_millis()).await?;
+            vec![1 + u8::from(enabled), u8::from(enabled)]
+        }
         Command::Revoke(data) => crate::message_commit::revoke::serve(&mut tx, data, false).await?,
         Command::CommitGroup(data) => crate::channel::GroupIntent::write_reply(&mut tx, data).await?,
         Command::StandaloneMember(data) => crate::membership::admin::serve(&mut tx, data).await?,
