@@ -61,6 +61,55 @@ pub struct Evidence {
     pub prefixes: Vec<([u8; 16], Vec<Match>)>,
 }
 
+use privchat_internal::directory_link::admissions::{
+    settlement::{Group, Prefix, Proof},
+    Inventory,
+};
+
+impl Evidence {
+    pub(crate) fn settlement(
+        self,
+        identities: impl ExactSizeIterator<Item = String>,
+        inventory: Inventory,
+    ) -> Result<Proof> {
+        ensure!(
+            identities.len() == self.boundaries.len()
+                && inventory.bound.len() == self.prefixes.len(),
+            "incomplete WAL evidence"
+        );
+        let mut groups = Vec::new();
+        for (identity, boundary) in identities.zip(self.boundaries) {
+            groups.push(Group {
+                identity,
+                term: boundary.term.try_into()?,
+                applied: boundary.applied.try_into()?,
+            });
+        }
+        let mut prefixes = Vec::new();
+        for (claim, (id, chain)) in inventory.bound.iter().zip(self.prefixes) {
+            ensure!(claim.request == id, "mismatched reconciliation order");
+            prefixes.push(match chain.first() {
+                None => Prefix::default(),
+                Some(first) => Prefix {
+                    count: chain.len().try_into()?,
+                    group: first.group.try_into()?,
+                    index: first.index.try_into()?,
+                    term: first.term.try_into()?,
+                    pts: first.pts,
+                },
+            });
+        }
+        let proof = Proof {
+            term: self.coordinator_term.try_into()?,
+            groups,
+            inventory,
+            prefixes,
+        };
+        proof.validate()?;
+        Ok(proof)
+    }
+}
+
 impl Leadership {
     /// Only available before bind consumes the elected leadership.
     pub async fn reconcile(&self, claims: Vec<Claim>) -> Result<Evidence> {
@@ -359,6 +408,33 @@ mod tests {
                     }
             );
             ensure!(result.prefixes[2].1.is_empty(), "uncommitted tail counted");
+            let bound = vec![claim(&[1]), claim(&[2, 3]), claim(&[4])];
+            let proof = scan(&configs, 3, &bound)?.settlement(
+                configs.iter().map(Config::identity),
+                Inventory {
+                    bound,
+                    ..Default::default()
+                },
+            )?;
+            ensure!(proof.prefixes.iter().map(|p| p.count).eq([1, 2, 0]));
+            let bound = vec![claim(&[3, 4])];
+            let partial = scan(&configs, 3, &bound)?.settlement(
+                configs.iter().map(Config::identity),
+                Inventory {
+                    bound,
+                    ..Default::default()
+                },
+            )?;
+            ensure!(
+                partial.prefixes
+                    == [Prefix {
+                        count: 1,
+                        group: 1,
+                        index: 3,
+                        term: 5,
+                        pts: 3
+                    }]
+            );
             ensure!(scan(&configs, 3, &[claim(&[3, 4])])?.prefixes[0].1.len() == 1);
             ensure!(
                 scan(&configs, 3, &[claim(&[1, 2])]).is_err(),

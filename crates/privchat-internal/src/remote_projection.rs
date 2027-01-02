@@ -419,6 +419,24 @@ impl Remote {
         self.startup_call(|c, token| async move { c.bootstrap(q, token, trace).await }).await
     }
 
+    pub async fn settle_admissions(
+        &self,
+        proof: &crate::directory_link::admissions::settlement::Proof,
+    ) -> Result<()> {
+        let trace = Uuid::new_v4();
+        let term = u64::try_from(proof.term)?;
+        self.startup_call(|c, token| async move {
+            c.settle(proof, token, trace).await
+        }).await?;
+        // A retry after a lost receipt can find a smaller (or empty) set.
+        // No new work may start until a separately fenced probe sees zero.
+        let remaining = self.recover_admissions(term).await?;
+        if remaining.count() != 0 {
+            return Err(FenceLost("incomplete admission release").into());
+        }
+        Ok(())
+    }
+
     pub async fn recover_admissions(&self, term: u64) -> Result<crate::directory_link::admissions::Inventory> {
         let trace = Uuid::new_v4();
         let term = i64::try_from(term)?;

@@ -1377,7 +1377,7 @@ impl SessionHandler for Handler {
         if let Some(service) = &self.projection {
             use privchat_internal::{
                 directory_link::{
-                    admissions::HEADER as ADMISSIONS,
+                    admissions::{HEADER as ADMISSIONS, settlement::HEADER as SETTLE},
                     bootstrap::HEADER as BOOTSTRAP,
                     projection::{HEADER, RECOVER},
                 },
@@ -1392,6 +1392,8 @@ impl SessionHandler for Handler {
                 (BOOTSTRAP, t)
             } else if let Ok(t) = trace_header::decode(ADMISSIONS, packet.metadata()) {
                 (ADMISSIONS, t)
+            } else if let Ok(t) = trace_header::decode(SETTLE, packet.metadata()) {
+                (SETTLE, t)
             } else {
                 return;
             };
@@ -1399,6 +1401,9 @@ impl SessionHandler for Handler {
                 return;
             };
             let call = async {
+                if selector == SETTLE {
+                    return service.settle(&self.directory, &who, packet.payload()).await;
+                }
                 if selector == ADMISSIONS {
                     return service.recover_admissions(&self.directory, &who, packet.payload()).await;
                 }

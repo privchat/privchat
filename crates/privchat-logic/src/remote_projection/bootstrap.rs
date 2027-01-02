@@ -69,6 +69,17 @@ pub(super) async fn require_settled(tx: &mut sqlx::Transaction<'_, sqlx::Postgre
 }
 
 impl Service {
+    pub(crate) async fn settle(&self, d: &Directory, who: &Principal, data: &[u8]) -> Result<Vec<u8>> {
+        use crate::proposal::admission::prepared::Owner;
+        use privchat_internal::directory_link::admissions::settlement::Proof;
+        let (token, proof) = Proof::decode(data)?;
+        d.require_projector(who, token).await?;
+        let owner = Owner::new(d.cluster(), &who.node, token.boot, proof.term)?;
+        owner.settle(self.database(), d.cluster(), &proof).await?;
+        d.require_projector(who, token).await?;
+        Ok(proof.receipt())
+    }
+
     pub(crate) async fn recover_admissions(
         &self,
         d: &Directory,

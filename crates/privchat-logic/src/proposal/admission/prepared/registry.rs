@@ -124,7 +124,7 @@ impl Owner {
         Ok((ticket, inserted))
     }
 
-    fn parse_ticket(self, db: i64, gid: &str) -> Result<Ticket> {
+    pub(super) fn parse_ticket(self, db: i64, gid: &str) -> Result<Ticket> {
         let nonce = Uuid::parse_str(
             gid.strip_prefix(&self.prefix(db))
                 .ok_or_else(|| anyhow::anyhow!("wrong admission generation"))?,
@@ -255,7 +255,7 @@ fn generation(gid: &str) -> Result<Owner> {
     Ok(Owner { marker, boot, term })
 }
 
-async fn scan(
+pub(super) async fn scan(
     conn: &mut sqlx::PgConnection,
     db: i64,
     scope: Option<Owner>,

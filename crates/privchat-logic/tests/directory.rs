@@ -2604,6 +2604,67 @@ async fn check_remote_bootstrap(
     };
     assert_eq!(snapshot().await?, vec![(1, 7, 7), (2, 7, 7)]);
     remote.mark_writer(&guard, 8).await?;
+    if admission_fixture(pool).await? {
+        use privchat_internal::directory_link::admissions::settlement::{Group, Prefix, Proof};
+        use sha2::{Digest, Sha256};
+        // The prior writer finished recovery before it accepted the batch.
+        sqlx::query("UPDATE privchat_raft_projector SET recovered_term=7 WHERE slot=1")
+            .execute(pool).await?;
+        let (cluster, node, boot) = remote.writer_identity();
+        let mut h = Sha256::new();
+        h.update(b"privchat-projection-writer-v1");
+        for field in [cluster, node] {
+            h.update((field.len() as u64).to_be_bytes());
+            h.update(field.as_bytes());
+        }
+        h.update(boot.as_bytes());
+        h.update(7i64.to_be_bytes());
+        let marker = i64::from_be_bytes(h.finalize()[..8].try_into()?);
+        let dbid: i64 = sqlx::query_scalar(
+            "SELECT oid::bigint FROM pg_database WHERE datname=current_database()",
+        ).fetch_one(pool).await?;
+        let request = Uuid::new_v4();
+        let gid = format!("pcadm1:{dbid}:{marker}:{}:7:{}", boot.simple(), request.simple());
+        sqlx::query("INSERT INTO public.privchat_raft_admission_requests
+            (request_id,gid,fingerprint,channel_id,message_ids) VALUES ($1,$2,$3,91,ARRAY[101,102])")
+            .bind(request).bind(&gid).bind(vec![2u8; 32]).execute(pool).await?;
+        sqlx::query("INSERT INTO public.privchat_raft_admission_payloads VALUES ($1,$2)")
+            .bind(request).bind(vec![8u8; 64]).execute(pool).await?;
+        sqlx::raw_sql(&format!("BEGIN; SELECT 1; PREPARE TRANSACTION '{gid}'"))
+            .execute(pool).await?;
+        let mut proof = Proof {
+            term: 8,
+            groups: vec![
+                Group { identity: "a".into(), term: 8, applied: 4 },
+                Group { identity: "b".into(), term: 9, applied: 6 },
+            ],
+            inventory: remote.recover_admissions(8).await?,
+            prefixes: vec![Prefix { count: 1, group: 1, index: 4, term: 6, pts: 12 }],
+        };
+        proof.groups[1].identity = "foreign".into();
+        assert!(remote.settle_admissions(&proof).await.is_err());
+        proof.groups[1].identity = "b".into();
+        proof.inventory.bound[0].messages[1].1[0] ^= 1;
+        assert!(remote.settle_admissions(&proof).await.is_err());
+        proof.inventory.bound[0].messages[1].1[0] ^= 1;
+        assert_eq!(remote.recover_admissions(8).await?.count(), 1);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM public.privchat_raft_admission_settlements WHERE request_id=$1",
+        ).bind(request).fetch_one(pool).await?;
+        assert_eq!(count, 0);
+        remote.settle_admissions(&proof).await?;
+        // Simulate replay after losing the reply to successful settlement.
+        remote.settle_admissions(&proof).await?;
+        assert_eq!(remote.recover_admissions(8).await?.count(), 0);
+        proof.prefixes[0].count = 2;
+        assert!(remote.settle_admissions(&proof).await.is_err());
+        let actual: (i64,i16,i16,i64,i64,i64) = sqlx::query_as(
+            "SELECT recovery_term,applied_count,group_id,first_index,log_term,first_pts
+             FROM public.privchat_raft_admission_settlements WHERE request_id=$1",
+        ).bind(request).fetch_one(pool).await?;
+        assert_eq!(actual, (8,1,1,4,6,12));
+        eprintln!("verified bound settlement, partial apply, foreign group, wrong digest and lost receipt");
+    }
     let next = (remote.clone(), 8);
     let new = || async {
         let s = Startup::open(&next, 2, async {

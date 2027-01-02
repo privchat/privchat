@@ -34,17 +34,11 @@ impl Coordinator<'_> {
         bootstrap::validate_serving(&projects, term, self.reads.persisted)?;
         remote.mark_writer(writer, term).await?;
         let inventory = remote.recover_admissions(term).await?;
-        let count = inventory.count();
-        if count != 0 {
-            let mut matched = 0;
-            if !inventory.bound.is_empty() {
-                let evidence = crate::reconciliation::reconcile(&projects, term, inventory.bound).await?;
-                matched = evidence.prefixes.iter().map(|(_, entries)| entries.len()).sum::<usize>();
-            }
-            // Read-only evidence cannot release locks or authorize serving.
-            let error = privchat_internal::ports::FenceLost("unresolved regional admissions");
-            return Err(anyhow::Error::new(error)
-                .context(format!("{count} unresolved batches, {matched} applied messages")));
+        if inventory.count() != 0 {
+            let evidence =
+                crate::reconciliation::reconcile(&projects, term, inventory.bound.clone()).await?;
+            let proof = evidence.settlement(projects.iter().map(|p| p.0.identity()), inventory)?;
+            remote.settle_admissions(&proof).await?;
         }
         eprintln!("coordinator startup writer_marked");
         let (_, workers) = bootstrap::start::<RemoteStartup, J, _>(

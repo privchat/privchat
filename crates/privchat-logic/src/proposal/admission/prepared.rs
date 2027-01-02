@@ -2,6 +2,7 @@
 //! coordinator can reconcile unsettled tickets against every Raft group.
 mod payload;
 mod registry;
+mod settlement;
 use super::{check_in, Decision, Send};
 use crate::remote_projection::bootstrap::{check_writer, marker};
 use crate::single_instance_guard::WRITER_DRAIN;

@@ -132,3 +132,4 @@ fn inventory_requires_complete_older_generation() -> Result<()> {
     assert!(q.encode(7).is_err());
     Ok(())
 }
+pub mod settlement;
