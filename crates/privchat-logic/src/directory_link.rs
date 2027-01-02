@@ -74,10 +74,8 @@ impl PublicationService {
             Command::Exists(hash) => {
                 i64::from(crate::file_upload::object_exists(pool, hash).await?)
             }
-            Command::Allocate => {
-                sqlx::query_scalar("SELECT nextval('public.privchat_file_uploads_id_seq')")
-                    .fetch_one(pool)
-                    .await?
+            Command::Reserve { digest, force } => {
+                crate::file_upload::reserve_upload(pool, digest, force).await?
             }
             Command::Callback { user, file, digest } => {
                 i64::from(crate::file_upload::matches_callback(pool, user, file, &digest).await?)

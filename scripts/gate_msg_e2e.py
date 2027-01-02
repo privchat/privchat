@@ -2885,7 +2885,7 @@ with ExitStack() as stack:
         print("PASS standalone Logic call effect poll with dedicated role", flush=True)
         verify_call_sweep(pg_log)
         print("PASS standalone Logic call sweep with dedicated role", flush=True)
-        print("PASS Logic executed four SDK existence checks", flush=True)
+        print("PASS Logic executed four SDK upload decisions without separate ID allocation", flush=True)
         if logic.poll() is not None or not registered():
             raise RuntimeError("standalone split lost service registration")
         from gate_msg_acceptance import verify_admin_join, verify_message_stats

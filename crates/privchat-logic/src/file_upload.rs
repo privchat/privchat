@@ -34,6 +34,18 @@ pub async fn object_exists(pool: &PgPool, digest: [u8; 32]) -> sqlx::Result<bool
     .await
 }
 
+/// A hit never advances the sequence. This is a snapshot decision, not an
+/// ownership grant. Publication still resolves competing uploads by digest.
+pub(crate) async fn reserve_upload(pool: &PgPool, digest: [u8; 32], force: bool) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT CASE WHEN NOT $2 AND EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1) THEN 0::bigint ELSE nextval('public.privchat_file_uploads_id_seq') END",
+    )
+    .bind(hex::encode(digest))
+    .bind(force)
+    .fetch_one(pool)
+    .await
+}
+
 /// Completed private uploads bind their original bearer digest to the uploader.
 /// Missing proofs cannot establish possession. Claims always use the claim path.
 pub async fn matches_callback(

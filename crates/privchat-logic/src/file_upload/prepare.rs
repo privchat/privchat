@@ -54,31 +54,48 @@ pub async fn prepare(
     let whole = matches!(request.mode, UploadMode::Whole);
     let force = matches!(request.mode, UploadMode::Chunked { force_upload: true });
     let digest = request.plaintext_sha256.as_deref();
-    let already_exists = match digest {
+    enum Decision {
+        Claim,
+        WholeUpload,
+        Reserve(u64),
+    }
+    let decision = match digest {
         Some(raw) => {
             let mut bytes = [0; 32];
             hex::decode_to_slice(raw, &mut bytes).map_err(|_| Error::Invalid("无效的明文摘要"))?;
-            !force && authority.exists(bytes).await?
+            if whole && !private {
+                if authority.exists(bytes).await? {
+                    Decision::Claim
+                } else {
+                    Decision::WholeUpload
+                }
+            } else {
+                match authority.reserve(bytes, force).await? {
+                    Some(file) => Decision::Reserve(file),
+                    None => Decision::Claim,
+                }
+            }
         }
-        None if whole && !private => false,
+        None if whole && !private => Decision::WholeUpload,
         None => return Err(Error::Invalid("缺少明文摘要")),
     };
-    let reserve = !already_exists && (private || !whole);
+    let already_exists = matches!(decision, Decision::Claim);
     // Independent File supplies the endpoint on a miss. Chunked hits need only a claim.
-    let upload_url = if (whole && !reserve) || (!whole && !already_exists && !private) {
-        let base = base
-            .map(str::trim)
-            .map(|s| s.trim_end_matches('/'))
-            .filter(|s| !s.is_empty())
-            .ok_or(Error::MissingEndpoint)?;
-        Some(format!(
-            "{base}/{}",
-            if whole { "files/upload" } else { "files" }
-        ))
-    } else {
-        None
-    };
-    if reserve {
+    let upload_url =
+        if (whole && (already_exists || !private)) || (!whole && !already_exists && !private) {
+            let base = base
+                .map(str::trim)
+                .map(|s| s.trim_end_matches('/'))
+                .filter(|s| !s.is_empty())
+                .ok_or(Error::MissingEndpoint)?;
+            Some(format!(
+                "{base}/{}",
+                if whole { "files/upload" } else { "files" }
+            ))
+        } else {
+            None
+        };
+    if let Decision::Reserve(file) = decision {
         let sha256 = request
             .plaintext_sha256
             .ok_or(Error::Invalid("缺少明文摘要"))?;
@@ -87,7 +104,7 @@ pub async fn prepare(
             upload_url,
             reservation: UploadReservation {
                 user,
-                file: authority.allocate().await?,
+                file,
                 sha256,
                 kind: request.kind,
                 filename: request.filename,

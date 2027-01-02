@@ -17,21 +17,22 @@ fn unavailable() -> PlacementError {
 }
 
 impl Authority<'_> {
-    pub async fn allocate(&self) -> Result<u64> {
-        let id = match self {
-            Self::Embedded(repo) => repo.next_file_id().await?,
-            Self::Linked(owner, trace) => {
-                let value = owner
-                    .issue_file(Request::Allocate, *trace)
-                    .await
-                    .map_err(|_| unavailable())?;
-                u64::try_from(value).map_err(|_| unavailable())?
-            }
+    /// None is a confirmed digest hit. A failed lookup must never trigger a local allocation.
+    pub(super) async fn reserve(&self, digest: [u8; 32], force: bool) -> Result<Option<u64>> {
+        let value = match self {
+            Self::Embedded(repo) => super::reserve_upload(&repo.pool, digest, force)
+                .await
+                .map_err(|e| PlacementError::Database(e.to_string()))?,
+            Self::Linked(owner, trace) => owner
+                .issue_file(Request::Reserve { digest, force }, *trace)
+                .await
+                .map_err(|_| unavailable())?,
         };
-        if !(1..=i64::MAX as u64).contains(&id) {
-            return Err(unavailable());
+        match value {
+            0 if !force => Ok(None),
+            id if id > 0 => Ok(Some(id as u64)),
+            _ => Err(unavailable()),
         }
-        Ok(id)
     }
 
     pub async fn exists(&self, digest: [u8; 32]) -> Result<bool> {

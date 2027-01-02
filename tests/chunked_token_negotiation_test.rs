@@ -331,6 +331,7 @@ async fn ordering_case_core(rig: &Rig) {
         assert!(matches!(token.purpose, UploadTokenPurpose::ClaimExisting));
         assert_eq!(token.user_id, UPLOADER);
     }
+    check_reservation_sequence(rig, &sha).await;
     let mut forced = req(&sha, None);
     forced.force_upload = true;
     let upload = issue_chunked_upload_token(&services(rig), UPLOADER, forced).await.unwrap();
@@ -412,4 +413,34 @@ fn preflight_requires_server_key_and_respects_the_storage_mode() {
         assert_eq!(admission.chunk_plain_size, whole.frozen.chunk_plain_size);
         assert_eq!(admission.format_version, whole.frozen.format_version);
     }
+}
+
+/// currval is session-local, so unrelated uploads cannot affect this check.
+async fn check_reservation_sequence(rig: &Rig, digest: &str) {
+    use privchat_file::{chunked_upload::S3DirectGate, preflight::Policy};
+    use privchat_logic::file_upload::{authority::Authority, prepare::{prepare, Prepared}, FileUploadRepository};
+    let db = PgPoolOptions::new().max_connections(1)
+        .connect_with((*rig.pool.connect_options()).clone()).await.unwrap();
+    let repo = FileUploadRepository::new(Arc::new(db.clone()));
+    let authority = Authority::Embedded(&repo);
+    let policy = Policy { s3: S3DirectGate { open: false }, key_id: Some(1) };
+    let before = repo.next_file_id().await.unwrap();
+    for force in [false, true] {
+        let mut request = req(digest, None);
+        request.force_upload = force;
+        let admission = policy.chunked(request).unwrap().admission;
+        let decision = prepare(&authority, &rig.upload_token_service, true, None, UPLOADER, admission)
+            .await.unwrap();
+        let current: i64 = sqlx::query_scalar("SELECT currval('public.privchat_file_uploads_id_seq')")
+            .fetch_one(&db).await.unwrap();
+        match (force, decision) {
+            (false, Prepared::Credential { already_exists: true, .. }) => assert_eq!(current as u64, before),
+            (true, Prepared::Reservation { reservation, .. }) => {
+                assert!(reservation.file > before);
+                assert_eq!(reservation.file, current as u64);
+            }
+            _ => panic!("unexpected upload decision"),
+        }
+    }
+    db.close().await;
 }

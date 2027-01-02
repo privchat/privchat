@@ -47,10 +47,19 @@ def issuer_failure(path):
 def verify_issuer_queries(lines):
     # Two APIs, each probed before and after publication. Only count completed
     # SDK windows on the independent Logic writer, never the local Msg pool.
-    query = "SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)"
-    count = sum(line.startswith("logic-publication ") and query in line for line in lines)
+    query = ("SELECT CASE WHEN NOT $2 AND EXISTS(SELECT 1 FROM public.privchat_attachment_objects "
+             "WHERE plaintext_sha256=$1) THEN 0::bigint ELSE nextval('public.privchat_file_uploads_id_seq') END")
+    count = 0
+    for line in lines:
+        if ("SELECT EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)" in line
+                or "SELECT nextval('public.privchat_file_uploads_id_seq')" in line):
+            raise RuntimeError("unexpected standalone lookup or allocation during SDK preflight")
+        if query in line:
+            if not line.startswith("logic-publication "):
+                raise RuntimeError("upload reservation executed outside Logic")
+            count += 1
     if count != 4:
-        raise RuntimeError(f"expected four Logic attachment lookups, observed {count}")
+        raise RuntimeError(f"expected four Logic upload decisions, observed {count}")
 
 
 def sdk_upload(tmp, binary, env, file_ports, sql, attempt_offset=0):

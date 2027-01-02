@@ -6,7 +6,7 @@ pub const ISSUER: i64 = 8;
 #[derive(Clone, Copy)]
 pub enum Request<'a> {
     Exists([u8; 32]),
-    Allocate,
+    Reserve { digest: [u8; 32], force: bool },
     Callback {
         user: i64,
         file: i64,
@@ -22,7 +22,7 @@ pub enum Request<'a> {
 }
 pub enum Command<'a> {
     Exists([u8; 32]),
-    Allocate,
+    Reserve { digest: [u8; 32], force: bool },
     Callback {
         user: i64,
         file: i64,
@@ -45,7 +45,11 @@ impl Request<'_> {
                 b.put_u8(1);
                 b.put_slice(&hash);
             }
-            Self::Allocate => b.put_u8(2),
+            Self::Reserve { digest, force } => {
+                b.put_u8(6);
+                b.put_u8(u8::from(force));
+                b.put_slice(&digest);
+            }
             Self::Callback { user, file, digest } => {
                 ensure!(user > 0 && file > 0, "invalid callback identity");
                 b.put_u8(5);
@@ -83,7 +87,11 @@ pub fn decode(data: &[u8]) -> Result<(Token, Command<'_>)> {
     let token = r.token()?;
     let cmd = match r.byte()? {
         1 => Command::Exists(r.take(32)?.try_into()?),
-        2 => Command::Allocate,
+        6 => {
+            let force = r.byte()?;
+            ensure!(force <= 1, "invalid upload force flag");
+            Command::Reserve { digest: r.take(32)?.try_into()?, force: force == 1 }
+        }
         5 => {
             let user = r.number()?;
             let file = r.number()?;
@@ -133,7 +141,7 @@ impl Client {
         ensure!(
             match q {
                 Request::Exists(_) | Request::Callback { .. } => matches!(value, 0 | 1),
-                Request::Allocate => value > 0,
+                Request::Reserve { force, .. } => value > 0 || (!force && value == 0),
                 Request::Grant { reservation, .. } =>
                     value > 0 && value as u64 == reservation.input.reserved_file_id,
             },
@@ -180,7 +188,8 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
         reservation: &reservation,
     };
     for q in [
-        Request::Allocate,
+        Request::Reserve { digest: [2; 32], force: false },
+        Request::Reserve { digest: [3; 32], force: true },
         Request::Exists([7; 32]),
         grant(2),
         Request::Callback {
@@ -201,7 +210,16 @@ fn issuance_requires_exact_frames_and_live_identity_fields() -> Result<()> {
                     digest,
                 },
             ) => assert_eq!(digest, [8; 32]),
-            (Request::Allocate, Command::Allocate) => {}
+            (Request::Reserve { digest, force }, Command::Reserve { digest: actual, force: flag }) => {
+                assert_eq!((digest, force), (actual, flag));
+                let mut bad = frame.to_vec();
+                let flag_offset = bad.len() - 33;
+                bad[flag_offset] = 2;
+                assert!(decode(&bad).is_err());
+                bad.truncate(flag_offset);
+                *bad.last_mut().unwrap() = 2;
+                assert!(decode(&bad).is_err());
+            }
             (Request::Exists(a), Command::Exists(b)) => assert_eq!(a, b),
             (
                 Request::Grant { .. },

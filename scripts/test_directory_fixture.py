@@ -92,10 +92,14 @@ class LoginEvidence(unittest.TestCase):
 class SDKUploadEvidence(unittest.TestCase):
     def test_requires_four_independent_logic_queries(self):
         from phase3_upload import verify_issuer_queries
-        line = ("logic-publication LOG: execute sqlx_s_2: SELECT EXISTS(SELECT 1 FROM "
-                "public.privchat_attachment_objects WHERE plaintext_sha256=$1)")
+        prefix = "logic-publication LOG: execute sqlx_s_2: "
+        lookup = "EXISTS(SELECT 1 FROM public.privchat_attachment_objects WHERE plaintext_sha256=$1)"
+        allocate = "nextval('public.privchat_file_uploads_id_seq')"
+        line = prefix + f"SELECT CASE WHEN NOT $2 AND {lookup} THEN 0::bigint ELSE {allocate} END"
         verify_issuer_queries([line] * 4)
-        for lines in ([line] * 2, [line] * 5, [line] * 3 + [line.replace("logic-publication", "msg")]):
+        for lines in ([line] * 2, [line] * 5, [line] * 3 + [line.replace("logic-publication", "msg")],
+                      [line] * 4 + [prefix + "SELECT " + lookup],
+                      [line] * 4 + [prefix + "SELECT " + allocate]):
             with self.assertRaises(RuntimeError):
                 verify_issuer_queries(lines)
 
