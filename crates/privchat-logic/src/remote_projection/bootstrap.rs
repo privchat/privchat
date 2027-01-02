@@ -26,6 +26,11 @@ pub(crate) fn audit_marker(cluster: &str, node: &str, boot: Uuid) -> i64 {
     marker(cluster, node, boot, -1)
 }
 
+/// Standalone permission marker. Never issued by a frozen Msg or a regional coordinator.
+pub(crate) fn privacy_marker(cluster: &str, node: &str, boot: Uuid) -> i64 {
+    marker(cluster, node, boot, -2)
+}
+
 pub(crate) async fn check_writer(conn: &mut sqlx::PgConnection, key: i64) -> Result<()> {
     let primary = SINGLE_INSTANCE_ADVISORY_LOCK_KEY;
     let held: bool = sqlx::query_scalar(

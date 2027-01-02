@@ -889,6 +889,7 @@ with ExitStack() as stack:
                         raise AssertionError("Logic did not reject direct push reads with a planner")
                     print("PASS Logic refuses direct push reads with a regional planner", flush=True)
                     logic_env["PRIVCHAT_LOGIC_CATALOG_PRIVACY"] = "1"
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE"] = "1"
             logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection or single_directory else "--directory-only",
                                          "--config-file", "logic.json"], logic_env)
             if args.remote_projection:
@@ -1027,15 +1028,15 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (6 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (7 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=6" in (tmp/(node+".log")).read_text())
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=7" in (tmp/(node+".log")).read_text())
                     probe = binary/"examples/raft_native_probe"
                     run(probe,str(t),pin,"--catalog-push")
                     print("PASS Gate direct preference reads, patch merge and mismatched update denial",node,flush=True)
                     run(probe,str(t),pin,"--catalog-privacy")
-                    print("PASS Gate direct privacy viewer and update denial",node,flush=True)
+                    print("PASS Gate direct privacy read, concurrent update and wrong route denial",node,flush=True)
                     run(probe,str(t),pin,"--catalog-rtc")
                     assert not sql("SELECT revision FROM privchat_component_config WHERE component='rtc'")
                     try:
@@ -2653,13 +2654,17 @@ with ExitStack() as stack:
         assert server.poll() is None and server is children[0]
         server.kill()
         assert server.wait(timeout=10) == -signal.SIGKILL
+        # The old writer may already have retried during setup. Capture the
+        # sequence after it stops and prove the replacement makes progress.
+        attempts_before_restart = int(sql("SELECT last_value FROM notice_attempt"))
+        assert attempts_before_restart in (1, 2), attempts_before_restart
         server = children[0] = start_msg()
         until(lambda: registered() and writer_generation() > previous and up(msg), 65)
         replacement_session = verify_msg_writer_session(sql)
         if replacement_session == writer_session:
             raise RuntimeError("replacement Msg reused the previous writer session")
         writer_session = replacement_session
-        until(lambda: sql("SELECT last_value FROM notice_attempt") == "2", 45)
+        until(lambda: int(sql("SELECT last_value FROM notice_attempt")) > attempts_before_restart, 45)
         assert server.poll() is None
         print("PASS replacement Msg retried outstanding login notice", flush=True)
         try:

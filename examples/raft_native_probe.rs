@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
             } else if push {
                 &[75, 76, 94, 95]
             } else if privacy {
-                &[83, 94, 95]
+                &[83, 84, 94, 95]
             } else if rtc {
                 &[1, 94, 95]
             } else {
@@ -195,6 +195,30 @@ async fn main() -> Result<()> {
             let refused: RpcResponse = decode_message(wrong.payload())?;
             ensure!(refused.code == ErrorCode::ResourceNotFound.code() as i32 && refused.data.is_none(),
                 "privacy update dispatched via read route");
+            let update = "account/privacy/update";
+            let write = session.request_metadata(1, update)
+                .map_err(|_| anyhow::anyhow!("missing privacy update route"))?;
+            let patch = |body: &[u8]| encode_message(&RpcRequest {
+                route: update.into(), body: body.to_vec(),
+            });
+            let invalid = send(MessageType::RpcRequest, write.to_vec(), patch(br#"{"allow_add_by_card":1}"#)?).await?;
+            let error: RpcResponse = decode_message(invalid.payload())?;
+            ensure!(error.code == ErrorCode::InvalidParams.code() as i32, "invalid privacy patch accepted");
+            let (first,second)=tokio::try_join!(
+                send(MessageType::RpcRequest, write.to_vec(), patch(br#"{"user_id":1,"allow_add_by_card":false}"#)?),
+                send(MessageType::RpcRequest, write.to_vec(), patch(br#"{"allow_add_by_group":false}"#)?)
+            )?;
+            for reply in [first,second] {
+                let result: RpcResponse = decode_message(reply.payload())?;
+                let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
+                ensure!(result.code==0 && data["success"]==true && data["user_id"]==account.user_id,
+                    "privacy update not bound to caller");
+            }
+            let reply=send(MessageType::RpcRequest,metadata.to_vec(),payload(route)?).await?;
+            let result: RpcResponse = decode_message(reply.payload())?;
+            let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
+            ensure!(result.code==0 && data["allow_add_by_card"]==false && data["allow_add_by_group"]==false,
+                "privacy patch lost concurrent fields");
         }
         if rtc {
             let route = "call/capabilities";

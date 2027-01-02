@@ -201,16 +201,6 @@ pub(crate) async fn merge_bound(
     patch: privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest,
 ) -> Result<Value> {
     let q = request(binding.user, patch.show_preview, patch.global_mute)?;
-    // Hold the exact device through commit so a revoke cannot race authorization.
-    sqlx::query(
-        "SELECT user_id FROM public.privchat_devices
-        WHERE user_id=$1 AND device_id=$2 AND session_version=$3 AND session_state=0 FOR SHARE",
-    )
-    .bind(i64::try_from(binding.user)?)
-    .bind(uuid::Uuid::parse_str(&binding.device)?)
-    .bind(i64::try_from(binding.epoch)?)
-    .fetch_one(&mut **tx)
-    .await?;
     let reply = apply(tx, &q, WRITE).await?;
     Ok(decode(&q, WRITE, &reply)?.0.rpc_response())
 }

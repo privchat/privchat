@@ -16,6 +16,7 @@ pub const GATE_METHODS: &[Method] = &[
     methods::DEVICE_PUSH_PREFERENCE_GET,
     methods::DEVICE_PUSH_PREFERENCE_UPDATE,
     methods::ACCOUNT_PRIVACY_GET,
+    methods::ACCOUNT_PRIVACY_UPDATE,
     STICKERS[0],
     STICKERS[1],
 ];
@@ -24,6 +25,11 @@ pub const PUBLIC_READS: &[Method] = &[methods::CALL_CAPABILITIES, STICKERS[0], S
 pub const HEADER: &[u8] = b"PC/gate/catalog/1";
 pub const LIMIT: usize = 4096;
 pub const BIZ: u8 = 17;
+
+pub fn requires_writer(method: u16) -> bool {
+    method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()
+        || method == methods::ACCOUNT_PRIVACY_UPDATE.id()
+}
 
 pub struct Writer {
     pub node: String,
@@ -48,7 +54,7 @@ impl Request {
         out.put_u16(self.method);
         put_token(&mut out, self.token);
         ensure!(
-            self.writer.is_some() == (self.method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()),
+            self.writer.is_some() == requires_writer(self.method),
             "wrong writer scope"
         );
         if let Some(writer) = &self.writer {
@@ -77,7 +83,7 @@ impl Request {
         );
         let method = u16::from_be_bytes(r.take(2)?.try_into()?);
         let token = r.token()?;
-        let writer = if method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id() {
+        let writer = if requires_writer(method) {
             let node = r.text()?.to_owned();
             let generation = i64::from_be_bytes(r.take(8)?.try_into()?);
             ensure!(generation > 0, "invalid writer generation");

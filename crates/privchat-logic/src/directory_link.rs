@@ -145,7 +145,7 @@ impl Directory {
 }
 
 mod login_writer;
-pub use login_writer::mark_login_writer;
+pub use login_writer::{mark_login_writer,mark_standalone_writer};
 
 /// Called before either Logic listener accepts requests. A separate directory
 /// database is supported unless login writes need its lease in the same transaction.

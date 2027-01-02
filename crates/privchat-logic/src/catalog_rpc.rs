@@ -62,6 +62,7 @@ fn unavailable_method() -> (ErrorCode, String) {
 pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
+    privacy_write: bool,
     push_write: bool,
     push: Option<sqlx::PgPool>,
     privacy: Option<sqlx::PgPool>,
@@ -72,6 +73,7 @@ impl CatalogEndpoint {
         Self {
             catalog: StickerService::new(),
             published: Publication::local(Service::Logic, STICKERS, allow),
+            privacy_write: false,
             push_write: false,
             push: None,
             privacy: None,
@@ -101,6 +103,13 @@ impl CatalogEndpoint {
         self.publish();
     }
 
+    pub(crate) fn enable_privacy_write(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.privacy.is_some(), "direct privacy reads required");
+        self.privacy_write = true;
+        self.publish();
+        Ok(())
+    }
+
     pub(crate) fn enable_push_write(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.push.is_some(), "direct push reads required");
         self.push_write = true;
@@ -123,6 +132,9 @@ impl CatalogEndpoint {
         }
         if self.privacy.is_some() {
             bound.push(ACCOUNT_PRIVACY_GET);
+        }
+        if self.privacy_write {
+            bound.push(privchat_internal::gate_routes::methods::ACCOUNT_PRIVACY_UPDATE);
         }
         self.published = Publication::local(Service::Logic, &bound, &bound);
     }

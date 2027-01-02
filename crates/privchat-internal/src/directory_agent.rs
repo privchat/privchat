@@ -1744,7 +1744,7 @@ impl CatalogLink {
         ensure!(origin.gate == self.node && origin.binding.is_some()
             && self.routes.contains(method)
             && self.live() && current(), "inactive Gate RPC binding");
-        let writer = if method == crate::gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE.id() {
+        let writer = if crate::directory_link::catalog::requires_writer(method) {
             let target=target.ok_or_else(||anyhow::anyhow!("missing bound Msg target"))?;
             ensure!(target.epoch==self.token.epoch,"different directory epoch");
             Some(crate::directory_link::catalog::Writer {node:target.node.clone(), generation:target.generation})

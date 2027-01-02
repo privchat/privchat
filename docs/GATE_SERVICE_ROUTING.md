@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/6527a92c04dd4c0e460a54093f3d0f5da85dc971/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/f7b58ddb1a05bb3c45711ea760290b506a2ad63f/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
 
 ### Selective SDK routing
 
@@ -63,11 +63,31 @@ Logic publishes `account/privacy/get` (83) and rejects startup with this switch
 if a regional planner is configured. The primary must permit reading device
 identity, session state and version, and the user's privacy settings.
 One SQL statement checks the authenticated device and reads its owner's settings.
-The request body cannot select another account. Method 84 stays on the Msg path.
+The request body cannot select another account. By default method 84 stays on the Msg path.
 
 A client can offer 83 alone or with other published methods. The server never
-retries a confirmed read via Msg. To withdraw the method, unset the switch,
+retries a confirmed read via Msg. To withdraw the method, disable privacy writes and reads,
 restart Logic and reconnect the client to negotiate again.
+
+### Optional standalone privacy update
+
+Upgrade Gate, Msg and Logic together. With method 83 enabled, set
+`PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE=1` on Logic to publish
+`account/privacy/update` (84). Use directory discovery and the same
+`PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL` writer grants as method 76.
+Push routing can remain disabled. Keep direct privacy routing off for Raft.
+
+Logic applies the patch to the authenticated account under the same session
+and writer checks as method 76. It also checks the active Msg writer's
+privacy permission (marker -2) before applying the patch and again before
+commit. Older writers lack this permission. Missing permission or a local
+freeze returns a retryable error without committing the update.
+
+For maintenance, drain writes, set `PRIVCHAT_PRIVACY_WRITES_FROZEN=1`
+on Msg and Logic and restart both. The switch is cached per process.
+Unset it and restart both to resume. If a reply is lost, read method 83
+before deciding whether to submit a new patch. To withdraw only method 84,
+unset the write switch, restart Logic and reconnect clients.
 
 ## Registry generation
 
@@ -79,7 +99,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/6527a92c04dd4c0e460a54093f3d0f5da85dc971/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/f7b58ddb1a05bb3c45711ea760290b506a2ad63f/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|

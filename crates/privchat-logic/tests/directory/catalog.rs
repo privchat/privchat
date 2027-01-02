@@ -132,9 +132,10 @@ pub async fn preferences(
     cfg: Settings,
     view: &View,
     writer: &View,
+    guard: &privchat_logic::single_instance_guard::SingleInstanceGuard,
 ) -> Result<()> {
     let link = view.connect_catalog(&cfg).await?;
-    assert_eq!(link.publication().ids(), &[75, 76, 83, 94, 95]);
+    assert_eq!(link.publication().ids(), &[75, 76, 83, 84, 94, 95]);
     let user = 77835621i64;
     let device = Uuid::new_v4();
     sqlx::query(
@@ -142,7 +143,7 @@ pub async fn preferences(
         VALUES ($1,'private_probe','private_probe',$2)",
     )
     .bind(user)
-    .bind(serde_json::json!({"allow_add_by_card":false}))
+    .bind(serde_json::json!({"allow_add_by_card":false,"future":42}))
     .execute(pool)
     .await?;
     sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type,session_version) VALUES($1,$2,'test',3)")
@@ -220,6 +221,66 @@ pub async fn preferences(
         .await
         .is_err());
     let mut target = view.targets().into_iter().next().unwrap();
+    let privacy_patch = |flag: bool| {
+        encode_message(&RpcRequest {
+            route: "account/privacy/update".into(),
+            body: serde_json::to_vec(&serde_json::json!({"user_id":1,"allow_add_by_card":flag}))
+                .unwrap(),
+        })
+        .unwrap()
+        .into()
+    };
+    let stored = || {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT privacy_settings FROM privchat_users WHERE user_id=$1",
+        )
+        .bind(user)
+        .fetch_one(pool)
+    };
+    let reply = link
+        .forward_on(
+            Some(&target),
+            84,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            privacy_patch(true),
+            || true,
+        )
+        .await?;
+    let frozen: RpcResponse = decode_message(&reply)?;
+    assert_eq!(
+        frozen.code,
+        privchat_protocol::ErrorCode::ServiceUnavailable.code() as i32
+    );
+    assert_eq!(stored().await?["allow_add_by_card"], false);
+    privchat_logic::directory_link::mark_standalone_writer(
+        guard,
+        &cfg.cluster,
+        &target.node,
+        writer.boot_id(),
+    )
+    .await?;
+    let reply = link
+        .forward_on(
+            Some(&target),
+            84,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            privacy_patch(true),
+            || true,
+        )
+        .await?;
+    let changed: RpcResponse = decode_message(&reply)?;
+    assert_eq!(changed.code, 0);
+    let data: serde_json::Value = serde_json::from_slice(&changed.data.unwrap())?;
+    assert_eq!(data["user_id"], user);
+    assert_eq!(data["success"], true);
+    assert_eq!(
+        stored().await?,
+        serde_json::json!({"allow_add_by_card":true,"future":42})
+    );
     let update = || {
         encode_message(&RpcRequest {
             route: "device/push/preference/update".into(),
@@ -282,6 +343,19 @@ pub async fn preferences(
         .await
         .is_err());
     assert_eq!(version().await?, 2);
+    assert!(link
+        .forward_on(
+            Some(&target),
+            84,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            privacy_patch(false),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(stored().await?["allow_add_by_card"], true);
     writer.set_ready(true);
     tokio::time::timeout(Duration::from_secs(15), async {
         while view.targets().is_empty() || !writer.locally_ready() {

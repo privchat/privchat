@@ -174,6 +174,9 @@ independently with `PRIVCHAT_LOGIC_CATALOG_PUSH=1`. With RTC, privacy and push
 enabled the probe reports five methods. After upgrading Gate and Logic,
 `PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE=1` adds a sixth method for
 [standalone preference updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-preference-update).
+With privacy reads enabled, upgrade Gate, Msg and Logic and set
+`PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE=1` to add a seventh method for
+[privacy updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-privacy-update).
 Leave privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.
 

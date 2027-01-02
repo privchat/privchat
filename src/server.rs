@@ -378,7 +378,7 @@ impl ChatServer {
             let guard = self._single_instance_guard.as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             // Shared by all standalone operations for this Msg boot.
-            privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
+            privchat_logic::directory_link::mark_standalone_writer(guard, &cluster, &node, view.boot_id()).await?;
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -397,7 +397,7 @@ impl ChatServer {
             let guard = self._single_instance_guard.as_deref()
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             let view = directory.as_ref().ok_or_else(|| anyhow::anyhow!("missing login view"))?;
-            privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
+            privchat_logic::directory_link::mark_standalone_writer(guard, &cluster, &node, view.boot_id()).await?;
         }
         Ok(self)
     }

@@ -432,6 +432,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH","1")))
+                .env_remove("PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE")
+                .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PRIVACY")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PRIVACY","1")))
                 .env_remove("PRIVCHAT_CALL_EFFECT_DATABASE_URL")
@@ -528,7 +530,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(remote.privacy_write(77100555, 1, 1).await.is_err());
         let guard = privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
         privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", lease.boot_id()).await?;
-        Box::pin(catalog::preferences(&pool, settings("gate"), &view, &lease)).await?;
+        Box::pin(catalog::preferences(&pool, settings("gate"), &view, &lease, &guard)).await?;
         Box::pin(check_standalone_receipts(&pool, &remote)).await?;
         Box::pin(check_group_qr(&pool, &pool, Some(&remote))).await?;
         drop(first);

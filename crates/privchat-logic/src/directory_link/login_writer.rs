@@ -20,6 +20,23 @@ pub async fn mark_login_writer(
     guard.mark_writer(audit_marker(cluster, node, boot)).await
 }
 
+pub async fn mark_standalone_writer(
+    guard: &SingleInstanceGuard,
+    cluster: &str,
+    node: &str,
+    boot: Uuid,
+) -> Result<()> {
+    mark_login_writer(guard, cluster, node, boot).await?;
+    if !crate::privacy::rpc::privacy_writes_frozen() {
+        guard
+            .mark_writer(crate::remote_projection::bootstrap::privacy_marker(
+                cluster, node, boot,
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn commit(
     pool: &PgPool,
     d: &Directory,

@@ -50,6 +50,18 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_privacy_write(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none() && self.commits.is_some(),
+            "standalone writer required"
+        );
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_privacy_write()?;
+        Ok(self)
+    }
+
     pub fn with_catalog_push_write(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none() && self.commits.is_some(),
@@ -103,9 +115,8 @@ impl ModerationService {
             "invalid device binding"
         );
         d.require_gate(who, req.token).await?;
-        if req.method == privchat_internal::gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()
-        {
-            return push_write(
+        if privchat_internal::directory_link::catalog::requires_writer(req.method) {
+            return settings_write(
                 self.commits.as_ref().context("writer disabled")?,
                 d,
                 who,
@@ -208,8 +219,8 @@ impl Handler {
     }
 }
 
-/// One narrowly scoped Gate command. No Msg lease secret leaves the writer.
-async fn push_write(
+/// Approved settings commands share a device and writer fence. No Msg lease secret leaves the writer.
+async fn settings_write(
     pool: &sqlx::PgPool,
     d: &Directory,
     who: &Principal,
@@ -226,7 +237,7 @@ async fn push_write(
     use privchat_internal::{
         client_rpc::{RPCMessageRequest, RPCMessageResponse},
         directory::Role,
-        gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE,
+        gate_routes::methods::{ACCOUNT_PRIVACY_UPDATE, DEVICE_PUSH_PREFERENCE_UPDATE},
     };
     use privchat_protocol::ErrorCode;
     let writer = req.writer.as_ref().context("missing bound writer")?;
@@ -234,14 +245,29 @@ async fn push_write(
         Ok(input) => input,
         Err(message) => return RPCMessageResponse::error(400, message.into()).encode(),
     };
-    if input.route != DEVICE_PUSH_PREFERENCE_UPDATE.path() {
+    let privacy = req.method == ACCOUNT_PRIVACY_UPDATE.id();
+    let method = if privacy {
+        ACCOUNT_PRIVACY_UPDATE
+    } else {
+        DEVICE_PUSH_PREFERENCE_UPDATE
+    };
+    if req.method != method.id() || input.route != method.path() {
         return RPCMessageResponse::error(
             ErrorCode::ResourceNotFound.code() as i32,
             "unknown RPC method".into(),
         )
         .encode();
     }
-    let patch = match preference::parse_update(input.body) {
+    enum Change {
+        Privacy(crate::privacy::PrivacySettingsUpdate),
+        Push(privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest),
+    }
+    let parsed = if privacy {
+        crate::privacy::rpc::parse_update(input.body).map(Change::Privacy)
+    } else {
+        preference::parse_update(input.body).map(Change::Push)
+    };
+    let patch = match parsed {
         Ok(patch) => patch,
         Err(e) => {
             return RPCMessageResponse::error(ErrorCode::InvalidParams.code() as i32, e).encode()
@@ -275,7 +301,40 @@ async fn push_write(
     .await?;
     let marker = audit_marker(d.cluster(), &writer.node, boot);
     check_writer(&mut tx, marker).await?;
-    let value = preference::merge_bound(&mut tx, binding, patch).await?;
+    let permission =
+        crate::remote_projection::bootstrap::privacy_marker(d.cluster(), &writer.node, boot);
+    let unavailable = || {
+        RPCMessageResponse::error(
+            ErrorCode::ServiceUnavailable.code() as i32,
+            "隐私设置正在维护，请稍后重试".into(),
+        )
+        .encode()
+    };
+    if privacy
+        && (crate::privacy::rpc::privacy_writes_frozen()
+            || check_writer(&mut tx, permission).await.is_err())
+    {
+        tx.rollback().await?;
+        return unavailable();
+    }
+    // Hold the exact device through commit so a revoke cannot race authorization.
+    sqlx::query(
+        "SELECT user_id FROM public.privchat_devices
+        WHERE user_id=$1 AND device_id=$2 AND session_version=$3 AND session_state=0 FOR SHARE",
+    )
+    .bind(i64::try_from(binding.user)?)
+    .bind(uuid::Uuid::parse_str(&binding.device)?)
+    .bind(i64::try_from(binding.epoch)?)
+    .fetch_one(&mut *tx)
+    .await?;
+    let value = match patch {
+        Change::Push(update) => preference::merge_bound(&mut tx, binding, update).await?,
+        Change::Privacy(update) => crate::privacy::rpc::update_response(
+            crate::privacy::patch(&mut tx, binding.user, update)
+                .await?
+                .context("missing privacy owner")?,
+        ),
+    };
     // Lock both grants after the business row. Expiry is evaluated after lock waits.
     let live:bool=sqlx::query_scalar("SELECT LEAST(gate_until,msg_until)>clock_timestamp() FROM (
         SELECT g.expires_at gate_until,m.expires_at msg_until FROM public.privchat_service_directory d
@@ -294,6 +353,10 @@ async fn push_write(
         .fetch_one(&mut *tx).await?;
     ensure!(live, "expired Gate or Msg lease");
     check_writer(&mut tx, marker).await?;
+    if privacy && check_writer(&mut tx, permission).await.is_err() {
+        tx.rollback().await?;
+        return unavailable();
+    }
     let response = RPCMessageResponse::success(value).encode()?;
     tx.commit().await?;
     Ok(response)
