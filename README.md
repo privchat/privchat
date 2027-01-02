@@ -171,7 +171,10 @@ For a standalone Msg with a channel primary, set
 [authenticated privacy reads](docs/GATE_SERVICE_ROUTING.md#optional-standalone-privacy-read).
 Enable [push preference reads](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-preference-read)
 independently with `PRIVCHAT_LOGIC_CATALOG_PUSH=1`. With RTC, privacy and push
-enabled the probe reports five methods. Leave privacy and push routing
+enabled the probe reports five methods. After upgrading Gate and Logic,
+`PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE=1` adds a sixth method for
+[standalone preference updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-preference-update).
+Leave privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.
 
 The probe checks discovery only. Set `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate to

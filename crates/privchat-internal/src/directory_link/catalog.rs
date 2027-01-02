@@ -1,4 +1,4 @@
-//! Read-only RPC on a dedicated authenticated Gate connection.
+//! Negotiated RPC on a dedicated authenticated Gate connection.
 use super::{put_token, Client, Reader, Token, TABLE_SHA256};
 use crate::gate_routes::{methods, Method};
 use crate::{trace_header, Origin};
@@ -11,9 +11,10 @@ pub const STICKERS: &[Method] = &[
     methods::STICKER_PACKAGE_LIST,
     methods::STICKER_PACKAGE_DETAIL,
 ];
-pub const GATE_READS: &[Method] = &[
+pub const GATE_METHODS: &[Method] = &[
     methods::CALL_CAPABILITIES,
     methods::DEVICE_PUSH_PREFERENCE_GET,
+    methods::DEVICE_PUSH_PREFERENCE_UPDATE,
     methods::ACCOUNT_PRIVACY_GET,
     STICKERS[0],
     STICKERS[1],
@@ -24,7 +25,12 @@ pub const HEADER: &[u8] = b"PC/gate/catalog/1";
 pub const LIMIT: usize = 4096;
 pub const BIZ: u8 = 17;
 
+pub struct Writer {
+    pub node: String,
+    pub generation: i64,
+}
 pub struct Request {
+    pub writer: Option<Writer>,
     pub token: Token,
     pub method: u16,
     pub origin: Origin,
@@ -41,6 +47,19 @@ impl Request {
         out.extend_from_slice(&hex::decode(TABLE_SHA256)?);
         out.put_u16(self.method);
         put_token(&mut out, self.token);
+        ensure!(
+            self.writer.is_some() == (self.method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()),
+            "wrong writer scope"
+        );
+        if let Some(writer) = &self.writer {
+            ensure!(
+                (1..=128).contains(&writer.node.len()) && writer.generation > 0,
+                "invalid writer"
+            );
+            out.put_u8(writer.node.len() as u8);
+            out.extend_from_slice(writer.node.as_bytes());
+            out.put_i64(writer.generation);
+        }
         out.extend_from_slice(&context);
         ensure!(out.len() <= 1024, "oversized Gate metadata");
         Ok(out.freeze())
@@ -58,6 +77,14 @@ impl Request {
         );
         let method = u16::from_be_bytes(r.take(2)?.try_into()?);
         let token = r.token()?;
+        let writer = if method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id() {
+            let node = r.text()?.to_owned();
+            let generation = i64::from_be_bytes(r.take(8)?.try_into()?);
+            ensure!(generation > 0, "invalid writer generation");
+            Some(Writer { node, generation })
+        } else {
+            None
+        };
         let (origin, trace, budget) = Origin::decode_request(r.0)?;
         let trace = Uuid::from_bytes(trace.context("missing trace")?);
         let budget = budget.context("missing budget")?.remaining;
@@ -66,6 +93,7 @@ impl Request {
             "invalid Gate request"
         );
         Ok(Self {
+            writer,
             token,
             method,
             origin,
@@ -100,7 +128,8 @@ impl Client {
 
 #[test]
 fn require_exact_table_and_traced_zero_hop_context() {
-    let request = Request {
+    let mut request = Request {
+        writer: None,
         token: Token {
             epoch: Uuid::new_v4(),
             lease: Uuid::new_v4(),
@@ -133,4 +162,19 @@ fn require_exact_table_and_traced_zero_hop_context() {
         assert!(Request::decode(&bytes).is_err());
         bytes[offset] ^= 1;
     }
+
+    request.method = methods::DEVICE_PUSH_PREFERENCE_UPDATE.id();
+    assert!(request.encode().is_err());
+    request.writer = Some(Writer {
+        node: "msg".into(),
+        generation: 3,
+    });
+    let bytes = request.encode().unwrap();
+    let writer = Request::decode(&bytes).unwrap().writer.unwrap();
+    assert_eq!((writer.node.as_str(), writer.generation), ("msg", 3));
+    for n in 0..bytes.len() {
+        assert!(Request::decode(&bytes[..n]).is_err());
+    }
+    request.method = 94;
+    assert!(request.encode().is_err());
 }

@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/3d2453ba6cd5d011b0d8852f62ad74b4751a8de1/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/6527a92c04dd4c0e460a54093f3d0f5da85dc971/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
 
 ### Selective SDK routing
 
@@ -34,9 +34,26 @@ the additional permission is
 `GRANT SELECT(user_id,setting_key,value_json) ON privchat_user_settings TO channel_writer`.
 A single query checks the authenticated session and reads its owner's
 `notifications.push` row. Missing settings use product defaults. A revoked
-session or database error fails the read. The update method (76) stays on Msg.
+session or database error fails the read. By default method 76 stays on Msg.
 Logic rejects the switch with a Raft planner. This switch is independent of
 the RTC and privacy switches.
+
+### Optional standalone push preference update
+
+Upgrade all Gates and Logic instances before setting
+`PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE=1`. This requires the push read switch,
+directory-discovered Msg and the standalone `PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL`
+writer role. Use the existing message writer grants in `scripts/directory_fixture.py`.
+The channel reader needs no additional write privileges. The switch adds
+`device/push/preference/update` (76). Keep it disabled for Raft.
+
+Gate supplies the Msg node and directory generation from the bound link.
+Logic checks the active PostgreSQL writer, locks the authenticated device,
+merges only supplied fields, then checks both directory grants and writer
+ownership before committing. On a lost reply, read the current preference
+before deciding whether to submit a new change. Gate never retries a write
+on another service. To withdraw this method unset the switch, restart Logic
+and reconnect clients.
 
 ### Optional standalone privacy read
 
@@ -62,7 +79,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/3d2453ba6cd5d011b0d8852f62ad74b4751a8de1/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/6527a92c04dd4c0e460a54093f3d0f5da85dc971/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|

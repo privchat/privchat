@@ -50,6 +50,18 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_push_write(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none() && self.commits.is_some(),
+            "standalone writer required"
+        );
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_push_write()?;
+        Ok(self)
+    }
+
     pub async fn with_catalog_rtc(mut self) -> Result<Self> {
         let (pool, config) = self
             .mutations
@@ -63,7 +75,7 @@ impl ModerationService {
         Ok(self)
     }
 
-    async fn catalog_read(
+    async fn catalog_dispatch(
         &self,
         d: &Directory,
         who: &Principal,
@@ -91,6 +103,18 @@ impl ModerationService {
             "invalid device binding"
         );
         d.require_gate(who, req.token).await?;
+        if req.method == privchat_internal::gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()
+        {
+            return push_write(
+                self.commits.as_ref().context("writer disabled")?,
+                d,
+                who,
+                req,
+                binding,
+                frame,
+            )
+            .await;
+        }
         let pool = self
             .planner
             .as_ref()
@@ -166,7 +190,7 @@ impl Handler {
             let _permit = permit;
             let result = tokio::time::timeout_at(
                 deadline,
-                service.catalog_read(&directory, &who, &req, packet.payload()),
+                service.catalog_dispatch(&directory, &who, &req, packet.payload()),
             )
             .await;
             let live = links
@@ -182,4 +206,95 @@ impl Handler {
             let _ = tokio::time::timeout_at(deadline, reply.respond_with_options(body, opts)).await;
         });
     }
+}
+
+/// One narrowly scoped Gate command. No Msg lease secret leaves the writer.
+async fn push_write(
+    pool: &sqlx::PgPool,
+    d: &Directory,
+    who: &Principal,
+    req: &CatalogRequest,
+    binding: &privchat_internal::Binding,
+    frame: &[u8],
+) -> Result<Vec<u8>> {
+    use crate::{
+        identity::push::preference,
+        remote_projection::bootstrap::{audit_marker, check_writer},
+        single_instance_guard::WRITER_DRAIN,
+        startup::HAS_RAFT_METADATA,
+    };
+    use privchat_internal::{
+        client_rpc::{RPCMessageRequest, RPCMessageResponse},
+        directory::Role,
+        gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE,
+    };
+    use privchat_protocol::ErrorCode;
+    let writer = req.writer.as_ref().context("missing bound writer")?;
+    let input = match RPCMessageRequest::decode(frame) {
+        Ok(input) => input,
+        Err(message) => return RPCMessageResponse::error(400, message.into()).encode(),
+    };
+    if input.route != DEVICE_PUSH_PREFERENCE_UPDATE.path() {
+        return RPCMessageResponse::error(
+            ErrorCode::ResourceNotFound.code() as i32,
+            "unknown RPC method".into(),
+        )
+        .encode();
+    }
+    let patch = match preference::parse_update(input.body) {
+        Ok(patch) => patch,
+        Err(e) => {
+            return RPCMessageResponse::error(ErrorCode::InvalidParams.code() as i32, e).encode()
+        }
+    };
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout = '200ms'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
+        .bind(WRITER_DRAIN)
+        .execute(&mut *tx)
+        .await?;
+    ensure!(
+        !sqlx::query_scalar::<_, bool>(HAS_RAFT_METADATA)
+            .fetch_one(&mut *tx)
+            .await?,
+        "Raft database"
+    );
+    let boot: uuid::Uuid = sqlx::query_scalar(
+        "SELECT boot_id FROM public.privchat_service_registrations
+        WHERE cluster=$1 AND role=$2 AND node=$3 AND generation=$4",
+    )
+    .bind(d.cluster())
+    .bind(Role::Msg as i16)
+    .bind(&writer.node)
+    .bind(writer.generation)
+    .fetch_one(&mut *tx)
+    .await?;
+    let marker = audit_marker(d.cluster(), &writer.node, boot);
+    check_writer(&mut tx, marker).await?;
+    let value = preference::merge_bound(&mut tx, binding, patch).await?;
+    // Lock both grants after the business row. Expiry is evaluated after lock waits.
+    let live:bool=sqlx::query_scalar("SELECT LEAST(gate_until,msg_until)>clock_timestamp() FROM (
+        SELECT g.expires_at gate_until,m.expires_at msg_until FROM public.privchat_service_directory d
+        JOIN public.privchat_service_slots g ON g.cluster=d.cluster
+        JOIN public.privchat_service_slots m ON m.cluster=d.cluster
+        JOIN public.privchat_service_registrations r ON (r.cluster,r.role,r.node,r.generation)=(g.cluster,g.role,g.node,g.generation)
+        WHERE d.cluster=$1 AND d.epoch=$2
+        AND g.role=$3 AND g.node=$4 AND g.generation=$5 AND g.lease_id=$6 AND r.boot_id=$7
+        AND g.endpoint=$8 AND g.capabilities=$9 AND NOT g.draining AND NOT g.retired
+        AND m.role=$10 AND m.node=$11 AND m.generation=$12 AND (m.ready & 1)=1 AND NOT m.draining AND NOT m.retired
+        FOR SHARE OF d,g,m) AS grants")
+        .bind(d.cluster()).bind(req.token.epoch).bind(Role::Gate as i16).bind(&who.node)
+        .bind(req.token.generation).bind(req.token.lease).bind(req.token.boot)
+        .bind(who.address.to_string()).bind(who.capabilities)
+        .bind(Role::Msg as i16).bind(&writer.node).bind(writer.generation)
+        .fetch_one(&mut *tx).await?;
+    ensure!(live, "expired Gate or Msg lease");
+    check_writer(&mut tx, marker).await?;
+    let response = RPCMessageResponse::success(value).encode()?;
+    tx.commit().await?;
+    Ok(response)
 }

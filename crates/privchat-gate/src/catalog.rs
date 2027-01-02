@@ -58,7 +58,7 @@ pub(super) fn negotiate(
     let msg = Publication::local(Service::Msg, &[], &[]);
     let proposal = SessionRoutes::authorize(
         metadata,
-        directory_link::catalog::GATE_READS,
+        directory_link::catalog::GATE_METHODS,
         link.publication(),
         &msg,
     )
@@ -110,7 +110,7 @@ impl RemoteMsgBackend {
             "retired catalog sender"
         );
         let body = logic
-            .forward(method, origin, trace, remaining, p.into_payload(), current)
+            .forward_on(msg.target.as_ref().map(|(_, target)| target), method, origin, trace, remaining, p.into_payload(), current)
             .await?;
         ensure!(
             current(),

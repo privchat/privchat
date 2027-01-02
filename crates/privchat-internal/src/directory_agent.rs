@@ -1728,10 +1728,29 @@ impl CatalogLink {
         body: bytes::Bytes,
         current: impl Fn() -> bool,
     ) -> Result<bytes::Bytes> {
+        self.forward_on(None,method,origin,trace,budget,body,current).await
+    }
+
+    pub async fn forward_on(
+        &self,
+        target: Option<&Target>,
+        method: u16,
+        origin: &crate::Origin,
+        trace: Uuid,
+        budget: Duration,
+        body: bytes::Bytes,
+        current: impl Fn() -> bool,
+    ) -> Result<bytes::Bytes> {
         ensure!(origin.gate == self.node && origin.binding.is_some()
             && self.routes.contains(method)
             && self.live() && current(), "inactive Gate RPC binding");
+        let writer = if method == crate::gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE.id() {
+            let target=target.ok_or_else(||anyhow::anyhow!("missing bound Msg target"))?;
+            ensure!(target.epoch==self.token.epoch,"different directory epoch");
+            Some(crate::directory_link::catalog::Writer {node:target.node.clone(), generation:target.generation})
+        } else { None };
         let req = crate::directory_link::catalog::Request {
+            writer,
             token: self.token, method, origin: origin.clone(), trace, budget,
         };
         let result = self.client.catalog_rpc(&req, body).await?;

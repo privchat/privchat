@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
             if full {
                 REQUEST_IDS
             } else if push {
-                &[75, 94, 95]
+                &[75, 76, 94, 95]
             } else if privacy {
                 &[83, 94, 95]
             } else if rtc {
@@ -152,6 +152,28 @@ async fn main() -> Result<()> {
             let refused: RpcResponse = decode_message(wrong.payload())?;
             ensure!(refused.code == ErrorCode::ResourceNotFound.code() as i32 && refused.data.is_none(),
                 "push update dispatched via read route");
+            let update = "device/push/preference/update";
+            let write = session.request_metadata(1, update)
+                .map_err(|_| anyhow::anyhow!("missing direct preference update"))?;
+            let patch = |body: &[u8]| encode_message(&RpcRequest {
+                route: update.into(), body: body.to_vec(),
+            });
+            let invalid = send(MessageType::RpcRequest, write.to_vec(), patch(b"{}")?).await?;
+            let error: RpcResponse = decode_message(invalid.payload())?;
+            ensure!(error.code == ErrorCode::InvalidParams.code() as i32, "empty patch accepted");
+            let (first, second) = tokio::try_join!(
+                send(MessageType::RpcRequest, write.to_vec(), patch(br#"{"user_id":1,"global_mute":true}"#)?),
+                send(MessageType::RpcRequest, write.to_vec(), patch(br#"{"show_preview":false}"#)?)
+            )?;
+            for reply in [first,second] {
+                let result: RpcResponse = decode_message(reply.payload())?;
+                ensure!(result.code==0 && reply.metadata().is_empty(), "direct preference update failed");
+            }
+            let reply = send(MessageType::RpcRequest, metadata.to_vec(), payload(route)?).await?;
+            let result: RpcResponse = decode_message(reply.payload())?;
+            let merged:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
+            ensure!(result.code==0 && merged==serde_json::json!({"global_mute":true,"show_preview":false}),
+                "concurrent preference updates did not merge");
         }
         if privacy {
             let route = "account/privacy/get";

@@ -1,4 +1,4 @@
-//! Read-only RPCs served after Gate and device authentication.
+//! Negotiated RPCs served after Gate and device authentication.
 use crate::{call_store::config::CallConfig, sticker::StickerService};
 use privchat_internal::{
     client_rpc::{RPCMessageRequest, RPCMessageResponse},
@@ -62,6 +62,7 @@ fn unavailable_method() -> (ErrorCode, String) {
 pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
+    push_write: bool,
     push: Option<sqlx::PgPool>,
     privacy: Option<sqlx::PgPool>,
     rtc: Option<(sqlx::PgPool, CallConfig)>,
@@ -71,6 +72,7 @@ impl CatalogEndpoint {
         Self {
             catalog: StickerService::new(),
             published: Publication::local(Service::Logic, STICKERS, allow),
+            push_write: false,
             push: None,
             privacy: None,
             rtc: None,
@@ -99,6 +101,13 @@ impl CatalogEndpoint {
         self.publish();
     }
 
+    pub(crate) fn enable_push_write(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.push.is_some(), "direct push reads required");
+        self.push_write = true;
+        self.publish();
+        Ok(())
+    }
+
     fn publish(&mut self) {
         let mut bound = if self.rtc.is_some() {
             PUBLIC_READS
@@ -108,6 +117,9 @@ impl CatalogEndpoint {
         .to_vec();
         if self.push.is_some() {
             bound.push(DEVICE_PUSH_PREFERENCE_GET);
+        }
+        if self.push_write {
+            bound.push(privchat_internal::gate_routes::methods::DEVICE_PUSH_PREFERENCE_UPDATE);
         }
         if self.privacy.is_some() {
             bound.push(ACCOUNT_PRIVACY_GET);

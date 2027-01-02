@@ -36,6 +36,7 @@ pub async fn exercise(
         epoch: 1,
     };
     let mut req = catalog::Request {
+        writer: None,
         token,
         method: 94,
         trace: Uuid::new_v4(),
@@ -126,9 +127,14 @@ pub async fn exercise(
     Ok(())
 }
 
-pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<()> {
+pub async fn preferences(
+    pool: &sqlx::PgPool,
+    cfg: Settings,
+    view: &View,
+    writer: &View,
+) -> Result<()> {
     let link = view.connect_catalog(&cfg).await?;
-    assert_eq!(link.publication().ids(), &[75, 83, 94, 95]);
+    assert_eq!(link.publication().ids(), &[75, 76, 83, 94, 95]);
     let user = 77835621i64;
     let device = Uuid::new_v4();
     sqlx::query(
@@ -213,6 +219,76 @@ pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<
         .forward(84, &origin, Uuid::new_v4(), budget, frame(read), || true)
         .await
         .is_err());
+    let mut target = view.targets().into_iter().next().unwrap();
+    let update = || {
+        encode_message(&RpcRequest {
+            route: "device/push/preference/update".into(),
+            body: br#"{"user_id":1,"show_preview":true}"#.to_vec(),
+        })
+        .unwrap()
+        .into()
+    };
+    let version = || {
+        sqlx::query_scalar::<_,i64>("SELECT version FROM privchat_user_settings WHERE user_id=$1 AND setting_key='notifications.push'").bind(user).fetch_one(pool)
+    };
+    target.generation += 1;
+    assert!(link
+        .forward_on(
+            Some(&target),
+            76,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            update(),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(version().await?, 1);
+    target.generation -= 1;
+    let result = link
+        .forward_on(
+            Some(&target),
+            76,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            update(),
+            || true,
+        )
+        .await?;
+    let reply: RpcResponse = decode_message(&result)?;
+    assert_eq!(reply.code, 0);
+    assert_eq!(version().await?, 2);
+    // Retain both the old target and the PostgreSQL writer guard. A live
+    // advisory lock alone must not allow a write after Msg withdraws readiness.
+    writer.set_ready(false);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !view.targets().is_empty() || writer.locally_ready() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?;
+    assert!(link
+        .forward_on(
+            Some(&target),
+            76,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            update(),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(version().await?, 2);
+    writer.set_ready(true);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while view.targets().is_empty() || !writer.locally_ready() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await?;
     origin.binding.as_mut().unwrap().epoch = 2;
     assert!(link
         .forward(75, &origin, Uuid::new_v4(), budget, frame(push), || true)
@@ -235,6 +311,19 @@ pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<
         .forward(75, &origin, Uuid::new_v4(), budget, frame(push), || true)
         .await
         .is_err());
+    assert!(link
+        .forward_on(
+            Some(&target),
+            76,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            update(),
+            || true
+        )
+        .await
+        .is_err());
+    assert_eq!(version().await?, 2);
     link.shutdown().await?;
     sqlx::query("DELETE FROM privchat_user_settings WHERE user_id=$1")
         .bind(user)
