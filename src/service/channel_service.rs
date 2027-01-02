@@ -119,6 +119,7 @@ pub struct ChannelServiceStats {
 
 /// 频道服务（原会话服务）
 pub struct ChannelService {
+    access: privchat_logic::channel::access::Access,
     pub(crate) relationships: crate::regional::relationship::Writer,
     pub(crate) channel_writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
     pub(crate) admin_reads: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
@@ -183,13 +184,19 @@ impl ChannelService {
     /// 创建新的会话服务
     pub fn new(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>) -> Self {
         let writer = crate::regional::relationship::Writer::embedded(channel_repository.pool());
-        Self::with_relationships(config, channel_repository, writer)
+        let access = privchat_logic::channel::access::Access::embedded(channel_repository.pool().clone());
+        Self::with_relationships(config, channel_repository, writer, access)
+    }
+
+    fn channel_request(&self) -> anyhow::Result<privchat_logic::channel::access::Request<'_>> {
+        self.access.request(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
     }
 
     pub(crate) fn with_relationships(config: ChannelServiceConfig, channel_repository: Arc<PgChannelRepository>,
-        relationships: crate::regional::relationship::Writer) -> Self {
+        relationships: crate::regional::relationship::Writer, access: privchat_logic::channel::access::Access) -> Self {
         Self {
             config,
+            access,
             relationships,
             channel_writer: Arc::default(),
             admin_reads: Arc::default(),
@@ -438,8 +445,8 @@ impl ChannelService {
             view,
             trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
         });
-        let Some(command) = regional::membership::preflight(
-            self.moderation.get(), self.pool(), channel as i64, user as i64, change.clone(),
+        let Some(command) = self.channel_request().map_err(regional::failure)?.preflight(
+            channel as i64, user as i64, change.clone(),
         ).await.map_err(regional::failure)? else { return Ok(false) };
         let image = regional::Image::Membership(command);
         let embedded;
@@ -1027,7 +1034,7 @@ impl ChannelService {
             }).await;
         }
         use privchat_logic::approval::write::{Command, Reply};
-        let reply = self.entity_reads().change_approval(Command::Approve {
+        let reply = self.channel_request().map_err(regional::failure)?.change_approval(Command::Approve {
             request: request_id.to_owned(), group: group_id, user: user_id, handler: handler_id,
         }).await.map_err(regional::failure)?;
         if matches!(reply, Reply::Changed) {

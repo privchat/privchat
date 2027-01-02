@@ -1,36 +1,6 @@
-pub use privchat_logic::membership::{Change, Membership};
-
-use privchat_internal::{directory_agent::View, directory_link::moderation::Remote};
-
-/// The caller holds ORDER through projection. A configured peer is authoritative.
-pub(crate) async fn preflight(
-    view: Option<&View>,
-    pool: &sqlx::PgPool,
-    channel: i64,
-    user: i64,
-    change: Change,
-) -> anyhow::Result<Option<Membership>> {
-    if let Some(view) = view {
-        let client = Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        if let Some(action) = change.moderation_action() {
-            return client.plan(channel, user, action).await?
-                .map(|plan| Membership::from_moderation(channel, user, action, plan)).transpose();
-        }
-        let data = change.encode_extended()?;
-        let reply = client.membership(channel, user, &data).await?;
-        return Membership::from_extended(channel, user, change, &reply);
-    }
-    let mut tx = pool.begin().await?;
-    let plan = Membership::plan(&mut tx, channel, user, change).await?;
-    if let Some(command) = &plan {
-        command.persist(&mut tx).await?;
-    }
-    tx.rollback().await?;
-    Ok(plan)
-}
+pub use privchat_logic::membership::Change;
+#[cfg(test)]
+use privchat_logic::membership::Membership;
 
 #[cfg(test)]
 mod tests {

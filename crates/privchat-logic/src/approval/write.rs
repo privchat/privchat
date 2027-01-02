@@ -212,13 +212,15 @@ pub(crate) async fn write_reply(
     ensure!(out.len() <= MAX_REPLY, "approval response too large");
     Ok(out)
 }
-impl crate::channel::entities::Reads<'_> {
+impl crate::channel::access::Request<'_> {
     pub async fn change_approval(&self, cmd: Command) -> Result<Reply> {
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote()? {
+            ensure!(!self.regional(), "regional approval requires Raft");
             use sha2::{Digest, Sha256};
             let data = codec().serialize(&cmd)?;
             let bytes = remote.approval_write(&data).await?;
+            self.remote()?;
             ensure!(bytes.len() <= MAX_REPLY, "approval reply too large");
             let (binding, reply): ([u8; 32], Reply) = codec().deserialize(&bytes)?;
             ensure!(
@@ -239,7 +241,7 @@ impl crate::channel::entities::Reads<'_> {
             }
             return Ok(reply);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let reply = cmd.apply(&mut tx).await?;
         tx.commit().await?;
         Ok(reply)

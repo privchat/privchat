@@ -28,11 +28,7 @@ use std::sync::Arc;
 
 /// 群审批申请仓库。
 #[derive(Clone)]
-pub struct ApprovalRepository {
-    pub(crate) moderation: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
-    pub(crate) writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
-    pool: Arc<PgPool>,
-}
+pub struct ApprovalRepository(pub(crate) privchat_logic::channel::access::Access);
 
 use privchat_logic::approval::{
     write::{Command, Reply},
@@ -41,27 +37,26 @@ use privchat_logic::approval::{
 
 impl ApprovalRepository {
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self {
-            pool,
-            moderation: Arc::default(),
-            writer: Arc::default(),
-        }
+        Self(privchat_logic::channel::access::Access::embedded(
+            (*pool).clone(),
+        ))
+    }
+
+    fn request(&self) -> Result<privchat_logic::channel::access::Request<'_>> {
+        self.0
+            .request(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
+            .map_err(regional::failure)
     }
 
     async fn read(&self, query: Read) -> Result<Answer> {
-        let Some(view) = self.moderation.get().or_else(|| self.writer.get()) else {
-            return query.execute(&self.pool).await.map_err(regional::failure);
-        };
-        let remote = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        let data = query.encode().map_err(regional::failure)?;
-        let reply = remote.approval(&data).await.map_err(regional::failure)?;
-        query.decode_reply(&reply).map_err(regional::failure)
+        self.request()?
+            .approval(query)
+            .await
+            .map_err(regional::failure)
     }
 
     async fn list(&self, subject: u64, actor: Option<u64>) -> Result<Vec<JoinRequest>> {
+        let store = self.request()?;
         let mut cursor = None;
         let mut all = Vec::new();
         loop {
@@ -70,7 +65,7 @@ impl ApprovalRepository {
             } else {
                 Read::History(subject, cursor)
             };
-            let (rows, more) = match self.read(query).await? {
+            let (rows, more) = match store.approval(query).await.map_err(regional::failure)? {
                 Answer::Page(rows, more) => (rows, more),
                 Answer::Allowed(false) => {
                     return Err(ServerError::Forbidden(
@@ -90,16 +85,10 @@ impl ApprovalRepository {
     }
 
     async fn write(&self, cmd: Command) -> Result<Reply> {
-        let reads = privchat_logic::channel::entities::Reads {
-            pool: &self.pool,
-            remote: self.writer.get().map(|view| {
-                privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                }
-            }),
-        };
-        reads.change_approval(cmd).await.map_err(regional::failure)
+        self.request()?
+            .change_approval(cmd)
+            .await
+            .map_err(regional::failure)
     }
     pub(crate) async fn moderator(&self, group: u64, actor: u64) -> Result<bool> {
         match self.read(Read::Moderator(group, actor)).await? {
@@ -119,13 +108,15 @@ impl ApprovalRepository {
             JoinMethod::QRCode { qr_code_id } => Some(qr_code_id.clone()),
             _ => None,
         };
-        let pending = match self
-            .read(Read::Pending {
+        let store = self.request()?;
+        let pending = match store
+            .approval(Read::Pending {
                 group: req.group_id,
                 user: req.user_id,
                 qr,
             })
-            .await?
+            .await
+            .map_err(regional::failure)?
         {
             Answer::Row(row) => row,
             Answer::QrChanged => {
@@ -146,8 +137,7 @@ impl ApprovalRepository {
                     request: existing.request_id,
                     at: now,
                 },
-                &self.pool,
-                self.moderation.get(),
+                &store,
                 req.group_id,
                 req.user_id,
             )
@@ -156,8 +146,7 @@ impl ApprovalRepository {
         }
         regional::application::commit(
             Application::Create(Box::new(req.clone())),
-            &self.pool,
-            self.moderation.get(),
+            &store,
             req.group_id,
             req.user_id,
         )
@@ -189,7 +178,15 @@ impl ApprovalRepository {
     ) -> Result<bool> {
         if regional::enabled() {
             let _guard = regional::order().await.map_err(regional::failure)?;
-            let Some(current) = self.get(request_id).await? else {
+            let store = self.request()?;
+            let Answer::Row(row) = store
+                .approval(Read::One(request_id.to_owned()))
+                .await
+                .map_err(regional::failure)?
+            else {
+                return Err(regional::failure("invalid approval lookup"));
+            };
+            let Some(current) = row else {
                 return Ok(false);
             };
             if current.status != JoinRequestStatus::Pending {
@@ -211,15 +208,9 @@ impl ApprovalRepository {
                     ))
                 }
             };
-            regional::application::commit(
-                command,
-                &self.pool,
-                self.moderation.get(),
-                current.group_id,
-                current.user_id,
-            )
-            .await
-            .map_err(regional::failure)?;
+            regional::application::commit(command, &store, current.group_id, current.user_id)
+                .await
+                .map_err(regional::failure)?;
             return Ok(true);
         }
         let cmd = match (status, handler_id) {

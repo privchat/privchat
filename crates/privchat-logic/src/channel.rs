@@ -471,4 +471,5 @@ impl DirectRow {
         Ok(row)
     }
 }
+pub mod access;
 pub mod room;

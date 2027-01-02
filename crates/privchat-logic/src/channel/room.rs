@@ -127,18 +127,18 @@ pub(crate) async fn serve(conn: &mut PgConnection, data: &[u8], method: u8) -> R
     })?)
 }
 
-impl super::entities::Reads<'_> {
-    async fn room(&self, channel: i64, action: Action, regional: bool) -> Result<Value> {
+impl super::access::Request<'_> {
+    async fn room(&self, channel: i64, action: Action) -> Result<Value> {
         let q = Request { channel, action };
         q.check()?;
-        let method = q.method(regional);
+        let method = q.method(self.regional());
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote()? {
             let data = remote.room(&codec().serialize(&q)?, method).await?;
+            self.remote()?;
             return q.verify(codec().deserialize(&data)?, method);
         }
-        ensure!(!regional, "missing regional Room service");
-        let mut conn = self.pool.acquire().await?;
+        let mut conn = self.pool()?.acquire().await?;
         let value = q.run(&mut conn).await?;
         q.verify(
             Reply {
@@ -149,8 +149,8 @@ impl super::entities::Reads<'_> {
             method,
         )
     }
-    pub async fn room_policy(&self, channel: i64, regional: bool) -> Result<bool> {
-        let Value::Required(v) = self.room(channel, Action::Policy, regional).await? else {
+    pub async fn room_policy(&self, channel: i64) -> Result<bool> {
+        let Value::Required(v) = self.room(channel, Action::Policy).await? else {
             anyhow::bail!("invalid Room policy")
         };
         Ok(v)
@@ -160,9 +160,8 @@ impl super::entities::Reads<'_> {
         channel: i64,
         required: bool,
         at: i64,
-        regional: bool,
     ) -> Result<()> {
-        self.room(channel, Action::Register(required, at), regional)
+        self.room(channel, Action::Register(required, at))
             .await?;
         Ok(())
     }
@@ -172,10 +171,9 @@ impl super::entities::Reads<'_> {
         user: i64,
         device: &str,
         at: i64,
-        regional: bool,
     ) -> Result<i64> {
         let Value::Revoked(v) = self
-            .room(channel, Action::Revoke(user, device.into(), at), regional)
+            .room(channel, Action::Revoke(user, device.into(), at))
             .await?
         else {
             anyhow::bail!("invalid Room revocation")
@@ -186,12 +184,11 @@ impl super::entities::Reads<'_> {
         &self,
         channel: i64,
         pairs: &[(i64, String)],
-        regional: bool,
     ) -> Result<Vec<Option<i64>>> {
         let mut out = Vec::with_capacity(pairs.len());
         for chunk in pairs.chunks(BATCH) {
             let Value::Cutoffs(v) = self
-                .room(channel, Action::Cutoffs(chunk.to_vec()), regional)
+                .room(channel, Action::Cutoffs(chunk.to_vec()))
                 .await?
             else {
                 anyhow::bail!("invalid Room batch")

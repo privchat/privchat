@@ -392,8 +392,6 @@ impl ChatServer {
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
             anyhow::ensure!(self.channel_repository.direct_view.set(view.clone()).is_ok(),
                 "duplicate standalone Direct writer");
-            anyhow::ensure!(self.room_access.authority.set((view.clone(), false)).is_ok(),
-                "duplicate Room authority");
             anyhow::ensure!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account writer");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
@@ -438,7 +436,6 @@ impl ChatServer {
             assert!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account planner");
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
-            assert!(self.room_access.authority.set((view.clone(), true)).is_ok(), "duplicate Room authority");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
         self.msg_directory = directory;
@@ -598,6 +595,9 @@ impl ChatServer {
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
         let remote_calls = session_view.is_some();
+        let channel_access = privchat_logic::channel::access::Access::bind(
+            session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
+        ).map_err(|e| ServerError::Configuration(e.to_string()))?;
         let relationships = privchat_logic::relationship::access::Access::bind(
             session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
         ).map_err(|e| ServerError::Configuration(e.to_string()))?;
@@ -816,15 +816,11 @@ impl ChatServer {
         info!("✅ 二维码服务初始化完成");
 
         // 创建审批服务（#72A：pending 申请持久化到 DB，重启不丢）
-        let approval_repo = Arc::new(crate::repository::ApprovalRepository::new(pool.clone()));
-        let moderation = approval_repo.moderation.clone();
-        let approval_writer = approval_repo.writer.clone();
+        let approval_repo = Arc::new(crate::repository::ApprovalRepository(channel_access.clone()));
         let approval_service = Arc::new(crate::service::ApprovalService::new(approval_repo));
         // 创建会话服务（需要在其他服务之前创建，因为其他服务可能依赖它）
         info!("🔧 初始化会话服务...");
-        let mut channels = crate::service::ChannelService::with_relationships(Default::default(), channel_repository.clone(), writer);
-        channels.moderation = moderation;
-        channels.channel_writer = approval_writer;
+        let channels = crate::service::ChannelService::with_relationships(Default::default(), channel_repository.clone(), writer, channel_access.clone());
         let channel_service = Arc::new(channels);
         // 新建 DM 的 channel 失效由 ChannelService 统一发（五个创建入口共用一条出口）。
         channel_service
@@ -1089,10 +1085,8 @@ impl ChatServer {
             config.room.history_ttl_seconds
         );
 
-        let room_access = Arc::new(crate::service::room_access_service::RoomAccessService::new(
-            pool.clone(),
-            subscribe_manager.clone(),
-            connection_manager.clone(),
+        let room_access = Arc::new(crate::service::room_access_service::RoomAccessService::with_access(
+            channel_access, subscribe_manager.clone(),
         ));
         room_access.spawn_sweeper(std::time::Duration::from_secs(15));
         if config.room_ticket.is_none() {

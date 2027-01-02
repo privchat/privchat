@@ -271,6 +271,7 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         "DATABASE_URL",
         "PRIVCHAT_MODERATION_DATABASE_URL",
         "PRIVCHAT_CHANNEL_DATABASE_URL",
+        "PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL",
         "PRIVCHAT_LOGIN_HISTORY_DATABASE_URL",
         "PRIVCHAT_LOGIN_WRITE_DATABASE_URL",
     ] {
@@ -313,6 +314,18 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     assert!(Access::bind(Some(view.clone()), true, no_local).is_err());
     let relations = Access::bind(Some(view.clone()), false, no_local)?;
     let regional_relations = Access::bind(Some(planner.clone()), true, no_local)?;
+    use privchat_logic::{
+        application::{Application, JoinMethod, JoinRequest, JoinRequestStatus},
+        approval::{
+            write::{Command as Write, Reply},
+            Answer as ApprovalAnswer, Read as Lookup,
+        },
+        channel::access::Access as Channels,
+    };
+    assert!(Channels::bind(Some(view.clone()), true, no_local).is_err());
+    assert!(Channels::bind(Some(planner.clone()), false, no_local).is_err());
+    let channels = Channels::bind(Some(view.clone()), false, no_local)?;
+    let planning = Channels::bind(Some(planner.clone()), true, no_local)?;
     let regional = Mode::Planner(planner).bind(no_pool)?;
     assert!(regional.create(req.clone(), true, trace).await.is_err());
     assert!(writer
@@ -338,6 +351,54 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     .bind(PEER as i64)
     .execute(&pool)
     .await?;
+    let group = (USER + 100) as i64;
+    sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'approval',$2,'approval_key_001')")
+        .bind(group).bind(USER as i64).execute(&pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES ($1,1,$1)")
+        .bind(group)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role) VALUES($1,$2,0)")
+        .bind(group)
+        .bind(USER as i64)
+        .execute(&pool)
+        .await?;
+    let store = channels.request(trace)?;
+    store.register_room(group, true, 100).await?;
+    assert!(store.room_policy(group).await?);
+    assert_eq!(store.revoke_room(group, 7, "a", 2000).await?, 2000);
+    assert_eq!(store.revoke_room(group, 7, "a", 1500).await?, 2000);
+    let mut pairs = vec![(7, "b".to_owned()); 257];
+    pairs[0].1 = "a".into();
+    pairs[256].1 = "a".into();
+    let times = store.room_cutoffs(group, &pairs).await?;
+    assert_eq!(times.len(), 257);
+    assert_eq!(times[0], Some(2000));
+    assert_eq!(times[256], Some(2000));
+    assert!(times[1..256].iter().all(Option::is_none));
+    let now = chrono::Utc::now();
+    let key = Uuid::new_v4().to_string();
+    let mut join = JoinRequest {
+        request_id: key.clone(),
+        group_id: group as u64,
+        user_id: PEER,
+        method: JoinMethod::MemberInvite {
+            inviter_id: USER.to_string(),
+        },
+        status: JoinRequestStatus::Pending,
+        message: None,
+        created_at: now,
+        updated_at: now,
+        expires_at: None,
+        handler_id: None,
+        reject_reason: None,
+    };
+    for _ in 0..2 {
+        assert!(
+            matches!(store.change_approval(Write::Create(join.clone())).await?, Reply::Pending(r) if r.request_id==key)
+        );
+        join.request_id = Uuid::new_v4().to_string();
+    }
     let add = Change::new(USER, PEER, Action::AdminBefriend)?;
     assert!(relations.request(trace).change(&add, true).await.is_err());
     assert!(matches!(
@@ -417,6 +478,7 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     drop(logic);
     // Losing the listener must fail closed even before the last grant expires.
     assert!(view.live());
+    assert!(store.room_policy(group).await.is_err());
     assert!(history.history(detail.clone(), trace).await.is_err());
     assert!(writer.create(req.clone(), false, trace).await.is_err());
     assert!(view.live());
@@ -432,6 +494,8 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         .await
         .is_err());
     assert!(sessions.refresh(&lookup, false, trace).await.is_err());
+    assert!(channels.request(trace).is_err());
+    assert!(store.approval(Lookup::One(key.clone())).await.is_err());
     assert!(relations.request(trace).friends(USER, 0, 10).await.is_err());
     assert!(relations
         .request(trace)
@@ -456,6 +520,7 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     // must be renewed before preview, and preview must never persist a login.
     for key in [
         "PRIVCHAT_CHANNEL_DATABASE_URL",
+        "PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL",
         "PRIVCHAT_LOGIN_HISTORY_DATABASE_URL",
         "PRIVCHAT_LOGIN_WRITE_DATABASE_URL",
     ] {
@@ -469,6 +534,30 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         }
     })
     .await?;
+    assert!(store.room_policy(group).await.is_err());
+    let preview_store = planning.request(trace)?;
+    assert_eq!(preview_store.room_cutoffs(group, &pairs).await?, times);
+    assert!(preview_store
+        .change_approval(Write::Create(join))
+        .await
+        .is_err());
+    let reject = Application::Reject {
+        request: key.clone(),
+        handler: USER as i64,
+        reason: None,
+        at: chrono::Utc::now(),
+    };
+    assert!(preview_store
+        .preflight(
+            group,
+            PEER as i64,
+            privchat_logic::membership::Change::Application(reject)
+        )
+        .await?
+        .is_some());
+    assert!(
+        matches!(preview_store.approval(Lookup::One(key)).await?,ApprovalAnswer::Row(Some(r)) if r.status==JoinRequestStatus::Pending)
+    );
     assert!(matches!(
         regional_relations
             .request(trace)

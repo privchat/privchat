@@ -503,11 +503,13 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
         assert!(inactive.standalone_member(123, 1, privchat_logic::membership::admin::Action::Add).await.is_err());
-        assert!(inactive.register_room(123, true, 100, false).await.is_err());
+        let access = channel_access(&inactive, false)?;
+        let request = access.request(Uuid::new_v4())?;
+        assert!(request.register_room(123, true, 100).await.is_err());
         assert!(inactive.pin(privchat_logic::channel::pin::Request {
             actor: 1, group: 1, channel: 0, message: 0, action: 0,
         }, false).await.is_err());
-        assert!(inactive.change_approval(privchat_logic::approval::write::Command::Expire("unfenced".into())).await.is_err());
+        assert!(request.change_approval(privchat_logic::approval::write::Command::Expire("unfenced".into())).await.is_err());
         assert!(inactive.group_profile(profile_patch(111, 112, 113)?, false).await.is_err());
         assert!(inactive.user_qr(privchat_logic::channel::user_qr::Request::Rotate(1, "A".repeat(16))).await.is_err());
         assert!(inactive.group_qr(privchat_logic::channel::qr::Request::Rotate(1, 1, "A".repeat(16))).await.is_err());
@@ -816,6 +818,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             };
             Box::pin(check_assistant(&pool, &push_link, true)).await?;
             Box::pin(check_catalog(&pins, g, true)).await?;
+            let authority = channel_access(&pins, true)?;
+            let request = authority.request(Uuid::new_v4())?;
             Box::pin(check_room_authority(&pins, g, true)).await?;
             use privchat_logic::channel::pin::{Request as Pin, Reply as PinReply};
             let message = g + 5_000_000_000_000;
@@ -831,7 +835,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             assert!(pins.change_push_device(77100778, "push-handset", Connected(true), true).await.is_err());
             assert!(push_link.writer_ready(true).await.is_err());
             assert!(pins.pin(pin, true).await.is_err());
-            assert!(pins.revoke_room(g, owner, "late", 3000, true).await.is_err());
+            assert!(request.revoke_room(g, owner, "late", 3000).await.is_err());
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_group_pinned_messages WHERE group_id=$1 AND message_id=$2")
                 .bind(g).bind(message).fetch_one(&pool).await?;
             assert_eq!(count, 0);
@@ -4124,12 +4128,9 @@ async fn check_approval_changes(
     };
     let group = row.group_id;
     let user = row.user_id;
-    let lookup = |q: Read| async move {
-        match &reads.remote {
-            Some(remote) => q.decode_reply(&remote.approval(&q.encode()?).await?),
-            None => q.execute(reads.pool).await,
-        }
-    };
+    let authority = channel_access(reads, false)?;
+    let reads = authority.request(Uuid::new_v4())?;
+    let lookup = |q: Read| reads.approval(q);
     assert!(matches!(
         lookup(Read::Moderated(group, member, None)).await?,
         Answer::Allowed(false)
@@ -4279,32 +4280,42 @@ async fn check_pins(pool: &PgPool, reads: &privchat_logic::channel::entities::Re
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
+fn channel_access(reads: &privchat_logic::channel::entities::Reads<'_>, regional: bool)
+    -> Result<privchat_logic::channel::access::Access> {
+    privchat_logic::channel::access::Access::bind(
+        reads.remote.as_ref().map(|r| r.view.clone()), regional, || reads.pool.clone(),
+    )
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
 async fn check_room_authority(
     reads: &privchat_logic::channel::entities::Reads<'_>,
     channel: i64,
     regional: bool,
 ) -> Result<()> {
-    assert!(!reads.room_policy(channel, regional).await?);
-    reads.register_room(channel, true, 100, regional).await?;
-    reads.register_room(channel, false, 101, regional).await?;
-    assert!(reads.room_policy(channel, regional).await?);
-    assert_eq!(reads.revoke_room(channel, 7, "a", 2000, regional).await?, 2000);
-    assert_eq!(reads.revoke_room(channel, 7, "a", 1500, regional).await?, 2000);
+    let authority = channel_access(reads, regional)?;
+    let reads = authority.request(Uuid::new_v4())?;
+    assert!(!reads.room_policy(channel).await?);
+    reads.register_room(channel, true, 100).await?;
+    reads.register_room(channel, false, 101).await?;
+    assert!(reads.room_policy(channel).await?);
+    assert_eq!(reads.revoke_room(channel, 7, "a", 2000).await?, 2000);
+    assert_eq!(reads.revoke_room(channel, 7, "a", 1500).await?, 2000);
     let mut pairs = vec![(7, "b".to_string()); 257];
     pairs[0] = (7, "a".into());
     pairs[255] = (8, "a".into());
     pairs[256] = (7, "a".into());
-    let times = reads.room_cutoffs(channel, &pairs, regional).await?;
+    let times = reads.room_cutoffs(channel, &pairs).await?;
     assert_eq!(times[0], Some(2000));
     assert!(times[1..256].iter().all(Option::is_none));
     assert_eq!(times[256], Some(2000));
-    reads.revoke_room(channel, 7, "", 1800, regional).await?;
-    let times = reads.room_cutoffs(channel, &pairs, regional).await?;
+    reads.revoke_room(channel, 7, "", 1800).await?;
+    let times = reads.room_cutoffs(channel, &pairs).await?;
     assert_eq!(times[0], Some(2000));
     assert!(times[1..255].iter().all(|t| *t == Some(1800)));
     assert_eq!(times[255], None);
     assert_eq!(times[256], Some(2000));
-    assert!(reads.revoke_room(channel, 7, "bad", -1, regional).await.is_err());
+    assert!(reads.revoke_room(channel, 7, "bad", -1).await.is_err());
     Ok(())
 }
 
