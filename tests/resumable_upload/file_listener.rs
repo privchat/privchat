@@ -180,7 +180,8 @@ async fn exercise(mode: Mode) -> Result<()> {
             .spawn()?,
     );
     let second_root = path("private-volume");
-    let mut second_sessions = rig.state.file_service.upload_session_root()?;
+    let first_sessions = rig.state.file_service.upload_session_root()?;
+    let mut second_sessions = first_sessions.clone();
     let mut completion = serde_json::Value::Null;
     if independent {
         second_sessions = second_root.join("tmp/uploads");
@@ -379,7 +380,7 @@ async fn exercise(mode: Mode) -> Result<()> {
         if direct {
             config["direct_source"] = json!(9);
             config["remote_grants"] = json!(true);
-            config["remote_read_sources"] = json!([9]);
+            config["remote_read_sources"] = json!([9,16,17]);
             let mut src: FileStorageSourceConfig = serde_json::from_value(file_cfg["control"]["read_sources"][0].clone())?;
             src.access_key_id = None;
             src.secret_access_key = None;
@@ -389,8 +390,23 @@ async fn exercise(mode: Mode) -> Result<()> {
             for (id, base) in [(16,"https://one.invalid/files"), (17,"https://two.invalid/files")] {
                 sources.push(serde_json::from_value(json!({"id":id,"storage_type":"file_node","base_url":base}))?);
             }
-            sources.push(serde_json::from_value(json!({"id":0,"storage_type":"local","storage_root":rig.root,"base_url":"https://local.invalid/files"}))?);
-            rig.state.file_service = Arc::new(FileService::new(sources, 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
+            // A regular file cannot be used as a directory, even by root.
+            let blocked = path("no-msg-storage");
+            fs::write(&blocked, b"sentinel")?;
+            sources.push(serde_json::from_value(json!({"id":0,"storage_type":"local","storage_root":blocked.join("unused"),"base_url":"https://local.invalid/files"}))?);
+            let closed = sqlx::PgPool::connect_lazy("postgres://localhost/disabled")?;
+            closed.close().await;
+            let make = |sources| FileService::new(sources, 16,
+                privchat_logic::file_upload::FileUploadRepository::new(Arc::new(closed.clone())));
+            let mut with_key = sources.clone();
+            with_key[0].secret_access_key = Some("must-not-load".into());
+            assert!(make(with_key).configure_proxy_owner(serde_json::from_value(config.clone())?).is_err());
+            for reads in [json!([9]), json!([9,16,17,17]), json!([9,16,17,999])] {
+                let mut invalid = config.clone();
+                invalid["remote_read_sources"] = reads;
+                assert!(make(sources.clone()).configure_proxy_owner(serde_json::from_value(invalid)?).is_err());
+            }
+            rig.state.file_service = Arc::new(make(sources));
         }
         let opener = serde_json::from_value(config)?;
         // Hold the directory row until the first attempt has failed. An
@@ -401,7 +417,14 @@ async fn exercise(mode: Mode) -> Result<()> {
             .fetch_one(&mut *hold)
             .await?;
         rig.state.file_service.configure_proxy_owner(opener)?;
-        if direct { rig.state.file_service.init().await?; }
+        if direct {
+            let files = &rig.state.file_service;
+            files.init().await?;
+            assert!(files.upload_session_root().is_err());
+            assert!(matches!(files.reserve_file_id().await, Err(privchat::error::ServerError::Unsupported(_))));
+            assert!(matches!(files.get_file_metadata(1).await, Err(privchat::error::ServerError::Unsupported(_))));
+            assert_eq!(fs::read(path("no-msg-storage"))?, b"sentinel");
+        }
         let config = privchat::config::ServerConfig {
             attachment_keys: privchat::config::AttachmentKeys(vec![(1, site_key_b64())]),
             ..Default::default()
@@ -467,7 +490,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                     assert_eq!(response.transport.as_deref(), Some("s3_multipart_v1"));
                     let bearer = response.upload_token.unwrap();
                     let (url, wrong, root) = match response.upload_url.as_deref() {
-                        Some("https://one.invalid/api/app/files") => (&base, &right, rig.state.file_service.upload_session_root()?),
+                        Some("https://one.invalid/api/app/files") => (&base, &right, first_sessions.clone()),
                         Some("https://two.invalid/api/app/files") => (&right, &base, second_sessions.clone()),
                         _ => anyhow::bail!("unknown owner"),
                     };
@@ -500,8 +523,21 @@ async fn exercise(mode: Mode) -> Result<()> {
                     assert_eq!(status().await?.json::<serde_json::Value>().await?["data"]["completed"],true);
                     assert_eq!(file_id_of(&finish().await?.json::<serde_json::Value>().await?),id);
                     assert_eq!(abort(url,&bearer).await?.status(),409);
-                    let meta = rig.state.file_service.get_file_metadata(id).await?.unwrap();
+                    let auditor = privchat_logic::file_upload::FileUploadRepository::new(pool.clone());
+                    let meta = auditor.get_by_file_id(id).await?.unwrap();
                     assert_eq!(session.manifest().final_key.as_deref(), Some(format!("chat/{}",meta.file_path()).as_str()));
+                    // Verify the same path as file/get_url with no usable local pool or mount.
+                    use privchat::rpc::file::get_url::authorized_download;
+                    let files = &rig.state.file_service;
+                    assert!(authorized_download(files, &config, uid + 1, id).await.is_err());
+                    let authorized = authorized_download(files, &config, uid, id).await
+                        .map_err(|_| anyhow::anyhow!("remote authorization or File signing failed"))?;
+                    assert!(authorized.attachment_key.is_some());
+                    assert!(authorized.file_url.contains("X-Amz-Signature="));
+                    let body = storage.get(&authorized.file_url).send().await
+                        .map_err(|_| anyhow::anyhow!("remote signed GET failed"))?;
+                    assert!(body.status().is_success());
+                    assert_eq!(sha256_hex(&body.bytes().await?), sha256_hex(&sealed));
                     // Ask the first File for a signed read over its private control link.
                     use privchat_internal::file_read;
                     let (epoch,generation):(uuid::Uuid,i64)=sqlx::query_as(

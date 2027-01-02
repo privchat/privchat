@@ -181,12 +181,57 @@ impl FileService {
         Ok(())
     }
 
+    // Check before starting directory registration. In this mode even an
+    // unreachable File must not turn Msg into a local publisher or signer.
+    fn validate_remote_storage(&self, cfg: &privchat_internal::file_open::Config) -> Result<()> {
+        let invalid = || ServerError::Configuration(
+            "independent File requires distinct file_node owners, remote signers and no storage credentials".into(),
+        );
+        let reads: std::collections::HashSet<_> = cfg.remote_read_sources.iter().copied().collect();
+        if !cfg.independent_completion || cfg.files.is_empty() || self.s3_direct().is_some()
+            || reads.len() != cfg.remote_read_sources.len()
+        {
+            return Err(invalid());
+        }
+        for file in &cfg.files {
+            let id = file.storage_source_id.ok_or_else(invalid)?;
+            if !reads.contains(&id) || !self.sources_by_id.get(&id).is_some_and(|s| s.storage_type == "file_node") {
+                return Err(invalid());
+            }
+        }
+        for src in self.sources_by_id.values() {
+            if src.access_key_id.is_some() || src.secret_access_key.is_some() || src.direct_upload.is_some() {
+                return Err(invalid());
+            }
+            match src.storage_type.as_str() {
+                "local" => continue,
+                "file_node" if src.storage_root.is_empty() => self.validate_owner_source(src.id)?,
+                "s3" => (),
+                _ => return Err(invalid()),
+            }
+            if !reads.contains(&src.id) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    fn require_embedded_storage(&self) -> Result<()> {
+        if self.remote_file_issuer().is_some() {
+            return Err(ServerError::Unsupported("storage operation belongs to independent File".into()));
+        }
+        Ok(())
+    }
+
     pub fn configure_proxy_owner(&self, mut cfg: privchat_internal::file_open::Config) -> Result<()> {
         if cfg.independent_completion {
             for endpoint in &mut cfg.files {
                 let id = *endpoint.storage_source_id.get_or_insert(self.default_storage_source_id);
                 self.validate_owner_source(id)?;
             }
+        }
+        if cfg.remote_grants {
+            self.validate_remote_storage(&cfg)?;
         }
         for id in &cfg.remote_read_sources {
             let owned_volume = cfg.independent_completion
@@ -326,6 +371,9 @@ impl FileService {
             let cfg = serde_json::from_slice(&bytes).map_err(|e| ServerError::Internal(e.to_string()))?;
             self.configure_proxy_owner(cfg)?;
         }
+        if self.remote_file_issuer().is_some() {
+            return Ok(());
+        }
         let subdirs = [
             "images/",
             "videos/",
@@ -389,7 +437,7 @@ impl FileService {
     }
 
     pub(crate) fn default_source_is_s3(&self) -> bool {
-        self.sources_by_id
+        self.remote_file_issuer().is_none() && self.sources_by_id
             .get(&self.default_storage_source_id)
             .is_some_and(|source| source.storage_type == "s3")
     }
@@ -479,6 +527,7 @@ impl FileService {
         session_uid: u64,
         session_upload_id: &str,
     ) -> Result<StreamingUpload> {
+        self.require_embedded_storage()?;
         let file_type = match token_file_type {
             Some(ft) => ft,
             None => self.detect_file_type(mime_type)?,
@@ -740,6 +789,7 @@ impl FileService {
         stored_sha256: String,
         fields: RecordFields,
     ) -> Result<FileMetadata> {
+        self.require_embedded_storage()?;
         let m = session.manifest();
         let final_key = m.final_key.clone().ok_or_else(|| {
             ServerError::Internal("S3 会话缺少 final_key".to_string())
@@ -803,6 +853,7 @@ impl FileService {
         fields: RecordFields,
         callback: Option<[u8; 32]>,
     ) -> Result<FileMetadata> {
+        self.require_embedded_storage()?;
         let StagedObject {
             file_id,
             file_path: my_path,
@@ -915,6 +966,7 @@ impl FileService {
 
     /// 按存储源取 Operator。
     async fn operator_for_source(&self, source_id: u32) -> Result<Operator> {
+        self.require_embedded_storage()?;
         self.operators
             .read()
             .await
@@ -978,6 +1030,7 @@ impl FileService {
 
     /// 预分配一个 `file_id`（在接收字节之前）。
     pub async fn reserve_file_id(&self) -> Result<u64> {
+        self.require_embedded_storage()?;
         Ok(self.file_upload_repo.next_file_id().await?)
     }
 
@@ -987,6 +1040,7 @@ impl FileService {
     /// complete 的发布就是一次 rename（RESUMABLE_UPLOAD_SPEC §9.2）。
     /// 跨文件系统时走复制降级，那条路径在分片批次里落地。
     pub fn upload_session_root(&self) -> Result<std::path::PathBuf> {
+        self.require_embedded_storage()?;
         let src = self
             .sources_by_id
             .get(&self.default_storage_source_id)
@@ -1010,6 +1064,7 @@ impl FileService {
     }
 
     pub async fn get_file_metadata(&self, file_id: u64) -> Result<Option<FileMetadata>> {
+        self.require_embedded_storage()?;
         Ok(self.file_upload_repo.get_by_file_id(file_id).await?)
     }
 
@@ -1226,6 +1281,11 @@ impl FileService {
             "暂时无法生成下载地址，请稍后重试".to_string(),
         );
         let source = self.sources_by_id.get(&storage_source_id).ok_or_else(unavailable)?;
+        if let Some(owner) = self.remote_file_issuer() {
+            if !owner.remote_read(storage_source_id) {
+                return Err(unavailable());
+            }
+        }
         if source.storage_type == "file_node" {
             if let Some(signer) = self.proxy_opener.get().filter(|o| o.remote_read(storage_source_id)) {
                 let base = source.base_url.as_deref().ok_or_else(unavailable)?;

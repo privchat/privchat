@@ -206,7 +206,7 @@ msgtrans 请求，沿用 mTLS、Msg 实例租约、现有服务发现与 metadat
 3. 在 `PRIVCHAT_FILE_OPENER` 指向的 JSON 中，将这些 `file_node` 源 ID 加入 `"remote_read_sources": [16, 17]`。使用独立完成模式，每个 ID 对应一个 File，来源配置的 HTTPS 基址必须与节点一致。每个源只覆盖本节点发布的标准密文路径。迁移存量数据前先核对路径和归属。
 4. 客户端通过 `file/get_url` 获取有效期 15 分钟的下载地址。完成上传返回的路径本身不授予下载权限。支持 GET、HEAD 和单段 Range。授权或签发失败时返回错误。切换密钥后旧链接失效，需要重新申请。已签地址在过期前可重复使用，权限撤销会阻止再次签发。
 
-回退时先恢复原有受保护的 HTTPS 源站及路由，确认可读后从签发方移除对应 ID，再停用 File 的下载配置。保留仍在有效期内的签名地址所需的转发规则。
+启用 `independent_completion=true` 和 `remote_grants=true` 时，可直接使用一个已登记的 `file_node` 作为默认源。每个上传节点使用不同的源 ID，所有 `file_node` 与 S3 源均须列入 `remote_read_sources`，每个 ID 只列一次。Msg 不需要挂载文件卷，不得携带存储密钥或配置内嵌直传。保留的 local 源在该模式下不可读写，上线前须迁移其历史引用。签名不可用时请求失败。回退须整体切换配置，不能单独移除签名源。
 
 单 Msg 仍在本地处理投影和审核。只有已注册的 Raft Msg 可以配置 `PRIVCHAT_PROJECTION_SEEDS` 启用远程投影，或设置 `PRIVCHAT_REMOTE_MODERATION=1` 或 `plan` 启用远程审核。即使两项均启用，Msg 仍需要 PostgreSQL 连接和写入者锁。请保留 Msg 的数据库配置。
 
