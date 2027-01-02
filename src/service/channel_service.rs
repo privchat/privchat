@@ -1025,87 +1025,25 @@ impl ChannelService {
         page: u32,
         page_size: u32,
     ) -> Result<(Vec<serde_json::Value>, u32)> {
-        let offset = (page - 1) * page_size;
-
-        let channels = sqlx::query!(
-            r#"
-            SELECT
-                channel_id,
-                direct_user1_id,
-                direct_user2_id,
-                created_at,
-                updated_at,
-                last_message_at
-            FROM privchat_channels
-            WHERE channel_type = 0
-            ORDER BY updated_at DESC
-            LIMIT $1 OFFSET $2
-            "#,
-            page_size as i64,
-            offset as i64,
-        )
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询好友关系失败: {}", e)))?;
-
-        let total_result = sqlx::query!(
-            r#"
-            SELECT COUNT(*) as count
-            FROM privchat_channels
-            WHERE channel_type = 0
-            "#
-        )
-        .fetch_one(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("统计好友关系数失败: {}", e)))?;
-
-        let total = total_result.count.unwrap_or(0) as u32;
-
-        let friendship_list: Vec<serde_json::Value> = channels
-            .into_iter()
-            .map(|c| {
-                serde_json::json!({
-                    "channel_id": c.channel_id as u64,
-                    "user1_id": c.direct_user1_id.unwrap_or(0) as u64,
-                    "user2_id": c.direct_user2_id.unwrap_or(0) as u64,
-                    "created_at": c.created_at,
-                    "updated_at": c.updated_at,
-                    "last_message_at": c.last_message_at,
-                })
-            })
-            .collect();
-
-        Ok((friendship_list, total))
+        use privchat_logic::relationship::read::{Read, Rows};
+        let query = Read::DirectPage(page.max(1), page_size.clamp(1, 100));
+        let Rows::DirectPage(rows, total) = self.relationships.read(self.pool(), 0, query).await? else {
+            return Err(ServerError::Database("invalid Direct page".into()));
+        };
+        let total = u32::try_from(total).map_err(|_| ServerError::Database("Direct count overflow".into()))?;
+        Ok((rows.into_iter().map(|r| serde_json::json!({
+            "channel_id": r.0, "user1_id": r.1, "user2_id": r.2,
+            "created_at": r.3, "updated_at": r.4, "last_message_at": r.5,
+        })).collect(), total))
     }
 
-    /// 获取用户的好友列表（管理 API，通过私聊会话推断）
+    /// 管理端按已有私聊会话列出对方，独立于当前好友状态。
     pub async fn get_user_friends_admin(&self, user_id: u64) -> Result<Vec<u64>> {
-        let channels = sqlx::query!(
-            r#"
-            SELECT
-                direct_user1_id,
-                direct_user2_id
-            FROM privchat_channels
-            WHERE channel_type = 0
-              AND (direct_user1_id = $1 OR direct_user2_id = $1)
-            "#,
-            user_id as i64,
-        )
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询用户好友列表失败: {}", e)))?;
-
-        let mut friend_ids = Vec::new();
-        for conv in channels {
-            let friend_id = if conv.direct_user1_id.unwrap_or(0) as u64 == user_id {
-                conv.direct_user2_id.unwrap_or(0) as u64
-            } else {
-                conv.direct_user1_id.unwrap_or(0) as u64
-            };
-            friend_ids.push(friend_id);
-        }
-
-        Ok(friend_ids)
+        use privchat_logic::relationship::read::{Read, Rows};
+        let Rows::DirectPeers(ids) = self.relationships.read(self.pool(), user_id, Read::DirectPeers).await? else {
+            return Err(ServerError::Database("invalid Direct peers".into()));
+        };
+        Ok(ids.into_iter().map(|id| id as u64).collect())
     }
 
     fn presence_client(&self) -> Option<privchat_logic::presence::link::Client<'_>> {
@@ -1216,40 +1154,14 @@ impl ChannelService {
 
     /// 创建好友关系（管理 API）
     ///
-    /// 严格遵守 ADMIN_API_SPEC §1.4「Admin Path Convergence Rule」：
-    /// admin 仅负责 admin 特有的数据主表写入（跳过 pending，直接落 status=1），
-    /// direct channel 的建立 / 缓存同步 / user_channel 行补齐 / hidden 清理
-    /// 全部委托给与 RPC accept 共用的 `get_or_create_direct_channel`，
-    /// 禁止在 admin 路径自建平行 side-effect。
+    /// Logic 补齐有效好友行，重试仍进入公共 Direct 路径修复会话并保留隐藏状态。
     pub async fn create_friendship_admin(&self, user1_id: u64, user2_id: u64) -> Result<u64> {
         if user1_id == user2_id {
             return Err(ServerError::Validation("不能添加自己为好友".to_string()));
         }
 
-        // admin 特有：跳过 pending 流程，直接 upsert 双向 status=1
-        let mut pair = crate::regional::relationship::PairWrite::begin(self.pool(), user1_id, user2_id).await?;
-        let now = chrono::Utc::now().timestamp_millis();
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_friendships (
-                user_id, friend_id, status, source, source_id, request_message, created_at, updated_at
-            )
-            VALUES
-                ($1, $2, 1, NULL, NULL, NULL, $3, $3),
-                ($2, $1, 1, NULL, NULL, NULL, $3, $3)
-            ON CONFLICT (user_id, friend_id) DO UPDATE
-            SET status = 1,
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(user1_id as i64)
-        .bind(user2_id as i64)
-        .bind(now)
-        .execute(&mut *pair.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("写入好友关系失败: {}", e)))?;
-
-        pair.commit().await?;
+        self.relationships.changed(self.pool(), user1_id, user2_id,
+            privchat_logic::relationship::command::Action::AdminBefriend).await?;
         // direct channel 建立 + 完整 side-effect 编排收敛到主路径
         let (channel_id, created) = self
             .get_or_create_direct_channel(user1_id, user2_id, None, None)

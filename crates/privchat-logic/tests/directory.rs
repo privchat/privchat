@@ -3994,5 +3994,47 @@ async fn check_assistant(
     let other = Command::new(owner + 2, assistant, Action::ProvisionAssistant)?;
     let (denied, image) = remote(link, &other, regional).await?;
     assert!(denied == Outcome::AssistantDenied && image.is_none());
+    Box::pin(check_admin_friends(pool, link, regional, owner, assistant)).await
+}
+
+async fn check_admin_friends(
+    pool: &PgPool,
+    link: &privchat_internal::directory_link::moderation::Remote<'_>,
+    regional: bool,
+    owner: u64,
+    assistant: u64,
+) -> Result<()> {
+    use privchat_logic::relationship::{command::{remote, Action, Command, Outcome}, read::{self, Read, Rows}};
+    let peer = owner + 2;
+    sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status,source,alias) VALUES($1,$2,2,'qr','saved')")
+        .bind(owner as i64).bind(peer as i64).execute(pool).await?;
+    let cmd = Command::new(peer, owner, Action::AdminBefriend)?;
+    let (result, image) = remote(link, &cmd, regional).await?;
+    assert!(result == Outcome::Changed(true));
+    if regional {
+        let mut tx = pool.begin().await?;
+        privchat_logic::relationship::persist(&image.unwrap(), &mut tx).await?;
+        tx.commit().await?;
+    } else {
+        assert!(image.is_none());
+    }
+    let retry = Command::new(owner, peer, Action::AdminBefriend)?;
+    let (result, image) = remote(link, &retry, regional).await?;
+    assert!(result == Outcome::Changed(false) && image.is_none());
+    let Rows::Friendship(Some(row)) = read::remote(link, owner as i64, Read::Friendship(peer as i64), regional).await? else {
+        anyhow::bail!("missing restored friendship");
+    };
+    assert_eq!((row.2, row.3.as_deref(), row.5.as_deref()), (1, Some("qr"), Some("saved")));
+    let Rows::DirectPeers(ids) = read::remote(link, owner as i64, Read::DirectPeers, regional).await? else {
+        anyhow::bail!("missing Direct peers");
+    };
+    assert_eq!(ids, vec![assistant as i64]);
+    for page in [1, u32::MAX] {
+        let Rows::DirectPage(rows, total) = read::remote(link, 0, Read::DirectPage(page, 1), regional).await? else {
+            anyhow::bail!("missing Direct page");
+        };
+        assert!(total > 0);
+        assert_eq!(rows.len(), usize::from(page == 1));
+    }
     Ok(())
 }

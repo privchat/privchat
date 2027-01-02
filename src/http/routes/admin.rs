@@ -1242,12 +1242,12 @@ async fn list_friendships(
     let page = params
         .get("page")
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1);
+        .unwrap_or(1).max(1);
     let page_size = params
         .get("page_size")
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(20)
-        .min(100);
+        .clamp(1, 100);
 
     let (friendship_list, total) = state
         .channel_service

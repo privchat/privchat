@@ -23,6 +23,7 @@ pub type FriendRow = (
     i64,
     i64,
 );
+pub type DirectRow = (i64, i64, i64, i64, i64, Option<i64>);
 pub type BlockRow = (i64, i64, Option<String>, i64);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub enum Read {
     Blocks,
     Block(i64),
     Count,
+    DirectPage(u32, u32),
+    DirectPeers,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Rows {
@@ -42,11 +45,36 @@ pub enum Rows {
     Requests(Vec<RequestRow>),
     Blocks(Vec<BlockRow>),
     Count(i64),
+    DirectPage(Vec<DirectRow>, i64),
+    DirectPeers(Vec<i64>),
 }
 
 pub async fn load(pool: &PgPool, user: i64, read: Read) -> Result<Rows> {
+    if let Read::DirectPage(page, size) = read {
+        ensure!(
+            user == 0 && page > 0 && (1..=100).contains(&size),
+            "invalid direct page"
+        );
+        let mut tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let total = sqlx::query_scalar(
+            "SELECT count(channel_id) FROM privchat_channels WHERE channel_type=0",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let rows=sqlx::query_as("SELECT channel_id,direct_user1_id,direct_user2_id,created_at,updated_at,last_message_at
+            FROM privchat_channels WHERE channel_type=0 ORDER BY updated_at DESC,channel_id DESC LIMIT $1 OFFSET $2")
+            .bind(i64::from(size)).bind(i64::from(page-1)*i64::from(size)).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(Rows::DirectPage(rows, total));
+    }
     ensure!(user > 0, "invalid relationship reader");
     Ok(match read {
+        Read::DirectPage(..)=>unreachable!(),
+        Read::DirectPeers=>Rows::DirectPeers(sqlx::query_scalar("SELECT CASE WHEN direct_user1_id=$1 THEN direct_user2_id ELSE direct_user1_id END
+            FROM privchat_channels WHERE channel_type=0 AND (direct_user1_id=$1 OR direct_user2_id=$1) ORDER BY channel_id")
+            .bind(user).fetch_all(pool).await?),
         Read::Friends=>Rows::Friends(sqlx::query_scalar("SELECT /* relationship friends */ friend_id
              FROM privchat_friendships WHERE user_id=$1 AND status=1 ORDER BY updated_at DESC,friend_id")
              .bind(user).fetch_all(pool).await?),
@@ -180,6 +208,18 @@ mod link {
             .deserialize(&result.data)?;
         ensure!(
             match (&read, &rows) {
+                (Read::DirectPage(page, size), Rows::DirectPage(rows, total)) =>
+                    user == 0
+                        && *page > 0
+                        && (1..=100).contains(size)
+                        && *total >= 0
+                        && rows.len() as i64
+                            == (*total - i64::from(*page - 1) * i64::from(*size))
+                                .clamp(0, i64::from(*size))
+                        && rows.iter().all(|r| r.0 > 0 && r.1 > 0 && r.2 > 0)
+                        && rows.windows(2).all(|w| (w[0].4, w[0].0) > (w[1].4, w[1].0)),
+                (Read::DirectPeers, Rows::DirectPeers(ids)) =>
+                    user > 0 && ids.iter().all(|&id| id > 0),
                 (Read::Friends, Rows::Friends(ids)) => ids.iter().all(|&id| id > 0 && id != user),
                 (Read::Friendship(peer), Rows::Friendship(row)) =>
                     row.as_ref().is_none_or(|r| r.0 == user && r.1 == *peer),

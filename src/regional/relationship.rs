@@ -2,7 +2,7 @@
 use super::*;
 use crate::error::Result as ServiceResult;
 pub use privchat_logic::relationship::Relationship;
-use privchat_logic::relationship::{self as storage, Pending};
+use privchat_logic::relationship as storage;
 use sqlx::PgPool;
 
 use privchat_internal::directory_agent::View;
@@ -132,60 +132,10 @@ impl Writer {
     }
 }
 
-pub(crate) struct PairWrite {
-    pub(crate) tx: Transaction<'static, Postgres>,
-    pending: Option<Pending>,
-    _order: Option<OrderGuard>,
-}
-impl PairWrite {
-    pub(crate) async fn begin(pool: &PgPool, a: u64, b: u64) -> ServiceResult<Self> {
-        let guard = order().await.map_err(failure)?;
-        let mut tx = pool.begin().await.map_err(failure)?;
-        let pair = [a.min(b) as i64, a.max(b) as i64];
-        let pending = if guard.is_some() {
-            Some(
-                Pending::begin(&mut tx, pair, false)
-                    .await
-                    .map_err(failure)?,
-            )
-        } else {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                storage::lock_pair(&mut tx, pair),
-            )
-            .await
-            .map_err(failure)?
-            .map_err(failure)?;
-            None
-        };
-        Ok(Self {
-            tx,
-            pending,
-            _order: guard,
-        })
-    }
-    pub(crate) async fn commit(mut self) -> ServiceResult<()> {
-        let Some(pending) = self.pending else {
-            return self.tx.commit().await.map_err(failure);
-        };
-        let Some(change) = pending
-            .prepare(&mut self.tx, None)
-            .await
-            .map_err(failure)?
-        else {
-            return self.tx.rollback().await.map_err(failure);
-        };
-        let image = Image::Relationship(Box::new(change));
-        image.persist(&mut self.tx).await.map_err(failure)?;
-        self.tx.rollback().await.map_err(failure)?;
-        image.submit_projected().await.map_err(failure)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use privchat_logic::relationship::load_state;
+    use privchat_logic::relationship::{load_state, Pending};
     #[tokio::test]
     #[ignore = "requires migrated isolated PostgreSQL"]
     async fn regional_relationship_replay_in_postgres() -> Result<()> {

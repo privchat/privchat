@@ -39,6 +39,7 @@ pub enum Action {
     Block(Option<String>),
     Unblock,
     ProvisionAssistant,
+    AdminBefriend,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -101,6 +102,14 @@ impl Command {
         }
         let now = chrono::Utc::now().timestamp_millis();
         let changed = match &self.action {
+            AdminBefriend => {
+                sqlx::query("INSERT INTO privchat_friendships
+                    (user_id,friend_id,status,created_at,updated_at)
+                    VALUES ($1,$2,1,$3,$3), ($2,$1,1,$3,$3)
+                    ON CONFLICT (user_id,friend_id) DO UPDATE SET status=1,updated_at=EXCLUDED.updated_at
+                    WHERE privchat_friendships.status IS DISTINCT FROM 1")
+                    .bind(pair[0]).bind(pair[1]).bind(now).execute(&mut **tx).await?
+            }
             ProvisionAssistant => return super::assistant::provision(tx,a,b).await,
             Apply {
                 message,
@@ -269,7 +278,7 @@ fn validate(q: &Command, plan: bool, (outcome, image): &Reply) -> Result<()> {
             (&q.action, outcome),
             (Apply { .. }, Applied(_) | Blocked | AlreadyFriends)
                 | (Accept, Accepted(..) | Expired | AlreadyFriends)
-                | (Reject | Recall | Unblock, Changed(_))
+                | (Reject | Recall | Unblock | AdminBefriend, Changed(_))
                 | (Remove | Block(_), Changed(_) | Permanent)
                 | (Alias(_), Changed(_) | NotFriends)
         ),
@@ -307,7 +316,7 @@ fn validate(q: &Command, plan: bool, (outcome, image): &Reply) -> Result<()> {
             } else {
                 q.actor
             };
-            if !matches!(q.action, Accept | Remove) {
+            if !matches!(q.action, Accept | Remove | AdminBefriend) {
                 ensure!(
                     before.friends.iter().find(|r| r.user_id != owner)
                         == after.friends.iter().find(|r| r.user_id != owner),
@@ -336,6 +345,31 @@ fn validate(q: &Command, plan: bool, (outcome, image): &Reply) -> Result<()> {
                             && r.source_id == *id)
                             && after.friends.len() == 2
                             && after.friends.iter().all(|r| r.status == Some(1)),
+                    (AdminBefriend, Changed(true)) =>
+                        after.friends.len() == 2
+                            && after.friends.iter().all(|r| {
+                                r.status == Some(1)
+                                    && match before
+                                        .friends
+                                        .iter()
+                                        .find(|old| old.user_id == r.user_id)
+                                    {
+                                        Some(old) if old.status == Some(1) => old == r,
+                                        Some(old) => {
+                                            old.source == r.source
+                                                && old.source_id == r.source_id
+                                                && old.alias == r.alias
+                                                && old.created_at == r.created_at
+                                                && old.request_message == r.request_message
+                                        }
+                                        None => {
+                                            r.source.is_none()
+                                                && r.source_id.is_none()
+                                                && r.request_message.is_none()
+                                                && r.alias.is_none()
+                                        }
+                                    }
+                            }),
                     (Remove, _) => after.friends.iter().all(|r| r.status == Some(2)),
                     (Reject | Recall, _) =>
                         before
