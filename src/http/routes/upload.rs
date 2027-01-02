@@ -701,7 +701,7 @@ async fn complete_upload(
     // 按 manifest.transport 分流（§8.5）：S3 分支全程持同一把锁。
     if session.manifest().transport == crate::service::chunked_upload::TRANSPORT_S3_MULTIPART_V1 {
         let locked = Locked::acquire(session, std::time::Duration::from_secs(2)).await.map_err(proxy_error)?;
-        return super::upload_s3::s3_complete(&state, locked.session(), extra, &headers).await;
+        return super::upload_s3::s3_complete(&state, &locked, extra, &headers).await;
     }
     let _lock = lock_or_busy(&session).await?;
 

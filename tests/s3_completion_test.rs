@@ -1565,6 +1565,8 @@ async fn s3_complete_rejects_missing_frozen_storage_source() {
         rig.probe.set_object(blob_of(FILE_ID).as_slice());
         let (status, _) = call(&rig, post_complete(&token)).await;
         assert!(status.is_server_error(), "缺冻结存储源必须拒绝建行");
+        assert_eq!(rig.backend.abort_calls(), 0, "存储源未核对前不能中止 MPU");
+        assert_eq!(rig.probe.delete_calls(), 0);
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM privchat_file_uploads WHERE file_id = $1")
                 .bind(FILE_ID as i64)
@@ -1596,6 +1598,8 @@ async fn s3_complete_rejects_bucket_drift_against_frozen_source() {
         rig.probe.set_object(blob_of(FILE_ID).as_slice());
         let (status, _) = call(&rig, post_complete(&token)).await;
         assert!(status.is_server_error(), "bucket 不符必须拒绝建行");
+        assert_eq!(rig.backend.abort_calls(), 0, "存储源未核对前不能中止 MPU");
+        assert_eq!(rig.probe.delete_calls(), 0);
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM privchat_file_uploads WHERE file_id = $1")
                 .bind(FILE_ID as i64)

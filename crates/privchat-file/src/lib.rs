@@ -23,3 +23,4 @@ pub mod publication;
 pub mod attachment_verify;
 pub mod multipart;
 pub mod s3_control;
+pub mod s3_complete;
