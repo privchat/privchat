@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
             } else if push {
                 &[75, 76, 94, 95]
             } else if privacy {
-                &[19, 20, 24, 25, 83, 84, 94, 95]
+                &[19, 20, 22, 23, 24, 25, 83, 84, 94, 95]
             } else if rtc {
                 &[1, 94, 95]
             } else {
@@ -187,6 +187,23 @@ async fn main() -> Result<()> {
                 ensure!(response.code==0 && reply.metadata().is_empty(),"contact list failed {}",response.code);
                 let value:serde_json::Value=serde_json::from_slice(&response.data.unwrap_or_default())?;
                 ensure!(value==wanted,"unexpected contact list");
+            }
+            let peer=std::env::args().nth(4).ok_or_else(||anyhow::anyhow!("contact peer missing"))?.parse::<u64>()?;
+            let add="contact/blacklist/add";
+            let remove="contact/blacklist/remove";
+            for (method,path,target,expected) in [
+                (add,remove,peer,ErrorCode::ResourceNotFound.code() as i32),
+                (add,add,account.user_id,ErrorCode::InvalidParams.code() as i32),
+                (add,add,peer,0),(add,add,peer,0),(remove,remove,peer,0),(remove,remove,peer,0)
+            ] {
+                let metadata=session.request_metadata(1,method).map_err(|_|anyhow::anyhow!("missing blacklist write"))?;
+                let payload=encode_message(&RpcRequest{
+                    route:path.into(),body:serde_json::to_vec(&serde_json::json!({"user_id":peer,"blocked_user_id":target}))?
+                })?;
+                let reply=send(MessageType::RpcRequest,metadata.to_vec(),payload).await?;
+                let response:RpcResponse=decode_message(reply.payload())?;
+                ensure!(response.code==expected && reply.metadata().is_empty(),"blacklist write {method} code {}",response.code);
+                if expected==0 {ensure!(response.data.as_deref()==Some(b"true".as_slice()),"invalid blacklist reply");}
             }
             let friend = "contact/friend/check";
             let blacklist = "contact/blacklist/check";

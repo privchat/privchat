@@ -84,6 +84,18 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_block_write(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none() && self.channels.is_some(),
+            "standalone channel writer required"
+        );
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_block_write()?;
+        Ok(self)
+    }
+
     pub fn with_catalog_privacy_write(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none() && self.commits.is_some(),
@@ -150,8 +162,13 @@ impl ModerationService {
         );
         d.require_gate(who, req.token).await?;
         if privchat_internal::directory_link::catalog::requires_writer(req.method) {
-            return settings_write(
-                self.commits.as_ref().context("writer disabled")?,
+            let pool = if privchat_internal::directory_link::catalog::block_write(req.method) {
+                self.channels.as_ref()
+            } else {
+                self.commits.as_ref()
+            };
+            return fenced_write(
+                pool.context("writer disabled")?,
                 d,
                 who,
                 req,
@@ -263,8 +280,8 @@ impl Handler {
     }
 }
 
-/// Approved settings commands share a device and writer fence. No Msg lease secret leaves the writer.
-async fn settings_write(
+/// Approved settings and relationship commands share a device and writer fence. No Msg lease secret leaves the writer.
+async fn fenced_write(
     pool: &sqlx::PgPool,
     d: &Directory,
     who: &Principal,
@@ -281,7 +298,10 @@ async fn settings_write(
     use privchat_internal::{
         client_rpc::{RPCMessageRequest, RPCMessageResponse},
         directory::Role,
-        gate_routes::methods::{ACCOUNT_PRIVACY_UPDATE, DEVICE_PUSH_PREFERENCE_UPDATE},
+        gate_routes::methods::{
+            ACCOUNT_PRIVACY_UPDATE, CONTACT_BLACKLIST_ADD, CONTACT_BLACKLIST_REMOVE,
+            DEVICE_PUSH_PREFERENCE_UPDATE,
+        },
     };
     use privchat_protocol::ErrorCode;
     let writer = req.writer.as_ref().context("missing bound writer")?;
@@ -290,7 +310,13 @@ async fn settings_write(
         Err(message) => return RPCMessageResponse::error(400, message.into()).encode(),
     };
     let privacy = req.method == ACCOUNT_PRIVACY_UPDATE.id();
-    let method = if privacy {
+    use crate::relationship::command::{commit_checked, Action, Command, Outcome};
+    use privchat_protocol::rpc::{BlacklistAddRequest, BlacklistRemoveRequest};
+    let method = if req.method == CONTACT_BLACKLIST_ADD.id() {
+        CONTACT_BLACKLIST_ADD
+    } else if req.method == CONTACT_BLACKLIST_REMOVE.id() {
+        CONTACT_BLACKLIST_REMOVE
+    } else if privacy {
         ACCOUNT_PRIVACY_UPDATE
     } else {
         DEVICE_PUSH_PREFERENCE_UPDATE
@@ -303,10 +329,25 @@ async fn settings_write(
         .encode();
     }
     enum Change {
+        Relationship(Command),
         Privacy(crate::privacy::PrivacySettingsUpdate),
         Push(privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest),
     }
-    let parsed = if privacy {
+    let parsed = if method == CONTACT_BLACKLIST_ADD || method == CONTACT_BLACKLIST_REMOVE {
+        let args = if method == CONTACT_BLACKLIST_ADD {
+            serde_json::from_value::<BlacklistAddRequest>(input.body)
+                .map(|q| (q.blocked_user_id, Action::Block(None)))
+        } else {
+            serde_json::from_value::<BlacklistRemoveRequest>(input.body)
+                .map(|q| (q.blocked_user_id, Action::Unblock))
+        };
+        args.map_err(|e| format!("请求参数格式错误: {e}"))
+            .and_then(|(peer, action)| {
+                Command::new(binding.user, peer, action)
+                    .map(Change::Relationship)
+                    .map_err(|_| "无效的黑名单用户".to_owned())
+            })
+    } else if privacy {
         crate::privacy::rpc::parse_update(input.body).map(Change::Privacy)
     } else {
         preference::parse_update(input.body).map(Change::Push)
@@ -372,6 +413,18 @@ async fn settings_write(
     .fetch_one(&mut *tx)
     .await?;
     let value = match patch {
+        Change::Relationship(command) => match commit_checked(&mut tx, &command).await? {
+            Outcome::Changed(_) => serde_json::Value::Bool(true),
+            Outcome::Permanent => {
+                tx.rollback().await?;
+                return RPCMessageResponse::error(
+                    ErrorCode::PermissionDenied.code() as i32,
+                    "私人助理与主人的好友关系不可删除或拉黑".into(),
+                )
+                .encode();
+            }
+            _ => anyhow::bail!("unexpected blacklist outcome"),
+        },
         Change::Push(update) => preference::merge_bound(&mut tx, binding, update).await?,
         Change::Privacy(update) => crate::privacy::rpc::update_response(
             crate::privacy::patch(&mut tx, binding.user, update)

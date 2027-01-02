@@ -439,11 +439,17 @@ pub async fn execute(pool: &PgPool, q: &Command, plan: bool) -> Result<Reply> {
 #[cfg(feature = "directory-link")]
 pub(crate) async fn standalone(tx: &mut Transaction<'_, Postgres>, data: &[u8]) -> Result<Vec<u8>> {
     let q: Command = codec().deserialize(data)?;
+    let result = commit_checked(tx, &q).await?;
+    encode_reply(&q, false, (result, None))
+}
+
+#[cfg(feature = "directory-link")]
+pub(crate) async fn commit_checked(tx: &mut Transaction<'_, Postgres>, q: &Command) -> Result<Outcome> {
     q.check()?;
     lock_pair(tx, q.pair()).await?;
     let result: Reply = (q.commit_local(tx).await?, None);
-    validate(&q, false, &result)?;
-    encode_reply(&q, false, result)
+    validate(q, false, &result)?;
+    Ok(result.0)
 }
 
 #[cfg(feature = "directory-link")]

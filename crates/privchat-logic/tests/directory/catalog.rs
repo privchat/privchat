@@ -137,7 +137,7 @@ pub async fn preferences(
     let link = view.connect_catalog(&cfg).await?;
     assert_eq!(
         link.publication().ids(),
-        &[19, 20, 24, 25, 75, 76, 83, 84, 94, 95]
+        &[19, 20, 22, 23, 24, 25, 75, 76, 83, 84, 94, 95]
     );
     let user = 77835621i64;
     let device = Uuid::new_v4();
@@ -303,10 +303,6 @@ pub async fn preferences(
         .bind(user)
         .execute(pool)
         .await?;
-    sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
-        .bind(other)
-        .execute(pool)
-        .await?;
     let data = link
         .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
         .await?;
@@ -393,6 +389,45 @@ pub async fn preferences(
         writer.boot_id(),
     )
     .await?;
+    let block = |add: bool| {
+        encode_message(&RpcRequest {
+            route: if add {
+                "contact/blacklist/add"
+            } else {
+                "contact/blacklist/remove"
+            }
+            .into(),
+            body: serde_json::to_vec(&serde_json::json!({"user_id":1,"blocked_user_id":other}))
+                .unwrap(),
+        })
+        .unwrap()
+        .into()
+    };
+    let blocked = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM privchat_blacklist WHERE user_id=$1 AND blocked_user_id=$2)",
+        )
+        .bind(user)
+        .bind(other)
+        .fetch_one(pool)
+    };
+    for id in [22, 22, 23, 23] {
+        let raw = link
+            .forward_on(
+                Some(&target),
+                id,
+                &origin,
+                Uuid::new_v4(),
+                budget,
+                block(id == 22),
+                || true,
+            )
+            .await?;
+        let response: RpcResponse = decode_message(&raw)?;
+        assert_eq!(response.code, 0);
+        assert_eq!(response.data.unwrap(), b"true");
+        assert_eq!(blocked().await?, id == 22);
+    }
     let reply = link
         .forward_on(
             Some(&target),
@@ -425,6 +460,20 @@ pub async fn preferences(
         sqlx::query_scalar::<_,i64>("SELECT version FROM privchat_user_settings WHERE user_id=$1 AND setting_key='notifications.push'").bind(user).fetch_one(pool)
     };
     target.generation += 1;
+    assert!(link
+        .forward_on(
+            Some(&target),
+            22,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            block(true),
+            || true
+        )
+        .await
+        .is_err());
+    assert!(!blocked().await?);
+
     assert!(link
         .forward_on(
             Some(&target),
@@ -488,6 +537,19 @@ pub async fn preferences(
         .await
         .is_err());
     assert_eq!(stored().await?["allow_add_by_card"], true);
+    assert!(link
+        .forward_on(
+            Some(&target),
+            22,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            block(true),
+            || true
+        )
+        .await
+        .is_err());
+    assert!(!blocked().await?);
     writer.set_ready(true);
     tokio::time::timeout(Duration::from_secs(15), async {
         while view.targets().is_empty() || !writer.locally_ready() {
@@ -542,6 +604,23 @@ pub async fn preferences(
         .await
         .is_err());
     assert_eq!(version().await?, 2);
+    assert!(link
+        .forward_on(
+            Some(&target),
+            22,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            block(true),
+            || true
+        )
+        .await
+        .is_err());
+    assert!(!blocked().await?);
+    sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
+        .bind(other)
+        .execute(pool)
+        .await?;
     link.shutdown().await?;
     sqlx::query("DELETE FROM privchat_user_settings WHERE user_id=$1")
         .bind(user)

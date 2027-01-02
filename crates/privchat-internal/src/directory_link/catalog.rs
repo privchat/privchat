@@ -14,6 +14,8 @@ pub const STICKERS: &[Method] = &[
 pub const GATE_METHODS: &[Method] = &[
     methods::CALL_CAPABILITIES,
     methods::CONTACT_FRIEND_PENDING,
+    methods::CONTACT_BLACKLIST_ADD,
+    methods::CONTACT_BLACKLIST_REMOVE,
     methods::CONTACT_BLACKLIST_LIST,
     methods::CONTACT_FRIEND_CHECK,
     methods::CONTACT_BLACKLIST_CHECK,
@@ -30,8 +32,14 @@ pub const HEADER: &[u8] = b"PC/gate/catalog/1";
 pub const LIMIT: usize = 4096;
 pub const BIZ: u8 = 17;
 
+pub fn block_write(method: u16) -> bool {
+    method == methods::CONTACT_BLACKLIST_ADD.id()
+        || method == methods::CONTACT_BLACKLIST_REMOVE.id()
+}
+
 pub fn requires_writer(method: u16) -> bool {
-    method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()
+    block_write(method)
+        || method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()
         || method == methods::ACCOUNT_PRIVACY_UPDATE.id()
 }
 

@@ -64,6 +64,7 @@ pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
     lists: Option<sqlx::PgPool>,
+    block_write: bool,
     contacts: Option<sqlx::PgPool>,
     privacy_write: bool,
     push_write: bool,
@@ -77,6 +78,7 @@ impl CatalogEndpoint {
             catalog: StickerService::new(),
             published: Publication::local(Service::Logic, STICKERS, allow),
             lists: None,
+            block_write: false,
             contacts: None,
             privacy_write: false,
             push_write: false,
@@ -101,6 +103,13 @@ impl CatalogEndpoint {
     pub(crate) async fn enable_lists(&mut self, pool: &sqlx::PgPool) -> anyhow::Result<()> {
         crate::relationship::lists::verify(pool).await?;
         self.lists = Some(pool.clone());
+        self.publish();
+        Ok(())
+    }
+
+    pub(crate) fn enable_block_write(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.contacts.is_some(), "direct contact checks required");
+        self.block_write = true;
         self.publish();
         Ok(())
     }
@@ -145,6 +154,12 @@ impl CatalogEndpoint {
         .to_vec();
         if self.lists.is_some() {
             bound.extend([CONTACT_FRIEND_PENDING, CONTACT_BLACKLIST_LIST]);
+        }
+        if self.block_write {
+            use privchat_internal::gate_routes::methods::{
+                CONTACT_BLACKLIST_ADD, CONTACT_BLACKLIST_REMOVE,
+            };
+            bound.extend([CONTACT_BLACKLIST_ADD, CONTACT_BLACKLIST_REMOVE]);
         }
         if self.contacts.is_some() {
             bound.extend([CONTACT_FRIEND_CHECK, CONTACT_BLACKLIST_CHECK]);
