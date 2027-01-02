@@ -58,13 +58,24 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+pub const S3: &str = "s3_multipart_v1";
 pub const WHOLE: &str = "proxy_whole_v1";
 pub fn proxy_mode(mode: &str) -> bool {
     matches!(mode, "proxy_offset_v1" | WHOLE)
 }
+pub(crate) fn put_mode(b: &mut BytesMut, mode: &str) -> Result<()> {
+    match mode {
+        "proxy_offset_v1" => {}
+        WHOLE => b.put_u8(b'W'),
+        S3 => b.put_u8(b'S'),
+        _ => anyhow::bail!("unknown upload mode"),
+    }
+    Ok(())
+}
 pub(crate) fn mode_tail(b: &mut &[u8]) -> Result<String> {
     match *b {
         [] => Ok("proxy_offset_v1".into()),
+        [b'S'] => { *b = &[]; Ok(S3.into()) },
         [b'W'] => { *b = &[]; Ok(WHOLE.into()) },
         _ => anyhow::bail!("unknown upload mode"),
     }
@@ -103,8 +114,8 @@ impl Open {
     pub fn encode(&self) -> Result<Bytes> {
         let i = &self.input;
         ensure!(
-            proxy_mode(&i.transport) && i.s3.is_none(),
-            "not a proxy upload"
+            i.s3.is_none(),
+            "MPU must be assigned by File"
         );
         let mut b = BytesMut::with_capacity(384);
         b.extend_from_slice(self.epoch.as_bytes());
@@ -138,7 +149,7 @@ impl Open {
         ] {
             field(&mut b, v)?;
         }
-        if i.transport == WHOLE { b.put_u8(b'W'); }
+        put_mode(&mut b, &i.transport)?;
         ensure!(b.len() <= LIMIT, "oversized upload command");
         Ok(b.freeze())
     }

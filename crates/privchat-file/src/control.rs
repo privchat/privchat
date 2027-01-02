@@ -32,7 +32,7 @@ pub struct Config {
     ca: PathBuf,
     logic_fingerprints: Vec<String>,
     #[serde(default)]
-    read_sources: Vec<FileStorageSourceConfig>,
+    pub(super) read_sources: Vec<FileStorageSourceConfig>,
 }
 
 struct Handler {
@@ -185,19 +185,30 @@ impl SessionHandler for Handler {
                 let source = u32::from_be_bytes(body[..4].try_into()?);
                 let cmd = Open::decode(&body[4..])?;
                 ensure!(
-                    worker.accepts(source, cmd.input.encryption_key_id),
+                    worker.accepts(source, cmd.input.encryption_key_id, &cmd.input.transport),
                     "unsupported source or key"
                 );
                 cmd
             } else {
                 let cmd = Open::decode(p.payload())?;
-                ensure!(cmd.input.transport != privchat_internal::file_open::WHOLE, "private completion required");
+                ensure!(cmd.input.transport == "proxy_offset_v1", "private completion required");
                 cmd
             };
             ensure!(cmd.node == self.node, "wrong node");
             let digest = Sha256::digest(p.payload()).into();
             let root = self.root.clone();
             let view = self.lease.clone();
+            if cmd.input.transport == privchat_internal::file_open::S3 {
+                let wiring = self.worker.as_ref().and_then(|w| w.direct.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("S3 unavailable"))?;
+                let epoch = cmd.epoch;
+                let generation = cmd.generation;
+                let active = || view.locally_ready() && view.owns(epoch, generation);
+                ensure!(active(), "File lease changed");
+                let reply = wiring.open_owned(&root, cmd, digest).await?;
+                ensure!(active(), "File lease changed");
+                return Ok(reply);
+            }
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 ensure!(

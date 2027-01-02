@@ -1,4 +1,4 @@
-//! Fixed identity for a node-owned proxy upload. No bearer or site key crosses this link.
+//! Fixed identity for a node-owned upload. No bearer or site key crosses this link.
 use super::*;
 use crate::file_open::{field, take, text, NewSession};
 
@@ -13,13 +13,12 @@ impl Reservation {
     pub fn encode(&self) -> Result<Bytes> {
         let i = &self.input;
         ensure!(
-            crate::file_open::proxy_mode(&i.transport)
-                && i.s3.is_none()
+            i.s3.is_none()
                 && i.total_size > i.plaintext_size
                 && self.source <= i32::MAX as u32
                 && i.reserved_file_id > 0
                 && i.uploader_id > 0,
-            "invalid proxy reservation"
+            "invalid upload reservation"
         );
         let mut b = BytesMut::with_capacity(256);
         b.put_slice(&self.upload);
@@ -41,7 +40,7 @@ impl Reservation {
         for v in [&i.file_type, &i.business_type, &i.filename, &i.mime_type] {
             field(&mut b, v)?;
         }
-        if i.transport == crate::file_open::WHOLE { b.put_u8(b'W'); }
+        crate::file_open::put_mode(&mut b, &i.transport)?;
         ensure!(b.len() <= 8192, "oversized grant");
         Ok(b.freeze())
     }
@@ -76,7 +75,7 @@ impl Reservation {
         );
         Ok(value)
     }
-    pub fn path(&self, seal: &[u8; 32]) -> String {
+    pub fn path(&self, seal: Option<&[u8; 32]>) -> Result<String> {
         let dir = match self.input.file_type.as_str() {
             "image" => "images",
             "voice" => "voices",
@@ -84,14 +83,21 @@ impl Reservation {
             "other" => "others",
             _ => "files",
         };
-        let hash = hex::encode(seal);
-        format!(
+        let hash = if self.input.transport == crate::file_open::S3 {
+            let mut digest = [0; 32];
+            hex::decode_to_slice(&self.input.plaintext_sha256, &mut digest)?;
+            hex::encode(digest)
+        } else {
+            ensure!(crate::file_open::proxy_mode(&self.input.transport), "unknown transport");
+            hex::encode(seal.ok_or_else(|| anyhow::anyhow!("missing proxy seal"))?)
+        };
+        Ok(format!(
             "{dir}/{}/{}/{}-{}.bin",
             &hash[..2],
             &hash[2..4],
             hash,
             self.input.reserved_file_id
-        )
+        ))
     }
 }
 
@@ -241,4 +247,17 @@ fn publish_wire_requires_exact_frames() {
     *bad.last_mut().unwrap() = 2;
     assert!(decode(&bad).is_err());
     assert!(Outcome::decode(&[2, 0]).is_err());
+    assert!(q.path(None).is_err());
+    let proxy = q.encode().unwrap();
+    let mut direct = q;
+    direct.input.transport = crate::file_open::S3.into();
+    let wire = direct.encode().unwrap();
+    assert_eq!(&wire[..wire.len()-1], proxy.as_ref());
+    assert_eq!(wire.last(), Some(&b'S'));
+    let decoded = Reservation::decode(&wire).unwrap();
+    assert_eq!(decoded.input.transport, crate::file_open::S3);
+    assert_eq!(decoded.path(None).unwrap(), decoded.path(Some(&c.sealed)).unwrap());
+    let mut extra = wire.to_vec();
+    extra.push(b'W');
+    assert!(Reservation::decode(&extra).is_err());
 }

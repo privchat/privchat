@@ -632,3 +632,56 @@ async fn live_scanner_cleans_expired_session_with_real_wiring() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn live_owned_open_replays_exact_command_and_rejects_conflicts() {
+    use privchat_internal::file_open::{NewSession, Open, S3};
+    let Some(env) = live_env() else { return };
+    ensure_bucket(&env).await;
+    let mut source = source_config(&env, 1, Some(S3));
+    source.path_prefix = Some("owner-test".into());
+    let wiring = S3DirectUploadWiring::from_source(&source).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(chunked_upload::chunked_root(root)).unwrap();
+    std::fs::create_dir_all(root.join("open-claims")).unwrap();
+    let ids = chunked_upload::new_session_ids();
+    let token = format!("{}.{}", ids.upload_id, ids.secret);
+    let cmd = Open {
+        epoch: uuid::Uuid::new_v4(),
+        generation: 1,
+        issued: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+        node: "file-a".into(),
+        ids,
+        input: NewSession {
+            uploader_id: 23,
+            reserved_file_id: 121,
+            plaintext_sha256: "ab".repeat(32),
+            plaintext_size: 100,
+            total_size: 168,
+            format_version: 1,
+            encryption_key_id: 1,
+            chunk_plain_size: 65536,
+            file_type: "image".into(),
+            business_type: "message".into(),
+            filename: "test.png".into(),
+            mime_type: "image/png".into(),
+            transport: S3.into(),
+            s3: None,
+        },
+    };
+    let wire = cmd.encode().unwrap();
+    let digest = sha2::Sha256::digest(&wire).into();
+    let first = wiring.open_owned(root, Open::decode(&wire).unwrap(), digest).await.unwrap();
+    let retry = wiring.open_owned(root, Open::decode(&wire).unwrap(), digest).await.unwrap();
+    assert_eq!(first, retry);
+    assert_eq!(first.len(), 24);
+    assert!(wiring.open_owned(root, Open::decode(&wire).unwrap(), [0; 32]).await.is_err());
+    let mut proxy = wire.to_vec();
+    assert_eq!(proxy.pop(), Some(b'S'));
+    assert!(wiring.open_owned(root, Open::decode(&proxy).unwrap(), digest).await.is_err());
+    let session = chunked_upload::ChunkedSession::open(root, &token).unwrap();
+    let (_, _, reference) = privchat_file::s3_control::s3_reference_of(session.manifest()).unwrap();
+    wiring.backend.abort(&reference).await.unwrap();
+    assert_eq!(reference.final_key, format!("owner-test/images/ab/ab/{}-121.bin", "ab".repeat(32)));
+}

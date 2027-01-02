@@ -13,12 +13,14 @@ use std::collections::HashMap;
 #[serde(deny_unknown_fields)]
 pub struct Config {
     source: u32,
+    direct_source: Option<u32>,
     storage_root: PathBuf,
     download_key: Option<PathBuf>,
     base_urls: HashMap<u32, String>,
     keys: HashMap<u8, PathBuf>,
 }
 pub struct Worker {
+    pub(super) direct: Option<Arc<privchat_file::multipart::S3DirectUploadWiring>>,
     pub(super) origin: Option<super::origin::Origin>,
     source: u32,
     root: String,
@@ -27,12 +29,16 @@ pub struct Worker {
     keys: HashMap<u8, Vec<u8>>,
 }
 impl Worker {
-    pub(super) fn accepts(&self, source: u32, key_id: u8) -> bool {
-        self.source == source && self.keys.contains_key(&key_id)
+    pub(super) fn accepts(&self, source: u32, key_id: u8, mode: &str) -> bool {
+        self.keys.contains_key(&key_id) && if mode == privchat_internal::file_open::S3 {
+            self.direct.as_ref().is_some_and(|w| w.source_id == source)
+        } else {
+            self.source == source && privchat_internal::file_open::proxy_mode(mode)
+        }
     }
 }
 impl Config {
-    pub fn open(self, session_root: &std::path::Path) -> Result<Worker> {
+    pub fn open(self, session_root: &std::path::Path, sources: &[privchat_file::config::FileStorageSourceConfig]) -> Result<Worker> {
         let root = self.storage_root.canonicalize()?;
         ensure!(
             root.join("tmp/uploads").canonicalize()? == session_root,
@@ -80,7 +86,16 @@ impl Config {
         } else {
             None
         };
+        let direct = self.direct_source.map(|id| -> Result<_> {
+            let src = sources.iter().find(|s| s.id == id).context("missing S3 read source")?;
+            ensure!(id != self.source && id <= i32::MAX as u32 && self.base_urls.contains_key(&id)
+                && sources.iter().filter(|s| s.id == id).count() == 1
+                && src.endpoint.as_deref().is_some_and(|s| s.trim().starts_with("https://")),
+                "invalid S3 publication source");
+            Ok(Arc::new(privchat_file::multipart::S3DirectUploadWiring::from_source(src)?))
+        }).transpose()?;
         Ok(Worker {
+            direct,
             origin,
             source: self.source,
             root,
@@ -239,7 +254,7 @@ async fn run(
             let mut sealed = [0; 32];
             hex::decode_to_slice(&verified.sealed_sha256, &mut sealed)
                 .map_err(|_| Error::storage())?;
-            let path = query.path(&sealed);
+            let path = query.path(Some(&sealed)).map_err(|_| Error::storage())?;
             session
                 .begin_publication()
                 .await
@@ -270,7 +285,7 @@ async fn run(
         .get(&receipt.source)
         .ok_or_else(Error::unavailable)?;
     if marker.is_none() {
-        let redundant = query.path(&receipt.sealed);
+        let redundant = query.path(Some(&receipt.sealed)).map_err(|_| Error::storage())?;
         if redundant != receipt.path {
             worker
                 .op

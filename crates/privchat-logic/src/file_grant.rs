@@ -138,7 +138,7 @@ pub(crate) async fn resolve(
             tx.rollback().await?;
             return Ok(None);
         };
-        let path = q.path(&c.sealed);
+        let path = q.path(Some(&c.sealed))?;
         let i = q.input;
         let upload = PublishedUpload {
             file_id: id,

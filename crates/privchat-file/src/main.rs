@@ -265,7 +265,7 @@ async fn main() -> Result<()> {
     );
     let worker = cfg
         .completion
-        .map(|c| c.open(&root).map(Arc::new))
+        .map(|c| c.open(&root, cfg.control.as_ref().map_or(&[], |c| c.read_sources.as_slice())).map(Arc::new))
         .transpose()?;
     let mut app = Router::new();
     if worker.as_ref().is_some_and(|w| w.origin.is_some()) {
@@ -297,6 +297,7 @@ async fn main() -> Result<()> {
         .with_state(service);
     #[cfg(unix)]
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let direct = worker.as_ref().and_then(|w| w.direct.clone());
     let control = match cfg.control {
         Some(c) => Some(
             control::listener(
@@ -323,6 +324,11 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     continue;
                 };
+                if let Some(wiring) = &direct {
+                    wiring.recover_owned_anchors(&volume, &node, &|| {
+                        view.locally_ready() && view.projection_grant().ok() == Some(grant)
+                    }).await;
+                }
                 let owner = node.clone();
                 let root = volume.clone();
                 let lease = view.clone();
