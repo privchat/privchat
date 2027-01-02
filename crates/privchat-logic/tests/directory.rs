@@ -4122,6 +4122,28 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     let write = |user, action| reads.standalone_member(g,user,action);
     assert_eq!(write(peer, Invite {admin:false, inviter:peer}).await?, Denied);
     assert_eq!(write(peer, Invite {admin:true, inviter:owner}).await?, Applied);
+    let deadline=chrono::Utc::now().timestamp_millis()+600_000;
+    let mute = |operator, until| Moderate {operator,until};
+    let current = || sqlx::query_scalar::<_,Option<i64>>("SELECT mute_until FROM privchat_group_members
+        WHERE group_id=$1 AND user_id=$2").bind(g).bind(peer).fetch_one(reads.pool);
+    assert_eq!(write(owner,mute(peer,Some(deadline))).await?,Denied);
+    assert_eq!(write(peer,mute(peer,Some(deadline))).await?,Denied);
+    assert_eq!(write(peer,mute(owner,Some(deadline))).await?,Applied);
+    assert_eq!(write(peer,Expire(deadline)).await?,Missing);
+    assert_eq!(current().await?,Some(deadline));
+    let expired=deadline-610_000;
+    let seed = || sqlx::query("UPDATE privchat_group_members SET mute_until=$3 WHERE group_id=$1 AND user_id=$2")
+        .bind(g).bind(peer).bind(expired).execute(pool);
+    seed().await?;
+    assert_eq!(write(peer,mute(owner,Some(deadline))).await?,Applied);
+    assert_eq!(write(peer,Expire(expired)).await?,Missing);
+    assert_eq!(current().await?,Some(deadline));
+    assert_eq!(write(peer,mute(owner,None)).await?,Applied);
+    assert_eq!(current().await?,None);
+    seed().await?;
+    assert_eq!(write(peer,Expire(expired)).await?,Applied);
+    assert_eq!(write(peer,Expire(expired)).await?,Missing);
+    assert_eq!(current().await?,None);
     assert_eq!(write(peer, Kick(77100002)).await?, Denied);
     assert_eq!(write(peer, Kick(owner)).await?, Applied);
     assert_eq!(write(peer, Invite {admin:false, inviter:owner}).await?, Applied);

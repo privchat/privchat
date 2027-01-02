@@ -394,7 +394,7 @@ impl<'a> Query<'a> {
                 b.put_i64(after);
             }
             Self::StandaloneMember(data) => {
-                ensure!(data.len()==25, "invalid membership request");
+                ensure!(matches!((data.first().copied(), data.len()), (Some(1..=9),25) | (Some(10|11),33)), "invalid membership request");
                 b.put_u8(117);
                 b.put_slice(data);
             }
@@ -704,7 +704,7 @@ impl<'a> Query<'a> {
             return Ok((token, Self::CallBinding(r.0, kind == 49)));
         }
         if kind == 117 {
-            ensure!(r.0.len()==25, "invalid membership request");
+            ensure!(matches!((r.0.first().copied(), r.0.len()), (Some(1..=9),25) | (Some(10|11),33)), "invalid membership request");
             return Ok((token, Self::StandaloneMember(r.0)));
         }
         if matches!(kind, 115 | 116) {

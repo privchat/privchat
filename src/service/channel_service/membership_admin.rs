@@ -20,6 +20,37 @@ impl ChannelService {
             )),
         }
     }
+    pub(crate) async fn expire_member_mute(
+        &self,
+        group: u64,
+        user: u64,
+        expected: i64,
+    ) -> Result<()> {
+        match self
+            .apply_membership(group, user, Action::Expire(expected))
+            .await?
+        {
+            Outcome::Applied | Outcome::Missing => Ok(()),
+            _ => Err(ServerError::Validation("invalid mute expiry".into())),
+        }
+    }
+    pub(crate) async fn moderate_member(
+        &self,
+        group: u64,
+        user: u64,
+        operator: u64,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<()> {
+        self.change_membership(
+            group,
+            user,
+            Action::Moderate {
+                operator: id(operator)?,
+                until: until.map(|t| t.timestamp_millis()),
+            },
+        )
+        .await
+    }
     pub(crate) async fn invite_member(
         &self,
         group: u64,
@@ -58,6 +89,8 @@ impl ChannelService {
             id(user)?
         };
         let change = match action {
+            Action::Moderate { operator, until } => Change::Moderate { operator, until },
+            Action::Expire(expected) => Change::ExpireMute { expected },
             Action::Add => Change::Join {
                 role: 2,
                 inviter: None,

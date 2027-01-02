@@ -18,13 +18,15 @@ pub enum Action {
     Add,
     Invite { admin: bool, inviter: i64 },
     Kick(i64),
+    Moderate { operator: i64, until: Option<i64> },
+    Expire(i64),
     Remove,
     Role { admin: bool, operator: Option<i64> },
     Transfer(i64),
     Dissolve,
 }
 impl Action {
-    fn encode(self, group: i64, user: i64) -> Result<[u8; 25]> {
+    fn encode(self, group: i64, user: i64) -> Result<Vec<u8>> {
         let (op, actor) = match self {
             Self::Invite { admin, inviter } => {
                 ensure!(inviter > 0, "invalid inviter");
@@ -33,6 +35,17 @@ impl Action {
             Self::Kick(actor) => {
                 ensure!(actor > 0, "invalid moderator");
                 (9, actor)
+            }
+            Self::Moderate { operator, until } => {
+                ensure!(
+                    operator > 0 && until.is_none_or(|t| t > 0),
+                    "invalid moderator or deadline"
+                );
+                (10, operator)
+            }
+            Self::Expire(expected) => {
+                ensure!(expected > 0, "invalid expiry");
+                (11, 0)
             }
             Self::Add => (1, 0),
             Self::Remove => (2, 0),
@@ -50,27 +63,47 @@ impl Action {
             group > 0 && if op == 6 { user == 0 } else { user > 0 },
             "invalid membership subject"
         );
-        let mut buf = [0; 25];
-        buf[0] = op;
-        buf[1..9].copy_from_slice(&group.to_be_bytes());
-        buf[9..17].copy_from_slice(&user.to_be_bytes());
-        buf[17..].copy_from_slice(&actor.to_be_bytes());
+        let mut buf = Vec::with_capacity(33);
+        buf.push(op);
+        for field in [group, user, actor] {
+            buf.extend_from_slice(&field.to_be_bytes());
+        }
+        match self {
+            Self::Moderate { until, .. } => {
+                buf.extend_from_slice(&until.unwrap_or_default().to_be_bytes())
+            }
+            Self::Expire(expected) => buf.extend_from_slice(&expected.to_be_bytes()),
+            _ => {}
+        }
         Ok(buf)
     }
 }
 
 async fn apply(tx: &mut Transaction<'_, Postgres>, data: &[u8]) -> Result<Outcome> {
-    ensure!(data.len() == 25, "invalid membership frame");
+    ensure!(
+        matches!(
+            (data.first().copied(), data.len()),
+            (Some(1..=9), 25) | (Some(10 | 11), 33)
+        ),
+        "invalid membership frame"
+    );
     let group = i64::from_be_bytes(data[1..9].try_into()?);
     let user = i64::from_be_bytes(data[9..17].try_into()?);
-    let actor = i64::from_be_bytes(data[17..].try_into()?);
+    let actor = i64::from_be_bytes(data[17..25].try_into()?);
     let op = data[0];
+    let deadline = if op >= 10 {
+        i64::from_be_bytes(data[25..].try_into()?)
+    } else {
+        0
+    };
     ensure!(
         group > 0
             && match op {
                 1 | 2 => user > 0 && actor == 0,
                 3 | 4 => user > 0 && actor >= 0,
                 5 | 7..=9 => user > 0 && actor > 0,
+                10 => user > 0 && actor > 0 && deadline >= 0,
+                11 => user > 0 && actor == 0 && deadline > 0,
                 6 => user == 0 && actor == 0,
                 _ => false,
             },
@@ -127,6 +160,31 @@ async fn apply(tx: &mut Transaction<'_, Postgres>, data: &[u8]) -> Result<Outcom
         5 if role.is_none() => return Ok(Outcome::Invalid),
         5 => Change::Transfer { previous: actor },
         6 => Change::AdminDissolve,
+        10 | 11 if role.is_none() => return Ok(Outcome::Missing),
+        10 => {
+            let actor_role: Option<i16>=sqlx::query_scalar("SELECT role FROM privchat_group_members WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL FOR SHARE")
+                .bind(group).bind(actor).fetch_optional(&mut **tx).await?;
+            let Some(r @ (0 | 1)) = actor_role else {
+                return Ok(Outcome::Denied);
+            };
+            if (r == 0) != (owner == actor)
+                || user == owner
+                || super::can_moderate_mute(
+                    actor as u64,
+                    user as u64,
+                    super::MemberRole::from_i16(r),
+                    super::MemberRole::from_i16(role.unwrap()),
+                )
+                .is_err()
+            {
+                return Ok(Outcome::Denied);
+            }
+            Change::Moderate {
+                operator: actor,
+                until: (deadline > 0).then_some(deadline),
+            }
+        }
+        11 => Change::ExpireMute { expected: deadline },
         _ => unreachable!(),
     };
     let target = if op == 6 { owner } else { user };
@@ -166,10 +224,10 @@ impl crate::channel::entities::Reads<'_> {
                 "membership lease changed"
             );
             ensure!(
-                reply.len() == 26 && reply[..25] == data,
+                reply.len() == data.len() + 1 && reply.starts_with(&data),
                 "wrong membership reply"
             );
-            return Ok(match reply[25] {
+            return Ok(match reply[data.len()] {
                 0 => Outcome::Applied,
                 1 => Outcome::Duplicate,
                 2 => Outcome::Missing,

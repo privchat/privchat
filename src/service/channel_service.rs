@@ -333,165 +333,6 @@ impl ChannelService {
         Ok(())
     }
 
-    async fn ensure_user_channel_rows(&self, channel_id: u64, user_ids: &[u64]) -> Result<()> {
-        let now = chrono::Utc::now().timestamp_millis();
-
-        for user_id in user_ids {
-            sqlx::query(
-                r#"
-                INSERT INTO privchat_user_channels (
-                    user_id,
-                    channel_id,
-                    unread_count,
-                    is_pinned,
-                    is_muted,
-                    updated_at
-                )
-                VALUES ($1, $2, 0, false, false, $3)
-                ON CONFLICT (user_id, channel_id) DO NOTHING
-                "#,
-            )
-            .bind(*user_id as i64)
-            .bind(channel_id as i64)
-            .bind(now)
-            .execute(self.pool())
-            .await
-            .map_err(|e| {
-                ServerError::Database(format!(
-                    "ensure privchat_user_channels failed for user={} channel={}: {}",
-                    user_id, channel_id, e
-                ))
-            })?;
-        }
-
-        Ok(())
-    }
-
-    pub async fn increment_user_channel_unread(
-        &self,
-        channel_id: u64,
-        user_ids: &[u64],
-        count: i32,
-    ) -> Result<()> {
-        // The regional projector updates the badge atomically with the cursor.
-        if crate::regional::enabled() {
-            return Ok(());
-        }
-        if user_ids.is_empty() || count <= 0 {
-            return Ok(());
-        }
-
-        let now = chrono::Utc::now().timestamp_millis();
-        let user_ids: Vec<i64> = user_ids.iter().map(|id| *id as i64).collect();
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_user_channels (
-                user_id, channel_id, unread_count, is_pinned, is_muted, updated_at
-            )
-            SELECT user_id, $2, $3, false, false, $4
-            FROM UNNEST($1::BIGINT[]) AS users(user_id)
-            ON CONFLICT (user_id, channel_id) DO UPDATE SET
-                unread_count = GREATEST(
-                    0,
-                    privchat_user_channels.unread_count + EXCLUDED.unread_count
-                ),
-                updated_at = EXCLUDED.updated_at
-            "#,
-        )
-        .bind(&user_ids)
-        .bind(channel_id as i64)
-        .bind(count)
-        .bind(now)
-        .execute(self.pool())
-        .await
-        .map_err(|e| {
-            ServerError::Database(format!(
-                "batch increment privchat_user_channels unread failed for channel={}: {}",
-                channel_id, e
-            ))
-        })?;
-
-        Ok(())
-    }
-
-    /// 一条消息被撤回后，把它从**还没读到它的那些人**的未读里扣掉。
-    ///
-    /// 撤回的消息不该继续占角标：对方点进去只会看到「消息已撤回」，没有东西可读。
-    /// 服务端这一份 `privchat_user_channels.unread_count` 是推送角标（APNs badge）的来源，
-    /// 不跟着减的话，客户端本地修好了，锁屏上的数字还是错的。
-    ///
-    /// 🔴 必须按读游标逐人区分，不能对全体成员一律减一。已经读过这条消息的人，他的未读
-    /// 是由**其它**消息构成的——给他减一是拿别人的账扣他的数。判据是
-    /// `last_read_pts < 被撤回消息的 pts`；没有游标行等于一条都没读过，视为未读。
-    ///
-    /// 发送者不在扣减范围内：自己发的消息从来没进过自己的角标。
-    pub async fn discount_unread_for_revoked_message(
-        &self,
-        channel_id: u64,
-        message_pts: i64,
-        sender_id: u64,
-    ) -> Result<()> {
-        // The regional projector updates the badge atomically with the cursor.
-        if crate::regional::enabled() {
-            return Ok(());
-        }
-        sqlx::query(
-            r#"
-            UPDATE privchat_user_channels uc
-            SET unread_count = GREATEST(0, uc.unread_count - 1),
-                updated_at = $3
-            WHERE uc.channel_id = $1
-              AND uc.user_id <> $2
-              AND uc.unread_count > 0
-              AND COALESCE((
-                    SELECT rc.last_read_pts
-                    FROM privchat_channel_read_cursor rc
-                    WHERE rc.user_id = uc.user_id
-                      AND rc.channel_id = uc.channel_id
-                  ), 0) < $4
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(sender_id as i64)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .bind(message_pts)
-        .execute(self.pool())
-        .await
-        .map_err(|e| {
-            ServerError::Database(format!(
-                "discount unread for revoked message failed channel={channel_id}: {e}"
-            ))
-        })?;
-        Ok(())
-    }
-
-    pub async fn clear_user_channel_unread(&self, user_id: u64, channel_id: u64) -> Result<()> {
-        self.ensure_user_channel_rows(channel_id, &[user_id])
-            .await?;
-
-        sqlx::query(
-            r#"
-            UPDATE privchat_user_channels
-            SET unread_count = 0,
-                updated_at = $3
-            WHERE user_id = $1 AND channel_id = $2
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(channel_id as i64)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(self.pool())
-        .await
-        .map_err(|e| {
-            ServerError::Database(format!(
-                "clear privchat_user_channels unread failed for user={} channel={}: {}",
-                user_id, channel_id, e
-            ))
-        })?;
-
-        Ok(())
-    }
-
     // =====================================================
     // 管理 API 方法
     // =====================================================
@@ -1168,43 +1009,12 @@ impl ChannelService {
         role: Option<MemberRole>,
     ) -> Result<bool> {
         let current = self.get_channel(&channel_id).await?;
-        if current.channel_type == ChannelType::Group {
-            if !current.is_active() || !current.metadata.allow_invite || !matches!(role, None | Some(MemberRole::Member)) {
-                return Ok(false);
-            }
-            return self.ordinary_membership(channel_id,user_id,true).await;
-        }
-        let mut channels = self.channels.write().await;
-
-        let channel = match channels.get_mut(&channel_id) {
-            Some(c) => c,
-            None => return Ok(false),
-        };
-
-        if !channel.is_active() {
+        if current.channel_type != ChannelType::Group || !current.is_active()
+            || !current.metadata.allow_invite || !matches!(role, None | Some(MemberRole::Member))
+        {
             return Ok(false);
         }
-        if channel.channel_type == ChannelType::Group {return Ok(false)}
-        if let Err(error) = channel.add_member(user_id, role) {
-            warn!(
-                "Failed to add user {} to channel {}: {}",
-                user_id, channel_id, error
-            );
-            return Ok(false);
-        }
-        drop(channels);
-
-        self.ensure_user_channel_rows(channel_id, &[user_id])
-            .await?;
-
-        let mut user_channels = self.user_channels.write().await;
-        user_channels
-            .entry(user_id)
-            .or_insert_with(Vec::new)
-            .push(channel_id);
-
-        info!("User {} joined channel {}", user_id, channel_id);
-        Ok(true)
+        self.ordinary_membership(channel_id, user_id, true).await
     }
 
     /// #72A.1 群审批原子提交：CAS 把 pending 申请置 approved + **同一 DB 事务内**加群成员 + 重算 member_count。
@@ -1242,33 +1052,10 @@ impl ChannelService {
     /// 离开会话
     pub async fn leave_channel(&self, channel_id: u64, user_id: u64) -> Result<bool> {
         let current = self.get_channel(&channel_id).await?;
-        if current.channel_type == ChannelType::Group {
-            return self.ordinary_membership(channel_id,user_id,false).await;
-        }
-        let mut channels = self.channels.write().await;
-
-        let channel = match channels.get_mut(&channel_id) {
-            Some(c) => c,
-            None => return Ok(false),
-        };
-
-        if channel.channel_type == ChannelType::Group {return Ok(false)}
-        if let Err(error) = channel.remove_member(&user_id) {
-            warn!(
-                "Failed to remove user {} from channel {}: {}",
-                user_id, channel_id, error
-            );
+        if current.channel_type != ChannelType::Group {
             return Ok(false);
         }
-        drop(channels);
-
-        let mut user_channels = self.user_channels.write().await;
-        if let Some(conv_list) = user_channels.get_mut(&user_id) {
-            conv_list.retain(|id| *id != channel_id);
-        }
-
-        info!("User {} left channel {}", user_id, channel_id);
-        Ok(true)
+        self.ordinary_membership(channel_id, user_id, false).await
     }
 
     /// 更新会话信息
@@ -1887,127 +1674,6 @@ impl ChannelService {
             .map_err(|e| ServerError::Internal(format!("添加成员失败: {}", e)))
     }
 
-    /// 设置成员角色
-    pub async fn set_member_role(
-        &self,
-        channel_id: &u64,
-        user_id: &u64,
-        role: crate::model::channel::MemberRole,
-    ) -> Result<()> {
-        let mut channels = self.channels.write().await;
-        if let Some(channel) = channels.get_mut(channel_id) {
-            channel
-                .update_member_role(user_id, role)
-                .map_err(|e| ServerError::Validation(e))?;
-            Ok(())
-        } else {
-            Err(ServerError::NotFound(format!(
-                "Channel not found: {}",
-                channel_id
-            )))
-        }
-    }
-
-    pub(crate) async fn expire_member_mute(
-        &self, channel: u64, user: u64, expected: i64,
-    ) -> Result<()> {
-        if regional::enabled() {
-            return self.regional_membership(channel, user, Change::ExpireMute { expected }).await.map(|_| ());
-        }
-        // Hold the cache lock only after the conditional write. A concurrent
-        // renewal can replace this cache entry before we reacquire the lock.
-        let now = chrono::Utc::now().timestamp_millis();
-        let changed = sqlx::query("UPDATE privchat_group_members SET mute_until=NULL,updated_at=$4
-            WHERE group_id=$1 AND user_id=$2 AND left_at IS NULL AND mute_until=$3 AND mute_until<=$4")
-            .bind(channel as i64).bind(user as i64).bind(expected).bind(now)
-            .execute(self.pool()).await.map_err(regional::failure)?;
-        if changed.rows_affected() == 1 {
-            let mut channels = self.channels.write().await;
-            if let Some(m) = channels.get_mut(&channel).and_then(|c| c.members.get_mut(&user)) {
-                if m.mute_until.map(|t| t.timestamp_millis()) == Some(expected) {
-                    m.mute_until = None;
-                    m.is_muted = false;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn moderate_member(
-        &self, channel: u64, user: u64, operator: u64,
-        until: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<()> {
-        if regional::enabled() {
-            return self.regional_membership(channel, user, Change::Moderate {
-                operator: operator as i64, until: until.map(|t| t.timestamp_millis()),
-            }).await.map(|_| ());
-        }
-        self.set_member_muted(&channel, &user, until.is_some(), until).await
-    }
-
-    /// 设置成员禁言状态
-    pub async fn set_member_muted(
-        &self,
-        channel_id: &u64,
-        user_id: &u64,
-        muted: bool,
-        mute_until: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<()> {
-        // 存储约定：mute_until NULL = 未禁言；「永久」必须编码为远期时间戳
-        // （RPC 层用 now+100 年）。muted=true + None 会被存成 NULL、跨重启即失效——
-        // 拦下未来新调用方误用。
-        if muted && mute_until.is_none() {
-            warn!(
-                "set_member_muted(muted=true, mute_until=None) 会退化为未禁言，\
-                 永久禁言请传远期时间戳: channel={} user={}",
-                channel_id, user_id
-            );
-        }
-        let mute_until_ms = if muted {
-            mute_until.map(|ts| ts.timestamp_millis())
-        } else {
-            None
-        };
-        if regional::enabled() {
-            return Err(ServerError::Validation("regional mute requires a moderator".into()));
-        } else {
-            sqlx::query(
-                r#"
-                UPDATE privchat_group_members
-                SET mute_until = $3,
-                    updated_at = $4
-                WHERE group_id = $1 AND user_id = $2 AND left_at IS NULL
-                "#,
-            )
-            .bind(*channel_id as i64)
-            .bind(*user_id as i64)
-            .bind(mute_until_ms)
-            .bind(chrono::Utc::now().timestamp_millis())
-            .execute(self.pool())
-            .await
-            .map_err(|e| ServerError::Database(format!("更新群成员禁言状态失败: {}", e)))?;
-        }
-
-        let mut channels = self.channels.write().await;
-        if let Some(channel) = channels.get_mut(channel_id) {
-            if let Some(member) = channel.members.get_mut(user_id) {
-                member.is_muted = muted;
-                member.mute_until = if muted { mute_until } else { None };
-                Ok(())
-            } else {
-                Err(ServerError::NotFound(format!(
-                    "Member not found in channel: {}",
-                    channel_id
-                )))
-            }
-        } else {
-            Err(ServerError::NotFound(format!(
-                "Channel not found: {}",
-                channel_id
-            )))
-        }
-    }
-
     /// 离开频道（兼容方法，接受引用参数）
     pub async fn leave_channel_ref(&self, channel_id: &u64, user_id: &u64) -> Result<()> {
         self.leave_channel(*channel_id, *user_id)
@@ -2054,108 +1720,6 @@ impl ChannelService {
 
     pub async fn invalidate_group_profile_cache(&self, group_id: u64) {
         self.channels.write().await.retain(|_, channel| channel.group_id != Some(group_id));
-    }
-
-    /// 更新频道元数据
-    pub async fn update_channel_metadata(
-        &self,
-        channel_id: &u64,
-        name: Option<String>,
-        description: Option<String>,
-        avatar_url: Option<String>,
-    ) -> Result<bool> {
-        let channel = self.get_channel(channel_id).await?;
-        if channel.channel_type == ChannelType::Group {
-            let group_id = channel.group_id.unwrap_or(*channel_id);
-            let changed = self.persist_group_profile(group_id, name, description, avatar_url)
-                .await?;
-            // Rehydrate from the authoritative group row rather than retaining a
-            // potentially stale full snapshot after concurrent partial writes.
-            self.channels.write().await.remove(channel_id);
-            self.get_channel(channel_id).await?;
-            return Ok(changed);
-        }
-        let mut channels = self.channels.write().await;
-        if let Some(channel) = channels.get_mut(channel_id) {
-            if let Some(name) = name {
-                channel.metadata.name = Some(name);
-            }
-            if let Some(description) = description {
-                channel.metadata.description = Some(description);
-            }
-            if let Some(avatar_url) = avatar_url {
-                channel.metadata.avatar_url = Some(avatar_url);
-            }
-            channel.updated_at = chrono::Utc::now();
-            Ok(true)
-        } else {
-            Err(ServerError::NotFound(format!(
-                "Channel not found: {}",
-                channel_id
-            )))
-        }
-    }
-
-    /// Persist a partial group profile; omitted fields preserve existing values.
-    pub async fn persist_group_profile(
-        &self,
-        group_id: u64,
-        name: Option<String>,
-        description: Option<String>,
-        avatar_url: Option<String>,
-    ) -> Result<bool> {
-        if regional::enabled() {
-            return Err(ServerError::Validation("regional group profile requires an operator".into()));
-        }
-        let result = sqlx::query(
-            "UPDATE privchat_groups SET \
-             name = COALESCE($2, name), description = COALESCE($3, description), \
-             avatar_url = COALESCE($4, avatar_url), updated_at = now_millis() \
-             WHERE group_id = $1 AND ( \
-               ($2::text IS NOT NULL AND name IS DISTINCT FROM $2) OR \
-               ($3::text IS NOT NULL AND description IS DISTINCT FROM $3) OR \
-               ($4::text IS NOT NULL AND avatar_url IS DISTINCT FROM $4))",
-        )
-        .bind(group_id as i64)
-        .bind(name)
-        .bind(description)
-        .bind(avatar_url)
-        .execute(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("更新群资料失败: {}", e)))?;
-        if result.rows_affected() > 0 {
-            return Ok(true);
-        }
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM privchat_groups WHERE group_id = $1)",
-        )
-        .bind(group_id as i64)
-        .fetch_one(self.pool())
-        .await
-        .map_err(|e| ServerError::Database(format!("查询群资料失败: {}", e)))?;
-        if !exists {
-            return Err(ServerError::NotFound(format!("Group not found: {}", group_id)));
-        }
-        Ok(false)
-    }
-
-    /// 设置频道公告
-    pub async fn set_channel_announcement(
-        &self,
-        channel_id: &u64,
-        announcement: Option<String>,
-    ) -> Result<()> {
-        let mut channels = self.channels.write().await;
-        if let Some(channel) = channels.get_mut(channel_id) {
-            channel.metadata.announcement = announcement;
-            channel.updated_at = chrono::Utc::now();
-            Ok(())
-        } else {
-            Err(ServerError::NotFound(format!(
-                "Channel not found: {}",
-                channel_id
-            )))
-        }
     }
 
     /// 设置频道全员禁言
@@ -2854,35 +2418,18 @@ mod tests {
             return;
         };
         let owner_id = 9_170_001_u64;
-        // 005 迁移统一 channel/group id 空间后，群会话必须 channel_id == group_id。
-        let group_id = 9_170_101_u64;
-        let channel_id = group_id;
-
-        cleanup_channel(&service, channel_id).await;
-        cleanup_group(&service, group_id).await;
         cleanup_user(&service, owner_id).await;
-
         ensure_user(&service, owner_id, "channel_sync_unread_owner").await;
-        ensure_group(&service, group_id, owner_id, "channel-sync-unread-group").await;
-        // DB 编码 channel_type：0=Direct、1=Group（wire 编码才是 1/2），
-        // 且 privchat_channels_check 要求群会话 group_id 非空、direct_user 为空。
-        sqlx::query(
-            r#"
-            INSERT INTO privchat_channels (channel_id, channel_type, group_id)
-            VALUES ($1, 1, $2)
-            ON CONFLICT (channel_id) DO UPDATE
-            SET group_id = EXCLUDED.group_id
-            "#,
-        )
-        .bind(channel_id as i64)
-        .bind(group_id as i64)
-        .execute(service.pool())
-        .await
-        .expect("ensure channel");
-        service
-            .ensure_user_channel_rows(channel_id, &[owner_id])
-            .await
-            .expect("ensure user channel row");
+        let group = service.create_channel(owner_id, CreateChannelRequest {
+            channel_type: ChannelType::Group,
+            name: Some("channel-sync-unread-group".into()),
+            description: None,
+            member_ids: vec![],
+            is_public: None,
+            max_members: None,
+        }).await.unwrap();
+        let group_id = group.channel.id;
+        let channel_id = group_id;
 
         let before = sqlx::query(
             "SELECT unread_count, sync_version FROM privchat_user_channels WHERE user_id = $1 AND channel_id = $2",
@@ -2895,10 +2442,16 @@ mod tests {
         assert_eq!(before.get::<i32, _>("unread_count"), 0);
         let before_sync_version = before.get::<i64, _>("sync_version");
 
-        service
-            .increment_user_channel_unread(channel_id, &[owner_id], 1)
-            .await
-            .expect("increment unread");
+        // Seed a pending badge and head together. The read below must
+        // consume it via the same transaction as an actual read receipt.
+        let mut tx = service.pool().begin().await.unwrap();
+        sqlx::query("INSERT INTO privchat_channel_pts(channel_id,current_pts,created_at,updated_at)
+            VALUES($1,1,$2,$2) ON CONFLICT(channel_id) DO UPDATE SET current_pts=1")
+            .bind(channel_id as i64).bind(chrono::Utc::now().timestamp_millis())
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE privchat_user_channels SET unread_count=1 WHERE user_id=$1 AND channel_id=$2")
+            .bind(owner_id as i64).bind(channel_id as i64).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
 
         let response = service
             .sync_entities_page_for_channels(owner_id, None, None, 20)
@@ -2917,10 +2470,12 @@ mod tests {
             .unwrap_or(-1);
         assert_eq!(unread_after_increment, 1);
 
-        service
-            .clear_user_channel_unread(owner_id, channel_id)
-            .await
-            .expect("clear unread");
+        let (cursor, unread) = privchat_logic::read_cursor::standalone_advance(
+            service.pool(), owner_id as i64, channel_id as i64, 1,
+            privchat_internal::group_record::SYSTEM_MESSAGE_TYPE as i16,
+        ).await.unwrap().expect("active group owner");
+        assert!(cursor.advanced);
+        assert_eq!((cursor.last_read_pts, unread), (1, 0));
 
         let after = sqlx::query(
             "SELECT unread_count, sync_version FROM privchat_user_channels WHERE user_id = $1 AND channel_id = $2",
