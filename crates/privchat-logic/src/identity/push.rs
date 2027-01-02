@@ -5,6 +5,8 @@ use privchat_internal::session_record::push::Stamp;
 pub use privchat_internal::session_record::push::{Device, Push};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
+pub mod context;
+pub mod preference;
 pub const PUSH_PREFERENCE_KEY: &str = "notifications.push";
 
 fn push_row(row: sqlx::postgres::PgRow) -> sqlx::Result<Device> {

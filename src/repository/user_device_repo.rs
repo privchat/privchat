@@ -40,96 +40,23 @@ pub struct UserDevice {
 /// 推送偏好在 `privchat_user_settings` 里的 key。
 pub use privchat_logic::identity::push::PUSH_PREFERENCE_KEY;
 
-/// 账号级推送偏好。跨设备一致，所以存用户设置而不是设备表。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PushPreference {
-    /// 通知里是否显示消息内容。false = 只显示"你收到一条新消息"。
-    pub show_preview: bool,
-    /// 全局免打扰：所有会话都不推。
-    pub global_mute: bool,
-}
+pub use privchat_logic::identity::push::preference::PushPreference;
 
-impl Default for PushPreference {
-    fn default() -> Self {
-        // 默认显示预览、不全局静音——与客户端本地通知设置的默认值一致，
-        // 两边不一致的话用户会看到"App 内不显示预览、锁屏却显示"。
-        Self {
-            show_preview: true,
-            global_mute: false,
-        }
-    }
-}
-
-impl PushPreference {
-    /// 从 `value_json` 解析。缺字段/解析失败一律回默认值——没设置过就是默认。
-    pub fn from_json(value: Option<&serde_json::Value>) -> Self {
-        let default = Self::default();
-        let Some(value) = value else { return default };
-        Self {
-            show_preview: value
-                .get("showPreview")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(default.show_preview),
-            global_mute: value
-                .get("globalMute")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(default.global_mute),
-        }
-    }
-}
-
-/// 生成推送时需要的收件人侧状态快照。
-#[derive(Debug, Clone, Copy)]
-pub struct PushContext {
-    pub muted: bool,
-    pub unread_total: i64,
-    pub show_preview: bool,
-    pub global_mute: bool,
-}
-
-impl Default for PushContext {
-    fn default() -> Self {
-        let preference = PushPreference::default();
-        Self {
-            muted: false,
-            unread_total: 0,
-            show_preview: preference.show_preview,
-            global_mute: preference.global_mute,
-        }
-    }
-}
+pub use privchat_logic::identity::push::context::PushContext;
 
 /// 用户设备 Repository
 pub struct UserDeviceRepository {
     pool: PgPool,
+    accounts: super::UserRepository,
 }
 
 impl UserDeviceRepository {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self::with_accounts(pool.clone(), super::UserRepository::new(pool.into()))
     }
 
-    /// 用户当前的未读消息总数（跨所有会话），用于 iOS 角标。
-    ///
-    /// 走 `idx_privchat_user_channels_unread` 这个部分索引（只覆盖 unread_count > 0），
-    /// 扫的是"这个用户有未读的那几个会话"，不是全部会话。
-    ///
-    /// 查询失败返回 0：角标数字不对是小事，为它把整条推送挡掉才是大事。iOS 侧
-    /// badge=0 会清掉角标——这一点在下面调用处有兜底（0 时不带 badge 字段）。
-    pub async fn total_unread_count(&self, user_id: u64) -> i64 {
-        sqlx::query_scalar::<_, Option<i64>>(
-            r#"
-            SELECT COALESCE(SUM(unread_count), 0)::bigint
-            FROM privchat_user_channels
-            WHERE user_id = $1 AND unread_count > 0
-            "#,
-        )
-        .bind(user_id as i64)
-        .fetch_one(&self.pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0)
+    pub(crate) fn with_accounts(pool: PgPool, accounts: super::UserRepository) -> Self {
+        Self { pool, accounts }
     }
 
     /// 清掉一个已被 provider 判定为失效的 push token。
@@ -190,153 +117,32 @@ impl UserDeviceRepository {
     /// （在 [PushPreference::from_json] 里处理）；后者是"我们不知道用户设了什么"，
     /// 唯一安全的动作是不推。
     pub async fn load_push_context(&self, user_id: u64, channel_id: u64) -> Result<PushContext> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            muted: Option<bool>,
-            unread_total: Option<i64>,
-            preference: Option<serde_json::Value>,
-        }
-
-        let row = sqlx::query_as::<_, Row>(
-            r#"
-            SELECT
-                (SELECT is_muted FROM privchat_user_channels
-                  WHERE user_id = $1 AND channel_id = $2) AS muted,
-                (SELECT COALESCE(SUM(unread_count), 0)::bigint FROM privchat_user_channels
-                  WHERE user_id = $1 AND unread_count > 0) AS unread_total,
-                (SELECT value_json FROM privchat_user_settings
-                  WHERE user_id = $1 AND setting_key = $3) AS preference
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(channel_id as i64)
-        .bind(PUSH_PREFERENCE_KEY)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| {
-            ServerError::Database(format!(
-                "查询推送上下文失败(user={} channel={}): {}",
-                user_id, channel_id, e
-            ))
-        })?;
-
-        // 这里的 None 是"这个用户没有这条记录"，不是"查不到"——查不到在上面就返回
-        // Err 了。没记录就是没设置过，用产品默认值。
-        let preference = PushPreference::from_json(row.preference.as_ref());
-        Ok(PushContext {
-            muted: row.muted.unwrap_or(false),
-            unread_total: row.unread_total.unwrap_or(0),
-            show_preview: preference.show_preview,
-            global_mute: preference.global_mute,
-        })
+        self.accounts.account_operations().push_context(user_id, channel_id).await
+            .map_err(crate::regional::failure)
     }
 
     /// 读取推送偏好。
     pub async fn get_push_preference(&self, user_id: u64) -> Result<PushPreference> {
-        let value = sqlx::query_scalar::<_, serde_json::Value>(
-            r#"
-            SELECT value_json FROM privchat_user_settings
-            WHERE user_id = $1 AND setting_key = $2
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(PUSH_PREFERENCE_KEY)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询推送偏好失败: {}", e)))?;
-
-        Ok(PushPreference::from_json(value.as_ref()))
+        self.accounts.account_operations().push_preference(user_id).await
+            .map_err(crate::regional::failure)
     }
 
-    /// 原子合并推送偏好，返回合并后的值。
-    ///
-    /// `None` 的字段保持库里的原值。**必须在一条 SQL 里完成**：先 SELECT 再整体
-    /// UPDATE 的话，两台设备同时改不同开关时，两边都读到旧值，后写的那次会把对方的
-    /// 改动撤销掉——"字段可选"本身不解决并发，只是把竞态从客户端搬到了服务端。
-    ///
-    /// jsonb 的 `||` 是右侧覆盖左侧，所以按 `默认值 → 库里的值 → 本次改动` 依次叠加：
-    /// 没有记录时得到产品默认值 + 本次改动，有记录时保留未提及的字段。
     pub async fn merge_push_preference(
         &self,
         user_id: u64,
         show_preview: Option<bool>,
         global_mute: Option<bool>,
     ) -> Result<PushPreference> {
-        let mut write = PushWrite::begin(&self.pool, user_id, None).await?;
-        let defaults = PushPreference::default();
-        let base = serde_json::json!({
-            "showPreview": defaults.show_preview,
-            "globalMute": defaults.global_mute,
-        });
-        // 只把请求里出现的字段拼进 patch；缺席的字段不在 jsonb 里，自然不会覆盖。
-        let mut patch = serde_json::Map::new();
-        if let Some(v) = show_preview {
-            patch.insert("showPreview".to_string(), serde_json::Value::Bool(v));
+        use crate::regional::{self, SubmitImage};
+        let guard = regional::order().await.map_err(regional::failure)?;
+        let (preference, change) = self.accounts.account_operations()
+            .merge_push_preference(user_id, show_preview, global_mute, guard.is_some())
+            .await.map_err(regional::failure)?;
+        if let Some(change) = change {
+            regional::Image::Push(Box::new(change)).submit_projected().await
+                .map_err(regional::failure)?;
         }
-        if let Some(v) = global_mute {
-            patch.insert("globalMute".to_string(), serde_json::Value::Bool(v));
-        }
-        let patch = serde_json::Value::Object(patch);
-
-        let merged = sqlx::query_scalar::<_, serde_json::Value>(
-            r#"
-            INSERT INTO privchat_user_settings (user_id, setting_key, value_json, version, updated_at)
-            VALUES ($1, $2, $3::jsonb || $4::jsonb, 1, (EXTRACT(epoch FROM now()) * 1000)::bigint)
-            ON CONFLICT (user_id, setting_key)
-            DO UPDATE SET
-                -- 读改写发生在数据库内部的这一行里，两个并发事务会被行锁串起来，
-                -- 后到的那个看到的是前一个写完的结果。
-                value_json = privchat_user_settings.value_json || $4::jsonb,
-                version = privchat_user_settings.version + 1,
-                updated_at = (EXTRACT(epoch FROM now()) * 1000)::bigint
-            RETURNING value_json
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(PUSH_PREFERENCE_KEY)
-        .bind(&base)
-        .bind(&patch)
-        .fetch_one(&mut *write.tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("保存推送偏好失败: {}", e)))?;
-
-        write.commit().await?;
-        Ok(PushPreference::from_json(Some(&merged)))
-    }
-
-    /// 这个会话对这个用户是不是免打扰。
-    ///
-    /// 免打扰的语义就是"别来吵我"——只在 App 内不弹本地通知、离线却照样推到锁屏，
-    /// 等于没设。没有记录（从没设置过）视为不免打扰。
-    ///
-    /// 查询失败时返回 `false`（照常推送）：宁可多推一条，也不要因为数据库抖动
-    /// 把所有人的推送都静音掉。
-    pub async fn is_conversation_muted(&self, user_id: u64, channel_id: u64) -> bool {
-        let muted = sqlx::query_scalar::<_, Option<bool>>(
-            r#"
-            SELECT is_muted
-            FROM privchat_user_channels
-            WHERE user_id = $1 AND channel_id = $2
-            "#,
-        )
-        .bind(user_id as i64)
-        .bind(channel_id as i64)
-        .fetch_optional(&self.pool)
-        .await;
-
-        match muted {
-            Ok(Some(Some(true))) => true,
-            Ok(_) => false,
-            Err(e) => {
-                tracing::warn!(
-                    "查询会话免打扰失败(user={} channel={}): {}，按未免打扰处理",
-                    user_id,
-                    channel_id,
-                    e
-                );
-                false
-            }
-        }
+        Ok(preference)
     }
 
     /// 获取用户的所有设备
@@ -624,31 +430,8 @@ impl UserDeviceRepository {
 
     /// ✨ Phase 3.5: 检查用户是否所有设备都需要推送
     pub async fn check_user_push_enabled(&self, user_id: u64) -> Result<bool> {
-        #[derive(sqlx::FromRow)]
-        struct Row {
-            total_devices: Option<i64>,
-            armed_devices: Option<i64>,
-        }
-
-        let row = sqlx::query_as::<_, Row>(
-            r#"
-            SELECT 
-                COUNT(*) as total_devices,
-                COUNT(*) FILTER (WHERE apns_armed = true) as armed_devices
-            FROM privchat_user_devices
-            WHERE user_id = $1
-            "#,
-        )
-        .bind(user_id as i64)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| ServerError::Database(format!("查询用户推送状态失败: {}", e)))?;
-
-        let total = row.total_devices.unwrap_or(0);
-        let armed = row.armed_devices.unwrap_or(0);
-
-        // 如果所有设备都需要推送，返回 true
-        Ok(total > 0 && total == armed)
+        self.accounts.account_operations().push_enabled(user_id).await
+            .map_err(crate::regional::failure)
     }
 
     /// ✨ Phase 3.5: 更新设备连接状态

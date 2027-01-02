@@ -86,6 +86,8 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    PushRead(&'a [u8]),
+    PushPreference(&'a [u8], u8),
     Accounts(&'a [u8]),
     Administer(&'a [u8], bool),
     CreateAccount(&'a [u8], bool),
@@ -282,6 +284,16 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::PushRead(data) => {
+                ensure!(matches!(data.len(), 8 | 16), "invalid push read");
+                b.put_u8(if data.len() == 16 { 140 } else { 141 });
+                b.put_slice(data);
+            }
+            Self::PushPreference(data, kind) => {
+                ensure!((137..=139).contains(&kind) && data.len() == 9, "invalid preference request");
+                b.put_u8(kind);
                 b.put_slice(data);
             }
             Self::Accounts(data) => {
@@ -679,6 +691,14 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if matches!(kind, 140 | 141) {
+            ensure!(r.0.len() == if kind == 140 { 16 } else { 8 }, "invalid push read length");
+            return Ok((token, Self::PushRead(r.0)));
+        }
+        if (137..=139).contains(&kind) {
+            ensure!(r.0.len() == 9, "invalid preference length");
+            return Ok((token, Self::PushPreference(r.0, kind)));
+        }
         if kind == 136 {
             ensure!((4..=65536).contains(&r.0.len()), "invalid account query length");
             return Ok((token, Self::Accounts(r.0)));
@@ -1676,6 +1696,19 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn push_read(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::PushRead(data), self.trace).await?;
+        ensure!(reply.starts_with(data) && reply.len() == if data.len() == 8 { 9 } else { 25 },
+                "invalid push read reply");
+        Ok(reply)
+    }
+
+    pub async fn push_preference(&self, data: &[u8], kind: u8) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::PushPreference(data, kind), self.trace).await?;
+        ensure!((10..=65536).contains(&reply.len()), "preference request refused");
+        Ok(reply)
+    }
+
     pub async fn accounts(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::Accounts(data), self.trace).await?;
         ensure!((1..=3*MAX_COMMIT).contains(&reply.len()) && reply.starts_with(data), "account read refused");

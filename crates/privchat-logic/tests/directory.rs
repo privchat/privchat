@@ -4781,6 +4781,7 @@ async fn check_account_creation(pool:&PgPool, reads:&privchat_logic::channel::en
 async fn check_admin_account(pool:&PgPool,reads:&privchat_logic::channel::entities::Reads<'_>,plan:bool)->Result<()>{
     use privchat_logic::identity::account::admin::{Action,Command,Patch,Reply};
     let user=77100778;
+    Box::pin(check_push_preferences(pool, reads, plan)).await?;
     let edit=|p|Command{user,action:Action::Edit(p)};
     let status=||edit(Patch{status:Some(2),..Default::default()});
     if reads.remote.is_some(){assert!(reads.administer(status(),!plan).await.is_err());}
@@ -4844,5 +4845,63 @@ async fn check_account_reads(pool:&PgPool,reads:&privchat_logic::channel::entiti
     assert_eq!(rows.len(),1);
     let next=Related(vec![id,id+1],rows[0].sync_version,1);
     assert!(matches!(reads.accounts(next).await?,Answer::Rows(v) if v.len()==1 && v[0].user_id!=rows[0].user_id));
+    Ok(())
+}
+
+async fn check_push_preferences(
+    pool: &PgPool,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
+    plan: bool,
+) -> Result<()> {
+    use privchat_logic::identity::push::{persist, preference::PushPreference};
+    let user = 77100778;
+    assert_eq!(reads.push_preference(user).await?, PushPreference::default());
+    assert!(reads.merge_push_preference(user, None, None, plan).await.is_err());
+    if reads.remote.is_some() {
+        assert!(reads.merge_push_preference(user, Some(false), None, !plan).await.is_err());
+    }
+    sqlx::query("INSERT INTO privchat_user_settings(user_id,setting_key,value_json)
+                 VALUES(77100778,'notifications.push','{\"other\":42}')")
+        .execute(pool).await?;
+    if plan {
+        let (pref, command) = reads.merge_push_preference(user, Some(false), Some(true), true).await?;
+        assert!(!pref.show_preview && pref.global_mute);
+        assert_eq!(reads.push_preference(user).await?, PushPreference::default());
+        let command = command.expect("missing push plan");
+        let mut tx = pool.begin().await?;
+        persist(&command, &mut tx).await?;
+        persist(&command, &mut tx).await?;
+        tx.commit().await?;
+    } else {
+        let (a,b) = tokio::join!(
+            reads.merge_push_preference(user, Some(false), None, false),
+            reads.merge_push_preference(user, None, Some(true), false)
+        );
+        assert!(a?.1.is_none() && b?.1.is_none());
+    }
+    let result = reads.push_preference(user).await?;
+    assert!(!result.show_preview && result.global_mute);
+    assert!(!reads.push_enabled(user).await?);
+    sqlx::query("INSERT INTO privchat_user_devices(user_id,device_id,platform,vendor,apns_armed)
+        VALUES(77100778,'one','ios','apns',true),(77100778,'two','ios','apns',true)")
+        .execute(pool).await?;
+    assert!(reads.push_enabled(user).await?);
+    sqlx::query("UPDATE privchat_user_devices SET apns_armed=false WHERE user_id=77100778 AND device_id='two'")
+        .execute(pool).await?;
+    assert!(!reads.push_enabled(user).await?);
+    sqlx::query("DELETE FROM privchat_user_devices WHERE user_id=77100778").execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id)
+        SELECT 77100778,0,least(user_id,77100778),greatest(user_id,77100778)
+        FROM privchat_users WHERE username='auto_login'").execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_user_channels(user_id,channel_id,is_muted,unread_count)
+        VALUES(77100778,77100778,true,17)").execute(pool).await?;
+    let ctx = reads.push_context(user, user).await?;
+    assert!(ctx.muted && ctx.global_mute && !ctx.show_preview && ctx.unread_total == 17);
+    let ctx = reads.push_context(user, 0).await?;
+    assert!(!ctx.muted && ctx.global_mute && !ctx.show_preview && ctx.unread_total == 17);
+    sqlx::query("DELETE FROM privchat_channels WHERE channel_id=77100778").execute(pool).await?;
+    let row: (i64, String) = sqlx::query_as("SELECT version,value_json->>'other' FROM privchat_user_settings
+        WHERE user_id=77100778 AND setting_key='notifications.push'").fetch_one(pool).await?;
+    assert_eq!(row, (if plan {2} else {3}, "42".into()));
     Ok(())
 }

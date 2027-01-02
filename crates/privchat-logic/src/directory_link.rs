@@ -582,6 +582,8 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::PushRead(_) => "push_read",
+                Query::PushPreference(..) => "push_preference",
                 Query::Accounts(_) => "accounts",
                 Query::Administer(..) => "admin_account",
                 Query::CreateAccount(..) => "create_account",
@@ -1042,6 +1044,22 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::snapshot::serve(pool, channel, sender).await?
             }
+            Query::PushRead(data) => {
+                let pool = self.commits.as_ref().or(self.planner.as_ref()).context("push reads disabled")?;
+                crate::identity::push::context::serve(pool, data).await?
+            }
+            Query::PushPreference(data, 138) => {
+                let pool = self.commits.as_ref().context("preference writer disabled")?;
+                login_writer::commit_command(pool,d,who,token,login_writer::Command::PushPreference(data)).await?
+            }
+            Query::PushPreference(data, kind) => {
+                let pool = match kind {
+                    137 => self.commits.as_ref().or(self.planner.as_ref()),
+                    139 => self.planner.as_ref(),
+                    _ => None,
+                }.context("preference operation disabled")?;
+                crate::identity::push::preference::local(pool, data, kind).await?
+            }
             Query::Accounts(data) => {
                 let pool = self.commits.as_ref().or(self.planner.as_ref()).context("account reads disabled")?;
                 crate::identity::account::read::serve(pool,data).await?
@@ -1408,7 +1426,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::Accounts(_) | Query::Administer(..) | Query::CreateAccount(..) | Query::VerifyBuiltin(_) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::BotFollow(..) | Query::PushPreference(..) | Query::Accounts(_) | Query::Administer(..) | Query::CreateAccount(..) | Query::VerifyBuiltin(_) | Query::OwnProfile(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

@@ -894,8 +894,8 @@ impl ChatServer {
         info!("✅ @提及服务初始化完成");
 
         // ✨ Phase 3.5: 提前创建用户设备 Repository（供 SendMessageHandler 使用）
-        let user_device_repo = Arc::new(crate::repository::UserDeviceRepository::new(
-            (*pool).clone(),
+        let user_device_repo = Arc::new(crate::repository::UserDeviceRepository::with_accounts(
+            (*pool).clone(), user_repository.as_ref().clone(),
         ));
         info!("✅ UserDeviceRepository 创建完成（提前创建）");
 
