@@ -4,6 +4,8 @@ mod assistant;
 pub use assistant::{ensure_assistant_participants, owner_can_read_detail};
 #[cfg(feature = "directory-link")]
 pub mod access;
+#[cfg(feature = "directory-link")]
+pub mod check;
 pub mod command;
 pub mod policy;
 pub mod read;

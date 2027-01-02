@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
             } else if push {
                 &[75, 76, 94, 95]
             } else if privacy {
-                &[83, 84, 94, 95]
+                &[20, 25, 83, 84, 94, 95]
             } else if rtc {
                 &[1, 94, 95]
             } else {
@@ -176,6 +176,34 @@ async fn main() -> Result<()> {
                 "concurrent preference updates did not merge");
         }
         if privacy {
+            let friend = "contact/friend/check";
+            let blacklist = "contact/blacklist/check";
+            for (route, path, peer, expected) in [
+                (friend, friend, i64::MAX, 0),
+                (blacklist, blacklist, i64::MAX, 0),
+                (friend, blacklist, i64::MAX, ErrorCode::ResourceNotFound.code() as i32),
+                (blacklist, blacklist, 0, ErrorCode::InvalidParams.code() as i32),
+            ] {
+                let metadata = session.request_metadata(1, route)
+                    .map_err(|_| anyhow::anyhow!("missing contact route"))?;
+                let payload = encode_message(&RpcRequest {
+                    route: path.into(),
+                    body: serde_json::to_vec(&serde_json::json!({"user_id":1,"friend_id":peer,"target_user_id":peer}))?,
+                })?;
+                let reply = send(MessageType::RpcRequest, metadata.to_vec(), payload).await?;
+                ensure!(reply.metadata().is_empty(), "internal contact metadata leaked");
+                let response: RpcResponse = decode_message(reply.payload())?;
+                ensure!(response.code == expected, "contact route {route} failed {}", response.code);
+                if expected == 0 {
+                    let value: serde_json::Value = serde_json::from_slice(&response.data.unwrap_or_default())?;
+                    let wanted = if route == friend {
+                        serde_json::json!({"user_id":account.user_id,"friend_id":peer,"is_friend":false})
+                    } else {
+                        serde_json::json!({"success":true,"blocked":false})
+                    };
+                    ensure!(value == wanted, "wrong contact response");
+                }
+            }
             let route = "account/privacy/get";
             let metadata = session.request_metadata(1, route)
                 .map_err(|_| anyhow::anyhow!("missing privacy route"))?;

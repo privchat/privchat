@@ -18,6 +18,23 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub async fn with_catalog_contacts(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none(),
+            "contacts require the Msg projection barrier in Raft mode"
+        );
+        let pool = self
+            .channels
+            .as_ref()
+            .context("missing standalone channels")?;
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_contacts(pool)
+            .await?;
+        Ok(self)
+    }
+
     pub fn with_catalog_privacy(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none(),
@@ -131,11 +148,19 @@ impl ModerationService {
             .as_ref()
             .or(self.channels.as_ref())
             .ok_or_else(|| anyhow::anyhow!("no device pool"))?;
-        // Both settings reads bind the device and value in the same SQL statement.
+        // These reads bind the device and value in the same SQL statement.
         use privchat_internal::gate_routes::methods::{
-            ACCOUNT_PRIVACY_GET, DEVICE_PUSH_PREFERENCE_GET,
+            ACCOUNT_PRIVACY_GET, CONTACT_BLACKLIST_CHECK, CONTACT_FRIEND_CHECK,
+            DEVICE_PUSH_PREFERENCE_GET,
         };
-        if ![ACCOUNT_PRIVACY_GET.id(), DEVICE_PUSH_PREFERENCE_GET.id()].contains(&req.method) {
+        if ![
+            CONTACT_FRIEND_CHECK.id(),
+            CONTACT_BLACKLIST_CHECK.id(),
+            ACCOUNT_PRIVACY_GET.id(),
+            DEVICE_PUSH_PREFERENCE_GET.id(),
+        ]
+        .contains(&req.method)
+        {
             ensure!(
                 crate::identity::device::session(pool, user, device).await? == Some((version, 0)),
                 "inactive device"

@@ -135,7 +135,7 @@ pub async fn preferences(
     guard: &privchat_logic::single_instance_guard::SingleInstanceGuard,
 ) -> Result<()> {
     let link = view.connect_catalog(&cfg).await?;
-    assert_eq!(link.publication().ids(), &[75, 76, 83, 84, 94, 95]);
+    assert_eq!(link.publication().ids(), &[20, 25, 75, 76, 83, 84, 94, 95]);
     let user = 77835621i64;
     let device = Uuid::new_v4();
     sqlx::query(
@@ -175,6 +175,91 @@ pub async fn preferences(
     let push = "device/push/preference/get";
     let read = "account/privacy/get";
     let budget = Duration::from_secs(2);
+    let other = user + 1;
+    let contact = |id| {
+        encode_message(&RpcRequest {
+            route: if id == 20 {
+                "contact/friend/check"
+            } else {
+                "contact/blacklist/check"
+            }
+            .into(),
+            body: serde_json::to_vec(
+                &serde_json::json!({"user_id":1,"friend_id":other,"target_user_id":other}),
+            )
+            .unwrap(),
+        })
+        .unwrap()
+        .into()
+    };
+    sqlx::query(
+        "INSERT INTO privchat_users(user_id,username,qr_key) VALUES ($1,'peer_probe','peer_probe')",
+    )
+    .bind(other)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status) VALUES ($1,$2,1)")
+        .bind(other)
+        .bind(user)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id) VALUES ($1,$2)")
+        .bind(other)
+        .bind(user)
+        .execute(pool)
+        .await?;
+    for (id, expected) in [
+        (
+            20,
+            serde_json::json!({"user_id":user,"friend_id":other,"is_friend":true}),
+        ),
+        (25, serde_json::json!({"success":true,"blocked":false})),
+        (25, serde_json::json!({"success":true,"blocked":true})),
+        (
+            20,
+            serde_json::json!({"user_id":user,"friend_id":other,"is_friend":false}),
+        ),
+    ] {
+        if expected["blocked"] == true {
+            sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id) VALUES ($1,$2)")
+                .bind(user)
+                .bind(other)
+                .execute(pool)
+                .await?;
+            sqlx::query(
+                "UPDATE privchat_friendships SET status=2 WHERE user_id=$1 AND friend_id=$2",
+            )
+            .bind(other)
+            .bind(user)
+            .execute(pool)
+            .await?;
+        }
+        let raw = link
+            .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
+            .await?;
+        let reply: RpcResponse = decode_message(&raw)?;
+        assert_eq!(reply.code, 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reply.data.unwrap())?,
+            expected
+        );
+    }
+    sqlx::query(
+        "DELETE FROM privchat_blacklist WHERE (user_id,blocked_user_id) IN (($1,$2),($2,$1))",
+    )
+    .bind(other)
+    .bind(user)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM privchat_friendships WHERE user_id=$1 AND friend_id=$2")
+        .bind(other)
+        .bind(user)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
+        .bind(other)
+        .execute(pool)
+        .await?;
     let data = link
         .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
         .await?;
@@ -364,6 +449,12 @@ pub async fn preferences(
     })
     .await?;
     origin.binding.as_mut().unwrap().epoch = 2;
+    for id in [20, 25] {
+        assert!(link
+            .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
+            .await
+            .is_err());
+    }
     assert!(link
         .forward(75, &origin, Uuid::new_v4(), budget, frame(push), || true)
         .await
@@ -377,6 +468,12 @@ pub async fn preferences(
         .bind(device)
         .execute(pool)
         .await?;
+    for id in [20, 25] {
+        assert!(link
+            .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
+            .await
+            .is_err());
+    }
     assert!(link
         .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
         .await

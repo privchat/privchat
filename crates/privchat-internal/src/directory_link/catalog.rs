@@ -13,6 +13,8 @@ pub const STICKERS: &[Method] = &[
 ];
 pub const GATE_METHODS: &[Method] = &[
     methods::CALL_CAPABILITIES,
+    methods::CONTACT_FRIEND_CHECK,
+    methods::CONTACT_BLACKLIST_CHECK,
     methods::DEVICE_PUSH_PREFERENCE_GET,
     methods::DEVICE_PUSH_PREFERENCE_UPDATE,
     methods::ACCOUNT_PRIVACY_GET,

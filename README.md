@@ -177,7 +177,10 @@ enabled the probe reports five methods. After upgrading Gate and Logic,
 With privacy reads enabled, upgrade Gate, Msg and Logic and set
 `PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE=1` to add a seventh method for
 [privacy updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-privacy-update).
-Leave privacy and push routing
+Set `PRIVCHAT_LOGIC_CATALOG_CONTACTS=1` independently on standalone Logic
+to publish [friendship and blacklist checks](docs/GATE_SERVICE_ROUTING.md#optional-standalone-contact-checks)
+(20 and 25). With all switches enabled the probe reports nine methods.
+Leave contact, privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.
 
 The probe checks discovery only. Set `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate to

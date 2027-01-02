@@ -432,6 +432,8 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH","1")))
+                .env_remove("PRIVCHAT_LOGIC_CATALOG_CONTACTS")
+                .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_CONTACTS","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PRIVACY_WRITE","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PRIVACY")
