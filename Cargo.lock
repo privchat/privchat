@@ -2671,6 +2671,7 @@ dependencies = [
  "msgtrans",
  "privchat-internal",
  "privchat-protocol",
+ "rand 0.8.8",
  "rcgen",
  "reqwest",
  "serde",

@@ -86,6 +86,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    CreateAccount(&'a [u8], bool),
     VerifyBuiltin(&'a [u8]),
     OwnProfile(&'a [u8], bool),
     BotFollow(&'a [u8], bool),
@@ -279,6 +280,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::CreateAccount(data, plan) => {
+                ensure!((17..=131072).contains(&data.len()), "invalid creation length");
+                b.put_u8(if plan {133} else {132});
                 b.put_slice(data);
             }
             Self::VerifyBuiltin(data) => {
@@ -661,6 +667,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if matches!(kind, 132|133) {
+            ensure!((17..=131072).contains(&r.0.len()), "invalid creation length");
+            return Ok((token, Self::CreateAccount(r.0, kind==133)));
+        }
         if kind == 131 {
             ensure!((21..=65536).contains(&r.0.len()), "invalid credential size");
             return Ok((token, Self::VerifyBuiltin(r.0)));
@@ -1646,6 +1656,13 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn create_account(&self, data: &[u8], plan: bool) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::CreateAccount(data,plan), self.trace).await?;
+        ensure!((18..=262144).contains(&reply.len()) && reply[..16] == data[..16]
+            && reply[16] == u8::from(plan), "creation refused or mismatched");
+        Ok(reply)
+    }
+
     pub async fn verify_builtin(&self, data: &[u8]) -> Result<i64> {
         let reply = self.view.moderation_call(Query::VerifyBuiltin(data), self.trace).await?;
         ensure!(reply.len() == 24 && reply[..16] == data[..16], "credential check refused or mismatched");

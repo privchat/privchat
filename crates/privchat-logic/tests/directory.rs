@@ -953,6 +953,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let pages = EntityReads { pool: &pool, remote: Some(Remote { view: &lease, trace }) };
         let local_pages = EntityReads { pool: &pool, remote: None };
         let uid = owner as u64;
+        Box::pin(check_account_creation(&pool,&pages,true)).await?;
         Box::pin(check_own_profile(&pool,&pages,true)).await?;
         Box::pin(check_bot(&pool,&pages,true)).await?;
         let gid = group_id as u64;
@@ -1911,7 +1912,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         group_command.persist(&mut tx).await?;
         tx.rollback().await?;
         // Only the explicit replay commits. Every preflight must roll back.
-        let newcomer = g + 3;
+        // Account planning and projection can advance the sequence past the seeded members.
+        let newcomer: i64 = sqlx::query_scalar("SELECT nextval('privchat_users_user_id_seq')")
+            .fetch_one(&pool).await?;
         sqlx::query(
             "INSERT INTO privchat_users(user_id,username,display_name,qr_key) VALUES ($1,$2,$2,$3)",
         )
@@ -4194,6 +4197,7 @@ async fn restricted_membership_writer() -> Result<()> {
 
 async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::entities::Reads<'_>) -> Result<()> {
     use privchat_logic::membership::admin::{Action::*, Outcome::*};
+    Box::pin(check_account_creation(pool,reads,false)).await?;
     Box::pin(check_own_profile(pool,reads,false)).await?;
     Box::pin(check_bot(pool,reads,false)).await?;
     Box::pin(check_privacy_writer(pool,reads)).await?;
@@ -4733,5 +4737,39 @@ async fn check_own_profile(
         .unwrap();
     assert!(cleared.display_name.is_none());
     assert_eq!(cleared.avatar_url.as_deref(), Some("new"));
+    Ok(())
+}
+
+async fn check_account_creation(pool:&PgPool, reads:&privchat_logic::channel::entities::Reads<'_>, regional:bool)->Result<()> {
+    use privchat_logic::identity::create::{NewAccount,Outcome};
+    let request = |id, name:&str| NewAccount {
+        id, username:Some(name.into()), password_hash:None, phone:None,
+        email:Some(format!("{name}@example.org")), display_name:Some("测试".into()),
+        avatar_url:None,user_type:0,status:0,privacy:r#"{"test":true}"#.into(),
+        created:1710000000000,updated:1710000000000,active:None,business:None,
+    };
+    if reads.remote.is_some() {
+        assert!(reads.create_account(request(None,"wrong_mode"), !regional).await.is_err());
+    }
+    for (fixed,name) in [(None,"auto_login"),(Some(77100778),"explicit_login")] {
+        let Outcome::Created(id,delta) = reads.create_account(request(fixed,name),regional).await? else { panic!("creation refused") };
+        if let Some(fixed)=fixed {assert_eq!(id,fixed);}
+        assert_eq!(delta.is_some(),regional);
+        if let Some(change)=delta {
+            let mut tx=pool.begin().await?;
+            assert!(!sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM privchat_users WHERE user_id=$1)").bind(id).fetch_one(&mut *tx).await?);
+            change.persist(&mut tx).await?;
+            change.persist(&mut tx).await?;
+            tx.commit().await?;
+        }
+        let qr:String=sqlx::query_scalar("SELECT qr_key FROM privchat_users WHERE user_id=$1 AND username=$2 AND privacy_settings->>'test'='true'")
+            .bind(id).bind(name).fetch_one(pool).await?;
+        assert!(privchat_logic::channel::user_qr::valid_key(&qr));
+        assert!(matches!(reads.create_account(request(None,&name.to_uppercase()),regional).await?,Outcome::Duplicate(_)));
+    }
+    if !regional {
+        let (a,b)=tokio::join!(reads.create_account(request(None,"test_case"),false), reads.create_account(request(None,"Test_Case"),false));
+        assert!(matches!((a?,b?), (Outcome::Duplicate(_),Outcome::Created(..)) | (Outcome::Created(..),Outcome::Duplicate(_))));
+    }
     Ok(())
 }

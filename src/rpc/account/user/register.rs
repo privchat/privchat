@@ -66,15 +66,6 @@ pub async fn handle(
     // device_id must be a canonical lowercase hyphenated UUID v4.
     crate::auth::validate_device_id(&request.device_id)?;
 
-    // 1. 检查用户名是否已存在
-    if let Ok(Some(_)) = services
-        .user_repository
-        .find_by_username(&normalized_username)
-        .await
-    {
-        return Err(RpcError::validation("用户名已存在".to_string()));
-    }
-
     // 2. 加密密码
     // bcrypt 同步 CPU 运算，放 spawn_blocking，避免阻塞 tokio worker（与 login 验证同理）。
     let password_owned = request.password.clone();
@@ -95,6 +86,8 @@ pub async fn handle(
         .create(&user)
         .await
         .map_err(|e| match e {
+            crate::error::DatabaseError::DuplicateEntry(msg) if msg == "Username already exists" || msg == "privchat_users_username_key" =>
+                RpcError::validation("用户名已存在".to_string()),
             crate::error::DatabaseError::DuplicateEntry(msg) => RpcError::validation(msg),
             _ => RpcError::internal(format!("创建用户失败: {}", e)),
         })?;

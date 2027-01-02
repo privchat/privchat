@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+rand = "0.8"
 bcrypt = "0.15"
 clap = { version = "4", features = ["derive"] }
 url = "2.5"

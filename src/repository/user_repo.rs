@@ -20,7 +20,6 @@
 use crate::error::DatabaseError;
 use crate::regional::account::{db_error, Write as AccountWrite};
 use crate::model::user::User;
-use crate::rpc::qr::{generate_qr_key, is_qr_key_unique_violation, QR_KEY_MAX_GENERATION_RETRIES};
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -378,55 +377,37 @@ impl UserRepository {
     }
 
     async fn insert_account(&self, user: &User, id: Option<i64>) -> Result<User, DatabaseError> {
+        use crate::regional::{self, SubmitImage};
+        use privchat_logic::identity::create::Outcome;
         let account = privchat_logic::identity::create::NewAccount {
             id,
-            username: user.username.as_deref(),
-            password_hash: user.password_hash.as_deref(),
-            phone: user.phone.as_deref(),
-            email: user.email.as_deref(),
-            display_name: user.display_name.as_deref(),
-            avatar_url: user.avatar_url.as_deref(),
+            username: user.username.clone(),
+            password_hash: user.password_hash.clone(),
+            phone: user.phone.clone(),
+            email: user.email.clone(),
+            display_name: user.display_name.clone(),
+            avatar_url: user.avatar_url.clone(),
             user_type: user.user_type,
             status: user.status.to_i16(),
-            privacy: &user.privacy_settings,
+            privacy: user.privacy_settings.to_string(),
             created: user.created_at.timestamp_millis(),
             updated: user.updated_at.timestamp_millis(),
             active: user.last_active_at.map(|v| v.timestamp_millis()),
-            business: user.business_system_id.as_deref(),
+            business: user.business_system_id.clone(),
         };
-        if let Some(reason) = account.conflict(&self.pool).await
-            .map_err(|e| DatabaseError::Database(format!("Failed to check account: {e}")))?
-        {
-            return Err(DatabaseError::DuplicateEntry(reason));
-        }
-        let operation = if id.is_some() { "create user with id" } else { "create user" };
-        let mut last_err = None;
-        for _ in 0..QR_KEY_MAX_GENERATION_RETRIES {
-            let qr_key = generate_qr_key();
-            let mut write = AccountWrite::begin(&self.pool, None).await.map_err(db_error)?;
-            match account.insert(&mut write.tx, &qr_key).await {
-                Ok(created) => {
-                    write.commit(created).await.map_err(db_error)?;
-                    let mut result = user.clone();
-                    result.id = created as u64;
-                    return Ok(result);
+        let order = regional::order().await.map_err(db_error)?;
+        let outcome = self.account_operations().create_account(account, order.is_some()).await.map_err(db_error)?;
+        match outcome {
+            Outcome::Duplicate(reason) => Err(DatabaseError::DuplicateEntry(reason)),
+            Outcome::Created(created, change) => {
+                if let Some(delta) = change {
+                    regional::Image::Account(Box::new(delta)).submit_projected().await.map_err(db_error)?;
                 }
-                Err(e) if is_qr_key_unique_violation(&e) => last_err = Some(e),
-                Err(e) => {
-                    if id.is_none() {
-                        if let Some(db) = e.as_database_error().filter(|db| db.is_unique_violation()) {
-                            return Err(DatabaseError::DuplicateEntry(
-                                db.constraint().unwrap_or("unknown_unique").to_string(),
-                            ));
-                        }
-                    }
-                    return Err(DatabaseError::Database(format!("Failed to {operation}: {e}")));
-                }
+                let mut result = user.clone();
+                result.id = created as u64;
+                Ok(result)
             }
         }
-        Err(DatabaseError::Database(format!(
-            "Failed to {operation}: exhausted qr_key retries; last={last_err:?}"
-        )))
     }
 
     /// 更新用户
