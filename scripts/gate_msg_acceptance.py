@@ -540,16 +540,16 @@ def report_submit_waits(root):
 def admin_reader(db, admin, route):
     from http.client import HTTPConnection
 
-    def get(path, status=200, authenticated=True, *, payload=None):
+    def get(path, status=200, authenticated=True, *, payload=None, method=None):
         headers = {"X-Service-Key": db["SERVICE_MASTER_KEY"]} if authenticated else {}
         conn = HTTPConnection("127.0.0.1", admin, timeout=10)
         try:
             url = "/api/service/" + route + path
             if payload is None:
-                conn.request("GET", url, headers=headers)
+                conn.request(method or "GET", url, headers=headers)
             else:
                 headers["Content-Type"] = "application/json"
-                conn.request("POST", url, json.dumps(payload), headers)
+                conn.request(method or "POST", url, json.dumps(payload), headers)
             response = conn.getresponse()
             if response.status != status:
                 raise ValueError(f"unexpected {route} HTTP status {response.status}")
@@ -561,6 +561,34 @@ def admin_reader(db, admin, route):
             conn.close()
 
     return get
+
+
+def verify_logic_accounts(db, admin, sql):
+    users = admin_reader(db, admin, "users")
+    sql("""CREATE TRIGGER check_split_account AFTER INSERT OR UPDATE ON privchat_users
+           FOR EACH ROW WHEN (NEW.username = 'splitprobe')
+           EXECUTE FUNCTION require_message_writer()""")
+    try:
+        created = users("", payload={"username": "splitprobe", "display_name": "Before"})
+        uid = int(created["user_id"])
+        if not created["created"] or users(f"/{uid}")["display_name"] != "Before":
+            raise ValueError("split account creation or lookup failed")
+        users(f"/{uid}", method="PUT", payload={"display_name": "After"})
+        query = "?search=splitprobe&page_size=1&status="
+        page = users(query + "0")
+        if (page["total"] != 1 or len(page["users"]) != 1
+                or int(page["users"][0]["user_id"]) != uid
+                or page["users"][0]["display_name"] != "After"
+                or users(query + "0&page=2")["users"]):
+            raise ValueError("split account patch or pagination failed")
+        if not users(f"/{uid}", method="DELETE")["success"]:
+            raise ValueError("split account disable failed")
+        if (users(query + "0")["total"] or users(query + "2")["total"] != 1
+                or sql(f"SELECT status FROM privchat_users WHERE user_id={uid}") != "2"):
+            raise ValueError("split account status did not converge")
+    finally:
+        sql("DROP TRIGGER check_split_account ON privchat_users")
+    print("PASS standalone Logic account lifecycle with PostgreSQL writer enforcement", flush=True)
 
 
 def seed_retention(sql, *, regional):
