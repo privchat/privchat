@@ -206,27 +206,30 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
     const CHILD: &str = "PRIVCHAT_TEST_VOTER_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let keys = serde_json::json!({"1":"a".repeat(32),"2":"b".repeat(32),"3":"c".repeat(32)});
-        let output = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "runtime_test::standalone_voter_loop_elects_and_serves_over_tls",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("PRIVCHAT_RAFT_BOOTSTRAP", "1")
-            .env("PRIVCHAT_RAFT_KEYS", keys.to_string())
-            .env_remove("PRIVCHAT_RAFT_METRICS_DIR")
-            .env_remove("PRIVCHAT_RAFT_GROUP_COMMIT")
-            .output()?;
-        ensure!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "voter child failed: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for groups in ["1", "2"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "runtime_test::standalone_voter_loop_elects_and_serves_over_tls",
+                    "--nocapture",
+                ])
+                .env(CHILD, groups)
+                .env("PRIVCHAT_RAFT_BOOTSTRAP", "1")
+                .env("PRIVCHAT_RAFT_KEYS", keys.to_string())
+                .env_remove("PRIVCHAT_RAFT_METRICS_DIR")
+                .env_remove("PRIVCHAT_RAFT_GROUP_COMMIT")
+                .output()?;
+            ensure!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "voter child failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return Ok(());
     }
 
+    let groups = std::env::var(CHILD)?.parse::<usize>()?;
     let root = tempfile::tempdir()?;
     let cert = rcgen::generate_simple_self_signed(vec!["privchat-raft".into()])?;
     let pin = msgtrans::spki_sha256_base64(cert.cert.der()).map_err(anyhow::Error::msg)?;
@@ -247,7 +250,7 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
         })
         .collect::<Vec<_>>();
     let configs = (1..=3).map(|id| serde_json::from_value::<Config>(serde_json::json!({
-        "cluster":"test","region":"local","node_id":id,"dir":root.path().join(id.to_string()),"peers":peers
+        "cluster":"test","region":"local","groups":groups,"node_id":id,"dir":root.path().join(id.to_string()),"peers":peers
     }))).collect::<serde_json::Result<Vec<_>>>()?;
     drop(held);
     tokio::runtime::Builder::new_multi_thread()
@@ -282,6 +285,10 @@ fn standalone_voter_loop_elects_and_serves_over_tls() -> Result<()> {
                             &lead.client.persisted,
                         )?;
                         Ok(async move {
+                            let proof = lead.reconcile(Vec::new()).await?;
+                            ensure!(proof.coordinator_term == lead.term && proof.boundaries.len() == groups,
+                                "missing elected group evidence");
+                            ensure!(proof.boundaries.iter().all(|b| b.applied > 0 && b.term > 0));
                             let index = lead.client.submit(0, b"sample".to_vec(), vec![]).await?;
                             ensure!(index > 1, "missing leader term entry");
                             let mut applied = lead.projects[0].2.clone();

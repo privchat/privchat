@@ -90,6 +90,19 @@ enum Operation {
     Rejected,
 }
 
+pub(crate) fn message_identity(bytes: &[u8]) -> Result<Option<(i64, i64, i64)>> {
+    let Operation::V1(event) = serde_json::from_slice(bytes)? else {
+        return Ok(None);
+    };
+    event.validate()?;
+    if event.message.is_none() {
+        return Ok(None);
+    }
+    let (channel, pts) = event.position().context("missing admission position")?;
+    let id = event.commit["server_msg_id"].as_i64().context("missing admission message")?;
+    Ok(Some((channel, id, pts)))
+}
+
 pub fn common(bytes: &[u8]) -> Result<(Effects, Metadata)> {
     inspect(serde_json::from_slice(bytes)?)
 }
