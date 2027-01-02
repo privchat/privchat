@@ -205,6 +205,7 @@ impl SessionHandler for Handler {
                 cmd
             };
             ensure!(cmd.node == self.node, "wrong node");
+            privchat_file::admission::session(&cmd.input)?;
             let digest = Sha256::digest(p.payload()).into();
             let root = self.root.clone();
             let view = self.lease.clone();
@@ -344,6 +345,10 @@ mod tests {
                 transport: TRANSPORT_PROXY_OFFSET_V1.into(),
             },
         };
+        privchat_file::admission::session(&cmd.input)?;
+        let mut invalid = cmd.input.clone();
+        invalid.plaintext_size = u64::MAX;
+        assert!(privchat_file::admission::session(&invalid).is_err());
         let bytes = cmd.encode()?;
         for end in 0..bytes.len() {
             assert!(Open::decode(&bytes[..end]).is_err());

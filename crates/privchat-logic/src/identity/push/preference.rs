@@ -42,6 +42,46 @@ impl PushPreference {
     }
 }
 
+/// Preserve omitted fields until the transactional merge. An explicit false is a write.
+pub fn parse_update(
+    body: Value,
+) -> Result<privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest, String> {
+    let patch: privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest =
+        serde_json::from_value(body).map_err(|e| format!("请求参数格式错误: {e}"))?;
+    if patch.show_preview.is_none() && patch.global_mute.is_none() {
+        return Err("show_preview 与 global_mute 至少要提供一个".into());
+    }
+    Ok(patch)
+}
+
+impl PushPreference {
+    pub fn rpc_response(self) -> Value {
+        json!(
+            privchat_protocol::rpc::device::DevicePushPreferenceResponse {
+                show_preview: self.show_preview,
+                global_mute: self.global_mute,
+            }
+        )
+    }
+}
+
+#[test]
+fn rpc_patch_preserves_omissions() {
+    for invalid in [
+        json!({}),
+        json!({"show_preview":null}),
+        json!({"global_mute":1}),
+    ] {
+        assert!(parse_update(invalid).is_err());
+    }
+    let patch = parse_update(json!({"show_preview":false,"user_id":123})).unwrap();
+    assert_eq!((patch.show_preview, patch.global_mute), (Some(false), None));
+    assert_eq!(
+        PushPreference::default().rpc_response(),
+        json!({"show_preview":true,"global_mute":false})
+    );
+}
+
 const READ: u8 = 137;
 const WRITE: u8 = 138;
 const PLAN: u8 = 139;

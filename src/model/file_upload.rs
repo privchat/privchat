@@ -19,7 +19,7 @@ mod tests {
     #[test]
     fn issuing_and_enforcing_read_the_same_limit() {
         for ft in ALL {
-            let issued = crate::rpc::file::request_upload_token::max_size_for_type_for_tests(&ft);
+            let issued = privchat_file::admission::whole(&ft, 1, None, None).unwrap().0;
             assert_eq!(
                 issued as u64,
                 ft.max_size_bytes(),

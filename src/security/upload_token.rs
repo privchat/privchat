@@ -49,7 +49,7 @@ pub const MAX_TTL_SECS: u64 = 86_400;
 /// 而 `original_filename` 列是 `VARCHAR(512)`。真放 512 字节进去，单张 token 就会
 /// 突破 1KB 预算，弱网上每个 64KiB 请求都要多背这一份。255 是 POSIX `NAME_MAX`，
 /// 对展示名绰绰有余。
-pub const MAX_FILENAME_BYTES: usize = 255;
+pub use privchat_file::admission::MAX_FILENAME_BYTES;
 
 /// 典型 token 的体积预算（字节）。
 ///

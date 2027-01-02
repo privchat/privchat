@@ -43,7 +43,8 @@ PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-releas
   目录中的写者租约可能早于 Gate 监听就绪，接入仍需完成 Gate 握手。
   强杀后的旧租约最多保留一个 TTL，启动等待预算为 TTL 加两次续约间隔（当前 50 秒）。
   Msg 的其他数据库访问仍需单独迁移，尚不能撤销全部数据库权限。
-- 推送偏好经账号通道调用 Logic（137–139）。单 Msg 在写者事务内按字段合并，
+- 推送偏好的请求校验和响应编码由 Logic 库提供。RPC 适配层只从已认证会话取用户 ID。
+  更新时省略字段保持原值，显式 `false` 会写入，空补丁拒绝。经账号通道调用 Logic（137–139）。单 Msg 在写者事务内按字段合并，
   区域协调者提交 Logic 回滚预演后返回的完整偏好和版本。推送前通过 140 读取
   预览、全局静音、会话免打扰和未读总数的同一快照，查询失败时停止本次推送。
   141 只返回设备是否全部开启推送。Logic 写者需要用户设置的查询、插入和更新权限，
@@ -213,7 +214,9 @@ msgtrans 请求，沿用 mTLS、Msg 实例租约、现有服务发现与 metadat
 
 ## 独立 Logic 和 File
 
-仅启动 Gate 和 Msg 时保留内嵌处理路径。四服务构建后还需按[注册与独立服务配置](../reports/embedded-roles.md)配置服务身份、监听地址和调用方。独立 File 使用 `privchat-file --proxy --config-file file.json`，多节点各自注册，保留已有上传会话的归属。
+四服务构建后还需按[注册与独立服务配置](../reports/embedded-roles.md)配置服务身份、监听地址和调用方。独立 File 使用 `privchat-file --proxy --config-file file.json`，多节点各自注册，保留已有上传会话的归属。
+
+整包和分片 RPC 在秒传查询之前调用 `privchat_file::admission`，检查明文大小、文件名（最多 255 字节）和摘要格式。超限返回 `FileTooLarge`。独立 File 收到 Open 后，在占用上传 ID 或创建 S3 分片上传前再次检查冻结字段。RPC 入口和加密参数装配仍在根包，未新增 Gate 直达 File 的 RPC。
 
 ### 独立 File 作为私有下载源站
 

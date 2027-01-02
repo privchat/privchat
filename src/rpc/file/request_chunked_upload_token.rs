@@ -30,7 +30,6 @@ use crate::service::chunked_upload::{
 use crate::service::file_service::FileService;
 use crate::service::upload_token_service::UploadTokenService;
 use crate::service::FileType;
-use privchat_protocol::error_code::ErrorCode;
 use privchat_protocol::rpc::{
     FileRequestChunkedUploadTokenRequest, FileRequestChunkedUploadTokenResponse,
 };
@@ -77,35 +76,10 @@ pub async fn issue_chunked_upload_token(
 ) -> RpcResult<FileRequestChunkedUploadTokenResponse> {
     let file_type = FileType::from_str(&request.file_type)
         .ok_or_else(|| RpcError::validation(format!("无效的文件类型: {}", request.file_type)))?;
-    if request.plaintext_size <= 0 {
-        return Err(RpcError::validation(
-            "plaintext_size 必须大于 0".to_string(),
-        ));
-    }
-    let max_size = file_type.max_size_bytes() as i64;
-    if request.plaintext_size > max_size {
-        return Err(RpcError::from_code(
-            ErrorCode::FileTooLarge,
-            format!("文件大小超过限制（最大 {} MB）", max_size / 1024 / 1024),
-        ));
-    }
-    let sha256 = request.plaintext_sha256.trim().to_ascii_lowercase();
-    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(RpcError::validation(
-            "plaintext_sha256 必须是 64 位十六进制（SHA-256）".to_string(),
-        ));
-    }
-    if request.business_type.trim().is_empty() {
-        return Err(RpcError::validation("business_type 不能为空".to_string()));
-    }
-    if let Some(name) = request.filename.as_ref() {
-        if name.len() > crate::security::upload_token::MAX_FILENAME_BYTES {
-            return Err(RpcError::validation(format!(
-                "文件名过长（最多 {} 字节）",
-                crate::security::upload_token::MAX_FILENAME_BYTES
-            )));
-        }
-    }
+    let (max_size, sha256) = privchat_file::admission::chunked(
+        &file_type, request.plaintext_size, request.filename.as_deref(),
+        &request.plaintext_sha256, &request.business_type,
+    ).map_err(super::admission_error)?;
 
     // ---- §8.2 单一数据面模式选择（第二十轮：配置单选，禁回退/兜底）----
     // 🔴 校验在秒传预检之前：同一非法请求不会因文件是否已存在而一会儿成功一会儿失败。

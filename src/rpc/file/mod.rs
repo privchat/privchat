@@ -264,3 +264,20 @@ pub(crate) fn freeze_crypto(
         sealed_size: sealed as i64,
     })
 }
+
+fn admission_error(error: privchat_file::admission::Rejection) -> crate::rpc::RpcError {
+    use crate::rpc::RpcError;
+    match error {
+        privchat_file::admission::Rejection::TooLarge(_) => RpcError::from_code(
+            privchat_protocol::error_code::ErrorCode::FileTooLarge,
+            error.to_string(),
+        ),
+        _ => RpcError::validation(error.to_string()),
+    }
+}
+
+#[test]
+fn oversized_upload_keeps_protocol_error() {
+    let err = admission_error(privchat_file::admission::Rejection::TooLarge(10));
+    assert_eq!(err.code, privchat_protocol::ErrorCode::FileTooLarge);
+}

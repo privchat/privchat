@@ -15,14 +15,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcContext;
 use crate::rpc::RpcServiceContext;
-use privchat_protocol::rpc::device::{
-    DevicePushPreferenceResponse, DevicePushPreferenceUpdateRequest,
-};
-use serde_json::{json, Value};
+use privchat_logic::identity::push::preference::parse_update;
+use serde_json::Value;
 
 /// `device/push/preference/get`
 pub async fn handle_get(
@@ -38,10 +35,7 @@ pub async fn handle_get(
         .await
         .map_err(|e| RpcError::internal(format!("查询推送偏好失败: {}", e)))?;
 
-    Ok(json!(DevicePushPreferenceResponse {
-        show_preview: preference.show_preview,
-        global_mute: preference.global_mute,
-    }))
+    Ok(preference.rpc_response())
 }
 
 /// `device/push/preference/update`
@@ -56,15 +50,7 @@ pub async fn handle_update(
     services: RpcServiceContext,
     ctx: RpcContext,
 ) -> RpcResult<Value> {
-    let request: DevicePushPreferenceUpdateRequest = serde_json::from_value(body)
-        .map_err(|e| RpcError::validation(format!("请求参数格式错误: {}", e)))?;
-
-    if request.show_preview.is_none() && request.global_mute.is_none() {
-        return Err(RpcError::validation(
-            "show_preview 与 global_mute 至少要提供一个".to_string(),
-        ));
-    }
-
+    let request = parse_update(body).map_err(RpcError::validation)?;
     let user_id = crate::rpc::get_current_user_id(&ctx)?;
     let updated = services
         .user_device_repo
@@ -80,8 +66,5 @@ pub async fn handle_update(
         updated.global_mute
     );
 
-    Ok(json!(DevicePushPreferenceResponse {
-        show_preview: updated.show_preview,
-        global_mute: updated.global_mute,
-    }))
+    Ok(updated.rpc_response())
 }

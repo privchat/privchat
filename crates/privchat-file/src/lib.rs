@@ -29,4 +29,5 @@ pub mod s3_complete;
 pub mod staging;
 pub mod storage;
 
+pub mod admission;
 pub mod issuance;

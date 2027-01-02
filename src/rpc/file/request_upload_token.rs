@@ -18,11 +18,9 @@
 //! RPC: 请求上传许可
 
 use serde_json::Value;
-use tracing::warn;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
 use crate::service::FileType;
-use privchat_protocol::error_code::ErrorCode;
 use privchat_protocol::rpc::{FileRequestUploadTokenRequest, FileRequestUploadTokenResponse};
 
 /// 请求上传 token
@@ -85,37 +83,9 @@ pub async fn issue_whole(
         )
     })?;
 
-    // 业务检查
-    // TODO: 检查用户权限、存储配额、频率限制等
-
-    // 检查文件大小限制
-    // 🔴 只有上限是不够的：`file_size = 0` 会让完成时的「声明 vs 实际」复核
-    // 退化成与 0 比对，等于没校验。
-    if file_size <= 0 {
-        return Err(RpcError::validation("file_size 必须大于 0".to_string()));
-    }
-    // 🔴 文件名要签进 token，而 token 跟着每一个分片请求走。
-    // `original_filename` 列是 VARCHAR(512)，真放进来会把 token 撑破体积预算。
-    if let Some(name) = filename.as_ref() {
-        if name.len() > crate::security::upload_token::MAX_FILENAME_BYTES {
-            return Err(RpcError::validation(format!(
-                "文件名过长（最多 {} 字节）",
-                crate::security::upload_token::MAX_FILENAME_BYTES
-            )));
-        }
-    }
-
-    let max_size = get_max_size_for_type(&file_type);
-    if file_size > max_size {
-        warn!("❌ 文件大小超限: {} bytes > {} bytes", file_size, max_size);
-        // 用协议里的 FileTooLarge，别再混进 InvalidParams：这是客户端唯一能在
-        // 「传之前」拿到的超限信号，必须可被识别成一句具体的提示，而不是通用的
-        // 「发送失败」。参数不合法和文件太大对用户是两件完全不同的事。
-        return Err(RpcError::from_code(
-            ErrorCode::FileTooLarge,
-            format!("文件大小超过限制（最大 {} MB）", max_size / 1024 / 1024),
-        ));
-    }
+    let (max_size, digest) = privchat_file::admission::whole(
+        &file_type, file_size, filename.as_deref(), request.plaintext_sha256.as_deref(),
+    ).map_err(super::admission_error)?;
 
     // 秒传探测：**只回答「这份内容在不在」**，不产生任何副作用。
     //
@@ -132,32 +102,21 @@ pub async fn issue_whole(
 
     let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
     let mut already_exists = false;
-    if let Some(sha256) = request.plaintext_sha256.as_deref() {
-        let normalized = sha256.trim().to_ascii_lowercase();
-        if normalized.len() != 64 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(RpcError::validation(
-                "sha256 必须是 64 位十六进制（SHA-256）".to_string(),
-            ));
-        }
-        // 📌 签进 token 的规范化由 `UploadTokenService::issue()` 统一负责
-        //（放在这里的话，将来多一条签发入口就会漏）。这里的 `normalized` 只用于查库。
+    if let Some(normalized) = digest.as_deref() {
         already_exists = services
             .file_service
-            .attachment_exists_at(&normalized, trace)
+            .attachment_exists_at(normalized, trace)
             .await
             .map_err(RpcError::from)?;
     }
 
     if !already_exists && services.file_service.private_completion() {
         use privchat_internal::file_open::{NewSession, WHOLE};
-        let digest = request
-            .plaintext_sha256
-            .as_deref()
-            .ok_or_else(|| RpcError::validation("缺少明文摘要"))?;
+        let digest = digest.ok_or_else(|| RpcError::validation("缺少明文摘要"))?;
         let reserved_file_id = services.file_service.allocate_upload(trace).await?;
         let input = NewSession {
             uploader_id: user_id,
-            plaintext_sha256: digest.trim().to_ascii_lowercase(),
+            plaintext_sha256: digest,
             plaintext_size: file_size as u64,
             format_version: attachment_format_version,
             encryption_key_id: frozen.encryption_key_id,
@@ -280,18 +239,4 @@ pub async fn issue_whole(
     };
 
     Ok(response)
-}
-
-/// 根据文件类型获取最大文件大小限制。
-///
-/// 唯一来源是 [`FileType::max_size_bytes`]，这里不再维护第二张表——签发时说 200MB、
-/// 写入时按 100MB 掐断，等于让用户白传几分钟才失败。
-fn get_max_size_for_type(file_type: &FileType) -> i64 {
-    file_type.max_size_bytes() as i64
-}
-
-/// 让「签发限额 == 写入硬顶」这条不变量可被测试直接盯住，而不是靠人肉对两张表。
-#[cfg(test)]
-pub(crate) fn max_size_for_type_for_tests(file_type: &FileType) -> i64 {
-    get_max_size_for_type(file_type)
 }
