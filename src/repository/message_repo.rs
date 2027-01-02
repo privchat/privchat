@@ -222,6 +222,35 @@ impl PgMessageRepository {
             .map_err(|e| DatabaseError::Database(e.to_string()))
     }
 
+    /// Resolve the original submit response on the same authority as the write.
+    /// A failed lookup must never be interpreted as a new submission.
+    pub async fn standalone_receipt(
+        &self,
+        sender: u64,
+        device: &str,
+        local: u64,
+    ) -> crate::error::Result<Option<privchat_internal::timeline::ProjectedReceipt>> {
+        if local == 0 {
+            return Ok(None);
+        }
+        let sender = i64::try_from(sender)
+            .map_err(|_| crate::ServerError::Validation("invalid sender ID".into()))?;
+        let unavailable = || crate::ServerError::ServiceUnavailable("submit receipt unavailable".into());
+        if crate::regional::enabled() {
+            return Err(unavailable());
+        }
+        match self.configured_writer().map_err(|_| unavailable())? {
+            Some((remote, false)) => remote.submit_receipt(sender, device, local).await,
+            Some((_, true)) => return Err(unavailable()),
+            None => privchat_logic::projected_receipt::standalone(
+                self.embedded_pool()?, sender, device, local,
+            ).await,
+        }.map_err(|e| {
+            tracing::warn!(sender, local, error = %e, "submit receipt unavailable");
+            unavailable()
+        })
+    }
+
     pub async fn find_message_by_client_registry(
         &self,
         sender_id: u64,

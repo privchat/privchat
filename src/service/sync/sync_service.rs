@@ -23,7 +23,6 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
-use super::ClientMsgRegistryDao;
 use crate::error::Result;
 use crate::model::message::Message;
 use crate::repository::{
@@ -175,9 +174,6 @@ impl SubmitOutcome {
 
 /// 同步服务（完整版本）⭐
 pub struct SyncService {
-    /// 客户端消息号注册表 DAO
-    registry_dao: Arc<ClientMsgRegistryDao>,
-
     /// 频道服务（获取成员列表）
     channel_service: Arc<ChannelService>,
 
@@ -191,7 +187,6 @@ pub struct SyncService {
 impl SyncService {
     /// 创建同步服务
     pub fn new(
-        registry_dao: Arc<ClientMsgRegistryDao>,
         channel_service: Arc<ChannelService>,
         unread_count_service: Arc<UnreadCountService>,
         message_repository: Arc<PgMessageRepository>,
@@ -200,7 +195,6 @@ impl SyncService {
         let unread_increment_batcher =
             UnreadIncrementBatcher::new(channel_service.clone(), unread_count_service.clone());
         Self {
-            registry_dao,
             channel_service,
             unread_increment_batcher,
             message_repository,
@@ -323,20 +317,20 @@ impl SyncService {
             return Ok(None);
         }
         if !crate::regional::enabled() {
-            let Some((channel, kind, receipt)) = self.registry_dao
-                .lookup_claim(sender_id, device_id, req.local_message_id, self.message_repository.commit_view()).await? else {
+            let Some(row) = self.message_repository
+                .standalone_receipt(sender_id, device_id, req.local_message_id).await? else {
                 return Ok(None);
             };
             if let Some(version) = version {
                 crate::regional::DeviceFence { device: device_id, version }
                     .check_receipt(&self.message_repository, sender_id).await?;
             }
-            if channel as u64 != req.channel_id || kind != i16::from(req.channel_type) {
+            if row.channel as u64 != req.channel_id || row.kind != req.channel_type {
                 return Err(crate::error::ServerError::Validation(
                     "client claim belongs to another timeline".into(),
                 ));
             }
-            return Ok(Some(receipt));
+            return Ok(Some(Self::replay_response(row, req.local_message_id)));
         }
 
         let read = || self.message_repository.projected_claim(sender_id, device_id, req.local_message_id);

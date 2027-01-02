@@ -17,10 +17,10 @@
 
 #[cfg(test)]
 mod difference_tests;
-pub mod registry_dao;
+#[cfg(test)]
+mod receipt_tests;
 pub mod sync_service;
 
-pub use registry_dao::ClientMsgRegistryDao;
 pub use sync_service::SyncService;
 
 use std::sync::{Arc, OnceLock};

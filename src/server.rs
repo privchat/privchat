@@ -1655,14 +1655,8 @@ impl ChatServer {
         info!("✅ PushWorker 后台任务已启动（带设备查询 + 撤销/取消检查）");
         info!("✅ Push 系统初始化完成（Phase 3）");
 
-        let registry_dao = Arc::new(crate::service::sync::ClientMsgRegistryDao::new(
-            database.clone(),
-        ));
-        info!("✅ SyncService DAO 创建完成");
-
         // 创建 SyncService
         let sync_service = Arc::new(crate::service::sync::SyncService::new(
-            registry_dao,
             channel_service.clone(),
             unread_count_service.clone(),
             message_repository.clone(),

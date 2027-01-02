@@ -286,7 +286,34 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         )),
     );
     let id = direct.id;
+    let receipt_device = Uuid::new_v4().to_string();
     let first = committed.message.pts.unwrap() as u64;
+    sqlx::query(
+        "INSERT INTO privchat_client_msg_registry(sender_id,device_id,local_message_id,
+        channel_id,channel_type,pts,server_msg_id) VALUES($1,$2,-1,$3,1,$4,7100001)",
+    )
+    .bind(USER as i64)
+    .bind(&receipt_device)
+    .bind(id as i64)
+    .bind(first as i64)
+    .execute(&pool)
+    .await?;
+    let receipt = messages
+        .standalone_receipt(USER, &receipt_device, u64::MAX)
+        .await?
+        .unwrap();
+    assert_eq!(
+        (receipt.channel, receipt.message, receipt.pts),
+        (id as i64, 7100001, first as i64)
+    );
+    assert!(messages
+        .standalone_receipt(PEER, &receipt_device, u64::MAX)
+        .await?
+        .is_none());
+    assert!(messages
+        .standalone_receipt(USER, &Uuid::new_v4().to_string(), u64::MAX)
+        .await?
+        .is_none());
     let pts = second.message.pts.unwrap() as u64;
     assert_eq!(pts, first + 1);
     assert!(matches!(
@@ -553,6 +580,14 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         .await
         .is_err());
     assert!(retention.expire_batch().await.is_err());
+    assert!(messages
+        .standalone_receipt(USER, &receipt_device, u64::MAX)
+        .await
+        .is_err());
+    assert!(messages
+        .standalone_receipt(USER, &receipt_device, 0)
+        .await?
+        .is_none());
     assert!(repository.find_by_id(direct.id).await.is_err());
     assert!(open(PEER, USER).await.is_err());
     assert!(outbox.claim_event("expired", event_id).await.is_err());
