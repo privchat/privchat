@@ -131,7 +131,9 @@ def main(profile, download=False, directory=False):
                     "postgres://channel_writer@" + quote(tmp, safe="") + "/directory_test")
                 cmd = [release / "examples/directory", "--exact", *DIRECTORY_CASES]
             else:
-                cmd = [release / "examples/file_listener_test", "file_listener::"]
+                # TLS MinIO has its own isolated fixture in test-independent-s3.sh.
+                cmd = [release / "examples/file_listener_test", "--exact",
+                       *(f"file_listener::{name}" for name in sorted(CASES))]
             cmd.extend(["--ignored", "--test-threads=1", "--color=never"])
             # A killed Rust harness cannot run its child-process Drop guards.
             with subprocess.Popen(cmd, env=env, cwd=tmp, start_new_session=True,

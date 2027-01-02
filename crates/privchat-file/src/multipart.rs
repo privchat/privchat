@@ -38,6 +38,13 @@ impl S3DirectUploadWiring {
     pub fn from_source(
         src: &crate::config::FileStorageSourceConfig,
     ) -> Result<Self, crate::UploadError> {
+        Self::with_ca(src, None)
+    }
+
+    pub fn with_ca(
+        src: &crate::config::FileStorageSourceConfig,
+        ca: Option<reqwest::Certificate>,
+    ) -> Result<Self, crate::UploadError> {
         if src.direct_upload.as_deref() != Some(crate::s3_backend::DIRECT_UPLOAD_S3_MULTIPART_V1) {
             return Err(crate::UploadError::Internal(format!(
                 "存储源 id={} 的 direct_upload 值非法，目前只支持 {}",
@@ -45,7 +52,7 @@ impl S3DirectUploadWiring {
                 crate::s3_backend::DIRECT_UPLOAD_S3_MULTIPART_V1
             )));
         }
-        let backend = Arc::new(crate::s3_backend::S3DirectBackend::from_source(src)?);
+        let backend = Arc::new(crate::s3_backend::S3DirectBackend::with_ca(src, ca)?);
         let bucket = src.bucket.clone().unwrap_or_default();
         spawn_s3_capability_diagnostics(src.id, bucket.clone(), backend.clone());
         Ok(Self {

@@ -81,6 +81,7 @@ pub(crate) fn mode_tail(b: &mut &[u8]) -> Result<String> {
     }
 }
 
+pub const S3_HEADER: &[u8] = b"PC/file/s3-open/1";
 pub const PRIVATE_HEADER: &[u8] = b"PC/file/private-open/1";
 pub const HEADER: &[u8] = b"PC/file/open/1";
 pub const LIMIT: usize = 8192;
@@ -225,6 +226,7 @@ pub struct Config {
     pub remote_grants: bool,
     #[serde(default)]
     pub remote_read_sources: Vec<u32>,
+    pub direct_source: Option<u32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -324,6 +326,7 @@ pub struct Opener {
     issuer: Option<crate::directory_agent::PublicationClient>,
     pub completion_cluster: Option<String>,
     reads: Vec<u32>,
+    direct: Option<(u32, [u8; 32])>,
     agent: Agent,
     owners: Vec<Owner>,
     next: AtomicUsize,
@@ -332,7 +335,16 @@ pub struct Opener {
     key: String,
 }
 impl Opener {
-    pub fn start(cfg: Config) -> Result<Self> {
+    pub fn direct_source(&self) -> Option<u32> {
+        self.direct.map(|(id, _)| id)
+    }
+    pub fn start(cfg: Config, scope: Option<[u8; 32]>) -> Result<Self> {
+        ensure!(cfg.direct_source.is_some() == scope.is_some(), "missing direct upload scope");
+        if let Some(id) = cfg.direct_source {
+            ensure!(cfg.remote_grants && cfg.remote_read_sources.contains(&id)
+                && cfg.files.iter().all(|f| f.storage_source_id != Some(id)),
+                "S3 requires remote grants and a distinct read source");
+        }
         ensure!(
             !cfg.independent_completion || !cfg.files.is_empty(),
             "independent completion requires File URLs"
@@ -356,6 +368,7 @@ impl Opener {
             issuer,
             completion_cluster: cfg.independent_completion.then(|| c.cluster.clone()),
             reads: cfg.remote_read_sources,
+            direct: cfg.direct_source.zip(scope),
             owners: owners(cfg.file_node, cfg.file_server_name, cfg.files)?,
             next: AtomicUsize::new(0),
             ca: std::fs::read_to_string(&c.ca)?,
@@ -553,6 +566,7 @@ impl Opener {
     }
 
     pub async fn create(&self, ids: SessionIds, input: NewSession, trace: Uuid) -> Result<Opened> {
+        ensure!((input.transport == S3) == self.direct.is_some(), "upload mode mismatch");
         // Only connection failures BEFORE sending can select another owner.
         let mut candidates = self.candidates();
         let n = candidates.len();
@@ -600,7 +614,15 @@ impl Opener {
             input,
         }
         .encode()?;
-        let (selector, wire) = if let Some(source) = owner.storage_source_id {
+        let selected_source = self.direct_source().or(owner.storage_source_id);
+        let (selector, wire) = if let Some((source, scope)) = self.direct {
+            ensure!(wire.len() + 36 <= LIMIT, "oversized S3 Open");
+            let mut buf = BytesMut::with_capacity(36 + wire.len());
+            buf.put_u32(source);
+            buf.put_slice(&scope);
+            buf.extend_from_slice(&wire);
+            (S3_HEADER, buf.freeze())
+        } else if let Some(source) = owner.storage_source_id {
             ensure!(wire.len() + 4 <= LIMIT, "oversized private upload command");
             let mut buf = BytesMut::with_capacity(4 + wire.len());
             buf.put_u32(source);
@@ -634,7 +656,7 @@ impl Opener {
                     expiry: expires,
                     node: owner.node.clone(),
                     upload_url: owner.upload_url.clone(),
-                    source: owner.storage_source_id,
+                    source: selected_source,
                 });
             }
             let mut slot = owner.connection.lock().await;

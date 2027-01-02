@@ -77,6 +77,10 @@ impl S3DirectBackend {
     /// `s3_multipart_v1` 的源才允许构建；字段缺失在启动期直接报错（fail-fast，
     /// 而不是第一次上传时才炸）。
     pub fn from_source(src: &FileStorageSourceConfig) -> Result<Self, ServerError> {
+        Self::with_ca(src, None)
+    }
+
+    pub(crate) fn with_ca(src: &FileStorageSourceConfig, ca: Option<reqwest::Certificate>) -> Result<Self, ServerError> {
         if src.storage_type != "s3" {
             return Err(ServerError::Internal(format!(
                 "存储源 id={} 不是 s3 类型，不能开启 direct_upload",
@@ -126,7 +130,11 @@ impl S3DirectBackend {
         // 🔴 第二十二轮评审：控制面 HTTP 客户端必须带超时——后端不可达/失联时，
         // 启动诊断与上传期控制请求（建 MPU/分页/complete/abort）都要快速报错，
         // 不能挂到 OS TCP 超时（几十秒）。分片直传不经该客户端（预签名 URL 直连），不受影响。
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if let Some(cert) = ca {
+            builder = builder.add_root_certificate(cert);
+        }
+        let client = builder
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
             .build()

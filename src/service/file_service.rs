@@ -198,7 +198,25 @@ impl FileService {
                 return Err(ServerError::Internal(format!("invalid remote File read source {id}")));
             }
         }
-        let opener = privchat_internal::file_open::Opener::start(cfg)
+        let scope = cfg.direct_source.map(|id| {
+            let invalid = || ServerError::Configuration(format!("invalid independent S3 source {id}"));
+            let src = self.sources_by_id.get(&id).ok_or_else(invalid)?;
+            let https = |raw: &str| url::Url::parse(raw).is_ok_and(|u| u.scheme() == "https"
+                && u.host().is_some() && u.username().is_empty() && u.password().is_none()
+                && u.query().is_none() && u.fragment().is_none());
+            if id == self.default_storage_source_id || id > i32::MAX as u32
+                || src.storage_type != "s3" || src.direct_upload.is_some()
+                || src.access_key_id.is_some() || src.secret_access_key.is_some()
+                || !src.base_url.as_deref().is_some_and(https)
+                || !src.endpoint.as_deref().is_some_and(https)
+                || src.bucket.as_deref().is_none_or(|s| s.trim().is_empty())
+                || self.s3_direct().is_some() || self.resolve_storage_source()?.direct_upload.is_some()
+            {
+                return Err(invalid());
+            }
+            Ok(privchat_file::download::scope(src))
+        }).transpose()?;
+        let opener = privchat_internal::file_open::Opener::start(cfg, scope)
             .map_err(|e| ServerError::Internal(format!("File control configuration: {e}")))?;
         self.proxy_opener.set(opener)
             .map_err(|_| ServerError::Internal("File owner already configured".into()))
@@ -231,6 +249,10 @@ impl FileService {
         self.proxy_opener.get().is_some_and(|o| o.completion_cluster.is_some())
     }
 
+    pub(crate) fn independent_s3(&self) -> bool {
+        self.proxy_opener.get().and_then(|o| o.direct_source()).is_some()
+    }
+
     pub fn uses_proxy_owners(&self) -> bool {
         self.proxy_opener.get().is_some()
     }
@@ -239,15 +261,14 @@ impl FileService {
         self.proxy_opener.get().map_or(0, |opener| opener.eligible_count())
     }
 
-    pub(crate) async fn create_proxy_session(
+    pub(crate) async fn create_upload_session(
         &self,
-        root: &std::path::Path,
         input: privchat_file::chunked_upload::NewSession,
         trace: uuid::Uuid,
     ) -> Result<(String, String, i64, Option<String>)> {
         use privchat_file::chunked_upload::{ChunkedSession, new_session_ids};
         let Some(owner) = self.proxy_opener.get() else {
-            let (session, token, expiry) = ChunkedSession::create(root, input)?;
+            let (session, token, expiry) = ChunkedSession::create(&self.upload_session_root()?, input)?;
             return Ok((session.upload_id().to_owned(), token, expiry, None));
         };
         let reservation = input.reserved_file_id;
@@ -267,7 +288,7 @@ impl FileService {
             })?;
         // Completion still reads the same manifest. Never issue an unusable
         // credential if the two processes were mounted on different volumes.
-        let session = ChunkedSession::open(root, &token)
+        let session = ChunkedSession::open(&self.upload_session_root()?, &token)
             .map_err(|_| ServerError::ServiceUnavailable("File staging volume mismatch".into()))?;
         if session.manifest().reserved_file_id != reservation
             || session.manifest().expires_at != expiry
@@ -324,6 +345,9 @@ impl FileService {
                     )));
                 }
                 // A private File volume has no mount on the application host.
+                continue;
+            }
+            if self.proxy_opener.get().and_then(|o| o.direct_source()) == Some(src.id) {
                 continue;
             }
             let op = Self::build_operator(src).await?;

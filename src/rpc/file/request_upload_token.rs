@@ -76,7 +76,7 @@ pub async fn issue_whole(
     // 判定复用 select_transport 的数据面判据（whole_file_allowed），不在这里另写一份。
     crate::service::chunked_upload::whole_file_allowed(
         &crate::service::chunked_upload::S3DirectGate {
-            open: services.file_service.s3_direct().is_some(),
+            open: services.file_service.s3_direct().is_some() || services.file_service.independent_s3(),
         },
     )
     .map_err(|_| {
@@ -192,7 +192,7 @@ pub async fn issue_whole(
         };
         let (_, token, expiry, url) = services
             .file_service
-            .create_proxy_session(&services.file_service.upload_session_root()?, input, trace)
+            .create_upload_session(input, trace)
             .await?;
         let base = url.ok_or_else(|| RpcError::internal("Missing File upload URL"))?;
         return Ok(FileRequestUploadTokenResponse {

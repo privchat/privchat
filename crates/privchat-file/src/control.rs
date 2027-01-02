@@ -127,7 +127,10 @@ impl SessionHandler for Handler {
     async fn on_message(&self, _: SessionId, _: Packet, _: SessionSender) {}
     async fn on_request(&self, id: SessionId, p: Packet, reply: Responder) {
         use privchat_internal::file_read;
-        let selector = if p.metadata().starts_with(file_read::HEADER) {
+        use privchat_internal::file_open::{S3, S3_HEADER};
+        let selector = if self.worker.is_some() && p.metadata().starts_with(S3_HEADER) {
+            S3_HEADER
+        } else if p.metadata().starts_with(file_read::HEADER) {
             file_read::HEADER
         } else if self.worker.is_some() {
             privchat_internal::file_open::PRIVATE_HEADER
@@ -183,7 +186,14 @@ impl SessionHandler for Handler {
                 let body: &[u8] = p.payload();
                 ensure!(body.len() >= 4, "missing source");
                 let source = u32::from_be_bytes(body[..4].try_into()?);
-                let cmd = Open::decode(&body[4..])?;
+                let cmd = if selector == S3_HEADER {
+                    let (src, _) = self.reads.get(&source).ok_or_else(|| anyhow::anyhow!("unknown S3 source"))?;
+                    ensure!(body.get(4..36) == Some(download::scope(src).as_slice()), "S3 namespace mismatch");
+                    Open::decode(&body[36..])?
+                } else {
+                    Open::decode(&body[4..])?
+                };
+                ensure!((cmd.input.transport == S3) == (selector == S3_HEADER), "wrong Open selector");
                 ensure!(
                     worker.accepts(source, cmd.input.encryption_key_id, &cmd.input.transport),
                     "unsupported source or key"

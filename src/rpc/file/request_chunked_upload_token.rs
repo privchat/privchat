@@ -113,11 +113,12 @@ pub async fn issue_chunked_upload_token(
     // 声明（未声明直接报「不支持该上传模式」，绝不静默改走内置服务）；没配则隐式/
     // 声明 proxy，集合存在必含 proxy_offset_v1。没有阈值、没有能力协商、没有切换。
     let declared_transports = request.supported_upload_transports.is_some();
+    let independent_s3 = services.file_service.independent_s3();
     let s3_wiring = services.file_service.s3_direct();
     let transport = select_transport(
         request.supported_upload_transports.as_deref(),
         &S3DirectGate {
-            open: s3_wiring.is_some(),
+            open: independent_s3 || s3_wiring.is_some(),
         },
     )
     .map_err(|e| match e {
@@ -146,7 +147,7 @@ pub async fn issue_chunked_upload_token(
     let issuer = services
         .file_service
         .remote_file_issuer()
-        .filter(|_| transport != TRANSPORT_S3_MULTIPART_V1);
+        .filter(|_| independent_s3 || transport != TRANSPORT_S3_MULTIPART_V1);
     let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
     let unavailable = |_| {
         RpcError::from(crate::error::ServerError::ServiceUnavailable(
@@ -202,10 +203,10 @@ pub async fn issue_chunked_upload_token(
     let upload_url = services
         .file_api_base_url
         .filter(|base_url| !base_url.trim().is_empty())
-        .map(|base_url| format!("{}/files", base_url.trim_end_matches('/')))
-        .ok_or_else(|| {
-            RpcError::internal("缺少配置: file_api_base_url，拒绝签发上传 token".to_string())
-        })?;
+        .map(|base_url| format!("{}/files", base_url.trim_end_matches('/')));
+    if upload_url.is_none() && !services.file_service.private_completion() {
+        return Err(RpcError::internal("缺少配置: file_api_base_url，拒绝签发上传 token".to_string()));
+    }
 
     let reserved_file_id = if let Some(owner) = issuer {
         owner
@@ -219,10 +220,6 @@ pub async fn issue_chunked_upload_token(
             .await
             .map_err(RpcError::from)?
     };
-    let session_root = services
-        .file_service
-        .upload_session_root()
-        .map_err(|e| RpcError::internal(e.to_string()))?;
     let filename = request
         .filename
         .filter(|n| !n.trim().is_empty())
@@ -257,7 +254,8 @@ pub async fn issue_chunked_upload_token(
         transport: transport.clone(),
         s3: None,
     };
-    let (upload_id, token, expires_at, owner_url) = if transport == TRANSPORT_S3_MULTIPART_V1 {
+    let (upload_id, token, expires_at, owner_url) = if !independent_s3 && transport == TRANSPORT_S3_MULTIPART_V1 {
+        let session_root = services.file_service.upload_session_root()?;
         let wiring = s3_wiring.ok_or_else(|| {
             RpcError::internal("S3 直传门禁状态不一致：选中了 transport 但接线缺失".to_string())
         })?;
@@ -273,7 +271,7 @@ pub async fn issue_chunked_upload_token(
     } else {
         services
             .file_service
-            .create_proxy_session(&session_root, input, trace)
+            .create_upload_session(input, trace)
             .await?
     };
 
@@ -302,7 +300,7 @@ pub async fn issue_chunked_upload_token(
         already_exists: false,
         claim_token: None,
         upload_token: Some(token),
-        upload_url: Some(owner_url.unwrap_or(upload_url)),
+        upload_url: Some(owner_url.or(upload_url).ok_or_else(|| RpcError::internal("missing File upload URL"))?),
         base_unit: Some(BASE_UNIT),
         expires_at: Some(expires_at),
         transport: declared_transports.then_some(transport),

@@ -48,6 +48,12 @@ async fn two_private_volumes_keep_the_winning_object_source() -> Result<()> {
     exercise(Mode::PrivatePool).await
 }
 
+#[tokio::test]
+#[ignore = "requires TLS MinIO, disposable PostgreSQL and independent File and Logic binaries"]
+async fn independent_s3_upload_and_recovery() -> Result<()> {
+    exercise(Mode::Direct).await
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Resume,
@@ -55,13 +61,15 @@ enum Mode {
     Shared,
     Mixed,
     PrivatePool,
+    Direct,
 }
 
 async fn exercise(mode: Mode) -> Result<()> {
     let proxy = mode != Mode::Resume;
-    let multi = matches!(mode, Mode::Shared | Mode::Mixed | Mode::PrivatePool);
-    let independent = matches!(mode, Mode::Mixed | Mode::PrivatePool);
-    let private_pool = mode == Mode::PrivatePool;
+    let multi = matches!(mode, Mode::Shared | Mode::Mixed | Mode::PrivatePool | Mode::Direct);
+    let independent = matches!(mode, Mode::Mixed | Mode::PrivatePool | Mode::Direct);
+    let direct = mode == Mode::Direct;
+    let private_pool = mode == Mode::PrivatePool || direct;
     let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
     let directory = sqlx::PgPool::connect(&db).await?;
     let binaries = std::env::var_os("PRIVCHAT_TEST_BIN_DIR")
@@ -76,7 +84,7 @@ async fn exercise(mode: Mode) -> Result<()> {
         9_971_011
     };
     cleanup(&pool, &[uid]).await;
-    let rig = rig(pool.clone()).await;
+    let mut rig = rig(pool.clone()).await;
     let (plain, body) = attachment(UNIT * 2 + 123, 0xc7);
     let token = rig.issue(uid, &plain, &body).await;
     assert_eq!(rig.chunk(&token, 0, &body[..UNIT]).await.0, StatusCode::OK);
@@ -124,7 +132,7 @@ async fn exercise(mode: Mode) -> Result<()> {
         json!({"cluster":cluster,"bind":logic,"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"max_inflight":4,
  "peers":[{"role":"file","address":if proxy {control} else {file},"node":"file-1","capabilities":capabilities,"fingerprint":pin},
  {"role":"file","address":control_b,"node":"file-2","capabilities":if independent {6} else {3},"fingerprint":pin_b},
- {"role":"logic","address":logic,"node":"logic-1","capabilities":1,"fingerprint":owner_pin}]}),
+ {"role":"logic","address":logic,"node":"logic-1","capabilities":if direct {8} else {1},"fingerprint":owner_pin}]}),
     )?;
     save(
         "client.json",
@@ -151,7 +159,15 @@ async fn exercise(mode: Mode) -> Result<()> {
         file_cfg["completion"]["direct_source"] = json!(9);
         file_cfg["completion"]["base_urls"]["9"] = json!("https://s3.invalid/files");
     }
-    save("file.json", file_cfg)?;
+    if direct {
+        let cfg = &mut file_cfg["control"]["read_sources"][0];
+        cfg["endpoint"] = json!(std::env::var("PRIVCHAT_S3_LIVE_ENDPOINT")?);
+        cfg["access_key_id"] = json!(std::env::var("PRIVCHAT_S3_LIVE_ACCESS_KEY")?);
+        cfg["secret_access_key"] = json!(std::env::var("PRIVCHAT_S3_LIVE_SECRET_KEY")?);
+        cfg["bucket"] = json!(std::env::var("PRIVCHAT_S3_LIVE_BUCKET")?);
+        file_cfg["completion"]["direct_ca"] = json!(std::env::var("PRIVCHAT_S3_LIVE_CA")?);
+    }
+    save("file.json", file_cfg.clone())?;
     let _file = Process(
         Command::new(binaries.join("privchat-file"))
             .env_clear()
@@ -171,6 +187,11 @@ async fn exercise(mode: Mode) -> Result<()> {
         fs::create_dir_all(&second_sessions)?;
         completion = json!({"source":17,"storage_root":second_root,"base_urls":{"16":"https://one.invalid/files","17":"https://two.invalid/files"},"keys":{"1":path("site.key")}});
     }
+    if direct {
+        completion["direct_source"] = json!(9);
+        completion["direct_ca"] = file_cfg["completion"]["direct_ca"].clone();
+        completion["base_urls"]["9"] = json!("https://s3.invalid/files");
+    }
     let start_second = || -> Result<Process> {
         save(
             "client-b.json",
@@ -179,7 +200,7 @@ async fn exercise(mode: Mode) -> Result<()> {
         save(
             "file-b.json",
             json!({"bind":other,"publication_lookup":true,"session_root":second_sessions,"completion":completion,"max_inflight":4,
-            "control":{"bind":control_b,"certificate":path("file2"),"key":path("file2.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin]}}),
+            "control":{"bind":control_b,"certificate":path("file2"),"key":path("file2.key"),"ca":path("ca"),"logic_fingerprints":[owner_pin],"read_sources":if direct {file_cfg["control"]["read_sources"].clone()} else {json!([])}}}),
         )?;
         Ok(Process(
             Command::new(binaries.join("privchat-file"))
@@ -262,7 +283,7 @@ async fn exercise(mode: Mode) -> Result<()> {
     .fetch_one(&directory)
     .await?;
     assert_eq!(ready, capabilities);
-    if private_pool {
+    if private_pool && !direct {
         use privchat_file::chunked_upload::{new_session_ids, s3_part_geometry, S3SessionSetup};
         use privchat_internal::directory_link::publish::Reservation;
         let ids = new_session_ids();
@@ -355,6 +376,22 @@ async fn exercise(mode: Mode) -> Result<()> {
                 config["files"][index]["storage_source_id"] = json!(16 + index);
             }
         }
+        if direct {
+            config["direct_source"] = json!(9);
+            config["remote_grants"] = json!(true);
+            config["remote_read_sources"] = json!([9]);
+            let mut src: FileStorageSourceConfig = serde_json::from_value(file_cfg["control"]["read_sources"][0].clone())?;
+            src.access_key_id = None;
+            src.secret_access_key = None;
+            src.direct_upload = None;
+            src.base_url = Some("https://s3.invalid/files".into());
+            let mut sources = vec![src];
+            for (id, base) in [(16,"https://one.invalid/files"), (17,"https://two.invalid/files")] {
+                sources.push(serde_json::from_value(json!({"id":id,"storage_type":"file_node","base_url":base}))?);
+            }
+            sources.push(serde_json::from_value(json!({"id":0,"storage_type":"local","storage_root":rig.root,"base_url":"https://local.invalid/files"}))?);
+            rig.state.file_service = Arc::new(FileService::new(sources, 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone())));
+        }
         let opener = serde_json::from_value(config)?;
         // Hold the directory row until the first attempt has failed. An
         // unregistered Logic must never create a manifest locally.
@@ -364,6 +401,7 @@ async fn exercise(mode: Mode) -> Result<()> {
             .fetch_one(&mut *hold)
             .await?;
         rig.state.file_service.configure_proxy_owner(opener)?;
+        if direct { rig.state.file_service.init().await?; }
         let config = privchat::config::ServerConfig {
             attachment_keys: privchat::config::AttachmentKeys(vec![(1, site_key_b64())]),
             ..Default::default()
@@ -372,7 +410,7 @@ async fn exercise(mode: Mode) -> Result<()> {
             attachment_key: None,
             file_service: &rig.state.file_service,
             upload_token_service: &rig.state.upload_token_service,
-            file_api_base_url: Some("https://fixture.invalid/api/app"),
+            file_api_base_url: (!direct).then_some("https://fixture.invalid/api/app"),
             config: &config,
         };
         let (source, sealed) = attachment(UNIT + 130, 0xb7);
@@ -388,7 +426,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                     mime_type: "application/octet-stream".into(),
                     filename: None,
                     force_upload: true,
-                    supported_upload_transports: Some(vec!["proxy_offset_v1".into()]),
+                    supported_upload_transports: Some(vec![if direct {"s3_multipart_v1"} else {"proxy_offset_v1"}.into()]),
                 },
             )
         };
@@ -419,6 +457,78 @@ async fn exercise(mode: Mode) -> Result<()> {
             wait_count(if mode == Mode::Mixed { 1 } else { 2 }).await?;
             let first = issue().await.unwrap();
             let next = issue().await.unwrap();
+            if direct {
+                let store_ca = reqwest::Certificate::from_pem(&fs::read(std::env::var("PRIVCHAT_S3_LIVE_CA")?)?)?;
+                let storage = reqwest::Client::builder().no_proxy().add_root_certificate(store_ca).build()?;
+                let right = format!("http://{other}/api/app/files");
+                assert_ne!(first.upload_url, next.upload_url);
+                for (index, response) in [first, next].into_iter().enumerate() {
+                    assert_eq!(response.transport.as_deref(), Some("s3_multipart_v1"));
+                    let bearer = response.upload_token.unwrap();
+                    let (url, wrong, root) = match response.upload_url.as_deref() {
+                        Some("https://one.invalid/api/app/files") => (&base, &right, rig.state.file_service.upload_session_root()?),
+                        Some("https://two.invalid/api/app/files") => (&right, &base, second_sessions.clone()),
+                        _ => anyhow::bail!("unknown owner"),
+                    };
+                    assert_ne!(client.get(format!("{wrong}/status")).header("X-Upload-Token",&bearer).send().await?.status(),200);
+                    if index == 1 {
+                        assert_eq!(abort(url,&bearer).await?.status(),200);
+                        continue;
+                    }
+                    let session = ChunkedSession::open(&root,&bearer).unwrap();
+                    let signed = client.post(format!("{url}/part-url")).header("X-Upload-Token",&bearer)
+                        .json(&json!({"parts":[{"part_number":1,"content_length":sealed.len(),"checksum_sha256_hex":sha256_hex(&sealed)}]}))
+                        .send().await?.json::<serde_json::Value>().await?;
+                    assert_eq!(signed["code"],0,"{signed}");
+                    let part = &signed["data"]["parts"][0];
+                    let mut put = storage.put(part["url"].as_str().unwrap());
+                    for (k,v) in part["required_headers"].as_object().unwrap() {
+                        put = put.header(k,v.as_str().unwrap());
+                    }
+                    let uploaded = put.body(sealed.clone()).send().await?;
+                    assert!(uploaded.status().is_success(),"{}",uploaded.text().await?);
+                    let status = || client.get(format!("{url}/status")).header("X-Upload-Token",&bearer).send();
+                    assert_eq!(status().await?.json::<serde_json::Value>().await?["data"]["received_bytes"],sealed.len());
+                    let finish = || client.post(format!("{url}/complete")).header("X-Upload-Token",&bearer).send();
+                    let result = finish().await?.json::<serde_json::Value>().await?;
+                    assert_eq!(result["code"],0,"{result}");
+                    let id = session.manifest().reserved_file_id;
+                    assert_eq!(file_id_of(&result),id);
+                    assert_eq!(result["data"]["storage_source_id"],9);
+                    fs::remove_file(session.dir().join("completed.json"))?;
+                    assert_eq!(status().await?.json::<serde_json::Value>().await?["data"]["completed"],true);
+                    assert_eq!(file_id_of(&finish().await?.json::<serde_json::Value>().await?),id);
+                    assert_eq!(abort(url,&bearer).await?.status(),409);
+                    let meta = rig.state.file_service.get_file_metadata(id).await?.unwrap();
+                    assert_eq!(session.manifest().final_key.as_deref(), Some(format!("chat/{}",meta.file_path()).as_str()));
+                    // Ask the first File for a signed read over its private control link.
+                    use privchat_internal::file_read;
+                    let (epoch,generation):(uuid::Uuid,i64)=sqlx::query_as(
+                        "SELECT d.epoch,s.generation FROM privchat_service_slots s JOIN privchat_service_directory d USING(cluster) WHERE s.cluster=$1 AND s.role=3 AND s.node='file-1'")
+                        .bind(&cluster).fetch_one(&directory).await?;
+                    let tcp = TcpClientConfig::new(&control.to_string())?
+                        .ca_cert_pem(&ca.pem()).server_name("localhost")
+                        .client_identity_pem(&fs::read_to_string(path("owner"))?, &fs::read_to_string(path("owner.key"))?);
+                    let mut conn = TransportClientBuilder::new().protocol(tcp).build().await?;
+                    conn.connect().await?;
+                    let issued = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                    let read = file_read::Read {
+                        epoch, generation, node:"file-1".into(), issued, source:9,
+                        scope:privchat_file::download::scope(&serde_json::from_value(file_cfg["control"]["read_sources"][0].clone())?),
+                        key:meta.file_path().to_owned(),
+                    };
+                    let wire = conn.request_with_options(read.encode()?, RequestOptions::new().metadata(
+                        privchat_internal::trace_header::encode(file_read::HEADER, uuid::Uuid::new_v4())?
+                    ).timeout(Duration::from_secs(4))).await?;
+                    let (signed,_) = file_read::parse_reply(&wire, issued as i64)?;
+                    let downloaded = storage.get(signed).send().await?;
+                    assert!(downloaded.status().is_success(), "signed GET failed: {}", downloaded.status());
+                    assert_eq!(sha256_hex(&downloaded.bytes().await?),sha256_hex(&sealed));
+                }
+                assert_eq!(rig.rows_of(&pool,uid).await,1);
+                cleanup(&pool,&[uid]).await;
+                return Ok(());
+            }
             assert_eq!(
                 first.upload_url.as_deref(),
                 Some(if mode == Mode::Mixed {

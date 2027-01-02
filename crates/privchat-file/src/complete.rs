@@ -15,6 +15,7 @@ use std::collections::HashMap;
 pub struct Config {
     source: u32,
     direct_source: Option<u32>,
+    direct_ca: Option<PathBuf>,
     storage_root: PathBuf,
     download_key: Option<PathBuf>,
     base_urls: HashMap<u32, String>,
@@ -87,13 +88,17 @@ impl Config {
         } else {
             None
         };
+        ensure!(self.direct_ca.is_none() || self.direct_source.is_some(), "direct_ca requires direct_source");
         let direct = self.direct_source.map(|id| -> Result<_> {
             let src = sources.iter().find(|s| s.id == id).context("missing S3 read source")?;
             ensure!(id != self.source && id <= i32::MAX as u32 && self.base_urls.contains_key(&id)
                 && sources.iter().filter(|s| s.id == id).count() == 1
                 && src.endpoint.as_deref().is_some_and(|s| s.trim().starts_with("https://")),
                 "invalid S3 publication source");
-            Ok(Arc::new(privchat_file::multipart::S3DirectUploadWiring::from_source(src)?))
+            let ca = self.direct_ca.as_ref().map(|path| -> Result<_> {
+                Ok(reqwest::Certificate::from_pem(&std::fs::read(path)?)?)
+            }).transpose()?;
+            Ok(Arc::new(privchat_file::multipart::S3DirectUploadWiring::with_ca(src, ca)?))
         }).transpose()?;
         Ok(Worker {
             direct,
