@@ -216,7 +216,10 @@ msgtrans 请求，沿用 mTLS、Msg 实例租约、现有服务发现与 metadat
 
 四服务构建后还需按[注册与独立服务配置](../reports/embedded-roles.md)配置服务身份、监听地址和调用方。独立 File 使用 `privchat-file --proxy --config-file file.json`，多节点各自注册，保留已有上传会话的归属。
 
-整包和分片 RPC 在秒传查询之前调用 `privchat_file::admission`，检查明文大小、文件名（最多 255 字节）和摘要格式。超限返回 `FileTooLarge`。独立 File 收到 Open 后，在占用上传 ID 或创建 S3 分片上传前再次检查冻结字段。RPC 入口和加密参数装配仍在根包，未新增 Gate 直达 File 的 RPC。
+整包和分片 RPC 在秒传查询之前调用 `privchat_file::admission`，检查明文大小、文件名（最多 255 字节）和摘要格式。超限返回 `FileTooLarge`。
+`privchat_file::plan` 在查重前根据当前密钥 ID 和明文长度确定附件格式、分块大小与密文总长度。新建整包私有会话和分片会话时，File 库用同一组参数生成会话与签发响应。独立 File 收到 Open 后，在占用上传 ID 或创建 S3 分片上传前，按协议重新计算密文长度，拒绝格式版本、分块大小或总长度不合法的请求。
+
+根包仍负责 RPC 入口、密钥配置读取、查重与文件 ID 申请的编排、秒传凭证和非私有整包签发。Gate 路由没有变化。
 
 ### 独立 File 作为私有下载源站
 

@@ -31,3 +31,4 @@ pub mod storage;
 
 pub mod admission;
 pub mod issuance;
+pub mod plan;

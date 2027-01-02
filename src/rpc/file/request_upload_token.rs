@@ -111,48 +111,22 @@ pub async fn issue_whole(
     }
 
     if !already_exists && services.file_service.private_completion() {
-        use privchat_internal::file_open::{NewSession, WHOLE};
+        use privchat_internal::file_open::WHOLE;
         let digest = digest.ok_or_else(|| RpcError::validation("缺少明文摘要"))?;
         let reserved_file_id = services.file_service.allocate_upload(trace).await?;
-        let input = NewSession {
-            uploader_id: user_id,
-            plaintext_sha256: digest,
-            plaintext_size: file_size as u64,
-            format_version: attachment_format_version,
-            encryption_key_id: frozen.encryption_key_id,
-            chunk_plain_size,
-            total_size: frozen.sealed_size as u64,
-            file_type: file_type.as_str().to_owned(),
+        let input = frozen.reserve(privchat_file::plan::Reservation {
+            user: user_id,
+            file: reserved_file_id,
+            kind: file_type,
+            sha256: digest,
             business_type,
-            filename: filename
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "file.bin".into()),
-            mime_type: if mime_type.trim().is_empty() {
-                "application/octet-stream".into()
-            } else {
-                mime_type
-            },
-            reserved_file_id,
+            filename,
+            mime_type,
             transport: WHOLE.into(),
-            s3: None,
-        };
-        let privchat_file::issuance::Issued { token, expires_at: expiry, owner_url: url, .. } = services
-            .file_service
-            .create_upload_session(input, trace)
-            .await?;
-        let base = url.ok_or_else(|| RpcError::internal("Missing File upload URL"))?;
-        return Ok(FileRequestUploadTokenResponse {
-            token,
-            upload_url: format!("{}/upload", base.trim_end_matches('/')),
-            file_id: String::new(),
-            already_exists: false,
-            expires_at: Some(expiry),
-            max_size: Some(max_size),
-            upload_plan: None,
-            attachment_key: services.attachment_key.clone(),
-            chunk_plain_size: Some(chunk_plain_size),
-            total_size: sealed_size.map(|n| n as u64),
         });
+        let issued = services.file_service.create_upload_session(input, trace).await?;
+        return frozen.whole_response(issued, services.attachment_key.clone(), max_size)
+            .map_err(RpcError::internal);
     }
 
     let now_secs = std::time::SystemTime::now()

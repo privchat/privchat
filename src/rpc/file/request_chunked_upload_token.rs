@@ -24,8 +24,7 @@ use serde_json::Value;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
 use crate::service::chunked_upload::{
-    s3_part_geometry, select_transport, NewSession, S3DirectGate, BASE_UNIT,
-    TRANSPORT_S3_MULTIPART_V1,
+    select_transport, S3DirectGate,
 };
 use crate::service::file_service::FileService;
 use crate::service::upload_token_service::UploadTokenService;
@@ -173,74 +172,28 @@ pub async fn issue_chunked_upload_token(
     }
 
     let reserved_file_id = services.file_service.allocate_upload(trace).await?;
-    let filename = request
-        .filename
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "file.bin".to_string());
-    let mime_type = if request.mime_type.trim().is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        request.mime_type.clone()
-    };
-
-    // ---- 2.2 建会话 ----
-    let input = NewSession {
-        uploader_id: user_id,
-        // token 冻结的身份原样落进 manifest：complete 不再向客户端要这些值。
-        plaintext_sha256: sha256.clone(),
-        plaintext_size: request.plaintext_size as u64,
-        format_version: attachment_format_version,
-        encryption_key_id: attachment_key_id.unwrap_or_default(),
-        chunk_plain_size,
-        // 🔴 会话的 total_size 是**密文**长度：它决定分片几何、区间网格、
-        // complete 时的权威长度核对。用明文长度的话，客户端按它切片、
-        // 服务端按它算几何，而实际要传的字节多出一个封装头——每一次分片
-        // 上传都会在 complete 的长度核对上终局失败。
-        total_size: frozen.sealed_size as u64,
-        file_type: file_type.as_str().to_string(),
+    let input = frozen.reserve(privchat_file::plan::Reservation {
+        user: user_id,
+        file: reserved_file_id,
+        kind: file_type,
+        sha256,
         business_type: request.business_type,
-        filename,
-        mime_type,
-        reserved_file_id,
-        // manifest 记下协商结果：status/complete/abort 与 /files/part-url
-        // 的端点强绑定（RESUMABLE §8.3）都按它分流。
+        filename: request.filename,
+        mime_type: request.mime_type,
         transport: transport.clone(),
-        s3: None,
-    };
-    let privchat_file::issuance::Issued { upload_id, token, expires_at, owner_url } =
+    });
+    let issued =
         services.file_service.create_upload_session(input, trace).await?;
 
     tracing::info!(
         "🎫 分片上传会话已建 upload_id={} 用户={} 大小={} 预留 file_id={}",
-        upload_id,
+        issued.upload_id,
         user_id,
         frozen.sealed_size,
         reserved_file_id
     );
 
-    // 只对声明了能力的客户端回协商结果；选为 S3 时另带 part_size/total_parts
-    // （RESUMABLE §8.2）。旧客户端的响应不新增字段。
-    let is_s3 = transport == TRANSPORT_S3_MULTIPART_V1;
-    let (part_size, total_parts) = if is_s3 {
-        s3_part_geometry(frozen.sealed_size as u64)
-    } else {
-        (0, 0)
-    };
-    let response = FileRequestChunkedUploadTokenResponse {
-        attachment_key: services.attachment_key.clone(),
-        // 🔴 客户端按这两项封装与切片：块大小必须原样用（几何是服务端冻结的），
-        // total_size 是封装之后真正要传的字节数。
-        chunk_plain_size: Some(chunk_plain_size),
-        total_size: Some(frozen.sealed_size as u64),
-        already_exists: false,
-        claim_token: None,
-        upload_token: Some(token),
-        upload_url: Some(owner_url.or(upload_url).ok_or_else(|| RpcError::internal("missing File upload URL"))?),
-        base_unit: Some(BASE_UNIT),
-        expires_at: Some(expires_at),
-        transport: declared_transports.then_some(transport),
-        part_size: is_s3.then_some(part_size),
-        total_parts: is_s3.then_some(total_parts),
-    };
-    Ok(response)
+    frozen.chunked_response(
+        issued, services.attachment_key.clone(), upload_url, transport, declared_transports,
+    ).map_err(RpcError::internal)
 }

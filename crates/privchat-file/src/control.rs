@@ -331,7 +331,7 @@ mod tests {
             input: NewSession {
                 plaintext_sha256: "a".repeat(64),
                 plaintext_size: 100,
-                total_size: 168,
+                total_size: privchat_protocol::attachment_crypto::sealed_len(100, 65536).unwrap(),
                 uploader_id: 43,
                 reserved_file_id: 198,
                 format_version: 1,

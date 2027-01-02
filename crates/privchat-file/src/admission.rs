@@ -106,6 +106,12 @@ pub fn session(input: &privchat_internal::file_open::NewSession) -> Result<(), R
         FileType::from_str(&input.file_type).ok_or(Rejection::Invalid("invalid file type"))?;
     let size = i64::try_from(input.plaintext_size)
         .map_err(|_| Rejection::Invalid("invalid plaintext size"))?;
+    use privchat_protocol::attachment_crypto as ac;
+    if input.format_version != ac::FORMAT_VERSION
+        || ac::sealed_len(input.plaintext_size, input.chunk_plain_size).ok() != Some(input.total_size)
+    {
+        return Err(Rejection::Invalid("invalid attachment geometry"));
+    }
     let name = Some(input.filename.as_str());
     let hash = input.plaintext_sha256.as_str();
     if input.transport == privchat_internal::file_open::WHOLE {
