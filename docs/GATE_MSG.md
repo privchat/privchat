@@ -237,7 +237,7 @@ Raft 模式先经过读取屏障，再由 Logic 的规划连接查询资料。�
 
 回退时先在 Msg 关闭开关并重启，再撤销 Logic 的会话连接池。切换到 Raft 前停止单 Msg 写入并关闭该连接池。Raft 规划和单机会话写入不能共用同一 Logic 实例，数据库已有 Raft 元数据时禁止启动单机会话写入。
 
-### 单 Msg 的私聊频道和系统发送者查询
+### 单 Msg 的私聊频道、系统发送者和管理消息查询
 
 已注册的单 Msg 可单独启用远程管理查询，无需启用 Raft 或远程登录审计。先升级所有 Logic，使用 `--reads` 启动并配置 `PRIVCHAT_MODERATION_DATABASE_URL`。另将 `PRIVCHAT_ADMIN_READ_DATABASE_URL` 指向同一 PostgreSQL 主库，使用专用只读角色。下例假设已创建 `admin_reader`，且该角色具有连接数据库和使用 public 模式的权限。
 
@@ -248,7 +248,13 @@ GRANT SELECT(channel_id, channel_type, direct_user1_id, direct_user2_id, group_i
     ON public.privchat_channels TO admin_reader;
 GRANT SELECT(group_id, user_id, left_at)
     ON public.privchat_group_members TO admin_reader;
+GRANT SELECT(message_id,channel_id,sender_id,pts,local_message_id,message_type,content,metadata,
+             reply_to_message_id,created_at,updated_at,deleted,deleted_at,revoked,revoked_at,revoked_by,
+             read_detail_expires_at) ON public.privchat_messages TO admin_reader;
+GRANT SELECT(channel_id,pts,server_msg_id,message_type) ON public.privchat_commit_log TO admin_reader;
 ```
+
+方法 119 负责管理端消息列表、关键词搜索、详情和频道锚点续读。Logic 额外使用一个最多一条连接的只读主库池，消息统计与管理消息查询共用这个池。远程查询失败时请求报错。
 
 启用远程管理查询也会将私聊创建前的私人助理归属检查和服务端发送者类型查询交给 Logic。升级时先授权读取用户状态、频道来源和来源 ID，再更新 Logic，最后更新 Msg。Logic 在同一只读事务中识别助理和有效的归属频道。查询失败时禁止创建普通私聊或代发通知。Msg 提交助理消息时仍需在写事务内锁定双方账号和频道并复核归属。
 

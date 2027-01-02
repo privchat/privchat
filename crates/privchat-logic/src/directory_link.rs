@@ -567,6 +567,7 @@ impl ModerationService {
                 Query::StandaloneMember(..) => "standalone_member",
                 Query::Catalog(..) => "channel_catalog",
                 Query::Room(..) => "room",
+                Query::AdminMessages(_) => "admin_messages",
                 Query::MessageStats => "message_stats",
                 Query::WriterReady(_) => "writer_ready",
                 Query::CallPeer(..) => "call_peer",
@@ -1012,6 +1013,11 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("planning disabled"))?;
                 crate::channel::GroupIntent::serve(pool, data).await?
             }
+            Query::AdminMessages(data) => {
+                let pool = self.stats.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
+                crate::admin_messages::serve(pool, data).await?
+            }
             Query::MessageStats => {
                 let pool = self.stats.as_ref()
                     .ok_or_else(|| anyhow::anyhow!("administrative reads disabled"))?;
@@ -1297,7 +1303,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

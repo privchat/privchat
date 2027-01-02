@@ -22,7 +22,7 @@ use crate::error::DatabaseError;
 use crate::model::message::Message;
 use privchat_protocol::rpc::sync::ServerCommit;
 use privchat_protocol::CanonicalTimelineEvent;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use privchat_logic::message_read;
 
@@ -53,18 +53,6 @@ pub trait MessageRepository: Send + Sync {
         pts: i64,
     ) -> Result<Option<Message>, DatabaseError>;
 
-    /// 搜索消息（管理 API）
-    async fn search_messages(
-        &self,
-        keyword: &str,
-        channel_id: Option<u64>,
-        user_id: Option<u64>,
-        message_type: Option<i16>,
-        start_time: Option<i64>,
-        end_time: Option<i64>,
-        page: u32,
-        page_size: u32,
-    ) -> Result<(Vec<serde_json::Value>, u32), DatabaseError>;
 }
 
 /// 消息仓库 (PostgreSQL 实现)
@@ -76,7 +64,7 @@ pub struct PgMessageRepository {
     pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
 }
 
-use privchat_logic::message_commit::{self, MessageRow};
+use privchat_logic::message_commit;
 pub use privchat_logic::message_commit::{
     AtomicMessageCommitRequest, AtomicMessageCommitResult, AtomicTimelineEventRequest, ClientRegistryClaim,
 };
@@ -286,362 +274,11 @@ impl PgMessageRepository {
         Ok(commit)
     }
 
-    /// 按 message_id 取 channel_id（附件访问授权用：file→message→channel）。
-    /// 返回 None 表示消息不存在（授权方应据此拒绝）。
-    /// 一条消息的媒体引用（权威来源：引用表）。
-    pub async fn message_media_refs(
-        &self,
-        message_id: u64,
-    ) -> Result<Vec<privchat_protocol::MediaRef>, DatabaseError> {
-        let rows: Vec<(i64, i16, i32)> = sqlx::query_as(
-            r#"
-            SELECT file_id, role, ordinal
-            FROM privchat_message_file_refs
-            WHERE message_id = $1
-            ORDER BY role, ordinal
-            "#,
-        )
-        .bind(message_id as i64)
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("查询消息媒体引用失败: {}", e)))?;
-
-        Ok(rows
-            .into_iter()
-            .map(|(file_id, role, ordinal)| privchat_protocol::MediaRef {
-                file_id: file_id as u64,
-                role: if role == 1 {
-                    privchat_protocol::MediaRole::Thumbnail
-                } else {
-                    privchat_protocol::MediaRole::Original
-                },
-                ordinal,
-            })
-            .collect())
-    }
-
-    /// 引用了该文件的消息所在会话，以及那条消息是否仍然有效
-    /// （MEDIA_REFERENCE_AND_FORWARD_SPEC §4.1）。
-    ///
-    /// 授权从「单点绑定」改成**存在性查询**之后，这是唯一的候选来源：
-    /// 一个文件可以被多条消息引用，只要其中**任意一条**有效且请求者在它的会话里，
-    /// 就该放行——转发副本正是靠这一条能下载。
-    ///
-    /// 同时返回失效的引用（`live=false`），因为「有引用但全都撤回了」与
-    /// 「压根没有引用（pending）」是两种不同的判据：前者拒绝，后者看 uploader。
-    /// 这些会话里，有没有一个**此刻**还把这个人算作成员。
-    ///
-    /// 🔴 授权判定必须直查库。`ChannelService::get_channel_members` 命中内存缓存
-    /// 就直接返回（`channel_service.rs` 的 `get_channel_opt`），那份缓存陈旧多久，
-    /// 退群的人就还能读多久附件——不是微秒级窗口，是缓存的生命周期。
-    ///
-    /// 判据按会话类型分流，与投递收件人那份表达式同形（见本文件
-    /// `privchat_message_dispatch_recipient` 的插入）：
-    ///   Direct(0) → 频道行上的 direct_user1/2_id（没有 participants 行）
-    ///   Group(1)  → privchat_group_members
-    ///   其它      → privchat_channel_participants
-    pub async fn is_member_of_any_channel(
-        &self,
-        channel_ids: &[u64],
-        user_id: u64,
-    ) -> Result<bool, DatabaseError> {
-        if channel_ids.is_empty() {
-            return Ok(false);
-        }
-        let ids: Vec<i64> = channel_ids.iter().map(|id| *id as i64).collect();
-        let row: Option<(i32,)> = sqlx::query_as(
-            r#"
-            SELECT 1
-            FROM privchat_channels c
-            WHERE c.channel_id = ANY($1)
-              AND (
-                    (c.channel_type = 0
-                     AND $2 IN (c.direct_user1_id, c.direct_user2_id))
-                 OR (c.channel_type = 1
-                     AND EXISTS (
-                           SELECT 1 FROM privchat_group_members g
-                           WHERE g.group_id = c.channel_id
-                             AND g.user_id = $2
-                             AND g.left_at IS NULL
-                         ))
-                 OR (c.channel_type NOT IN (0, 1)
-                     AND EXISTS (
-                           SELECT 1 FROM privchat_channel_participants p
-                           WHERE p.channel_id = c.channel_id
-                             AND p.user_id = $2
-                             AND p.left_at IS NULL
-                         ))
-                  )
-            LIMIT 1
-            "#,
-        )
-        .bind(&ids)
-        .bind(user_id as i64)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("查询会话成员失败: {e}")))?;
-        Ok(row.is_some())
-    }
-
-    pub async fn file_reference_channels(
-        &self,
-        file_id: u64,
-    ) -> Result<Vec<(u64, bool)>, DatabaseError> {
-        let rows: Vec<(i64, bool)> = sqlx::query_as(
-            r#"
-            SELECT DISTINCT m.channel_id,
-                   (m.deleted = false AND m.revoked = false) AS live
-            FROM privchat_message_file_refs r
-            JOIN privchat_messages m
-              ON m.message_id = r.message_id
-             AND m.created_at = r.message_created_at
-            WHERE r.file_id = $1
-            "#,
-        )
-        .bind(file_id as i64)
-        .fetch_all(self.pool())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("查询文件引用会话失败: {}", e)))?;
-        Ok(rows.into_iter().map(|(c, live)| (c as u64, live)).collect())
-    }
-
-    /// 按 message_id 取会话，并带上「消息是否仍然有效」。
-    ///
-    /// 🔴 与 [`Self::get_channel_id`] 的区别就是这个 live 位。附件授权**必须**用这个：
-    /// 裸查 channel_id 不看 `deleted` / `revoked`，而删除是软删（行还在），
-    /// 于是撤回过的消息，附件照样能下载（spec §4.2）。
-    pub async fn live_channel_of_message(
-        &self,
-        message_id: u64,
-    ) -> Result<Option<(u64, bool)>, DatabaseError> {
-        let row: Option<(i64, bool)> = sqlx::query_as(
-            r#"
-            SELECT channel_id, (deleted = false AND revoked = false) AS live
-            FROM privchat_messages
-            WHERE message_id = $1
-            "#,
-        )
-        .bind(message_id as i64)
-        .fetch_optional(self.pool())
-        .await
-        .map_err(|e| DatabaseError::Database(format!("查询消息存活状态失败: {}", e)))?;
-        Ok(row.map(|(c, live)| (c as u64, live)))
-    }
-
     pub async fn get_channel_id(&self, message_id: u64) -> Result<Option<u64>, DatabaseError> {
         message_read::channel_of(self.pool(), message_id).await
             .map_err(|e| DatabaseError::Database(format!("查询消息 channel_id 失败: {e}")))
     }
 
-    // =====================================================
-    // 管理 API 方法
-    // =====================================================
-
-    /// 获取消息列表（管理 API）
-    pub async fn list_messages_admin(
-        &self,
-        channel_id: Option<u64>,
-        user_id: Option<u64>,
-        start_time: Option<i64>,
-        end_time: Option<i64>,
-        page: u32,
-        page_size: u32,
-    ) -> Result<(Vec<serde_json::Value>, u32), DatabaseError> {
-        let offset = (page - 1) * page_size;
-
-        // JOIN privchat_users 把发送方展示名一并带回：admin 的会话视图否则只能
-        // 显示 sender_id，或者反过来先把整份群花名册拉下来自己拼——后者正是
-        // 群成员分页要消灭的东西。
-        let mut sql = String::from(
-            r#"
-            SELECT 
-                m.message_id,
-                m.channel_id,
-                m.sender_id,
-                m.pts,
-                m.local_message_id,
-                m.content,
-                m.message_type,
-                m.metadata,
-                m.reply_to_message_id,
-                m.created_at,
-                m.updated_at,
-                m.deleted,
-                m.deleted_at,
-                m.revoked,
-                m.revoked_at,
-                m.revoked_by,
-                m.read_detail_expires_at,
-                u.username as sender_username,
-                u.display_name as sender_display_name,
-                u.avatar_url as sender_avatar_url
-            FROM privchat_messages m
-            LEFT JOIN privchat_users u ON u.user_id = m.sender_id
-            WHERE 1=1
-            "#,
-        );
-
-        let mut bind_count = 0;
-        if channel_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND m.channel_id = ${}", bind_count));
-        }
-        if user_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND m.sender_id = ${}", bind_count));
-        }
-        if start_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND m.created_at >= ${}", bind_count));
-        }
-        if end_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND m.created_at <= ${}", bind_count));
-        }
-
-        sql.push_str(" ORDER BY m.created_at DESC");
-        bind_count += 1;
-        sql.push_str(&format!(" LIMIT ${}", bind_count));
-        bind_count += 1;
-        sql.push_str(&format!(" OFFSET ${}", bind_count));
-
-        let mut query_builder = sqlx::query_as::<_, MessageRow>(&sql);
-
-        if let Some(ch_id) = channel_id {
-            query_builder = query_builder.bind(ch_id as i64);
-        }
-        if let Some(uid) = user_id {
-            query_builder = query_builder.bind(uid as i64);
-        }
-        if let Some(st) = start_time {
-            query_builder = query_builder.bind(st);
-        }
-        if let Some(et) = end_time {
-            query_builder = query_builder.bind(et);
-        }
-        query_builder = query_builder.bind(page_size as i64);
-        query_builder = query_builder.bind(offset as i64);
-
-        let rows = query_builder
-            .fetch_all(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("查询消息列表失败: {}", e)))?;
-
-        // 统计总数
-        let mut count_sql = String::from("SELECT COUNT(*) FROM privchat_messages WHERE 1=1");
-        bind_count = 0;
-        if channel_id.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND channel_id = ${}", bind_count));
-        }
-        if user_id.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND sender_id = ${}", bind_count));
-        }
-        if start_time.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND created_at >= ${}", bind_count));
-        }
-        if end_time.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND created_at <= ${}", bind_count));
-        }
-
-        let mut count_query = sqlx::query_as::<_, (i64,)>(&count_sql);
-        if let Some(ch_id) = channel_id {
-            count_query = count_query.bind(ch_id as i64);
-        }
-        if let Some(uid) = user_id {
-            count_query = count_query.bind(uid as i64);
-        }
-        if let Some(st) = start_time {
-            count_query = count_query.bind(st);
-        }
-        if let Some(et) = end_time {
-            count_query = count_query.bind(et);
-        }
-
-        let total_result: (i64,) = count_query
-            .fetch_one(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("统计消息数失败: {}", e)))?;
-
-        let total = total_result.0 as u32;
-
-        let message_list = rows.into_iter().map(Self::admin_message_json).collect();
-
-        Ok((message_list, total))
-    }
-
-    /// SM-ID is an anchor, not an ordering key: IDs may be allocated before commit.
-    pub async fn list_messages_after(
-        &self,
-        channel_id: u64,
-        after: u64,
-        limit: u32,
-    ) -> Result<Vec<serde_json::Value>, crate::error::ServerError> {
-        use crate::error::ServerError;
-        if channel_id == 0 || channel_id > i64::MAX as u64 || after > i64::MAX as u64 {
-            return Err(ServerError::Validation("invalid cursor IDs".into()));
-        }
-        let rows = message_read::after(self.pool(), channel_id as i64, after as i64, limit)
-            .await.map_err(|e| ServerError::Database(format!("message cursor: {e}")))?
-            .ok_or_else(|| ServerError::Validation("cursor anchor missing or in another channel".into()))?;
-        Ok(rows.into_iter().map(Self::admin_message_json).collect())
-    }
-
-    fn admin_message_json(r: MessageRow) -> serde_json::Value {
-        serde_json::json!({
-            "message_id": r.message_id as u64,
-            "channel_id": r.channel_id as u64,
-            "sender_id": r.sender_id as u64,
-            "pts": r.pts,
-            "local_message_id": r.local_message_id.map(|n| n as u64),
-            "content": r.content,
-            "message_type": privchat_protocol::ContentMessageType::from_u32(r.message_type as u32).map(|t| t.as_str()).unwrap_or("text"),
-            "metadata": r.metadata,
-            "reply_to_message_id": r.reply_to_message_id.map(|id| id as u64),
-            "created_at": r.created_at,
-            "updated_at": r.updated_at,
-            "deleted": r.deleted,
-            "deleted_at": r.deleted_at,
-            "revoked": r.revoked,
-            "revoked_at": r.revoked_at,
-            "revoked_by": r.revoked_by.map(|id| id as u64),
-            "sender_username": r.sender_username,
-            "sender_display_name": r.sender_display_name,
-            "sender_avatar_url": r.sender_avatar_url,
-        })
-    }
-
-    /// 获取消息详情（管理 API）
-    pub async fn get_message_admin(
-        &self,
-        message_id: u64,
-    ) -> Result<Option<serde_json::Value>, DatabaseError> {
-        let message = self.find_by_id(message_id).await?;
-
-        Ok(message.map(|m| {
-            serde_json::json!({
-                "message_id": m.message_id,
-                "channel_id": m.channel_id,
-                "sender_id": m.sender_id,
-                "pts": m.pts,
-                "local_message_id": m.local_message_id,
-                "content": m.content,
-                "message_type": m.message_type.as_u32(),
-                "metadata": m.metadata,
-                "reply_to_message_id": m.reply_to_message_id,
-                "created_at": m.created_at.timestamp_millis(),
-                "updated_at": m.updated_at.timestamp_millis(),
-                "deleted": m.deleted,
-                "deleted_at": m.deleted_at.map(|dt| dt.timestamp_millis()),
-                "revoked": m.revoked,
-                "revoked_at": m.revoked_at.map(|dt| dt.timestamp_millis()),
-                "revoked_by": m.revoked_by,
-            })
-        }))
-    }
 }
 
 impl MessageRepository for PgMessageRepository {
@@ -680,175 +317,15 @@ impl MessageRepository for PgMessageRepository {
             .map_err(|e| DatabaseError::Database(format!("Failed to query message by pts: {e}")))
     }
 
-    async fn search_messages(
-        &self,
-        keyword: &str,
-        channel_id: Option<u64>,
-        user_id: Option<u64>,
-        message_type: Option<i16>,
-        start_time: Option<i64>,
-        end_time: Option<i64>,
-        page: u32,
-        page_size: u32,
-    ) -> Result<(Vec<serde_json::Value>, u32), DatabaseError> {
-        let offset = (page - 1) * page_size;
-
-        let mut sql = String::from(
-            r#"
-            SELECT 
-                message_id,
-                channel_id,
-                sender_id,
-                content,
-                message_type,
-                created_at
-            FROM privchat_messages
-            WHERE 1=1
-            AND content ILIKE $1
-            "#,
-        );
-
-        let mut bind_count = 1;
-        let keyword_pattern = format!("%{}%", keyword);
-
-        if channel_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND channel_id = ${}", bind_count));
-        }
-        if user_id.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND sender_id = ${}", bind_count));
-        }
-        if message_type.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND message_type = ${}", bind_count));
-        }
-        if start_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND created_at >= ${}", bind_count));
-        }
-        if end_time.is_some() {
-            bind_count += 1;
-            sql.push_str(&format!(" AND created_at <= ${}", bind_count));
-        }
-
-        sql.push_str(" ORDER BY created_at DESC");
-        bind_count += 1;
-        sql.push_str(&format!(" LIMIT ${}", bind_count));
-        bind_count += 1;
-        sql.push_str(&format!(" OFFSET ${}", bind_count));
-
-        let mut query_builder = sqlx::query(&sql).bind(&keyword_pattern);
-
-        if let Some(ch_id) = channel_id {
-            query_builder = query_builder.bind(ch_id as i64);
-        }
-        if let Some(uid) = user_id {
-            query_builder = query_builder.bind(uid as i64);
-        }
-        if let Some(mt) = message_type {
-            query_builder = query_builder.bind(mt as i32);
-        }
-        if let Some(st) = start_time {
-            query_builder = query_builder.bind(st);
-        }
-        if let Some(et) = end_time {
-            query_builder = query_builder.bind(et);
-        }
-        query_builder = query_builder.bind(page_size as i64);
-        query_builder = query_builder.bind(offset as i64);
-
-        let rows = query_builder
-            .fetch_all(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("搜索消息失败: {}", e)))?;
-
-        let messages: Vec<serde_json::Value> = rows
-            .iter()
-            .map(|row| {
-                let message_id: i64 = row.get("message_id");
-                let channel_id: i64 = row.get("channel_id");
-                let sender_id: i64 = row.get("sender_id");
-                let content: String = row.get("content");
-                let message_type: i32 = row.get("message_type");
-                let created_at: i64 = row.get("created_at");
-
-                serde_json::json!({
-                    "message_id": message_id,
-                    "channel_id": channel_id,
-                    "sender_id": sender_id,
-                    "content": content,
-                    "message_type": message_type,
-                    "created_at": created_at,
-                })
-            })
-            .collect();
-
-        // 统计总数
-        let mut count_sql =
-            String::from("SELECT COUNT(*) FROM privchat_messages WHERE 1=1 AND content ILIKE $1");
-        bind_count = 1;
-
-        if channel_id.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND channel_id = ${}", bind_count));
-        }
-        if user_id.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND sender_id = ${}", bind_count));
-        }
-        if message_type.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND message_type = ${}", bind_count));
-        }
-        if start_time.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND created_at >= ${}", bind_count));
-        }
-        if end_time.is_some() {
-            bind_count += 1;
-            count_sql.push_str(&format!(" AND created_at <= ${}", bind_count));
-        }
-
-        let mut count_query = sqlx::query(&count_sql).bind(&keyword_pattern);
-
-        if let Some(ch_id) = channel_id {
-            count_query = count_query.bind(ch_id as i64);
-        }
-        if let Some(uid) = user_id {
-            count_query = count_query.bind(uid as i64);
-        }
-        if let Some(mt) = message_type {
-            count_query = count_query.bind(mt as i32);
-        }
-        if let Some(st) = start_time {
-            count_query = count_query.bind(st);
-        }
-        if let Some(et) = end_time {
-            count_query = count_query.bind(et);
-        }
-
-        let count_row = count_query
-            .fetch_one(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("统计搜索结果失败: {}", e)))?;
-
-        let total: i64 = count_row.get("count");
-
-        Ok((messages, total as u32))
-    }
 }
 
-// ============================================================================
-// 客户端消息搜索与 around 上下文（MESSAGE_HISTORY_AND_SEARCH spec §4/§5）
-//
-// 与上面 admin `search_messages`（全库、X-Service-Key、offset 分页）完全独立：
-// 这里的一切查询都以"当前用户可见范围"为边界，禁止复用 admin 路径给客户端。
-// ============================================================================
-
+// Test adapters for the Logic search tokenizer and scoped reads.
+#[cfg(test)]
 pub use privchat_logic::message_search::MessageSearchHit;
+#[cfg(test)]
 use privchat_logic::message_search::SearchInput;
 
+#[cfg(test)]
 impl PgMessageRepository {
     /// 把原始 query 交给库内 `privchat_search_tokens`（011）分词并拼成 AND tsquery 串。
     /// 分词逻辑只存在于该 SQL 函数一处（写入索引与查询共用），避免 Rust 侧
@@ -892,134 +369,6 @@ impl PgMessageRepository {
         ).await.map_err(|e| DatabaseError::Database(format!("search query failed: {e}")))
     }
 
-    /// around：anchor 之前（更旧）的一页。严格 (created_at, message_id) 元组 keyset，
-    /// DESC 取出，调用方反转为 ASC 展示。软删过滤；撤回保留占位（响应层清 content），
-    /// 与 message/history/get 的语义一致——上下文里撤回消息必须占位而不是消失。
-    pub async fn list_context_before(
-        &self,
-        channel_id: u64,
-        anchor_created_at: i64,
-        anchor_message_id: i64,
-        limit: i64,
-    ) -> Result<Vec<Message>, DatabaseError> {
-        self.list_context(
-            channel_id,
-            anchor_created_at,
-            anchor_message_id,
-            limit,
-            true,
-        )
-        .await
-    }
-
-    /// around：anchor 之后（更新）的一页，ASC 自然序。
-    pub async fn list_context_after(
-        &self,
-        channel_id: u64,
-        anchor_created_at: i64,
-        anchor_message_id: i64,
-        limit: i64,
-    ) -> Result<Vec<Message>, DatabaseError> {
-        self.list_context(
-            channel_id,
-            anchor_created_at,
-            anchor_message_id,
-            limit,
-            false,
-        )
-        .await
-    }
-
-    async fn list_context(
-        &self,
-        channel_id: u64,
-        anchor_created_at: i64,
-        anchor_message_id: i64,
-        limit: i64,
-        before: bool,
-    ) -> Result<Vec<Message>, DatabaseError> {
-        #[derive(sqlx::FromRow)]
-        struct ContextRow {
-            message_id: i64,
-            channel_id: i64,
-            sender_id: i64,
-            pts: i64,
-            local_message_id: Option<i64>,
-            content: String,
-            message_type: i16,
-            metadata: Option<serde_json::Value>,
-            reply_to_message_id: Option<i64>,
-            created_at: i64,
-            updated_at: i64,
-            deleted: bool,
-            deleted_at: Option<i64>,
-            revoked: bool,
-            revoked_at: Option<i64>,
-            revoked_by: Option<i64>,
-            read_detail_expires_at: Option<i64>,
-        }
-
-        let sql = if before {
-            r#"
-            SELECT message_id, channel_id, sender_id, pts, local_message_id, content,
-                   message_type, metadata, reply_to_message_id, created_at, updated_at,
-                   deleted, deleted_at, revoked, revoked_at, revoked_by,
-                   read_detail_expires_at
-            FROM privchat_messages
-            WHERE channel_id = $1 AND deleted = false
-              AND (created_at < $2 OR (created_at = $2 AND message_id < $3))
-            ORDER BY created_at DESC, message_id DESC
-            LIMIT $4
-            "#
-        } else {
-            r#"
-            SELECT message_id, channel_id, sender_id, pts, local_message_id, content,
-                   message_type, metadata, reply_to_message_id, created_at, updated_at,
-                   deleted, deleted_at, revoked, revoked_at, revoked_by,
-                   read_detail_expires_at
-            FROM privchat_messages
-            WHERE channel_id = $1 AND deleted = false
-              AND (created_at > $2 OR (created_at = $2 AND message_id > $3))
-            ORDER BY created_at ASC, message_id ASC
-            LIMIT $4
-            "#
-        };
-
-        let rows = sqlx::query_as::<_, ContextRow>(sql)
-            .bind(channel_id as i64)
-            .bind(anchor_created_at)
-            .bind(anchor_message_id)
-            .bind(limit.clamp(0, 50))
-            .fetch_all(self.pool.as_ref())
-            .await
-            .map_err(|e| DatabaseError::Database(format!("list context failed: {}", e)))?;
-
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                Message::from_db_row(
-                    r.message_id,
-                    r.channel_id,
-                    r.sender_id,
-                    r.pts,
-                    r.local_message_id.map(|n| n as u64),
-                    r.content,
-                    r.message_type,
-                    r.metadata
-                        .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                    r.reply_to_message_id,
-                    r.created_at,
-                    r.updated_at,
-                    r.deleted,
-                    r.deleted_at,
-                    r.revoked,
-                    r.revoked_at,
-                    r.revoked_by,
-                    r.read_detail_expires_at,
-                )
-            })
-            .collect())
-    }
 }
 
 #[cfg(test)]
@@ -1663,17 +1012,10 @@ mod atomic_dispatch_tests {
         .await
         .expect("commit media message");
 
-        assert_eq!(
-            repo.file_reference_channels(4242).await.expect("refs"),
-            vec![(GROUP_ID as u64, true)],
-            "刚发出的消息是有效引用",
-        );
-        assert_eq!(
-            repo.live_channel_of_message(MESSAGE_ID)
-                .await
-                .expect("live channel"),
-            Some((GROUP_ID as u64, true)),
-        );
+        use privchat_internal::file_access::{Access, CandidateSource};
+        use privchat_logic::file_access;
+        let access = || file_access::lookup(repo.pool(), OWNER_ID as u64, 4242);
+        assert!(matches!(access().await.unwrap(), Access::Allowed(CandidateSource::ReferenceTable, _)));
 
         let revoke_id = MESSAGE_ID + 1;
         let revoke = |channel_type| AtomicTimelineEventRequest {
@@ -1716,18 +1058,16 @@ mod atomic_dispatch_tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            repo.file_reference_channels(4242).await.expect("refs"),
-            vec![(GROUP_ID as u64, false)],
-            "撤回后引用仍在（审计），但不再算有效",
-        );
-        assert_eq!(
-            repo.live_channel_of_message(MESSAGE_ID)
-                .await
-                .expect("live channel"),
-            Some((GROUP_ID as u64, false)),
-            "business_id 兜底路径也必须带上存活位，否则洞只是换个入口",
-        );
+        assert!(matches!(access().await.unwrap(), Access::Denied));
+        let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_message_file_refs WHERE file_id=4242 AND message_id=$1")
+            .bind(MESSAGE_ID as i64).fetch_one(repo.pool()).await.unwrap();
+        assert_eq!(retained, 1);
+        // With no refs, a legacy business ID still cannot authorize a revoked message.
+        sqlx::query("DELETE FROM privchat_message_file_refs WHERE file_id=4242")
+            .execute(repo.pool()).await.unwrap();
+        sqlx::query("UPDATE privchat_file_uploads SET business_id=$1 WHERE file_id=4242")
+            .bind(MESSAGE_ID.to_string()).execute(repo.pool()).await.unwrap();
+        assert!(matches!(access().await.unwrap(), Access::Denied));
 
         let _ = sqlx::query("DELETE FROM privchat_file_uploads WHERE file_id = $1")
             .bind(4242i64)
@@ -2598,45 +1938,17 @@ mod client_search_tests {
         insert_msg(&repo, MSG_BASE + 19, CH_AROUND, "ctx-tie", t0 + 3000, false).await;
 
         let anchor_id = MSG_BASE + 13; // ctx-3
-        for before in [true, false] {
-            let empty = repo
-                .list_context(CH_AROUND, t0 + 3000, anchor_id, 0, before)
-                .await
-                .expect("zero-width context");
-            assert!(empty.is_empty(), "zero limit must not return a neighbor");
-        }
-        let before = repo
-            .list_context_before(CH_AROUND, t0 + 3000, anchor_id, 10)
-            .await
-            .expect("before");
-        // DESC：ctx-2, ctx-1（同毫秒 id 更大的 ctx-tie 不属于 before）
-        assert_eq!(
-            before
-                .iter()
-                .map(|m| m.message_id as i64)
-                .collect::<Vec<_>>(),
-            vec![MSG_BASE + 12, MSG_BASE + 11]
-        );
-
-        let after = repo
-            .list_context_after(CH_AROUND, t0 + 3000, anchor_id, 10)
-            .await
-            .expect("after");
-        // ASC：同毫秒但 id 更大的 ctx-tie 先于 ctx-4/ctx-5
-        assert_eq!(
-            after
-                .iter()
-                .map(|m| m.message_id as i64)
-                .collect::<Vec<_>>(),
-            vec![MSG_BASE + 19, MSG_BASE + 14, MSG_BASE + 15]
-        );
-
         use privchat_logic::history_page::Request;
         let reads = privchat_logic::channel::entities::Reads {
             pool: repo.pool(),
             remote: None,
         };
         let anchor = anchor_id as u64;
+        let all = reads.history_page(Request::around(USER_D, CH_AROUND, anchor, 10, 10))
+            .await.unwrap().unwrap();
+        let ids = |rows: &[serde_json::Value]| rows.iter().map(|m| m["message_id"].as_i64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids(&all.before), [MSG_BASE+11, MSG_BASE+12]);
+        assert_eq!(ids(&all.after), [MSG_BASE+19, MSG_BASE+14, MSG_BASE+15]);
         let window = Request::around(USER_D, CH_AROUND, anchor, 2, 2);
         sqlx::query("UPDATE privchat_channels SET server_latest_message_pts=1,
             server_latest_message_id=$2 WHERE channel_id=$1").bind(CH_AROUND as i64)

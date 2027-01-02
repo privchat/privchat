@@ -245,30 +245,37 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
     assert!(repo.find_by_channel_pts(channel + 1, 2).await.unwrap().is_none());
     assert_eq!(repo.list_by_channel(channel, 2, None).await.unwrap().len(), 2);
     assert!(repo.list_by_channel(channel, 3, Some(0)).await.unwrap().is_empty());
-    let first = repo.list_messages_after(channel, 0, 1).await.unwrap();
+    let reads = privchat_logic::channel::entities::Reads { pool: repo.pool(), remote: None };
+    let after_page = |channel, after, limit| {
+        let reads = &reads;
+        async move {
+            reads.admin_messages(privchat_logic::admin_messages::Request::After { channel, after, limit })
+                .await?.map(|page| page.0).ok_or_else(|| anyhow::anyhow!("invalid anchor"))
+        }
+    };
+    let first = after_page(channel, 0, 1).await.unwrap();
     assert_eq!(first[0]["message_id"], 900);
     assert_eq!(first[0]["pts"], 1);
-    let second = repo.list_messages_after(channel, 900, 1).await.unwrap();
+    let second = after_page(channel, 900, 1).await.unwrap();
     assert_eq!(second[0]["message_id"], 800);
     assert_eq!(second[0]["pts"], 2);
     assert_eq!(second[0]["content"], r#"{"text":"停止开发"}"#);
-    let third = repo.list_messages_after(channel, 800, 50).await.unwrap();
+    let third = after_page(channel, 800, 50).await.unwrap();
     assert_eq!(third[0]["message_id"], 700);
     assert_eq!(third[0]["pts"], 3);
-    assert!(repo
-        .list_messages_after(channel, 700, 50)
+    assert!(after_page(channel, 700, 50)
         .await
         .unwrap()
         .is_empty());
-    assert!(repo
-        .list_messages_after(channel + 1, 900, 50)
+    assert!(after_page(channel + 1, 900, 50)
         .await
         .is_err());
-    assert!(repo.list_messages_after(channel, 999, 50).await.is_err());
-    let (old, _) = repo
-        .list_messages_admin(Some(channel), None, None, None, 1, 50)
-        .await
-        .unwrap();
+    assert!(after_page(channel, 999, 50).await.is_err());
+    let (old, total) = reads.admin_messages(privchat_logic::admin_messages::Request::Page {
+        channel: Some(channel), sender: None, start: None, end: None,
+        page: 1, size: 50, search: None,
+    }).await.unwrap().unwrap();
+    assert_eq!(total, 3);
     assert_eq!(old.len(), 3);
     assert!(old[0]["message_type"].is_string());
     sqlx::query("UPDATE privchat_messages SET pts=4 WHERE channel_id=$1 AND message_id=800")
@@ -277,7 +284,7 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
         .await
         .unwrap();
     assert!(
-        repo.list_messages_after(channel, 900, 50).await.unwrap().is_empty(),
+        after_page(channel, 900, 50).await.unwrap().is_empty(),
         "an existing message at the wrong PTS cannot fill a gap"
     );
     sqlx::query("DELETE FROM privchat_messages WHERE channel_id=$1 AND message_id=800")
@@ -286,16 +293,16 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
         .await
         .unwrap();
     assert!(
-        repo.list_messages_after(channel, 900, 50)
+        after_page(channel, 900, 50)
             .await
             .unwrap()
             .is_empty(),
         "must not silently advance past a missing committed projection"
     );
-    let prefix = repo.list_messages_after(channel, 0, 100).await.unwrap();
+    let prefix = after_page(channel, 0, 100).await.unwrap();
     assert_eq!(prefix.len(), 1);
     assert_eq!(prefix[0]["message_id"], 900);
-    assert!(repo.list_messages_after(channel, 800, 1).await.is_err());
+    assert!(after_page(channel, 800, 1).await.is_err());
     pool.close().await;
 }
 

@@ -42,6 +42,7 @@ pub mod startup;
 pub mod catalog_rpc;
 pub mod sticker;
 pub mod projected_receipt;
+pub mod admin_messages;
 pub mod message_stats;
 pub mod timeline;
 

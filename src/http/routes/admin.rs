@@ -3011,8 +3011,8 @@ async fn search_messages(
         return Err(ServerError::Validation("关键词不能为空".to_string()));
     }
 
-    let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20).min(100);
+    let page = params.page.unwrap_or(1).max(1);
+    let page_size = params.page_size.unwrap_or(20).clamp(1, 100);
 
     let result = state
         .message_service

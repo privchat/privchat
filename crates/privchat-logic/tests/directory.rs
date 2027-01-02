@@ -359,6 +359,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         Ok(())
     }
     let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
+    let admin_db = std::env::var("PRIVCHAT_TEST_ADMIN_READER_URL").unwrap_or_else(|_| db.clone());
     let pool = PgPool::connect(&db).await?;
     let mut conn = pool.acquire().await?;
     migrate::apply_pending(&mut conn, |_| {}).await?;
@@ -442,7 +443,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .env_remove("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")
                 .envs(moderation.then_some(("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_ADMIN_READ_DATABASE_URL")
-                .envs(standalone.then_some(("PRIVCHAT_ADMIN_READ_DATABASE_URL", &db)))
+                .envs(standalone.then_some(("PRIVCHAT_ADMIN_READ_DATABASE_URL", &admin_db)))
                 .env_remove("PRIVCHAT_CHANNEL_DATABASE_URL")
                 .env_remove("PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL")
                 .envs(standalone.then_some(("PRIVCHAT_CHANNEL_DATABASE_URL", &db)))
@@ -519,6 +520,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let local = privchat_logic::channel::entities::Reads { pool: &pool, remote: None };
         assert_eq!(local.badge(i64::MAX, None).await?, 0);
         assert!(inactive.badge(i64::MAX, None).await.is_err());
+        assert!(inactive.admin_messages(privchat_logic::admin_messages::Request::Detail(1)).await.is_err());
         msg.shutdown().await;
         gate.shutdown().await;
         return Ok(());
@@ -940,6 +942,26 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content)
             VALUES ($1,$1,$2,1,0,repeat('x',80)||'needle红包'||repeat('y',80))")
             .bind(group_id).bind(owner).execute(&pool).await?;
+        {
+            use privchat_logic::admin_messages::Request as Admin;
+            let page=|page,search|Admin::Page{channel:Some(gid),sender:Some(uid),start:Some(0),end:Some(i64::MAX),page,size:1,search};
+            for reads in [&pages,&local_pages] {
+                let (rows,total)=reads.admin_messages(page(1,None)).await?.unwrap();
+                assert_eq!(total,1);
+                assert_eq!(rows[0]["message_id"],gid);
+                assert_eq!(reads.admin_messages(Admin::After{channel:gid,after:0,limit:1}).await?.unwrap().0,rows);
+                assert_eq!(reads.admin_messages(page(2,None)).await?,Some((vec![],1)));
+                let hits=reads.admin_messages(page(1,Some(("NEEDLE红包".into(),Some(0))))).await?.unwrap();
+                assert_eq!(hits.1,1);
+                assert_eq!(hits.0[0]["message_type"],0);
+                assert_eq!(reads.admin_messages(page(1,Some(("needle".into(),Some(1))))).await?,Some((vec![],0)));
+                let detail=reads.admin_messages(Admin::Detail(gid)).await?.unwrap();
+                assert_eq!(detail.0[0]["content"],rows[0]["content"]);
+                assert!(reads.admin_messages(Admin::After{channel:gid,after:i64::MAX as u64,limit:1}).await?.is_none());
+                assert!(reads.admin_messages(page(0,None)).await.is_err());
+            }
+            assert!(remote.admin_messages(&[255;12]).await.is_err());
+        }
         let searcher = member as u64;
         use privchat_logic::history_page::Request as History;
         let window = History::around(searcher, gid, gid, 0, 0);
@@ -1950,6 +1972,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             trace,
         };
         let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
+        assert!(gate_search.admin_messages(privchat_logic::admin_messages::Request::Detail(gid)).await.is_err());
         assert!(gate_search.group_settings(gid, member as u64).await.is_err());
         assert!(gate_search.group_policy(gid).await.is_err());
         assert!(gate_search.history_page(first_page).await.is_err());
@@ -2826,6 +2849,22 @@ async fn check_standalone_receipts(
     assert!(legacy().await?.is_none());
     sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,message_type,content,local_message_id)
         VALUES ($1,$1,$2,9,1,'legacy',-1)").bind(id).bind(sender).execute(pool).await?;
+    {
+        use privchat_logic::admin_messages::Request as Admin;
+        let reads = privchat_logic::channel::entities::Reads {pool, remote:Some(
+            privchat_internal::directory_link::moderation::Remote{view:remote.view,trace:remote.trace})};
+        let detail=reads.admin_messages(Admin::Detail(id as u64)).await?.unwrap();
+        assert_eq!(detail.0[0]["content"],"legacy");
+        let page=reads.admin_messages(Admin::After{channel:id as u64,after:0,limit:1}).await?.unwrap();
+        assert_eq!(page.0[0]["message_id"],id);
+        if std::env::var_os("PRIVCHAT_TEST_ADMIN_READER_URL").is_some() {
+            sqlx::query("REVOKE SELECT(content) ON privchat_messages FROM admin_reader").execute(pool).await?;
+            let denied=reads.admin_messages(Admin::Detail(id as u64)).await;
+            sqlx::query("GRANT SELECT(content) ON privchat_messages TO admin_reader").execute(pool).await?;
+            assert!(denied.is_err(),"must not fall back to the Msg pool");
+            assert_eq!(reads.admin_messages(Admin::Detail(id as u64)).await?,Some(detail));
+        }
+    }
     let key = wire_claim_key(sender as u64, &name, u64::MAX);
     sqlx::query("INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES($1,$2,1)")
         .bind(&key).bind(id).execute(pool).await?;

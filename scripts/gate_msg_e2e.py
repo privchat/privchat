@@ -717,7 +717,10 @@ with ExitStack() as stack:
                 discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"
                 sql("""CREATE ROLE admin_reader LOGIN;
                        ALTER ROLE admin_reader SET log_statement='all';
-                       GRANT SELECT(created_at) ON privchat_messages TO admin_reader;
+                       GRANT SELECT(message_id,channel_id,sender_id,pts,local_message_id,message_type,content,metadata,
+                                    reply_to_message_id,created_at,updated_at,deleted,deleted_at,revoked,revoked_at,revoked_by,
+                                    read_detail_expires_at) ON public.privchat_messages TO admin_reader;
+                       GRANT SELECT(channel_id,pts,server_msg_id,message_type) ON public.privchat_commit_log TO admin_reader;
                        GRANT SELECT(user_id,username,display_name,avatar_url,user_type,status)
                          ON privchat_users TO admin_reader;
                        GRANT SELECT(channel_id,channel_type,direct_user1_id,direct_user2_id,group_id,create_source,create_source_id)

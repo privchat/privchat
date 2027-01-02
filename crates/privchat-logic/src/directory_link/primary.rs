@@ -18,7 +18,9 @@ pub(crate) async fn connect(url: &str, access: Access, limit: u32) -> sqlx::Resu
 
 pub(super) async fn message_counts(url: &str) -> sqlx::Result<PgPool> {
     let pool = connect_pool(url, Access::Read, 1, true).await?;
-    sqlx::query("SELECT created_at FROM privchat_messages LIMIT 0")
+    sqlx::query("SELECT m.*,u.username,u.display_name,u.avatar_url,c.pts,c.server_msg_id,c.message_type
+        FROM privchat_messages m LEFT JOIN privchat_users u ON u.user_id=m.sender_id
+        LEFT JOIN privchat_commit_log c ON c.channel_id=m.channel_id LIMIT 0")
         .execute(&pool).await?;
     Ok(pool)
 }

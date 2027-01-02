@@ -995,7 +995,7 @@ where
     use crate::directory_link::moderation::Query;
     let snapshot = matches!(query, Query::Channel(_, _));
     let position = matches!(query, Query::Position(..));
-    let dial_only = matches!(query, Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) | Query::ExpireClientKeys(_));
+    let dial_only = matches!(query, Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) | Query::ExpireClientKeys(_));
     let mut retry = seeds > 1
         && (dial_only || snapshot || position || matches!(query, Query::Heads(..) | Query::LegacyReceipt(..) | Query::SubmitReceipt(..) | Query::Receipt(..) | Query::WireReceipt(..)));
     loop {
@@ -1074,7 +1074,7 @@ impl LookupPools {
             // timeout must not block or evict the authorization connection.
             Query::CallPeer(..) => &self.peer,
             Query::Delivery(_) | Query::RecordDelivery(..) | Query::DispatchComplete(..) | Query::DispatchMaintenance(..) | Query::DispatchClaim(..) | Query::DispatchRecovery(..) | Query::DispatchBacklog(_) | Query::Notices(_) | Query::StandaloneNotices(_) => &self.delivery,
-            Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) => &self.stats,
+            Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_) => &self.stats,
             Query::Position(..) => &self.position,
             Query::Heads(..) => &self.heads,
             _ => &self.authorization,
@@ -1119,7 +1119,7 @@ impl View {
     ) -> Result<bytes::Bytes> {
         let link = self.moderation.as_ref().context("moderation disabled")?;
         use crate::directory_link::moderation::Query;
-        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)) {
+        let budget = if matches!(&query, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..) | Query::MessageCommit(_) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)) {
             Duration::from_millis(4500)
         } else {
             Duration::from_millis(500)
@@ -1150,7 +1150,7 @@ impl View {
         };
         // Delivery, notices and statistics have separate Logic admission budgets.
         // Other requests wait here before encoding or acquiring transport.
-        let _foreground = if delivery.is_none() && !matches!(&query, Query::MessageStats) {
+        let _foreground = if delivery.is_none() && !matches!(&query, Query::MessageStats | Query::AdminMessages(_)) {
             Some(link.foreground.enter(deadline).await.inspect_err(|_| {
                 if peer {
                     eprintln!("msg_peer_failure traceId={} stage=queue elapsed_us={}", trace.simple(), started.elapsed().as_micros());

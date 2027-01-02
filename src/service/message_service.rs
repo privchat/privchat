@@ -38,6 +38,7 @@ use crate::model::channel::MemberRole;
 use crate::model::message::Message;
 use crate::model::pts::UserMessageIndex;
 use crate::repository::{AtomicMessageCommitRequest, MessageRepository, PgMessageRepository};
+use privchat_logic::admin_messages::Request as AdminMessages;
 use crate::service::message_history_service::MessageHistoryService;
 use crate::service::sync::get_global_sync_service;
 use crate::service::{ChannelService, OfflineQueueService, UnreadCountService};
@@ -663,11 +664,20 @@ impl MessageService {
     }
 
     // ============================================================
-    // admin 只读聚合（ADMIN_PATH_CONVERGENCE_AUDIT §3）
-    //
-    // admin handler 不得直连 PgMessageRepository —— 下列方法是纯 pass-through + 错误映射,
-    // 若未来要加缓存 / 审计 / 限流 hook,都收敛在这里。
-    // ============================================================
+    // Management routes authenticate the service key before reaching this boundary.
+    async fn admin_read(&self, query: AdminMessages) -> Result<(Vec<Value>, u32), ServerError> {
+        crate::regional::barrier().await.map_err(crate::regional::failure)?;
+        let channels = &self.channel_service;
+        let remote = channels.admin_reads.get().or_else(|| channels.moderation.get())
+            .or_else(|| channels.channel_writer.get())
+            .map(|view| privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            });
+        privchat_logic::channel::entities::Reads { pool: channels.pool(), remote }
+            .admin_messages(query).await.map_err(|e| ServerError::Database(format!("管理消息查询失败: {e}")))?
+            .ok_or_else(|| ServerError::Validation("cursor anchor missing or in another channel".into()))
+    }
 
     pub async fn admin_list_after(
         &self,
@@ -675,9 +685,7 @@ impl MessageService {
         after: u64,
         limit: u32,
     ) -> Result<Vec<Value>, ServerError> {
-        self.message_repository
-            .list_messages_after(channel, after, limit)
-            .await
+        self.admin_read(AdminMessages::After { channel, after, limit }).await.map(|v| v.0)
     }
 
     pub async fn admin_list(
@@ -689,17 +697,14 @@ impl MessageService {
         page: u32,
         page_size: u32,
     ) -> Result<(Vec<Value>, u32), ServerError> {
-        self.message_repository
-            .list_messages_admin(channel_id, user_id, start_time, end_time, page, page_size)
-            .await
-            .map_err(|e| ServerError::Database(format!("查询消息列表失败: {}", e)))
+        self.admin_read(AdminMessages::Page {
+            channel: channel_id, sender: user_id, start: start_time, end: end_time,
+            search: None, page, size: page_size,
+        }).await
     }
 
     pub async fn admin_get(&self, message_id: u64) -> Result<Option<Value>, ServerError> {
-        self.message_repository
-            .get_message_admin(message_id)
-            .await
-            .map_err(|e| ServerError::Database(format!("查询消息详情失败: {}", e)))
+        self.admin_read(AdminMessages::Detail(message_id)).await.map(|mut v| v.0.pop())
     }
 
     pub async fn admin_search(
@@ -713,19 +718,10 @@ impl MessageService {
         page: u32,
         page_size: u32,
     ) -> Result<(Vec<Value>, u32), ServerError> {
-        MessageRepository::search_messages(
-            self.message_repository.as_ref(),
-            keyword,
-            channel_id,
-            user_id,
-            message_type,
-            start_time,
-            end_time,
-            page,
-            page_size,
-        )
-        .await
-        .map_err(|e| ServerError::Database(format!("搜索消息失败: {}", e)))
+        self.admin_read(AdminMessages::Page {
+            channel: channel_id, sender: user_id, start: start_time, end: end_time,
+            search: Some((keyword.to_owned(), message_type)), page, size: page_size,
+        }).await
     }
 }
 

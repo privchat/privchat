@@ -628,6 +628,17 @@ def verify_stats_isolation(db, admin, sql, get):
     finally:
         sql("""BEGIN; ALTER TABLE privchat_messages DISABLE ROW LEVEL SECURITY;
             DROP POLICY fixture_slow_stats ON privchat_messages; COMMIT""")
+    messages = admin_reader(db, admin, "messages")
+    messages("", 401, False)
+    assert int(messages(f"/{message}")["message_id"]) == message
+    assert messages(f"?channel_id={channel}&user_id={bot}")["total"] > 0
+    assert messages(f"/search?keyword=during-admin-scan&channel_id={channel}")["total"] > 0
+    assert "messages" in messages(f"?channel_id={channel}&asc=true&after_message_id={message}")
+    sql("REVOKE SELECT(content) ON privchat_messages FROM admin_reader")
+    try:
+        messages(f"/{message}", 500)
+    finally:
+        sql("GRANT SELECT(content) ON privchat_messages TO admin_reader")
     print("PASS stalled stats shed duplicate request and concurrent authorized send committed", flush=True)
 
 

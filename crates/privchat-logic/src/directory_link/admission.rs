@@ -34,7 +34,7 @@ impl Admission {
         Option<SemaphorePermit<'_>>,
         Option<SemaphorePermit<'_>>,
     )> {
-        if matches!(query, Query::MessageStats) {
+        if matches!(query, Query::MessageStats | Query::AdminMessages(_)) {
             return Ok((self.stats.try_acquire()?, None, None));
         }
         let (budget, delivery) = match query {
@@ -59,6 +59,7 @@ mod tests {
         let gate = Admission::new();
         let scan = gate.enter(&Query::MessageStats).await?;
         assert!(gate.enter(&Query::MessageStats).await.is_err());
+        assert!(gate.enter(&Query::AdminMessages(&[1])).await.is_err());
         let active = gate.active.try_acquire_many(8)?;
         let budget = gate.foreground_budget.try_acquire_many(FOREGROUND_LIMIT as u32)?;
         drop(scan);

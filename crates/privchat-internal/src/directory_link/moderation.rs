@@ -84,6 +84,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    AdminMessages(&'a [u8]),
     MessageStats,
     SystemSender(&'a [u8]),
     RelationshipRead(&'a [u8], bool),
@@ -266,6 +267,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::AdminMessages(data) => {
+                ensure!((1..=8192).contains(&data.len()), "invalid admin message request");
+                b.put_u8(119);
                 b.put_slice(data);
             }
             Self::MessageStats => { b.put_u8(70); }
@@ -650,6 +656,10 @@ impl<'a> Query<'a> {
         if kind == 73 {
             ensure!((1..=512).contains(&r.0.len()), "invalid history search size");
             return Ok((token, Self::HistorySearch(r.0)));
+        }
+        if kind == 119 {
+            ensure!((1..=8192).contains(&r.0.len()), "invalid admin message request");
+            return Ok((token, Self::AdminMessages(r.0)));
         }
         if kind == 70 {
             ensure!(r.0.is_empty(), "unexpected message stats parameters");
@@ -1545,6 +1555,14 @@ impl Remote<'_> {
             direct_plan_shape(&reply),
             "direct plan unavailable"
         );
+        Ok(reply)
+    }
+    pub async fn admin_messages(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::AdminMessages(data), self.trace).await?;
+        // A rejected call returns a one-byte refusal. Successful replies echo
+        // the encoded request, followed by a u64 length and JSON page.
+        ensure!(reply.len() <= 3 * MAX_COMMIT && reply.len() > data.len() + 8
+            && reply.starts_with(data), "admin message query refused or mismatched");
         Ok(reply)
     }
     pub async fn message_stats(&self) -> Result<Bytes> {
