@@ -376,12 +376,6 @@ pub(super) fn invitation(channel: i64, owner: i64, member: i64) -> Invite {
         actor: owner as u64,
         device: Uuid::new_v4().to_string(),
         id: channel as u64,
-        revision: None,
-        peer: true,
-        livekit: true,
-        limit: 8,
-        ringing: 45,
-        lease: 60,
         req: CallInviteRequest {
             command_id: Uuid::new_v4().to_string(),
             channel_id: channel as u64,
@@ -399,10 +393,19 @@ pub(super) async fn check_invites(
     owner: i64,
     member: i64,
 ) -> Result<()> {
-    let mut a = invitation(channel, owner, member);
-    a.revision = Some("stale".into());
-    assert!(send_invite(link, regional, &a).await.is_err());
-    a.revision = None;
+    // A peer-only Logic must reject a group invite, even if Msg supports peer calls.
+    let channel = if regional {
+        channel
+    } else {
+        let group = invitation(channel, owner, member);
+        assert!(matches!(send_invite(link, false, &group).await?,
+            Outcome::Invalid(message) if message.contains("LiveKit")));
+        let direct = channel + 200;
+        sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id) VALUES($1,0,$2,$3)")
+            .bind(direct).bind(owner).bind(member).execute(pool).await?;
+        direct
+    };
+    let a = invitation(channel, owner, member);
     let mut b = invitation(channel, owner, member);
     b.id += 1;
     let (x, y) = tokio::join!(
@@ -448,6 +451,7 @@ pub(super) async fn check_invites(
         .bind(serde_json::json!({"enabled":false,"apiKeyEnv":"","apiSecretEnv":"","livekitUrl":""}))
         .execute(pool).await?;
     assert!(mutate(link, regional, &beat).await.is_err());
+    assert!(send_invite(link, regional, &winner).await.is_err());
     sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc'")
         .execute(pool)
         .await?;
@@ -473,6 +477,10 @@ pub(super) async fn check_invites(
     let reject = command("reject", member, "decline", second.id);
     assert!(matches!(mutate(link,regional,&reject).await?,Change::Changed(r) if r.call.version==2));
     cleanup_ended(pool, second.id).await?;
+    if !regional {
+        sqlx::query("DELETE FROM privchat_channels WHERE channel_id=$1 AND channel_type=0")
+            .bind(channel).execute(pool).await?;
+    }
     anyhow::Context::context(
         Box::pin(check_peer(
             pool,

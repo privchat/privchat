@@ -90,7 +90,7 @@ def main(profile, download=False, directory=False):
             with startup(False):
                 run("pg_ctl", "-D", "pg", "-o", f"-h '' -k {tmp}", "-l", "pg.log", "-w", "start")
             url = "postgres://fixture@" + quote(tmp, safe="") + "/"
-            databases = ("directory_test",) if directory else ("files_test",) if download else ("files_test", "directory_test")
+            databases = ("directory_test", "standalone_directory_test") if directory else ("files_test",) if download else ("files_test", "directory_test")
             for db in databases:
                 run("createdb", db)
                 env["DATABASE_URL"] = url + db
@@ -106,6 +106,8 @@ def main(profile, download=False, directory=False):
                 verify_download([header, *output.splitlines()], profile)
                 return
             if directory:
+                # Each suite creates the same fixed users, channels and account names.
+                env["PRIVCHAT_TEST_STANDALONE_DIRECTORY_URL"] = url + "standalone_directory_test"
                 from directory_fixture import CHANNEL_WRITER_GRANTS, CALL_SWEEP_GRANTS, CALL_INVITE_GRANTS, CALL_MUTATION_GRANTS, CALL_PEER_GRANTS, RTC_WRITER_GRANTS, CALL_EFFECT_GRANTS
                 run("psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-d", "directory_test",
                     input="CREATE ROLE channel_writer LOGIN;\n" + CHANNEL_WRITER_GRANTS

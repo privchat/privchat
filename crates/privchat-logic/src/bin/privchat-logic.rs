@@ -106,7 +106,7 @@ async fn main() -> Result<()> {
     ensure!(mutations.is_some() == rtc.is_some() && (mutations.is_none() || args[0] == "--reads"),
         "call mutations require --reads, PRIVCHAT_CALL_CONFIG and PRIVCHAT_CALL_MUTATION_DATABASE_URL");
     let invites = std::env::var_os("PRIVCHAT_CALL_INVITE_DATABASE_URL");
-    ensure!(invites.is_none() || args[0] == "--reads", "call invitations require --reads");
+    ensure!(invites.is_none() || mutations.is_some(), "call invitations require call mutations");
     let sweep = std::env::var_os("PRIVCHAT_CALL_SWEEP_DATABASE_URL");
     ensure!(sweep.is_none() || args[0] == "--reads", "call sweep requires --reads");
     let catalog = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_RPC");

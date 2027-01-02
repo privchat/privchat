@@ -33,15 +33,9 @@ fn required(name: &str) -> Result<String> {
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| anyhow!("media credential unavailable"))
 }
-pub(crate) async fn serve(
-    tx: &mut Tx<'_>,
-    data: &[u8],
-    regional: bool,
-    local: &CallConfig,
-) -> Result<Vec<u8>> {
-    let (nonce, mode, input): (Uuid, bool, Mutation) = codec().deserialize(data)?;
-    ensure!(mode == regional, "invalid mutation mode");
-    let config = runtime(tx, local).await?;
+type Credentials = (Option<(String, String)>, Option<String>);
+
+pub(crate) fn credentials(config: &CallConfig) -> Result<Credentials> {
     let credentials = if !config.livekit_url.is_empty() {
         Some((
             required(&config.api_key_env)?,
@@ -57,6 +51,19 @@ pub(crate) async fn serve(
     } else {
         None
     };
+    Ok((credentials, turn_secret))
+}
+
+pub(crate) async fn serve(
+    tx: &mut Tx<'_>,
+    data: &[u8],
+    regional: bool,
+    local: &CallConfig,
+) -> Result<Vec<u8>> {
+    let (nonce, mode, input): (Uuid, bool, Mutation) = codec().deserialize(data)?;
+    ensure!(mode == regional, "invalid mutation mode");
+    let config = runtime(tx, local).await?;
+    let (credentials, turn_secret) = credentials(&config)?;
     let media = Media {
         config: &config,
         credentials: &credentials,

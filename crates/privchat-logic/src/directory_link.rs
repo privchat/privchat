@@ -376,6 +376,7 @@ impl ModerationService {
         Ok(self)
     }
     pub async fn with_call_invites(mut self, url: &str) -> Result<Self> {
+        ensure!(self.mutations.is_some(), "call invitations require Logic RTC configuration");
         let pool = primary::connect(url, primary::Access::Write, 4).await?;
         let ready: bool = sqlx::query_scalar(
             "SELECT has_column_privilege('privchat_calls','document','INSERT')
@@ -832,8 +833,9 @@ impl ModerationService {
             }
             Query::CallInvite(data, regional) => {
                 let pool = self.invites.as_ref().ok_or_else(|| anyhow::anyhow!("call invitations disabled"))?;
+                let (_, config) = self.mutations.as_ref().ok_or_else(|| anyhow::anyhow!("call configuration missing"))?;
                 login_writer::commit_command(pool,d,who,token,
-                    login_writer::Command::CallInvite(data,regional)).await?
+                    login_writer::Command::CallInvite(data,regional,config)).await?
             }
             Query::CallRead(regional, actor, call) => {
                 let pool = self.sweep.as_ref().ok_or_else(|| anyhow::anyhow!("call writer disabled"))?;

@@ -117,12 +117,6 @@ impl CallService {
         }
         Ok(())
     }
-    fn limit(&self, kind: CallMediaKind) -> usize {
-        (match kind {
-            CallMediaKind::Audio => self.config.audio_participant_limit,
-            CallMediaKind::Video => self.config.video_participant_limit,
-        }) as usize
-    }
     fn membership_error(e: privchat_logic::call_push::MembershipError) -> RpcError {
         use privchat_logic::call_push::MembershipError;
         match e {
@@ -137,17 +131,11 @@ impl CallService {
         device: &str,
         req: CallInviteRequest,
     ) -> RpcResult<Value> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
         use store::invite::{self, Invite, Outcome};
-        let (runtime, revision) = self.runtime_revision_in(&mut tx).await?;
-        runtime.enabled()?;
         let input = Invite {
-            actor, device: device.into(), id: crate::infra::next_message_id(),
-            revision,
-            peer: runtime.config.peer.enabled, livekit: !runtime.config.livekit_url.is_empty(),
-            limit: runtime.limit(req.media_kind) as u32,
-            ringing: runtime.config.ringing_timeout_seconds,
-            lease: runtime.config.heartbeat_lease_seconds,
+            actor,
+            device: device.into(),
+            id: crate::infra::next_message_id(),
             req,
         };
         let unavailable = || RpcError::from_code(
@@ -156,7 +144,6 @@ impl CallService {
         );
         let answer = match std::env::var("PRIVCHAT_REMOTE_CALL_INVITES") {
             Ok(v) if v == "1" => {
-                tx.commit().await.map_err(db)?;
                 let view = self.push_directory.as_ref()
                     .and_then(|manager| manager.sessions.view())
                     .ok_or_else(unavailable)?;
@@ -170,7 +157,11 @@ impl CallService {
             Ok(v) if v != "0" => return Err(unavailable()),
             Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
             _ => {
-                let answer = invite::execute(&mut tx,&input).await.map_err(|_| unavailable())?;
+                let mut tx = self.pool.begin().await.map_err(db)?;
+                let runtime = self.runtime_in(&mut tx).await?;
+                runtime.enabled()?;
+                let answer = invite::execute(&mut tx, &input, &runtime.config)
+                    .await.map_err(|_| unavailable())?;
                 tx.commit().await.map_err(db)?;
                 answer
             }

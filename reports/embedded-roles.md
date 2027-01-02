@@ -3915,19 +3915,19 @@ invite, mutation or signalling commands.
 
 ## Remote call invitations
 
-Start Logic with `--reads` and `PRIVCHAT_CALL_INVITE_DATABASE_URL` pointing
-to the same business database as the active writer. The restricted
-`CALL_INVITE_GRANTS` fixture in `scripts/directory_fixture.py` shows the
-required permissions. Enable `PRIVCHAT_REMOTE_CALL_INVITES=1` on a registered
-standalone channel writer or a regional planner after upgrading Logic.
-The default embedded path uses the same admission code.
+Start Logic with `--reads`, `PRIVCHAT_CALL_CONFIG` and
+`PRIVCHAT_CALL_MUTATION_DATABASE_URL`. Set `PRIVCHAT_CALL_INVITE_DATABASE_URL`
+to the same business database using the dedicated invitation role.
+The restricted `CALL_INVITE_GRANTS` fixture in `scripts/directory_fixture.py`
+shows the required permissions. Upgrade Logic and Msg together before
+enabling `PRIVCHAT_REMOTE_CALL_INVITES=1` on the registered standalone
+writer or regional planner. The invitation request layout has changed.
 
-Msg resolves RTC credentials locally under the settings lock and releases
-the transaction before contacting Logic. Only the effective transport
-availability, participant limit, timeouts and managed revision travel
-with the authenticated request and proposed call ID. Logic checks the
-revision under the same lock. Deployments without managed settings must
-keep local policy consistent across Msg nodes.
+Msg sends the authenticated actor, device, proposed call ID and invitation
+request. Logic holds the RTC settings lock while it resolves the current
+configuration, checks media credentials and admits the call. The remote
+invitation path requires no PostgreSQL connection on Msg. The embedded
+path shares the same transport checks, participant limits and timeouts.
 
 Operations 57 (regional) and 58 (standalone) use msgtrans with trace
 metadata. Logic checks writer ownership and the caller lease, serializes

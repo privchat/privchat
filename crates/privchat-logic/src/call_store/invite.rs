@@ -14,12 +14,6 @@ pub struct Invite {
     pub device: String,
     pub id: u64,
     pub req: CallInviteRequest,
-    pub revision: Option<String>,
-    pub peer: bool,
-    pub livekit: bool,
-    pub limit: u32,
-    pub ringing: u32,
-    pub lease: u32,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Outcome {
@@ -43,7 +37,12 @@ pub fn fingerprint(route: &str, body: &Value) -> String {
     }
     hex::encode(Sha256::digest(format!("{route}:{body}")))
 }
-pub async fn execute(tx: &mut Tx<'_>, input: &Invite) -> Result<Outcome> {
+pub async fn execute(tx: &mut Tx<'_>, input: &Invite, config: &super::config::CallConfig) -> Result<Outcome> {
+    anyhow::ensure!(config.enabled, "calls disabled");
+    let limit = match input.req.media_kind {
+        CallMediaKind::Audio => config.audio_participant_limit,
+        CallMediaKind::Video => config.video_participant_limit,
+    };
     let actor = input.actor;
     let device = input.device.as_str();
     let req = &input.req;
@@ -84,7 +83,7 @@ pub async fn execute(tx: &mut Tx<'_>, input: &Invite) -> Result<Outcome> {
     if let Some(value) = replay {
         return Ok(Outcome::Accepted(serde_json::from_value(value)?));
     }
-    if kind == 0 && !input.peer {
+    if kind == 0 && !config.peer.enabled {
         return Ok(Outcome::PeerDisabled);
     }
     let transport = if kind == 0 {
@@ -95,7 +94,7 @@ pub async fn execute(tx: &mut Tx<'_>, input: &Invite) -> Result<Outcome> {
     if transport == CallTransport::Webrtc && !req.supports_peer {
         return Ok(invalid("This direct call requires a peer-capable client"));
     }
-    if transport == CallTransport::Livekit && !input.livekit {
+    if transport == CallTransport::Livekit && config.livekit_url.is_empty() {
         return Ok(invalid("LiveKit is unavailable for this call"));
     }
     let mut targets: BTreeSet<u64> = if req.invitee_ids.is_empty() {
@@ -104,7 +103,7 @@ pub async fn execute(tx: &mut Tx<'_>, input: &Invite) -> Result<Outcome> {
         req.invitee_ids.iter().copied().collect()
     };
     targets.remove(&actor);
-    if targets.is_empty() || targets.len() + 1 > input.limit as usize {
+    if targets.is_empty() || targets.len() + 1 > limit as usize {
         return Ok(invalid("Invitee count exceeds call limit or is empty"));
     }
     for &target in &targets {
@@ -152,7 +151,7 @@ pub async fn execute(tx: &mut Tx<'_>, input: &Invite) -> Result<Outcome> {
             created_at_ms: timestamp,
             answered_at_ms: None,
             ended_at_ms: None,
-            expires_at_ms: timestamp + i64::from(input.ringing) * 1000,
+            expires_at_ms: timestamp + i64::from(config.ringing_timeout_seconds) * 1000,
             participants,
         },
         channel_type: kind,
@@ -160,7 +159,7 @@ pub async fn execute(tx: &mut Tx<'_>, input: &Invite) -> Result<Outcome> {
             actor,
             DeviceClaim {
                 device: device.into(),
-                lease_until: timestamp + i64::from(input.lease) * 1000,
+                lease_until: timestamp + i64::from(config.heartbeat_lease_seconds) * 1000,
             },
         )]),
     };
@@ -194,23 +193,13 @@ mod wire {
             .with_limit(65536)
             .reject_trailing_bytes()
     }
-    pub(crate) async fn serve(tx: &mut Tx<'_>, data: &[u8], regional: bool) -> Result<Vec<u8>> {
+    pub(crate) async fn serve(tx: &mut Tx<'_>, data: &[u8], regional: bool, local: &crate::call_store::config::CallConfig) -> Result<Vec<u8>> {
         let (nonce, mode, input): (Uuid, bool, Invite) = codec().deserialize(data)?;
-        ensure!(
-            mode == regional
-                && (2..=128).contains(&input.limit)
-                && (5..=300).contains(&input.ringing)
-                && (10..=300).contains(&input.lease),
-            "invalid invite policy"
-        );
-        super::super::lock_runtime(tx).await?;
-        let settings = super::super::rtc_settings(tx).await?;
-        ensure!(
-            settings.as_ref().map(|s| &s.0) == input.revision.as_ref()
-                && settings.is_none_or(|(_, v)| v["enabled"] == true),
-            "RTC settings changed"
-        );
-        let result = execute(tx, &input).await?;
+        ensure!(mode == regional, "invalid invite mode");
+        let config = crate::call_store::mutation::runtime(tx, local).await?;
+        // Reject unavailable media credentials before journaling the invitation.
+        crate::call_store::mutation::credentials(&config)?;
+        let result = execute(tx, &input, &config).await?;
         Ok(codec().serialize(&(nonce, mode, result))?)
     }
     pub async fn remote(link: &Remote<'_>, regional: bool, input: &Invite) -> Result<Outcome> {

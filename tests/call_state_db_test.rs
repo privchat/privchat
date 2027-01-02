@@ -1227,3 +1227,24 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     verify.rollback().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn remote_invitation_never_opens_local_postgres() {
+    // Isolate the process-wide routing flag from all embedded fixtures.
+    if std::env::var_os("PC_INVITE_ROUTING_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "remote_invitation_never_opens_local_postgres"])
+            .env("PC_INVITE_ROUTING_CHILD", "1")
+            .env("PRIVCHAT_REMOTE_CALL_INVITES", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    pool.close().await;
+    let service = CallService::configured(pool, CallConfig::default());
+    let err = service.invite(1, "host", invite("offline", 100)).await.unwrap_err();
+    assert_eq!(err.code, privchat_protocol::ErrorCode::ServiceUnavailable);
+    assert_eq!(err.message, "Call invitation unavailable");
+}

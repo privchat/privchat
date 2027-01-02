@@ -44,22 +44,13 @@ impl CallService {
     }
 
     pub async fn runtime_in(&self, tx: &mut Transaction<'_, Postgres>) -> RpcResult<Self> {
-        self.runtime_revision_in(tx)
-            .await
-            .map(|(runtime, _)| runtime)
-    }
-
-    pub(super) async fn runtime_revision_in(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-    ) -> RpcResult<(Self, Option<String>)> {
         store::lock_runtime(tx).await.map_err(db)?;
-        let (revision, settings, managed) = rtc::current(tx, &self.config)
+        let (_, settings, managed) = rtc::current(tx, &self.config)
             .await
             .map_err(error)
             .map_err(RpcError::from)?;
         if !managed {
-            return Ok((self.clone(), None));
+            return Ok(self.clone());
         }
         // Enforce the deploy-owned boundary on old persisted rows too, before resolving any value.
         settings.validate_references(&self.config).map_err(|_| {
@@ -73,7 +64,7 @@ impl CallService {
         Self::from_environment(self.pool.clone(), config)
             .map(|mut runtime| {
                 runtime.push_directory = self.push_directory.clone();
-                (runtime, Some(revision))
+                runtime
             })
             .map_err(|_| {
                 RpcError::from_code(

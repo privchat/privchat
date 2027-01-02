@@ -282,17 +282,17 @@ mod control_busy;
 mod group_send;
 
 #[cfg(all(unix, feature = "directory-link"))]
-#[tokio::test]
+#[test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and two Logic processes"]
-async fn renewal_busy_reuses_session_then_fails_over() -> Result<()> {
-    Box::pin(exercise_agents(AgentMode::Busy)).await
+fn renewal_busy_reuses_session_then_fails_over() -> Result<()> {
+    run_logic_agents(AgentMode::Busy)
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
-#[tokio::test]
+#[test]
 #[ignore = "requires disposable PRIVCHAT_TEST_DIRECTORY_URL and real lease expiry"]
-async fn failover_and_expiry() -> Result<()> {
-    Box::pin(exercise_agents(AgentMode::Failover)).await
+fn failover_and_expiry() -> Result<()> {
+    run_logic_agents(AgentMode::Failover)
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
@@ -358,7 +358,12 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         .await?;
         Ok(())
     }
-    let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
+    // Standalone and regional suites intentionally use the same business IDs.
+    let db = match (&mode, std::env::var("PRIVCHAT_TEST_STANDALONE_DIRECTORY_URL")) {
+        (AgentMode::Standalone, Ok(url)) => url,
+        (AgentMode::Standalone, Err(e @ std::env::VarError::NotUnicode(_))) => return Err(e.into()),
+        _ => std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?,
+    };
     let admin_db = std::env::var("PRIVCHAT_TEST_ADMIN_READER_URL").unwrap_or_else(|_| db.clone());
     let pool = PgPool::connect(&db).await?;
     let mut conn = pool.acquire().await?;

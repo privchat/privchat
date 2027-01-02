@@ -469,4 +469,4 @@ mod wire;
 #[cfg(feature = "directory-link")]
 pub use wire::remote;
 #[cfg(feature = "directory-link")]
-pub(crate) use wire::{runtime, serve};
+pub(crate) use wire::{credentials, runtime, serve};
