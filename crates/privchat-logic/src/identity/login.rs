@@ -2,6 +2,8 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+#[cfg(feature = "directory-link")]
+pub mod access;
 pub mod history;
 pub mod planning;
 pub mod standalone;

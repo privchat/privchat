@@ -40,18 +40,32 @@ impl Factory for ServerConfig {
         directory: Option<View>,
     ) -> Result<Box<ChatServer>> {
         let app = match role {
-            Role::Coordinator => ChatServer::new_coordinator(self, directory.as_ref().is_some_and(|v| v.remote_moderation_plans()))
-                .await?
-                .with_msg_listener(listener),
-            Role::Standalone(single) => ChatServer::initialize(self, super::StartupRole::StandaloneMsg, single.channels.is_some())
-                .await?
-                .with_msg_listener(listener)
-                .with_standalone_login(single.history, single.login_writer)
-                .await?
-                .with_standalone_message_writer(single.message_writer)?
-                .with_standalone_channels(single.channels)
-                .await?
-                .with_standalone_admin_reads(single.admin)?,
+            Role::Coordinator => ChatServer::new_coordinator(
+                self,
+                directory
+                    .as_ref()
+                    .filter(|v| v.remote_moderation_plans())
+                    .cloned(),
+            )
+            .await?
+            .with_msg_listener(listener),
+            Role::Standalone(single) => ChatServer::initialize(
+                self,
+                super::StartupRole::StandaloneMsg,
+                single.channels.as_ref().map(|(view, _, _)| view.clone()),
+                super::LoginMode::standalone(
+                    single.history.clone(),
+                    single.login_writer.is_some(),
+                )?,
+            )
+            .await?
+            .with_msg_listener(listener)
+            .with_standalone_login(single.history, single.login_writer)
+            .await?
+            .with_standalone_message_writer(single.message_writer)?
+            .with_standalone_channels(single.channels)
+            .await?
+            .with_standalone_admin_reads(single.admin)?,
         };
         Ok(Box::new(app.with_msg_directory(directory)))
     }

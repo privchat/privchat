@@ -15,6 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use privchat_logic::identity::login::access::Mode as LoginMode;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, trace, warn};
@@ -393,7 +394,6 @@ impl ChatServer {
                 "duplicate standalone Direct writer");
             anyhow::ensure!(self.friend_service.writer.0.set((view.clone(), false)).is_ok(),
                 "duplicate standalone relationship writer");
-            self.device_manager_db.sessions.configure(view.clone())?;
             if let Some(repo) = &self.presence_state_store.db_repo {
                 repo.configure(view.clone(), false)?;
             }
@@ -408,7 +408,7 @@ impl ChatServer {
 
     /// Login RPCs are independent of regional proposal planning.
     #[cfg(feature = "projection-link")]
-    pub async fn with_standalone_login(
+    async fn with_standalone_login(
         self,
         directory: Option<privchat_internal::directory_agent::View>,
         writer: Option<(String, String)>,
@@ -419,10 +419,6 @@ impl ChatServer {
                 .ok_or_else(|| anyhow::anyhow!("missing single Msg writer session"))?;
             let view = directory.as_ref().ok_or_else(|| anyhow::anyhow!("missing login view"))?;
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
-            anyhow::ensure!(self.login_log_repository.writer.set(view.clone()).is_ok(), "duplicate login writer");
-        }
-        if let Some(view) = directory {
-            anyhow::ensure!(self.login_log_repository.history_view.set(view).is_ok(), "duplicate login history configuration");
         }
         Ok(self)
     }
@@ -446,8 +442,6 @@ impl ChatServer {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
             assert!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account planner");
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
-            assert!(self.login_log_repository.planner.set(view.clone()).is_ok(), "duplicate login planner configuration");
-            self.device_manager_db.sessions.configure(view.clone()).expect("duplicate session configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.friend_service.writer.0.set((view.clone(), true)).is_ok(), "duplicate relationship planner");
             if let Some(repo) = &self.presence_state_store.db_repo {
@@ -492,18 +486,19 @@ impl ChatServer {
 
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
-        Self::initialize(config, StartupRole::Monolith, false).await
+        Self::initialize(config, StartupRole::Monolith, None, LoginMode::Embedded).await
     }
 
     #[cfg(feature = "projection-link")]
-    pub async fn new_coordinator(config: ServerConfig, remote_calls: bool) -> Result<Self, ServerError> {
+    async fn new_coordinator(config: ServerConfig, planner: Option<privchat_internal::directory_agent::View>) -> Result<Self, ServerError> {
         if !crate::regional::enabled() {
             return Err(ServerError::Internal("missing regional authority".into()));
         }
-        Self::initialize(config, StartupRole::Coordinator, remote_calls).await
+        Self::initialize(config, StartupRole::Coordinator, planner.clone(),
+            planner.map_or(LoginMode::Embedded, LoginMode::Planner)).await
     }
 
-    async fn initialize(config: ServerConfig, role: StartupRole, remote_calls: bool) -> Result<Self, ServerError> {
+    async fn initialize(config: ServerConfig, role: StartupRole, session_view: Option<privchat_internal::directory_agent::View>, login: LoginMode) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
 
         let cluster_mode = match std::env::var("PRIVCHAT_CLUSTER_MODE")
@@ -611,13 +606,16 @@ impl ChatServer {
         info!("✅ 设备管理器（内存版）初始化完成");
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
-        let sessions = privchat_logic::identity::sessions::Sessions::embedded(pool.clone());
+        let remote_calls = session_view.is_some();
+        let sessions = privchat_logic::identity::sessions::Sessions::bind(session_view, || pool.clone())
+            .map_err(|e| ServerError::Configuration(e.to_string()))?;
         let device_manager_db = Arc::new(crate::auth::DeviceManagerDb::new(sessions.clone()));
         info!("✅ 设备管理器（数据库版）初始化完成");
 
         // 3.2 创建登录日志仓库（✨ 新增，用于登录记录和安全审计）
-        let login_log_repository =
-            Arc::new(crate::repository::LoginLogRepository::new(pool.clone()));
+        let audit = login.bind(|| pool.clone())
+            .map_err(|e| ServerError::Configuration(e.to_string()))?;
+        let login_log_repository = Arc::new(crate::repository::LoginLogRepository::with_access(audit));
         info!("✅ 登录日志仓库初始化完成");
 
         // 3.3 创建连接管理器（✨ 新增，用于管理活跃连接和设备断连）

@@ -28,16 +28,7 @@ async fn audit_order<'a>(
 }
 
 async fn preview(repo: &LoginLogRepository, request: Request) -> Result<Reply> {
-    let Some(view) = repo.planner.get() else {
-        return request.execute(repo.pool()).await;
-    };
-    let remote = privchat_internal::directory_link::moderation::Remote {
-        view,
-        trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-    };
-    let data = request.encode()?;
-    let reply = remote.login_plan(&data).await?;
-    request.decode_reply(&reply)
+    repo.audit.preview(request, LoginLogRepository::trace()).await
 }
 
 pub(crate) async fn create(

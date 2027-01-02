@@ -3689,12 +3689,8 @@ async fn check_refresh_commands(
     let hash = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let jti = Uuid::new_v4().to_string();
     let lookup = Command::Lookup(jti.clone());
-    let embedded = std::sync::Arc::new(PgPool::connect_lazy("postgres://localhost/unused")?);
-    let weak = std::sync::Arc::downgrade(&embedded);
-    let sessions = privchat_logic::identity::sessions::Sessions::embedded(embedded);
-    sessions.configure(remote.view.clone())?;
-    assert!(weak.upgrade().is_none(), "session binding retained local credentials");
-    assert!(sessions.configure(remote.view.clone()).is_err());
+    let sessions = privchat_logic::identity::sessions::Sessions::bind(Some(remote.view.clone()),
+        || panic!("remote sessions must not construct an embedded backend"))?;
     assert_eq!(sessions.session(user, device, remote.trace).await?, Some((1, 0)));
     assert!(sessions.devices(user, remote.trace).await?.iter().any(|row| row.device_id == device));
     let issue = Command::Issue {

@@ -29,37 +29,22 @@ async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
     });
     regional::install(recorder.clone())?;
     let device = sample();
-    DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(Arc::new(src.clone())))
-        .register_or_update_device(&device)
-        .await?;
+    DeviceManagerDb::new(privchat_logic::identity::sessions::Sessions::embedded(
+        Arc::new(src.clone()),
+    ))
+    .register_or_update_device(&device)
+    .await?;
     let logs = LoginLogRepository::new(Arc::new(src.clone()));
-    let mut req = CreateLoginLogRequest {
-        user_id: USER as i64,
-        device_id: privchat::auth::parse_device_id(&device.device_id)?,
-        token_jti: "audit-id-1".into(),
-        token_created_at: 123,
-        device_type: "linux".into(),
-        device_name: Some("fixture".into()),
-        device_model: None,
-        os_version: None,
-        app_id: "fixture".into(),
-        app_version: None,
-        ip_address: "192.0.2.1".into(),
-        user_agent: None,
-        login_method: "connect".into(),
-        auth_source: None,
-        status: 0,
-        risk_score: 5,
-        is_new_device: false,
-        is_new_location: false,
-        risk_factors: None,
-        metadata: None,
-    };
+    let mut req = login_request(privchat::auth::parse_device_id(&device.device_id)?);
     sqlx::query("ALTER TABLE privchat_login_logs ADD CONSTRAINT reject_audit CHECK(false)")
         .execute(&src)
         .await?;
     assert!(logs.create(req.clone()).await.is_err());
-    assert!(!logs.is_token_logged(&req.token_jti).await?);
+    assert!(
+        privchat_logic::identity::login::standalone::token_owner(&src, &req.token_jti)
+            .await?
+            .is_none()
+    );
     assert!(rows(&src).await?.is_empty());
     assert_eq!(recorder.log.lock().unwrap().len(), 1);
     sqlx::query("ALTER TABLE privchat_login_logs DROP CONSTRAINT reject_audit")
@@ -89,18 +74,24 @@ async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
         use regional::Image;
         let (_c, recovered) = fixture("audit_queued").await?;
         project(&recovered, &journal[0]).await?;
-        let Image::LoginAudit(LoginAudit::Created(row)) = serde_json::from_slice(&journal[1])? else {
+        let Image::LoginAudit(LoginAudit::Created(row)) = serde_json::from_slice(&journal[1])?
+        else {
             anyhow::bail!("missing login creation")
         };
         let ack = serde_json::to_vec(&Image::LoginAudit(LoginAudit::Notified {
-            user: row.user_id, id: row.log_id, method: "system".into(), at: 987,
+            user: row.user_id,
+            id: row.log_id,
+            method: "system".into(),
+            at: 987,
         }))?;
         let queued = serde_json::to_vec(&Image::LoginAudit(LoginAudit::Queued(row)))?;
         project(&recovered, &queued).await?;
         project(&recovered, &queued).await?;
         for expected in [1, 0] {
             let data = planning::claim_notices(&recovered).await?;
-            let planning::Reply::Notices(rows) = planning::Request::ClaimNotices.decode_reply(&data)? else {
+            let planning::Reply::Notices(rows) =
+                planning::Request::ClaimNotices.decode_reply(&data)?
+            else {
                 anyhow::bail!("missing notices")
             };
             assert_eq!(rows.len(), expected);
@@ -109,7 +100,8 @@ async fn login_audit_order_reconnect_and_notification_replay() -> Result<()> {
         project(&recovered, &queued).await?;
         project(&recovered, &ack).await?;
         let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_login_notices")
-            .fetch_one(&recovered).await?;
+            .fetch_one(&recovered)
+            .await?;
         assert_eq!(pending, 0);
     }
     assert!(project(&dst, &journal[1]).await.is_err());
@@ -136,28 +128,304 @@ async fn system_sender_demotion_serializes_with_admission() -> Result<()> {
     use privchat_logic::identity::system_sender::lock_authorized;
     let (_db, pool) = fixture("sender_role").await?;
     let update = "UPDATE privchat_users SET user_type=$1 WHERE user_id=$2";
-    sqlx::query(update).bind(2_i16).bind(USER as i64).execute(&pool).await?;
+    sqlx::query(update)
+        .bind(2_i16)
+        .bind(USER as i64)
+        .execute(&pool)
+        .await?;
 
     let mut admitted = pool.begin().await?;
     assert!(lock_authorized(&mut admitted, USER).await?);
     let mut demotion = pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout='150ms'").execute(&mut *demotion).await?;
-    let blocked = sqlx::query(update).bind(0_i16).bind(USER as i64)
-        .execute(&mut *demotion).await.unwrap_err();
-    assert_eq!(blocked.as_database_error().unwrap().code().as_deref(), Some("55P03"));
+    sqlx::query("SET LOCAL lock_timeout='150ms'")
+        .execute(&mut *demotion)
+        .await?;
+    let blocked = sqlx::query(update)
+        .bind(0_i16)
+        .bind(USER as i64)
+        .execute(&mut *demotion)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
     demotion.rollback().await?;
     admitted.commit().await?;
 
     let mut demotion = pool.begin().await?;
-    sqlx::query(update).bind(0_i16).bind(USER as i64).execute(&mut *demotion).await?;
+    sqlx::query(update)
+        .bind(0_i16)
+        .bind(USER as i64)
+        .execute(&mut *demotion)
+        .await?;
     let mut racing = pool.begin().await?;
     let blocked = lock_authorized(&mut racing, USER).await.unwrap_err();
-    let db = blocked.downcast_ref::<sqlx::Error>().unwrap().as_database_error().unwrap();
+    let db = blocked
+        .downcast_ref::<sqlx::Error>()
+        .unwrap()
+        .as_database_error()
+        .unwrap();
     assert_eq!(db.code().as_deref(), Some("55P03"));
     racing.rollback().await?;
     demotion.commit().await?;
     let mut rejected = pool.begin().await?;
     assert!(!lock_authorized(&mut rejected, USER).await?);
     rejected.rollback().await?;
+    Ok(())
+}
+
+fn login_request(device_id: uuid::Uuid) -> CreateLoginLogRequest {
+    CreateLoginLogRequest {
+        user_id: USER as i64,
+        device_id,
+        token_jti: "audit-id-1".into(),
+        token_created_at: 123,
+        device_type: "linux".into(),
+        device_name: Some("fixture".into()),
+        device_model: None,
+        os_version: None,
+        app_id: "fixture".into(),
+        app_version: None,
+        ip_address: "192.0.2.1".into(),
+        user_agent: None,
+        login_method: "connect".into(),
+        auth_source: None,
+        status: 0,
+        risk_score: 5,
+        is_new_device: false,
+        is_new_location: false,
+        risk_factors: None,
+        metadata: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a prebuilt Logic binary and disposable PostgreSQL"]
+async fn remote_login_access_without_msg_pool() -> Result<()> {
+    use privchat_internal::{
+        directory::Role,
+        directory_agent::{Agent, Settings},
+    };
+    use privchat_logic::identity::login::{
+        access::Mode,
+        history::{Answer, Request},
+        planning,
+    };
+    use privchat_logic::single_instance_guard::SingleInstanceGuard;
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        process::{Child, Command},
+        time::Duration,
+    };
+    use uuid::Uuid;
+    struct Logic(Child);
+    impl Drop for Logic {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (db, pool) = fixture("audit_remote").await?;
+    // The replay test installs a process-wide Authority. Keep this independent
+    // fixture outside its proposal path, even when both run in one process.
+    let mut req = login_request(Uuid::new_v4());
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type) VALUES($1,$2,'linux')")
+        .bind(req.device_id)
+        .bind(req.user_id)
+        .execute(&pool)
+        .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = |name: &str| tmp.path().join(name);
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(params, KeyPair::generate()?)?;
+    fs::write(path("ca"), ca.pem())?;
+    let leaf = |name: &str| -> Result<String> {
+        let key = KeyPair::generate()?;
+        let cert = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &ca)?;
+        fs::write(path(name), cert.pem())?;
+        let file = path(&format!("{name}.key"));
+        fs::write(&file, key.serialize_pem())?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+        Ok(hex::encode(Sha256::digest(cert.der().as_ref())))
+    };
+    leaf("server")?;
+    let cluster = Uuid::new_v4().to_string();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let bind = listener.local_addr()?;
+    let cfg = serde_json::json!({"cluster":cluster,"bind":bind,"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"peers":[
+        {"role":"msg","node":"msg","address":"127.0.0.1:9311","fingerprint":leaf("msg")?,"capabilities":1}],"max_inflight":32});
+    fs::write(path("logic.json"), serde_json::to_vec(&cfg)?)?;
+    drop(listener);
+    let mut cmd = Command::new(std::env::var("PRIVCHAT_TEST_LOGIC_BIN")?);
+    cmd.env_clear();
+    for key in [
+        "DATABASE_URL",
+        "PRIVCHAT_MODERATION_DATABASE_URL",
+        "PRIVCHAT_CHANNEL_DATABASE_URL",
+        "PRIVCHAT_LOGIN_HISTORY_DATABASE_URL",
+        "PRIVCHAT_LOGIN_WRITE_DATABASE_URL",
+    ] {
+        cmd.env(key, db.url());
+    }
+    let logic = Logic(
+        cmd.args(["--reads", "--config-file"])
+            .arg(path("logic.json"))
+            .spawn()?,
+    );
+    let settings = || Settings {
+        cluster: cluster.clone(),
+        node: "msg".into(),
+        server_name: "localhost".into(),
+        seeds: vec![bind],
+        ca: path("ca"),
+        certificate: path("msg"),
+        key: path("msg.key"),
+    };
+    let agent = Agent::start(settings(), Role::Msg, Some("127.0.0.1:9311".parse()?))?;
+    let mut view = agent.view();
+    let no_pool = || -> Arc<PgPool> { panic!("remote login acquired a Msg pool") };
+    assert!(Mode::standalone(None, true).is_err());
+    assert!(Mode::Writer(view.clone()).bind(no_pool).is_err());
+    view.enable_moderation(&settings())?;
+    let trace = Uuid::new_v4();
+    let writer = Mode::standalone(Some(view.clone()), true)?.bind(no_pool)?;
+    let history = Mode::standalone(Some(view.clone()), false)?.bind(|| Arc::new(pool.clone()))?;
+    let mut planner = agent.view();
+    planner.enable_moderation_plans(&settings())?;
+    use privchat_logic::identity::{refresh::store::Command as Refresh, sessions::Sessions};
+    let sessions = Sessions::bind(Some(view.clone()), no_pool)?;
+    let plans = Sessions::bind(Some(planner.clone()), no_pool)?;
+    let regional = Mode::Planner(planner).bind(no_pool)?;
+    assert!(regional.create(req.clone(), true, trace).await.is_err());
+    assert!(writer
+        .preview(planning::Request::Create(Box::new(req.clone())), trace)
+        .await
+        .is_err());
+    view.set_ready(true);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !view.serving_confirmed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    assert!(writer.create(req.clone(), true, trace).await.is_err());
+    assert!(rows(&pool).await?.is_empty());
+    let guard = SingleInstanceGuard::acquire(&db.url()).await?;
+    privchat_logic::directory_link::mark_login_writer(&guard, &cluster, "msg", view.boot_id())
+        .await?;
+    let version = sessions
+        .session(req.user_id, req.device_id, trace)
+        .await?
+        .unwrap()
+        .0;
+    assert!(sessions
+        .devices(req.user_id, trace)
+        .await?
+        .iter()
+        .any(|d| d.device_id == req.device_id));
+    let lookup = Refresh::Lookup("login-test-token".into());
+    let issue = Refresh::Issue {
+        user: req.user_id,
+        device: req.device_id.to_string(),
+        jti: "login-test-token".into(),
+        hash: "a".repeat(64),
+        session: version,
+        at: 100,
+        expires: 900,
+    };
+    assert!(plans.refresh(&issue, false, trace).await.is_err());
+    assert!(sessions.refresh(&issue, true, trace).await.is_err());
+    assert!(sessions.refresh(&lookup, false, trace).await?.row.is_none());
+    sessions.refresh(&issue, false, trace).await?;
+    assert!(sessions.refresh(&lookup, false, trace).await?.row.is_some());
+    let (row, created) = writer.create(req.clone(), true, trace).await?;
+    assert!(created && row.is_new_device);
+    assert!(!writer.create(req.clone(), true, trace).await?.1);
+    let detail = Request::Detail(row.log_id);
+    assert!(
+        matches!(history.history(detail.clone(), trace).await?, Answer::Detail(Some(record)) if record.token_jti == req.token_jti)
+    );
+    let notices = writer.pending(trace).await?;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].log_id, row.log_id);
+    writer
+        .notify(
+            row.log_id,
+            "system",
+            chrono::Utc::now().timestamp_millis(),
+            trace,
+        )
+        .await?;
+    assert!(writer.pending(trace).await?.is_empty());
+    drop(logic);
+    // Losing the listener must fail closed even before the last grant expires.
+    assert!(view.live());
+    assert!(history.history(detail.clone(), trace).await.is_err());
+    assert!(writer.create(req.clone(), false, trace).await.is_err());
+    assert!(view.live());
+    let lease = Duration::from_millis(privchat_internal::directory::TTL_MS.into());
+    tokio::time::timeout(lease + Duration::from_secs(5), async {
+        while view.live() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    assert!(sessions
+        .session(req.user_id, req.device_id, trace)
+        .await
+        .is_err());
+    assert!(sessions.refresh(&lookup, false, trace).await.is_err());
+    req.token_jti = "offline-login".into();
+    assert!(writer.create(req.clone(), false, trace).await.is_err());
+    assert!(writer.history(detail.clone(), trace).await.is_err());
+    assert!(history.history(detail, trace).await.is_err());
+    assert!(regional
+        .preview(planning::Request::Create(Box::new(req.clone())), trace)
+        .await
+        .is_err());
+    assert_eq!(rows(&pool).await?.len(), 1);
+    assert!(history.create(req.clone(), false, trace).await?.1);
+    drop(guard);
+
+    // Restart the same directory with a planning-only Logic. The Msg lease
+    // must be renewed before preview, and preview must never persist a login.
+    for key in [
+        "PRIVCHAT_CHANNEL_DATABASE_URL",
+        "PRIVCHAT_LOGIN_HISTORY_DATABASE_URL",
+        "PRIVCHAT_LOGIN_WRITE_DATABASE_URL",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("PRIVCHAT_MODERATION_PLAN_DATABASE_URL", db.url());
+    let _planner = Logic(cmd.spawn()?);
+    tokio::time::timeout(Duration::from_secs(25), async {
+        while !view.serving_confirmed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    req.token_jti = "regional-preview".into();
+    let before = rows(&pool).await?;
+    let preview = regional
+        .preview(planning::Request::Create(Box::new(req)), trace)
+        .await?;
+    assert!(matches!(
+        preview,
+        planning::Reply::Login { created: true, .. }
+    ));
+    assert_eq!(rows(&pool).await?, before);
+    assert!(matches!(
+        regional.history(Request::Detail(row.log_id), trace).await?,
+        Answer::Detail(Some(_))
+    ));
+    assert!(plans.refresh(&lookup, false, trace).await?.row.is_some());
+    agent.shutdown().await;
     Ok(())
 }
