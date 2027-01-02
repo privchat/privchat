@@ -1,5 +1,6 @@
 //! Opt-in completion of sessions assigned by the trusted opener.
 use super::*;
+pub(super) mod direct;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use privchat_file::{
     attachment_verify::{verify_staged_object, FrozenIdentity, VerifyError},
@@ -144,6 +145,12 @@ async fn run(
     let worker = s.worker.as_ref().ok_or_else(Error::unavailable)?;
     let logic = s.publication.as_ref().ok_or_else(Error::unavailable)?;
     let session = s.open(headers.clone()).await?;
+    if direct::is_s3(&session) {
+        if form.is_some() || replay_only {
+            return Err(Error(400, 20616, "Wrong upload mode".into()));
+        }
+        return direct::finish(&s, session, extra.map(|v| v.0).unwrap_or_default()).await.map(Some);
+    }
     let _lock = session
         .lock(Duration::from_secs(1))
         .await
@@ -163,28 +170,7 @@ async fn run(
     if m.transport != expected {
         return Err(Error(400, 20616, "Wrong upload mode".into()));
     }
-    let mut upload = [0; 16];
-    hex::decode_to_slice(session.upload_id(), &mut upload).map_err(|_| Error::storage())?;
-    let query = Reservation {
-        upload,
-        source: worker.source,
-        input: NewSession {
-            uploader_id: m.uploader_id,
-            plaintext_sha256: m.plaintext_sha256.clone(),
-            plaintext_size: m.plaintext_size,
-            format_version: m.format_version,
-            encryption_key_id: m.encryption_key_id,
-            chunk_plain_size: m.chunk_plain_size,
-            total_size: m.total_size,
-            file_type: m.file_type.clone(),
-            business_type: m.business_type.clone(),
-            filename: m.filename.clone(),
-            mime_type: m.mime_type.clone(),
-            reserved_file_id: m.reserved_file_id,
-            transport: m.transport.clone(),
-            s3: None,
-        },
-    };
+    let query = reservation(&session, worker.source)?;
     let trace = uuid::Uuid::new_v4();
     let marker = session
         .completed_file_id_async()
@@ -280,10 +266,6 @@ async fn run(
                 .ok_or_else(Error::unavailable)?
         }
     };
-    let base = worker
-        .bases
-        .get(&receipt.source)
-        .ok_or_else(Error::unavailable)?;
     if marker.is_none() {
         let redundant = query.path(Some(&receipt.sealed)).map_err(|_| Error::storage())?;
         if redundant != receipt.path {
@@ -299,9 +281,41 @@ async fn run(
             .map_err(|_| Error::storage())?;
         session.drop_payload_async().await;
     }
-    Ok(Some(Json(json!({"code":0,"message":"OK","data":{
+    response(worker, m, &receipt).map(Some)
+}
+
+fn reservation(session: &ChunkedSession, source: u32) -> Result<Reservation, Error> {
+    let m = session.manifest();
+    let mut upload = [0; 16];
+    hex::decode_to_slice(session.upload_id(), &mut upload).map_err(|_| Error::storage())?;
+    Ok(Reservation {
+        upload,
+        source,
+        input: NewSession {
+            uploader_id: m.uploader_id,
+            plaintext_sha256: m.plaintext_sha256.clone(),
+            plaintext_size: m.plaintext_size,
+            format_version: m.format_version,
+            encryption_key_id: m.encryption_key_id,
+            chunk_plain_size: m.chunk_plain_size,
+            total_size: m.total_size,
+            file_type: m.file_type.clone(),
+            business_type: m.business_type.clone(),
+            filename: m.filename.clone(),
+            mime_type: m.mime_type.clone(),
+            reserved_file_id: m.reserved_file_id,
+            transport: m.transport.clone(),
+            s3: None,
+        },
+    })
+}
+
+fn response(worker: &Worker, m: &privchat_file::chunked_upload::Manifest,
+    receipt: &privchat_internal::directory_link::publish::Outcome) -> Result<Json<serde_json::Value>, Error> {
+    let base = worker.bases.get(&receipt.source).ok_or_else(Error::unavailable)?;
+    Ok(Json(json!({"code":0,"message":"OK","data":{
         "file_id":m.reserved_file_id,"file_size":m.plaintext_size,"file_url":format!("{}/{}",base.trim_end_matches('/'),receipt.path),
         "thumbnail_url":null,"original_size":null,"width":null,"height":null,"mime_type":m.mime_type,
         "storage_source_id":receipt.source,"uploaded_at":receipt.uploaded_at
-    }}))))
+    }})))
 }

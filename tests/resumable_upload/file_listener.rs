@@ -144,6 +144,13 @@ async fn exercise(mode: Mode) -> Result<()> {
         file_cfg["publication_lookup"] = json!(true);
         file_cfg["completion"] = json!({"source":16,"storage_root":rig.root,"base_urls":{"16":"https://one.invalid/files","17":"https://two.invalid/files"},"keys":{"1":path("site.key")}});
     }
+    if private_pool {
+        // Signing uses local credentials. Keep capability probes on a closed loopback port.
+        file_cfg["control"]["read_sources"][0]["endpoint"] = json!("https://127.0.0.1:1");
+        file_cfg["control"]["read_sources"][0]["direct_upload"] = json!("s3_multipart_v1");
+        file_cfg["completion"]["direct_source"] = json!(9);
+        file_cfg["completion"]["base_urls"]["9"] = json!("https://s3.invalid/files");
+    }
     save("file.json", file_cfg)?;
     let _file = Process(
         Command::new(binaries.join("privchat-file"))
@@ -255,6 +262,59 @@ async fn exercise(mode: Mode) -> Result<()> {
     .fetch_one(&directory)
     .await?;
     assert_eq!(ready, capabilities);
+    if private_pool {
+        use privchat_file::chunked_upload::{new_session_ids, s3_part_geometry, S3SessionSetup};
+        use privchat_internal::directory_link::publish::Reservation;
+        let ids = new_session_ids();
+        let id = rig.state.file_service.reserve_file_id().await?;
+        let size = body.len() as u64;
+        let mut q = Reservation {
+            upload: hex::decode(&ids.upload_id)?.try_into().unwrap(),
+            source: 9,
+            input: NewSession {
+                uploader_id: uid, total_size: size, plaintext_sha256: sha256_hex(&plain),
+                plaintext_size: plain.len() as u64,
+                format_version: privchat_protocol::attachment_crypto::FORMAT_VERSION,
+                encryption_key_id: 1,
+                chunk_plain_size: privchat_protocol::attachment_crypto::DEFAULT_CHUNK_PLAIN_SIZE,
+                file_type: "file".into(), business_type: "message".into(), filename: "s3.bin".into(),
+                mime_type: "application/octet-stream".into(), reserved_file_id: id,
+                transport: privchat_internal::file_open::S3.into(), s3: None,
+            },
+        };
+        let (part_size, total_parts) = s3_part_geometry(size);
+        let mut input = q.input.clone();
+        input.s3 = Some(S3SessionSetup {
+            part_size, total_parts, bucket: "files".into(), final_key: format!("chat/{}", q.path(None)?),
+            provider_upload_id: "fixture".into(), storage_source_id: 9,
+        });
+        let (session, bearer, _) = ChunkedSession::create_for_owner(
+            &rig.state.file_service.upload_session_root()?, ids, input, Some("file-1".into()))?;
+        let identity = q.encode()?;
+        q.input.transport = "proxy_offset_v1".into();
+        sqlx::query("INSERT INTO privchat_file_publication_grants(file_id,cluster,node,identity,expires_at)
+            VALUES ($1,$2,'file-1',$3,now()+interval '1 hour')")
+            .bind(id as i64).bind(&cluster).bind(q.encode()?.as_ref()).execute(pool.as_ref()).await?;
+        let sign = || client.post(format!("{base}/part-url")).header("X-Upload-Token", &bearer)
+            .json(&json!({"parts":[{"part_number":1,"content_length":size,"checksum_sha256_hex":sha256_hex(&body)}]})).send();
+        assert_eq!(sign().await?.status(), 503);
+        sqlx::query("UPDATE privchat_file_publication_grants SET identity=$2 WHERE file_id=$1")
+            .bind(id as i64).bind(identity.as_ref()).execute(pool.as_ref()).await?;
+        let signed = sign().await?.json::<serde_json::Value>().await?;
+        assert_eq!(signed["code"], 0, "{signed}");
+        assert!(signed["data"]["parts"][0]["url"].as_str().unwrap().contains("X-Amz-Signature"));
+        session.begin_publication().await?;
+        assert_eq!(sign().await?.status(), 409);
+        assert_eq!(abort(&base, &bearer).await?.status(), 409);
+        sqlx::query("DELETE FROM privchat_file_publication_grants WHERE file_id=$1")
+            .bind(id as i64).execute(pool.as_ref()).await?;
+        for route in ["complete", "abort"] {
+            let r = client.post(format!("{base}/{route}")).header("X-Upload-Token", &bearer).send().await?;
+            assert_eq!(r.status(), 503, "{}", r.text().await?);
+        }
+        assert_eq!(client.get(format!("{base}/status")).header("X-Upload-Token", &bearer).send().await?.status(), 503);
+        assert!(session.dir().exists());
+    }
     if !proxy {
         let manifest = rig.session_dir(&token).join("manifest.json");
         let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;

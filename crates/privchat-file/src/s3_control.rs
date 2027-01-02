@@ -180,8 +180,16 @@ pub async fn part_urls(
     backend: Option<&dyn NumberedPartBackend>,
     body: PartUrlRequest,
 ) -> Result<PartUrlResponse, Failure> {
-    use crate::numbered_parts::{checksum_b64_from_hex, MAX_PARTS_PER_REQUEST, PART_URL_TTL_SECS};
     let locked = Locked::acquire(session, Duration::from_secs(2)).await?;
+    part_urls_locked(locked, backend, body).await
+}
+
+pub async fn part_urls_locked(
+    locked: Locked,
+    backend: Option<&dyn NumberedPartBackend>,
+    body: PartUrlRequest,
+) -> Result<PartUrlResponse, Failure> {
+    use crate::numbered_parts::{checksum_b64_from_hex, MAX_PARTS_PER_REQUEST, PART_URL_TTL_SECS};
     let session = locked.session();
     // 🔴 完成墓碑必须在**拿到锁之后**查：锁前查、锁后签的话，complete 可以在两者
     // 之间完成，这里就会给已关闭的 MPU 签出无效 URL（第十二轮评审 P1）。
@@ -268,6 +276,14 @@ pub async fn status(
     probe: Option<&dyn FinalObjectProbe>,
 ) -> Result<ChunkedStatusResponse, Failure> {
     let locked = Locked::acquire(session, Duration::from_secs(2)).await?;
+    status_locked(&locked, backend, probe).await
+}
+
+pub async fn status_locked(
+    locked: &Locked,
+    backend: Option<&dyn NumberedPartBackend>,
+    probe: Option<&dyn FinalObjectProbe>,
+) -> Result<ChunkedStatusResponse, Failure> {
     let session = locked.session();
     let total = session.manifest().total_size;
 

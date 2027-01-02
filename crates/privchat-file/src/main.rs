@@ -145,6 +145,7 @@ async fn abort(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Error> {
     match service.open(headers).await {
+        Ok(session) if complete::direct::is_s3(&session) => complete::direct::abort(&service, session).await?,
         Ok(session) => proxy::abort(session).await?,
         Err(Error(410, 20613, _)) => {}
         Err(e) => return Err(e),
@@ -159,6 +160,9 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Error> {
     let session = service.open(headers.clone()).await?;
+    if complete::direct::is_s3(&session) {
+        return complete::direct::status(&service, session).await;
+    }
     let mut data = proxy::status(&session).await?;
     if let Some(logic) = &service.publication {
         let m = session.manifest();
@@ -287,6 +291,7 @@ async fn main() -> Result<()> {
         downloads: Arc::new(Semaphore::new(cfg.max_inflight)),
     };
     let app = app
+        .route("/api/app/files/part-url", post(complete::direct::sign))
         .route("/api/app/files/chunk", put(chunk))
         .route("/api/app/files/status", get(status))
         .route("/api/app/files/abort", post(abort))
