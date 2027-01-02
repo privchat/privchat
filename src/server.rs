@@ -392,7 +392,6 @@ impl ChatServer {
             privchat_logic::directory_link::mark_login_writer(guard, &cluster, &node, view.boot_id()).await?;
             anyhow::ensure!(self.channel_repository.direct_view.set(view.clone()).is_ok(),
                 "duplicate standalone Direct writer");
-            anyhow::ensure!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account writer");
             anyhow::ensure!(self.channel_service.channel_writer.set(view).is_ok(),
                 "duplicate standalone channel writer");
         }
@@ -433,7 +432,6 @@ impl ChatServer {
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
-            assert!(self.user_repository.account_writer.set(view.clone()).is_ok(), "duplicate account planner");
             assert!(self.channel_repository.direct_view.set(view.clone()).is_ok(), "duplicate direct planner configuration");
             assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
@@ -447,10 +445,7 @@ impl ChatServer {
         // User::from_db_row infers a role for reserved IDs. Check the actual
         // stored type before allowing this account to send system notices.
         let accounts = repository.account_operations();
-        let stored = privchat_logic::identity::system_sender::Reads {
-            pool: accounts.pool,
-            remote: accounts.remote,
-        }
+        let stored = accounts
             .check(id as i64)
             .await
             .map_err(|e| ServerError::Database(e.to_string()))?;
@@ -544,7 +539,10 @@ impl ChatServer {
         // 📦 初始化 Repository 层
         info!("📦 初始化 Repository 层...");
         let pool = Arc::new(database.pool().clone());
-        let user_repository = Arc::new(UserRepository::new(pool.clone()));
+        let channel_access = privchat_logic::channel::access::Access::bind(
+            session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
+        ).map_err(|e| ServerError::Configuration(e.to_string()))?;
+        let user_repository = Arc::new(UserRepository::with_authority(channel_access.clone()));
         let channel_repository = Arc::new(PgChannelRepository::new(pool.clone()));
         let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));
         info!("✅ Repository 层初始化完成");
@@ -595,9 +593,6 @@ impl ChatServer {
 
         // 3.1 创建数据库版设备管理器（✨ 新增，用于会话管理）
         let remote_calls = session_view.is_some();
-        let channel_access = privchat_logic::channel::access::Access::bind(
-            session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
-        ).map_err(|e| ServerError::Configuration(e.to_string()))?;
         let relationships = privchat_logic::relationship::access::Access::bind(
             session_view.clone(), role == StartupRole::Coordinator, || (*pool).clone(),
         ).map_err(|e| ServerError::Configuration(e.to_string()))?;
@@ -1964,7 +1959,8 @@ impl ChatServer {
             ReadyGuard(view)
         });
         if remote.is_some() && (crate::regional::enabled() || self.config.system_message.enabled) {
-            if let Some(view) = self.user_repository.account_writer.get() {
+            if let Some(link) = self.user_repository.account_operations().remote() {
+                let view = link.view;
                 // A killed process cannot release its slot. Allow one full
                 // directory TTL plus registration backoff and renewal.
                 use privchat_internal::directory::{RENEW_AFTER_MS, TTL_MS};

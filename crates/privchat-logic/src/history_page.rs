@@ -244,13 +244,13 @@ impl crate::channel::entities::Reads<'_> {
     pub async fn history_page(&self, request: Request) -> Result<Option<Page>> {
         request.check()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let bytes = remote.history_page(&codec().serialize(&request)?).await?;
             let (echo, items): (Request, Option<Window>) = codec().deserialize(&bytes)?;
             ensure!(echo == request, "history request mismatch");
             return request.project(items);
         }
-        let items = request.load(self.pool).await?;
+        let items = request.load(self.pool()?).await?;
         ensure!(
             codec().serialized_size(&(request, &items))? <= MAX,
             "history page too large"

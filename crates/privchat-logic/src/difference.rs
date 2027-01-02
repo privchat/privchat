@@ -237,7 +237,7 @@ impl crate::channel::entities::Reads<'_> {
         key.check()?;
         let records = serde_json::to_string(tail.map(|(_, v)| v).unwrap_or_default())?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let bytes = remote
                 .difference(&codec().serialize(&(key, &records))?)
                 .await?;
@@ -245,7 +245,7 @@ impl crate::channel::entities::Reads<'_> {
             ensure!(echo == key, "difference response mismatch");
             return key.finish(page);
         }
-        let page = key.load(self.pool, &records).await?;
+        let page = key.load(self.pool()?, &records).await?;
         codec().serialized_size(&(key, &page))?;
         key.finish(page)
     }

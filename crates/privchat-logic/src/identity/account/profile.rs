@@ -121,7 +121,7 @@ impl crate::channel::entities::Reads<'_> {
     ) -> Result<Option<(Profile, Option<Account>)>> {
         q.check()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let grant = if plan {
                 None
             } else {
@@ -144,7 +144,7 @@ impl crate::channel::entities::Reads<'_> {
                 })
                 .transpose();
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let result = q.apply(&mut tx).await?;
         codec(3 * MAX).serialized_size(&(&q, plan, &result))?;
         if plan {

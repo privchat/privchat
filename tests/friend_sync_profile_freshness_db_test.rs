@@ -282,7 +282,7 @@ async fn friend_pages_keep_direction_alias_and_tombstones() {
         .execute(&pool)
         .await
         .unwrap();
-    let reads = privchat_logic::channel::entities::Reads { pool: &pool, remote: None };
+    let reads = privchat_logic::channel::entities::Reads::Embedded(&pool);
     let (first, more) = reads.friends(viewer as u64, 0, 1).await.unwrap();
     assert!(more && first[0].outgoing);
     let (last, more) = reads.friends(viewer as u64, first[0].sync_version as u64, 1).await.unwrap();

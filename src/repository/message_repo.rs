@@ -167,7 +167,7 @@ impl PgMessageRepository {
         let remote = self.configured_writer()
             .map_err(|e| DatabaseError::Database(e.to_string()))?
             .map(|(link, _)| link);
-        Ok(privchat_logic::channel::entities::Reads { pool: self.pool(), remote })
+        Ok(privchat_logic::channel::entities::Reads::bind(remote, || self.pool()))
     }
 
     pub async fn find_message_by_dedup_key(&self, key: &str) -> Result<Option<Message>, DatabaseError> {
@@ -1004,7 +1004,7 @@ mod atomic_dispatch_tests {
         assert_eq!(counts().await.unwrap(), (0, 0));
         assert!(!repo.find_by_id(MESSAGE_ID).await.unwrap().unwrap().revoked);
 
-        let reads = privchat_logic::channel::entities::Reads {pool:repo.pool(),remote:None};
+        let reads = privchat_logic::channel::entities::Reads::Embedded(repo.pool());
         let req = privchat_logic::message_commit::revoke::Request::client(
             MESSAGE_ID,GROUP_ID as u64,OWNER_ID as u64,revoke_id,0);
         let committed = reads.revoke(req,false).await.unwrap().unwrap();
@@ -1307,7 +1307,7 @@ mod atomic_dispatch_tests {
             "group messages have no Delivered in v1"
         );
 
-        let reads = privchat_logic::channel::entities::Reads {pool:repo.pool(),remote:None};
+        let reads = privchat_logic::channel::entities::Reads::Embedded(repo.pool());
         let revoke = |target,id| reads.revoke(privchat_logic::message_commit::revoke::Request::admin(
             target, OWNER_ID as u64,id),false);
         revoke(MESSAGE_ID,MESSAGE_ID+10).await.unwrap().unwrap();
@@ -1890,10 +1890,7 @@ mod client_search_tests {
 
         let anchor_id = MSG_BASE + 13; // ctx-3
         use privchat_logic::history_page::Request;
-        let reads = privchat_logic::channel::entities::Reads {
-            pool: repo.pool(),
-            remote: None,
-        };
+        let reads = privchat_logic::channel::entities::Reads::Embedded(repo.pool());
         let anchor = anchor_id as u64;
         let all = reads.history_page(Request::around(USER_D, CH_AROUND, anchor, 10, 10))
             .await.unwrap().unwrap();

@@ -67,10 +67,10 @@ impl Reads<'_> {
     pub async fn device_list(&self, user: i64) -> Result<Vec<DeviceRow>> {
         ensure!(user > 0, "invalid device owner");
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             return remote_list(remote, user).await;
         }
-        load(self.pool, user).await
+        load(self.pool()?, user).await
     }
 }
 
@@ -181,10 +181,10 @@ fn decode_admin(query: AdminQuery, data: &[u8]) -> Result<AdminResult> {
 impl Reads<'_> {
     pub async fn admin_devices(&self, query: AdminQuery) -> Result<AdminResult> {
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             return remote_admin(remote, query).await;
         }
-        query.load(self.pool).await
+        query.load(self.pool()?).await
     }
 }
 

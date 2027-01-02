@@ -17,7 +17,7 @@
 
 use crate::error::{Result, ServerError};
 use crate::infra::CacheManager;
-use privchat_logic::privacy;
+use privchat_logic::{channel::entities::Reads, privacy};
 pub use privchat_logic::privacy::PrivacySettingsUpdate;
 use crate::model::privacy::{UserDetailSource, UserPrivacySettings};
 use crate::service::ChannelService;
@@ -103,14 +103,14 @@ impl PrivacyService {
     /// A missing row uses the search query's default. An unavailable primary never does.
     pub async fn platform_username_searchable(&self) -> Result<bool> {
         let _view = crate::regional::projected_view().await.map_err(crate::regional::failure)?;
-        if let Some(remote) = self.channel_service.entity_reads().remote {
-            return remote.platform_search(None).await.map_err(|_| {
+        match self.channel_service.entity_reads() {
+            Reads::Linked(remote) => remote.platform_search(None).await.map_err(|_| {
                 ServerError::ServiceUnavailable("Logic platform policy unavailable".into())
-            });
+            }),
+            Reads::Embedded(pool) => privacy::username_searchable(pool).await
+                .map(|value| value.unwrap_or(true))
+                .map_err(|e| ServerError::Database(format!("read platform privacy setting: {e}"))),
         }
-        privacy::username_searchable(self.channel_service.pool()).await
-            .map(|value| value.unwrap_or(true))
-            .map_err(|e| ServerError::Database(format!("read platform privacy setting: {e}")))
     }
 
     pub async fn set_platform_username_searchable(&self, enabled: bool) -> Result<()> {
@@ -120,13 +120,13 @@ impl PrivacyService {
             return regional::Image::PlatformSearch { enabled, at: Utc::now().timestamp_millis() }
                 .submit_projected().await.map_err(regional::failure);
         }
-        if let Some(remote) = self.channel_service.entity_reads().remote {
-            return remote.platform_search(Some(enabled)).await.map(|_| ()).map_err(|_| {
+        match self.channel_service.entity_reads() {
+            Reads::Linked(remote) => remote.platform_search(Some(enabled)).await.map(|_| ()).map_err(|_| {
                 ServerError::ServiceUnavailable("Logic platform writer unavailable".into())
-            });
+            }),
+            Reads::Embedded(pool) => privacy::set_username_searchable(pool, enabled).await
+                .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}"))),
         }
-        privacy::set_username_searchable(self.channel_service.pool(), enabled).await
-            .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}")))
     }
 
     /// 评估查看用户资料的权限(PROFILE_VISIBILITY §2.5)。
@@ -449,15 +449,15 @@ impl PrivacyService {
         user_id: u64,
     ) -> Result<UserPrivacySettings> {
         let _view = crate::regional::projected_view().await.map_err(crate::regional::failure)?;
-        if let Some(remote) = self.channel_service.entity_reads().remote {
-            return privacy::remote(&remote, user_id).await.map_err(|_| {
+        match self.channel_service.entity_reads() {
+            Reads::Linked(remote) => privacy::remote(&remote, user_id).await.map_err(|_| {
                 ServerError::ServiceUnavailable("Logic privacy read unavailable".into())
-            });
+            }),
+            Reads::Embedded(pool) => privacy::load(pool, user_id)
+                .await
+                .map(|settings| settings.unwrap_or_else(|| UserPrivacySettings::new(user_id)))
+                .map_err(|e| ServerError::Database(format!("查询隐私设置失败: {e}"))),
         }
-        privacy::load(self.channel_service.pool(), user_id)
-            .await
-            .map(|settings| settings.unwrap_or_else(|| UserPrivacySettings::new(user_id)))
-            .map_err(|e| ServerError::Database(format!("查询隐私设置失败: {e}")))
     }
 
     /// 更新隐私设置
@@ -484,25 +484,23 @@ impl PrivacyService {
             ));
         }
 
-        if let Some(view) = self.channel_service.moderation.get().filter(|_| crate::regional::enabled()) {
-            return crate::regional::account::update_privacy(view, user_id, &updates)
-                .await
-                .map_err(|_| ServerError::ServiceUnavailable("Logic privacy plan unavailable".into()))?
-                .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
-        }
-
-        if let Some(remote) = self.channel_service.entity_reads().remote {
-            return privacy::plan::standalone(&remote, user_id, &updates).await
-                .map_err(|_| ServerError::ServiceUnavailable("Logic privacy writer unavailable".into()))?
-                .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
-        }
-
-        let mut settings = crate::regional::account::embedded_privacy(
-            self.channel_service.pool(), user_id, updates,
-        )
-        .await
-        .map_err(|e| ServerError::Database(format!("写入隐私设置失败: {e}")))?
-        .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")))?;
+        let pool = match self.channel_service.entity_reads() {
+            Reads::Linked(remote) => {
+                let settings = if crate::regional::enabled() {
+                    crate::regional::account::update_privacy(&remote, user_id, &updates)
+                        .await.map_err(|_| ServerError::ServiceUnavailable("Logic privacy plan unavailable".into()))?
+                } else {
+                    privacy::plan::standalone(&remote, user_id, &updates).await
+                        .map_err(|_| ServerError::ServiceUnavailable("Logic privacy writer unavailable".into()))?
+                };
+                return settings.ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
+            }
+            Reads::Embedded(pool) => pool,
+        };
+        let mut settings = crate::regional::account::embedded_privacy(pool, user_id, updates)
+            .await
+            .map_err(|e| ServerError::Database(format!("写入隐私设置失败: {e}")))?
+            .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")))?;
 
         settings.updated_at = Utc::now();
         Ok(settings)

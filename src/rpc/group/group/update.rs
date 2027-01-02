@@ -22,7 +22,7 @@ async fn update_profile_with_rename(
     request: GroupUpdateRequest,
 ) -> RpcResult<(GroupUpdateResponse, bool, bool)> {
     update_via(
-        &privchat_logic::channel::entities::Reads { pool, remote: None },
+        &privchat_logic::channel::entities::Reads::Embedded(pool),
         operator,
         request,
     )

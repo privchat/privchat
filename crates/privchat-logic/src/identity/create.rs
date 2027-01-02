@@ -220,13 +220,13 @@ impl crate::channel::entities::Reads<'_> {
             "account too large"
         );
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let mut data = uuid::Uuid::new_v4().as_bytes().to_vec();
             data.extend(codec(MAX - 16).serialize(&q)?);
             let reply = remote.create_account(&data, plan).await?;
             return q.verify(codec(MAX * 2 - 17).deserialize(&reply[17..])?, plan);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let outcome = q.verify(q.execute(&mut tx, plan).await?, plan)?;
         if plan {
             tx.rollback().await?

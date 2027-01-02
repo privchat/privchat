@@ -490,9 +490,7 @@ impl MessageService {
             let order = regional::order().await.map_err(regional::failure)?;
             let remote = self.message_repository.configured_writer()
                 .map_err(regional::failure)?.map(|(link, _)| link);
-            let reads = privchat_logic::channel::entities::Reads {
-                pool: self.message_repository.pool(), remote,
-            };
+            let reads = privchat_logic::channel::entities::Reads::bind(remote, || self.message_repository.pool());
             let accepted = reads.revoke(request, order.is_some()).await
                 .map_err(regional::failure)?.map_err(|reason| match reason {
                     Refusal::Missing => ServerError::NotFound("消息不存在".into()),
@@ -590,7 +588,7 @@ impl MessageService {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
             });
-        privchat_logic::channel::entities::Reads { pool: channels.pool(), remote }
+        privchat_logic::channel::entities::Reads::bind(remote, || channels.pool())
             .admin_messages(query).await.map_err(|e| ServerError::Database(format!("管理消息查询失败: {e}")))?
             .ok_or_else(|| ServerError::Validation("cursor anchor missing or in another channel".into()))
     }
@@ -769,9 +767,7 @@ impl MessageService {
         };
         let remote = self.message_repository.configured_writer()
             .map_err(regional::failure)?.map(|(link, _)| link);
-        let reads = privchat_logic::channel::entities::Reads {
-            pool: self.message_repository.pool(), remote,
-        };
+        let reads = privchat_logic::channel::entities::Reads::bind(remote, || self.message_repository.pool());
         let request = Request { target, actor, message, action };
         match reads.reaction(request, order.is_some()).await.map_err(regional::failure)? {
             Outcome::Denied => Err(ServerError::PermissionDenied("消息不可访问".into())),

@@ -137,3 +137,88 @@ impl Request<'_> {
         Ok(plan)
     }
 }
+
+impl Access {
+    pub fn entities(&self, trace: Uuid) -> super::entities::Reads<'_> {
+        match &self.0 {
+            Backend::Embedded(pool) => super::entities::Reads::Embedded(pool),
+            #[cfg(feature = "directory-link")]
+            Backend::Linked(view) => super::entities::Reads::Linked(Remote { view, trace }),
+        }
+    }
+}
+
+impl Request<'_> {
+    pub async fn group(
+        &self,
+        intent: &super::GroupIntent,
+        plan: bool,
+    ) -> Result<super::CreateGroup> {
+        #[cfg(feature = "directory-link")]
+        if let Some(remote) = self.remote()? {
+            ensure!(self.regional() == plan, "group authority mode mismatch");
+            let result = if plan {
+                intent.remote(remote).await?
+            } else {
+                intent.commit_remote(remote).await?
+            };
+            self.remote()?;
+            return Ok(result);
+        }
+        if plan {
+            intent.preview(self.pool()?).await
+        } else {
+            intent.commit(self.pool()?).await
+        }
+    }
+
+    /// A standalone write has already committed and never returns a Raft command.
+    pub async fn preference(
+        &self,
+        channel: i64,
+        user: i64,
+        op: u8,
+        plan: bool,
+    ) -> Result<Option<super::preference::Change>> {
+        use super::preference;
+        #[cfg(feature = "directory-link")]
+        if let Some(remote) = self.remote()? {
+            ensure!(
+                self.regional() == plan,
+                "preference authority mode mismatch"
+            );
+            let change = if plan {
+                preference::remote(remote, channel, user, op).await?
+            } else {
+                remote.write_preference(channel, user, op).await?;
+                None
+            };
+            self.remote()?;
+            return Ok(change);
+        }
+        if plan {
+            return preference::Change::preview(self.pool()?, channel, user, op).await;
+        }
+        preference::standalone(self.pool()?, channel, user, op).await?;
+        Ok(None)
+    }
+}
+
+impl Request<'_> {
+    /// The preview and its mute audience must use the same authority grant.
+    pub async fn mute_audience(
+        &self,
+        channel: i64,
+        target: privchat_internal::moderation::Target,
+    ) -> Result<privchat_internal::moderation::Audience> {
+        use privchat_internal::moderation::Moderation;
+        #[cfg(feature = "directory-link")]
+        if let Some(remote) = self.remote()? {
+            ensure!(self.regional(), "mute preview requires regional authority");
+            let audience = remote.load(channel, target).await?;
+            self.remote()?;
+            return Ok(audience);
+        }
+        crate::moderation::Reads(self.pool()?).load(channel, target).await
+    }
+}

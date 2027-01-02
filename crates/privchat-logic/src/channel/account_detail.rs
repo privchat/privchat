@@ -173,7 +173,7 @@ impl Reads<'_> {
     async fn detail_query(&self, q: AccountDetailQuery) -> Result<Reply> {
         q.check()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let data = remote.account_detail(q).await?;
             ensure!(data.len() <= 64 * 1024, "oversized detail response");
             let (echo, reply): (AccountDetailQuery, Reply) = codec().deserialize(&data)?;
@@ -181,7 +181,7 @@ impl Reads<'_> {
             check(q, &reply)?;
             return Ok(reply);
         }
-        load(self.pool, q).await
+        load(self.pool()?, q).await
     }
 
     pub async fn detail_access(&self, q: AccountDetailQuery) -> Result<Option<Access>> {

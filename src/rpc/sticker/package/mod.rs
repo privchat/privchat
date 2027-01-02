@@ -34,7 +34,7 @@ async fn read(
     let reads = services.channel_service.entity_reads();
     services
         .sticker_service
-        .catalog_rpc(reads.remote.as_ref(), method, params)
+        .catalog_rpc(reads.remote(), method, params)
         .await
         .map_err(|(code, message)| RpcError::from_code(code, message))
 }

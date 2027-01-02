@@ -64,14 +64,14 @@ impl crate::channel::entities::Reads<'_> {
             "invalid credential size"
         );
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let mut data = uuid::Uuid::new_v4().as_bytes().to_vec();
             data.extend((account.len() as u32).to_be_bytes());
             data.extend(account.as_bytes());
             data.extend(password.as_bytes());
             return Verification::decode(remote.verify_builtin(&data).await?);
         }
-        Verification::decode(check(self.pool, account, password).await?)
+        Verification::decode(check(self.pool()?, account, password).await?)
     }
 }
 impl Verification {

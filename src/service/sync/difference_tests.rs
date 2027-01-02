@@ -37,10 +37,7 @@ async fn fixture() -> anyhow::Result<sqlx::PgPool> {
 #[ignore = "requires a disposable, migrated PRIVCHAT_TEST_DATABASE_URL"]
 async fn regional_difference_overlap_in_postgres() -> anyhow::Result<()> {
     let pool = fixture().await?;
-    let dao = Reads {
-        pool: &pool,
-        remote: None,
-    };
+    let dao = Reads::Embedded(&pool);
     let query = |channel_id, last_pts, limit, tail: Vec<serde_json::Value>, target| {
         let dao = &dao;
         async move {
@@ -135,10 +132,7 @@ async fn difference_recovers_a_missing_cached_revoke_from_postgres() -> anyhow::
             CASE WHEN i=102 THEN '{"message_id":101,"revoked_by":2,"revoke":true}'::jsonb
                  ELSE '{"content":"message"}'::jsonb END,1000,2 FROM generate_series(101,103) i"#)
         .execute(&pool).await?;
-    let dao = Reads {
-        pool: &pool,
-        remote: None,
-    };
+    let dao = Reads::Embedded(&pool);
     let mut req = GetDifferenceRequest {
         channel_id: 7,
         channel_type: 1,

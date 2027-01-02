@@ -373,3 +373,21 @@ fn sender_reply_requires_policy_scope_and_correlation() -> Result<()> {
     assert!(decode_reply(&frame, 1, sender).is_err());
     Ok(())
 }
+
+impl super::entities::Reads<'_> {
+    pub async fn recipients(&self, id: i64) -> Result<Recipients> {
+        #[cfg(feature = "directory-link")]
+        if let Some(link) = self.remote() {
+            return remote_recipients(link, id).await;
+        }
+        recipients(self.pool()?, id).await
+    }
+
+    pub async fn channel_snapshot(&self, id:i64, sender:Option<i64>) -> Result<Option<Snapshot>> {
+        #[cfg(feature = "directory-link")]
+        if let Some(link) = self.remote() {
+            return remote(link, id, sender).await;
+        }
+        load(self.pool()?, id, sender).await
+    }
+}

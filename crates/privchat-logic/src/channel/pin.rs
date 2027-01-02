@@ -147,7 +147,7 @@ impl super::entities::Reads<'_> {
     pub async fn pin(&self, q: Request, regional: bool) -> Result<Reply> {
         ensure!(q.valid(), "invalid pin request");
         #[cfg(feature = "directory-link")]
-        if let Some(link) = &self.remote {
+        if let Some(link) = self.remote() {
             let bytes = link.pin(&codec().serialize(&q)?, regional).await?;
             let (echo, mode, reply): (Request, bool, Reply) = codec().deserialize(&bytes)?;
             ensure!(echo == q && mode == regional, "pin reply mismatch");
@@ -155,7 +155,7 @@ impl super::entities::Reads<'_> {
             return Ok(reply);
         }
         ensure!(!regional, "missing regional Logic");
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let reply = run(&mut tx, q).await?;
         reply.check(q)?;
         tx.commit().await?;

@@ -343,7 +343,7 @@ impl crate::channel::entities::Reads<'_> {
         };
         q.check(method)?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let grant = if method == 122 {
                 Some(remote.view.projection_grant()?)
             } else {
@@ -360,8 +360,7 @@ impl crate::channel::entities::Reads<'_> {
             }
             return q.accept(method, r);
         }
-        let mut tx = self
-            .pool
+        let mut tx = self.pool()?
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         let r = q.apply(&mut tx, method).await?;

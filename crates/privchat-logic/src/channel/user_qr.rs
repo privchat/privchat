@@ -156,7 +156,7 @@ impl super::entities::Reads<'_> {
     pub async fn user_qr(&self, q: Request) -> Result<Reply> {
         q.validate()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             use sha2::{Digest, Sha256};
             let request = codec().serialize(&q)?;
             let bytes = remote.user_qr(&request, q.write()).await?;
@@ -168,9 +168,9 @@ impl super::entities::Reads<'_> {
             return Ok(reply);
         }
         if !q.write() {
-            return q.read(self.pool).await;
+            return q.read(self.pool()?).await;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let reply = q.apply(&mut tx).await?;
         tx.commit().await?;
         Ok(reply)

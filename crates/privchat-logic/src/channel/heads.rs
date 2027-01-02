@@ -42,13 +42,13 @@ impl super::entities::Reads<'_> {
         let mut heads: Option<std::collections::HashMap<i64, i64>> = None;
         for page in ids.chunks(PAGE) {
             #[cfg(feature = "directory-link")]
-            let rows = if let Some(remote) = &self.remote {
+            let rows = if let Some(remote) = self.remote() {
                 remote.visible_heads(viewer, page).await?
             } else {
-                visible(self.pool, page, viewer).await?
+                visible(self.pool()?, page, viewer).await?
             };
             #[cfg(not(feature = "directory-link"))]
-            let rows = visible(self.pool, page, viewer).await?;
+            let rows = visible(self.pool()?, page, viewer).await?;
             match &mut heads {
                 Some(previous) => previous.extend(rows),
                 None => heads = Some(rows),

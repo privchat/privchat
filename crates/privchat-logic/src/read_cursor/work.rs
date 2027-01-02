@@ -177,12 +177,12 @@ impl crate::channel::entities::Reads<'_> {
         };
         q.check()?;
         #[cfg(feature = "directory-link")]
-        let answer = match &self.remote {
+        let answer = match self.remote() {
             Some(link) => remote(link, q).await?,
-            None => load(self.pool, q).await?,
+            None => load(self.pool()?, q).await?,
         };
         #[cfg(not(feature = "directory-link"))]
-        let answer = load(self.pool, q).await?;
+        let answer = load(self.pool()?, q).await?;
         match answer {
             Reply::Badge(count) => Ok(count),
             _ => anyhow::bail!("invalid badge reply"),

@@ -376,19 +376,50 @@ pub(crate) async fn remote_friends(
     Ok((rows, more))
 }
 
-pub struct Reads<'a> {
-    pub pool: &'a PgPool,
+/// A remote request cannot retain or fall back to the caller's database.
+pub enum Reads<'a> {
+    Embedded(&'a PgPool),
     #[cfg(feature = "directory-link")]
-    pub remote: Option<privchat_internal::directory_link::moderation::Remote<'a>>,
+    Linked(privchat_internal::directory_link::moderation::Remote<'a>),
 }
+
+impl<'a> Reads<'a> {
+    #[cfg(feature = "directory-link")]
+    pub fn bind(
+        remote: Option<privchat_internal::directory_link::moderation::Remote<'a>>,
+        pool: impl FnOnce() -> &'a PgPool,
+    ) -> Self {
+        match remote {
+            Some(link) => Self::Linked(link),
+            None => Self::Embedded(pool()),
+        }
+    }
+
+    #[cfg(feature = "directory-link")]
+    pub fn remote(&self) -> Option<&privchat_internal::directory_link::moderation::Remote<'a>> {
+        match self {
+            Self::Linked(link) => Some(link),
+            Self::Embedded(_) => None,
+        }
+    }
+
+    pub(crate) fn pool(&self) -> Result<&'a PgPool> {
+        match self {
+            Self::Embedded(pool) => Ok(pool),
+            #[cfg(feature = "directory-link")]
+            Self::Linked(_) => anyhow::bail!("linked Logic request has no local database"),
+        }
+    }
+}
+
 impl Reads<'_> {
     async fn read(&self, q: EntityQuery) -> Result<(Page, bool)> {
         q.check()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             return decode(q, &remote.entities(q).await?);
         }
-        load(self.pool, q).await
+        load(self.pool()?, q).await
     }
     pub async fn friends(
         &self,

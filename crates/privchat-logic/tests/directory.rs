@@ -498,10 +498,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         };
         use privchat_logic::notices::{remote_standalone, Request};
         assert!(remote_standalone(&remote, Request::Claim).await.is_err());
-        let inactive = privchat_logic::channel::entities::Reads {
-            pool: &pool,
-            remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
-        };
+        let inactive = privchat_logic::channel::entities::Reads::Linked(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() });
         assert!(inactive.standalone_member(123, 1, privchat_logic::membership::admin::Action::Add).await.is_err());
         let access = channel_access(&inactive, false)?;
         let request = access.request(Uuid::new_v4())?;
@@ -526,7 +523,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         Box::pin(check_group_qr(&pool, &pool, Some(&remote))).await?;
         drop(first);
         wait(|| !lease.live()).await?;
-        let local = privchat_logic::channel::entities::Reads { pool: &pool, remote: None };
+        let local = privchat_logic::channel::entities::Reads::Embedded(&pool);
         assert_eq!(local.badge(i64::MAX, None).await?, 0);
         assert!(inactive.badge(i64::MAX, None).await.is_err());
         assert!(remote.platform_search(None).await.is_err());
@@ -813,11 +810,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             wait(|| view.targets().len() == 1 && lease.locally_ready()).await?;
             let push_link = Remote { view: &lease, trace: Uuid::new_v4() };
             Box::pin(check_dispatch_complete(&pool, &push_link, g, owner, member, 100, true)).await?;
-            let pins = privchat_logic::channel::entities::Reads {
-                pool: &pool, remote: Some(Remote { view: &lease, trace: Uuid::new_v4() }),
-            };
+            let pins = privchat_logic::channel::entities::Reads::Linked(Remote { view: &lease, trace: Uuid::new_v4() });
             Box::pin(check_assistant(&pool, &push_link, true)).await?;
-            Box::pin(check_catalog(&pins, g, true)).await?;
+            Box::pin(check_catalog(&pool, &pins, g, true)).await?;
             let authority = channel_access(&pins, true)?;
             let request = authority.request(Uuid::new_v4())?;
             Box::pin(check_room_authority(&pins, g, true)).await?;
@@ -981,10 +976,10 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert_eq!(counts, (2, 2, 2, 2, 2));
         tx.commit().await?;
         use privchat_logic::channel::entities::Reads as EntityReads;
-        let pages = EntityReads { pool: &pool, remote: Some(Remote { view: &lease, trace }) };
-        let local_pages = EntityReads { pool: &pool, remote: None };
+        let pages = EntityReads::Linked(Remote { view: &lease, trace });
+        let local_pages = EntityReads::Embedded(&pool);
         let uid = owner as u64;
-        Box::pin(check_message_lookup(&pool, pages.remote.as_ref().unwrap(), group_id, owner)).await?;
+        Box::pin(check_message_lookup(&pool, pages.remote().unwrap(), group_id, owner)).await?;
         Box::pin(check_account_creation(&pool,&pages,true)).await?;
         Box::pin(check_admin_account(&pool,&pages,true)).await?;
         Box::pin(check_account_reads(&pool,&pages)).await?;
@@ -1620,10 +1615,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             matches!(DirectPlan::remote(&remote,owner,member,None,None).await?,DirectPlan::Existing(id) if id==direct as u64)
         );
         use privchat_logic::identity::system_sender::{EventTarget, Reads as EventReads};
-        let notices = EventReads {
-            pool: &pool,
-            remote: Some(Remote { view: &lease, trace }),
-        };
+        let notices = EventReads::Linked(Remote { view: &lease, trace });
         let target = || notices.event_target(direct as u64, owner as u64);
         assert_eq!(target().await?, None);
         for (kind, expected) in [(1i16, Some(EventTarget::System(member))), (3, None), (0, None)] {
@@ -2050,7 +2042,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             view: &gate_lease,
             trace,
         };
-        let gate_search = EntityReads { pool: &pool, remote: Some(Remote { view: &gate_lease, trace }) };
+        let gate_search = EntityReads::Linked(Remote { view: &gate_lease, trace });
         assert!(gate_search.revoke(privchat_logic::message_commit::revoke::Request::admin(gid,uid,77222223),true).await.is_err());
         assert!(gate_search.admin_messages(privchat_logic::admin_messages::Request::Detail(gid)).await.is_err());
         assert!(gate_search.group_settings(gid, member as u64).await.is_err());
@@ -2060,10 +2052,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert!(gate_search.visible_heads(searcher, &many).await.is_err());
         assert!(gate_search.difference(searcher,&difference::request(gid),None).await.is_err());
         assert!(gate_search.history_search(uid, None, "needle", None, 5).await.is_err());
-        let gate_notices = EventReads {
-            pool: &pool,
-            remote: Some(Remote { view: &gate_lease, trace }),
-        };
+        let gate_notices = EventReads::Linked(Remote { view: &gate_lease, trace });
         assert!(gate_notices.event_target(direct as u64, owner as u64).await.is_err());
         assert!(queue(&wrong, Claim).await.is_err());
         assert!(delivery::remote(&wrong, ack).await.is_err());
@@ -3140,14 +3129,9 @@ async fn check_standalone_receipts(
         .bind(id).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_user_channels(user_id,channel_id,unread_count) VALUES ($1,$2,7)")
         .bind(sender).bind(id).execute(pool).await?;
-    let closed = PgPool::connect_lazy("postgres://localhost/unused")?;
-    closed.close().await;
-    let reads = privchat_logic::channel::entities::Reads {
-        pool: &closed,
-        remote: Some(privchat_internal::directory_link::moderation::Remote {
+    let reads = privchat_logic::channel::entities::Reads::bind(Some(privchat_internal::directory_link::moderation::Remote {
             view: remote.view, trace: Uuid::new_v4(),
-        }),
-    };
+        }), || panic!("linked request evaluated local pool"));
     Box::pin(check_message_lookup(pool, remote, id, sender)).await?;
     assert_eq!(reads.badge(sender, None).await?, 7);
     assert_eq!(reads.badge(sender, Some(id)).await?, 7);
@@ -3168,8 +3152,7 @@ async fn check_standalone_receipts(
         VALUES ($1,$1,$2,9,1,'legacy',-1)").bind(id).bind(sender).execute(pool).await?;
     {
         use privchat_logic::admin_messages::Request as Admin;
-        let reads = privchat_logic::channel::entities::Reads {pool, remote:Some(
-            privchat_internal::directory_link::moderation::Remote{view:remote.view,trace:remote.trace})};
+        let reads = privchat_logic::channel::entities::Reads::Linked(privchat_internal::directory_link::moderation::Remote{view:remote.view,trace:remote.trace});
         let detail=reads.admin_messages(Admin::Detail(id as u64)).await?.unwrap();
         assert_eq!(detail.0[0]["content"],"legacy");
         let page=reads.admin_messages(Admin::After{channel:id as u64,after:0,limit:1}).await?.unwrap();
@@ -3451,7 +3434,7 @@ mod live_push;
 
 async fn check_group_writes(pool: &sqlx::PgPool, remote: Option<privchat_internal::directory_link::moderation::Remote<'_>>, group: u64, owner: u64, member: u64) -> anyhow::Result<()> {
     use privchat_logic::channel::{entities::Reads, policy::{Mutation, Outcome, Patch}};
-    let local = Reads { pool, remote };
+    let local = Reads::bind(remote, || pool);
     let before = local.group_settings(group, owner).await?.unwrap();
     let patch = |limit| Mutation::Settings {
         patch: Patch { join_policy: Some(1), ..Default::default() },
@@ -3747,15 +3730,12 @@ async fn check_group_qr(
         entities::Reads,
         qr::{Reply as R, Request as Q},
     };
-    let reads = Reads {
-        pool: operations,
-        remote: remote.map(
+    let reads = Reads::bind(remote.map(
             |remote| privchat_internal::directory_link::moderation::Remote {
                 view: remote.view,
                 trace: remote.trace,
             },
-        ),
-    };
+        ), || operations);
     let group = 100 + (Uuid::new_v4().as_u128() % 1_000_000_000_000) as u64;
     let owner = group + 1;
     let member = group + 2;
@@ -3788,8 +3768,8 @@ async fn check_group_qr(
             .await?;
     }
     if remote.is_some() {
-        Box::pin(check_assistant(pool, reads.remote.as_ref().unwrap(), false)).await?;
-        Box::pin(check_catalog(&reads, group as i64, false)).await?;
+        Box::pin(check_assistant(pool, reads.remote().unwrap(), false)).await?;
+        Box::pin(check_catalog(pool, &reads, group as i64, false)).await?;
         Box::pin(check_membership_writer(pool, &reads)).await?;
         Box::pin(check_room_authority(&reads, group as i64, false)).await?;
         Box::pin(check_pins(pool, &reads, group as i64)).await?;
@@ -3951,7 +3931,7 @@ async fn check_personal_qr(
     };
     assert!(matches!(reads.user_qr(Q::Get(owner)).await?,R::Key(k) if k==current));
     // The restricted write role deliberately cannot read avatars.
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(matches!(
             reads.user_qr(Q::Resolve(member, old)).await?,
             R::Missing
@@ -3988,13 +3968,10 @@ async fn check_qr_plan(
         entities::Reads,
         user_qr::{Reply as R, Request as Q},
     };
-    let reads = Reads {
-        pool,
-        remote: Some(privchat_internal::directory_link::moderation::Remote {
+    let reads = Reads::Linked(privchat_internal::directory_link::moderation::Remote {
             view: remote.view,
             trace: remote.trace,
-        }),
-    };
+        });
     let candidate = Uuid::new_v4().simple().to_string()[..16].to_owned();
     let R::Planned(old, previous, next, at) =
         reads.user_qr(Q::Plan(user, candidate.clone())).await?
@@ -4079,7 +4056,7 @@ async fn check_profile(
             .execute(pool)
             .await?;
     }
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert_eq!(
             reads.group_profile_recipients(group).await?,
             vec![owner, member]
@@ -4246,7 +4223,7 @@ async fn check_approval_changes(
 #[cfg(all(unix, feature = "directory-link"))]
 async fn check_pins(pool: &PgPool, reads: &privchat_logic::channel::entities::Reads<'_>, group: i64) -> Result<()> {
     use privchat_logic::channel::{entities::Reads, pin::{Reply as R, Request}};
-    let local = Reads { pool, remote: None };
+    let local = Reads::Embedded(pool);
     let owner = group + 1;
     let member = group + 2;
     let admin = group + 3;
@@ -4283,7 +4260,10 @@ async fn check_pins(pool: &PgPool, reads: &privchat_logic::channel::entities::Re
 fn channel_access(reads: &privchat_logic::channel::entities::Reads<'_>, regional: bool)
     -> Result<privchat_logic::channel::access::Access> {
     privchat_logic::channel::access::Access::bind(
-        reads.remote.as_ref().map(|r| r.view.clone()), regional, || reads.pool.clone(),
+        reads.remote().map(|r| r.view.clone()), regional, || match reads {
+            privchat_logic::channel::entities::Reads::Embedded(pool) => (*pool).clone(),
+            _ => panic!("remote channel requested a pool"),
+        },
     )
 }
 
@@ -4403,13 +4383,14 @@ async fn check_admin_friends(
 }
 
 async fn check_catalog(
+    pool: &PgPool,
     reads: &privchat_logic::channel::entities::Reads<'_>, group: i64, regional: bool,
 ) -> Result<()> {
     use privchat_logic::channel::{catalog::{Query::*,Reply},entities::Reads};
-    let local = Reads {pool: reads.pool, remote: None};
-    let direct = privchat_logic::channel::lookup_direct(reads.pool, 77100001, 77100002).await?.unwrap();
+    let local = Reads::Embedded(pool);
+    let direct = privchat_logic::channel::lookup_direct(pool, 77100001, 77100002).await?.unwrap();
     let member: i64 = sqlx::query_scalar("SELECT user_id FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL ORDER BY user_id LIMIT 1")
-        .bind(group).fetch_one(reads.pool).await?;
+        .bind(group).fetch_one(pool).await?;
     for q in [Groups(1,100), Group(group), Channel(group), Channel(direct), Channels(1,10,None,None),
         Channels(1,10,Some(0),Some(77100001)), Members(group,1,200), Participants(group,1,100),
         Participants(direct,1,100), UserGroups(member), Stats, Groups(u32::MAX,100), Group(i64::MAX)] {
@@ -4431,12 +4412,12 @@ async fn check_catalog(
     let gid = 77100100i64;
     let cid = gid + 1;
     sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'catalog',77100001,'catalog_fixture')")
-        .bind(gid).execute(reads.pool).await?;
+        .bind(gid).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES($1,1,$2)")
-        .bind(cid).bind(gid).execute(reads.pool).await?;
+        .bind(cid).bind(gid).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role,joined_at,left_at)
         VALUES($1,77100001,0,10,NULL),($1,77100003,2,10,20)")
-        .bind(gid).execute(reads.pool).await?;
+        .bind(gid).execute(pool).await?;
     for q in [Participants(cid,1,100), Members(gid,1,100)] {
         let Reply::Members(rows,1) = reads.catalog(q,regional).await? else {
             anyhow::bail!("expected only the active owner");
@@ -4459,7 +4440,7 @@ async fn check_catalog(
 async fn restricted_membership_writer() -> Result<()> {
     let pool = PgPool::connect(&std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?).await?;
     let writer = PgPool::connect(&std::env::var("PRIVCHAT_TEST_QR_WRITER_URL")?).await?;
-    let reads = privchat_logic::channel::entities::Reads {pool:&writer, remote:None};
+    let reads = privchat_logic::channel::entities::Reads::Embedded(&writer);
     for id in [77100001i64,77100003] {
         sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES($1,$2,$2)")
             .bind(id).bind(format!("scope_{id}")).execute(&pool).await?;
@@ -4490,7 +4471,7 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     let deadline=chrono::Utc::now().timestamp_millis()+600_000;
     let mute = |operator, until| Moderate {operator,until};
     let current = || sqlx::query_scalar::<_,Option<i64>>("SELECT mute_until FROM privchat_group_members
-        WHERE group_id=$1 AND user_id=$2").bind(g).bind(peer).fetch_one(reads.pool);
+        WHERE group_id=$1 AND user_id=$2").bind(g).bind(peer).fetch_one(pool);
     assert_eq!(write(owner,mute(peer,Some(deadline))).await?,Denied);
     assert_eq!(write(peer,mute(peer,Some(deadline))).await?,Denied);
     assert_eq!(write(peer,mute(owner,Some(deadline))).await?,Applied);
@@ -4519,7 +4500,7 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     assert_eq!(write(peer, Role {admin:true, operator:Some(owner)}).await?, Applied);
     let roles = || sqlx::query_as::<_, (i16,i16)>("SELECT m.role,p.role FROM privchat_group_members m
         JOIN privchat_channel_participants p ON p.channel_id=m.group_id AND p.user_id=m.user_id
-        WHERE m.group_id=$1 AND m.user_id=$2").bind(g).bind(peer).fetch_one(reads.pool);
+        WHERE m.group_id=$1 AND m.user_id=$2").bind(g).bind(peer).fetch_one(pool);
     assert_eq!(roles().await?, (1,1));
     assert_eq!(write(peer, Remove).await?, Applied);
     assert_eq!(write(peer, Remove).await?, Missing);
@@ -4529,7 +4510,7 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     assert_eq!(roles().await?, (0,0));
     assert_eq!(write(owner, Role {admin:true,operator:Some(owner)}).await?, Denied);
     let state:(i64,i32)=sqlx::query_as("SELECT owner_id,member_count FROM privchat_groups WHERE group_id=$1")
-        .bind(g).fetch_one(reads.pool).await?;
+        .bind(g).fetch_one(pool).await?;
     assert_eq!(state,(peer,2));
     assert_eq!(write(0,Dissolve).await?, Applied);
     assert_eq!(write(0,Dissolve).await?, Missing);
@@ -4544,9 +4525,9 @@ async fn check_create_group(pool:&PgPool, reads:&privchat_logic::channel::entiti
         name:Some("atomic-group"),description:Some("test"),
     },"atomicGroup00001".into())?;
     let create=|| async {
-        match &reads.remote {
+        match reads.remote() {
             Some(link)=>intent.commit_remote(link).await,
-            None=>intent.commit(reads.pool).await,
+            None=>intent.commit(pool).await,
         }
     };
     // Fail the last projection. An attempt must not leak the group or its roster.
@@ -4611,7 +4592,7 @@ async fn check_revoke(
         .revoke(Request::client(target, 0, peer, target + 2, 0), false)
         .await
         .is_err());
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(reads.revoke(client(owner, 1), true).await.is_err());
     }
     let change = |role: i16, left: Option<i64>| {
@@ -4727,7 +4708,7 @@ async fn check_privacy_writer(
         allow_search_by_phone: Some(false),
         ..Default::default()
     };
-    if let Some(link) = &reads.remote {
+    if let Some(link) = reads.remote() {
         assert!(link.platform_search(None).await?);
         assert!(!link.platform_search(Some(false)).await?);
         assert!(!link.platform_search(None).await?);
@@ -4751,10 +4732,10 @@ async fn check_privacy_writer(
         assert!(!saved.allow_search_by_username && !saved.allow_search_by_phone);
         assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
     } else {
-        privacy::set_username_searchable(reads.pool, false).await?;
-        assert_eq!(privacy::username_searchable(reads.pool).await?, Some(false));
-        privacy::set_username_searchable(reads.pool, true).await?;
-        let mut tx = reads.pool.begin().await?;
+        privacy::set_username_searchable(pool, false).await?;
+        assert_eq!(privacy::username_searchable(pool).await?, Some(false));
+        privacy::set_username_searchable(pool, true).await?;
+        let mut tx = pool.begin().await?;
         assert!(
             !privacy::patch(&mut tx, user, one)
                 .await?
@@ -4815,7 +4796,7 @@ async fn check_bot(
         Outcome::NotBot
     ));
     assert!(run(Request { user: q.bot, ..q }).await.is_err());
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(reads.bot_follow(q, !regional).await.is_err());
     }
     let count = || {
@@ -4942,7 +4923,7 @@ async fn check_own_profile(
         display_name: None,
         avatar_url: Some("new".into()),
     };
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(reads.own_profile(name(), !regional).await.is_err());
     }
     assert!(reads
@@ -5022,7 +5003,7 @@ async fn check_account_creation(pool:&PgPool, reads:&privchat_logic::channel::en
         avatar_url:None,user_type:0,status:0,privacy:r#"{"test":true}"#.into(),
         created:1710000000000,updated:1710000000000,active:None,business:None,
     };
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(reads.create_account(request(None,"wrong_mode"), !regional).await.is_err());
     }
     for (fixed,name) in [(None,"auto_login"),(Some(77100778),"explicit_login")] {
@@ -5055,7 +5036,7 @@ async fn check_admin_account(pool:&PgPool,reads:&privchat_logic::channel::entiti
     if !plan { Box::pin(check_push_devices(pool, reads, false)).await?; }
     let edit=|p|Command{user,action:Action::Edit(p)};
     let status=||edit(Patch{status:Some(2),..Default::default()});
-    if reads.remote.is_some(){assert!(reads.administer(status(),!plan).await.is_err());}
+    if reads.remote().is_some(){assert!(reads.administer(status(),!plan).await.is_err());}
     assert!(matches!(reads.administer(Command{user:77100779,action:Action::Touch},plan).await?,(Reply::Missing,None)));
     assert!(matches!(reads.administer(edit(Patch{username:Some("AUTO_LOGIN".into()),..Default::default()}),plan).await?,(Reply::Duplicate(_),None)));
     let name=||edit(Patch{display_name:Some("updated".into()),email:Some("  ".into()),..Default::default()});
@@ -5128,7 +5109,7 @@ async fn check_push_preferences(
     let user = 77100778;
     assert_eq!(reads.push_preference(user).await?, PushPreference::default());
     assert!(reads.merge_push_preference(user, None, None, plan).await.is_err());
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(reads.merge_push_preference(user, Some(false), None, !plan).await.is_err());
     }
     sqlx::query("INSERT INTO privchat_user_settings(user_id,setting_key,value_json)
@@ -5187,7 +5168,7 @@ async fn check_push_devices(
     let key = "push-handset";
     let change = |action| reads.change_push_device(user, key, action, plan);
     let register = || Register {platform:"ios".into(), vendor:"apns".into(), token:"original".into()};
-    if reads.remote.is_some() {
+    if reads.remote().is_some() {
         assert!(reads.change_push_device(user, key, register(), !plan).await.is_err());
     }
     assert!(reads.push_devices(user, Some("")).await.is_err());
@@ -5238,14 +5219,9 @@ async fn check_message_lookup(
     sender: i64,
 ) -> Result<()> {
     use privchat_logic::message_commit::wire::lookup::Lookup::*;
-    let closed = PgPool::connect_lazy("postgres://localhost/unused")?;
-    closed.close().await;
-    let reads = privchat_logic::channel::entities::Reads {
-        pool: &closed,
-        remote: Some(privchat_internal::directory_link::moderation::Remote {
+    let reads = privchat_logic::channel::entities::Reads::bind(Some(privchat_internal::directory_link::moderation::Remote {
             view: remote.view, trace: Uuid::new_v4(),
-        }),
-    };
+        }), || panic!("linked request evaluated local pool"));
     let id = 710000000000000001i64;
     let key = format!("probe:{channel}");
     let device = Uuid::new_v4().to_string();

@@ -3,6 +3,7 @@ use super::*;
 #[cfg(test)]
 use crate::model::channel::CreateChannelRequest;
 use privchat_logic::channel::GroupIntent;
+#[cfg(test)]
 use sqlx::PgPool;
 
 use privchat_logic::channel::CreateGroup;
@@ -30,20 +31,10 @@ async fn plan(
 
 // Caller holds ORDER through cache publication.
 pub(crate) async fn commit(
-    pool: &PgPool,
-    view: Option<&privchat_internal::directory_agent::View>,
+    store: &privchat_logic::channel::access::Request<'_>,
     intent: &GroupIntent,
 ) -> Result<CreateGroup> {
-    let command = if let Some(view) = view {
-        intent
-            .remote(&privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            })
-            .await?
-    } else {
-        intent.preview(pool).await?
-    };
+    let command = store.group(intent, true).await?;
     let image = Image::CreateGroup(Box::new(command));
     image.submit_projected().await?;
     let Image::CreateGroup(command) = image else {

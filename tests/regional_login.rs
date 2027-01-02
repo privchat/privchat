@@ -364,6 +364,46 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         .execute(&pool)
         .await?;
     let store = channels.request(trace)?;
+    use privchat_logic::channel::{GroupIntent, InitialGroup};
+    let intent = || {
+        GroupIntent::new(
+            InitialGroup {
+                owner: USER,
+                capacity: 2,
+                member_ids: &[PEER],
+                name: Some("endpoint"),
+                description: None,
+            },
+            Uuid::new_v4().simple().to_string()[..16].to_owned(),
+        )
+    };
+    assert!(store.group(&intent()?, true).await.is_err());
+    let created = store.group(&intent()?, false).await?;
+    let channel = created.channel as i64;
+    use privchat_internal::moderation::{Audience, Target};
+    assert!(store.mute_audience(channel, Target::Group).await.is_err());
+    let accounts = privchat::repository::UserRepository::with_authority(channels.clone());
+    assert_eq!(accounts.find_by_id(PEER).await?.unwrap().id, PEER);
+    let linked = channels.entities(trace);
+    assert_eq!(linked.remote().unwrap().trace, trace);
+    assert!(linked.channel_snapshot(channel, None).await?.is_some());
+    assert!(store
+        .preference(channel, USER as i64, 4, true)
+        .await
+        .is_err());
+    assert!(store
+        .preference(channel, USER as i64, 4, false)
+        .await?
+        .is_none());
+    let pinned = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT is_pinned FROM privchat_user_channels WHERE channel_id=$1 AND user_id=$2",
+        )
+        .bind(channel)
+        .bind(USER as i64)
+        .fetch_one(&pool)
+    };
+    assert!(pinned().await?);
     store.register_room(group, true, 100).await?;
     assert!(store.room_policy(group).await?);
     assert_eq!(store.revoke_room(group, 7, "a", 2000).await?, 2000);
@@ -376,6 +416,11 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     assert_eq!(times[0], Some(2000));
     assert_eq!(times[256], Some(2000));
     assert!(times[1..256].iter().all(Option::is_none));
+    let page = store.channel_index(USER as i64, 0).await?;
+    assert!(page
+        .iter()
+        .any(|&(id, flags)| id == channel && flags & 2 != 0));
+    store.finish_index()?;
     let now = chrono::Utc::now();
     let key = Uuid::new_v4().to_string();
     let mut join = JoinRequest {
@@ -495,6 +540,13 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         .is_err());
     assert!(sessions.refresh(&lookup, false, trace).await.is_err());
     assert!(channels.request(trace).is_err());
+    assert!(accounts.find_by_id(PEER).await.is_err());
+    assert!(linked.channel_snapshot(channel, None).await.is_err());
+    assert!(store
+        .preference(channel, USER as i64, 3, false)
+        .await
+        .is_err());
+    assert!(pinned().await?);
     assert!(store.approval(Lookup::One(key.clone())).await.is_err());
     assert!(relations.request(trace).friends(USER, 0, 10).await.is_err());
     assert!(relations
@@ -535,7 +587,41 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     })
     .await?;
     assert!(store.room_policy(group).await.is_err());
+    assert!(store.finish_index().is_err());
+    let planner_accounts = privchat::repository::UserRepository::with_authority(planning.clone());
+    assert_eq!(
+        planner_accounts
+            .find_by_username("audit_peer")
+            .await?
+            .unwrap()
+            .id,
+        PEER
+    );
     let preview_store = planning.request(trace)?;
+    assert!(matches!(
+        preview_store.mute_audience(channel, Target::Group).await?,
+        Audience::LargeGroup
+    ));
+    assert!(preview_store.group(&intent()?, false).await.is_err());
+    let preview_group = preview_store.group(&intent()?, true).await?;
+    let check = planning.entities(trace);
+    assert!(check
+        .channel_snapshot(preview_group.channel as i64, None)
+        .await?
+        .is_none());
+    assert_eq!(
+        check.recipients(channel).await?.unwrap().1,
+        vec![USER, PEER]
+    );
+    assert!(preview_store
+        .preference(channel, USER as i64, 3, false)
+        .await
+        .is_err());
+    assert!(preview_store
+        .preference(channel, USER as i64, 3, true)
+        .await?
+        .is_some());
+    assert!(pinned().await?);
     assert_eq!(preview_store.room_cutoffs(group, &pairs).await?, times);
     assert!(preview_store
         .change_approval(Write::Create(join))

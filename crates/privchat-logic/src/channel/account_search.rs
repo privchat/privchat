@@ -143,7 +143,7 @@ impl Reads<'_> {
     pub async fn search(&self, viewer: u64, query: &str) -> Result<Option<Hit>> {
         let viewer = i64::try_from(viewer)?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             check(viewer, query, None)?;
             let bytes = remote.account_search(viewer, query).await?;
             ensure!(bytes.len() <= 65536, "oversized search reply");
@@ -152,6 +152,6 @@ impl Reads<'_> {
             check(viewer, query, hit.as_ref())?;
             return Ok(hit);
         }
-        load(self.pool, viewer, query).await
+        load(self.pool()?, viewer, query).await
     }
 }

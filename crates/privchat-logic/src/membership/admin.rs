@@ -216,7 +216,7 @@ impl crate::channel::entities::Reads<'_> {
     ) -> Result<Outcome> {
         let data = action.encode(group, user)?;
         #[cfg(feature = "directory-link")]
-        if let Some(link) = &self.remote {
+        if let Some(link) = self.remote() {
             let grant = link.view.projection_grant()?;
             let reply = link.standalone_member(&data).await?;
             ensure!(
@@ -236,7 +236,7 @@ impl crate::channel::entities::Reads<'_> {
                 _ => anyhow::bail!("invalid membership outcome"),
             });
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let outcome = apply(&mut tx, &data).await?;
         tx.commit().await?;
         Ok(outcome)

@@ -4,11 +4,8 @@ use privchat_logic::channel::snapshot;
 impl ChannelService {
     pub(crate) async fn recipient_ids(&self, channel: u64) -> Result<Vec<u64>> {
         let id = i64::try_from(channel).map_err(|_| ServerError::Validation("invalid channel ID".into()))?;
-        let reads = self.entity_reads();
-        let value = match &reads.remote {
-            Some(link) => snapshot::remote_recipients(link, id).await,
-            None => snapshot::recipients(reads.pool, id).await,
-        }.map_err(|e| ServerError::Database(format!("channel recipients: {e}")))?;
+        let value = self.entity_reads().recipients(id).await
+            .map_err(|e| ServerError::Database(format!("channel recipients: {e}")))?;
         value.map(|(_,ids)|ids).ok_or_else(||ServerError::NotFound(format!("Channel not found: {channel}")))
     }
 
@@ -36,15 +33,7 @@ impl ChannelService {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| unavailable())?;
-        let read = if let Some(view) = self.moderation.get().or_else(|| self.channel_writer.get()) {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            snapshot::remote(&remote, id, uid).await
-        } else {
-            snapshot::load(self.pool(), id, uid).await
-        };
+        let read = self.entity_reads().channel_snapshot(id, uid).await;
         let Some(value) = read.map_err(|e| {
             warn!(channel_id,error=%e,"regional channel snapshot unavailable");
             unavailable()
@@ -117,16 +106,9 @@ impl ChannelService {
         let user = i64::try_from(user_id).map_err(|_| unavailable())?;
         let mut after = 0;
         let mut items = Vec::new();
+        let store = self.channel_request().map_err(|_| unavailable())?;
         loop {
-            let page = if let Some(view) = self.moderation.get().or_else(|| self.channel_writer.get()) {
-                let remote = privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                };
-                index::remote(&remote, user, after).await
-            } else {
-                index::load(self.pool(), user, after).await
-            }
+            let page = store.channel_index(user, after).await
             .map_err(|e| {
                 warn!(user_id,error=%e,"channel index unavailable");
                 unavailable()
@@ -150,6 +132,7 @@ impl ChannelService {
                 }
             }
             if !more {
+                store.finish_index().map_err(|_| unavailable())?;
                 return Ok(items);
             }
         }

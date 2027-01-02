@@ -472,10 +472,10 @@ impl crate::channel::entities::Reads<'_> {
         q.validate(kind)?;
         let data = codec(MAX).serialize(&q)?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             return q.verify(kind, &remote.push_device(&data, kind).await?);
         }
-        q.verify(kind, &local(self.pool, &data, kind).await?)
+        q.verify(kind, &local(self.pool()?, &data, kind).await?)
     }
 }
 

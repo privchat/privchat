@@ -198,7 +198,7 @@ impl super::entities::Reads<'_> {
     pub async fn bot_follow(&self, q: Request, plan: bool) -> Result<Outcome> {
         q.check()?;
         #[cfg(feature = "directory-link")]
-        if let Some(link) = &self.remote {
+        if let Some(link) = self.remote() {
             let grant = if plan {
                 None
             } else {
@@ -216,8 +216,7 @@ impl super::entities::Reads<'_> {
             }
             return Ok(outcome);
         }
-        let mut tx = self
-            .pool
+        let mut tx = self.pool()?
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         let outcome = run(&mut tx, q, plan).await?.0;

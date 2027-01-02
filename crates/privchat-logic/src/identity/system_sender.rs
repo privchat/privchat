@@ -248,24 +248,20 @@ pub(crate) async fn serve(pool: &PgPool, data: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-pub struct Reads<'a> {
-    pub pool: &'a PgPool,
-    #[cfg(feature = "directory-link")]
-    pub remote: Option<privchat_internal::directory_link::moderation::Remote<'a>>,
-}
+pub use crate::channel::entities::Reads;
 
 impl Reads<'_> {
     async fn query(&self, request: Request) -> Result<Reply> {
         request.validate()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let raw = remote.system_sender(&codec().serialize(&request)?).await?;
             let (echo, reply): (Request, Reply) = codec().deserialize(&raw)?;
             ensure!(echo == request, "sender response mismatch");
             request.verify(&reply)?;
             return Ok(reply);
         }
-        let reply = request.read(self.pool).await?;
+        let reply = request.read(self.pool()?).await?;
         request.verify(&reply)?;
         Ok(reply)
     }

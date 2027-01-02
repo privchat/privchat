@@ -27,8 +27,7 @@ use std::sync::Arc;
 /// 用户仓库
 #[derive(Clone)]
 pub struct UserRepository {
-    pool: Arc<PgPool>,
-    pub(crate) account_writer: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
+    authority: privchat_logic::channel::access::Access,
 }
 
 pub struct RelatedUserSyncEntry {
@@ -66,22 +65,15 @@ fn unexpected() -> DatabaseError {
 impl UserRepository {
     /// 创建新的用户仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self {
-            pool,
-            account_writer: Arc::default(),
-        }
+        Self::with_authority(privchat_logic::channel::access::Access::embedded((*pool).clone()))
+    }
+
+    pub fn with_authority(authority: privchat_logic::channel::access::Access) -> Self {
+        Self { authority }
     }
 
     pub(crate) fn account_operations(&self) -> privchat_logic::channel::entities::Reads<'_> {
-        privchat_logic::channel::entities::Reads {
-            pool: &self.pool,
-            remote: self.account_writer.get().map(|view| {
-                privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                }
-            }),
-        }
+        self.authority.entities(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
     }
 
     async fn query(&self, q: Query) -> Result<Answer, DatabaseError> {

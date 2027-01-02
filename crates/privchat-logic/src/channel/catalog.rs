@@ -197,7 +197,7 @@ impl super::entities::Reads<'_> {
     pub async fn catalog(&self, q: Query, _regional: bool) -> Result<Reply> {
         q.page()?;
         #[cfg(feature = "directory-link")]
-        if let Some(link) = &self.remote {
+        if let Some(link) = self.remote() {
             let grant = link.view.projection_grant()?;
             let mut result = crate::relationship::read::link::Assembly::default();
             loop {
@@ -217,6 +217,6 @@ impl super::entities::Reads<'_> {
             q.check(&reply)?;
             return Ok(reply);
         }
-        load(self.pool, q).await
+        load(self.pool()?, q).await
     }
 }

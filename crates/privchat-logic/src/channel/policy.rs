@@ -175,10 +175,10 @@ fn id(value: u64) -> Result<i64> {
 impl super::entities::Reads<'_> {
     async fn group_read(&self, ids: [i64; 3]) -> Result<Reply> {
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             return decode(ids, &remote.group_read(ids).await?);
         }
-        query(self.pool, ids).await
+        query(self.pool()?, ids).await
     }
 
     pub async fn group_policy(&self, group: u64) -> Result<Option<Fields>> {
@@ -366,7 +366,7 @@ impl super::entities::Reads<'_> {
     pub async fn write_policy(&self, group: u64, actor: u64, change: Mutation) -> Result<Outcome> {
         let (group, actor) = (id(group)?, id(actor)?);
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let request = codec()
                 .with_limit(65536)
                 .serialize(&(1u8, group, actor, change))?;
@@ -375,7 +375,7 @@ impl super::entities::Reads<'_> {
             ensure!((v, g, a) == (1, group, actor), "group write reply mismatch");
             return Ok(value);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let result = apply(&mut tx, group, actor, change).await?;
         tx.commit().await?;
         Ok(result)

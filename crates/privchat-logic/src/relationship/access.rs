@@ -131,7 +131,7 @@ impl<'a> Request<'a> {
     ) -> Result<(Vec<entities::FriendRow>, bool)> {
         match self.backend {
             Backend::Local(pool, _) => {
-                entities::Reads { pool, remote: None }
+                entities::Reads::Embedded(pool)
                     .friends(user, since, limit)
                     .await
             }

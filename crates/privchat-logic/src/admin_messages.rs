@@ -177,7 +177,7 @@ impl crate::channel::entities::Reads<'_> {
         request.check()?;
         let size = codec(8192).serialized_size(&request)?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let bytes = remote
                 .admin_messages(&codec(8192).serialize(&request)?)
                 .await?;
@@ -222,7 +222,7 @@ impl crate::channel::entities::Reads<'_> {
             }
             return Ok(page);
         }
-        let page = request.load(self.pool).await?;
+        let page = request.load(self.pool()?).await?;
         ensure!(
             size + 8 + serde_json::to_vec(&page)?.len() as u64 <= MAX,
             "oversized admin message reply"

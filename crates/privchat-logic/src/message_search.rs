@@ -306,10 +306,10 @@ impl crate::channel::entities::Reads<'_> {
         };
         request.validate()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let bytes = remote.history_search(&codec().serialize(&request)?).await?;
             return request.decode(&bytes);
         }
-        request.load(self.pool).await
+        request.load(self.pool()?).await
     }
 }

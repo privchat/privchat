@@ -230,7 +230,7 @@ impl crate::channel::entities::Reads<'_> {
             "admin request too large"
         );
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let bytes = remote
                 .administer(&codec(MAX).serialize(&cmd)?, plan)
                 .await?;
@@ -239,7 +239,7 @@ impl crate::channel::entities::Reads<'_> {
             let change = cmd.verify(&reply)?;
             return Ok((reply, if plan { change } else { None }));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let reply = cmd.execute(&mut tx).await?;
         let change = cmd.verify(&reply)?;
         if plan {

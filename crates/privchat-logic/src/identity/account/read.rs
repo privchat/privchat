@@ -200,14 +200,14 @@ impl crate::channel::entities::Reads<'_> {
             "account query too large"
         );
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let data = remote.accounts(&codec(MAX).serialize(&q)?).await?;
             let (echo, result): (Query, Answer) = codec(MAX * 48).deserialize(&data)?;
             ensure!(echo == q, "account read echo mismatch");
             q.check(&result)?;
             return Ok(result);
         }
-        let result = q.load(self.pool).await?;
+        let result = q.load(self.pool()?).await?;
         q.check(&result)?;
         Ok(result)
     }

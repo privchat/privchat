@@ -281,7 +281,7 @@ pub(crate) async fn plan_reply(pool: &PgPool, data: &[u8]) -> Result<Vec<u8>> {
 impl super::entities::Reads<'_> {
     pub async fn group_profile(&self, q: Request, plan: bool) -> Result<Outcome> {
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             use sha2::{Digest, Sha256};
             let data = codec(16384).serialize(&q)?;
             let bytes = remote.group_profile(&data, !plan).await?;
@@ -293,7 +293,7 @@ impl super::entities::Reads<'_> {
             );
             return q.outcome(reply, plan);
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool()?.begin().await?;
         let reply = q.apply(&mut tx, plan).await?;
         let result = q.outcome(reply, plan)?;
         if plan {
@@ -306,13 +306,13 @@ impl super::entities::Reads<'_> {
     pub async fn group_profile_recipients(&self, group: u64) -> Result<Vec<u64>> {
         let id = i64::try_from(group)?;
         #[cfg(feature = "directory-link")]
-        let snapshot = if let Some(remote) = &self.remote {
+        let snapshot = if let Some(remote) = self.remote() {
             super::snapshot::remote_recipients(remote, id).await?
         } else {
-            super::snapshot::recipients(self.pool, id).await?
+            super::snapshot::recipients(self.pool()?, id).await?
         };
         #[cfg(not(feature = "directory-link"))]
-        let snapshot = super::snapshot::recipients(self.pool, id).await?;
+        let snapshot = super::snapshot::recipients(self.pool()?, id).await?;
         let Some((2, ids)) = snapshot else {
             anyhow::bail!("missing group channel")
         };

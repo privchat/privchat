@@ -229,25 +229,16 @@ impl ChannelService {
     }
 
     pub(crate) fn entity_reads(&self) -> privchat_logic::channel::entities::Reads<'_> {
-        privchat_logic::channel::entities::Reads {
-            pool: self.pool(),
-            remote: self.moderation.get().or_else(|| self.channel_writer.get()).map(|view| privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            }),
-        }
+        self.access.entities(crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4))
     }
 
     pub(crate) fn sender_reads(&self) -> privchat_logic::identity::system_sender::Reads<'_> {
-        privchat_logic::identity::system_sender::Reads {
-            pool: self.pool(),
-            remote: self.admin_reads.get().or_else(|| self.moderation.get()).map(|view| {
+        privchat_logic::identity::system_sender::Reads::bind(self.admin_reads.get().or_else(|| self.moderation.get()).map(|view| {
                 privchat_internal::directory_link::moderation::Remote {
                     view,
                     trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
                 }
-            }),
-        }
+            }), || self.pool())
     }
 
     /// 获取数据库连接池（用于事务操作）
@@ -300,7 +291,6 @@ impl ChannelService {
     }
 
     async fn set_preference(&self, user_id: u64, channel_id: u64, base: u8, value: bool) -> Result<()> {
-        use privchat_logic::channel::preference;
         use regional::SubmitImage;
 
         let channel = i64::try_from(channel_id).map_err(regional::failure)?;
@@ -309,27 +299,10 @@ impl ChannelService {
         // Serialize publication with the write, without blocking readers on database I/O.
         let _write = self.preference_writes[user_id as usize % 128].lock().await;
         let _order = regional::order().await.map_err(regional::failure)?;
-        if _order.is_some() {
-            let plan = if let Some(view) = self.moderation.get() {
-                let remote = privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                };
-                preference::remote(&remote, channel, user, op).await
-            } else {
-                preference::Change::preview(self.pool(), channel, user, op).await
-            }.map_err(regional::failure)?;
-            if let Some(change) = plan {
-                regional::Image::Preference(change).submit_projected().await.map_err(regional::failure)?;
-            }
-        } else if let Some(view) = self.channel_writer.get() {
-            let remote = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            remote.write_preference(channel, user, op).await.map_err(regional::failure)?;
-        } else {
-            preference::standalone(self.pool(), channel, user, op).await.map_err(regional::failure)?;
+        let store = self.channel_request().map_err(regional::failure)?;
+        if let Some(change) = store.preference(channel, user, op, _order.is_some())
+            .await.map_err(regional::failure)? {
+            regional::Image::Preference(change).submit_projected().await.map_err(regional::failure)?;
         }
         let cache = match base {
             1 => &self.hidden_channels,
@@ -441,23 +414,12 @@ impl ChannelService {
                 return Err(ServerError::PermissionDenied("无权移除群成员".into()));
             }
         }
-        let remote = self.moderation.get().map(|view| privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        });
-        let Some(command) = self.channel_request().map_err(regional::failure)?.preflight(
-            channel as i64, user as i64, change.clone(),
-        ).await.map_err(regional::failure)? else { return Ok(false) };
+        let store = self.channel_request().map_err(regional::failure)?;
+        let Some(command) = store.preflight(channel as i64, user as i64, change.clone())
+            .await.map_err(regional::failure)? else { return Ok(false) };
         let image = regional::Image::Membership(command);
-        let embedded;
-        let reads: &dyn privchat_internal::moderation::Moderation = match &remote {
-            Some(client) => client,
-            None => {
-                embedded = privchat_logic::moderation::Reads(self.pool());
-                &embedded
-            }
-        };
-        regional::pending_mute::submit(&image, _order.as_ref(), reads).await.map_err(regional::proposal_failure)?;
+        regional::pending_mute::submit(&image, _order.as_ref(), &store)
+            .await.map_err(regional::proposal_failure)?;
         self.membership_committed(channel,user,change).await;
         Ok(true)
     }
@@ -566,15 +528,12 @@ impl ChannelService {
                     name: request.name.as_deref(), description: request.description.as_deref(),
                 }, generate_qr_key()).map_err(|e|ServerError::Validation(e.to_string()))?;
                 let _guard = regional::order().await.map_err(regional::failure)?;
+                let store = self.channel_request().map_err(regional::failure)?;
                 let command = if regional::enabled() {
-                    regional::create_group::commit(self.pool(), self.moderation.get(), &intent)
-                        .await.map_err(regional::failure)?
+                    regional::create_group::commit(&store, &intent).await.map_err(regional::failure)?
                 } else {
-                    let reads = self.entity_reads();
-                    match &reads.remote {
-                        Some(remote) => intent.commit_remote(remote).await,
-                        None => intent.commit(reads.pool).await,
-                    }.map_err(|e| ServerError::Database(format!("create group: {e}")))?
+                    store.group(&intent, false).await
+                        .map_err(|e| ServerError::Database(format!("create group: {e}")))?
                 };
                 // Publish the exact committed roster without a second remote read.
                 let id = command.channel as u64;
@@ -1966,10 +1925,10 @@ impl ChannelService {
                 Outcome::Invalid => Err(ServerError::Validation("invalid mute".into())),
             };
         }
-        if self.channel_writer.get().is_some() {
+        let privchat_logic::channel::entities::Reads::Embedded(pool) = self.entity_reads() else {
             return Err(ServerError::Validation("remote group policy requires an operator".into()));
-        }
-        privchat_logic::channel::policy::update(self.pool(), group_id as i64,
+        };
+        privchat_logic::channel::policy::update(pool, group_id as i64,
             privchat_logic::channel::policy::Patch {
                 allow_search, join_policy, allow_member_invite, allow_member_add_friend,
                 all_muted, allow_member_post, forbid_forward,

@@ -250,7 +250,7 @@ impl crate::channel::entities::Reads<'_> {
     pub async fn revoke(&self, q: Request, plan: bool) -> Result<Outcome> {
         q.check()?;
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let grant = if plan {
                 None
             } else {
@@ -268,8 +268,7 @@ impl crate::channel::entities::Reads<'_> {
             }
             return q.accept(reply, plan);
         }
-        let mut tx = self
-            .pool
+        let mut tx = self.pool()?
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
         let reply = q.apply(&mut tx, plan).await?;

@@ -195,10 +195,10 @@ impl crate::channel::entities::Reads<'_> {
         kind: u8,
     ) -> Result<(PushPreference, Option<Push>)> {
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             return decode(&q, kind, &remote.push_preference(&q, kind).await?);
         }
-        decode(&q, kind, &local(self.pool, &q, kind).await?)
+        decode(&q, kind, &local(self.pool()?, &q, kind).await?)
     }
     pub async fn push_preference(&self, user: u64) -> Result<PushPreference> {
         Ok(self

@@ -53,3 +53,22 @@ pub async fn remote(
     }
     Ok(rows)
 }
+
+impl super::access::Request<'_> {
+    pub async fn channel_index(&self, user: i64, after: i64) -> Result<Vec<(i64, u8)>> {
+        #[cfg(feature = "directory-link")]
+        if let Some(link) = self.remote()? {
+            let page = remote(link, user, after).await?;
+            self.remote()?;
+            return Ok(page);
+        }
+        load(self.pool()?, user, after).await
+    }
+
+    /// Reject a page set if the grant changed while hydrating channel snapshots.
+    pub fn finish_index(&self) -> Result<()> {
+        #[cfg(feature = "directory-link")]
+        self.remote()?;
+        Ok(())
+    }
+}

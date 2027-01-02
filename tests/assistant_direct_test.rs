@@ -49,7 +49,7 @@ async fn trusted_ensure_is_concurrent_idempotent_owner_only_and_hydrates_real_di
         None
     );
     use privchat_logic::identity::system_sender::{lock_assistant, Pair, Reads};
-    let reads = Reads { pool: &pool, remote: None };
+    let reads = Reads::Embedded(&pool);
     for (first, second) in [(71001,71002),(71002,71001)] {
         assert_eq!(reads.pair(first, second).await.unwrap(),
             Pair::Provisioned { owner: 71001, channel: a.0 as i64 });
@@ -245,7 +245,7 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
     assert!(repo.find_by_channel_pts(channel + 1, 2).await.unwrap().is_none());
     assert_eq!(repo.list_by_channel(channel, 2, None).await.unwrap().len(), 2);
     assert!(repo.list_by_channel(channel, 3, Some(0)).await.unwrap().is_empty());
-    let reads = privchat_logic::channel::entities::Reads { pool: repo.pool(), remote: None };
+    let reads = privchat_logic::channel::entities::Reads::Embedded(repo.pool());
     let after_page = |channel, after, limit| {
         let reads = &reads;
         async move {

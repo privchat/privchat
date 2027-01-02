@@ -61,7 +61,7 @@ impl Mute {
 pub(crate) async fn submit(
     image: &Image,
     order: Option<&Arc<OrderGuard>>,
-    reads: &dyn Moderation,
+    store: &privchat_logic::channel::access::Request<'_>,
 ) -> Result<()> {
     let Image::Membership(change) = image else {
         anyhow::bail!("expected membership command");
@@ -75,7 +75,7 @@ pub(crate) async fn submit(
         Target::Group => -1,
     };
     let order = Arc::downgrade(order.context("missing moderation guard")?);
-    let audience = reads.load(channel, target).await?;
+    let audience = store.mute_audience(channel, target).await?;
     ACTIVE
         .get()
         .context("no authority")?

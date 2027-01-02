@@ -100,7 +100,7 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
         Some(a.0)
     );
     use privchat_logic::identity::system_sender::{EventTarget, Reads};
-    let events = Reads { pool: &restore, remote: None };
+    let events = Reads::Embedded(&restore);
     assert_eq!(events.event_target(a.0, 71001).await?, Some(EventTarget::Assistant(71002)));
     for sender in [71002, 71003] {
         assert_eq!(events.event_target(a.0, sender).await?, None);
@@ -120,10 +120,7 @@ async fn replay_assistant_creation_and_legacy_repair() -> Result<()> {
             .is_err()
     );
     tx.rollback().await?;
-    let reads = privchat_logic::channel::entities::Reads {
-        pool: &restore,
-        remote: None,
-    };
+    let reads = privchat_logic::channel::entities::Reads::Embedded(&restore);
     let detail = privchat_internal::moderation::AccountDetailQuery {
         viewer: 71001, target: 71002, origin: -1, mode: 0,
     };

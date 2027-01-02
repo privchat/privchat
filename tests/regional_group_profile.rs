@@ -83,10 +83,7 @@ async fn profile_and_rename_replay_atomically() -> Result<()> {
     )
     .execute(&restore)
     .await?;
-    let reads = privchat_logic::channel::entities::Reads {
-        pool: &restore,
-        remote: None,
-    };
+    let reads = privchat_logic::channel::entities::Reads::Embedded(&restore);
     let ids = || async {
         let (page, _) = reads.users(71001, 0, None, 20).await.unwrap();
         page.into_iter()

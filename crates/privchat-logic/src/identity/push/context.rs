@@ -73,7 +73,7 @@ impl crate::channel::entities::Reads<'_> {
         let (user, channel) = (i64::try_from(user)?, i64::try_from(channel)?);
         ensure!(user > 0, "invalid push user");
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let mut q = [0; 16];
             q[..8].copy_from_slice(&user.to_be_bytes());
             q[8..].copy_from_slice(&channel.to_be_bytes());
@@ -88,18 +88,18 @@ impl crate::channel::entities::Reads<'_> {
                 unread_total,
             });
         }
-        snapshot(self.pool, user, channel).await
+        snapshot(self.pool()?, user, channel).await
     }
 
     pub async fn push_enabled(&self, user: u64) -> Result<bool> {
         let user = i64::try_from(user)?;
         ensure!(user > 0, "invalid push user");
         #[cfg(feature = "directory-link")]
-        if let Some(remote) = &self.remote {
+        if let Some(remote) = self.remote() {
             let reply = remote.push_read(&user.to_be_bytes()).await?;
             ensure!(reply[8] <= 1, "invalid push status");
             return Ok(reply[8] == 1);
         }
-        enabled(self.pool, user).await
+        enabled(self.pool()?, user).await
     }
 }

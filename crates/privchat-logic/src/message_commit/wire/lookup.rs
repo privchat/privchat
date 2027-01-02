@@ -142,7 +142,7 @@ pub(crate) async fn serve(pool: &PgPool, data: &[u8]) -> Result<Vec<u8>> {
 impl crate::channel::entities::Reads<'_> {
     async fn lookup(&self, q: Lookup) -> Result<Answer> {
         q.validate()?;
-        let answer = if let Some(remote) = &self.remote {
+        let answer = if let Some(remote) = self.remote() {
             let reply = remote
                 .projected_message(&codec(MAX_QUERY).serialize(&q)?)
                 .await?;
@@ -150,7 +150,7 @@ impl crate::channel::entities::Reads<'_> {
             ensure!(echo == q, "wrong projected message echo");
             a
         } else {
-            let answer = q.load(self.pool).await?;
+            let answer = q.load(self.pool()?).await?;
             ensure!(
                 codec(MAX_REPLY).serialized_size(&(&q, &answer))? <= MAX_REPLY,
                 "oversized message reply"
