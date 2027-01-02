@@ -588,6 +588,23 @@ with ExitStack() as stack:
         def start_msg():
             return start("msg.log",[binary/"privchat-msg","--config-file","config.toml",*extra_args],
                          {**db,**discovery_env.get("1", {}),"PRIVCHAT_MSG_BIND":f"{host}:{msg}","PRIVCHAT_GATE_KEYS":json.dumps(keys)})
+
+        def reject_conflicting_sender(current):
+            current.kill()
+            current.wait(timeout=10)
+            assert sql("UPDATE privchat_users SET user_type=0 WHERE user_id=1 RETURNING user_id").splitlines()[0] == "1"
+            rejected = start_msg()
+            deadline = time.monotonic() + 65
+            while rejected.poll() is None and time.monotonic() < deadline:
+                if up(msg):
+                    raise ValueError("Msg accepted Gate ingress with conflicting system account")
+                time.sleep(.02)
+            if (rejected.poll() in (None, 0) or up(msg)
+                    or "system user ID occupied by a non-system account" not in (tmp/"msg.log").read_text()
+                    or sql("SELECT user_type FROM privchat_users WHERE user_id=1") != "0"):
+                raise ValueError("Msg failed to reject conflicting system account cleanly")
+            print("PASS Msg rejected conflicting system account before Gate ingress", flush=True)
+
         discovery_env, gate_ports = {}, {}
         seeds = [f"{host}:{msg}"]
         if args.raft:
@@ -696,7 +713,10 @@ with ExitStack() as stack:
                 from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS, MESSAGE_COMMIT_GRANTS
                 sql(MESSAGE_COMMIT_GRANTS)
                 if not args.capacity:
-                    sql("ALTER ROLE message_writer SET log_statement='all'")
+                    sql("""ALTER ROLE message_writer SET log_statement='all';
+                           CREATE TRIGGER check_system_bootstrap AFTER INSERT ON privchat_users
+                           FOR EACH ROW WHEN (NEW.user_id = 1)
+                           EXECUTE FUNCTION require_message_writer()""")
                 # The fixture audits participant and user-channel inserts for group joins too.
                 sql("GRANT INSERT ON direct_changes TO message_writer")
                 logic_env["PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL"] = (
@@ -1145,7 +1165,13 @@ with ExitStack() as stack:
             threading.Thread(target=balance,args=(listener,targets,hits),daemon=True).start()
     sdk_env=dict(PRIVCHAT_TEST_TRANSPORT=args.transport,PRIVCHAT_TCP_PORT=str(tcp),PRIVCHAT_QUIC_PORT=str(tcp),
                  PRIVCHAT_WS_PORT=str(ws),PRIVCHAT_WS_PATH="/gate",PRIVCHAT_SPKI_PINS=pin,PRIVCHAT_PHASES=args.phases)
-    if args.raft:
+    if single_directory and not args.capacity:
+        sender_sql = b"SELECT COALESCE(user_type,0::smallint) FROM privchat_users WHERE user_id=$1"
+        if not re.search(rb"(?m)^logic-planner LOG:[ \t]+execute [^:\n]+: " + re.escape(sender_sql),
+                         (tmp/"postgres.log").read_bytes()):
+            raise ValueError("missing Logic system sender bootstrap before SDK login")
+        print("PASS Logic checked system sender before SDK login", flush=True)
+    if args.raft or single_directory:
         assert sql("SELECT count(*) FROM privchat_users WHERE user_id=1 AND user_type=1")=="1"
     if args.reconnect_gates:
         from raft_reconnect import exercise
@@ -2760,6 +2786,7 @@ with ExitStack() as stack:
 
         until(writer_recovered, 10)
         print("PASS writer outage fails readiness only and recovers", flush=True)
+        reject_conflicting_sender(server)
     if args.mode == "monolith" and not args.capacity:
         from gate_msg_acceptance import verify_message_stats
         verify_message_stats(db, admin, sql)

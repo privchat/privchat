@@ -341,6 +341,14 @@ pub struct ChatServer {
     message_history_service: Arc<MessageHistoryService>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupRole {
+    Monolith,
+    #[cfg(feature = "projection-link")]
+    StandaloneMsg,
+    Coordinator,
+}
+
 impl ChatServer {
     #[cfg(feature = "projection-link")]
     pub fn projection_source(&self) -> &impl privchat_internal::ports::EmbeddedProjection {
@@ -452,11 +460,15 @@ impl ChatServer {
         self
     }
 
-    async fn ensure_system_user(repository: &UserRepository, pool: &sqlx::PgPool) -> Result<(), ServerError> {
+    async fn ensure_system_user(repository: &UserRepository) -> Result<(), ServerError> {
         let id = crate::config::SYSTEM_USER_ID;
         // User::from_db_row infers a role for reserved IDs. Check the actual
         // stored type before allowing this account to send system notices.
-        let stored = privchat_logic::identity::system_sender::Reads { pool, remote: None }
+        let accounts = repository.account_operations();
+        let stored = privchat_logic::identity::system_sender::Reads {
+            pool: accounts.pool,
+            remote: accounts.remote,
+        }
             .check(id as i64)
             .await
             .map_err(|e| ServerError::Database(e.to_string()))?;
@@ -480,7 +492,7 @@ impl ChatServer {
 
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
-        Self::initialize(config, false).await
+        Self::initialize(config, StartupRole::Monolith).await
     }
 
     #[cfg(feature = "projection-link")]
@@ -488,10 +500,10 @@ impl ChatServer {
         if !crate::regional::enabled() {
             return Err(ServerError::Internal("missing regional authority".into()));
         }
-        Self::initialize(config, true).await
+        Self::initialize(config, StartupRole::Coordinator).await
     }
 
-    async fn initialize(config: ServerConfig, coordinator: bool) -> Result<Self, ServerError> {
+    async fn initialize(config: ServerConfig, role: StartupRole) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
 
         let cluster_mode = match std::env::var("PRIVCHAT_CLUSTER_MODE")
@@ -506,7 +518,7 @@ impl ChatServer {
                 )))
             }
         };
-        let single_instance_guard = if coordinator {
+        let single_instance_guard = if role == StartupRole::Coordinator {
             if cluster_mode {
                 return Err(ServerError::Internal("coordinator requires a dedicated writer".into()));
             }
@@ -554,10 +566,9 @@ impl ChatServer {
         let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));
         info!("✅ Repository 层初始化完成");
 
-        // In regional mode the projector and directory start only after
-        // ChatServer::new has acquired the PostgreSQL single-writer lock.
-        if config.system_message.enabled && !crate::regional::enabled() {
-            if let Err(error) = Self::ensure_system_user(&user_repository, &pool).await {
+        // Split roles must bind the Logic account writer before bootstrap.
+        if role == StartupRole::Monolith && config.system_message.enabled {
+            if let Err(error) = Self::ensure_system_user(&user_repository).await {
                 warn!("系统用户初始化失败: {error}");
             }
         }
@@ -1937,11 +1948,6 @@ impl ChatServer {
                 "require named Gate credentials of at least 32 bytes".into(),
             ));
         }
-        // All replay and route initialization is complete here. A missing
-        // system sender would permanently block projection of group notices.
-        if crate::regional::enabled() {
-            Self::ensure_system_user(&self.user_repository, self.database.pool()).await?;
-        }
         self.run_role(Some((bind, keys)), endpoints, topology_term, ingress_keys)
             .await
     }
@@ -1954,6 +1960,36 @@ impl ChatServer {
         ingress_keys: crate::regional::ingress_peer::PeerKeys,
     ) -> Result<(), ServerError> {
         info!("🚀 启动聊天服务器主循环...");
+
+        // Logic fences account creation with the current writer lease. Acquire
+        // it after replay but before opening any Gate listener or starting jobs.
+        // Drop also withdraws the lease on timeout, conflict or cancellation.
+        struct ReadyGuard<'a>(&'a privchat_internal::directory_agent::View);
+        impl Drop for ReadyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set_ready(false);
+            }
+        }
+        let ready_guard = self.msg_directory.as_ref().map(|view| {
+            view.set_ready(true);
+            ReadyGuard(view)
+        });
+        if remote.is_some() && (crate::regional::enabled() || self.config.system_message.enabled) {
+            if let Some(view) = self.user_repository.account_writer.get() {
+                // A killed process cannot release its slot. Allow one full
+                // directory TTL plus registration backoff and renewal.
+                use privchat_internal::directory::{RENEW_AFTER_MS, TTL_MS};
+                let budget = Duration::from_millis(u64::from(TTL_MS + 2 * RENEW_AFTER_MS));
+                tokio::time::timeout(budget, async {
+                    while !view.serving_confirmed() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .map_err(|_| ServerError::Internal("system sender writer lease timed out".into()))?;
+            }
+            Self::ensure_system_user(&self.user_repository).await?;
+        }
 
         if remote.is_none() {
             self.show_config_info();
@@ -2031,19 +2067,6 @@ impl ChatServer {
                 .map_err(|e| ServerError::Internal(format!("传输层启动失败: {}", e)))
         };
 
-        // Only the serving coordinator reaches this point after binding all
-        // projection groups and completing the route and recovery barriers.
-        // A directory candidate still needs a live authenticated Gate lease.
-        struct ReadyGuard<'a>(&'a privchat_internal::directory_agent::View);
-        impl Drop for ReadyGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set_ready(false);
-            }
-        }
-        let ready_guard = self.msg_directory.as_ref().map(|view| {
-            view.set_ready(true);
-            ReadyGuard(view)
-        });
         let serve_result = tokio::select! {
             result = serve => result,
             // Keep the coordinator's nested send/commit future off the

@@ -43,7 +43,7 @@ impl Factory for ServerConfig {
             Role::Coordinator => ChatServer::new_coordinator(self)
                 .await?
                 .with_msg_listener(listener),
-            Role::Standalone(single) => ChatServer::new(self)
+            Role::Standalone(single) => ChatServer::initialize(self, super::StartupRole::StandaloneMsg)
                 .await?
                 .with_msg_listener(listener)
                 .with_standalone_login(single.history, single.login_writer)
