@@ -105,8 +105,13 @@ pub async fn load(pool: &sqlx::PgPool, q: DetailQuery) -> Result<Answer> {
     let (total, reads, mut ids) = sqlx::query_as::<_, (i64, i64, Vec<i64>)>(
         r#"
  WITH eligible AS (
-   SELECT DISTINCT user_id FROM privchat_channel_membership_interval
-   WHERE channel_id=$1 AND user_id<>$2 AND joined_pts<$3 AND (left_pts IS NULL OR left_pts>=$3)
+   SELECT CASE WHEN direct_user1_id=$2 THEN direct_user2_id ELSE direct_user1_id END AS user_id
+   FROM privchat_channels
+   WHERE channel_id=$1 AND channel_type=0 AND $2 IN (direct_user1_id,direct_user2_id)
+   UNION ALL
+   SELECT DISTINCT i.user_id FROM privchat_channel_membership_interval i
+   JOIN privchat_channels c ON c.channel_id=i.channel_id AND c.channel_type=1
+   WHERE i.channel_id=$1 AND i.user_id<>$2 AND i.joined_pts<$3 AND (i.left_pts IS NULL OR i.left_pts>=$3)
  ), audience AS (
    SELECT e.user_id, r.last_read_pts >= $3 AS seen FROM eligible e
    LEFT JOIN privchat_channel_read_cursor r ON r.channel_id=$1 AND r.user_id=e.user_id

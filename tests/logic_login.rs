@@ -239,17 +239,20 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
             ..Default::default()
         },
     });
+    let mut send = privchat::repository::AtomicMessageCommitRequest {
+        message,
+        event,
+        dedup_key: None,
+        client_registry_claim: None,
+        attachment_refs: vec![],
+        channel_type: 1,
+        sender_username: None,
+    };
     let committed = messages
-        .create_message_and_commit_atomic(privchat::repository::AtomicMessageCommitRequest {
-            message,
-            event,
-            dedup_key: None,
-            client_registry_claim: None,
-            attachment_refs: vec![],
-            channel_type: 1,
-            sender_username: None,
-        })
+        .create_message_and_commit_atomic(send.clone())
         .await?;
+    send.message.message_id += 1;
+    let second = messages.create_message_and_commit_atomic(send).await?;
     assert!(committed.inserted);
     let event_id = committed.event_id.unwrap();
     let outbox = DispatchOutboxStore::for_repository(Arc::new(messages.clone()));
@@ -268,6 +271,118 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
             .await?,
         RecipientDeliveryOutcome::Fenced
     );
+    use privchat::infra::{message_router::MessageRouterConfig, ConnectionManager, MessageRouter};
+    use privchat::service::{ChannelService, ReadStateService, UnreadCountService};
+    let reads = ReadStateService::new(
+        Arc::new(ChannelService::new_with_repository(Arc::new(
+            repository.clone(),
+        ))),
+        Arc::new(UnreadCountService::new(Arc::new(
+            privchat::infra::cache::CacheManager::new(),
+        ))),
+        Arc::new(MessageRouter::new(
+            MessageRouterConfig::default(),
+            Arc::new(ConnectionManager::new()),
+        )),
+    );
+    let id = direct.id;
+    let first = committed.message.pts.unwrap() as u64;
+    let pts = second.message.pts.unwrap() as u64;
+    assert_eq!(pts, first + 1);
+    assert!(matches!(
+        reads
+            .mark_read_pts_with_visible(PEER, id, pts + 1, Some(pts))
+            .await,
+        Err(privchat::ServerError::Validation(_))
+    ));
+    assert!(matches!(
+        reads.mark_read_pts(PEER + 1, id, pts).await,
+        Err(privchat::ServerError::Validation(_))
+    ));
+    assert_eq!(
+        reads
+            .mark_read_pts_with_visible(PEER, id, pts, Some(0))
+            .await?
+            .last_read_pts,
+        0
+    );
+    let before = reads
+        .sync_channel_read_cursor_page(USER, 0, Some(id), 20)
+        .await?;
+    assert!(!before
+        .0
+        .iter()
+        .any(|row| row.reader_id == PEER && row.last_read_pts > 0));
+    let unread = || {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT unread_count FROM privchat_user_channels WHERE user_id=$1 AND channel_id=$2",
+        )
+        .bind(PEER as i64)
+        .bind(id as i64)
+        .fetch_one(&pool)
+    };
+    assert_eq!(
+        reads
+            .mark_read_pts_with_visible(PEER, id, pts, Some(first))
+            .await?
+            .last_read_pts,
+        first
+    );
+    assert_eq!(unread().await?, 1);
+    assert_eq!(reads.mark_read_pts(PEER, id, pts).await?.last_read_pts, pts);
+    assert_eq!(unread().await?, 0);
+    let (page, version, more) = reads
+        .sync_channel_read_cursor_page(USER, 0, Some(id), 20)
+        .await?;
+    assert!(
+        !more
+            && page
+                .iter()
+                .any(|row| row.reader_id == PEER && row.last_read_pts == pts)
+    );
+    assert_eq!(reads.mark_read_pts(PEER, id, pts).await?.last_read_pts, pts);
+    assert_eq!(
+        reads.mark_read_pts(PEER, id, first).await?.last_read_pts,
+        pts
+    );
+    assert_eq!(unread().await?, 0);
+    assert!(reads
+        .sync_channel_read_cursor_page(USER, version, Some(id), 20)
+        .await?
+        .0
+        .is_empty());
+    let detail = privchat_internal::moderation::DetailQuery {
+        user: USER as i64,
+        channel: id as i64,
+        message: 7100001,
+        days: 7,
+        after: 0,
+        limit: 10,
+    };
+    let receipt = reads.read_detail(detail).await?.unwrap();
+    assert_eq!(
+        (receipt.recipients, receipt.reads, receipt.readers.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(receipt.readers[0].id, PEER as i64);
+    assert!(matches!(
+        reads
+            .read_detail(privchat_internal::moderation::DetailQuery {
+                user: PEER as i64,
+                ..detail
+            })
+            .await?,
+        Err(privchat_logic::channel::detail::Denied::Sender)
+    ));
+    let retention = privchat_logic::message_retention::Worker::Linked(view.clone());
+    sqlx::query(
+        "INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES
+        ('client:stale',11,0),('client:fresh',12,now_millis()),('payment:keep',13,0)",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(retention.expire_batch().await?, 1);
+    assert_eq!(sqlx::query_scalar::<_,String>("SELECT dedup_key FROM privchat_message_dedup WHERE message_id BETWEEN 11 AND 13 ORDER BY message_id").fetch_all(&pool).await?, ["client:fresh","payment:keep"]);
     let stale_pair = Direct::new(channels.request(trace)?, USER, PEER, None, None)?;
     assert!(stale_pair.plan().await.is_err());
     let linked = channels.entities(trace);
@@ -432,6 +547,12 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     assert!(sessions.refresh(&lookup, false, trace).await.is_err());
     assert!(channels.request(trace).is_err());
     assert!(accounts.find_by_id(PEER).await.is_err());
+    assert!(reads.mark_read_pts(PEER, direct.id, pts).await.is_err());
+    assert!(reads
+        .sync_channel_read_cursor_page(USER, 0, Some(direct.id), 20)
+        .await
+        .is_err());
+    assert!(retention.expire_batch().await.is_err());
     assert!(repository.find_by_id(direct.id).await.is_err());
     assert!(open(PEER, USER).await.is_err());
     assert!(outbox.claim_event("expired", event_id).await.is_err());
@@ -495,6 +616,11 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
         PEER
     );
     assert!(stale_pair.open().await.is_err());
+    assert!(planning
+        .entities(trace)
+        .advance_read([PEER as i64, direct.id as i64, 1, 1])
+        .await
+        .is_err());
     let pair = Direct::new(planning.request(trace)?, PEER, USER, None, None)?;
     assert!(pair.open().await.is_err());
     let did = direct.id as i64;

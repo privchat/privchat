@@ -1,6 +1,8 @@
 //! Only expiring standalone client retry keys are eligible. Business keys and
 //! the regional client registry have independent lifetimes.
-use sqlx::{PgPool, Postgres, Transaction};
+#[cfg(feature = "directory-link")]
+use sqlx::PgPool;
+use sqlx::{Postgres, Transaction};
 
 pub const MESSAGE_DEDUP_RETENTION_SQL: &str = "WITH expired AS (
         SELECT dedup_key FROM privchat_message_dedup
@@ -26,52 +28,63 @@ pub async fn batch(tx: &mut Transaction<'_, Postgres>) -> sqlx::Result<u32> {
 }
 
 #[cfg(feature = "directory-link")]
-pub async fn run(pool: PgPool, remote: Option<(privchat_internal::directory_agent::View, bool)>) {
-    use privchat_internal::directory_link::moderation::Remote;
-    use std::time::Duration;
-    // ChatServer starts workers before advertising its first ready lease.
-    while remote
-        .as_ref()
-        .is_some_and(|(view, _)| !view.serving_confirmed())
-    {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    let mut interval = tokio::time::interval(Duration::from_secs(3600));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        let mut total = 0;
-        for _ in 0..20 {
-            let result: anyhow::Result<u32> = async {
-                if let Some((view, regional)) = &remote {
-                    return Remote {
-                        view,
-                        trace: uuid::Uuid::new_v4(),
-                    }
-                    .expire_client_keys(*regional)
-                    .await;
-                }
+pub enum Worker {
+    Embedded(PgPool),
+    Linked(privchat_internal::directory_agent::View),
+}
+
+#[cfg(feature = "directory-link")]
+impl Worker {
+    pub async fn expire_batch(&self) -> anyhow::Result<u32> {
+        match self {
+            Self::Linked(view) => {
+                let remote = privchat_internal::directory_link::moderation::Remote {
+                    view,
+                    trace: uuid::Uuid::new_v4(),
+                };
+                remote
+                    .expire_client_keys(view.remote_moderation_plans())
+                    .await
+            }
+            Self::Embedded(pool) => {
                 let mut tx = pool.begin().await?;
                 let count = batch(&mut tx).await?;
                 tx.commit().await?;
                 Ok(count)
             }
-            .await;
-            match result {
-                Ok(n) => {
-                    total += n;
-                    if n < 10_000 {
+        }
+    }
+
+    pub async fn run(self) {
+        use std::time::Duration;
+        if let Self::Linked(view) = &self {
+            while !view.serving_confirmed() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let mut total = 0;
+            for _ in 0..20 {
+                let result = self.expire_batch().await;
+                match result {
+                    Ok(n) => {
+                        total += n;
+                        if n < 10_000 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error=%e, "client retry retention stopped");
                         break;
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error=%e, "client retry retention stopped");
-                    break;
-                }
             }
-        }
-        if total > 0 {
-            tracing::info!(total, "expired client retry keys removed");
+            if total > 0 {
+                tracing::info!(total, "expired client retry keys removed");
+            }
         }
     }
 }

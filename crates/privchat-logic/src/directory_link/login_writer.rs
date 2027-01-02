@@ -52,6 +52,7 @@ pub(super) enum Command<'a> {
     GroupWrite(&'a [u8]),
     Presence(crate::presence::link::Request, bool),
     WriterReady(bool),
+    AdvanceRead([i64; 4]),
     ExpireClientKeys(bool),
     Sweep(bool, Option<i64>),
     RecordDelivery(privchat_internal::timeline::DeliveryCheck, Option<u64>),
@@ -187,6 +188,7 @@ pub(super) async fn commit_command(
         // No business mutation. Both marker checks and the final lease
         // check must succeed before the reply can leave this transaction.
         Command::WriterReady(regional) => vec![1, if regional { 95 } else { 94 }],
+        Command::AdvanceRead(ids) => crate::read_cursor::access::serve(&mut tx, ids).await?,
         Command::ExpireClientKeys(regional) => {
             let count = crate::message_retention::batch(&mut tx).await?;
             let mut reply = vec![1, if regional {72} else {71}];

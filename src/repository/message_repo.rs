@@ -114,6 +114,14 @@ impl PgMessageRepository {
         Ok(Self { backend, waiting: Default::default() })
     }
 
+    pub(crate) fn retention(&self) -> privchat_logic::message_retention::Worker {
+        use privchat_logic::message_retention::Worker;
+        match &self.backend {
+            Backend::Embedded(pool) => Worker::Embedded((**pool).clone()),
+            Backend::Standalone(view) | Backend::Regional(view) => Worker::Linked(view.clone()),
+        }
+    }
+
     pub(crate) fn commit_view(&self) -> Option<&View> {
         match &self.backend {
             Backend::Standalone(view) => Some(view),

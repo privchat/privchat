@@ -117,6 +117,7 @@ pub enum Query<'a> {
     CallInvite(&'a [u8], bool),
     DispatchBacklog(bool),
     WriterReady(bool),
+    AdvanceRead([i64; 4]),
     ExpireClientKeys(bool),
     CallSweep(bool),
     CallRead(bool, i64, Option<i64>),
@@ -399,6 +400,10 @@ impl<'a> Query<'a> {
             }
             Self::DispatchBacklog(regional) => b.put_u8(if regional { 97 } else { 96 }),
             Self::WriterReady(regional) => b.put_u8(if regional { 95 } else { 94 }),
+            Self::AdvanceRead(ids) => {
+                b.put_u8(147);
+                for id in ids { b.put_i64(id); }
+            }
             Self::ExpireClientKeys(regional) => b.put_u8(if regional { 72 } else { 71 }),
             Self::CallSweep(regional) => b.put_u8(if regional { 53 } else { 54 }),
             Self::CallDelivery(regional, attempts) => {
@@ -703,6 +708,13 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 147 {
+            let ids = [r.number()?, r.number()?, r.number()?, r.number()?];
+            let [reader, channel, requested, accepted] = ids;
+            ensure!(r.0.is_empty() && reader > 0 && channel > 0 && requested > 0
+                && (0..=requested).contains(&accepted), "invalid read advance");
+            return Ok((token, Self::AdvanceRead(ids)));
+        }
         if kind == 146 {
             ensure!((12..=65536).contains(&r.0.len()), "invalid message lookup length");
             return Ok((token, Self::ProjectedMessage(r.0)));
@@ -1540,6 +1552,10 @@ impl Remote<'_> {
     pub async fn writer_ready(&self, regional: bool) -> Result<()> {
         let data = self.view.moderation_call(Query::WriterReady(regional), self.trace).await?;
         check_writer_reply(&data, regional)
+    }
+
+    pub async fn advance_read(&self, ids: [i64; 4]) -> Result<Bytes> {
+        self.view.moderation_call(Query::AdvanceRead(ids), self.trace).await
     }
 
     pub async fn expire_client_keys(&self, regional: bool) -> Result<u32> {
@@ -2998,5 +3014,22 @@ fn refresh_frame_bounds_and_methods() -> Result<()> {
     }
     assert!(Query::Refresh(&[0], 97).encode(token).is_err());
     assert!(Query::Refresh(&[0], 101).encode(token).is_err());
+    Ok(())
+}
+
+#[test]
+fn advance_read_frames_check_scope_and_clipping() -> Result<()> {
+    let t = Token { epoch: Uuid::new_v4(), boot: Uuid::new_v4(), lease: Uuid::new_v4(), generation: 1 };
+    for bad in [[0,2,3,1],[1,-2,3,1],[1,2,0,0],[1,2,3,-1],[1,2,3,4]] {
+        assert!(Query::AdvanceRead(bad).encode(t).is_err());
+    }
+    for accepted in [0, 2, 3] {
+        let ids = [1,2,3,accepted];
+        let mut b = Query::AdvanceRead(ids).encode(t)?.to_vec();
+        assert!(matches!(Query::decode(&b)?.1, Query::AdvanceRead(v) if v == ids));
+        assert!(Query::decode(&b[..b.len()-1]).is_err());
+        b.push(0);
+        assert!(Query::decode(&b).is_err());
+    }
     Ok(())
 }

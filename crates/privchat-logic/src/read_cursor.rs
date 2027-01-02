@@ -1,4 +1,5 @@
 //! A cursor and unread count are a single projection.
+pub mod access;
 pub mod work;
 use anyhow::{ensure, Context, Result};
 use privchat_internal::timeline::ReadCursor;
@@ -237,12 +238,35 @@ pub async fn standalone_advance(
     system_type: i16,
 ) -> Result<Option<(UpsertCursorResult, u64)>> {
     let mut tx = pool.begin().await?;
+    let result = advance_in(&mut tx, [reader, channel, accepted, accepted], system_type).await?;
+    tx.commit().await?;
+    match result {
+        access::Advance::Stored(cursor, unread) => Ok(Some((cursor, unread))),
+        access::Advance::Denied => Ok(None),
+        access::Advance::BeyondHead(_) => anyhow::bail!("read position exceeds channel head"),
+    }
+}
+
+async fn advance_in(
+    tx: &mut Transaction<'_, Postgres>,
+    [reader, channel, requested, accepted]: [i64; 4],
+    system_type: i16,
+) -> Result<access::Advance> {
+    use access::Advance;
+    ensure!(
+        reader > 0 && channel > 0 && requested > 0 && (0..=requested).contains(&accepted),
+        "invalid read advance"
+    );
     let head: i64 = sqlx::query_scalar(
         "SELECT current_pts FROM privchat_channel_pts WHERE channel_id=$1 FOR UPDATE",
     )
     .bind(channel)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_optional(&mut **tx)
+    .await?
+    .unwrap_or(0);
+    if requested > head {
+        return Ok(Advance::BeyondHead(head));
+    }
     let Some((previous, existing)) = sqlx::query_as::<_, (i64, i32)>(
         "SELECT COALESCE(r.last_read_pts,0),COALESCE(u.unread_count,0)
          FROM privchat_channels c
@@ -258,13 +282,13 @@ pub async fn standalone_advance(
     )
     .bind(reader)
     .bind(channel)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?
     else {
-        return Ok(None);
+        return Ok(Advance::Denied);
     };
     let (_, change) = plan_locked(
-        &mut tx,
+        tx,
         reader,
         channel,
         accepted,
@@ -273,20 +297,19 @@ pub async fn standalone_advance(
     )
     .await?;
     let unread = if let Some(cursor) = &change {
-        persist_locked(cursor, &mut tx).await?;
+        persist_locked(cursor, tx).await?;
         cursor.unread
     } else {
         existing
     };
-    tx.commit().await?;
-    Ok(Some((
+    Ok(Advance::Stored(
         UpsertCursorResult {
             previous_pts: previous as u64,
             last_read_pts: previous.max(accepted) as u64,
             advanced: change.is_some(),
         },
         unread.max(0) as u64,
-    )))
+    ))
 }
 
 pub async fn badge_count(pool: &PgPool, reader: i64, channel: Option<i64>) -> Result<i64> {

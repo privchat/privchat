@@ -708,7 +708,7 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("delivery reads disabled"))?;
                 crate::delivery::serve(pool, request).await?
             }
-            Query::Read(request) if request.task == privchat_internal::moderation::ReadTask::Badge => {
+            Query::Read(request) if !matches!(request.task, privchat_internal::moderation::ReadTask::Preview { .. }) => {
                 let pool = self.planner.as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("badge reads disabled"))?;
                 crate::read_cursor::work::serve(pool, request).await?
@@ -723,7 +723,7 @@ impl ModerationService {
             Query::Detail(request) => {
                 let pool = self
                     .planner
-                    .as_ref()
+                    .as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("receipt reads disabled"))?;
                 crate::channel::detail::serve(pool, request).await?
             }
@@ -777,6 +777,12 @@ impl ModerationService {
                 let pool = self.commits.as_ref().ok_or_else(|| anyhow::anyhow!("message commits disabled"))?;
                 login_writer::commit_command(pool, d, who, token,
                     login_writer::Command::MessageCommit(data)).await?
+            }
+            Query::AdvanceRead(ids) => {
+                let pool = self.channels.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("standalone cursor writer disabled"))?;
+                login_writer::commit_command(pool, d, who, token,
+                    login_writer::Command::AdvanceRead(ids)).await?
             }
             Query::OpenDirect(left, right, source, source_id) => {
                 let pool = self.channels.as_ref()
@@ -972,7 +978,7 @@ impl ModerationService {
             Query::Cursors(user, since, scope, limit) => {
                 let pool = self
                     .planner
-                    .as_ref()
+                    .as_ref().or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("cursor reads disabled"))?;
                 crate::channel::cursors::serve(pool, user, since, scope, limit).await?
             }

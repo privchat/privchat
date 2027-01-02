@@ -21,12 +21,12 @@ use crate::model::channel::{ChannelId, UserId};
 use crate::service::{ChannelService, UnreadCountService};
 use privchat_internal::moderation::{ReadTask, ReadWork};
 use privchat_logic::read_cursor::{
+    access::Advance,
     work::{self, Reply},
     UpsertCursorResult,
 };
 use privchat_protocol::notification::ChannelReadCursorNotification;
 use privchat_protocol::protocol::PushMessageRequest;
-use sqlx::PgPool;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,6 @@ pub struct ReadStateService {
     channel_service: Arc<ChannelService>,
     unread_count_service: Arc<UnreadCountService>,
     message_router: Arc<MessageRouter>,
-    pool: Arc<PgPool>,
     delivery_tracker: Option<Arc<crate::service::DeliveryTracker>>,
 }
 
@@ -58,13 +57,11 @@ impl ReadStateService {
         channel_service: Arc<ChannelService>,
         unread_count_service: Arc<UnreadCountService>,
         message_router: Arc<MessageRouter>,
-        pool: Arc<PgPool>,
     ) -> Self {
         Self {
             channel_service,
             unread_count_service,
             message_router,
-            pool,
             delivery_tracker: None,
         }
     }
@@ -119,15 +116,6 @@ impl ReadStateService {
                 read_pts, head
             ))
         };
-        if guard.is_none() {
-            let head = privchat_logic::read_cursor::head(&self.pool, channel)
-                .await
-                .map_err(|e| ServerError::Database(e.to_string()))?;
-            if requested > head {
-                return Err(beyond(head));
-            }
-        }
-
         // 单一水位裁剪：accepted = min(requested, client_visible)
         //
         // 为何不再用 server_delivered 裁剪：delivery_tracker.try_advance 仅在严格连续
@@ -175,6 +163,30 @@ impl ReadStateService {
         } else {
             None
         };
+        let (upserted, cache) = if let Some((previous_pts, unread)) = preview {
+            (
+                UpsertCursorResult {
+                    previous_pts,
+                    last_read_pts: previous_pts.max(effective_read_pts),
+                    advanced: unread.is_some(),
+                },
+                unread,
+            )
+        } else {
+            match self
+                .channel_service
+                .entity_reads()
+                .advance_read([reader, channel, requested, effective_read_pts as i64])
+                .await
+                .map_err(|e| ServerError::Database(format!("更新已读游标失败: {e}")))?
+            {
+                Advance::BeyondHead(head) => return Err(beyond(head)),
+                Advance::Denied => {
+                    return Err(ServerError::Validation("用户不在该频道".to_string()))
+                }
+                Advance::Stored(stored, unread) => (stored, stored.advanced.then_some(unread)),
+            }
+        };
         if effective_read_pts == 0 {
             return Ok(ReadPtsUpdateResult {
                 channel_id,
@@ -182,23 +194,15 @@ impl ReadStateService {
             });
         }
 
-        let (upserted, cache) = if let Some((previous_pts, unread)) = preview {
-            (UpsertCursorResult {
-                previous_pts,
-                last_read_pts: previous_pts.max(effective_read_pts),
-                advanced: unread.is_some(),
-            }, unread)
-        } else {
-            let (stored, unread) = privchat_logic::read_cursor::standalone_advance(
-                &self.pool, reader, channel, effective_read_pts as i64,
-                privchat_protocol::ContentMessageType::System.as_u32() as i16,
-            ).await.map_err(|e| ServerError::Database(format!("更新已读游标失败: {e}")))?
-                .ok_or_else(|| ServerError::Validation("用户不在该频道".to_string()))?;
-            (stored, stored.advanced.then_some(unread))
-        };
-        self.channel_service.mark_read_pts(&reader_id, &channel_id, upserted.last_read_pts).await?;
+        self.channel_service
+            .mark_read_pts(&reader_id, &channel_id, upserted.last_read_pts)
+            .await?;
         if let Some(count) = cache {
-            if let Err(error) = self.unread_count_service.set(reader_id, channel_id, count).await {
+            if let Err(error) = self
+                .unread_count_service
+                .set(reader_id, channel_id, count)
+                .await
+            {
                 tracing::warn!(channel_id, %error, "committed read cursor cache refresh failed");
             }
         }
@@ -238,7 +242,6 @@ impl ReadStateService {
         scope_channel_id: Option<ChannelId>,
         limit: u32,
     ) -> Result<(Vec<ChannelReadCursorRow>, u64, bool)> {
-        use privchat_logic::channel::cursors;
         let invalid = |_| ServerError::Validation("invalid read cursor".into());
         let user = i64::try_from(user_id).map_err(invalid)?;
         let since = i64::try_from(since_version).map_err(invalid)?;
@@ -247,19 +250,15 @@ impl ReadStateService {
             .transpose()
             .map_err(invalid)?;
         let limit = limit.clamp(1, 200) as u8;
-        let db_rows = if let Some(view) = self.channel_service.moderation.get() {
-            let link = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            cursors::remote(&link, user, since, scope, limit).await
-        } else {
-            cursors::load(self.pool.as_ref(), user, since, scope, limit).await
-        }
-        .map_err(|e| {
-            tracing::warn!(user_id, error = %e, "read cursor page unavailable");
-            ServerError::ServiceUnavailable("read cursor page unavailable".into())
-        })?;
+        let db_rows = self
+            .channel_service
+            .entity_reads()
+            .cursor_page(user, since, scope, limit)
+            .await
+            .map_err(|e| {
+                tracing::warn!(user_id, error = %e, "read cursor page unavailable");
+                ServerError::ServiceUnavailable("read cursor page unavailable".into())
+            })?;
         let has_more = db_rows.len() > usize::from(limit);
         let rows: Vec<_> = db_rows
             .into_iter()
@@ -277,39 +276,28 @@ impl ReadStateService {
     }
 
     async fn read_work(&self, q: ReadWork) -> Result<Reply> {
-        if let Some(view) = self.channel_service.moderation.get() {
-            let link = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            work::remote(&link, q).await
-        } else {
-            work::load(&self.pool, q).await
-        }
-        .map_err(|e| {
-            tracing::warn!(error = %e, "cursor work unavailable");
-            ServerError::ServiceUnavailable("cursor work unavailable".into())
-        })
+        self.channel_service
+            .entity_reads()
+            .cursor_work(q)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "cursor work unavailable");
+                ServerError::ServiceUnavailable("cursor work unavailable".into())
+            })
     }
 
     pub async fn read_detail(
         &self,
         request: privchat_internal::moderation::DetailQuery,
     ) -> Result<privchat_logic::channel::detail::Answer> {
-        use privchat_logic::channel::detail;
-        if let Some(view) = self.channel_service.moderation.get() {
-            let link = privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-            };
-            detail::remote(&link, request).await
-        } else {
-            detail::load(self.pool.as_ref(), request).await
-        }
-        .map_err(|e| {
-            tracing::warn!(error = %e, "receipt query failed");
-            ServerError::ServiceUnavailable("receipt query unavailable".into())
-        })
+        self.channel_service
+            .entity_reads()
+            .receipt_detail(request)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "receipt query failed");
+                ServerError::ServiceUnavailable("receipt query unavailable".into())
+            })
     }
 
     async fn broadcast_read_cursor(

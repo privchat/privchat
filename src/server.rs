@@ -823,7 +823,6 @@ impl ChatServer {
             channel_service.clone(),
             unread_count_service.clone(),
             message_router.clone(),
-            pool.clone(),
         );
         read_state_inner.set_delivery_tracker(delivery_tracker.clone());
         let read_state_service = Arc::new(read_state_inner);
@@ -2370,14 +2369,7 @@ impl ChatServer {
         });
 
         // P1-18: use the same writer authority as the message path.
-        let retention = if crate::regional::enabled() {
-            self.channel_service.moderation.get().cloned().map(|view| (view, true))
-        } else {
-            self.message_repository.commit_view().cloned().map(|view| (view, false))
-        };
-        tokio::spawn(privchat_logic::message_retention::run(
-            self.database.pool().clone(), retention,
-        ));
+        tokio::spawn(self.message_repository.retention().run());
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
