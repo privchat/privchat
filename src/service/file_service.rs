@@ -561,25 +561,6 @@ impl FileService {
         Ok(self.authority(trace)?.exists(digest).await?)
     }
 
-    /// Both deployments resolve replay and creation through the same Logic operation.
-    pub(crate) async fn claim_file(
-        &self,
-        query: &privchat_internal::directory_link::claim::Claim,
-        trace: uuid::Uuid,
-    ) -> Result<Option<FileMetadata>> {
-        Ok(self.authority(trace)?.claim(query).await?)
-    }
-
-    pub(crate) async fn matches_upload_callback(
-        &self,
-        user: i64,
-        file: i64,
-        digest: [u8; 32],
-    ) -> anyhow::Result<bool> {
-        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-        self.authority(trace)?.matches_callback(user, file, digest).await
-    }
-
     fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
         self.proxy_opener.get().filter(|owner| owner.remote_grants())
     }

@@ -180,3 +180,33 @@ impl FileMetadata {
         self.object.plaintext_size
     }
 }
+
+/// Local evidence read by File. Authorization remains with Logic.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CompletionEvidence {
+    Missing,
+    Corrupt,
+    Pending,
+    Completed(u64),
+}
+
+/// `upload_id`：128-bit 随机值的十六进制。
+pub const UPLOAD_ID_HEX_LEN: usize = 32;
+/// `secret`：256-bit 随机值的十六进制。
+pub const SECRET_HEX_LEN: usize = 64;
+
+/// 拆 token。只看形状，不做任何验证。
+pub fn parse_chunked_token(raw: &str) -> Option<(&str, &str)> {
+    let (id, secret) = raw.trim().split_once('.')?;
+    let ok = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if ok(id, UPLOAD_ID_HEX_LEN) && ok(secret, SECRET_HEX_LEN) {
+        Some((id, secret))
+    } else {
+        None
+    }
+}
+
+/// 这串凭证长得像分片 token 吗（用来在几种凭证形态之间分流）。
+pub fn looks_like_chunked_token(raw: &str) -> bool {
+    parse_chunked_token(raw).is_some()
+}

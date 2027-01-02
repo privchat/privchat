@@ -47,10 +47,9 @@ use sha2::Digest;
 
 use crate::{Result, UploadError as ServerError};
 
-/// `upload_id`：128-bit 随机值的十六进制。
-pub const UPLOAD_ID_HEX_LEN: usize = 32;
-/// `secret`：256-bit 随机值的十六进制。
-pub const SECRET_HEX_LEN: usize = 64;
+pub use privchat_internal::file_upload::{
+    looks_like_chunked_token, parse_chunked_token as parse_token, SECRET_HEX_LEN, UPLOAD_ID_HEX_LEN,
+};
 /// token 有效期：24 小时，不滑动。
 pub const TOKEN_TTL_SECS: i64 = 24 * 3600;
 /// 寻址网格：64KiB。
@@ -291,22 +290,6 @@ pub struct SessionLock {
 /// `chunked/` 子目录。
 pub fn chunked_root(session_root: &Path) -> PathBuf {
     session_root.join("chunked")
-}
-
-/// 拆 token。只看形状，不做任何验证。
-pub fn parse_token(raw: &str) -> Option<(&str, &str)> {
-    let (id, secret) = raw.trim().split_once('.')?;
-    let ok = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if ok(id, UPLOAD_ID_HEX_LEN) && ok(secret, SECRET_HEX_LEN) {
-        Some((id, secret))
-    } else {
-        None
-    }
-}
-
-/// 这串凭证长得像分片 token 吗（用来在几种凭证形态之间分流）。
-pub fn looks_like_chunked_token(raw: &str) -> bool {
-    parse_token(raw).is_some()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

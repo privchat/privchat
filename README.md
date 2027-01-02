@@ -814,6 +814,14 @@ Independent File workers use private staging and authenticated completion
 requests. They do not require PostgreSQL credentials. Both paths return the
 stored ciphertext metadata when concurrent uploads converge on one object.
 
+For `file/upload_callback`, Logic checks the authenticated uploader and the
+exact file ID. Existing-file claims reuse the row returned for that credential
+without reading the upload volume. For embedded whole uploads, File reads
+the completion record without creating directories or locks. A missing or
+corrupt record requires fresh preparation. A transient I/O failure can be
+retried. Chunked callbacks use the published credential digest in Logic, so
+verification still works after File removes the temporary session.
+
 With independent completion, each File worker sweeps its own proxy sessions
 under its current lease. Msg skips the proxy staging scan. Embedded File
 retains the local S3 multipart recovery loop when direct upload is enabled.

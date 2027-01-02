@@ -39,7 +39,7 @@ pub fn claim_key_hash(token: &str) -> String {
     hex::encode(claim_key(token))
 }
 
-fn claim_key(token: &str) -> [u8; 32] {
+pub(super) fn claim_key(token: &str) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::digest(token.as_bytes()).into()
 }

@@ -744,3 +744,5 @@ pub mod upload_token;
 pub mod credentials;
 #[cfg(feature = "directory-link")]
 pub mod claim;
+#[cfg(feature = "directory-link")]
+pub mod callback;

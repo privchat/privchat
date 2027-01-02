@@ -111,6 +111,30 @@ pub struct ModeGuard<'a> {
 }
 
 impl UploadSession {
+    /// Read the atomic state file without creating a directory or a lock file.
+    pub async fn callback_evidence(
+        root: &Path,
+        uid: u64,
+        upload_id: &str,
+    ) -> Result<privchat_internal::file_upload::CompletionEvidence> {
+        use privchat_internal::file_upload::CompletionEvidence as Evidence;
+        Self::guard_id(upload_id)?;
+        let path = root.join(uid.to_string()).join(upload_id).join("state.json");
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Evidence::Missing),
+            Err(e) => return Err(ServerError::Internal(format!("读上传回调状态失败: {e}"))),
+        };
+        let Ok(state) = serde_json::from_slice::<SessionState>(&bytes) else {
+            return Ok(Evidence::Corrupt);
+        };
+        Ok(match (state.status, state.file_id) {
+            (UploadStatus::Completed, Some(id)) if id > 0 => Evidence::Completed(id),
+            (UploadStatus::Completed, _) => Evidence::Corrupt,
+            _ => Evidence::Pending,
+        })
+    }
+
     /// 打开（必要时创建）会话目录并取得独占锁。
     ///
     /// 🔴 目录名用 `upload_id` 而**不是 token**：token 是 bearer 凭证，会进日志、

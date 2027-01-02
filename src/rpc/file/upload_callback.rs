@@ -24,155 +24,19 @@ use tracing::warn;
 
 use crate::rpc::{RpcContext, RpcError, RpcResult, RpcServiceContext};
 
-/// 回调失败的三类。**分类的依据是「客户端接下来该做什么」，不是错误发生在哪一层。**
-///
-/// 🔴 只分两类不够，而且两次都错在同一个地方：
-///   · 一开始全压成静态字符串 → 数据库抖动被标成参数错误，客户端**不再重试**；
-///   · 补成 Rejected/Internal 后 → 会话丢失被塞进这两类，一边让客户端永久放弃、
-///     一边让它对着一个**永远不会自愈**的状态反复重试。
-///
-/// 会话丢失是既定协议里的第三种结局：**重来一遍**（重新 prepare 拿 token 再传），
-/// 它既不是客户端参数错，也不是重试能解决的抖动。
-#[derive(Debug)]
-pub(crate) enum CallbackError {
-    /// 参数/身份不对 → `RpcError::validation`（`InvalidParams`）。**重试无用，别重试。**
-    Rejected(&'static str),
-    /// 临时会话没了或已损坏 → `RpcError::not_found`（`ResourceNotFound`）。
-    /// **重试同一个调用永远不会好**，客户端应清掉本地会话、重新 prepare 从头传。
-    SessionGone(&'static str),
-    /// 基础设施抖动：数据库、网络、磁盘 I/O → `RpcError::internal`。**可以重试。**
-    Internal(String),
-}
+use privchat_logic::file_upload::callback::{authorise_callback, CallbackError, publication_key};
+#[cfg(test)]
+use privchat_logic::file_upload::callback::{check_callback_target_id, CallbackLookup};
 
-impl CallbackError {
-    pub(crate) fn is_rejected(&self) -> bool {
-        matches!(self, Self::Rejected(_))
-    }
-
-    pub(crate) fn is_session_gone(&self) -> bool {
-        matches!(self, Self::SessionGone(_))
-    }
-
-    pub(crate) fn is_internal(&self) -> bool {
-        matches!(self, Self::Internal(_))
-    }
-}
-
-/// 回调的**完整编排**：核对这次报的 `file_id` 确实是本次操作的结果。
-///
-/// 🔴 **两种 purpose 各有自己的精确身份来源，不能互相替代，也不能合并。**
-///
-/// 一开始我要求「必须有会话墓碑」，那会打断每一次秒传（claim 路径不建会话）。
-/// 修的时候我又矫枉过正：干脆不看 purpose、一律凭「内容身份」放行——但**同一份
-/// 内容允许有多条独立的逻辑记录**，内容相同证明不了「这条就是这次操作产出的那条」。
-/// 而且实体上传因此也被放宽了，它本来是有会话可依的。
-///
-/// 现在各归各：
-/// - `ClaimExisting`：按 `claim_key_hash(raw_token)` 找回**这次 claim** 唯一的
-///   `file_id`（`uq_privchat_file_uploads_claim_key` 保证唯一）。不需要会话——
-///   claim 本来就不创建会话。
-/// - `Upload`：会话墓碑说了算，它记的就是这次上传落库的 `file_id`。
-///   会话缺失或损坏 → `SessionGone`，让客户端重新 prepare，而不是凭内容蒙混过去。
-///
-/// 两条之后再叠一层 `matches_file`（属主/类型/摘要/大小）作纵深防御。
-async fn authorise_callback<F, Fut>(
-    caller: u64,
-    session_root: Option<&std::path::Path>,
-    token: &crate::service::upload_token_service::ValidatedUploadToken,
-    raw_token: &str,
-    reported: u64,
-    lookup: &dyn CallbackLookup,
-    fetch_meta: F,
-) -> Result<crate::service::file_service::FileMetadata, CallbackError>
-where
-    F: FnOnce(u64) -> Fut,
-    Fut: std::future::Future<
-        Output = Result<Option<crate::service::file_service::FileMetadata>, String>,
-    >,
-{
-    use crate::service::upload_token_service::UploadTokenPurpose;
-
-    if caller == 0 || caller != token.user_id {
-        return Err(CallbackError::Rejected("上传凭证与登录用户不符"));
-    }
-    let expected = match token.purpose {
-        UploadTokenPurpose::ClaimExisting => {
-            // 这次 claim 的精确结果：幂等键由**收到的那份凭证**派生。
-            let key = crate::service::file_claim_service::claim_key_hash(raw_token);
-            lookup
-                .find_claimed(token.user_id, &key)
-                .await
-                .map_err(CallbackError::Internal)?
-                .ok_or(CallbackError::Rejected("这次秒传没有产生记录"))?
-        }
-        UploadTokenPurpose::Upload => {
-            // 🔴 `open_existing`：恢复类入口不得惰性建目录。
-            let session = crate::service::upload_session::UploadSession::open_existing(
-                session_root.ok_or(CallbackError::Rejected("上传凭证不适用于此服务"))?,
-                token.user_id,
-                &token.upload_id,
-            )
-            .map_err(|e| CallbackError::Internal(format!("会话不可读: {e}")))?
-            .ok_or(CallbackError::SessionGone("该次上传的会话已不存在"))?;
-
-            session
-                .completed_file_id_async()
-                .await
-                .map_err(|_| CallbackError::SessionGone("会话状态已损坏"))?
-                .ok_or(CallbackError::Rejected("该次上传尚未完成，无法回调"))?
-        }
-    };
-
-    check_callback_target_id(Some(expected), reported).map_err(CallbackError::Rejected)?;
-
-    let meta = fetch_meta(reported)
+async fn completion_evidence(
+    root: Option<&std::path::Path>,
+    user: u64,
+    upload_id: &str,
+) -> Result<privchat_internal::file_upload::CompletionEvidence, CallbackError> {
+    let root = root.ok_or(CallbackError::Rejected("上传凭证不适用于此服务"))?;
+    privchat_file::upload_session::UploadSession::callback_evidence(root, user, upload_id)
         .await
-        .map_err(|e| CallbackError::Internal(format!("读取文件记录失败: {e}")))?
-        .ok_or(CallbackError::Rejected("file_id 不存在"))?;
-    if !token.matches_file(&meta) {
-        return Err(CallbackError::Rejected("file_id 与本次上传的身份不符"));
-    }
-    Ok(meta)
-}
-
-/// claim 幂等记录的查询口。抽成 trait 只为让编排能被测试驱动。
-#[async_trait::async_trait]
-pub(crate) trait CallbackLookup: Sync {
-    async fn find_claimed(&self, uploader_id: u64, key: &str) -> Result<Option<u64>, String>;
-}
-
-struct RepoLookup<'a> {
-    files: &'a crate::service::file_service::FileService,
-    // Request-local only. Reuse the exact row returned by authenticated Logic.
-    claimed: std::sync::OnceLock<crate::service::file_service::FileMetadata>,
-}
-
-#[async_trait::async_trait]
-impl CallbackLookup for RepoLookup<'_> {
-    async fn find_claimed(&self, uploader_id: u64, key: &str) -> Result<Option<u64>, String> {
-        let mut hash = [0; 32];
-        hex::decode_to_slice(key, &mut hash).map_err(|e| e.to_string())?;
-        let query = privchat_internal::directory_link::claim::Claim {
-            user: uploader_id, key: hash, create: None,
-        };
-        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-        let Some(row) = self.files.claim_file(&query, trace).await
-            .map_err(|_| "claim lookup unavailable".to_string())? else {
-            return Ok(None);
-        };
-        let id = row.file_id;
-        self.claimed.set(row).map_err(|_| "duplicate callback lookup".to_string())?;
-        Ok(Some(id))
-    }
-}
-
-/// 墓碑这一道闸：报的 `file_id` 必须就是这次上传完成的那个。
-fn check_callback_target_id(tombstone: Option<u64>, reported: u64) -> Result<(), &'static str> {
-    match tombstone {
-        Some(expected) if expected == reported => Ok(()),
-        Some(_) => Err("file_id 与该次上传不符"),
-        None => Err("该次上传尚未完成，无法回调"),
-    }
+        .map_err(|e| CallbackError::Internal(e.to_string()))
 }
 
 /// 上传完成回调
@@ -249,12 +113,10 @@ pub async fn verify_non_chunked_callback(
     let token_info = tokens
         .validate_any(now_secs, upload_token)
         .await
-        .map_err(|e| {
-            warn!(
-                "❌ 上传回调 token 无效: {}… ({e})",
-                upload_token.chars().take(8).collect::<String>()
-            );
-            RpcError::validation("上传 token 无效".to_string())
+        .map_err(|err| match err {
+            privchat_logic::file_upload::credentials::CredentialError::Internal(_) =>
+                RpcError::internal("上传凭证服务暂不可用"),
+            _ => RpcError::validation("上传 token 无效".to_string()),
         })?;
 
     // 🔴 **不按 purpose 拒绝。**
@@ -278,22 +140,17 @@ pub async fn verify_non_chunked_callback(
     } else {
         Some(file_service.upload_session_root().map_err(|e| RpcError::internal(e.to_string()))?)
     };
-    let lookup = RepoLookup {
-        files: file_service,
-        claimed: std::sync::OnceLock::new(),
-    };
-    let cached = &lookup.claimed;
+    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+    let lookup = file_service.authority(trace)
+        .map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?;
     authorise_callback(
         caller,
-        session_root.as_deref(),
+        completion_evidence(session_root.as_deref(), token_info.user_id, &token_info.upload_id),
         &token_info,
         upload_token,
         file_id_num,
         &lookup,
         |id| async move {
-            if let Some(row) = cached.get() {
-                return Ok((row.file_id == id).then(|| row.clone()));
-            }
             file_service
                 .get_file_metadata(id)
                 .await
@@ -342,18 +199,13 @@ pub async fn verify_published_callback(
     raw_token: &str,
     reported: u64,
 ) -> RpcResult<()> {
-    use sha2::{Digest, Sha256};
     let invalid = || RpcError::validation("上传凭证与已发布文件不符");
-    if !crate::service::chunked_upload::looks_like_chunked_token(raw_token)
-        || caller == 0 || reported == 0
-    {
-        return Err(invalid());
-    }
-    let accepted = files.matches_upload_callback(
-        caller.try_into().map_err(|_| invalid())?,
-        reported.try_into().map_err(|_| invalid())?,
-        Sha256::digest(raw_token.trim().as_bytes()).into(),
-    ).await.map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?;
+    let (user, file, digest) = publication_key(caller, reported, raw_token).ok_or_else(invalid)?;
+    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+    let accepted = files.authority(trace)
+        .map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?
+        .matches_callback(user, file, digest)
+        .await.map_err(|_| RpcError::internal("上传回调核验服务暂不可用"))?;
     if !accepted {
         return Err(invalid());
     }
@@ -412,18 +264,18 @@ mod tests {
     /// 🔴 它**校验查询键**：早先这个 fake 忽略 key，于是把生产代码里的
     /// `claim_key_hash(raw_token)` 换成 `upload_id`、换成常量，测试照样全绿——
     /// 只证明了「lookup 返回的 id 会被采用」，没证明「查的是这次 claim」。
-    struct Claims(Option<u64>);
+    struct Claims(Option<FileMetadata>);
 
     #[async_trait::async_trait]
     impl CallbackLookup for Claims {
-        async fn find_claimed(&self, uploader: u64, key: &str) -> Result<Option<u64>, String> {
+        async fn find_claimed(&self, uploader: u64, key: [u8; 32]) -> Result<Option<FileMetadata>, String> {
             assert_eq!(uploader, 42, "必须按 token 里的 uploader 查");
             assert_eq!(
-                key,
+                hex::encode(key),
                 crate::service::file_claim_service::claim_key_hash(RAW_TOKEN),
                 "幂等键必须由**客户端提交的原始 token** 派生"
             );
-            Ok(self.0)
+            Ok(self.0.clone())
         }
     }
 
@@ -431,7 +283,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CallbackLookup for BrokenClaims {
-        async fn find_claimed(&self, _uploader: u64, _key: &str) -> Result<Option<u64>, String> {
+        async fn find_claimed(&self, _uploader: u64, _key: [u8; 32]) -> Result<Option<FileMetadata>, String> {
             Err("connection reset".to_string())
         }
     }
@@ -508,7 +360,7 @@ mod tests {
         let lookup = Claims(None);
         authorise_callback(
             42,
-            Some(root),
+            super::completion_evidence(Some(root), 42, UPLOAD_ID),
             &token_with_purpose(UploadTokenPurpose::Upload),
             RAW_TOKEN,
             reported,
@@ -524,15 +376,15 @@ mod tests {
         reported: u64,
         found: Option<FileMetadata>,
     ) -> Result<FileMetadata, super::CallbackError> {
-        let lookup = Claims(claimed);
+        let lookup = Claims(claimed.zip(found).map(|(id, mut row)| { row.file_id = id; row }));
         authorise_callback(
             caller,
-            None,
+            super::completion_evidence(None, 42, UPLOAD_ID),
             &token_with_purpose(UploadTokenPurpose::ClaimExisting),
             RAW_TOKEN,
             reported,
             &lookup,
-            |_| async move { Ok(found) },
+            |_| async { panic!("claim must reuse the exact row") },
         )
         .await
     }
@@ -578,6 +430,28 @@ mod tests {
         assert!(err.is_session_gone(), "实际: {err:?}");
     }
 
+    #[tokio::test]
+    async fn callback_reads_without_creating_files_and_distinguishes_io_failures() {
+        let r = tempfile::tempdir().unwrap();
+        let dir = r.path().join("42").join(UPLOAD_ID);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = run_upload(r.path(), 900, Some(meta())).await.unwrap_err();
+        assert!(err.is_session_gone());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::create_dir(dir.join("state.json")).unwrap();
+        let err = run_upload(r.path(), 900, Some(meta())).await.unwrap_err();
+        assert!(err.is_internal());
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_metadata_even_with_valid_completion() {
+        let r = tempfile::tempdir().unwrap();
+        completed_session(r.path(), 900);
+        let mut wrong = meta();
+        wrong.file_id = 901;
+        assert!(run_upload(r.path(), 900, Some(wrong)).await.unwrap_err().is_rejected());
+    }
+
     // ---------- 秒传 ----------
 
     /// 🔴 claim 路径**根本不创建会话**。要求会话就是把每一次秒传判成发送失败——
@@ -612,7 +486,7 @@ mod tests {
         let r = tempfile::tempdir().expect("tmp");
         let err = authorise_callback(
             42,
-            Some(r.path()),
+            super::completion_evidence(Some(r.path()), 42, UPLOAD_ID),
             &token_with_purpose(UploadTokenPurpose::ClaimExisting),
             RAW_TOKEN,
             900,
@@ -664,7 +538,7 @@ mod tests {
         let lookup = Claims(None);
         let err = authorise_callback(
             42,
-            Some(r.path()),
+            super::completion_evidence(Some(r.path()), 42, UPLOAD_ID),
             &token_with_purpose(UploadTokenPurpose::Upload),
             RAW_TOKEN,
             900,
@@ -686,7 +560,7 @@ mod tests {
         // 抖动 → 可重试
         let transient = authorise_callback(
             42,
-            Some(r.path()),
+            super::completion_evidence(Some(r.path()), 42, UPLOAD_ID),
             &token_with_purpose(UploadTokenPurpose::Upload),
             RAW_TOKEN,
             900,
