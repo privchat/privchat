@@ -106,11 +106,8 @@ impl CallService {
         let _guard = crate::regional::device_session_view()
             .await
             .map_err(|_| unavailable())?;
-        let result = if let Some(view) = self
-            .push_directory
-            .as_ref()
-            .and_then(|manager| manager.sessions.view())
-        {
+        let result = if let Some(directory) = &self.push_directory {
+            let view = directory.sessions.view().ok_or_else(unavailable)?;
             let link = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
@@ -145,14 +142,8 @@ impl CallPushWorker {
         service: CallService,
         config: &crate::config::PushConfig,
     ) -> anyhow::Result<Self> {
-        if let Some(mode) = std::env::var_os("PRIVCHAT_REMOTE_CALL_PUSH") {
-            if mode == "1" {
-                return Ok(Self {
-                    service,
-                    provider: None,
-                });
-            }
-            anyhow::ensure!(mode == "0", "invalid remote call delivery setting");
+        if service.remote_calls() {
+            return Ok(Self { service, provider: None });
         }
         Ok(Self::new(
             service,
@@ -161,8 +152,8 @@ impl CallPushWorker {
     }
     pub fn new(service: CallService, provider: Arc<dyn CallPushProvider>) -> Self {
         Self {
+            provider: (!service.remote_calls()).then_some(provider),
             service,
-            provider: Some(provider),
         }
     }
     pub fn supports(&self, platform: CallPushPlatform) -> bool {

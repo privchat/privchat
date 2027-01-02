@@ -709,8 +709,9 @@ with ExitStack() as stack:
                     role_url("call_sweeper") + "?application_name=logic-sweep")
                 logic_env["PRIVCHAT_LOOKUP_FAILURES"] = "1"
                 discovery_env["1"]["PRIVCHAT_LOOKUP_FAILURES"] = "1"
-                discovery_env["1"]["PRIVCHAT_REMOTE_CALL_SWEEP"] = "1"
-                from directory_fixture import CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS, MESSAGE_COMMIT_GRANTS
+                from directory_fixture import (CALL_EFFECT_GRANTS, CALL_MUTATION_GRANTS,
+                                               CALL_INVITE_GRANTS, CALL_PEER_GRANTS,
+                                               RTC_WRITER_GRANTS, MESSAGE_COMMIT_GRANTS)
                 sql(MESSAGE_COMMIT_GRANTS)
                 if not args.capacity:
                     sql("""ALTER ROLE message_writer SET log_statement='all';
@@ -724,14 +725,19 @@ with ExitStack() as stack:
                 discovery_env["1"]["PRIVCHAT_REMOTE_MESSAGE_COMMIT"] = "1"
                 sql("CREATE ROLE call_mutator LOGIN; CREATE ROLE call_effect_writer LOGIN; "
                     "ALTER ROLE call_effect_writer SET log_statement='all'; "
-                    + CALL_MUTATION_GRANTS + CALL_EFFECT_GRANTS)
+                    "CREATE ROLE call_inviter LOGIN; CREATE ROLE call_signaller LOGIN; "
+                    "CREATE ROLE rtc_writer LOGIN; "
+                    + CALL_MUTATION_GRANTS + CALL_EFFECT_GRANTS + CALL_INVITE_GRANTS
+                    + CALL_PEER_GRANTS + RTC_WRITER_GRANTS)
+                logic_env["PRIVCHAT_CALL_INVITE_DATABASE_URL"] = role_url("call_inviter")
+                logic_env["PRIVCHAT_CALL_PEER_DATABASE_URL"] = role_url("call_signaller")
+                logic_env["PRIVCHAT_RTC_DATABASE_URL"] = role_url("rtc_writer")
                 (tmp / "rtc.json").write_text(json.dumps({"enabled": True, "peer": {"enabled": True}}))
                 logic_env["PRIVCHAT_CALL_CONFIG"] = str(tmp / "rtc.json")
                 logic_env["PRIVCHAT_CALL_MUTATION_DATABASE_URL"] = (
                     role_url("call_mutator") + "?application_name=logic-mutation")
                 logic_env["PRIVCHAT_CALL_EFFECT_DATABASE_URL"] = (
                     role_url("call_effect_writer") + "?application_name=logic-effects")
-                discovery_env["1"]["PRIVCHAT_REMOTE_CALL_EFFECTS"] = "1"
                 logic_env["PRIVCHAT_CHANNEL_DATABASE_URL"] = (
                     role_url("channel_writer") + "?application_name=logic-channels")
                 discovery_env["1"]["PRIVCHAT_REMOTE_CHANNELS"] = "1"

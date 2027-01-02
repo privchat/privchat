@@ -1229,22 +1229,20 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
 }
 
 #[tokio::test]
-async fn remote_invitation_never_opens_local_postgres() {
-    // Isolate the process-wide routing flag from all embedded fixtures.
-    if std::env::var_os("PC_INVITE_ROUTING_CHILD").is_none() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "remote_invitation_never_opens_local_postgres"])
-            .env("PC_INVITE_ROUTING_CHILD", "1")
-            .env("PRIVCHAT_REMOTE_CALL_INVITES", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
+async fn remote_calls_never_open_local_postgres_before_directory_binding() {
     let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
     pool.close().await;
-    let service = CallService::configured(pool, CallConfig::default());
+    let sessions = privchat_logic::identity::sessions::Sessions::embedded(std::sync::Arc::new(pool.clone()));
+    let manager = privchat::auth::DeviceManagerDb::new(sessions);
+    let service = CallService::for_server(pool, CallConfig::default(), Some(std::sync::Arc::new(manager)));
     let err = service.invite(1, "host", invite("offline", 100)).await.unwrap_err();
     assert_eq!(err.code, privchat_protocol::ErrorCode::ServiceUnavailable);
     assert_eq!(err.message, "Call invitation unavailable");
+    let err = service.mutate("end", 1, "host", command("unbound", 100)).await.unwrap_err();
+    assert_eq!(err.message, "Call command unavailable");
+    assert_eq!(service.sweep_for_worker().await.unwrap_err().message, "Call sweep unavailable");
+    assert!(service.active(1).await.is_err());
+    assert!(service.get(1, 100).await.is_err());
+    assert!(service.runtime_capabilities().await.is_err());
+    assert!(service.component_view(true).await.is_err());
 }

@@ -40,10 +40,10 @@ impl Factory for ServerConfig {
         directory: Option<View>,
     ) -> Result<Box<ChatServer>> {
         let app = match role {
-            Role::Coordinator => ChatServer::new_coordinator(self)
+            Role::Coordinator => ChatServer::new_coordinator(self, directory.as_ref().is_some_and(|v| v.remote_moderation_plans()))
                 .await?
                 .with_msg_listener(listener),
-            Role::Standalone(single) => ChatServer::initialize(self, super::StartupRole::StandaloneMsg)
+            Role::Standalone(single) => ChatServer::initialize(self, super::StartupRole::StandaloneMsg, single.channels.is_some())
                 .await?
                 .with_msg_listener(listener)
                 .with_standalone_login(single.history, single.login_writer)

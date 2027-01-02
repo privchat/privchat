@@ -252,10 +252,10 @@ impl RpcServiceContext {
 }
 
 /// 初始化 RPC 系统
-pub async fn init_rpc_system(services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+pub async fn init_rpc_system(services: RpcServiceContext, remote_calls: bool) -> crate::rpc::router::RegistrationResult {
     let staged = RpcRouter::new();
     let router = &staged;
-    call::register_routes(router, services.clone()).await?;
+    call::register_routes(router, services.clone(), remote_calls).await?;
     // 注册所有路由，传入服务上下文
     account::register_routes(router, services.clone()).await?;
     contact::register_routes(router, services.clone()).await?;

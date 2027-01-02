@@ -32,6 +32,25 @@ pub struct CallService {
     turn_secret: Option<String>,
 }
 impl CallService {
+    /// Bind ownership before RPC registration. The directory may be populated
+    /// later, but a missing lease never selects embedded storage.
+    pub fn for_server(
+        pool: PgPool,
+        config: CallConfig,
+        directory: Option<std::sync::Arc<crate::auth::DeviceManagerDb>>,
+    ) -> Self {
+        match directory {
+            Some(manager) => Self {
+                pool, config, push_directory: Some(manager), credentials: None, turn_secret: None,
+            },
+            None => Self::configured(pool, config),
+        }
+    }
+
+    pub(crate) fn remote_calls(&self) -> bool {
+        self.push_directory.is_some()
+    }
+
     // Keep local policy available for a later managed enable, while failing closed at startup.
     pub fn configured(pool: PgPool, config: CallConfig) -> Self {
         Self::from_environment(pool.clone(), config.clone()).unwrap_or_else(|_| {
@@ -142,29 +161,24 @@ impl CallService {
             privchat_protocol::ErrorCode::ServiceUnavailable,
             "Call invitation unavailable".into(),
         );
-        let answer = match std::env::var("PRIVCHAT_REMOTE_CALL_INVITES") {
-            Ok(v) if v == "1" => {
-                let view = self.push_directory.as_ref()
-                    .and_then(|manager| manager.sessions.view())
-                    .ok_or_else(unavailable)?;
-                let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
-                let link = privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                };
-                invite::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
-            }
-            Ok(v) if v != "0" => return Err(unavailable()),
-            Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
-            _ => {
-                let mut tx = self.pool.begin().await.map_err(db)?;
-                let runtime = self.runtime_in(&mut tx).await?;
-                runtime.enabled()?;
-                let answer = invite::execute(&mut tx, &input, &runtime.config)
-                    .await.map_err(|_| unavailable())?;
-                tx.commit().await.map_err(db)?;
-                answer
-            }
+        let answer = if self.remote_calls() {
+            let view = self.push_directory.as_ref()
+                .and_then(|manager| manager.sessions.view())
+                .ok_or_else(unavailable)?;
+            let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            invite::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
+        } else {
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            let runtime = self.runtime_in(&mut tx).await?;
+            runtime.enabled()?;
+            let answer = invite::execute(&mut tx, &input, &runtime.config)
+                .await.map_err(|_| unavailable())?;
+            tx.commit().await.map_err(db)?;
+            answer
         };
         match answer {
             Outcome::Accepted(value) => encode(value),
@@ -190,29 +204,24 @@ impl CallService {
             privchat_protocol::ErrorCode::ServiceUnavailable,
             "Call command unavailable".into(),
         );
-        let answer = match std::env::var("PRIVCHAT_REMOTE_CALL_MUTATIONS") {
-            Ok(v) if v == "1" => {
-                let view = self.push_directory.as_ref()
-                    .and_then(|manager| manager.sessions.view())
-                    .ok_or_else(unavailable)?;
-                let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
-                let link = privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                };
-                mutation::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
-            }
-            Ok(v) if v != "0" => return Err(unavailable()),
-            Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
-            _ => {
-                let mut tx = self.pool.begin().await.map_err(db)?;
-                let runtime = self.runtime_in(&mut tx).await?;
-                runtime.enabled()?;
-                let answer = mutation::execute(&mut tx, &runtime.media(), &input)
-                    .await.map_err(|_| unavailable())?;
-                tx.commit().await.map_err(db)?;
-                answer
-            }
+        let answer = if self.remote_calls() {
+            let view = self.push_directory.as_ref()
+                .and_then(|manager| manager.sessions.view())
+                .ok_or_else(unavailable)?;
+            let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            mutation::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
+        } else {
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            let runtime = self.runtime_in(&mut tx).await?;
+            runtime.enabled()?;
+            let answer = mutation::execute(&mut tx, &runtime.media(), &input)
+                .await.map_err(|_| unavailable())?;
+            tx.commit().await.map_err(db)?;
+            answer
         };
         match answer {
             Outcome::Changed(value) => encode(value),
@@ -227,11 +236,8 @@ impl CallService {
             privchat_protocol::ErrorCode::ServiceUnavailable,
             "Call lookup unavailable".into(),
         );
-        match std::env::var("PRIVCHAT_REMOTE_CALL_READS") {
-            Err(std::env::VarError::NotPresent) => return Ok(None),
-            Ok(v) if v == "0" => return Ok(None),
-            Ok(v) if v == "1" => (),
-            _ => return Err(unavailable()),
+        if !self.remote_calls() {
+            return Ok(None);
         }
         if !self.runtime_capabilities().await?.enabled {
             return Err(unavailable());
@@ -287,16 +293,11 @@ impl CallService {
         Ok(CallActiveResponse { calls })
     }
     pub async fn sweep(&self) -> RpcResult<()> {
-        if let Some(mode) = std::env::var_os("PRIVCHAT_REMOTE_CALL_SWEEP")
-            .filter(|value| value != "0")
-        {
+        if self.remote_calls() {
             let unavailable = || RpcError::from_code(
                 privchat_protocol::ErrorCode::ServiceUnavailable,
                 "Call sweep unavailable".into(),
             );
-            if mode != "1" {
-                return Err(unavailable());
-            }
             // Membership and device changes must be visible before expiry
             // decides who left and reconciles the notification outbox.
             let _view = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
@@ -344,6 +345,9 @@ impl CallService {
     ) -> RpcResult<()> {
         if call.transport == CallTransport::Webrtc {
             return Ok(());
+        }
+        if self.remote_calls() {
+            return Err(RpcError::internal("Media cleanup belongs to Logic"));
         }
         let mut tx = self.pool.begin().await.map_err(db)?;
         let runtime = self.runtime_in(&mut tx).await?;

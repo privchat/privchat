@@ -253,13 +253,10 @@ impl AdminHttpServer {
                 dispatch_store: crate::service::committed_timeline_delivery_service::DispatchOutboxStore::for_repository(message_repository.clone()),
                 readiness_repository: message_repository.clone(),
                 started_at: std::time::Instant::now(),
-                component_config: Arc::new({
-                    let mut service = crate::service::call_service::CallService::configured(
-                        message_repository.pool().clone(), call_config,
-                    );
-                    service.push_directory = Some(device_manager_db.clone());
-                    service
-                }),
+                component_config: Arc::new(crate::service::call_service::CallService::for_server(
+                    message_repository.pool().clone(), call_config,
+                    device_manager_db.sessions.view().map(|_| device_manager_db.clone()),
+                )),
                 service_key_manager,
                 token_issue_service,
                 login_log_repository,

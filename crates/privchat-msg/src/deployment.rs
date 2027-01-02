@@ -59,6 +59,7 @@ impl Services {
         };
         let channels = flag("PRIVCHAT_REMOTE_CHANNELS")?;
         for key in [
+            "PRIVCHAT_REMOTE_CALL_PUSH",
             "PRIVCHAT_REMOTE_CALL_SWEEP",
             "PRIVCHAT_REMOTE_CALL_READS",
             "PRIVCHAT_REMOTE_CALL_INVITES",
@@ -68,8 +69,8 @@ impl Services {
             "PRIVCHAT_REMOTE_CALL_EFFECTS",
         ] {
             ensure!(
-                !flag(key)? || channels || plans,
-                "{key} requires a standalone channel writer or regional planner"
+                get(key)?.is_none(),
+                "remove {key}; call ownership follows the configured Logic writer"
             );
         }
         Ok(Self {
@@ -322,6 +323,10 @@ mod tests {
         }
         assert!(read(&[("PRIVCHAT_DIRECTORY_ROUTED", "yes")]).is_err());
         assert!(read(&[("PRIVCHAT_REMOTE_CALL_PEER", "1")]).is_err());
+        for value in ["0", "1", "invalid"] {
+            assert!(read(&[("PRIVCHAT_REMOTE_CHANNELS", "1"), ("PRIVCHAT_REMOTE_RTC", value)]).is_err());
+            assert!(read(&[("PRIVCHAT_REMOTE_MODERATION", "plan"), ("PRIVCHAT_REMOTE_CALL_PUSH", value)]).is_err());
+        }
         let regional = read(&[
             ("PRIVCHAT_DIRECTORY_ROUTED", "1"),
             ("PRIVCHAT_REMOTE_MODERATION", "plan"),

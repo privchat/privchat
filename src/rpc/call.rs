@@ -16,14 +16,13 @@ use serde_json::{json, Value};
 use privchat_logic::call_store;
 use std::sync::Arc;
 
-pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext) -> crate::rpc::router::RegistrationResult {
+pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext, remote_calls: bool) -> crate::rpc::router::RegistrationResult {
     use privchat_internal::gate_routes::methods;
-    let mut service = CallService::configured(
+    let service = Arc::new(CallService::for_server(
         services.message_repository.pool().clone(),
         services.config.call.clone(),
-    );
-    service.push_directory = Some(services.device_manager_db.clone());
-    let service = Arc::new(service);
+        remote_calls.then(|| services.device_manager_db.clone()),
+    ));
     let push_worker = if service.config.push.enabled {
         match CallPushWorker::from_config((*service).clone(), &services.config.push) {
             Ok(worker) => Some(Arc::new(worker)),
@@ -227,11 +226,8 @@ mod effects;
 use effects::{notify_user, send_summary};
 
 async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> anyhow::Result<bool> {
-    match std::env::var("PRIVCHAT_REMOTE_CALL_EFFECTS") {
-        Ok(v) if v == "1" => return effects::dispatch(service, services).await,
-        Ok(v) if v != "0" => anyhow::bail!("invalid effect configuration"),
-        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("invalid effect configuration"),
-        _ => (),
+    if service.remote_calls() {
+        return effects::dispatch(service, services).await;
     }
     // Lock the work item across bounded effects. Crash before completion causes replay;
     // history writes have a permanent dedup key, state consumers use call.version.

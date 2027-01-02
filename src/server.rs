@@ -492,18 +492,18 @@ impl ChatServer {
 
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
-        Self::initialize(config, StartupRole::Monolith).await
+        Self::initialize(config, StartupRole::Monolith, false).await
     }
 
     #[cfg(feature = "projection-link")]
-    pub async fn new_coordinator(config: ServerConfig) -> Result<Self, ServerError> {
+    pub async fn new_coordinator(config: ServerConfig, remote_calls: bool) -> Result<Self, ServerError> {
         if !crate::regional::enabled() {
             return Err(ServerError::Internal("missing regional authority".into()));
         }
-        Self::initialize(config, StartupRole::Coordinator).await
+        Self::initialize(config, StartupRole::Coordinator, remote_calls).await
     }
 
-    async fn initialize(config: ServerConfig, role: StartupRole) -> Result<Self, ServerError> {
+    async fn initialize(config: ServerConfig, role: StartupRole, remote_calls: bool) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
 
         let cluster_mode = match std::env::var("PRIVCHAT_CLUSTER_MODE")
@@ -1796,7 +1796,7 @@ impl ChatServer {
             qr_login_publisher.clone(),
             server_event_client.clone(),
         );
-        crate::rpc::init_rpc_system(rpc_services).await?;
+        crate::rpc::init_rpc_system(rpc_services, remote_calls).await?;
         info!("✅ RPC 系统初始化完成");
 
         // 🔐 初始化安全系统

@@ -3770,7 +3770,7 @@ The worker loads private keys from local files. Never place credentials in
 msgtrans metadata. No environment option accepts a test HTTP endpoint.
 
 Enable call.push on Msg with a retry limit of 1 through 8, configure its
-remote Logic writer and set `PRIVCHAT_REMOTE_CALL_PUSH=1`. Msg retains
+remote Logic writer and provider on Logic. Msg retains
 the scheduling tick after the call lease sweep. It checks the platform
 on Logic before registering a token. Each tick requests at most 32
 one-item operations over authenticated msgtrans. The reply carries only
@@ -3865,9 +3865,11 @@ scripts/directory_fixture.py. A regional role additionally needs access
 to the projector and cursor for the existing writer fence, including
 permission to take the projector row lock.
 
-Enable PRIVCHAT_REMOTE_CALL_SWEEP=1 on Msg with standalone remote
-channels or regional moderation planning. Zero or unset keeps embedded
-execution. Deploy Logic first. When enabled, an unavailable remote writer
+Standalone Msg with `PRIVCHAT_REMOTE_CHANNELS=1` and regional Msg with
+`PRIVCHAT_REMOTE_MODERATION=plan` route all call operations to Logic.
+Remove per-operation `PRIVCHAT_REMOTE_CALL_*` and `PRIVCHAT_REMOTE_RTC`
+variables before startup. Msg rejects them even when set to zero.
+Provision the Logic roles before starting Msg. An unavailable writer
 fails the sweep and the next worker tick retries it. Msg never retries
 the operation against a local database.
 
@@ -3887,9 +3889,7 @@ compatibility process still dispatches chat history and media effects.
 
 ## Remote call snapshots and active calls
 
-Enable PRIVCHAT_REMOTE_CALL_READS=1 on Msg with standalone channel
-writes or regional moderation planning. Leave it unset or set it to
-zero for embedded lookups. The remote path requires Logic --reads
+Call lookups require Logic --reads
 with PRIVCHAT_CALL_SWEEP_DATABASE_URL on every endpoint. Grant the
 sweep role SELECT(component,revision,settings) on
 privchat_component_config as well as the expiry grants. This operation
@@ -3919,9 +3919,8 @@ Start Logic with `--reads`, `PRIVCHAT_CALL_CONFIG` and
 `PRIVCHAT_CALL_MUTATION_DATABASE_URL`. Set `PRIVCHAT_CALL_INVITE_DATABASE_URL`
 to the same business database using the dedicated invitation role.
 The restricted `CALL_INVITE_GRANTS` fixture in `scripts/directory_fixture.py`
-shows the required permissions. Upgrade Logic and Msg together before
-enabling `PRIVCHAT_REMOTE_CALL_INVITES=1` on the registered standalone
-writer or regional planner. The invitation request layout has changed.
+shows the required permissions. Upgrade Logic and Msg together.
+The invitation request layout has changed.
 
 Msg sends the authenticated actor, device, proposed call ID and invitation
 request. Logic holds the RTC settings lock while it resolves the current
@@ -3966,8 +3965,7 @@ The grant itself is sensitive, including in the existing command journal.
 Do not log RPC bodies or SQL bind values. See `CALL_MUTATION_GRANTS` in
 `scripts/directory_fixture.py` for the dedicated standalone role.
 
-After provisioning Logic, enable `PRIVCHAT_REMOTE_CALL_MUTATIONS=1` on
-the registered standalone writer or regional planner. A failed remote
+A failed remote
 request never retries through the local adapter. Retries reuse the
 original command ID and payload. Logic checks membership, device ownership,
 lease and contact policy before replaying a join grant. A second device
@@ -3994,10 +3992,8 @@ Configure the call mutation writer first. Set
 `PRIVCHAT_CALL_PEER_DATABASE_URL` on Logic and enable `peer.enabled` in
 its call configuration. Both pools must identify the same PostgreSQL
 database as the directory and business writers. For the standalone role
-see `CALL_PEER_GRANTS` in `scripts/directory_fixture.py`. Upgrade Logic
-before setting `PRIVCHAT_REMOTE_CALL_PEER=1` on a registered standalone
-Msg or regional planner. This switch covers both signal and events RPCs.
-It is independent of the invitation and mutation switches. A failed
+see `CALL_PEER_GRANTS` in `scripts/directory_fixture.py`. Logic owns
+both signal and events RPCs. A failed
 request never falls back to the local database.
 
 Msg forwards the authenticated user and device over mTLS msgtrans with
@@ -4033,10 +4029,8 @@ Enable the call mutation configuration first. Supply
 `PRIVCHAT_RTC_DATABASE_URL` to every Logic read listener. The dedicated
 role needs the permissions in `RTC_WRITER_GRANTS` in
 `scripts/directory_fixture.py`. It must point to the same database as
-the business and directory writers. After provisioning Logic, enable
-`PRIVCHAT_REMOTE_RTC=1` on registered standalone Msg or regional planners.
-Keep call policy, credential references and environment provisioning
-consistent across hosts. The embedded media worker resolves its own runtime and credentials.
+the business and directory writers. Provision call policy, credential
+references and media credentials on every Logic host.
 
 Authenticated discovery and the existing service-key-only HTTP routes
 use msgtrans operations 63 (regional) and 64 (standalone). The HTTP
@@ -4081,10 +4075,8 @@ the operation. These diagnostics do not establish the cause of that failure.
 Apply migration 019 and configure the call mutation writer first. Give
 each Logic read listener a `PRIVCHAT_CALL_EFFECT_DATABASE_URL` for the
 same business database. See `CALL_EFFECT_GRANTS` in
-`scripts/directory_fixture.py`. Set `PRIVCHAT_REMOTE_CALL_EFFECTS=1` on
-registered Msg writers after upgrading Logic. With remote sweep also
-enabled, the periodic loop no longer loads the embedded RTC runtime
-before polling. Operations 65 (regional) and 66 (standalone) use the
+`scripts/directory_fixture.py`. Msg polls Logic directly without loading
+the embedded RTC runtime. Operations 65 (regional) and 66 (standalone) use the
 existing authenticated msgtrans link with trace metadata. There is no
 automatic fallback to embedded dispatch.
 

@@ -657,13 +657,13 @@ async fn managed_component_reload_child() {
     );
     assert!(service.runtime().await.unwrap().capabilities().enabled);
     assert!(service.runtime_capabilities().await.unwrap().livekit_enabled);
-    // This subprocess has a healthy local runtime and no directory. A remote
-    // request must never silently return that local runtime's capabilities.
-    std::env::set_var("PRIVCHAT_REMOTE_RTC", "1");
-    assert!(service.runtime_capabilities().await.is_err());
-    std::env::set_var("PRIVCHAT_REMOTE_RTC", "invalid");
-    assert!(service.runtime_capabilities().await.is_err());
-    std::env::set_var("PRIVCHAT_REMOTE_RTC", "0");
+    // A healthy local database must not substitute for an unbound Logic writer.
+    let sessions = privchat_logic::identity::sessions::Sessions::embedded(std::sync::Arc::new(pool.clone()));
+    let manager = privchat::auth::DeviceManagerDb::new(sessions);
+    let remote = CallService::for_server(pool.clone(), service.config.clone(), Some(std::sync::Arc::new(manager)));
+    assert!(remote.runtime_capabilities().await.is_err());
+    assert!(remote.component_view(true).await.is_err());
+    assert!(remote.runtime().await.is_err());
     assert!(service.runtime_capabilities().await.unwrap().enabled);
     pool.close().await;
 }

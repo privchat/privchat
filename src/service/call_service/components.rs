@@ -22,9 +22,7 @@ fn error(failure: Failure) -> ServerError {
 impl CallService {
     /// Expire durable leases even without credentials; false forbids worker media dispatch.
     pub async fn sweep_for_worker(&self) -> RpcResult<bool> {
-        if std::env::var("PRIVCHAT_REMOTE_CALL_EFFECTS").as_deref() == Ok("1")
-            && std::env::var("PRIVCHAT_REMOTE_CALL_SWEEP").as_deref() == Ok("1")
-        {
+        if self.remote_calls() {
             self.sweep().await?;
             return Ok(true);
         }
@@ -44,6 +42,9 @@ impl CallService {
     }
 
     pub async fn runtime_in(&self, tx: &mut Transaction<'_, Postgres>) -> RpcResult<Self> {
+        if self.remote_calls() {
+            return Err(unavailable().into());
+        }
         store::lock_runtime(tx).await.map_err(db)?;
         let (_, settings, managed) = rtc::current(tx, &self.config)
             .await
@@ -62,10 +63,6 @@ impl CallService {
         let mut config = self.config.clone();
         settings.apply(&mut config);
         Self::from_environment(self.pool.clone(), config)
-            .map(|mut runtime| {
-                runtime.push_directory = self.push_directory.clone();
-                runtime
-            })
             .map_err(|_| {
                 RpcError::from_code(
                     privchat_protocol::ErrorCode::ServiceUnavailable,
@@ -74,17 +71,17 @@ impl CallService {
             })
     }
     pub async fn runtime(&self) -> RpcResult<Self> {
+        if self.remote_calls() {
+            return Err(unavailable().into());
+        }
         let mut tx = self.pool.begin().await.map_err(db)?;
         let runtime = self.runtime_in(&mut tx).await?;
         tx.commit().await.map_err(db)?;
         Ok(runtime)
     }
     pub async fn runtime_capabilities(&self) -> RpcResult<CallCapabilitiesResponse> {
-        match std::env::var("PRIVCHAT_REMOTE_RTC") {
-            Ok(v) if v == "1" => (),
-            Ok(v) if v == "0" => return Ok(self.runtime().await?.capabilities()),
-            Err(std::env::VarError::NotPresent) => return Ok(self.runtime().await?.capabilities()),
-            _ => return Err(unavailable().into()),
+        if !self.remote_calls() {
+            return Ok(self.runtime().await?.capabilities());
         }
         let view = self
             .push_directory
@@ -104,34 +101,29 @@ impl CallService {
     }
 
     async fn rtc_command(&self, request: Request) -> Result<Value, ServerError> {
-        let result = match std::env::var("PRIVCHAT_REMOTE_RTC") {
-            Ok(v) if v == "1" => {
-                let view = self
-                    .push_directory
-                    .as_ref()
-                    .and_then(|manager| manager.sessions.view())
-                    .ok_or_else(unavailable)?;
-                let _guard = crate::regional::device_session_view()
-                    .await
-                    .map_err(|_| unavailable())?;
-                let link = privchat_internal::directory_link::moderation::Remote {
-                    view,
-                    trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-                };
-                rtc::remote(&link, crate::regional::enabled(), &request)
-                    .await
-                    .map_err(|_| unavailable())?
-            }
-            Ok(v) if v != "0" => return Err(unavailable()),
-            Err(std::env::VarError::NotUnicode(_)) => return Err(unavailable()),
-            _ => {
-                let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-                let answer = rtc::execute(&mut tx, &self.config, request, true)
-                    .await
-                    .map_err(error)?;
-                tx.commit().await.map_err(|_| unavailable())?;
-                Ok(answer)
-            }
+        let result = if self.remote_calls() {
+            let view = self
+                .push_directory
+                .as_ref()
+                .and_then(|manager| manager.sessions.view())
+                .ok_or_else(unavailable)?;
+            let _guard = crate::regional::device_session_view()
+                .await
+                .map_err(|_| unavailable())?;
+            let link = privchat_internal::directory_link::moderation::Remote {
+                view,
+                trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
+            };
+            rtc::remote(&link, crate::regional::enabled(), &request)
+                .await
+                .map_err(|_| unavailable())?
+        } else {
+            let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
+            let answer = rtc::execute(&mut tx, &self.config, request, true)
+                .await
+                .map_err(error)?;
+            tx.commit().await.map_err(|_| unavailable())?;
+            Ok(answer)
         };
         Ok(result.map_err(error)?.into_json())
     }
