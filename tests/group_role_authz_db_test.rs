@@ -247,6 +247,7 @@ async fn a_member_cannot_transfer_ownership_by_naming_the_real_owner() {
         return;
     };
     seed(&pool).await;
+    seed_channel(&pool).await;
 
     // ⚠️ 这里**不能**用「转给自己」来测：那会先撞上「不能转让给自己」的早退分支，
     // 于是即使把 owner 复核整段删掉测试也照样绿——我第一版就是这么写的，白测一轮。
@@ -281,6 +282,7 @@ async fn a_real_transfer_moves_both_the_membership_row_and_the_group_owner() {
         return;
     };
     seed(&pool).await;
+    seed_channel(&pool).await;
 
     service
         .transfer_group_owner(GROUP_ID as u64, OWNER as u64, ADMIN as u64)
@@ -302,6 +304,7 @@ async fn transferring_to_a_non_member_changes_nothing() {
         return;
     };
     seed(&pool).await;
+    seed_channel(&pool).await;
 
     let refused = service
         .transfer_group_owner(GROUP_ID as u64, OWNER as u64, 9_920_999)
@@ -323,6 +326,7 @@ async fn setting_roles_persists_and_refuses_to_touch_ownership() {
         return;
     };
     seed(&pool).await;
+    seed_channel(&pool).await;
 
     service
         .set_member_role_admin(GROUP_ID as u64, MEMBER as u64, MemberRole::Admin)
@@ -384,4 +388,10 @@ async fn profile_rpc_allows_managers_only_and_preserves_patch_semantics() {
     assert_eq!(cleared.description.as_deref(), Some(""));
     assert!(cleared.sync_version > first.sync_version);
     cleanup(&pool).await;
+}
+
+// Membership writes lock the channel and its owning group together.
+async fn seed_channel(pool: &sqlx::PgPool) {
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES($1,1,$1)")
+        .bind(GROUP_ID).execute(pool).await.expect("group channel");
 }

@@ -32,6 +32,7 @@ pub(super) async fn commit(
 
 pub(super) enum Command<'a> {
     ApprovalWrite(&'a [u8]),
+    StandaloneMember(&'a [u8]),
     Room(&'a [u8], u8),
     Pin(&'a [u8], bool),
     GroupProfile(&'a [u8]),
@@ -149,6 +150,7 @@ pub(super) async fn commit_command(
     check_writer(&mut tx, marker).await?;
     let mut invalid = None;
     let reply = match command {
+        Command::StandaloneMember(data) => crate::membership::admin::serve(&mut tx, data).await?,
         Command::Room(data, method) => crate::channel::room::serve(&mut tx, data, method).await?,
         Command::Pin(data, regional) => crate::channel::pin::serve(&mut tx, data, regional).await?,
         Command::ApprovalWrite(data) => crate::approval::write::write_reply(&mut tx, data).await?,

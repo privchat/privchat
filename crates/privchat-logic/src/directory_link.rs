@@ -563,6 +563,7 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::StandaloneMember(..) => "standalone_member",
                 Query::Catalog(..) => "channel_catalog",
                 Query::Room(..) => "room",
                 Query::MessageStats => "message_stats",
@@ -934,6 +935,10 @@ impl ModerationService {
                     .or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::index::serve(pool, user, after).await?
+            }
+            Query::StandaloneMember(data) => {
+                let pool = self.commits.as_ref().context("membership writes disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::StandaloneMember(data)).await?
             }
             Query::Catalog(data, regional) => {
                 let pool = if regional { &self.planner } else { &self.channels };

@@ -75,14 +75,8 @@ pub async fn handle(
     }
 
     // 调用 Channel 服务设置角色
-    let result = if crate::regional::enabled() {
-        services.channel_service.regional_membership(group_id, user_id,
-            crate::regional::membership::Change::Role {
-                role: target_role.to_i16(), operator: Some(operator_id as i64),
-            }).await.map(|_| ())
-    } else {
-        services.channel_service.set_member_role_admin(group_id, user_id, target_role).await
-    };
+    let result = services.channel_service
+        .set_member_role_as_owner(group_id, user_id, target_role, operator_id).await;
     match result {
         Ok(()) => {
             tracing::debug!(

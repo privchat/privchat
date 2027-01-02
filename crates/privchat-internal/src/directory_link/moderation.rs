@@ -53,6 +53,7 @@ pub enum Query<'a> {
     Cursors(i64, i64, Option<i64>, u8),
     ChannelIndex(i64, i64),
     Channel(i64, Option<i64>),
+    StandaloneMember(&'a [u8]),
     Catalog(&'a [u8], bool),
     Room(&'a [u8], u8),
     Pin(&'a [u8], bool),
@@ -391,6 +392,11 @@ impl<'a> Query<'a> {
                 b.put_i64(user);
                 b.put_i64(after);
             }
+            Self::StandaloneMember(data) => {
+                ensure!(data.len()==25, "invalid membership request");
+                b.put_u8(117);
+                b.put_slice(data);
+            }
             Self::Catalog(data, regional) => {
                 ensure!((12..=64).contains(&data.len()), "invalid catalog request");
                 b.put_u8(115 + regional as u8);
@@ -695,6 +701,10 @@ impl<'a> Query<'a> {
         if matches!(kind, 49 | 50) {
             ensure!((1..=4096).contains(&r.0.len()), "invalid call binding");
             return Ok((token, Self::CallBinding(r.0, kind == 49)));
+        }
+        if kind == 117 {
+            ensure!(r.0.len()==25, "invalid membership request");
+            return Ok((token, Self::StandaloneMember(r.0)));
         }
         if matches!(kind, 115 | 116) {
             ensure!((12..=64).contains(&r.0.len()), "invalid catalog request");
@@ -1456,6 +1466,9 @@ impl Remote<'_> {
         self.view
             .moderation_call(Query::ChannelIndex(user, after), self.trace)
             .await
+    }
+    pub async fn standalone_member(&self, data: &[u8]) -> Result<Bytes> {
+        self.view.moderation_call(Query::StandaloneMember(data), self.trace).await
     }
     pub async fn catalog(&self, data: &[u8], regional: bool) -> Result<Bytes> {
         self.view.moderation_call(Query::Catalog(data, regional), self.trace).await

@@ -1,5 +1,6 @@
 //! Reuse the same typed mutation for rollback-only preflight and projection.
 //! Membership and message writes share ORDER and the channel partition.
+pub mod admin;
 use crate::application;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,7 @@ impl Membership {
         Ok(sqlx::query_as("SELECT c.membership_version,COALESCE((SELECT current_pts FROM privchat_channel_pts WHERE channel_id=c.channel_id),0),g.owner_id,
             (SELECT role FROM privchat_group_members WHERE group_id=c.channel_id AND user_id=$2 AND left_at IS NULL)
             FROM privchat_channels c JOIN privchat_groups g ON g.group_id=c.channel_id
-            WHERE c.channel_id=$1 AND c.channel_type=1 FOR UPDATE OF c,g")
+            WHERE c.channel_id=$1 AND c.group_id=$1 AND c.channel_type=1 FOR UPDATE OF c,g")
             .bind(channel).bind(user).fetch_one(&mut **tx).await?)
     }
 

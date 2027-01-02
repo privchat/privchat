@@ -496,6 +496,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             pool: &pool,
             remote: Some(privchat_internal::directory_link::moderation::Remote { view: &lease, trace: Uuid::new_v4() }),
         };
+        assert!(inactive.standalone_member(123, 1, privchat_logic::membership::admin::Action::Add).await.is_err());
         assert!(inactive.register_room(123, true, 100, false).await.is_err());
         assert!(inactive.pin(privchat_logic::channel::pin::Request {
             actor: 1, group: 1, channel: 0, message: 0, action: 0,
@@ -3437,6 +3438,7 @@ async fn check_group_qr(
     if remote.is_some() {
         Box::pin(check_assistant(pool, reads.remote.as_ref().unwrap(), false)).await?;
         Box::pin(check_catalog(&reads, group as i64, false)).await?;
+        Box::pin(check_membership_writer(pool, &reads)).await?;
         Box::pin(check_room_authority(&reads, group as i64, false)).await?;
         Box::pin(check_pins(pool, &reads, group as i64)).await?;
     }
@@ -4089,5 +4091,55 @@ async fn check_catalog(
     for q in [Groups(0,1),Members(group,1,201),Channel(-1),Channels(1,10,None,Some(0))] {
         assert!(reads.catalog(q,regional).await.is_err());
     }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+#[tokio::test]
+#[ignore = "requires isolated migrated PostgreSQL with message_writer grants"]
+async fn restricted_membership_writer() -> Result<()> {
+    let pool = PgPool::connect(&std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?).await?;
+    let writer = PgPool::connect(&std::env::var("PRIVCHAT_TEST_QR_WRITER_URL")?).await?;
+    let reads = privchat_logic::channel::entities::Reads {pool:&writer, remote:None};
+    for id in [77100001i64,77100003] {
+        sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key) VALUES($1,$2,$2)")
+            .bind(id).bind(format!("scope_{id}")).execute(&pool).await?;
+    }
+    check_membership_writer(&pool, &reads).await
+}
+
+async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::entities::Reads<'_>) -> Result<()> {
+    use privchat_logic::membership::admin::{Action::*, Outcome::*};
+    let (g, owner, peer) = (77100110i64, 77100001i64, 77100003i64);
+    sqlx::query("INSERT INTO privchat_groups(group_id,name,owner_id,qr_key) VALUES($1,'members',$2,'members_fixture')")
+        .bind(g).bind(owner).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,group_id) VALUES($1,1,$1)")
+        .bind(g).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_group_members(group_id,user_id,role) VALUES($1,$2,0)")
+        .bind(g).bind(owner).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channel_participants(channel_id,user_id,role) VALUES($1,$2,0)")
+        .bind(g).bind(owner).execute(pool).await?;
+    let write = |user, action| reads.standalone_member(g,user,action);
+    assert_eq!(write(peer, Add).await?, Applied);
+    assert_eq!(write(peer, Add).await?, Duplicate);
+    assert_eq!(write(owner, Remove).await?, Invalid);
+    assert_eq!(write(peer, Role {admin:true, operator:Some(peer)}).await?, Denied);
+    assert_eq!(write(peer, Role {admin:true, operator:Some(owner)}).await?, Applied);
+    let roles = || sqlx::query_as::<_, (i16,i16)>("SELECT m.role,p.role FROM privchat_group_members m
+        JOIN privchat_channel_participants p ON p.channel_id=m.group_id AND p.user_id=m.user_id
+        WHERE m.group_id=$1 AND m.user_id=$2").bind(g).bind(peer).fetch_one(reads.pool);
+    assert_eq!(roles().await?, (1,1));
+    assert_eq!(write(peer, Remove).await?, Applied);
+    assert_eq!(write(peer, Remove).await?, Missing);
+    assert_eq!(write(peer, Add).await?, Applied);
+    assert_eq!(roles().await?, (2,2));
+    assert_eq!(write(peer, Transfer(owner)).await?, Applied);
+    assert_eq!(roles().await?, (0,0));
+    assert_eq!(write(owner, Role {admin:true,operator:Some(owner)}).await?, Denied);
+    let state:(i64,i32)=sqlx::query_as("SELECT owner_id,member_count FROM privchat_groups WHERE group_id=$1")
+        .bind(g).fetch_one(reads.pool).await?;
+    assert_eq!(state,(peer,2));
+    assert_eq!(write(0,Dissolve).await?, Applied);
+    assert_eq!(write(0,Dissolve).await?, Missing);
     Ok(())
 }

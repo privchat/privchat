@@ -1142,7 +1142,11 @@ GRANT UPDATE(revision) ON privchat_service_directory TO message_writer;
 GRANT UPDATE(ready) ON privchat_service_slots TO message_writer;
 GRANT SELECT(user_id,device_id,session_version,session_state),UPDATE(updated_at) ON privchat_devices TO message_writer;
 GRANT SELECT(user_id,user_type,status,display_name,username,qr_key),UPDATE(updated_at,qr_key) ON privchat_users TO message_writer;
-GRANT UPDATE(membership_version) ON privchat_channels TO message_writer;
+GRANT DELETE,UPDATE(membership_version) ON privchat_channels TO message_writer;
+GRANT DELETE,UPDATE(owner_id) ON privchat_groups TO message_writer;
+GRANT UPDATE(expires_at) ON privchat_group_join_requests TO message_writer;
+GRANT UPDATE(left_pts) ON privchat_channel_membership_interval TO message_writer;
+GRANT SELECT(sync_version) ON privchat_user_channels TO message_writer;
 GRANT SELECT,UPDATE(member_count,updated_at,sync_version,qr_key,name,description) ON privchat_groups TO message_writer;
 GRANT SELECT,INSERT(request_id,group_id,user_id,method_type,method_ref,status,message,created_at,updated_at,expires_at),
       UPDATE(status,updated_at,handler_id,reject_reason) ON privchat_group_join_requests TO message_writer;
