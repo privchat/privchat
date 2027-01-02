@@ -80,7 +80,7 @@ impl Authorization {
         pending_head: bool,
     ) -> Result<Option<Self>> {
         let Some(source) = ACTIVE.get().and_then(|a| a.device_permits()) else {
-            return Ok(Some(Self::Local(Admission::begin(repo.pool()).await?)));
+            return Ok(Some(Self::Local(Admission::begin(repo.embedded_pool()?).await?)));
         };
         let rows = rows.iter().map(|(r, fence)| {
             let device = crate::auth::parse_device_id(fence.device)
@@ -97,7 +97,7 @@ impl Authorization {
         pending_head: bool,
     ) -> crate::error::Result<Self> {
         let Some(source) = ACTIVE.get().and_then(|a| a.device_permits()) else {
-            let mut tx = Admission::begin(repo.pool()).await.map_err(failure)?;
+            let mut tx = Admission::begin(repo.embedded_pool()?).await.map_err(failure)?;
             if let Some(guard) = guard {
                 tx.lock_sender(guard, r.message.sender_id, r.message.channel_id).await?;
             }
@@ -123,7 +123,7 @@ impl Authorization {
         pending_head: bool,
     ) -> Result<Option<Self>> {
         ensure!(
-            repo.receipt_view.get().is_some(),
+            repo.receipt_view().is_some(),
             "missing Logic position planner"
         );
         ensure!((1..=2).contains(&rows.len()), "invalid device batch");

@@ -324,7 +324,7 @@ impl SyncService {
         }
         if !crate::regional::enabled() {
             let Some((channel, kind, receipt)) = self.registry_dao
-                .lookup_claim(sender_id, device_id, req.local_message_id, self.message_repository.commit_view.get()).await? else {
+                .lookup_claim(sender_id, device_id, req.local_message_id, self.message_repository.commit_view()).await? else {
                 return Ok(None);
             };
             if let Some(version) = version {

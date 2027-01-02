@@ -366,18 +366,6 @@ impl ChatServer {
     }
 
     #[cfg(feature = "projection-link")]
-    pub fn with_standalone_message_writer(
-        self,
-        view: Option<privchat_internal::directory_agent::View>,
-    ) -> anyhow::Result<Self> {
-        if let Some(view) = view {
-            anyhow::ensure!(!crate::regional::enabled() && view.remote_moderation(), "invalid message writer");
-            anyhow::ensure!(self.message_repository.commit_view.set(view).is_ok(), "duplicate message writer");
-        }
-        Ok(self)
-    }
-
-    #[cfg(feature = "projection-link")]
     pub async fn with_standalone_channels(
         self,
         channels: Option<(privchat_internal::directory_agent::View, String, String)>,
@@ -429,7 +417,6 @@ impl ChatServer {
     /// Install discovery admission for the dedicated Msg listener only.
     pub fn with_msg_directory(mut self, directory: Option<privchat_internal::directory_agent::View>) -> Self {
         if let Some(view) = directory.as_ref().filter(|v| v.remote_moderation_plans()) {
-            assert!(self.message_repository.receipt_view.set(view.clone()).is_ok(), "duplicate receipt configuration");
             assert!(self.channel_service.moderation.set(view.clone()).is_ok(), "duplicate moderation configuration");
         }
         self.msg_directory = directory;
@@ -465,7 +452,7 @@ impl ChatServer {
 
     /// 创建新的聊天服务器
     pub async fn new(config: ServerConfig) -> Result<Self, ServerError> {
-        Self::initialize(config, StartupRole::Monolith, None, LoginMode::Embedded).await
+        Self::initialize(config, StartupRole::Monolith, None, None, LoginMode::Embedded).await
     }
 
     #[cfg(feature = "projection-link")]
@@ -473,11 +460,11 @@ impl ChatServer {
         if !crate::regional::enabled() {
             return Err(ServerError::Internal("missing regional authority".into()));
         }
-        Self::initialize(config, StartupRole::Coordinator, planner.clone(),
+        Self::initialize(config, StartupRole::Coordinator, planner.clone(), planner.clone(),
             planner.map_or(LoginMode::Embedded, LoginMode::Planner)).await
     }
 
-    async fn initialize(config: ServerConfig, role: StartupRole, session_view: Option<privchat_internal::directory_agent::View>, login: LoginMode) -> Result<Self, ServerError> {
+    async fn initialize(config: ServerConfig, role: StartupRole, session_view: Option<privchat_internal::directory_agent::View>, message_view: Option<privchat_internal::directory_agent::View>, login: LoginMode) -> Result<Self, ServerError> {
         info!("🔧 初始化聊天服务器组件...");
 
         let cluster_mode = match std::env::var("PRIVCHAT_CLUSTER_MODE")
@@ -541,7 +528,9 @@ impl ChatServer {
         let channel_access = channel_repository.access.clone();
         let relationships = channel_repository.relationships.clone();
         let user_repository = Arc::new(UserRepository::with_authority(channel_access.clone()));
-        let message_repository = Arc::new(PgMessageRepository::new(pool.clone()));
+        let message_repository = Arc::new(PgMessageRepository::bind(
+            message_view, role == StartupRole::Coordinator, || pool.clone(),
+        ).map_err(|e| ServerError::Configuration(e.to_string()))?);
         info!("✅ Repository 层初始化完成");
 
         // Split roles must bind the Logic account writer before bootstrap.
@@ -736,7 +725,6 @@ impl ChatServer {
 
         let committed_delivery_service =
             Arc::new(crate::service::CommittedTimelineDeliveryService::new(
-                pool.clone(),
                 message_router.clone(),
                 message_repository.clone(),
                 offline_queue_service.clone(),
@@ -1774,7 +1762,10 @@ impl ChatServer {
             qr_login_publisher.clone(),
             server_event_client.clone(),
         );
-        crate::rpc::init_rpc_system(rpc_services, remote_calls).await?;
+        let calls = crate::service::call_service::CallService::for_server(
+            || (*pool).clone(), config.call.clone(), remote_calls.then(|| device_manager_db.clone()),
+        );
+        crate::rpc::init_rpc_system(rpc_services, calls).await?;
         info!("✅ RPC 系统初始化完成");
 
         // 🔐 初始化安全系统
@@ -2382,7 +2373,7 @@ impl ChatServer {
         let retention = if crate::regional::enabled() {
             self.channel_service.moderation.get().cloned().map(|view| (view, true))
         } else {
-            self.message_repository.commit_view.get().cloned().map(|view| (view, false))
+            self.message_repository.commit_view().cloned().map(|view| (view, false))
         };
         tokio::spawn(privchat_logic::message_retention::run(
             self.database.pool().clone(), retention,
@@ -2751,6 +2742,7 @@ impl ChatServer {
             self.config.account.mode,
             self.room_access.clone(),
             self.config.call.clone(),
+            self.database.pool().clone(),
             self.config.admin_api_host.clone(),
             self.config.admin_api_port,
         );

@@ -166,7 +166,7 @@ impl DeviceFence<'_> {
         repo: &super::PgMessageRepository,
         sender: u64,
     ) -> crate::error::Result<()> {
-        let view = if super::enabled() { repo.receipt_view.get() } else { repo.commit_view.get() };
+        let view = if super::enabled() { repo.receipt_view() } else { repo.commit_view() };
         if let Some(view) = view {
             let denied =
                 || crate::error::ServerError::Unauthorized("Device session changed".into());
@@ -182,7 +182,7 @@ impl DeviceFence<'_> {
                 .then_some(())
                 .ok_or_else(denied);
         }
-        let mut tx = repo.pool().begin().await.map_err(failure)?;
+        let mut tx = repo.embedded_pool()?.begin().await.map_err(failure)?;
         self.check(&mut tx, sender).await?;
         tx.rollback().await.map_err(failure)
     }

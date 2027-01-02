@@ -53,6 +53,7 @@ impl Factory for ServerConfig {
                 self,
                 super::StartupRole::StandaloneMsg,
                 single.channels.as_ref().map(|(view, _, _)| view.clone()),
+                single.message_writer,
                 super::LoginMode::standalone(
                     single.history.clone(),
                     single.login_writer.is_some(),
@@ -62,7 +63,6 @@ impl Factory for ServerConfig {
             .with_msg_listener(listener)
             .with_standalone_login(single.history, single.login_writer)
             .await?
-            .with_standalone_message_writer(single.message_writer)?
             .with_standalone_channels(single.channels)
             .await?
             .with_standalone_admin_reads(single.admin)?,

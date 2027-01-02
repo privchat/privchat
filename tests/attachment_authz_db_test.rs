@@ -2,7 +2,7 @@
 //
 // 🔴 这个文件曾经**复刻**了一份 get_url 的鉴权组合。那份抄件的后果是：改了 RPC
 // 的判据，先炸的是测试，而测试证明的只是抄件自洽。现在统一调
-// `service::attachment_authorization::resolve_attachment_access` —— 判定只有一份。
+// `privchat_logic::file_access::decide` —— 判定只有一份。
 //
 // 用真实 repo/service 打到真库，覆盖 ATTACHMENT_ENCRYPTION_SPEC §授权 的 7 条规则：
 //   1. 发送附件后 file.business_id = message_id（绑定机制 / update_business）
@@ -25,8 +25,8 @@ use std::sync::{Arc, OnceLock};
 use sqlx::postgres::PgPoolOptions;
 
 use privchat::model::file_upload::{AttachmentObject, FileMetadata, FileType};
-use privchat::repository::{FileUploadRepository, PgChannelRepository, PgMessageRepository};
-use privchat::service::attachment_authorization::resolve_attachment_access;
+use privchat::repository::{FileUploadRepository, PgChannelRepository};
+use privchat_logic::file_access::decide as resolve_attachment_access;
 use privchat::service::ChannelService;
 
 // 测试 ID 命名空间（避免与其它测试 / 真实数据冲突）。
@@ -209,8 +209,7 @@ async fn file_meta(
 /// 密钥"在这里的可观测形式就是这个 false。
 async fn resolve_get_url(
     file_repo: &FileUploadRepository,
-    msg_repo: &PgMessageRepository,
-    channel_service: &ChannelService,
+    pool: &sqlx::PgPool,
     file_id: u64,
     user_id: u64,
 ) -> bool {
@@ -220,11 +219,11 @@ async fn resolve_get_url(
         .expect("query file")
         .expect("file exists");
 
-    let authorized = resolve_attachment_access(msg_repo, channel_service, &meta, user_id)
+    let authorized = resolve_attachment_access(pool, &meta, user_id)
         .await
         .expect("授权判定不该因数据库故障而不可用")
         .authorized;
-    let actual = privchat_logic::file_access::lookup(msg_repo.pool(), user_id, file_id)
+    let actual = privchat_logic::file_access::lookup(pool, user_id, file_id)
         .await.expect("download lookup");
     use privchat_internal::file_access::Access;
     match actual {
@@ -283,9 +282,6 @@ async fn attachment_get_url_authz_rc_gate() {
         return;
     };
     let file_repo = FileUploadRepository::new(pool.clone());
-    let msg_repo = PgMessageRepository::new(pool.clone());
-    let channel_repo = Arc::new(PgChannelRepository::new(pool.clone()));
-    let channel_service = ChannelService::new_with_repository(channel_repo);
 
     cleanup(&pool, &file_repo).await;
     seed_common(&pool).await;
@@ -317,7 +313,7 @@ async fn attachment_get_url_authz_rc_gate() {
     // 用 closure 简化断言。
     macro_rules! resolve {
         ($fid:expr, $uid:expr) => {
-            resolve_get_url(&file_repo, &msg_repo, &channel_service, $fid, $uid as u64).await
+            resolve_get_url(&file_repo, &pool, $fid, $uid as u64).await
         };
     }
 
@@ -435,7 +431,6 @@ async fn authorization_reads_membership_from_the_database_not_the_cache() {
         return;
     };
     let file_repo = FileUploadRepository::new(pool.clone());
-    let msg_repo = PgMessageRepository::new(pool.clone());
     let channel_repo = Arc::new(PgChannelRepository::new(pool.clone()));
     let channel_service = ChannelService::new_with_repository(channel_repo);
 
@@ -467,7 +462,7 @@ async fn authorization_reads_membership_from_the_database_not_the_cache() {
         .expect("file exists");
 
     // 前提：现在是有权的，并且让 ChannelService 把成员关系读进缓存。
-    let before = resolve_attachment_access(&msg_repo, &channel_service, &meta, MEMBER_UID as u64)
+    let before = resolve_attachment_access(&pool, &meta, MEMBER_UID as u64)
         .await
         .expect("authorization available");
     assert!(before.authorized, "前提：退群之前有权读");
@@ -497,7 +492,7 @@ async fn authorization_reads_membership_from_the_database_not_the_cache() {
     .await
     .expect("rewrite direct pair");
 
-    let after = resolve_attachment_access(&msg_repo, &channel_service, &meta, MEMBER_UID as u64)
+    let after = resolve_attachment_access(&pool, &meta, MEMBER_UID as u64)
         .await
         .expect("authorization available");
     assert!(
@@ -521,9 +516,6 @@ async fn a_revoked_reference_stops_authorizing_but_a_sibling_reference_still_doe
         return;
     };
     let file_repo = FileUploadRepository::new(pool.clone());
-    let msg_repo = PgMessageRepository::new(pool.clone());
-    let channel_repo = Arc::new(PgChannelRepository::new(pool.clone()));
-    let channel_service = ChannelService::new_with_repository(channel_repo);
 
     cleanup(&pool, &file_repo).await;
     seed_common(&pool).await;
@@ -563,7 +555,7 @@ async fn a_revoked_reference_stops_authorizing_but_a_sibling_reference_still_doe
             .await
             .expect("query")
             .expect("exists");
-        resolve_attachment_access(&msg_repo, &channel_service, &meta, MEMBER_UID as u64)
+        resolve_attachment_access(&pool, &meta, MEMBER_UID as u64)
             .await
             .expect("授权判定可用")
             .authorized
@@ -597,7 +589,7 @@ async fn a_revoked_reference_stops_authorizing_but_a_sibling_reference_still_doe
         .expect("query")
         .expect("exists");
     assert!(
-        !resolve_attachment_access(&msg_repo, &channel_service, &meta, UPLOADER_UID as u64)
+        !resolve_attachment_access(&pool, &meta, UPLOADER_UID as u64)
             .await
             .expect("授权判定可用")
             .authorized,

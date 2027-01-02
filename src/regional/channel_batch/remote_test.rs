@@ -185,10 +185,10 @@ async fn device_permits_without_msg_database() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await?;
-    let local = sqlx::PgPool::connect_lazy(&db)?;
-    local.close().await;
-    let repo = PgMessageRepository::new(Arc::new(local));
-    assert!(repo.receipt_view.set(view).is_ok());
+    let no_pool = || -> Arc<sqlx::PgPool> { panic!("regional writer acquired Msg pool") };
+    assert!(PgMessageRepository::bind(Some(view.clone()), false, no_pool).is_err());
+    let repo = PgMessageRepository::bind(Some(view), true, no_pool)?;
+    assert!(repo.embedded_pool().is_err());
     let request = |id| {
         let mut message = Message::new(7, 41, format!("permit-{id}"), ContentMessageType::Text);
         message.message_id = id;

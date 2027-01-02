@@ -488,9 +488,7 @@ impl MessageService {
         use crate::regional::{self, SubmitImage as _};
         let committed = {
             let order = regional::order().await.map_err(regional::failure)?;
-            let remote = self.message_repository.configured_writer()
-                .map_err(regional::failure)?.map(|(link, _)| link);
-            let reads = privchat_logic::channel::entities::Reads::bind(remote, || self.message_repository.pool());
+            let reads = self.message_repository.projected_reads().map_err(regional::failure)?;
             let accepted = reads.revoke(request, order.is_some()).await
                 .map_err(regional::failure)?.map_err(|reason| match reason {
                     Refusal::Missing => ServerError::NotFound("消息不存在".into()),
@@ -758,9 +756,7 @@ impl MessageService {
         } else {
             (crate::infra::next_message_id(), regional::order().await.map_err(regional::failure)?, None)
         };
-        let remote = self.message_repository.configured_writer()
-            .map_err(regional::failure)?.map(|(link, _)| link);
-        let reads = privchat_logic::channel::entities::Reads::bind(remote, || self.message_repository.pool());
+        let reads = self.message_repository.projected_reads().map_err(regional::failure)?;
         let request = Request { target, actor, message, action };
         match reads.reaction(request, order.is_some()).await.map_err(regional::failure)? {
             Outcome::Denied => Err(ServerError::PermissionDenied("消息不可访问".into())),

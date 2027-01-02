@@ -541,7 +541,7 @@ impl PgMessageRepository {
         use privchat_internal::timeline::WireReceipt;
         use privchat_logic::projected_receipt;
         let regional = enabled();
-        let view = if regional { self.receipt_view.get() } else { self.commit_view.get() };
+        let view = if regional { self.receipt_view() } else { self.commit_view() };
         let result = if let Some(view) = view {
             let reader = privchat_internal::directory_link::moderation::Remote {
                 view,
@@ -554,9 +554,9 @@ impl PgMessageRepository {
                     .map(|row| row.map(WireReceipt::Legacy))
             }
         } else if regional {
-            projected_receipt::wire(self.pool(), sender as i64, device, local).await
+            projected_receipt::wire(self.embedded_pool()?, sender as i64, device, local).await
         } else {
-            projected_receipt::legacy(self.pool(), sender as i64, device, local).await
+            projected_receipt::legacy(self.embedded_pool()?, sender as i64, device, local).await
                 .map(|row| row.map(WireReceipt::Legacy))
         };
         result.map_err(|_| crate::ServerError::ServiceUnavailable(
@@ -570,14 +570,14 @@ impl PgMessageRepository {
         device: &str,
         local: u64,
     ) -> crate::error::Result<Option<privchat_internal::timeline::ProjectedReceipt>> {
-        let result = if let Some(view) = self.receipt_view.get() {
+        let result = if let Some(view) = self.receipt_view() {
             let reader = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
             };
             reader.projected_receipt(sender as i64, device, local).await
         } else {
-            privchat_logic::projected_receipt::lookup(self.pool(), sender as i64, device, local).await
+            privchat_logic::projected_receipt::lookup(self.embedded_pool()?, sender as i64, device, local).await
         };
         result.map_err(|_| crate::ServerError::ServiceUnavailable(
             "projected receipt unavailable".into(),
@@ -612,14 +612,14 @@ impl PgMessageRepository {
                 event: proposed.event_id?.try_into().ok()?,
                 timestamp: m.created_at.timestamp_millis(),
             };
-            let confirmed = if let Some(view) = self.receipt_view.get() {
+            let confirmed = if let Some(view) = self.receipt_view() {
                 let reader = privchat_internal::directory_link::moderation::Remote {
                     view,
                     trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
                 };
                 reader.confirm_send(proof).await
             } else {
-                privchat_logic::projected_receipt::confirm_send(self.pool(), proof).await
+                privchat_logic::projected_receipt::confirm_send(self.embedded_pool().ok()?, proof).await
             };
             confirmed.ok()?.then_some(())
         };
@@ -702,7 +702,7 @@ impl PgMessageRepository {
         };
         mark(Stage::Authorize);
         let now = chrono::Utc::now().timestamp_millis();
-        let (base, id) = if let Some(view) = self.receipt_view.get() {
+        let (base, id) = if let Some(view) = self.receipt_view() {
             let planner = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),

@@ -158,7 +158,7 @@ impl Preflight {
                 .deny_unclaimed(&remote, device, local, legacy)
                 .await;
         }
-        let embedded = privchat_logic::moderation::Reads(self.backend.message_repository.pool());
+        let embedded = privchat_logic::moderation::Reads(self.backend.message_repository.embedded_pool()?);
         candidate
             .deny_unclaimed(&embedded, device, local, legacy)
             .await

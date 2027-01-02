@@ -134,6 +134,12 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     };
     assert!(Channels::bind(Some(view.clone()), true, no_local).is_err());
     assert!(Channels::bind(Some(planner.clone()), false, no_local).is_err());
+    let messages =
+        privchat::repository::PgMessageRepository::bind(Some(view.clone()), false, no_pool)?;
+    assert!(
+        privchat::repository::PgMessageRepository::bind(Some(view.clone()), true, no_pool).is_err()
+    );
+    assert!(messages.find_message_by_dedup_key("offline").await.is_err());
     let channels = Channels::bind(Some(view.clone()), false, no_local)?;
     let planning = Channels::bind(Some(planner.clone()), true, no_local)?;
     let regional = Mode::Planner(planner).bind(no_pool)?;
@@ -209,6 +215,59 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     );
     assert!(open(USER, USER).await.is_err());
     assert!(open(USER, u64::MAX).await.is_err());
+    assert!(messages
+        .find_message_by_dedup_key("absent")
+        .await?
+        .is_none());
+    use privchat::service::committed_timeline_delivery_service::{
+        DispatchOutboxStore, DispatchRecipientState, RecipientDeliveryOutcome,
+    };
+    use privchat_protocol::{
+        CanonicalTimelineEvent, ContentMessageType, MessagePayloadEnvelope, NewMessageEvent,
+    };
+    let mut message = privchat::model::message::Message::new(
+        direct.id,
+        USER,
+        "dispatch".into(),
+        ContentMessageType::Text,
+    );
+    message.message_id = 7100001;
+    let event = CanonicalTimelineEvent::NewMessage(NewMessageEvent {
+        message_type: message.message_type,
+        payload: MessagePayloadEnvelope {
+            content: message.content.clone(),
+            ..Default::default()
+        },
+    });
+    let committed = messages
+        .create_message_and_commit_atomic(privchat::repository::AtomicMessageCommitRequest {
+            message,
+            event,
+            dedup_key: None,
+            client_registry_claim: None,
+            attachment_refs: vec![],
+            channel_type: 1,
+            sender_username: None,
+        })
+        .await?;
+    assert!(committed.inserted);
+    let event_id = committed.event_id.unwrap();
+    let outbox = DispatchOutboxStore::for_repository(Arc::new(messages.clone()));
+    let claims = outbox.claim_event("fixture", event_id).await?;
+    let peer = claims.iter().find(|c| c.user_id == PEER as i64).unwrap();
+    assert_eq!(peer.server_msg_id, 7100001);
+    assert_eq!(
+        outbox
+            .complete(peer, Some(DispatchRecipientState::OnlineSent), None)
+            .await?,
+        RecipientDeliveryOutcome::OnlineSent
+    );
+    assert_eq!(
+        outbox
+            .complete(peer, Some(DispatchRecipientState::OnlineSent), None)
+            .await?,
+        RecipientDeliveryOutcome::Fenced
+    );
     let stale_pair = Direct::new(channels.request(trace)?, USER, PEER, None, None)?;
     assert!(stale_pair.plan().await.is_err());
     let linked = channels.entities(trace);
@@ -375,6 +434,8 @@ async fn remote_login_access_without_msg_pool() -> Result<()> {
     assert!(accounts.find_by_id(PEER).await.is_err());
     assert!(repository.find_by_id(direct.id).await.is_err());
     assert!(open(PEER, USER).await.is_err());
+    assert!(outbox.claim_event("expired", event_id).await.is_err());
+    assert!(messages.find_message_by_dedup_key("expired").await.is_err());
     assert!(stale_pair.open().await.is_err());
     assert!(linked.channel_snapshot(channel, None).await.is_err());
     assert!(store

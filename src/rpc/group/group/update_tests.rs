@@ -408,7 +408,6 @@ async fn recreated_worker_recovers_committed_rename_after_expired_claim() {
         Arc::new(crate::infra::ConnectionManager::new()),
     ));
     let worker = CommittedTimelineDeliveryService::new(
-        pool.clone(),
         router,
         repo,
         offline.clone(),

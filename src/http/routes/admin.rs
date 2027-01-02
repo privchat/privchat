@@ -2414,7 +2414,7 @@ async fn readiness_check(
     // Msg still depends on local SQL for some paths. Neither dependency
     // can mask a failed probe of the other.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        tokio::try_join!(check_postgres_readiness(repo.pool()), writer)
+        tokio::try_join!(check_postgres_readiness(&state.application_probe), writer)
     }).await.map_err(|_| unavailable())??;
     Ok(health_response(&state).await)
 }

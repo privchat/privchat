@@ -21,7 +21,7 @@ pub(crate) async fn record(
     );
     let message = request.message as u64;
     let remote =
-        repo.receipt_view.get().map(
+        repo.receipt_view().map(
             |view| privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
@@ -61,7 +61,7 @@ pub(crate) async fn record(
                 ensure!(current(), "delivery lease changed");
                 Ok::<_, anyhow::Error>(result)
             } else {
-                privchat_logic::delivery::lookup(repo.pool(), q).await
+                privchat_logic::delivery::lookup(repo.embedded_pool()?, q).await
             }
         }
     };

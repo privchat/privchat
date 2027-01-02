@@ -21,7 +21,7 @@ use privchat_protocol::{
     CanonicalTimelineEvent, ContentMessageType, FlatBufferMessage, MessageSetting,
     PushMessageRequest, CANONICAL_TIMELINE_EVENT_SCHEMA_V1, CANONICAL_TIMELINE_PUSH_TOPIC_V1,
 };
-use sqlx::{FromRow, PgPool};
+use sqlx::FromRow;
 
 impl From<dispatch::Error> for ServerError {
     fn from(error: dispatch::Error) -> Self {
@@ -165,17 +165,17 @@ impl ClaimedDispatchRecipient {
 
 #[derive(Clone)]
 pub struct DispatchOutboxStore {
-    repository: Option<Arc<PgMessageRepository>>,
-    pool: Arc<PgPool>,
+    repository: Arc<PgMessageRepository>,
 }
 
 impl DispatchOutboxStore {
-    pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool, repository: None }
+    #[cfg(test)]
+    pub(crate) fn new(pool: Arc<sqlx::PgPool>) -> Self {
+        Self::for_repository(Arc::new(PgMessageRepository::new(pool)))
     }
 
-    pub(crate) fn for_repository(repo: Arc<PgMessageRepository>) -> Self {
-        Self { pool: Arc::new(repo.pool().clone()), repository: Some(repo) }
+    pub fn for_repository(repo: Arc<PgMessageRepository>) -> Self {
+        Self { repository: repo }
     }
 
     pub(crate) async fn claim_recovery_hint(
@@ -185,10 +185,10 @@ impl DispatchOutboxStore {
         user_id: i64,
         key_fingerprint: &str,
     ) -> Result<(RecoveryAudit, bool)> {
-        if let Some((remote, regional)) = self.remote_writer() {
+        if let Some((remote, regional)) = self.remote_writer()? {
             return Ok(dispatch::recovery::claim(&remote, regional, request_id, event_id, user_id, key_fingerprint).await?);
         }
-        Ok(dispatch::Store(&self.pool)
+        Ok(dispatch::Store(self.repository.embedded_pool()?)
             .claim_recovery_hint(request_id, event_id, user_id, key_fingerprint)
             .await?)
     }
@@ -200,10 +200,10 @@ impl DispatchOutboxStore {
         user_id: i64,
         notified_sessions: i32,
     ) -> Result<()> {
-        if let Some((remote, regional)) = self.remote_writer() {
+        if let Some((remote, regional)) = self.remote_writer()? {
             return Ok(dispatch::recovery::finish(&remote, regional, request_id, event_id, user_id, notified_sessions).await?);
         }
-        Ok(dispatch::Store(&self.pool)
+        Ok(dispatch::Store(self.repository.embedded_pool()?)
             .record_recovery_result(request_id, event_id, user_id, notified_sessions)
             .await?)
     }
@@ -264,12 +264,12 @@ impl DispatchOutboxStore {
         limit: i64,
         event_id: Option<i64>,
     ) -> Result<Vec<ClaimedEvent>> {
-        if let Some((remote, regional)) = self.remote_writer() {
+        if let Some((remote, regional)) = self.remote_writer()? {
             return dispatch::claim::remote(&remote, regional, event_id, limit).await
                 .map_err(|e| ServerError::Database(format!("dispatch claim failed: {e}")));
         }
         let token = (rand::random::<u64>() & i64::MAX as u64) as i64;
-        Ok(dispatch::Store(&self.pool)
+        Ok(dispatch::Store(self.repository.embedded_pool()?)
             .claim(owner, limit, event_id, token)
             .await?)
     }
@@ -318,11 +318,11 @@ impl DispatchOutboxStore {
             });
             planned_outcomes.push(outcome);
         }
-        let updated = if let Some((remote, regional)) = self.remote_writer() {
+        let updated = if let Some((remote, regional)) = self.remote_writer()? {
             dispatch::wire::remote(&remote, regional, &mut updates).await
                 .map_err(|e| ServerError::Database(format!("dispatch completion failed: {e}")))?
         } else {
-            dispatch::Store(&self.pool).complete(&updates).await?
+            dispatch::Store(self.repository.embedded_pool()?).complete(&updates).await?
         };
         Ok(updated
             .into_iter()
@@ -337,23 +337,16 @@ impl DispatchOutboxStore {
             .collect())
     }
 
-    fn remote_writer(&self) -> Option<(privchat_internal::directory_link::moderation::Remote<'_>, bool)> {
-        let repo = self.repository.as_ref()?;
-        let regional = crate::regional::enabled();
-        let view = if regional { repo.receipt_view.get() } else { repo.commit_view.get() }?;
-        let remote = privchat_internal::directory_link::moderation::Remote {
-            view,
-            trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
-        };
-        Some((remote, regional))
+    fn remote_writer(&self) -> Result<Option<(privchat_internal::directory_link::moderation::Remote<'_>, bool)>> {
+        self.repository.configured_writer().map_err(crate::regional::failure)
     }
 
     async fn maintenance(&self, task: Maintenance, limit: i64, now_ms: i64) -> Result<u64> {
-        if let Some((remote, regional)) = self.remote_writer() {
+        if let Some((remote, regional)) = self.remote_writer()? {
             return dispatch::wire::maintain(&remote, regional, task, limit).await
                 .map_err(|e| ServerError::Database(format!("dispatch maintenance failed: {e}")));
         }
-        let store = dispatch::Store(&self.pool);
+        let store = dispatch::Store(self.repository.embedded_pool()?);
         Ok(match task {
             Maintenance::Expire => store.expire_exhausted_leases(limit).await?,
             Maintenance::Reconcile => store.reconcile_terminal_parents(limit).await?,
@@ -398,7 +391,6 @@ pub struct CommittedTimelineDeliveryService {
 
 impl CommittedTimelineDeliveryService {
     pub fn new(
-        pool: Arc<PgPool>,
         message_router: Arc<MessageRouter>,
         message_repository: Arc<PgMessageRepository>,
         offline_queue: Arc<OfflineQueueService>,
@@ -406,7 +398,7 @@ impl CommittedTimelineDeliveryService {
         worker_id: impl Into<String>,
     ) -> Self {
         Self {
-            store: DispatchOutboxStore { pool, repository: Some(message_repository.clone()) },
+            store: DispatchOutboxStore::for_repository(message_repository.clone()),
             message_router,
             message_repository,
             offline_queue,
@@ -717,23 +709,12 @@ impl CommittedTimelineDeliveryService {
     }
 
     async fn notice_batch(&self) -> anyhow::Result<usize> {
-        let regional = crate::regional::enabled();
-        let view = if regional {
-            self.message_repository.receipt_view.get()
-        } else {
-            self.message_repository.commit_view.get()
-        };
-        let link = view.map(|view| {
-            privchat_internal::directory_link::moderation::Remote {
-                view,
-                trace: uuid::Uuid::new_v4(),
-            }
-        });
+        let writer = self.store.remote_writer()?;
         let queue = async |request| -> anyhow::Result<Batch> {
-            match &link {
-                Some(remote) if regional => notices::remote(remote, request).await,
-                Some(remote) => notices::remote_standalone(remote, request).await,
-                None => notices::execute(&self.store.pool, uuid::Uuid::nil(), request).await,
+            match &writer {
+                Some((remote, true)) => notices::remote(remote, request).await,
+                Some((remote, false)) => notices::remote_standalone(remote, request).await,
+                None => notices::execute(self.store.repository.embedded_pool()?, uuid::Uuid::nil(), request).await,
             }
         };
         let batch = queue(Request::Claim).await?;
@@ -1139,15 +1120,15 @@ mod tests {
     async fn cleanup(store: &DispatchOutboxStore) {
         let _ = sqlx::query("DELETE FROM privchat_message_dispatch_outbox WHERE event_id = $1")
             .bind(EVENT_ID)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await;
         let _ = sqlx::query("DELETE FROM privchat_commit_log WHERE id = $1")
             .bind(EVENT_ID)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await;
         let _ = sqlx::query("DELETE FROM privchat_channels WHERE channel_id = $1")
             .bind(CHANNEL_ID)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await;
     }
 
@@ -1164,7 +1145,7 @@ mod tests {
             .bind(user_id)
             .bind(format!("p5{}", user_id % 1_000_000))
             .bind(format!("qp5{}", user_id % 1_000_000))
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await
             .unwrap();
         }
@@ -1178,7 +1159,7 @@ mod tests {
         .bind(CHANNEL_ID)
         .bind(SENDER_ID)
         .bind(RECIPIENT_ID)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
 
@@ -1206,7 +1187,7 @@ mod tests {
         .bind(SENDER_ID)
         .bind(CANONICAL_TIMELINE_EVENT_SCHEMA_V1 as i16)
         .bind(event.encode_fb().unwrap())
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         sqlx::query(
@@ -1221,7 +1202,7 @@ mod tests {
         .bind(CHANNEL_ID)
         .bind(SENDER_ID)
         .bind(now)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         for user_id in [SENDER_ID, RECIPIENT_ID] {
@@ -1234,7 +1215,7 @@ mod tests {
             )
             .bind(EVENT_ID)
             .bind(user_id)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await
             .unwrap();
         }
@@ -1254,7 +1235,7 @@ mod tests {
         )
         .bind(EVENT_ID)
         .bind(RECIPIENT_ID)
-        .execute(&*store.pool)
+        .execute(store.repository.pool())
         .await
         .unwrap();
         let mut claimed = Vec::new();
@@ -1303,7 +1284,7 @@ mod tests {
         };
         seed_outbox(&store).await;
         sqlx::query("UPDATE privchat_message_dispatch_recipient SET attempts=3 WHERE event_id=$1 AND user_id=$2")
-            .bind(EVENT_ID).bind(RECIPIENT_ID).execute(&*store.pool).await.unwrap();
+            .bind(EVENT_ID).bind(RECIPIENT_ID).execute(store.repository.pool()).await.unwrap();
         let mut events = store
             .claim_groups("worker", 2, Some(EVENT_ID))
             .await
@@ -1389,7 +1370,7 @@ mod tests {
         )
         .bind(EVENT_ID)
         .bind(claims[0].user_id)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert!(lease_cleared);
@@ -1407,7 +1388,7 @@ mod tests {
             "UPDATE privchat_message_dispatch_recipient SET next_attempt_at = 0 WHERE event_id = $1 AND state = 0",
         )
         .bind(EVENT_ID)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         let retried = store
@@ -1430,7 +1411,7 @@ mod tests {
             "SELECT status, dispatched_at FROM privchat_message_dispatch_outbox WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(parent.0, 1);
@@ -1465,7 +1446,7 @@ mod tests {
             "UPDATE privchat_message_dispatch_recipient SET lease_until = 0 WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(
@@ -1501,7 +1482,7 @@ mod tests {
             "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(status, 1);
@@ -1521,7 +1502,7 @@ mod tests {
         assert!(matches!(claim().await, Err(ServerError::NotFound(_))));
         sqlx::query("UPDATE privchat_message_dispatch_recipient SET state = 3 WHERE event_id = $1")
             .bind(EVENT_ID)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await
             .unwrap();
 
@@ -1547,13 +1528,13 @@ mod tests {
         // Keep the old DEAD row but change current channel membership.
         sqlx::query("INSERT INTO privchat_users (user_id, username, display_name, qr_key) VALUES ($1, 'dispatch-other', 'Other', 'dispatch-other') ON CONFLICT (user_id) DO NOTHING")
             .bind(RECIPIENT_ID + 9)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await
             .unwrap();
         sqlx::query("UPDATE privchat_channels SET direct_user2_id = $2 WHERE channel_id = $1")
             .bind(CHANNEL_ID)
             .bind(RECIPIENT_ID + 9)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await
             .unwrap();
         assert!(matches!(
@@ -1569,13 +1550,13 @@ mod tests {
         ));
         let dead: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM privchat_message_dispatch_recipient WHERE event_id = $1 AND state = 3")
             .bind(EVENT_ID)
-            .fetch_one(store.pool.as_ref())
+            .fetch_one(store.repository.pool())
             .await
             .unwrap();
         assert_eq!(dead, 2, "hint recovery must not reset outbox state");
         sqlx::query("DELETE FROM privchat_timeline_recovery_audit WHERE request_id = $1")
             .bind(id)
-            .execute(store.pool.as_ref())
+            .execute(store.repository.pool())
             .await
             .unwrap();
         cleanup(&store).await;
@@ -1593,7 +1574,7 @@ mod tests {
         )
         .bind(EVENT_ID)
         .bind(MAX_ATTEMPTS - 1)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         let claims = store
@@ -1608,7 +1589,7 @@ mod tests {
                 "SELECT state FROM privchat_message_dispatch_recipient WHERE event_id = $1 ORDER BY user_id",
             )
             .bind(EVENT_ID)
-            .fetch_all(store.pool.as_ref())
+            .fetch_all(store.repository.pool())
         };
         assert_eq!(
             states().await.unwrap(),
@@ -1620,7 +1601,7 @@ mod tests {
             "UPDATE privchat_message_dispatch_recipient SET lease_until = 0 WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         store.maintain_outbox(1).await.unwrap();
@@ -1633,7 +1614,7 @@ mod tests {
         assert_eq!(states().await.unwrap(), [3, 3]);
         let status: i16 = sqlx::query_scalar(
             "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
-        ).bind(EVENT_ID).fetch_one(&*store.pool).await.unwrap();
+        ).bind(EVENT_ID).fetch_one(store.repository.pool()).await.unwrap();
         assert_eq!(status, 2, "expiry must finalize the parent before the repair sweep");
         store.maintain_outbox(100).await.unwrap();
         assert!(store
@@ -1652,7 +1633,7 @@ mod tests {
             "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(status, 2);
@@ -1697,7 +1678,7 @@ mod tests {
                     "UPDATE privchat_message_dispatch_recipient SET next_attempt_at = 0 WHERE event_id = $1 AND state = 0",
                 )
                 .bind(EVENT_ID)
-                .execute(store.pool.as_ref())
+                .execute(store.repository.pool())
                 .await
                 .unwrap();
             }
@@ -1707,14 +1688,14 @@ mod tests {
             "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         let dead_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM privchat_message_dispatch_recipient WHERE event_id = $1 AND state = 3",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(parent_status, 2);
@@ -1749,11 +1730,11 @@ mod tests {
         sqlx::query(&format!(
             "ALTER TABLE privchat_message_dispatch_outbox ADD CONSTRAINT {constraint}
              CHECK (event_id <> {EVENT_ID} OR status = 0) NOT VALID"
-        )).execute(&*store.pool).await.unwrap();
+        )).execute(store.repository.pool()).await.unwrap();
         let rejected = store.complete(&claims[1], sent, None).await;
         sqlx::query(&format!(
             "ALTER TABLE privchat_message_dispatch_outbox DROP CONSTRAINT {constraint}"
-        )).execute(&*store.pool).await.unwrap();
+        )).execute(store.repository.pool()).await.unwrap();
         assert!(rejected.is_err());
         assert_eq!(
             store.complete(&claims[1], sent, None).await.unwrap(),
@@ -1800,7 +1781,7 @@ mod tests {
             "SELECT status FROM privchat_message_dispatch_outbox WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(status, 1);
@@ -1822,7 +1803,7 @@ mod tests {
         )
         .bind(EVENT_ID)
         .bind(now - DISPATCHED_RETENTION_MS - 1)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(store.cleanup_retained(now, 10).await.unwrap(), 1);
@@ -1830,7 +1811,7 @@ mod tests {
             "SELECT COUNT(*) FROM privchat_message_dispatch_recipient WHERE event_id = $1",
         )
         .bind(EVENT_ID)
-        .fetch_one(store.pool.as_ref())
+        .fetch_one(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(recipient_count, 0, "recipient rows must cascade-delete");
@@ -1841,7 +1822,7 @@ mod tests {
         )
         .bind(EVENT_ID)
         .bind(now - DISPATCHED_RETENTION_MS - 1)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(
@@ -1854,7 +1835,7 @@ mod tests {
         )
         .bind(EVENT_ID)
         .bind(now - DEAD_RETENTION_MS - 1)
-        .execute(store.pool.as_ref())
+        .execute(store.repository.pool())
         .await
         .unwrap();
         assert_eq!(store.cleanup_retained(now, 10).await.unwrap(), 1);

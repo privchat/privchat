@@ -153,7 +153,7 @@ pub(crate) async fn sample_dispatch_backlog(repo: &crate::repository::message_re
     let sample = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         match repo.configured_writer()? {
             Some((remote, regional)) => backlog::remote(&remote, regional).await,
-            None => backlog::sample(repo.pool()).await,
+            None => backlog::sample(repo.embedded_pool()?).await,
         }
     }).await;
     let up = metrics::gauge!("privchat_timeline_dispatch_backlog_sample_ok");
@@ -258,8 +258,8 @@ impl Drop for DurationRecorder {
 /// 附件下载授权通过一次。`via_legacy_fallback=true` 表示候选消息是靠老的
 /// `business_id` 单点绑定找到的，而不是引用表——**这个计数归零才代表回填补齐**
 /// （MEDIA_REFERENCE_AND_FORWARD_SPEC §10.1）。
-pub fn record_file_access_authorized(source: crate::service::attachment_authorization::CandidateSource) {
-    use crate::service::attachment_authorization::CandidateSource;
+pub fn record_file_access_authorized(source: privchat_internal::file_access::CandidateSource) {
+    use privchat_internal::file_access::CandidateSource;
     let label = match source {
         CandidateSource::ReferenceTable => "reference_table",
         CandidateSource::LegacyBusinessId => "legacy_business_id",

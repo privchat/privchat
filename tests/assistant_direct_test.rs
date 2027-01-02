@@ -245,7 +245,7 @@ async fn cursor_orders_by_committed_pts_not_smid_and_stops_at_projection_gap() {
     assert!(repo.find_by_channel_pts(channel + 1, 2).await.unwrap().is_none());
     assert_eq!(repo.list_by_channel(channel, 2, None).await.unwrap().len(), 2);
     assert!(repo.list_by_channel(channel, 3, Some(0)).await.unwrap().is_empty());
-    let reads = privchat_logic::channel::entities::Reads::Embedded(repo.pool());
+    let reads = privchat_logic::channel::entities::Reads::Embedded(&pool);
     let after_page = |channel, after, limit| {
         let reads = &reads;
         async move {
@@ -524,7 +524,6 @@ async fn real_service_commit_and_router_never_deliver_chat_to_same_uid_agent_nod
     let repo = Arc::new(PgMessageRepository::new(pool.clone()));
     let offline = Arc::new(OfflineQueueService::new(redis));
     let delivery = Arc::new(CommittedTimelineDeliveryService::new(
-        pool.clone(),
         router.clone(),
         repo.clone(),
         offline.clone(),

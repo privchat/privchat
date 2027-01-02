@@ -57,7 +57,7 @@ pub(crate) async fn commit(
     let remote = if regional {
         view
     } else {
-        repo.commit_view.get()
+        repo.commit_view()
     }
     .map(|view| Remote {
         view,
@@ -66,7 +66,7 @@ pub(crate) async fn commit(
     if regional {
         let image = match remote {
             Some(client) => decode_plan(&client.group_join(ids, true).await?, ids)?,
-            None => join_notice::plan(repo.pool(), ids).await?,
+            None => join_notice::plan(repo.embedded_pool()?, ids).await?,
         };
         let Some(image) = image else { return Ok(None) };
         image.submit_projected().await?;
@@ -74,7 +74,7 @@ pub(crate) async fn commit(
     } else {
         let inserted = match remote {
             Some(client) => decode_commit(&client.group_join(ids, false).await?, ids[2])?,
-            None => join_notice::standalone(repo.pool(), ids).await?,
+            None => join_notice::standalone(repo.embedded_pool()?, ids).await?,
         };
         Ok(inserted.then_some(id))
     }

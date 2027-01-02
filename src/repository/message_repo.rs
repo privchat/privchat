@@ -54,12 +54,18 @@ pub trait MessageRepository: Send + Sync {
 
 }
 
-/// 消息仓库 (PostgreSQL 实现)
+use privchat_internal::directory_agent::View;
+
+#[derive(Clone)]
+enum Backend {
+    Embedded(Arc<PgPool>),
+    Standalone(View),
+    Regional(View),
+}
+
 #[derive(Clone)]
 pub struct PgMessageRepository {
-    pub(crate) commit_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
-    pub(crate) receipt_view: Arc<std::sync::OnceLock<privchat_internal::directory_agent::View>>,
-    pool: Arc<PgPool>,
+    backend: Backend,
     pub(crate) waiting: Arc<crate::regional::channel_batch::Waiting>,
 }
 
@@ -97,12 +103,34 @@ use privchat_logic::timeline::PROJECT_CHANNEL_MESSAGE_HEAD_SQL;
 impl PgMessageRepository {
     /// 创建新的消息仓库
     pub fn new(pool: Arc<PgPool>) -> Self {
-        Self { pool, commit_view: Default::default(), receipt_view: Default::default(), waiting: Default::default() }
+        Self { backend: Backend::Embedded(pool), waiting: Default::default() }
+    }
+
+    pub fn bind(view: Option<View>, regional: bool, pool: impl FnOnce() -> Arc<PgPool>) -> anyhow::Result<Self> {
+        let Some(view) = view else { return Ok(Self::new(pool())); };
+        anyhow::ensure!(view.remote_moderation() && view.remote_moderation_plans() == regional,
+            "message authority mode mismatch");
+        let backend = if regional { Backend::Regional(view) } else { Backend::Standalone(view) };
+        Ok(Self { backend, waiting: Default::default() })
+    }
+
+    pub(crate) fn commit_view(&self) -> Option<&View> {
+        match &self.backend {
+            Backend::Standalone(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn receipt_view(&self) -> Option<&View> {
+        match &self.backend {
+            Backend::Regional(view) => Some(view),
+            _ => None,
+        }
     }
 
     pub(crate) fn configured_writer(&self) -> anyhow::Result<Option<(privchat_internal::directory_link::moderation::Remote<'_>, bool)>> {
         let regional = crate::regional::enabled();
-        let view = match (regional, self.commit_view.get(), self.receipt_view.get()) {
+        let view = match (regional, self.commit_view(), self.receipt_view()) {
             (_, None, None) => return Ok(None),
             (false, Some(view), None) | (true, None, Some(view)) => view,
             _ => anyhow::bail!("message writer mode mismatch"),
@@ -113,9 +141,16 @@ impl PgMessageRepository {
         }, regional)))
     }
 
-    /// 获取数据库连接池（用于管理 API）
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
+    pub(crate) fn embedded_pool(&self) -> crate::error::Result<&PgPool> {
+        match &self.backend {
+            Backend::Embedded(pool) => Ok(pool),
+            _ => Err(crate::ServerError::ServiceUnavailable("Logic owns message storage".into())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pool(&self) -> &PgPool {
+        self.embedded_pool().expect("embedded fixture")
     }
 
     /// Persist a direct-message Delivered receipt. The INSERT itself verifies
@@ -151,23 +186,27 @@ impl PgMessageRepository {
             return crate::regional::delivery::record(self, channel, request)
                 .await.map_err(crate::regional::failure);
         }
-        let result = if let Some(view) = self.commit_view.get() {
+        let result = if let Some(view) = self.commit_view() {
             let link = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
             };
             privchat_logic::delivery::remote_standalone(&link, request, channel).await
         } else {
-            privchat_logic::delivery::standalone(self.pool(), request, channel).await
+            privchat_logic::delivery::standalone(self.embedded_pool().map_err(|e| DatabaseError::Database(e.to_string()))?, request, channel).await
         };
         result.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
     }
 
-    fn projected_reads(&self) -> Result<privchat_logic::channel::entities::Reads<'_>, DatabaseError> {
-        let remote = self.configured_writer()
-            .map_err(|e| DatabaseError::Database(e.to_string()))?
-            .map(|(link, _)| link);
-        Ok(privchat_logic::channel::entities::Reads::bind(remote, || self.pool()))
+    pub(crate) fn projected_reads(&self) -> Result<privchat_logic::channel::entities::Reads<'_>, DatabaseError> {
+        use privchat_logic::channel::entities::Reads;
+        match &self.backend {
+            Backend::Embedded(pool) => Ok(Reads::Embedded(pool)),
+            _ => match self.configured_writer().map_err(|e| DatabaseError::Database(e.to_string()))? {
+                Some((link, _)) => Ok(Reads::Linked(link)),
+                None => Err(DatabaseError::Database("missing message authority".into())),
+            },
+        }
     }
 
     pub async fn find_message_by_dedup_key(&self, key: &str) -> Result<Option<Message>, DatabaseError> {
@@ -226,7 +265,7 @@ impl PgMessageRepository {
         request: AtomicMessageCommitRequest,
         guard: Option<message_commit::SenderGuard>,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
-        if let Some(view) = self.commit_view.get() {
+        if let Some(view) = self.commit_view() {
             let remote = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4),
@@ -234,7 +273,7 @@ impl PgMessageRepository {
             // A transport failure can follow COMMIT. Never reissue locally.
             return Ok(message_commit::wire::commit(remote, request, guard).await?);
         }
-        Ok(message_commit::standalone(&self.pool, request, guard).await?)
+        Ok(message_commit::standalone(self.embedded_pool().map_err(|e| DatabaseError::Database(e.to_string()))?, request, guard).await?)
     }
 
     /// Logic owns the full write set. The caller retains the outer transaction
@@ -308,7 +347,7 @@ impl PgMessageRepository {
             "SELECT array_to_string(tsvector_to_array(privchat_search_tokens($1)), ' & ')",
         )
         .bind(raw_query)
-        .fetch_one(self.pool.as_ref())
+        .fetch_one(self.pool())
         .await
         .map_err(|e| DatabaseError::Database(format!("tokenize query failed: {}", e)))?;
         Ok(row.0.unwrap_or_default())
@@ -1492,15 +1531,15 @@ mod client_search_tests {
         for ch in [CH_MINE, CH_OTHER] {
             let _ = sqlx::query("DELETE FROM privchat_messages WHERE channel_id = $1")
                 .bind(ch as i64)
-                .execute(repo.pool.as_ref())
+                .execute(repo.pool())
                 .await;
             let _ = sqlx::query("DELETE FROM privchat_channel_participants WHERE channel_id = $1")
                 .bind(ch as i64)
-                .execute(repo.pool.as_ref())
+                .execute(repo.pool())
                 .await;
             let _ = sqlx::query("DELETE FROM privchat_channels WHERE channel_id = $1")
                 .bind(ch as i64)
-                .execute(repo.pool.as_ref())
+                .execute(repo.pool())
                 .await;
         }
     }
@@ -1514,7 +1553,7 @@ mod client_search_tests {
         .bind(user_id as i64)
         .bind(format!("st{}", user_id % 1_000_000))
         .bind(format!("qs{}", user_id % 1_000_000))
-        .execute(repo.pool.as_ref())
+        .execute(repo.pool())
         .await
         .expect("ensure user");
     }
@@ -1530,7 +1569,7 @@ mod client_search_tests {
         .bind(channel_id as i64)
         .bind(u1 as i64)
         .bind(u2 as i64)
-        .execute(repo.pool.as_ref())
+        .execute(repo.pool())
         .await
         .expect("insert channel");
         for uid in [u1, u2] {
@@ -1541,7 +1580,7 @@ mod client_search_tests {
             )
             .bind(channel_id as i64)
             .bind(uid as i64)
-            .execute(repo.pool.as_ref())
+            .execute(repo.pool())
             .await
             .expect("insert participant");
         }
@@ -1572,7 +1611,7 @@ mod client_search_tests {
         sqlx::query(
             "INSERT INTO privchat_channels (channel_id, channel_type, direct_user1_id, direct_user2_id)              VALUES ($1, 0, $2, $3)")
             .bind(CH_DIRECT as i64).bind(DU1 as i64).bind(DU2 as i64)
-            .execute(repo.pool.as_ref()).await.expect("insert channel");
+            .execute(repo.pool()).await.expect("insert channel");
         let kw = "directauthfix测试标记";
         ensure_user(&repo, USER_B).await; // insert_msg uses this sender even in an isolated run.
         insert_msg(
@@ -1613,7 +1652,7 @@ mod client_search_tests {
         ensure_user(&repo, DSTRAY).await;
         sqlx::query("INSERT INTO privchat_channel_participants (channel_id, user_id, role) VALUES ($1, $2, 2)")
             .bind(CH_DIRECT as i64).bind(DSTRAY as i64)
-            .execute(repo.pool.as_ref()).await.expect("insert stray participant");
+            .execute(repo.pool()).await.expect("insert stray participant");
         assert!(repo.search_visible_raw(DSTRAY, Some(CH_DIRECT), kw, &format!("%{}%", kw), None, 10)
             .await.unwrap().is_empty());
         let stray = repo
@@ -1636,7 +1675,7 @@ mod client_search_tests {
         ] {
             let _ = sqlx::query(&format!("DELETE FROM {} WHERE channel_id = $1", tbl))
                 .bind(ch as i64)
-                .execute(repo.pool.as_ref())
+                .execute(repo.pool())
                 .await;
         }
     }
@@ -1662,7 +1701,7 @@ mod client_search_tests {
         .bind(content)
         .bind(created_at)
         .bind(revoked)
-        .execute(repo.pool.as_ref())
+        .execute(repo.pool())
         .await
         .expect("insert message");
     }
@@ -1778,25 +1817,25 @@ mod client_search_tests {
         clean_channel(&repo, CH_GROUP).await;
         let _ = sqlx::query("DELETE FROM privchat_groups WHERE group_id = $1")
             .bind(GID as i64)
-            .execute(repo.pool.as_ref())
+            .execute(repo.pool())
             .await;
         sqlx::query("INSERT INTO privchat_groups (group_id, name, owner_id, qr_key) VALUES ($1, 'g', $2, $3)")
             .bind(GID as i64).bind(USER_B as i64).bind(format!("qg{}", GID % 1_000_000))
-            .execute(repo.pool.as_ref()).await.expect("insert group");
+            .execute(repo.pool()).await.expect("insert group");
         sqlx::query(
             "INSERT INTO privchat_channels (channel_id, channel_type, group_id) VALUES ($1, 1, $2)",
         )
         .bind(CH_GROUP as i64)
         .bind(GID as i64)
-        .execute(repo.pool.as_ref())
+        .execute(repo.pool())
         .await
         .expect("insert group channel");
         sqlx::query("INSERT INTO privchat_channel_participants (channel_id, user_id, role) VALUES ($1, $2, 2)")
             .bind(CH_GROUP as i64).bind(USER_A as i64)
-            .execute(repo.pool.as_ref()).await.expect("insert group participant");
+            .execute(repo.pool()).await.expect("insert group participant");
         sqlx::query("INSERT INTO privchat_group_members (group_id, user_id, role) VALUES ($1, $2, 2)")
             .bind(GID as i64).bind(USER_A as i64)
-            .execute(repo.pool.as_ref()).await.expect("insert active group member");
+            .execute(repo.pool()).await.expect("insert active group member");
         let gkw = "groupleavemark测试标记";
         insert_msg(
             &repo,
@@ -1826,7 +1865,7 @@ mod client_search_tests {
         // 退群(left_at=1) → GLOBAL 不可见(群认 participants，无 direct 兜底)
         sqlx::query("UPDATE privchat_channel_participants SET left_at = 1 WHERE channel_id = $1 AND user_id = $2")
             .bind(CH_GROUP as i64).bind(USER_A as i64)
-            .execute(repo.pool.as_ref()).await.expect("mark left");
+            .execute(repo.pool()).await.expect("mark left");
         assert!(repo.search_visible_raw(USER_A, Some(CH_GROUP), gkw, &gpat, None, 10)
             .await.unwrap().is_empty());
         let after_leave = repo
@@ -1841,7 +1880,7 @@ mod client_search_tests {
         clean_channel(&repo, CH_GROUP).await;
         let _ = sqlx::query("DELETE FROM privchat_groups WHERE group_id = $1")
             .bind(GID as i64)
-            .execute(repo.pool.as_ref())
+            .execute(repo.pool())
             .await;
         cleanup(&repo).await;
     }
@@ -1849,15 +1888,15 @@ mod client_search_tests {
     async fn cleanup_around(repo: &PgMessageRepository) {
         let _ = sqlx::query("DELETE FROM privchat_messages WHERE channel_id = $1")
             .bind(CH_AROUND as i64)
-            .execute(repo.pool.as_ref())
+            .execute(repo.pool())
             .await;
         let _ = sqlx::query("DELETE FROM privchat_channel_participants WHERE channel_id = $1")
             .bind(CH_AROUND as i64)
-            .execute(repo.pool.as_ref())
+            .execute(repo.pool())
             .await;
         let _ = sqlx::query("DELETE FROM privchat_channels WHERE channel_id = $1")
             .bind(CH_AROUND as i64)
-            .execute(repo.pool.as_ref())
+            .execute(repo.pool())
             .await;
     }
 
