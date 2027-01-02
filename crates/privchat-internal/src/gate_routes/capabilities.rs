@@ -105,7 +105,7 @@ impl Publication {
 }
 
 #[derive(Debug)]
-pub struct SessionRoutes(Box<[u16]>, Membership);
+pub struct SessionRoutes(Box<[u16]>, Membership, bool);
 
 impl SessionRoutes {
     /// Process only the metadata of a successful, bound authorization exchange.
@@ -124,13 +124,13 @@ impl SessionRoutes {
             let len = u16::from_be_bytes([*hi, *lo]) as usize;
             let (value, tail) = rest.split_at_checked(len).ok_or(Error::Metadata)?;
             match *tag {
-                0x90 if offer.is_none() => offer = Some(value),
-                0x90..=0x92 => return Err(Error::Metadata),
+                0x90 | 0x93 if offer.is_none() => offer = Some((*tag == 0x93, value)),
+                0x90..=0x94 => return Err(Error::Metadata),
                 _ => {}
             }
             metadata = tail;
         }
-        let Some(value) = offer else {
+        let Some((selective, value)) = offer else {
             return Ok(None);
         };
         let len = value.len();
@@ -143,16 +143,26 @@ impl SessionRoutes {
             .chunks_exact(2)
             .map(|v| u16::from_be_bytes([v[0], v[1]]))
             .collect();
-        let session = match Self::negotiate(&digest, &ids, allow, logic, msg) {
-            Ok(session) if session.ids() == ids => session,
+        let mut session = match Self::negotiate(&digest, &ids, allow, logic, msg) {
+            Ok(session) if selective || session.ids() == ids => session,
             Ok(_) | Err(Error::Unpublished) => return Ok(None),
             Err(e) => return Err(e),
         };
+        session.2 = selective;
+        let len = 32 + session.ids().len() * 2;
         let mut ack = Vec::with_capacity(len + 3);
-        ack.push(0x92);
+        ack.push(if selective { 0x94 } else { 0x92 });
         ack.extend_from_slice(&(len as u16).to_be_bytes());
-        ack.extend_from_slice(value);
+        ack.extend_from_slice(&value[..32]);
+        for id in session.ids() {
+            ack.extend_from_slice(&id.to_be_bytes());
+        }
         Ok(Some((session, ack)))
+    }
+
+    /// Only v2 allows unmarked RPCs to retain their original Msg ingress.
+    pub fn allows_unmarked(&self) -> bool {
+        self.2
     }
 
     pub fn negotiate(
@@ -178,7 +188,7 @@ impl SessionRoutes {
             return Err(Error::Unpublished);
         }
         let membership = Membership::validated(&ids);
-        Ok(Self(ids, membership))
+        Ok(Self(ids, membership, false))
     }
 
     pub fn ids(&self) -> &[u16] {
@@ -206,6 +216,34 @@ mod tests {
     use super::super::{methods::*, TABLE_SHA256 as HASH};
     use super::*;
     use Service::*;
+
+    #[test]
+    fn selective_offer_never_changes_strict_sessions() {
+        let allowed = [STICKER_PACKAGE_LIST, STICKER_PACKAGE_DETAIL];
+        let logic = Publication::local(Logic, &allowed, &allowed);
+        let msg = Publication::local(Msg, &[], &[]);
+        let auth = |b: &[u8]| SessionRoutes::authorize(b, &allowed, &logic, &msg);
+        let mut offer = vec![0x90, 0, 38];
+        offer.extend(hex::decode(HASH).unwrap());
+        offer.extend([0, 75, 0, 94, 0, 95]);
+        assert!(auth(&offer).unwrap().is_none());
+        let strict = offer.clone();
+        offer[0] = 0x93;
+        assert!(auth(&[strict, offer.clone()].concat()).is_err());
+        let (routes, ack) = auth(&offer).unwrap().unwrap();
+        assert!(routes.allows_unmarked());
+        assert_eq!(&ack[..3], &[0x94, 0, 36]);
+        assert_eq!(&ack[35..], &[0, 94, 0, 95]);
+        assert!(routes.request(17, &[0x91, 0, 2, 0, 75]).is_err());
+        assert!(routes.request(17, &[0x91, 0, 2, 0, 94]).is_ok());
+        assert!(routes.request(17, &ack).is_err());
+        assert!(auth(&ack).is_err());
+        offer[36] = 94;
+        assert!(auth(&offer).is_err());
+        let mut exact = ack;
+        exact[0] = 0x90;
+        assert!(!auth(&exact).unwrap().unwrap().0.allows_unmarked());
+    }
 
     #[test]
     fn membership_matches_sorted_ids_for_every_wire_value() {

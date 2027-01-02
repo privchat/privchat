@@ -5,10 +5,11 @@ use gate_routes::{Publication, Service, SessionRoutes};
 use tokio::sync::watch;
 
 pub(super) const AUTH: u8 = 1;
+pub(super) const AUTH_RESPONSE: u8 = 2;
 pub(super) const RPC: u8 = directory_link::catalog::BIZ;
 pub(super) type Channel = watch::Receiver<Option<Arc<CatalogLink>>>;
 pub(super) struct Session {
-    routes: SessionRoutes,
+    pub(super) routes: SessionRoutes,
     link: Weak<CatalogLink>,
 }
 

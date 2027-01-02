@@ -132,9 +132,9 @@ impl RemoteMsgBackend {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         ensure!(remaining.as_millis() > 0, "expired Gate request");
         let _permit = self.requests.clone().try_acquire_owned()?;
-        if snapshot.pinned.is_some() {
+        if let Some(session) = &snapshot.pinned {
             ensure!(p.biz_type() != catalog::AUTH, "reauthorization requires reconnect");
-            if p.biz_type() == catalog::RPC {
+            if p.biz_type() == catalog::RPC && !(session.routes.allows_unmarked() && p.metadata().is_empty()) {
                 let reply = r.context("one-way catalog RPC")?;
                 let body = self.catalog_rpc(sid, &snapshot, &origin, p, trace, remaining).await?;
                 reply.respond(body).await?;
@@ -180,7 +180,7 @@ impl RemoteMsgBackend {
             }
             let mut options = SendOptions::new();
             let pinned = if let Some((session, ack)) = accepted {
-                options = options.metadata(ack);
+                options = options.biz_type(catalog::AUTH_RESPONSE).metadata(ack);
                 Some(session)
             } else {
                 None

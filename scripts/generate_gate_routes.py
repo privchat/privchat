@@ -26,6 +26,8 @@ def render(directory, client=False):
             ['0x90', 'rpc_route_offer_v1', '1', 'request', 'digest32+ids_be16'],
             ['0x91', 'rpc_route_id_v1', '17', 'request', 'id_be16'],
             ['0x92', 'rpc_route_accept_v1', '2', 'response', 'digest32+ids_be16'],
+            ['0x93', 'rpc_route_offer_v2', '1', 'request', 'digest32+ids_be16'],
+            ['0x94', 'rpc_route_accept_v2', '2', 'response', 'digest32+ids_be16'],
         ]:
             raise ValueError('review client metadata tags and directions before regeneration')
     if client:

@@ -175,12 +175,12 @@ enabled the probe reports five methods. Leave privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.
 
 The probe checks discovery only. Set `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate to
-open a separate mTLS business connection. Gate can confirm a fresh login only
-when Msg has returned a traced session binding and Logic covers the **entire**
-client offer. A client offering just 94 and 95 can then send marked sticker
-catalog RPCs directly through Gate to Logic. An unmarked RPC on a confirmed
-connection closes that session. Reconnect before reauthorizing. The standard
-Rust SDK's full-table offer remains on the compatible Msg path.
+open a separate mTLS business connection. After Msg returns a traced session binding, Gate
+can confirm the full offer for strict v1 clients or the published subset
+for selective v2 clients. With the Rust SDK feature `rpc-route-v2`, one
+connection can read privacy settings through Logic and send ordinary RPCs
+through Msg. The default SDK sends no offer. Reconnect before reauthorizing.
+See [negotiation and verification](docs/GATE_SERVICE_ROUTING.md#selective-sdk-routing).
 
 To exercise authenticated privacy and push preference reads, public RTC field checks, configuration reload,
 invalid configuration rejection and full-offer fallback after building the split binaries, native probe and SDK

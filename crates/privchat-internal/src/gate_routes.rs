@@ -80,7 +80,7 @@ impl Table {
             let len = u16::from_be_bytes([*hi, *lo]) as usize;
             let (value, tail) = rest.split_at_checked(len).ok_or(Error::Metadata)?;
             metadata = tail;
-            if matches!(*tag, 0x90 | 0x92) {
+            if matches!(*tag, 0x90 | 0x92..=0x94) {
                 return Err(Error::Direction);
             }
             if *tag == 0x91 {

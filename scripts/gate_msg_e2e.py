@@ -2097,6 +2097,11 @@ with ExitStack() as stack:
         print("verified new channel ID and sync versions above retired rows",floors,"->",actual)
         raise SystemExit(0)
     check_history = single_directory and "phase3" in args.phases.split(",")
+    selective = os.environ.get("PRIVCHAT_TEST_SELECTIVE_RPC") == "1"
+    if selective:
+        if not (check_history and catalog_test and "phase1" in args.phases.split(",")):
+            raise ValueError("selective RPC test requires standalone catalog and SDK phases 1 and 3")
+        sdk_env["PRIVCHAT_VERIFY_SELECTIVE_RPC"] = "1"
     if check_history:
         sdk_env["PRIVCHAT_VERIFY_HISTORY"] = "1"
         history_offset = (tmp/"postgres.log").stat().st_size
@@ -2128,6 +2133,14 @@ with ExitStack() as stack:
         raise RuntimeError(output[-1600:])
     if check_history:
         from directory_fixture import verify_sdk_history
+        if selective:
+            with (tmp/"postgres.log").open("rb") as stream:
+                stream.seek(history_offset)
+                reads = re.findall(rb"(?m)^logic-channels LOG:[ \t]+execute [^:\n]+: SELECT u.privacy_settings FROM privchat_users u JOIN privchat_devices d", stream.read())
+            if len(reads) < 3:
+                raise AssertionError(f"expected direct authenticated SDK privacy reads, got {len(reads)}")
+            sdk_env.pop("PRIVCHAT_VERIFY_SELECTIVE_RPC")
+            print("PASS selective SDK privacy reads on Logic alongside ordinary Msg RPC",flush=True)
         verify_sdk_history(tmp/"postgres.log", history_offset, output)
         print("PASS standalone SDK history and PTS via Logic", flush=True)
         if "phase33" in args.phases.split(","):

@@ -1,6 +1,23 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/2f5edd13af69e311294ec20cedb923baad3f86f0/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a fully supported client offer. A full-table offer stays on the compatibility path without a partial acknowledgement.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/3d2453ba6cd5d011b0d8852f62ad74b4751a8de1/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+
+### Selective SDK routing
+
+The Rust SDK feature `rpc-route-v2` offers the public table with tag 0x93.
+Gate confirms a nonempty intersection with tag 0x94. Only confirmed methods
+use 0x91. Empty RPC metadata keeps the normal authenticated Msg path.
+Nonempty RPC metadata must select a confirmed method. A failed marked call
+never retries on Msg. Gate does not inspect the RPC body. A missing confirmation
+keeps the original path. Strict v1 (0x90 and 0x92) still requires the entire
+offer and closes the session on an unmarked RPC after confirmation.
+
+Build the SDK accounts and chunked examples with `--features rpc-route-v2`.
+After building split binaries and the native probe, run
+`PRIVCHAT_TEST_GATE_CATALOG=1 PRIVCHAT_TEST_SELECTIVE_RPC=1 bash scripts/gate-msg-e2e.sh split --accounts-binary /absolute/path/to/accounts`.
+The test checks three authenticated SDK privacy reads in the Logic channel
+role's SQL log after the native probes finish, then verifies ordinary history
+and read cursor calls.
 
 ### Optional public call capabilities
 
@@ -45,7 +62,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/2f5edd13af69e311294ec20cedb923baad3f86f0/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/3d2453ba6cd5d011b0d8852f62ad74b4751a8de1/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|

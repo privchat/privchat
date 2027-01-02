@@ -104,6 +104,10 @@ async fn main() -> Result<()> {
             encode_message(&auth)?,
         )
         .await?;
+        if !auth.metadata().is_empty() {
+            ensure!(auth.biz_type() == MessageType::AuthorizationResponse as u8,
+                "wrong route confirmation direction");
+        }
         let bound: AuthorizationResponse = decode_message(auth.payload())?;
         ensure!(
             bound.success && bound.user_id == Some(account.user_id),
