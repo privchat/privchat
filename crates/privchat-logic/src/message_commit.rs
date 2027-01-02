@@ -113,9 +113,11 @@ const FIND_CLIENT_REGISTRY_MESSAGE_SQL: &str = r#"
                 m.created_at, m.updated_at, m.deleted, m.deleted_at,
                 m.revoked, m.revoked_at, m.revoked_by, m.read_detail_expires_at
             FROM privchat_client_msg_registry r
-            JOIN privchat_messages m ON m.message_id = r.server_msg_id
+            LEFT JOIN privchat_messages m ON m.message_id=r.server_msg_id
+              AND m.channel_id=r.channel_id AND m.sender_id=r.sender_id
+              AND m.pts=r.pts AND m.local_message_id=r.local_message_id
             WHERE r.sender_id = $1 AND r.device_id = $2 AND r.local_message_id = $3
-            LIMIT 1
+            LIMIT 2
             "#;
 
 /// 一组引用去重后的 file_id。绑定守卫按「文件」算，引用表按「角色」算。
@@ -286,12 +288,28 @@ pub(crate) fn message_from_row(row: MessageRow) -> Message {
     )
 }
 
+// A dangling LEFT JOIN fails decoding the required message columns. Only a
+// missing index is a miss. Ambiguous partition matches must not select a winner.
+fn unique_projected<T>(mut rows: Vec<T>) -> Result<Option<T>, CommitError> {
+    if rows.len() > 1 {
+        return Err(CommitError::Database("ambiguous projected message".into()));
+    }
+    Ok(rows.pop())
+}
+
 /// 按 dedup_key 查完整消息。
 pub async fn find_message_by_dedup_key(
     pool: &PgPool,
     dedup_key: &str,
 ) -> Result<Option<Message>, CommitError> {
-    let row = sqlx::query_as::<_, MessageRow>(
+    Ok(dedup_row(pool, dedup_key).await?.map(message_from_row))
+}
+
+async fn dedup_row<'a>(
+    db: impl sqlx::Executor<'a, Database = Postgres>,
+    dedup_key: &str,
+) -> Result<Option<MessageRow>, CommitError> {
+    let rows = sqlx::query_as::<_, MessageRow>(
         r#"
         SELECT
             m.message_id, m.channel_id, m.sender_id, m.pts, m.local_message_id,
@@ -299,18 +317,17 @@ pub async fn find_message_by_dedup_key(
             m.created_at, m.updated_at, m.deleted, m.deleted_at,
             m.revoked, m.revoked_at, m.revoked_by, m.read_detail_expires_at
         FROM privchat_message_dedup d
-        JOIN privchat_messages m ON m.message_id = d.message_id
+        LEFT JOIN privchat_messages m ON m.message_id = d.message_id
         WHERE d.dedup_key = $1
-        ORDER BY m.created_at DESC
-        LIMIT 1
+        LIMIT 2
         "#,
     )
     .bind(dedup_key)
-    .fetch_optional(pool)
+    .fetch_all(db)
     .await
     .map_err(|e| CommitError::Database(format!("Failed to query dedup message: {}", e)))?;
 
-    Ok(row.map(message_from_row))
+    unique_projected(rows)
 }
 
 pub async fn find_message_by_client_registry(
@@ -319,16 +336,27 @@ pub async fn find_message_by_client_registry(
     device_id: &str,
     local_message_id: u64,
 ) -> Result<Option<Message>, CommitError> {
-    let row = sqlx::query_as::<_, MessageRow>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
+    Ok(registry_row(pool, sender_id, device_id, local_message_id)
+        .await?
+        .map(|r| message_from_row(r.row)))
+}
+
+async fn registry_row<'a>(
+    db: impl sqlx::Executor<'a, Database = Postgres>,
+    sender_id: u64,
+    device_id: &str,
+    local_message_id: u64,
+) -> Result<Option<RegistryMessage>, CommitError> {
+    let rows = sqlx::query_as::<_, RegistryMessage>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
         .bind(sender_id as i64)
         .bind(device_id)
         .bind(local_message_id as i64)
-        .fetch_optional(pool)
+        .fetch_all(db)
         .await
         .map_err(|e| {
             CommitError::Database(format!("Failed to query client registry message: {e}"))
         })?;
-    Ok(row.map(message_from_row))
+    unique_projected(rows)
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -479,35 +507,12 @@ pub async fn create_message_in_transaction(
         .map_err(|e| CommitError::Database(format!("Failed to claim dedup_key: {}", e)))?;
 
         if claim.rows_affected() == 0 {
-            let existing = sqlx::query_as::<_, MessageRow>(
-                r#"
-                SELECT
-                    m.message_id, m.channel_id, m.sender_id, m.pts, m.local_message_id,
-                    m.content, m.message_type, m.metadata, m.reply_to_message_id,
-                    m.created_at, m.updated_at, m.deleted, m.deleted_at,
-                    m.revoked, m.revoked_at, m.revoked_by, m.read_detail_expires_at
-                FROM privchat_message_dedup d
-                JOIN privchat_messages m ON m.message_id = d.message_id
-                WHERE d.dedup_key = $1
-                ORDER BY m.created_at DESC
-                LIMIT 1
-                "#,
-            )
-            .bind(dedup_key)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| {
-                CommitError::Database(format!("Failed to fetch duplicate message: {}", e))
-            })?;
-
+            let existing = dedup_row(&mut *tx, dedup_key).await?;
             tx.rollback().await.map_err(|e| {
                 CommitError::Database(format!("Failed to roll back duplicate send: {e}"))
             })?;
             let message = existing.ok_or_else(|| {
-                CommitError::Database(format!(
-                    "dedup_key exists but message is missing: {}",
-                    dedup_key
-                ))
+                CommitError::Database("dedup index missing after conflict".into())
             })?;
             if message.channel_id != request.message.channel_id as i64
                 || message.sender_id != request.message.sender_id as i64
@@ -765,23 +770,13 @@ pub async fn create_message_in_transaction(
                 tx.rollback().await.map_err(|e| {
                     CommitError::Database(format!("Failed to roll back duplicate submit: {e}"))
                 })?;
-                let existing =
-                    sqlx::query_as::<_, RegistryMessage>(FIND_CLIENT_REGISTRY_MESSAGE_SQL)
-                        .bind(message.sender_id as i64)
-                        .bind(&claim.device_id)
-                        .bind(local_message_id as i64)
-                        .fetch_optional(&mut **parent)
-                        .await
-                        .map_err(|e| {
-                            CommitError::Database(format!(
-                                "Failed to query client registry message: {e}"
-                            ))
-                        })?
-                        .ok_or_else(|| {
-                            CommitError::Database(
-                                "client registry conflict without message projection".to_string(),
-                            )
-                        })?;
+                let existing = registry_row(
+                    &mut **parent, message.sender_id, &claim.device_id, local_message_id,
+                )
+                .await?
+                .ok_or_else(|| {
+                    CommitError::Database("client registry conflict without message projection".into())
+                })?;
                 let kind = existing.registry_kind;
                 let existing = message_from_row(existing.row);
                 if kind != request.channel_type

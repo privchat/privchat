@@ -956,6 +956,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let pages = EntityReads { pool: &pool, remote: Some(Remote { view: &lease, trace }) };
         let local_pages = EntityReads { pool: &pool, remote: None };
         let uid = owner as u64;
+        Box::pin(check_message_lookup(&pool, pages.remote.as_ref().unwrap(), group_id, owner)).await?;
         Box::pin(check_account_creation(&pool,&pages,true)).await?;
         Box::pin(check_admin_account(&pool,&pages,true)).await?;
         Box::pin(check_account_reads(&pool,&pages)).await?;
@@ -2885,6 +2886,7 @@ async fn check_standalone_receipts(
             view: remote.view, trace: Uuid::new_v4(),
         }),
     };
+    Box::pin(check_message_lookup(pool, remote, id, sender)).await?;
     assert_eq!(reads.badge(sender, None).await?, 7);
     assert_eq!(reads.badge(sender, Some(id)).await?, 7);
     assert_eq!(reads.badge(sender, Some(id + 1)).await?, 0);
@@ -4960,5 +4962,63 @@ async fn check_push_devices(
     }
     assert!(change(Delete).await?.is_none());
     assert!(reads.push_devices(user,Some(key)).await?.is_empty());
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
+async fn check_message_lookup(
+    pool: &PgPool,
+    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    channel: i64,
+    sender: i64,
+) -> Result<()> {
+    use privchat_logic::message_commit::wire::lookup::Lookup::*;
+    let closed = PgPool::connect_lazy("postgres://localhost/unused")?;
+    closed.close().await;
+    let reads = privchat_logic::channel::entities::Reads {
+        pool: &closed,
+        remote: Some(privchat_internal::directory_link::moderation::Remote {
+            view: remote.view, trace: Uuid::new_v4(),
+        }),
+    };
+    let id = 710000000000000001i64;
+    let key = format!("probe:{channel}");
+    let device = Uuid::new_v4().to_string();
+    let by_key = || reads.projected_one(Dedup(key.clone()));
+    let claim = || reads.projected_one(Registry(sender as u64, device.clone(), u64::MAX));
+    assert!(by_key().await?.is_none() && claim().await?.is_none());
+    sqlx::query("INSERT INTO privchat_message_dedup(dedup_key,message_id,created_at) VALUES($1,$2,1)")
+        .bind(&key).bind(id).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_client_msg_registry(sender_id,device_id,local_message_id,
+        channel_id,channel_type,pts,server_msg_id) VALUES($1,$2,-1,$3,2,88888,$4)")
+        .bind(sender).bind(&device).bind(channel).bind(id).execute(pool).await?;
+    assert!(by_key().await.is_err() && claim().await.is_err());
+    let insert = |ts:i64| sqlx::query("INSERT INTO privchat_messages(message_id,channel_id,sender_id,pts,
+        message_type,content,metadata,local_message_id,created_at)
+        VALUES($1,$2,$3,88888,1,'lookup','{\"tags\":[1,true]}',-1,$4)")
+        .bind(id).bind(channel).bind(sender).bind(ts).execute(pool);
+    insert(1768000000000).await?;
+    let mid = id as u64;
+    let cid = channel as u64;
+    assert_eq!(reads.projected_index(&key).await?,Some((mid,1)));
+    assert_eq!(reads.projected_channel(mid).await?,Some(cid));
+    for row in [by_key().await?,claim().await?,reads.projected_one(Id(mid)).await?,
+        reads.projected_one(Position(cid,88888)).await?] {
+        let m = row.unwrap();
+        assert_eq!((m.message_id,m.local_message_id,m.channel_id),(mid,Some(u64::MAX),cid));
+        assert_eq!(m.metadata["tags"][1],true);
+    }
+    assert_eq!(reads.projected_page(cid,1,Some(1768000000001)).await?[0].message_id,mid);
+    assert!(reads.projected_page(cid,101,None).await.is_err());
+    sqlx::query("UPDATE privchat_client_msg_registry SET pts=88889 WHERE server_msg_id=$1")
+        .bind(id).execute(pool).await?;
+    assert!(claim().await.is_err());
+    sqlx::query("UPDATE privchat_client_msg_registry SET pts=88888 WHERE server_msg_id=$1")
+        .bind(id).execute(pool).await?;
+    insert(1770000000000).await?;
+    assert!(by_key().await.is_err() && claim().await.is_err());
+    sqlx::query("DELETE FROM privchat_client_msg_registry WHERE server_msg_id=$1").bind(id).execute(pool).await?;
+    sqlx::query("DELETE FROM privchat_message_dedup WHERE dedup_key=$1").bind(&key).execute(pool).await?;
+    sqlx::query("DELETE FROM privchat_messages WHERE message_id=$1").bind(id).execute(pool).await?;
     Ok(())
 }

@@ -86,6 +86,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    ProjectedMessage(&'a [u8]),
     PushDevice(&'a [u8], u8),
     PushRead(&'a [u8]),
     PushPreference(&'a [u8], u8),
@@ -285,6 +286,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::ProjectedMessage(data) => {
+                ensure!((12..=65536).contains(&data.len()), "invalid message lookup");
+                b.put_u8(146);
                 b.put_slice(data);
             }
             Self::PushDevice(data, kind) => {
@@ -697,6 +703,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 146 {
+            ensure!((12..=65536).contains(&r.0.len()), "invalid message lookup length");
+            return Ok((token, Self::ProjectedMessage(r.0)));
+        }
         if (142..=145).contains(&kind) {
             ensure!((36..=65536).contains(&r.0.len()), "invalid push device length");
             return Ok((token, Self::PushDevice(r.0, kind)));
@@ -1706,6 +1716,12 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn projected_message(&self, data: &[u8]) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::ProjectedMessage(data), self.trace).await?;
+        ensure!((16..=3*MAX_COMMIT).contains(&reply.len()), "projected message lookup refused");
+        Ok(reply)
+    }
+
     pub async fn push_device(&self, data: &[u8], kind: u8) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::PushDevice(data, kind), self.trace).await?;
         ensure!((36..=3145728).contains(&reply.len()), "push device request refused");

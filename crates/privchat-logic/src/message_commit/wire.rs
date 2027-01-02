@@ -1,5 +1,6 @@
 //! Standalone Msg to Logic. Only the open-ended metadata value uses JSON.
 //! The canonical event remains FlatBuffers and the envelope is bounded binary.
+pub mod lookup;
 use super::*;
 use anyhow::{ensure, Result};
 use bincode::Options;

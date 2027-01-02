@@ -23,7 +23,7 @@ use crate::model::message::Message;
 use privchat_protocol::CanonicalTimelineEvent;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
-use privchat_logic::message_read;
+use privchat_logic::message_commit::wire::lookup::Lookup;
 
 pub use privchat_logic::message_retention::MESSAGE_DEDUP_RETENTION_SQL;
 
@@ -163,8 +163,16 @@ impl PgMessageRepository {
         result.map_err(|e| DatabaseError::Database(format!("Failed to record delivery receipt: {e}")))
     }
 
+    fn projected_reads(&self) -> Result<privchat_logic::channel::entities::Reads<'_>, DatabaseError> {
+        let remote = self.configured_writer()
+            .map_err(|e| DatabaseError::Database(e.to_string()))?
+            .map(|(link, _)| link);
+        Ok(privchat_logic::channel::entities::Reads { pool: self.pool(), remote })
+    }
+
     pub async fn find_message_by_dedup_key(&self, key: &str) -> Result<Option<Message>, DatabaseError> {
-        Ok(message_commit::find_message_by_dedup_key(&self.pool, key).await?)
+        self.projected_reads()?.projected_one(Lookup::Dedup(key.into())).await
+            .map_err(|e| DatabaseError::Database(e.to_string()))
     }
 
     pub async fn find_message_by_client_registry(
@@ -173,9 +181,9 @@ impl PgMessageRepository {
         device_id: &str,
         local_message_id: u64,
     ) -> Result<Option<Message>, DatabaseError> {
-        Ok(message_commit::find_message_by_client_registry(
-            &self.pool, sender_id, device_id, local_message_id,
-        ).await?)
+        self.projected_reads()?.projected_one(
+            Lookup::Registry(sender_id, device_id.into(), local_message_id),
+        ).await.map_err(|e| DatabaseError::Database(e.to_string()))
     }
 
     /// 普通客户端消息的权威写入路径：在同一个 DB transaction 内完成
@@ -240,7 +248,7 @@ impl PgMessageRepository {
     }
 
     pub async fn get_channel_id(&self, message_id: u64) -> Result<Option<u64>, DatabaseError> {
-        message_read::channel_of(self.pool(), message_id).await
+        self.projected_reads()?.projected_channel(message_id).await
             .map_err(|e| DatabaseError::Database(format!("查询消息 channel_id 失败: {e}")))
     }
 
@@ -249,7 +257,7 @@ impl PgMessageRepository {
 impl MessageRepository for PgMessageRepository {
     /// 根据ID查找消息
     async fn find_by_id(&self, message_id: u64) -> Result<Option<Message>, DatabaseError> {
-        message_read::by_id(self.pool(), message_id).await
+        self.projected_reads()?.projected_one(Lookup::Id(message_id)).await
             .map_err(|e| DatabaseError::Database(format!("Failed to query message: {e}")))
     }
 
@@ -257,7 +265,7 @@ impl MessageRepository for PgMessageRepository {
         &self,
         dedup_key: &str,
     ) -> Result<Option<(u64, i64)>, DatabaseError> {
-        message_read::dedup(self.pool(), dedup_key).await
+        self.projected_reads()?.projected_index(dedup_key).await
             .map_err(|e| DatabaseError::Database(format!("Failed to query dedup_key: {e}")))
     }
 
@@ -268,7 +276,7 @@ impl MessageRepository for PgMessageRepository {
         limit: i64,
         before_created_at: Option<i64>,
     ) -> Result<Vec<Message>, DatabaseError> {
-        message_read::list(self.pool(), channel_id, limit, before_created_at).await
+        self.projected_reads()?.projected_page(channel_id, limit, before_created_at).await
             .map_err(|e| DatabaseError::Database(format!("Failed to list messages: {e}")))
     }
 
@@ -278,7 +286,7 @@ impl MessageRepository for PgMessageRepository {
         channel_id: u64,
         pts: i64,
     ) -> Result<Option<Message>, DatabaseError> {
-        message_read::by_channel_pts(self.pool(), channel_id, pts).await
+        self.projected_reads()?.projected_one(Lookup::Position(channel_id, pts)).await
             .map_err(|e| DatabaseError::Database(format!("Failed to query message by pts: {e}")))
     }
 
@@ -1199,6 +1207,13 @@ mod atomic_dispatch_tests {
             assert_eq!(replayed.message.message_id, MESSAGE_ID);
             assert_eq!(replayed.message.pts, Some(1));
         }
+        // A registry row with the wrong PTS must not be replayed or replaced.
+        sqlx::query("UPDATE privchat_client_msg_registry SET pts=2 WHERE sender_id=$1 AND device_id=$2")
+            .bind(OWNER_ID).bind(&device).execute(repo.pool()).await.unwrap();
+        assert!(matches!(repo.commit_with_device(retry.clone(), fence(2)).await,
+            Err(DatabaseError::Database(_))));
+        sqlx::query("UPDATE privchat_client_msg_registry SET pts=1 WHERE sender_id=$1 AND device_id=$2")
+            .bind(OWNER_ID).bind(&device).execute(repo.pool()).await.unwrap();
         let prefix: (i64, i64, i64) = sqlx::query_as(
             "SELECT current_pts,
                     (SELECT count(*) FROM privchat_commit_log WHERE channel_id=$1),
