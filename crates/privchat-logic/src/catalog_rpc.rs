@@ -8,7 +8,8 @@ use privchat_internal::{
     },
     gate_routes::{
         methods::{
-            ACCOUNT_PRIVACY_GET, CALL_CAPABILITIES, CONTACT_BLACKLIST_CHECK, CONTACT_FRIEND_CHECK,
+            ACCOUNT_PRIVACY_GET, CALL_CAPABILITIES, CONTACT_BLACKLIST_CHECK,
+            CONTACT_BLACKLIST_LIST, CONTACT_FRIEND_CHECK, CONTACT_FRIEND_PENDING,
             DEVICE_PUSH_PREFERENCE_GET, STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST,
         },
         slot_by_id, Method, Publication, Service, HANDLER_METHODS,
@@ -62,6 +63,7 @@ fn unavailable_method() -> (ErrorCode, String) {
 pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
+    lists: Option<sqlx::PgPool>,
     contacts: Option<sqlx::PgPool>,
     privacy_write: bool,
     push_write: bool,
@@ -74,6 +76,7 @@ impl CatalogEndpoint {
         Self {
             catalog: StickerService::new(),
             published: Publication::local(Service::Logic, STICKERS, allow),
+            lists: None,
             contacts: None,
             privacy_write: false,
             push_write: false,
@@ -91,6 +94,13 @@ impl CatalogEndpoint {
             .execute(pool)
             .await?;
         self.rtc = Some((pool.clone(), config.clone()));
+        self.publish();
+        Ok(())
+    }
+
+    pub(crate) async fn enable_lists(&mut self, pool: &sqlx::PgPool) -> anyhow::Result<()> {
+        crate::relationship::lists::verify(pool).await?;
+        self.lists = Some(pool.clone());
         self.publish();
         Ok(())
     }
@@ -133,6 +143,9 @@ impl CatalogEndpoint {
             STICKERS
         }
         .to_vec();
+        if self.lists.is_some() {
+            bound.extend([CONTACT_FRIEND_PENDING, CONTACT_BLACKLIST_LIST]);
+        }
         if self.contacts.is_some() {
             bound.extend([CONTACT_FRIEND_CHECK, CONTACT_BLACKLIST_CHECK]);
         }
@@ -194,6 +207,19 @@ impl CatalogEndpoint {
             .filter(|_| self.published.check_rpc(id, &request.route).is_ok())
             .map(|i| HANDLER_METHODS[i]);
         let result = match method {
+            Some(m @ (CONTACT_FRIEND_PENDING | CONTACT_BLACKLIST_LIST)) => {
+                let pool = self
+                    .lists
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("lists disabled"))?;
+                return crate::relationship::lists::bound(
+                    pool,
+                    binding,
+                    m == CONTACT_FRIEND_PENDING,
+                    request.body,
+                )
+                .await;
+            }
             Some(m @ (CONTACT_FRIEND_CHECK | CONTACT_BLACKLIST_CHECK)) => {
                 use crate::relationship::check::Check;
                 let check = if m == CONTACT_FRIEND_CHECK {

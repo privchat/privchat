@@ -116,6 +116,10 @@ async fn main() -> Result<()> {
     ensure!(contacts.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
         && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
         "PRIVCHAT_LOGIC_CATALOG_CONTACTS requires 1, catalog RPC and standalone channels");
+    let lists = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_CONTACT_LISTS");
+    ensure!(lists.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
+        && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
+        "PRIVCHAT_LOGIC_CATALOG_CONTACT_LISTS requires 1, catalog RPC and standalone channels");
     let catalog_privacy = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PRIVACY");
     ensure!(catalog_privacy.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
         && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
@@ -183,6 +187,7 @@ async fn main() -> Result<()> {
         if catalog.is_some() { service = service.with_catalog()?; }
         if catalog_push.is_some() { service = service.with_catalog_push()?; }
         if push_write.is_some() { service = service.with_catalog_push_write()?; }
+        if lists.is_some() { service = service.with_catalog_lists().await?; }
         if contacts.is_some() { service = service.with_catalog_contacts().await?; }
         if catalog_privacy.is_some() { service = service.with_catalog_privacy()?; }
         if privacy_write.is_some() { service = service.with_catalog_privacy_write()?; }

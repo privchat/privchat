@@ -81,7 +81,7 @@ async fn main() -> Result<()> {
             } else if push {
                 &[75, 76, 94, 95]
             } else if privacy {
-                &[20, 25, 83, 84, 94, 95]
+                &[19, 20, 24, 25, 83, 84, 94, 95]
             } else if rtc {
                 &[1, 94, 95]
             } else {
@@ -176,6 +176,18 @@ async fn main() -> Result<()> {
                 "concurrent preference updates did not merge");
         }
         if privacy {
+            for (route,wanted) in [
+                ("contact/friend/pending",serde_json::json!({"requests":[],"total":0})),
+                ("contact/blacklist/list",serde_json::json!({"users":[],"success":true})),
+            ] {
+                let metadata=session.request_metadata(1,route).map_err(|_|anyhow::anyhow!("missing contact list"))?;
+                let payload=encode_message(&RpcRequest{route:route.into(),body:br#"{"user_id":1}"#.to_vec()})?;
+                let reply=send(MessageType::RpcRequest,metadata.to_vec(),payload).await?;
+                let response:RpcResponse=decode_message(reply.payload())?;
+                ensure!(response.code==0 && reply.metadata().is_empty(),"contact list failed {}",response.code);
+                let value:serde_json::Value=serde_json::from_slice(&response.data.unwrap_or_default())?;
+                ensure!(value==wanted,"unexpected contact list");
+            }
             let friend = "contact/friend/check";
             let blacklist = "contact/blacklist/check";
             for (route, path, peer, expected) in [

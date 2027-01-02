@@ -135,7 +135,10 @@ pub async fn preferences(
     guard: &privchat_logic::single_instance_guard::SingleInstanceGuard,
 ) -> Result<()> {
     let link = view.connect_catalog(&cfg).await?;
-    assert_eq!(link.publication().ids(), &[20, 25, 75, 76, 83, 84, 94, 95]);
+    assert_eq!(
+        link.publication().ids(),
+        &[19, 20, 24, 25, 75, 76, 83, 84, 94, 95]
+    );
     let user = 77835621i64;
     let device = Uuid::new_v4();
     sqlx::query(
@@ -178,7 +181,11 @@ pub async fn preferences(
     let other = user + 1;
     let contact = |id| {
         encode_message(&RpcRequest {
-            route: if id == 20 {
+            route: if id == 19 {
+                "contact/friend/pending"
+            } else if id == 24 {
+                "contact/blacklist/list"
+            } else if id == 20 {
                 "contact/friend/check"
             } else {
                 "contact/blacklist/check"
@@ -244,6 +251,46 @@ pub async fn preferences(
             expected
         );
     }
+    let second = other + 1;
+    sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key,sync_version) VALUES ($1,'second_probe','second_probe',1)")
+        .bind(second).execute(pool).await?;
+    sqlx::query("UPDATE privchat_friendships SET status=0,updated_at=1,request_message='hello' WHERE user_id=$1 AND friend_id=$2")
+        .bind(other).bind(user).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status,updated_at) VALUES ($1,$2,0,2),($2,$1,0,3)")
+        .bind(second).bind(user).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id,reason,created_at) VALUES ($1,$2,'test',1)")
+        .bind(user).bind(second).execute(pool).await?;
+    for id in [19, 24] {
+        let raw = link
+            .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
+            .await?;
+        let reply: RpcResponse = decode_message(&raw)?;
+        assert_eq!(reply.code, 0);
+        let v: serde_json::Value = serde_json::from_slice(&reply.data.unwrap())?;
+        if id == 19 {
+            assert_eq!(v["total"], 2);
+            assert_eq!(v["requests"][0]["user"]["username"], "second_probe");
+            assert_eq!(v["requests"][1]["from_user_id"], other);
+            assert_eq!(v["requests"][1]["message"], "hello");
+        } else {
+            assert_eq!(v["users"].as_array().unwrap().len(), 2);
+            assert_eq!(v["users"][0]["blocked_user_id"], other);
+            assert_eq!(v["users"][1]["reason"], "test");
+            assert_eq!(v["users"][1]["user_id"], user);
+        }
+    }
+    sqlx::query("DELETE FROM privchat_friendships WHERE user_id=$1 OR friend_id=$1")
+        .bind(second)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_blacklist WHERE blocked_user_id=$1")
+        .bind(second)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
+        .bind(second)
+        .execute(pool)
+        .await?;
     sqlx::query(
         "DELETE FROM privchat_blacklist WHERE (user_id,blocked_user_id) IN (($1,$2),($2,$1))",
     )
@@ -449,7 +496,7 @@ pub async fn preferences(
     })
     .await?;
     origin.binding.as_mut().unwrap().epoch = 2;
-    for id in [20, 25] {
+    for id in [19, 20, 24, 25] {
         assert!(link
             .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
             .await
@@ -468,7 +515,7 @@ pub async fn preferences(
         .bind(device)
         .execute(pool)
         .await?;
-    for id in [20, 25] {
+    for id in [19, 20, 24, 25] {
         assert!(link
             .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
             .await

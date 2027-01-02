@@ -18,6 +18,23 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub async fn with_catalog_lists(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none(),
+            "lists require the Msg projection barrier in Raft mode"
+        );
+        let pool = self
+            .channels
+            .as_ref()
+            .context("missing standalone channels")?;
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_lists(pool)
+            .await?;
+        Ok(self)
+    }
+
     pub async fn with_catalog_contacts(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none(),
@@ -150,10 +167,12 @@ impl ModerationService {
             .ok_or_else(|| anyhow::anyhow!("no device pool"))?;
         // These reads bind the device and value in the same SQL statement.
         use privchat_internal::gate_routes::methods::{
-            ACCOUNT_PRIVACY_GET, CONTACT_BLACKLIST_CHECK, CONTACT_FRIEND_CHECK,
-            DEVICE_PUSH_PREFERENCE_GET,
+            ACCOUNT_PRIVACY_GET, CONTACT_BLACKLIST_CHECK, CONTACT_BLACKLIST_LIST,
+            CONTACT_FRIEND_CHECK, CONTACT_FRIEND_PENDING, DEVICE_PUSH_PREFERENCE_GET,
         };
         if ![
+            CONTACT_FRIEND_PENDING.id(),
+            CONTACT_BLACKLIST_LIST.id(),
             CONTACT_FRIEND_CHECK.id(),
             CONTACT_BLACKLIST_CHECK.id(),
             ACCOUNT_PRIVACY_GET.id(),

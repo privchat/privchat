@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/a31f7dffd1278851b2c70bd059438563ea765d0e/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/10af5d78fb5f1ee98114c8f2958cc6ee3edaa771/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
 
 ### Selective SDK routing
 
@@ -24,6 +24,22 @@ and read cursor calls.
 Set `PRIVCHAT_LOGIC_CATALOG_RTC=1` only on Logic instances that already serve the catalog and use the same call configuration and managed RTC settings as the compatibility path. Configure `PRIVCHAT_CALL_CONFIG` and `PRIVCHAT_CALL_MUTATION_DATABASE_URL`. The pool needs SELECT on the component, revision and settings columns of privchat_component_config. No RTC settings writer is needed for this read. Startup rejects missing prerequisites. The Gate discovery probe then reports three methods. Clients can offer any supported nonempty subset of IDs 1, 94 and 95.
 
 Method 1 is `call/capabilities`. It uses a read-only transaction and the same shared configuration lock and public response builder as the existing Logic RPC. It exposes enabled, peer_enabled, livekit_enabled, audio_participant_limit, video_participant_limit, ringing_timeout_seconds and heartbeat_lease_seconds. No request parameter selects an administrative operation. Invalid configuration returns a generic service-unavailable response. Unset the RTC switch and restart Logic to withdraw method 1. Existing sessions pinned to a lost connection must renegotiate.
+
+### Optional standalone contact lists
+
+With catalog RPC enabled, set `PRIVCHAT_LOGIC_CATALOG_CONTACT_LISTS=1`
+on standalone Logic to publish `contact/friend/pending` (19) and
+`contact/blacklist/list` (24). This is independent of the contact check
+switch. Keep it off with a regional planner or where lists may exceed
+1,024 rows or 65,536 encoded bytes. Exceeding either limit returns
+`PayloadTooLarge` without partial data or automatic retry through Msg.
+
+The channel primary must allow reads of device sessions, friendships,
+public applicant profile fields and blacklist entries. Logic verifies those
+permissions at startup. Each request reads the session and list in one SQL
+statement. Pending applications include applicant profiles without a
+separate lookup per applicant. To withdraw both methods unset the switch,
+restart Logic and reconnect clients.
 
 ### Optional standalone contact checks
 
@@ -116,7 +132,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/a31f7dffd1278851b2c70bd059438563ea765d0e/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/10af5d78fb5f1ee98114c8f2958cc6ee3edaa771/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|

@@ -888,6 +888,7 @@ with ExitStack() as stack:
                     if not invalid.returncode or b"PRIVCHAT_LOGIC_CATALOG_PUSH requires" not in invalid.stderr:
                         raise AssertionError("Logic did not reject direct push reads with a planner")
                     print("PASS Logic refuses direct push reads with a regional planner", flush=True)
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_CONTACT_LISTS"] = "1"
                     logic_env["PRIVCHAT_LOGIC_CATALOG_CONTACTS"] = "1"
                     invalid = subprocess.run(
                         [binary/"privchat-logic", "--reads", "--config-file", "logic.json"],
@@ -1037,10 +1038,10 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (9 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (11 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=9" in (tmp/(node+".log")).read_text())
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=11" in (tmp/(node+".log")).read_text())
                     probe = binary/"examples/raft_native_probe"
                     run(probe,str(t),pin,"--catalog-push")
                     print("PASS Gate direct preference reads, patch merge and mismatched update denial",node,flush=True)
@@ -1048,12 +1049,16 @@ with ExitStack() as stack:
                     run(probe,str(t),pin,"--catalog-privacy")
                     with (tmp/"postgres.log").open("rb") as stream:
                         stream.seek(contact_offset)
+                        logs = stream.read()
+                        lists = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* bound (pending|blocks) \*/", logs)
+                        if sorted(lists) != [(b"logic-channels", b"blocks"), (b"logic-channels", b"pending")]:
+                            raise AssertionError(f"unexpected contact list queries {lists}")
                         reads = re.findall(
                             rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* bound contact \*/ EXISTS\(SELECT 1 FROM public\.(privchat_friendships|privchat_blacklist)",
-                            stream.read())
+                            logs)
                     if sorted(reads) != [(b"logic-channels", b"privchat_blacklist"), (b"logic-channels", b"privchat_friendships")]:
                         raise AssertionError(f"expected exactly one bound Logic query per contact method, got {reads}")
-                    print("PASS Gate direct contact checks, privacy read, concurrent update and wrong route denial",node,flush=True)
+                    print("PASS Gate direct contact lists, checks, privacy read, concurrent update and wrong route denial",node,flush=True)
                     run(probe,str(t),pin,"--catalog-rtc")
                     assert not sql("SELECT revision FROM privchat_component_config WHERE component='rtc'")
                     try:
