@@ -112,6 +112,10 @@ async fn main() -> Result<()> {
     let catalog = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_RPC");
     ensure!(catalog.as_ref().is_none_or(|v| v == "1" && args[0] == "--reads"),
         "PRIVCHAT_LOGIC_CATALOG_RPC requires 1 and --reads");
+    let catalog_privacy = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PRIVACY");
+    ensure!(catalog_privacy.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
+        && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
+        "PRIVCHAT_LOGIC_CATALOG_PRIVACY requires 1, catalog RPC and standalone channels");
     let catalog_rtc = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_RTC");
     ensure!(catalog_rtc.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && rtc.is_some()),
         "PRIVCHAT_LOGIC_CATALOG_RTC requires 1, catalog RPC and call configuration");
@@ -163,6 +167,7 @@ async fn main() -> Result<()> {
             service = service.with_call_provider(std::sync::Arc::new(CallHttpPushProvider::from_config(&cfg)?))?;
         }
         if catalog.is_some() { service = service.with_catalog()?; }
+        if catalog_privacy.is_some() { service = service.with_catalog_privacy()?; }
         if catalog_rtc.is_some() { service = service.with_catalog_rtc().await?; }
         Some(service)
     } else {

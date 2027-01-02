@@ -18,6 +18,22 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_privacy(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none(),
+            "privacy reads require Msg projection barrier in Raft mode"
+        );
+        let pool = self
+            .channels
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing standalone channels"))?;
+        self.catalog
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("catalog disabled"))?
+            .enable_privacy(pool);
+        Ok(self)
+    }
+
     pub async fn with_catalog_rtc(mut self) -> Result<Self> {
         let (pool, config) = self
             .mutations
@@ -64,10 +80,13 @@ impl ModerationService {
             .as_ref()
             .or(self.channels.as_ref())
             .ok_or_else(|| anyhow::anyhow!("no device pool"))?;
-        ensure!(
-            crate::identity::device::session(pool, user, device).await? == Some((version, 0)),
-            "inactive device"
-        );
+        // Privacy checks the device and loads its owner's settings atomically.
+        if req.method != privchat_internal::gate_routes::methods::ACCOUNT_PRIVACY_GET.id() {
+            ensure!(
+                crate::identity::device::session(pool, user, device).await? == Some((version, 0)),
+                "inactive device"
+            );
+        }
         let body = endpoint.dispatch(Some(binding), req.method, frame).await?;
         d.require_gate(who, req.token).await?;
         Ok(body)

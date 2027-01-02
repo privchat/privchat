@@ -125,3 +125,95 @@ pub async fn exercise(
     other.shutdown().await?;
     Ok(())
 }
+
+pub async fn privacy(pool: &sqlx::PgPool, cfg: Settings, view: &View) -> Result<()> {
+    let link = view.connect_catalog(&cfg).await?;
+    assert_eq!(link.publication().ids(), &[83, 94, 95]);
+    let user = 77835621i64;
+    let device = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO privchat_users(user_id,username,qr_key,privacy_settings)
+        VALUES ($1,'private_probe','private_probe',$2)",
+    )
+    .bind(user)
+    .bind(serde_json::json!({"allow_add_by_card":false}))
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type,session_version) VALUES($1,$2,'test',3)")
+        .bind(device).bind(user).execute(pool).await?;
+    let peer = "127.0.0.1:1234".parse()?;
+    let mut origin = Origin {
+        gate: cfg.node.clone(),
+        generation: 4,
+        session: 8,
+        client: peer,
+        peer,
+        source: 1,
+        transport: 1,
+        binding: Some(Binding {
+            user: user as u64,
+            generation: 5,
+            device: device.to_string(),
+            epoch: 3,
+        }),
+    };
+    let frame = |route: &str| {
+        encode_message(&RpcRequest {
+            route: route.into(),
+            body: br#"{"user_id":1}"#.to_vec(),
+        })
+        .unwrap()
+        .into()
+    };
+    let read = "account/privacy/get";
+    let budget = Duration::from_secs(2);
+    let data = link
+        .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
+        .await?;
+    let reply: RpcResponse = decode_message(&data)?;
+    assert_eq!(reply.code, 0);
+    let value: serde_json::Value = serde_json::from_slice(&reply.data.unwrap())?;
+    assert_eq!(value["user_id"], user);
+    assert_eq!(value["allow_add_by_card"], false);
+    assert!(value["updated_at"].is_i64());
+    let wrong = link
+        .forward(
+            83,
+            &origin,
+            Uuid::new_v4(),
+            budget,
+            frame("account/privacy/update"),
+            || true,
+        )
+        .await?;
+    let refused: RpcResponse = decode_message(&wrong)?;
+    assert!(refused.code != 0 && refused.data.is_none());
+    assert!(link
+        .forward(84, &origin, Uuid::new_v4(), budget, frame(read), || true)
+        .await
+        .is_err());
+    origin.binding.as_mut().unwrap().epoch = 2;
+    assert!(link
+        .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
+        .await
+        .is_err());
+    origin.binding.as_mut().unwrap().epoch = 3;
+    sqlx::query("UPDATE privchat_devices SET session_state=1 WHERE device_id=$1")
+        .bind(device)
+        .execute(pool)
+        .await?;
+    assert!(link
+        .forward(83, &origin, Uuid::new_v4(), budget, frame(read), || true)
+        .await
+        .is_err());
+    link.shutdown().await?;
+    sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1")
+        .bind(device)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
+        .bind(user)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

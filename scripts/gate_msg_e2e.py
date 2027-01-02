@@ -878,6 +878,7 @@ with ExitStack() as stack:
                 logic_env["PRIVCHAT_LOGIC_CATALOG_RPC"] = "1"
                 if single_directory:
                     logic_env["PRIVCHAT_LOGIC_CATALOG_RTC"] = "1"
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_PRIVACY"] = "1"
             logic = start("logic.log", [binary/"privchat-logic", "--reads" if args.remote_projection or single_directory else "--directory-only",
                                          "--config-file", "logic.json"], logic_env)
             if args.remote_projection:
@@ -1016,11 +1017,13 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (3 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (4 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=3" in (tmp/(node+".log")).read_text())
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=4" in (tmp/(node+".log")).read_text())
                     probe = binary/"examples/raft_native_probe"
+                    run(probe,str(t),pin,"--catalog-privacy")
+                    print("PASS Gate direct privacy viewer and update denial",node,flush=True)
                     run(probe,str(t),pin,"--catalog-rtc")
                     assert not sql("SELECT revision FROM privchat_component_config WHERE component='rtc'")
                     try:

@@ -166,6 +166,12 @@ with matching call configuration, [enable the optional public RTC read](docs/GAT
 with `PRIVCHAT_LOGIC_CATALOG_RTC=1`. This adds `call/capabilities` (1) and
 brings the probe count to three. Call control remains on the Msg path.
 
+For a standalone Msg with a channel primary, set
+`PRIVCHAT_LOGIC_CATALOG_PRIVACY=1` to add
+[authenticated privacy reads](docs/GATE_SERVICE_ROUTING.md#optional-standalone-privacy-read).
+With both optional reads enabled the probe reports four methods. Leave privacy
+routing disabled for Raft so reads cross the Msg projection barrier.
+
 The probe checks discovery only. Set `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate to
 open a separate mTLS business connection. Gate can confirm a fresh login only
 when Msg has returned a traced session binding and Logic covers the **entire**
@@ -174,7 +180,7 @@ catalog RPCs directly through Gate to Logic. An unmarked RPC on a confirmed
 connection closes that session. Reconnect before reauthorizing. The standard
 Rust SDK's full-table offer remains on the compatible Msg path.
 
-To exercise the three-method offer, public RTC field checks, configuration reload,
+To exercise authenticated privacy reads, public RTC field checks, configuration reload,
 invalid configuration rejection and full-offer fallback after building the split binaries, native probe and SDK
 fixtures, run `PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh split`.
 Unset the catalog switches and restart Gate and Logic to disable the pilot.

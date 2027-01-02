@@ -11,6 +11,12 @@ pub const STICKERS: &[Method] = &[
     methods::STICKER_PACKAGE_LIST,
     methods::STICKER_PACKAGE_DETAIL,
 ];
+pub const GATE_READS: &[Method] = &[
+    methods::CALL_CAPABILITIES,
+    methods::ACCOUNT_PRIVACY_GET,
+    STICKERS[0],
+    STICKERS[1],
+];
 pub const PUBLIC_READS: &[Method] = &[methods::CALL_CAPABILITIES, STICKERS[0], STICKERS[1]];
 
 pub const HEADER: &[u8] = b"PC/gate/catalog/1";

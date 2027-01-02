@@ -1,4 +1,4 @@
-//! Public read-only RPCs served after Gate and device authentication.
+//! Read-only RPCs served after Gate and device authentication.
 use crate::{call_store::config::CallConfig, sticker::StickerService};
 use privchat_internal::{
     client_rpc::{RPCMessageRequest, RPCMessageResponse},
@@ -7,7 +7,9 @@ use privchat_internal::{
         moderation::Remote,
     },
     gate_routes::{
-        methods::{CALL_CAPABILITIES, STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST},
+        methods::{
+            ACCOUNT_PRIVACY_GET, CALL_CAPABILITIES, STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST,
+        },
         slot_by_id, Method, Publication, Service, HANDLER_METHODS,
     },
 };
@@ -59,6 +61,7 @@ fn unavailable_method() -> (ErrorCode, String) {
 pub struct CatalogEndpoint {
     catalog: StickerService,
     published: Publication,
+    privacy: Option<sqlx::PgPool>,
     rtc: Option<(sqlx::PgPool, CallConfig)>,
 }
 impl CatalogEndpoint {
@@ -66,6 +69,7 @@ impl CatalogEndpoint {
         Self {
             catalog: StickerService::new(),
             published: Publication::local(Service::Logic, STICKERS, allow),
+            privacy: None,
             rtc: None,
         }
     }
@@ -78,8 +82,26 @@ impl CatalogEndpoint {
             .execute(pool)
             .await?;
         self.rtc = Some((pool.clone(), config.clone()));
-        self.published = Publication::local(Service::Logic, PUBLIC_READS, PUBLIC_READS);
+        self.publish();
         Ok(())
+    }
+
+    pub(crate) fn enable_privacy(&mut self, pool: &sqlx::PgPool) {
+        self.privacy = Some(pool.clone());
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        let mut bound = if self.rtc.is_some() {
+            PUBLIC_READS
+        } else {
+            STICKERS
+        }
+        .to_vec();
+        if self.privacy.is_some() {
+            bound.push(ACCOUNT_PRIVACY_GET);
+        }
+        self.published = Publication::local(Service::Logic, &bound, &bound);
     }
 
     async fn capabilities(&self) -> anyhow::Result<Value> {
@@ -108,7 +130,8 @@ impl CatalogEndpoint {
         id: u16,
         frame: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
-        let Some(_) = binding.filter(|b| b.user != 0 && b.generation != 0 && !b.device.is_empty())
+        let Some(binding) =
+            binding.filter(|b| b.user != 0 && b.generation != 0 && !b.device.is_empty())
         else {
             return RPCMessageResponse::error(
                 ErrorCode::AuthRequired.code() as i32,
@@ -124,6 +147,16 @@ impl CatalogEndpoint {
             .filter(|_| self.published.check_rpc(id, &request.route).is_ok())
             .map(|i| HANDLER_METHODS[i]);
         let result = match method {
+            Some(ACCOUNT_PRIVACY_GET) => {
+                let pool = self
+                    .privacy
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("privacy route disabled"))?;
+                let value = crate::privacy::rpc::bound_get(pool, binding).await?;
+                crate::privacy::rpc::validate_get(request.body)
+                    .map(|_| value)
+                    .map_err(|msg| (ErrorCode::InvalidParams, msg))
+            }
             Some(CALL_CAPABILITIES) => self.capabilities().await.map_err(|_| {
                 (
                     ErrorCode::ServiceUnavailable,

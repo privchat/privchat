@@ -57,7 +57,7 @@ pub(super) fn negotiate(
     let msg = Publication::local(Service::Msg, &[], &[]);
     let proposal = SessionRoutes::authorize(
         metadata,
-        directory_link::catalog::PUBLIC_READS,
+        directory_link::catalog::GATE_READS,
         link.publication(),
         &msg,
     )
