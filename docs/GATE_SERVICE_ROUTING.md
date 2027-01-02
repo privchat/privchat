@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/a1a244d67bf41209abf2106d1e85397402eb2226/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/fe26c5a40b53cc67ab463c7c1a7a0abb21d73c83/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
 
 ### Selective SDK routing
 
@@ -88,7 +88,12 @@ and the standalone `PRIVCHAT_MESSAGE_COMMIT_DATABASE_URL` writer and set
 With direct push status enabled, set `PRIVCHAT_LOGIC_CATALOG_CALL_UNREGISTER=1`
 to publish `call/push/unregister` (111). An empty object removes the current
 device binding and cancels pending deliveries in one channels transaction.
-Registration (110) still checks provider availability through Msg.
+Add `PRIVCHAT_LOGIC_CATALOG_CALL_REGISTER=1` for registration (110) only
+when Logic has `PRIVCHAT_CALL_PUSH_CONFIG`, `PRIVCHAT_CALL_MUTATION_DATABASE_URL`
+and `PRIVCHAT_CALL_CONFIG` with `push.enabled` set. Match Msg's provider and
+delivery settings on every Logic instance. Registration checks local provider
+support and live RTC capabilities before the device transaction. Without this
+flag Msg handles registration. Both direct methods exclude Raft deployments.
 Logic locks the bound device, updates the registration and reads the account
 flag in the same transaction. The device revision advances on each successful
 update. Omitting a token preserves the stored value. The reply contains
@@ -191,7 +196,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/a1a244d67bf41209abf2106d1e85397402eb2226/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/fe26c5a40b53cc67ab463c7c1a7a0abb21d73c83/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|

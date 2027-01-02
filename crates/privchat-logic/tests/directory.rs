@@ -406,7 +406,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             "team_id":"test","key_id":"test","private_key_path":path("push.key")}
     }))?)?;
     fs::write(path("rtc.json"), serde_json::to_vec(&json!({
-        "enabled":true, "peer":{"enabled":true}, "livekit_url":"wss://media.invalid",
+        "enabled":true, "push":{"enabled":standalone}, "peer":{"enabled":true}, "livekit_url":"wss://media.invalid",
         "api_key_env":"PC_FIXTURE_RTC_KEY", "api_secret_env":"PC_FIXTURE_RTC_SECRET"
     }))?)?;
     let launch = |i: usize| -> Result<Server> {
@@ -430,8 +430,10 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .envs((moderation || standalone).then_some(("PRIVCHAT_LOGIC_CATALOG_RPC","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE")
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_CALL_UNREGISTER")
+                .env_remove("PRIVCHAT_LOGIC_CATALOG_CALL_REGISTER")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE","1")))
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_CALL_UNREGISTER","1")))
+                .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_CALL_REGISTER","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS")
                 .envs(standalone.then_some(("PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS","1")))
                 .env_remove("PRIVCHAT_LOGIC_CATALOG_PUSH_WRITE")
@@ -455,9 +457,9 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .env_remove("PRIVCHAT_CALL_PEER_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_PEER_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_MUTATION_DATABASE_URL")
-                .envs(moderation.then(|| ("PRIVCHAT_CALL_MUTATION_DATABASE_URL", &db)))
+                .envs((moderation || standalone).then(|| ("PRIVCHAT_CALL_MUTATION_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_CONFIG")
-                .envs(moderation.then(|| ("PRIVCHAT_CALL_CONFIG", path("rtc.json"))))
+                .envs((moderation || standalone).then(|| ("PRIVCHAT_CALL_CONFIG", path("rtc.json"))))
                 .env("PC_FIXTURE_RTC_KEY", "local-fixture")
                 .env("PC_FIXTURE_RTC_SECRET", Uuid::new_v4().to_string())
                 .env_remove("PRIVCHAT_CALL_INVITE_DATABASE_URL")
@@ -465,7 +467,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 .env_remove("PRIVCHAT_CALL_SWEEP_DATABASE_URL")
                 .envs(moderation.then(|| ("PRIVCHAT_CALL_SWEEP_DATABASE_URL", &db)))
                 .env_remove("PRIVCHAT_CALL_PUSH_CONFIG")
-                .envs(moderation.then(|| ("PRIVCHAT_CALL_PUSH_CONFIG", path("push.json"))))
+                .envs((moderation || standalone).then(|| ("PRIVCHAT_CALL_PUSH_CONFIG", path("push.json"))))
                 .env("PRIVCHAT_PROJECTION_DATABASE_URL", &db)
                 .env("PRIVCHAT_MODERATION_DATABASE_URL", &db)
                 .env_remove("PRIVCHAT_MODERATION_PLAN_DATABASE_URL")

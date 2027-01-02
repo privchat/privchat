@@ -187,7 +187,9 @@ with `PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS=1`. With status enabled, add
 [current-device updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-registration)
 with `PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE=1`. With direct push status enabled,
 `PRIVCHAT_LOGIC_CATALOG_CALL_UNREGISTER=1` adds current-device call push
-removal. The full probe reports sixteen methods.
+removal. The standard split probe reports sixteen methods. Enabling
+`PRIVCHAT_LOGIC_CATALOG_CALL_REGISTER=1` with a matching local call push
+provider and RTC configuration adds registration (110).
 Every deployment requires `device/push/update` to name the authenticated device.
 Leave contact, privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.

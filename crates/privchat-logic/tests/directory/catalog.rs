@@ -137,7 +137,7 @@ pub async fn preferences(
     let link = view.connect_catalog(&cfg).await?;
     assert_eq!(
         link.publication().ids(),
-        &[19, 20, 22, 23, 24, 25, 73, 74, 75, 76, 83, 84, 94, 95, 111]
+        &[19, 20, 22, 23, 24, 25, 73, 74, 75, 76, 83, 84, 94, 95, 110, 111]
     );
     let user = 77835621i64;
     let device = Uuid::new_v4();
@@ -149,7 +149,7 @@ pub async fn preferences(
     .bind(serde_json::json!({"allow_add_by_card":false,"future":42}))
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type,session_version) VALUES($1,$2,'test',3)")
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type,session_version) VALUES($1,$2,'ios',3)")
         .bind(device).bind(user).execute(pool).await?;
     let peer = "127.0.0.1:1234".parse()?;
     let mut origin = Origin {
@@ -455,8 +455,64 @@ pub async fn preferences(
         writer.boot_id(),
     )
     .await?;
-    sqlx::query("INSERT INTO privchat_call_push_devices(user_id,device_id,platform,token,session_version,updated_at) VALUES($1,$2,'fcm','fixture-call',3,0)")
-        .bind(user).bind(device).execute(pool).await?;
+    use privchat_protocol::ErrorCode;
+    let valid = serde_json::json!({"platform":"apns_voip","token":"AB".repeat(32)});
+    let mut forged = valid.clone();
+    forged["device_id"] = serde_json::json!(device);
+    let invalid = ErrorCode::InvalidParams.code() as i32;
+    let unavailable = ErrorCode::ServiceUnavailable.code() as i32;
+    for (body, code, disable_rtc) in [
+        (forged, invalid, false),
+        (
+            serde_json::json!({"platform":"fcm","token":"fixture"}),
+            unavailable,
+            false,
+        ),
+        (
+            serde_json::json!({"platform":"apns_voip","token":"bad"}),
+            invalid,
+            false,
+        ),
+        (valid.clone(), unavailable, true),
+        (valid.clone(), 0, false),
+        (valid, 0, false),
+    ] {
+        if disable_rtc {
+            sqlx::query("INSERT INTO privchat_component_config(component,revision,settings) VALUES('rtc','register-disabled',$1)")
+                .bind(serde_json::json!({"enabled":false,"livekitUrl":"","apiKeyEnv":"","apiSecretEnv":""}))
+                .execute(pool).await?;
+        }
+        let frame = encode_message(&RpcRequest {
+            route: "call/push/register".into(),
+            body: serde_json::to_vec(&body)?,
+        })?;
+        let raw = link
+            .forward_on(
+                Some(&target),
+                110,
+                &origin,
+                Uuid::new_v4(),
+                budget,
+                frame.into(),
+                || true,
+            )
+            .await?;
+        let response: RpcResponse = decode_message(&raw)?;
+        if disable_rtc {
+            sqlx::query("DELETE FROM privchat_component_config WHERE component='rtc' AND revision='register-disabled'")
+                .execute(pool).await?;
+        }
+        assert_eq!(response.code, code);
+        if code == 0 {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&response.data.unwrap())?,
+                serde_json::json!({"registered":true})
+            );
+        }
+        let stored:Option<bool>=sqlx::query_scalar("SELECT token=repeat('ab',32) AND session_version=3 AND platform='apns_voip' FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2")
+            .bind(user).bind(device).fetch_optional(pool).await?;
+        assert_eq!(stored, (code == 0).then_some(true));
+    }
     sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id) VALUES(77835621,0,$1,$2)")
         .bind(user.min(other)).bind(user.max(other)).execute(pool).await?;
     sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES(77835621,77835621,'ended','{}',0)")

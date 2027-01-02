@@ -27,6 +27,7 @@ pub const GATE_METHODS: &[Method] = &[
     methods::ACCOUNT_PRIVACY_UPDATE,
     STICKERS[0],
     STICKERS[1],
+    methods::CALL_PUSH_REGISTER,
     methods::CALL_PUSH_UNREGISTER,
 ];
 pub const PUBLIC_READS: &[Method] = &[methods::CALL_CAPABILITIES, STICKERS[0], STICKERS[1]];
@@ -41,7 +42,8 @@ pub fn block_write(method: u16) -> bool {
 }
 
 pub fn requires_writer(method: u16) -> bool {
-    method == methods::CALL_PUSH_UNREGISTER.id()
+    method == methods::CALL_PUSH_REGISTER.id()
+        || method == methods::CALL_PUSH_UNREGISTER.id()
         || block_write(method)
         || method == methods::DEVICE_PUSH_UPDATE.id()
         || method == methods::DEVICE_PUSH_PREFERENCE_UPDATE.id()

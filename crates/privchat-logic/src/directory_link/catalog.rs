@@ -101,6 +101,45 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_call_register(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none()
+                && self.channels.is_some()
+                && self.call_provider.is_some()
+                && self
+                    .mutations
+                    .as_ref()
+                    .is_some_and(|(_, cfg)| cfg.push.enabled),
+            "standalone call push provider and enabled call push required"
+        );
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_call_register()?;
+        Ok(self)
+    }
+
+    async fn check_call_provider(
+        &self,
+        platform: privchat_protocol::rpc::call::CallPushPlatform,
+    ) -> Result<()> {
+        ensure!(
+            self.call_provider
+                .as_ref()
+                .is_some_and(|p| p.supports(platform)),
+            "unsupported call push"
+        );
+        let (pool, config) = self.mutations.as_ref().context("missing call config")?;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let caps = crate::call_store::rtc::public_capabilities(&mut tx, config).await?;
+        tx.commit().await?;
+        ensure!(config.push.enabled && caps.enabled, "calls disabled");
+        Ok(())
+    }
+
     pub fn with_catalog_call_unregister(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none() && self.channels.is_some(),
@@ -204,6 +243,7 @@ impl ModerationService {
         d.require_gate(who, req.token).await?;
         if privchat_internal::directory_link::catalog::requires_writer(req.method) {
             let pool = if privchat_internal::directory_link::catalog::block_write(req.method)
+                || req.method == privchat_internal::gate_routes::methods::CALL_PUSH_REGISTER.id()
                 || req.method == privchat_internal::gate_routes::methods::CALL_PUSH_UNREGISTER.id()
             {
                 self.channels.as_ref()
@@ -211,6 +251,7 @@ impl ModerationService {
                 self.commits.as_ref()
             };
             return fenced_write(
+                self,
                 pool.context("writer disabled")?,
                 d,
                 who,
@@ -327,6 +368,7 @@ impl Handler {
 
 /// Approved settings and relationship commands share a device and writer fence. No Msg lease secret leaves the writer.
 async fn fenced_write(
+    service: &ModerationService,
     pool: &sqlx::PgPool,
     d: &Directory,
     who: &Principal,
@@ -344,8 +386,9 @@ async fn fenced_write(
         client_rpc::{RPCMessageRequest, RPCMessageResponse},
         directory::Role,
         gate_routes::methods::{
-            ACCOUNT_PRIVACY_UPDATE, CALL_PUSH_UNREGISTER, CONTACT_BLACKLIST_ADD,
-            CONTACT_BLACKLIST_REMOVE, DEVICE_PUSH_PREFERENCE_UPDATE, DEVICE_PUSH_UPDATE,
+            ACCOUNT_PRIVACY_UPDATE, CALL_PUSH_REGISTER, CALL_PUSH_UNREGISTER,
+            CONTACT_BLACKLIST_ADD, CONTACT_BLACKLIST_REMOVE, DEVICE_PUSH_PREFERENCE_UPDATE,
+            DEVICE_PUSH_UPDATE,
         },
     };
     use privchat_protocol::ErrorCode;
@@ -357,7 +400,9 @@ async fn fenced_write(
     let privacy = req.method == ACCOUNT_PRIVACY_UPDATE.id();
     use crate::relationship::command::{commit_checked, Action, Command, Outcome};
     use privchat_protocol::rpc::{BlacklistAddRequest, BlacklistRemoveRequest};
-    let method = if req.method == CALL_PUSH_UNREGISTER.id() {
+    let method = if req.method == CALL_PUSH_REGISTER.id() {
+        CALL_PUSH_REGISTER
+    } else if req.method == CALL_PUSH_UNREGISTER.id() {
         CALL_PUSH_UNREGISTER
     } else if req.method == DEVICE_PUSH_UPDATE.id() {
         DEVICE_PUSH_UPDATE
@@ -378,15 +423,19 @@ async fn fenced_write(
         .encode();
     }
     enum Change {
-        CallUnregister,
+        CallPush(Option<privchat_protocol::rpc::call::CallPushRegisterRequest>),
         Registration(privchat_protocol::rpc::device::DevicePushUpdateRequest),
         Relationship(Command),
         Privacy(crate::privacy::PrivacySettingsUpdate),
         Push(privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest),
     }
-    let parsed = if method == CALL_PUSH_UNREGISTER {
+    let parsed = if method == CALL_PUSH_REGISTER {
+        serde_json::from_value(input.body)
+            .map(|q| Change::CallPush(Some(q)))
+            .map_err(|_| "Invalid call request".to_owned())
+    } else if method == CALL_PUSH_UNREGISTER {
         (input.body == serde_json::json!({}))
-            .then_some(Change::CallUnregister)
+            .then_some(Change::CallPush(None))
             .ok_or_else(|| "Empty call push unregister body required".to_owned())
     } else if method == DEVICE_PUSH_UPDATE {
         crate::identity::push::registration::parse_update(input.body, Some(&binding.device))
@@ -416,6 +465,15 @@ async fn fenced_write(
             return RPCMessageResponse::error(ErrorCode::InvalidParams.code() as i32, e).encode()
         }
     };
+    if let Change::CallPush(Some(request)) = &patch {
+        if service.check_call_provider(request.platform).await.is_err() {
+            return RPCMessageResponse::error(
+                ErrorCode::ServiceUnavailable.code() as i32,
+                "Call push provider unavailable".into(),
+            )
+            .encode();
+        }
+    }
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
@@ -471,18 +529,32 @@ async fn fenced_write(
     .fetch_one(&mut *tx)
     .await?;
     let value = match patch {
-        Change::CallUnregister => {
-            let removal = crate::call_push::Binding {
+        Change::CallPush(registration) => {
+            use crate::call_push::{Binding, Status};
+            let change = Binding {
                 actor: i64::try_from(binding.user)?,
                 device: uuid::Uuid::parse_str(&binding.device)?,
                 version: i64::try_from(binding.epoch)?,
-                registration: None,
+                registration,
             };
-            ensure!(
-                removal.apply(&mut tx).await? == crate::call_push::Status::Removed,
-                "call device changed"
-            );
-            serde_json::json!({"registered":false})
+            match change.apply(&mut tx).await? {
+                Status::Registered => serde_json::json!({"registered":true}),
+                Status::Removed => serde_json::json!({"registered":false}),
+                status @ (Status::Invalid | Status::Platform) => {
+                    tx.rollback().await?;
+                    let reason = if status == Status::Invalid {
+                        "Invalid call push token"
+                    } else {
+                        "Call push platform does not match authenticated device"
+                    };
+                    return RPCMessageResponse::error(
+                        ErrorCode::InvalidParams.code() as i32,
+                        reason.into(),
+                    )
+                    .encode();
+                }
+                Status::Inactive | Status::Stale => anyhow::bail!("call device changed"),
+            }
         }
         Change::Registration(q) => {
             crate::identity::push::registration::update_bound(&mut tx, binding, q).await?
