@@ -47,12 +47,7 @@ impl Publication for Embedded<'_> {
     type Value = FileMetadata;
     type Failure = ServerError;
     fn source_matches(&self, session: &ChunkedSession, bucket: &str) -> bool {
-        session
-            .manifest()
-            .storage_source_id
-            .and_then(|id| self.state.file_service.source_by_id(id))
-            .and_then(|s| s.bucket.as_deref())
-            == Some(bucket)
+        self.state.file_service.matches_s3_source(session.manifest().storage_source_id, bucket)
     }
     fn site_key(&self, id: u8) -> Option<Vec<u8>> {
         self.state.attachment_keys.material_for(id)

@@ -17,7 +17,7 @@ struct Clients {
 
 impl Storage {
     /// The caller has already validated URL-only sources and the delegated owner.
-    pub async fn initialize(
+    pub(crate) async fn initialize(
         &self,
         sources: &HashMap<u32, FileStorageSourceConfig>,
         default_id: u32,

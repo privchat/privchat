@@ -18,13 +18,24 @@
 //! 文件服务装配层。Logic 负责业务授权及元数据，File 负责存储、发布与签名。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use privchat_file::catalog::{Catalog, CatalogError};
+
 use std::sync::Arc;
 use privchat_file::storage::Storage;
 
 use privchat_file::storage::Source;
 pub use privchat_file::embedded::StreamingUpload;
 use privchat_file::embedded::{PrepareError, StagedObject};
+
+impl From<CatalogError> for ServerError {
+    fn from(error: CatalogError) -> Self {
+        match error {
+            CatalogError::Configuration(message) => Self::Configuration(message),
+            CatalogError::Internal(message) => Self::Internal(message),
+            CatalogError::Storage(error) => error.into(),
+        }
+    }
+}
 
 impl From<PrepareError> for ServerError {
     fn from(error: PrepareError) -> Self {
@@ -63,9 +74,7 @@ pub use privchat_logic::file_access::{authorize_file_access, FileAccessFacts};
 /// 文件服务（多存储源，按 default_storage_source_id 选择）
 pub struct FileService {
     proxy_opener: std::sync::OnceLock<privchat_internal::file_open::Opener>,
-    sources_by_id: HashMap<u32, FileStorageSourceConfig>,
-    default_storage_source_id: u32,
-    duplicate_source: bool,
+    sources: Catalog,
     embedded: Option<Box<EmbeddedFile>>,
 }
 
@@ -149,7 +158,7 @@ impl FileService {
     ) -> Result<Self> {
         let repository = (!opener.as_ref().is_some_and(|cfg| cfg.remote_grants)).then(embedded);
         let service = Self::assemble(sources, default_storage_source_id, repository);
-        service.check_unique_sources()?;
+        service.sources.validate_ids()?;
         if let Some(cfg) = opener {
             service.configure_proxy_owner(cfg)?;
         }
@@ -168,78 +177,14 @@ impl FileService {
         default_storage_source_id: u32,
         file_upload_repo: Option<FileUploadRepository>,
     ) -> Self {
-        let count = sources.len();
-        let sources_by_id: HashMap<_, _> = sources.into_iter().map(|s| (s.id, s)).collect();
         Self {
             proxy_opener: Default::default(),
-            duplicate_source: sources_by_id.len() != count,
-            sources_by_id,
-            default_storage_source_id,
+            sources: Catalog::new(sources, default_storage_source_id),
             embedded: file_upload_repo.map(|repository| Box::new(EmbeddedFile {
                 repository,
                 storage: Storage::default(),
             })),
         }
-    }
-
-    fn check_unique_sources(&self) -> Result<()> {
-        if self.duplicate_source {
-            return Err(ServerError::Configuration("duplicate File storage source ID".into()));
-        }
-        Ok(())
-    }
-
-    /// Validate the public read base before accepting a private File owner.
-    fn validate_owner_source(&self, id: u32) -> Result<()> {
-        let invalid = || ServerError::Configuration(format!(
-            "File owner requires a local or file_node source with an HTTPS base URL (id={id})"
-        ));
-        let source = self.sources_by_id.get(&id).ok_or_else(invalid)?;
-        let base = source.base_url.as_deref()
-            .and_then(|s| url::Url::parse(s).ok()).ok_or_else(invalid)?;
-        if id > i32::MAX as u32 || !matches!(source.storage_type.as_str(), "local" | "file_node")
-            || self.path_prefix_of(id).is_some() || base.scheme() != "https"
-            || !base.username().is_empty() || base.password().is_some()
-            || base.query().is_some() || base.fragment().is_some()
-        {
-            return Err(invalid());
-        }
-        Ok(())
-    }
-
-    // Check before starting directory registration. In this mode even an
-    // unreachable File must not turn Msg into a local publisher or signer.
-    fn validate_remote_storage(&self, cfg: &privchat_internal::file_open::Config) -> Result<()> {
-        let invalid = || ServerError::Configuration(
-            "independent File requires distinct file_node owners, remote signers and no storage credentials".into(),
-        );
-        let reads: std::collections::HashSet<_> = cfg.remote_read_sources.iter().copied().collect();
-        if !cfg.independent_completion || cfg.files.is_empty() || self.s3_direct().is_some()
-            || reads.len() != cfg.remote_read_sources.len()
-        {
-            return Err(invalid());
-        }
-        for file in &cfg.files {
-            let id = file.storage_source_id.ok_or_else(invalid)?;
-            if !reads.contains(&id) || !self.sources_by_id.get(&id).is_some_and(|s| s.storage_type == "file_node") {
-                return Err(invalid());
-            }
-        }
-        for src in self.sources_by_id.values() {
-            if src.access_key_id.is_some() || src.secret_access_key.is_some() || src.direct_upload.is_some() {
-                return Err(invalid());
-            }
-            match src.storage_type.as_str() {
-                "local" => continue,
-                "file_node" if src.storage_root.is_empty() => self.validate_owner_source(src.id)?,
-                "s3" => (),
-                _ => return Err(invalid()),
-            }
-            if !reads.contains(&src.id) {
-                return Err(invalid());
-            }
-        }
-        Ok(())
     }
 
     fn require_embedded_storage(&self) -> Result<()> {
@@ -249,49 +194,11 @@ impl FileService {
         Ok(())
     }
 
-    pub fn configure_proxy_owner(&self, mut cfg: privchat_internal::file_open::Config) -> Result<()> {
+    pub fn configure_proxy_owner(&self, cfg: privchat_internal::file_open::Config) -> Result<()> {
         if cfg.remote_grants != self.embedded.is_none() {
             return Err(ServerError::Configuration("File repository mode mismatch".into()));
         }
-        if cfg.independent_completion {
-            for endpoint in &mut cfg.files {
-                let id = *endpoint.storage_source_id.get_or_insert(self.default_storage_source_id);
-                self.validate_owner_source(id)?;
-            }
-        }
-        if cfg.remote_grants {
-            self.validate_remote_storage(&cfg)?;
-        }
-        for id in &cfg.remote_read_sources {
-            let owned_volume = cfg.independent_completion
-                && cfg.files.iter().filter(|f| f.storage_source_id == Some(*id)).count() == 1;
-            if !self.sources_by_id.get(id).is_some_and(|src| {
-                src.storage_type == "s3" || (src.storage_type == "file_node" && owned_volume
-                    && src.path_prefix.as_deref().unwrap_or_default().is_empty())
-            }) {
-                return Err(ServerError::Internal(format!("invalid remote File read source {id}")));
-            }
-        }
-        let scope = cfg.direct_source.map(|id| {
-            let invalid = || ServerError::Configuration(format!("invalid independent S3 source {id}"));
-            let src = self.sources_by_id.get(&id).ok_or_else(invalid)?;
-            let https = |raw: &str| url::Url::parse(raw).is_ok_and(|u| u.scheme() == "https"
-                && u.host().is_some() && u.username().is_empty() && u.password().is_none()
-                && u.query().is_none() && u.fragment().is_none());
-            if id == self.default_storage_source_id || id > i32::MAX as u32
-                || src.storage_type != "s3" || src.direct_upload.is_some()
-                || src.access_key_id.is_some() || src.secret_access_key.is_some()
-                || !src.base_url.as_deref().is_some_and(https)
-                || !src.endpoint.as_deref().is_some_and(https)
-                || src.bucket.as_deref().is_none_or(|s| s.trim().is_empty())
-                || self.s3_direct().is_some() || self.resolve_storage_source()?.direct_upload.is_some()
-            {
-                return Err(invalid());
-            }
-            Ok(privchat_file::download::scope(src))
-        }).transpose()?;
-        let opener = privchat_internal::file_open::Opener::start(cfg, scope)
-            .map_err(|e| ServerError::Internal(format!("File control configuration: {e}")))?;
+        let opener = self.sources.open(cfg, self.s3_direct().is_some())?;
         self.proxy_opener.set(opener)
             .map_err(|_| ServerError::Internal("File owner already configured".into()))
     }
@@ -363,62 +270,35 @@ impl FileService {
     }
 
     pub fn source_count(&self) -> usize {
-        self.sources_by_id.len()
+        self.sources.source_count()
     }
 
-    fn resolve_storage_source(&self) -> Result<&FileStorageSourceConfig> {
-        self.sources_by_id
-            .get(&self.default_storage_source_id)
-            .ok_or_else(|| {
-                ServerError::Internal(format!(
-                    "未找到存储源 id={}，请确保 [file] 中至少配置一个 [[file.storage_sources]] 且 default_storage_source_id 存在",
-                    self.default_storage_source_id
-                ))
-            })
+    pub(crate) fn matches_s3_source(&self, id: Option<u32>, bucket: &str) -> bool {
+        self.sources.frozen_s3(id, Some(bucket)).is_ok()
     }
 
-    /// 按 id 查存储源配置（只读）。S3 建行走 manifest 冻结的 id，不走默认值。
-    pub(crate) fn source_by_id(&self, id: u32) -> Option<&FileStorageSourceConfig> {
-        self.sources_by_id.get(&id)
-    }
-
-    /// 验证来源后由内嵌 File 初始化存储
     pub async fn init(&self) -> Result<()> {
-        self.check_unique_sources()?;
-        let Some(local) = &self.embedded else { return Ok(()); };
-        for src in self.sources_by_id.values() {
-            if src.storage_type == "file_node" {
-                self.validate_owner_source(src.id)?;
-                if src.id == self.default_storage_source_id || !src.storage_root.is_empty()
-                    || src.direct_upload.is_some()
-                {
-                    return Err(ServerError::Configuration(format!(
-                        "file_node {} must be a non-default URL-only source", src.id
-                    )));
-                }
-            }
+        if let Some(local) = &self.embedded {
+            let delegated = self.proxy_opener.get().and_then(|o| o.direct_source());
+            self.sources.initialize(&local.storage, delegated).await?;
         }
-        local.storage.initialize(
-            &self.sources_by_id,
-            self.default_storage_source_id,
-            self.proxy_opener.get().and_then(|o| o.direct_source()),
-        ).await?;
         Ok(())
     }
 
-    /// S3 直传接线（未开启 `direct_upload` 时为 `None`）：签发 / part-url / 扫描共用。
     pub fn s3_direct(&self) -> Option<Arc<S3DirectUploadWiring>> {
         self.embedded.as_ref()?.storage.direct()
     }
 
     pub(crate) fn default_source_is_s3(&self) -> bool {
-        self.remote_file_issuer().is_none() && self.sources_by_id
-            .get(&self.default_storage_source_id)
+        self.remote_file_issuer().is_none() && self.sources.resolve_storage_source().ok()
             .is_some_and(|source| source.storage_type == "s3")
     }
 
     pub(crate) async fn probe_default_object_store(&self) -> bool {
-        let Ok(source) = self.physical_source(self.default_storage_source_id) else {
+        let Ok(default) = self.sources.resolve_storage_source() else {
+            return false;
+        };
+        let Ok(source) = self.physical_source(default.id) else {
             return false;
         };
         source.probe().await
@@ -453,7 +333,7 @@ impl FileService {
         session_upload_id: &str,
     ) -> Result<StreamingUpload> {
         self.require_embedded_storage()?;
-        let source_id = self.resolve_storage_source()?.id;
+        let source_id = self.sources.resolve_storage_source()?.id;
         let source = self.physical_source(source_id)?;
         // 🔴 崩溃重试要复用**同一个** file_id：会话把它记在 `state.json` 里，
         // 于是「上次其实已经落库了」在提交时表现为主键冲突而不是第二条记录。
@@ -532,7 +412,7 @@ impl FileService {
         // 🔴 与整包同理：拼接核过的是**密文**摘要，证明不了身份，必须解密重算。
         site_key: &[u8],
     ) -> Result<FileMetadata> {
-        let source_id = self.resolve_storage_source()?.id;
+        let source_id = self.sources.resolve_storage_source()?.id;
         let source = self.physical_source(source_id)?;
         let (staged, callback) = source.verify_chunked(
             session, written, &stored_sha256, site_key,
@@ -560,21 +440,7 @@ impl FileService {
         // 🔴 存储源按 manifest 冻结值（第十五轮评审 P0）：会话可存活 24 小时，期间
         // 重启/切换 default_storage_source_id 不得改变这份上传指向的后端；并校验
         // 冻结源的 bucket 与 manifest 一致，防止配置漂移后 PG 指向错误存储源。
-        let source_id = m.storage_source_id.ok_or_else(|| {
-            ServerError::Internal("S3 会话缺少 storage_source_id（建会话时必须冻结）".to_string())
-        })?;
-        let source = self.source_by_id(source_id).ok_or_else(|| {
-            ServerError::Internal(format!("manifest 冻结的存储源 id={source_id} 不存在"))
-        })?;
-        let manifest_bucket = m.bucket.as_deref().ok_or_else(|| {
-            ServerError::Internal("S3 会话缺少 bucket".to_string())
-        })?;
-        if source.bucket.as_deref() != Some(manifest_bucket) {
-            return Err(ServerError::Internal(format!(
-                "manifest 冻结的存储源 id={source_id} 的 bucket（{:?}）与 manifest bucket（{manifest_bucket}）不符，拒绝建行",
-                source.bucket
-            )));
-        }
+        let source_id = self.sources.frozen_s3(m.storage_source_id, m.bucket.as_deref())?;
         let metadata = self.embedded_repository()?.record_published(
             privchat_logic::file_upload::PublishedUpload {
                 file_id: m.reserved_file_id,
@@ -591,8 +457,7 @@ impl FileService {
                     sealed_sha256: stored_sha256,
                     sealed_size: m.total_size,
                     my_path: final_key,
-                    my_source_id: i32::try_from(source.id)
-                        .map_err(|_| ServerError::Internal("存储源编号越界".into()))?,
+                    my_source_id: source_id,
                     format_version: fields.format_version,
                     encryption_key_id: fields.encryption_key_id,
                 },
@@ -650,7 +515,8 @@ impl FileService {
                 sealed_sha256: staged.stored_sha256().to_owned(),
                 sealed_size: staged.written(),
                 my_path: staged.file_path().to_owned(),
-                my_source_id: staged.source_id() as i32,
+                my_source_id: i32::try_from(staged.source_id())
+                    .map_err(|_| ServerError::Internal("存储源编号越界".into()))?,
                 format_version,
                 encryption_key_id,
             },
@@ -724,22 +590,9 @@ impl FileService {
         Ok(self.embedded_repository()?.next_file_id().await?)
     }
 
-        /// 上传会话临时目录的根（`tmp/uploads/`）。
-    ///
-    /// 挂在**默认本地存储源**的 root 之下：与最终对象同一个文件系统时，
-    /// complete 的发布就是一次 rename（RESUMABLE_UPLOAD_SPEC §9.2）。
-    /// 跨文件系统时走复制降级，那条路径在分片批次里落地。
     pub fn upload_session_root(&self) -> Result<std::path::PathBuf> {
         self.require_embedded_storage()?;
-        let src = self
-            .sources_by_id
-            .get(&self.default_storage_source_id)
-            .ok_or_else(|| ServerError::Internal("找不到默认存储源".to_string()))?;
-        if src.storage_type != "local" {
-            // 对象存储后端的临时目录仍落本机磁盘（会话是节点本地的）。
-            return Ok(std::path::PathBuf::from("./storage/tmp/uploads"));
-        }
-        Ok(std::path::Path::new(&src.storage_root).join("tmp/uploads"))
+        Ok(self.sources.upload_session_root()?)
     }
 
     /// Resolve the attachment and its authorization before signing a URL.
@@ -816,7 +669,7 @@ impl FileService {
         let unavailable = || ServerError::ServiceUnavailable(
             "暂时无法生成下载地址，请稍后重试".to_string(),
         );
-        let source = self.sources_by_id.get(&storage_source_id).ok_or_else(unavailable)?;
+        let source = self.sources.source_by_id(storage_source_id).ok_or_else(unavailable)?;
         privchat_file::download::authorized_url(
             source, file_path, self.proxy_opener.get(),
             self.embedded.as_ref().map(|local| &local.storage),
@@ -824,20 +677,8 @@ impl FileService {
         ).await.map_err(|_| unavailable())
     }
 
-    fn path_prefix_of(&self, storage_source_id: u32) -> Option<&str> {
-        self.sources_by_id
-            .get(&storage_source_id)
-            .and_then(|s| s.path_prefix.as_deref())
-            .map(str::trim)
-            .map(|p| p.trim_matches('/'))
-            .filter(|p| !p.is_empty())
-    }
-
     pub fn build_access_url(&self, file_path: &str, storage_source_id: u32) -> String {
-        match self.sources_by_id.get(&storage_source_id) {
-            Some(src) => privchat_file::download::access_url(src, file_path),
-            None => format!("{{unsupported:storage_source_id={storage_source_id}}}"),
-        }
+        self.sources.build_access_url(file_path, storage_source_id)
     }
 }
 
