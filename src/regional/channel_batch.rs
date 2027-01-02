@@ -262,7 +262,7 @@ impl PgMessageRepository {
         if jobs.iter().any(Pending::expired) {
             return Attempt::Serial(None);
         }
-        let mut tx = match self.pool().begin().await {
+        let mut tx = match super::Admission::begin(self.pool()).await {
             Ok(tx) => tx,
             Err(e) => return Attempt::Sent(Err(e.into())),
         };
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(polls.into_inner(), 2);
 
         let (tx, first, expected) = repo.prepare_message(
-            pool.begin().await?,
+            crate::regional::Admission::begin(&pool).await?,
             request(101, 71),
             fence(),
             0,
@@ -444,7 +444,7 @@ mod tests {
         .await?;
         let (tx, lost, _) =
             repo.prepare_message(tx, request(102, 72), fence(), 1, None).await?;
-        tx.rollback().await?;
+        tx.release().await?;
         // Model replay of the elected prefix before the coordinator admits retries.
         let mut tx = pool.begin().await?;
         first.persist(&mut tx).await?;
@@ -508,14 +508,14 @@ mod tests {
             .await?
             .is_none());
         let (tx, retry, _) = repo.prepare_message(
-            pool.begin().await?,
+            crate::regional::Admission::begin(&pool).await?,
             request(103, 72),
             fence(),
             0,
             None,
         )
         .await?;
-        tx.rollback().await?;
+        tx.release().await?;
         let mut tx = pool.begin().await?;
         retry.persist(&mut tx).await?;
         tx.commit().await?;

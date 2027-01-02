@@ -382,53 +382,7 @@ fn submit_prefix_must_join_sql_without_gaps_or_regression() {
     assert_eq!(proposal_pts(11,1,None).unwrap(),12);
 }
 
-/// Both proposal paths hold ORDER until the apply receipt.
-pub(crate) async fn authorize_proposal<'db>(
-    mut tx: Transaction<'db, Postgres>,
-    ch: i64,
-    sender_id: u64,
-    wire_type: u8,
-    fence: Option<DeviceFence<'_>>,
-    pending_head: bool,
-) -> crate::error::Result<(Transaction<'db, Postgres>, i16, i64, Vec<i64>)> {
-    let denied = || crate::error::ServerError::Unauthorized("Device session changed".into());
-    let session = match fence {
-        Some(fence) => Some(proposal::ProposalSession {
-            sender: sender_id as i64,
-            device: crate::auth::parse_device_id(fence.device).map_err(|_| denied())?,
-            version: fence.version,
-        }),
-        None => None,
-    };
-    let expected_type = crate::model::channel::ChannelType::from_wire_u8(wire_type).map(|t| t.to_i16());
-    let (ty, version, recipients) =
-        proposal::lock_recipients(&mut tx, ch, expected_type, pending_head, session)
-            .await
-            .map_err(failure)?
-            .ok_or_else(denied)?;
-    if !crate::config::is_system_user(sender_id) {
-        let sender = sender_id as i64;
-        if !proposal::send_allowed(&mut tx, ch, sender, ty, &recipients)
-            .await
-            .map_err(failure)?
-        {
-            drop(tx);
-            Image::SendDenied {
-                channel: ch,
-                sender,
-                membership_version: version,
-            }
-            .submit()
-            .await
-            .map_err(failure)?;
-            return Err(crate::error::ServerError::Validation(
-                "sender not allowed".into(),
-            ));
-        }
-    }
-    Ok((tx, ty, version, recipients))
-}
-
+use privchat_logic::proposal::admission::Admission;
 pub(crate) use privchat_logic::message_commit::SenderGuard;
 
 impl PgMessageRepository {
@@ -547,9 +501,9 @@ impl PgMessageRepository {
                     c.device_id == f.device && c.decision == "accepted"
                 })
         }).map(|f| DeviceFence { device: f.device, version: f.version });
-        let mut tx = self.pool().begin().await.map_err(failure)?;
+        let mut tx = Admission::begin(self.pool()).await.map_err(failure)?;
         if let Some(guard) = sender_guard {
-            guard.lock(&mut tx, r.message.sender_id, r.message.channel_id).await?;
+            tx.lock_sender(guard, r.message.sender_id, r.message.channel_id).await?;
         }
         let (tx,image,result) = self.prepare_message(tx,r,fence,0,checked.prefix).await?;
         // The channel worker outlives its callers. Only cancel before
@@ -674,14 +628,14 @@ impl PgMessageRepository {
             Ok(Some(())))
     }
 
-    pub(crate) async fn prepare_message<'db>(
+    pub(crate) async fn prepare_message(
         &self,
-        tx: Transaction<'db, Postgres>,
+        tx: Admission,
         r: AtomicMessageCommitRequest,
         fence: Option<DeviceFence<'_>>,
         offset: i64,
         prefix: Option<(i64,i64)>,
-    ) -> crate::error::Result<(Transaction<'db,Postgres>, Image, AtomicMessageCommitResult)> {
+    ) -> crate::error::Result<(Admission, Image, AtomicMessageCommitResult)> {
         let mut m = r.message;
         let local = m.local_message_id.unwrap_or_default();
         if !matches!(&r.event,CanonicalTimelineEvent::NewMessage(e) if e.message_type==m.message_type)
@@ -695,18 +649,42 @@ impl PgMessageRepository {
         let canonical = r.event.encode_fb().map_err(failure)?;
         mark(Stage::Pool);
         let ch = m.channel_id as i64;
-        let (mut tx, ty, version, recipients) =
-            authorize_proposal(tx, ch, m.sender_id, r.channel_type as u8, fence, prefix.is_some()).await?;
-        for file in privchat_logic::legacy_media_refs::unique_file_ids_of(&r.attachment_refs) {
-            if file == 0 || file > i64::MAX as u64 || !privchat_logic::file_upload::lock_bindable(
-                &mut tx, file as i64, m.sender_id as i64, m.message_id as i64,
-            ).await.map_err(failure)? {
-                return Err(crate::error::ServerError::Validation(format!(
+        use proposal::admission::{Decision, Send};
+        let stale = || crate::ServerError::Unauthorized("Device session changed".into());
+        let device = match fence {
+            Some(f) => Some((crate::auth::parse_device_id(f.device).map_err(|_| stale())?, f.version)),
+            None => None,
+        };
+        let request = Send {
+            channel: ch,
+            sender: m.sender_id,
+            message: m.message_id,
+            expected_type: crate::model::channel::ChannelType::from_wire_u8(r.channel_type as u8)
+                .map(|t| t.to_i16()),
+            pending_head: prefix.is_some(),
+            device,
+            attachments: &r.attachment_refs,
+        };
+        let mut tx = tx;
+        let (ty, version, recipients) = match tx.authorize(request, crate::config::is_system_user)
+            .await.map_err(failure)?
+        {
+            Decision::Accepted { channel_type, membership_version, recipients } =>
+                (channel_type, membership_version, recipients),
+            Decision::StaleDevice => return Err(stale()),
+            Decision::Denied { membership_version } => {
+                drop(tx);
+                Image::SendDenied { channel: ch, sender: m.sender_id as i64, membership_version }
+                    .submit().await.map_err(failure)?;
+                return Err(crate::ServerError::Validation("sender not allowed".into()));
+            }
+            Decision::InvalidAttachment(file) => {
+                return Err(crate::ServerError::Validation(format!(
                     "ATTACHMENT_BINDING_REJECTED attachment file_id={file} rejected while binding message_id={}",
                     m.message_id,
                 )));
             }
-        }
+        };
         mark(Stage::Authorize);
         let now = chrono::Utc::now().timestamp_millis();
         let (base, id) = if let Some(view) = self.receipt_view.get() {
@@ -718,7 +696,7 @@ impl PgMessageRepository {
                 crate::ServerError::ServiceUnavailable("Logic position unavailable".into())
             })?
         } else {
-            proposal::next_position(&mut tx, ch).await.map_err(failure)?
+            tx.position(ch).await.map_err(failure)?
         };
         let pts = proposal_pts(base, offset, prefix).map_err(failure)?;
         m.pts = Some(pts);

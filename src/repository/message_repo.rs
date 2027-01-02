@@ -667,27 +667,28 @@ mod atomic_dispatch_tests {
     }
 
     async fn check_raft_media(repo: &PgMessageRepository, request: AtomicMessageCommitRequest) {
+        use privchat_logic::proposal::admission::Admission;
         use crate::regional::Image;
         let mut missing = request.clone();
         missing.attachment_refs[1].file_id = 0;
         let refused = repo.prepare_message(
-            repo.pool().begin().await.unwrap(), missing, None, 0, None,
+            Admission::begin(repo.pool()).await.unwrap(), missing, None, 0, None,
         ).await;
         assert!(matches!(refused, Err(crate::ServerError::Validation(_))));
         drop(refused);
 
         let (mut tx, image, _) = repo.prepare_message(
-            repo.pool().begin().await.unwrap(), request.clone(), None, 0, None,
+            Admission::begin(repo.pool()).await.unwrap(), request.clone(), None, 0, None,
         ).await.unwrap();
         let staged: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM privchat_messages WHERE message_id=$1"
-        ).bind(MESSAGE_ID as i64).fetch_one(&mut *tx).await.unwrap();
+        ).bind(MESSAGE_ID as i64).fetch_one(tx.fixture_connection()).await.unwrap();
         assert_eq!(staged, 0);
-        // The independent planner reads a committed channel while the Msg
+        // The independent planner reads a committed channel while the Logic
         // transaction holds the row lock. It must reject another generation.
         let version: i64 = sqlx::query_scalar(
             "SELECT membership_version FROM privchat_channels WHERE channel_id=$1"
-        ).bind(GROUP_ID).fetch_one(&mut *tx).await.unwrap();
+        ).bind(GROUP_ID).fetch_one(tx.fixture_connection()).await.unwrap();
         let (base, event) = privchat_logic::proposal::plan_position(
             repo.pool(), GROUP_ID, version,
         ).await.unwrap();
@@ -708,11 +709,11 @@ mod atomic_dispatch_tests {
             );
         }
         let raw = serde_json::to_vec(&image).unwrap();
-        tx.rollback().await.unwrap();
+        tx.release().await.unwrap();
         // An existing conflicting binding must be rejected at admission.
-        let mut other = repo.pool().begin().await.unwrap();
+        let mut other = Admission::begin(repo.pool()).await.unwrap();
         assert!(privchat_logic::file_upload::bind_message(
-            &mut other, 200, OWNER_ID, MESSAGE_ID as i64 + 1,
+            other.fixture_connection(), 200, OWNER_ID, MESSAGE_ID as i64 + 1,
         ).await.unwrap());
         let conflict = repo.prepare_message(
             other, request.clone(), None, 0, None,

@@ -35,14 +35,26 @@ async fn check(pool: &PgPool, schema: &str, device: Uuid) -> Result<()> {
         })
     };
     let settings = format!("SET LOCAL search_path={schema}; SET LOCAL lock_timeout='500ms'");
+    use super::proposal::admission::{Admission, Decision, Send};
+    let options = pool.connect_options().as_ref().clone()
+        .options([("search_path", schema), ("lock_timeout", "500ms")]);
+    let admissions = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
     for pending in [false, true] {
-        let mut writer = pool.begin().await?;
-        sqlx::raw_sql(&settings).execute(&mut *writer).await?;
-        ensure!(
-            lock_recipients(&mut writer, 7, Some(0), pending, session(2))
-                .await?
-                .is_some()
-        );
+        let mut writer = Admission::begin(&admissions).await?;
+        let request = Send {
+            channel: 7,
+            sender: 41,
+            message: 123,
+            expected_type: Some(0),
+            pending_head: pending,
+            device: Some((device, 2)),
+            attachments: &[],
+        };
+        ensure!(matches!(writer.authorize(request, |_| true).await?,
+            Decision::Accepted { membership_version: 1, .. }));
         for (sql, blocked) in [
             (
                 "SELECT 1 FROM privchat_devices FOR NO KEY UPDATE NOWAIT",
@@ -68,7 +80,7 @@ async fn check(pool: &PgPool, schema: &str, device: Uuid) -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         }
-        writer.rollback().await?;
+        writer.release().await?;
 
         let mut holder = pool.begin().await?;
         sqlx::raw_sql(&settings).execute(&mut *holder).await?;

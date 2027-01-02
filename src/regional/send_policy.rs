@@ -81,6 +81,28 @@ mod tests {
             assert!(proposal::lock_recipients(&mut tx, ch, Some(1), pending, session(a, 2))
                 .await.is_err());
         }
+        use proposal::admission::{check, Decision, Send};
+        use privchat_protocol::{MediaRef, MediaRole};
+        let files = [9, 0, 9].map(|file_id| MediaRef {
+            file_id,
+            role: MediaRole::Original,
+            ordinal: 0,
+        });
+        let request = |version, attachments| Send {
+            channel: ch,
+            sender: a as u64,
+            message: 77,
+            expected_type: Some(0),
+            pending_head: false,
+            device: Some((uuid, version)),
+            attachments,
+        };
+        assert!(matches!(check(&mut tx, request(1, &files), |_| true).await?,
+            Decision::StaleDevice));
+        assert!(matches!(check(&mut tx, request(2, &files), |_| true).await?,
+            Decision::InvalidAttachment(0)));
+        assert!(matches!(check(&mut tx, request(2, &[]), |_| false).await?,
+            Decision::Accepted { channel_type: 0, recipients, .. } if recipients == ids));
         assert!(allowed(&mut tx, ch, a, 0, &ids).await?);
         sqlx::query("UPDATE privchat_users SET privacy_settings=$2 WHERE user_id=$1")
             .bind(b)
@@ -91,6 +113,8 @@ mod tests {
         sqlx::query("UPDATE privchat_users SET privacy_settings='{\"allow_receive_message_from_non_friend\":false}' WHERE user_id=$1")
             .bind(b).execute(&mut *tx).await?;
         assert!(!allowed(&mut tx, ch, a, 0, &ids).await?);
+        assert!(matches!(check(&mut tx, request(2, &files), |_| false).await?,
+            Decision::Denied { .. }));
         sqlx::query("INSERT INTO privchat_friendships(user_id,friend_id,status) VALUES($1,$2,1)")
             .bind(a)
             .bind(b)

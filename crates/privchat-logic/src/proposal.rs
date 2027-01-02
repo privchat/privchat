@@ -1,4 +1,5 @@
 //! Database inputs for ordered sends. These reads run before replication.
+pub mod admission;
 use anyhow::Result;
 use privchat_internal::timeline::MessageDeliveryReceiptRecord as Receipt;
 use serde_json::Value;
