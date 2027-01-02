@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
             if full {
                 REQUEST_IDS
             } else if push {
-                &[75, 76, 94, 95]
+                &[74, 75, 76, 94, 95]
             } else if privacy {
                 &[19, 20, 22, 23, 24, 25, 83, 84, 94, 95]
             } else if rtc {
@@ -134,6 +134,14 @@ async fn main() -> Result<()> {
         }
         let session = session.ok_or_else(|| anyhow::anyhow!("missing catalog confirmation"))?;
         if push {
+            let route = "device/push/status";
+            let metadata=session.request_metadata(1,route).map_err(|_|anyhow::anyhow!("missing push status route"))?;
+            let payload=encode_message(&RpcRequest {route:route.into(),body:br#"{"user_id":1}"#.to_vec()})?;
+            let reply=send(MessageType::RpcRequest,metadata.to_vec(),payload).await?;
+            let result:RpcResponse=decode_message(reply.payload())?;
+            ensure!(result.code==0 && reply.metadata().is_empty(),"push status denied {}", result.code);
+            let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
+            ensure!(data==serde_json::json!({"devices":[],"user_push_enabled":false}),"unexpected new account push status");
             let route = "device/push/preference/get";
             let metadata = session.request_metadata(1, route)
                 .map_err(|_| anyhow::anyhow!("missing push preference route"))?;

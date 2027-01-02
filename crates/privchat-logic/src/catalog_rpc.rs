@@ -10,7 +10,8 @@ use privchat_internal::{
         methods::{
             ACCOUNT_PRIVACY_GET, CALL_CAPABILITIES, CONTACT_BLACKLIST_CHECK,
             CONTACT_BLACKLIST_LIST, CONTACT_FRIEND_CHECK, CONTACT_FRIEND_PENDING,
-            DEVICE_PUSH_PREFERENCE_GET, STICKER_PACKAGE_DETAIL, STICKER_PACKAGE_LIST,
+            DEVICE_PUSH_PREFERENCE_GET, DEVICE_PUSH_STATUS, STICKER_PACKAGE_DETAIL,
+            STICKER_PACKAGE_LIST,
         },
         slot_by_id, Method, Publication, Service, HANDLER_METHODS,
     },
@@ -68,6 +69,7 @@ pub struct CatalogEndpoint {
     contacts: Option<sqlx::PgPool>,
     privacy_write: bool,
     push_write: bool,
+    status: Option<sqlx::PgPool>,
     push: Option<sqlx::PgPool>,
     privacy: Option<sqlx::PgPool>,
     rtc: Option<(sqlx::PgPool, CallConfig)>,
@@ -82,6 +84,7 @@ impl CatalogEndpoint {
             contacts: None,
             privacy_write: false,
             push_write: false,
+            status: None,
             push: None,
             privacy: None,
             rtc: None,
@@ -126,6 +129,13 @@ impl CatalogEndpoint {
         self.publish();
     }
 
+    pub(crate) async fn enable_status(&mut self, pool: &sqlx::PgPool) -> anyhow::Result<()> {
+        crate::identity::push::status::verify(pool).await?;
+        self.status = Some(pool.clone());
+        self.publish();
+        Ok(())
+    }
+
     pub(crate) fn enable_push(&mut self, pool: &sqlx::PgPool) {
         self.push = Some(pool.clone());
         self.publish();
@@ -163,6 +173,9 @@ impl CatalogEndpoint {
         }
         if self.contacts.is_some() {
             bound.extend([CONTACT_FRIEND_CHECK, CONTACT_BLACKLIST_CHECK]);
+        }
+        if self.status.is_some() {
+            bound.push(DEVICE_PUSH_STATUS);
         }
         if self.push.is_some() {
             bound.push(DEVICE_PUSH_PREFERENCE_GET);
@@ -250,6 +263,13 @@ impl CatalogEndpoint {
                     Ok(peer) => Ok(check.bound(pool, binding, peer).await?),
                     Err(message) => Err((ErrorCode::InvalidParams, message)),
                 }
+            }
+            Some(DEVICE_PUSH_STATUS) => {
+                let pool = self
+                    .status
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("push status disabled"))?;
+                return crate::identity::push::status::bound(pool, binding, request.body).await;
             }
             Some(DEVICE_PUSH_PREFERENCE_GET) => {
                 let pool = self

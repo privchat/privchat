@@ -7,6 +7,8 @@ use sqlx::{Postgres, Transaction};
 pub mod context;
 pub mod preference;
 pub mod registration;
+#[cfg(feature="directory-link")]
+pub mod status;
 pub const PUSH_PREFERENCE_KEY: &str = "notifications.push";
 
 fn push_row(row: sqlx::postgres::PgRow) -> sqlx::Result<Device> {

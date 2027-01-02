@@ -127,6 +127,10 @@ async fn main() -> Result<()> {
     ensure!(catalog_privacy.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
         && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
         "PRIVCHAT_LOGIC_CATALOG_PRIVACY requires 1, catalog RPC and standalone channels");
+    let catalog_status = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS");
+    ensure!(catalog_status.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
+        && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
+        "PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS requires 1, catalog RPC and standalone channels");
     let catalog_push = std::env::var_os("PRIVCHAT_LOGIC_CATALOG_PUSH");
     ensure!(catalog_push.as_ref().is_none_or(|v| v == "1" && catalog.is_some() && channels.is_some()
         && std::env::var_os("PRIVCHAT_MODERATION_PLAN_DATABASE_URL").is_none()),
@@ -188,6 +192,7 @@ async fn main() -> Result<()> {
             service = service.with_call_provider(std::sync::Arc::new(CallHttpPushProvider::from_config(&cfg)?))?;
         }
         if catalog.is_some() { service = service.with_catalog()?; }
+        if catalog_status.is_some() { service = service.with_catalog_status().await?; }
         if catalog_push.is_some() { service = service.with_catalog_push()?; }
         if push_write.is_some() { service = service.with_catalog_push_write()?; }
         if lists.is_some() { service = service.with_catalog_lists().await?; }

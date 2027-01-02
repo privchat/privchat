@@ -888,6 +888,15 @@ with ExitStack() as stack:
                     if not invalid.returncode or b"PRIVCHAT_LOGIC_CATALOG_PUSH requires" not in invalid.stderr:
                         raise AssertionError("Logic did not reject direct push reads with a planner")
                     print("PASS Logic refuses direct push reads with a regional planner", flush=True)
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS"] = "1"
+                    invalid = subprocess.run(
+                        [binary/"privchat-logic", "--reads", "--config-file", "logic.json"],
+                        cwd=tmp, env={**env, **logic_env,
+                                      "PRIVCHAT_MODERATION_PLAN_DATABASE_URL": db["DATABASE_URL"]},
+                        capture_output=True, timeout=10)
+                    if not invalid.returncode or b"PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS requires" not in invalid.stderr:
+                        raise AssertionError("Logic accepted direct push status with a planner")
+                    print("PASS Logic refuses direct push status with a regional planner", flush=True)
                     logic_env["PRIVCHAT_LOGIC_CATALOG_CONTACT_LISTS"] = "1"
                     logic_env["PRIVCHAT_LOGIC_CATALOG_CONTACTS"] = "1"
                     logic_env["PRIVCHAT_LOGIC_CATALOG_BLOCK_WRITE"] = "1"
@@ -1039,13 +1048,19 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (13 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (14 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=13" in (tmp/(node+".log")).read_text())
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=14" in (tmp/(node+".log")).read_text())
                     probe = binary/"examples/raft_native_probe"
+                    offset = (tmp/"postgres.log").stat().st_size
                     run(probe,str(t),pin,"--catalog-push")
-                    print("PASS Gate direct preference reads, patch merge and mismatched update denial",node,flush=True)
+                    with (tmp/"postgres.log").open("rb") as stream:
+                        stream.seek(offset)
+                        owners = re.findall(rb"(?m)^([^ \t\n]*)[ \t]+LOG:[ \t]+execute [^:\n]+: SELECT /\* bound push status \*/", stream.read())
+                    if owners != [b"logic-channels"]:
+                        raise AssertionError(f"unexpected push status queries {owners}")
+                    print("PASS Gate direct push status, preference reads, patch merge and mismatched update denial",node,flush=True)
                     contact_offset = (tmp/"postgres.log").stat().st_size
                     run(probe,str(t),pin,"--catalog-privacy",sql("SELECT user_id FROM privchat_users WHERE user_type=0 ORDER BY user_id LIMIT 1"))
                     with (tmp/"postgres.log").open("rb") as stream:

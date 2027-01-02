@@ -137,7 +137,7 @@ pub async fn preferences(
     let link = view.connect_catalog(&cfg).await?;
     assert_eq!(
         link.publication().ids(),
-        &[19, 20, 22, 23, 24, 25, 75, 76, 83, 84, 94, 95]
+        &[19, 20, 22, 23, 24, 25, 74, 75, 76, 83, 84, 94, 95]
     );
     let user = 77835621i64;
     let device = Uuid::new_v4();
@@ -178,6 +178,72 @@ pub async fn preferences(
     let push = "device/push/preference/get";
     let read = "account/privacy/get";
     let budget = Duration::from_secs(2);
+    let status = |id: Option<String>| {
+        encode_message(&RpcRequest {
+            route: "device/push/status".into(),
+            body: serde_json::to_vec(&serde_json::json!({"user_id":1,"device_id":id})).unwrap(),
+        })
+        .unwrap()
+        .into()
+    };
+    let inactive = Uuid::new_v4().to_string();
+    let foreign = Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO privchat_user_devices(user_id,device_id,platform,vendor,apns_armed,connected,push_token)
+        VALUES($1,$2,'ios','apns',true,true,'secret1'),($1,$3,'ohos','huawei',false,false,'secret2'),($4,$5,'ios','apns',true,false,'secret3')")
+        .bind(user).bind(device.to_string()).bind(&inactive).bind(user+1).bind(&foreign).execute(pool).await?;
+    for (target, expected) in [
+        (None, 0),
+        (Some(inactive.clone()), 0),
+        (
+            Some(foreign),
+            privchat_protocol::ErrorCode::ResourceNotFound.code() as i32,
+        ),
+        (
+            Some("bad".to_string()),
+            privchat_protocol::ErrorCode::InvalidParams.code() as i32,
+        ),
+    ] {
+        let raw = link
+            .forward(
+                74,
+                &origin,
+                Uuid::new_v4(),
+                budget,
+                status(target.clone()),
+                || true,
+            )
+            .await?;
+        let response: RpcResponse = decode_message(&raw)?;
+        assert_eq!(response.code, expected);
+        if expected == 0 {
+            let v: serde_json::Value = serde_json::from_slice(&response.data.unwrap())?;
+            let wanted = if target.is_some() {
+                serde_json::json!({"device_id":inactive,"platform":"ohos","vendor":"hms","apns_armed":false,"connected":false})
+            } else {
+                serde_json::json!({"device_id":device,"platform":"ios","vendor":"apns","apns_armed":true,"connected":true})
+            };
+            assert_eq!(
+                v,
+                serde_json::json!({"devices":[wanted],"user_push_enabled":false})
+            );
+        }
+    }
+    sqlx::query("UPDATE privchat_user_devices SET apns_armed=true WHERE user_id=$1")
+        .bind(user)
+        .execute(pool)
+        .await?;
+    let raw = link
+        .forward(74, &origin, Uuid::new_v4(), budget, status(None), || true)
+        .await?;
+    let reply: RpcResponse = decode_message(&raw)?;
+    let enabled: serde_json::Value = serde_json::from_slice(&reply.data.unwrap())?;
+    assert_eq!(enabled["user_push_enabled"], true);
+    assert_eq!(enabled["devices"].as_array().unwrap().len(), 2);
+    sqlx::query("DELETE FROM privchat_user_devices WHERE user_id IN ($1,$2)")
+        .bind(user)
+        .bind(user + 1)
+        .execute(pool)
+        .await?;
     let other = user + 1;
     let contact = |id| {
         encode_message(&RpcRequest {
@@ -558,6 +624,10 @@ pub async fn preferences(
     })
     .await?;
     origin.binding.as_mut().unwrap().epoch = 2;
+    assert!(link
+        .forward(74, &origin, Uuid::new_v4(), budget, status(None), || true)
+        .await
+        .is_err());
     for id in [19, 20, 24, 25] {
         assert!(link
             .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)
@@ -577,6 +647,10 @@ pub async fn preferences(
         .bind(device)
         .execute(pool)
         .await?;
+    assert!(link
+        .forward(74, &origin, Uuid::new_v4(), budget, status(None), || true)
+        .await
+        .is_err());
     for id in [19, 20, 24, 25] {
         assert!(link
             .forward(id, &origin, Uuid::new_v4(), budget, contact(id), || true)

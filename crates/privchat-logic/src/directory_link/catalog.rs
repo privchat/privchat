@@ -68,6 +68,23 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub async fn with_catalog_status(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none(),
+            "push reads require Msg projection barrier in Raft mode"
+        );
+        let pool = self
+            .channels
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing standalone channels"))?;
+        self.catalog
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("catalog disabled"))?
+            .enable_status(pool)
+            .await?;
+        Ok(self)
+    }
+
     pub fn with_catalog_push(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none(),
@@ -186,6 +203,7 @@ impl ModerationService {
         use privchat_internal::gate_routes::methods::{
             ACCOUNT_PRIVACY_GET, CONTACT_BLACKLIST_CHECK, CONTACT_BLACKLIST_LIST,
             CONTACT_FRIEND_CHECK, CONTACT_FRIEND_PENDING, DEVICE_PUSH_PREFERENCE_GET,
+            DEVICE_PUSH_STATUS,
         };
         if ![
             CONTACT_FRIEND_PENDING.id(),
@@ -193,6 +211,7 @@ impl ModerationService {
             CONTACT_FRIEND_CHECK.id(),
             CONTACT_BLACKLIST_CHECK.id(),
             ACCOUNT_PRIVACY_GET.id(),
+            DEVICE_PUSH_STATUS.id(),
             DEVICE_PUSH_PREFERENCE_GET.id(),
         ]
         .contains(&req.method)

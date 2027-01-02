@@ -182,7 +182,9 @@ to publish [friendship and blacklist checks](docs/GATE_SERVICE_ROUTING.md#option
 (20 and 25). The [contact list switch](docs/GATE_SERVICE_ROUTING.md#optional-standalone-contact-lists)
 adds methods 19 and 24 for deployments with bounded lists. Add [blacklist writes](docs/GATE_SERVICE_ROUTING.md#optional-standalone-blacklist-writes)
 with `PRIVCHAT_LOGIC_CATALOG_BLOCK_WRITE=1` after enabling contact checks.
-With all switches enabled the probe reports thirteen methods.
+Enable [device push status](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-status)
+with `PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS=1`. With all switches enabled the
+probe reports fourteen methods.
 Leave contact, privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.
 

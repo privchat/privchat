@@ -1,6 +1,6 @@
 # Single-region Gate routing registry
 
-The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/e1df44d5c4a08fd374b2213691f0a81ce52d258d/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
+The [reviewed registry and contract](https://github.com/zoujiaqing/privchat-docs/blob/51b43c501be2c6ba5a73b42b926560fc753b0b8c/spec/02-server/GATE_SERVICE_ROUTING_SPEC.md) define the target ingress. By default the split Gate sends client requests through Msg. The opt-in direct Logic pilot starts with `sticker/package/list` (94) and `sticker/package/detail` (95). It requires both `PRIVCHAT_GATE_CATALOG_RPC=1` on Gate and `PRIVCHAT_LOGIC_CATALOG_RPC=1` on Logic, a verified session and a negotiated method set.
 
 ### Selective SDK routing
 
@@ -73,6 +73,27 @@ if either direction has status 1. The blacklist query only reports whether
 the caller blocked the peer. The body cannot override the authenticated user.
 Missing sessions and database failures return errors. Relationship writes stay on Msg by default. To withdraw both methods, unset the switch,
 restart Logic and reconnect clients.
+
+### Optional standalone push status
+
+With the standalone catalog enabled, set `PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS=1`
+on Logic to publish `device/push/status` (74). The channel primary needs
+device session reads plus the following registration columns.
+
+```sql
+GRANT SELECT(id,user_id,device_id,platform,vendor,apns_armed,connected,push_token)
+ON privchat_user_devices TO channel_writer;
+```
+
+Logic verifies permissions on startup. One query checks the calling session,
+filters the owner's registrations and computes the account flag over all
+registrations. Tokens are used only in the filter. An explicit device ID
+can return a disabled registration, while the list includes only enabled
+registrations with a token and recognized vendor. The connected field is
+the stored push state. Use `device/list` through Msg for live presence.
+Encoded responses over 64 KiB return `PayloadTooLarge`. This switch is
+independent of preference reads and is rejected with a regional planner.
+Unset the switch, restart Logic and reconnect to withdraw the method.
 
 ### Optional standalone push preference read
 
@@ -148,7 +169,7 @@ Only pin the table after both endpoints negotiate the same identifier and capabi
 
 ## Registering handlers
 
-Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/e1df44d5c4a08fd374b2213691f0a81ce52d258d/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
+Declare each method once in [rpc.csv](https://github.com/zoujiaqing/privchat-docs/blob/51b43c501be2c6ba5a73b42b926560fc753b0b8c/governance/gate-routing/rpc.csv). Choose the service responsible for accepting the request and returning the result. Review ordinary business APIs for Logic and operations requiring the authoritative message timeline for Msg. Every row needs an explicit service. Gate must never infer it from a path prefix, numeric range or missing entry.
 
 | Stable ID | Route | Domain | Service | Direction |
 |---|---|---|---|---|
