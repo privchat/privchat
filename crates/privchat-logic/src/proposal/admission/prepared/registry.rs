@@ -1,0 +1,153 @@
+//! An admission attempt has exactly one publisher, even if the reply to
+//! PREPARE is lost. A replay is evidence for reconciliation only.
+use super::{Owner, Ticket};
+use crate::{message_commit::unique_file_ids_of, proposal::admission::Send};
+use anyhow::{ensure, Result};
+use sha2::{Digest, Sha256};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+pub struct Attempt {
+    pub request_id: Uuid,
+    /// Digest of the ordered, immutable message bodies, excluding transport metadata.
+    pub content_digest: [u8; 32],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub ticket: Ticket,
+    pub request_id: Uuid,
+    pub channel: i64,
+    pub messages: Vec<i64>,
+}
+
+fn fingerprint(attempt: Attempt, batch: &[Send<'_>]) -> Result<[u8; 32]> {
+    let mut h = Sha256::new();
+    h.update(b"privchat-admission-v1");
+    h.update(attempt.content_digest);
+    h.update([batch.len() as u8]);
+    for row in batch {
+        let (device, version) = row
+            .device
+            .ok_or_else(|| anyhow::anyhow!("missing device"))?;
+        h.update(row.channel.to_be_bytes());
+        h.update(row.sender.to_be_bytes());
+        h.update(row.message.to_be_bytes());
+        h.update(device.as_bytes());
+        h.update(version.to_be_bytes());
+        h.update(
+            row.expected_type
+                .ok_or_else(|| anyhow::anyhow!("missing channel type"))?
+                .to_be_bytes(),
+        );
+        h.update([row.pending_head as u8]);
+        let ids = unique_file_ids_of(row.attachments);
+        h.update((ids.len() as u64).to_be_bytes());
+        for id in ids {
+            h.update(id.to_be_bytes());
+        }
+    }
+    Ok(h.finalize().into())
+}
+
+impl Owner {
+    pub(super) async fn register(
+        self,
+        pool: &PgPool,
+        attempt: Attempt,
+        batch: &[Send<'_>],
+    ) -> Result<(Ticket, bool)> {
+        ensure!(!attempt.request_id.is_nil(), "empty admission request");
+        let hash = fingerprint(attempt, batch)?;
+        let channel = batch[0].channel;
+        let ids: Vec<i64> = batch.iter().map(|r| r.message as i64).collect();
+        ensure!(
+            ids.len() == 1 || ids[0] != ids[1],
+            "duplicate message in admission batch"
+        );
+        let mut tx = pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        sqlx::query("SET LOCAL synchronous_commit=on")
+            .execute(&mut *tx)
+            .await?;
+        self.check_generation(&mut tx).await?;
+        let database = super::database(&mut tx).await?;
+        let ticket = Ticket {
+            owner: self,
+            database,
+            nonce: Uuid::new_v4(),
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO public.privchat_raft_admission_requests
+            (request_id,gid,fingerprint,channel_id,message_ids) VALUES ($1,$2,$3,$4,$5)
+            ON CONFLICT (request_id) DO NOTHING",
+        )
+        .bind(attempt.request_id)
+        .bind(ticket.gid())
+        .bind(hash.as_slice())
+        .bind(channel)
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let ticket = if inserted {
+            ticket
+        } else {
+            // READ COMMITTED refreshes the snapshot after a concurrent insert.
+            let gid:Option<String>=sqlx::query_scalar("SELECT gid FROM public.privchat_raft_admission_requests
+                WHERE request_id=$1 AND fingerprint=$2 AND channel_id=$3 AND message_ids=$4 AND role_name=current_user")
+                .bind(attempt.request_id).bind(hash.as_slice()).bind(channel).bind(&ids).fetch_optional(&mut *tx).await?;
+            self.parse_ticket(
+                database,
+                &gid.ok_or_else(|| anyhow::anyhow!("admission request conflict"))?,
+            )?
+        };
+        tx.commit().await?;
+        Ok((ticket, inserted))
+    }
+
+    fn parse_ticket(self, db: i64, gid: &str) -> Result<Ticket> {
+        let nonce = Uuid::parse_str(
+            gid.strip_prefix(&self.prefix(db))
+                .ok_or_else(|| anyhow::anyhow!("wrong admission generation"))?,
+        )?;
+        let ticket = Ticket {
+            owner: self,
+            database: db,
+            nonce,
+        };
+        ensure!(
+            ticket.gid() == gid && !nonce.is_nil(),
+            "noncanonical admission ticket"
+        );
+        Ok(ticket)
+    }
+
+    pub async fn pending(self, pool: &PgPool) -> Result<Vec<Pending>> {
+        let mut conn = pool.acquire().await?;
+        let db = super::database(&mut conn).await?;
+        // The outer join is deliberate. An orphan must block recovery.
+        let rows=sqlx::query_as::<_,(String,Option<Uuid>,Option<i64>,Option<Vec<i64>>)>(
+            "SELECT p.gid,r.request_id,r.channel_id,r.message_ids
+             FROM pg_catalog.pg_prepared_xacts p LEFT JOIN public.privchat_raft_admission_requests r
+             ON r.gid=p.gid AND r.role_name=p.owner
+             WHERE p.database=current_database() AND p.owner=current_user AND starts_with(p.gid,$1)")
+             .bind(self.prefix(db)).fetch_all(&mut *conn).await?;
+        rows.into_iter()
+            .map(|(gid, id, ch, ids)| {
+                let (Some(request_id), Some(channel), Some(messages)) = (id, ch, ids) else {
+                    anyhow::bail!("unregistered prepared admission")
+                };
+                Ok(Pending {
+                    ticket: self.parse_ticket(db, &gid)?,
+                    request_id,
+                    channel,
+                    messages,
+                })
+            })
+            .collect()
+    }
+}

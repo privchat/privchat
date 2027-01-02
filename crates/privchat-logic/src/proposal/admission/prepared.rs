@@ -1,8 +1,10 @@
 //! Durable row locks for device sends. No wire entry point until the
 //! coordinator can reconcile unsettled tickets against every Raft group.
+mod registry;
 use super::{check_in, Decision, Send};
 use crate::remote_projection::bootstrap::{check_writer, marker};
 use anyhow::{ensure, Result};
+pub use registry::{Attempt, Pending};
 use sqlx::{pool::PoolConnection, PgConnection, PgPool, Postgres};
 use uuid::Uuid;
 
@@ -21,6 +23,7 @@ pub struct Ticket {
 }
 
 pub enum Outcome {
+    Reconcile(Ticket),
     Rejected(usize, Decision),
     Prepared(Ticket, Vec<Decision>),
 }
@@ -64,32 +67,6 @@ impl Owner {
             self.term
         )
     }
-    pub async fn pending(self, pool: &PgPool) -> Result<Vec<Ticket>> {
-        let mut conn = pool.acquire().await?;
-        let db = database(&mut conn).await?;
-        let prefix = self.prefix(db);
-        let rows:Vec<String>=sqlx::query_scalar("SELECT gid FROM pg_catalog.pg_prepared_xacts WHERE database=current_database() AND owner=current_user AND starts_with(gid,$1)")
-            .bind(&prefix).fetch_all(&mut *conn).await?;
-        rows.into_iter()
-            .map(|gid| {
-                let nonce = Uuid::parse_str(
-                    gid.strip_prefix(&prefix)
-                        .ok_or_else(|| anyhow::anyhow!("invalid scope"))?,
-                )?;
-                let ticket = Ticket {
-                    owner: self,
-                    database: db,
-                    nonce,
-                };
-                ensure!(
-                    ticket.gid() == gid && !nonce.is_nil(),
-                    "noncanonical admission ticket"
-                );
-                Ok(ticket)
-            })
-            .collect()
-    }
-
     async fn check_generation(self, conn: &mut PgConnection) -> Result<()> {
         // Do not hold projector metadata locks across PREPARE. A successor
         // needs these rows to fence the generation before recovering tickets.
@@ -109,7 +86,12 @@ impl Owner {
         check_writer(conn, self.marker).await
     }
 
-    pub async fn prepare(self, pool: &PgPool, requests: Vec<Send<'_>>) -> Result<Outcome> {
+    pub async fn prepare(
+        self,
+        pool: &PgPool,
+        attempt: Attempt,
+        requests: Vec<Send<'_>>,
+    ) -> Result<Outcome> {
         ensure!((1..=2).contains(&requests.len()), "invalid admission batch");
         let channel = requests[0].channel;
         ensure!(
@@ -120,6 +102,10 @@ impl Owner {
                     && (1..=i64::MAX as u64).contains(&r.message)),
             "invalid device admission"
         );
+        let (ticket, inserted) = self.register(pool, attempt, &requests).await?;
+        if !inserted {
+            return Ok(Outcome::Reconcile(ticket));
+        }
         let mut guard = Preparing(Some(pool.acquire().await?));
         let conn = &mut **guard.0.as_mut().unwrap();
         sqlx::raw_sql("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout='500ms'; SET LOCAL synchronous_commit=on; SET LOCAL search_path=pg_catalog,public,pg_temp").execute(&mut *conn).await?;
@@ -134,11 +120,6 @@ impl Owner {
             }
             accepted.push(decision);
         }
-        let ticket = Ticket {
-            owner: self,
-            database: database(conn).await?,
-            nonce: Uuid::new_v4(),
-        };
         self.check_generation(conn).await?;
         // Always render from typed fields. Never interpolate a catalog string.
         sqlx::raw_sql(&format!("PREPARE TRANSACTION '{}'", ticket.gid()))
@@ -156,6 +137,18 @@ impl Owner {
         ensure!(
             ticket.database == database(&mut conn).await?,
             "wrong admission database"
+        );
+        let registered: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_prepared_xacts p
+             JOIN public.privchat_raft_admission_requests r ON r.gid=p.gid AND r.role_name=p.owner
+             WHERE p.database=current_database() AND p.owner=current_user AND p.gid=$1)",
+        )
+        .bind(ticket.gid())
+        .fetch_one(&mut *conn)
+        .await?;
+        ensure!(
+            registered,
+            "missing admission registration or prepared transaction"
         );
         sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", ticket.gid()))
             .execute(&mut *conn)
@@ -262,6 +255,16 @@ mod tests {
             INSERT INTO privchat_raft_cursor VALUES(1,1);
             INSERT INTO privchat_channels VALUES(7,2,1,NULL,NULL),(8,2,1,NULL,NULL);
             INSERT INTO privchat_channel_participants VALUES(7,41,NULL),(8,41,NULL);").execute(&pool).await?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/021_raft_admission_requests.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        let attempt = || Attempt {
+            request_id: Uuid::new_v4(),
+            content_digest: [42; 32],
+        };
+        let original = attempt();
         let device = Uuid::new_v4();
         sqlx::query("INSERT INTO privchat_devices VALUES(41,$1,0,2)")
             .bind(device)
@@ -283,7 +286,10 @@ mod tests {
             device: Some((device, version)),
             attachments: &[],
         };
-        ensure!(owner.prepare(&pool, vec![send(1, 2)]).await.is_err());
+        ensure!(owner
+            .prepare(&pool, attempt(), vec![send(1, 2)])
+            .await
+            .is_err());
         let mut writer = pool.acquire().await?;
         for key in [SINGLE_INSTANCE_ADVISORY_LOCK_KEY, owner.marker] {
             sqlx::query("SELECT pg_advisory_lock($1)")
@@ -292,15 +298,53 @@ mod tests {
                 .await?;
         }
         ensure!(matches!(
-            owner.prepare(&pool, vec![send(1, 2), send(2, 1)]).await?,
+            owner
+                .prepare(&pool, attempt(), vec![send(1, 2), send(2, 1)])
+                .await?,
             Outcome::Rejected(1, Decision::StaleDevice)
         ));
         ensure!(!blocked(&pool).await? && owner.pending(&pool).await?.is_empty());
-        let Outcome::Prepared(ticket, rows) =
-            owner.prepare(&pool, vec![send(1, 2), send(2, 2)]).await?
-        else {
-            anyhow::bail!("expected prepared batch")
+        let batch = || vec![send(1, 2), send(2, 2)];
+        let (left, right) = tokio::join!(
+            owner.prepare(&pool, original, batch()),
+            owner.prepare(&pool, original, batch())
+        );
+        let (ticket, rows) = match (left?, right?) {
+            (Outcome::Prepared(t, r), Outcome::Reconcile(again))
+            | (Outcome::Reconcile(again), Outcome::Prepared(t, r))
+                if t == again =>
+            {
+                (t, r)
+            }
+            _ => anyhow::bail!("expected exactly one admission"),
         };
+        let expected = || {
+            vec![Pending {
+                ticket,
+                request_id: original.request_id,
+                channel: 7,
+                messages: vec![1, 2],
+            }]
+        };
+        ensure!(owner
+            .prepare(&pool, original, vec![send(2, 2), send(1, 2)])
+            .await
+            .is_err());
+        ensure!(owner
+            .prepare(&pool, original, vec![send(1, 3), send(2, 2)])
+            .await
+            .is_err());
+        ensure!(owner
+            .prepare(
+                &pool,
+                Attempt {
+                    content_digest: [43; 32],
+                    ..original
+                },
+                batch()
+            )
+            .await
+            .is_err());
         ensure!(rows.len() == 2 && blocked(&pool).await?);
         // One durable slot is configured. A second, non-conflicting channel
         // must fail at PREPARE and never strand its own row lock.
@@ -308,7 +352,8 @@ mod tests {
             channel: 8,
             ..send(3, 2)
         };
-        let Err(error) = owner.prepare(&pool, vec![second]).await else {
+        let full = attempt();
+        let Err(error) = owner.prepare(&pool, full, vec![second]).await else {
             anyhow::bail!("capacity exceeded")
         };
         ensure!(
@@ -320,7 +365,7 @@ mod tests {
         sqlx::query("SELECT 1 FROM privchat_raft_projector FOR UPDATE NOWAIT")
             .fetch_one(&pool)
             .await?;
-        ensure!(owner.pending(&pool).await? == vec![ticket]);
+        ensure!(owner.pending(&pool).await? == expected());
         drop(writer);
         pool.close().await;
         ensure!(cluster
@@ -333,9 +378,53 @@ mod tests {
         ensure!(blocked(&fresh).await?);
         ensure!(other.pending(&fresh).await?.is_empty());
         ensure!(other.release_resolved(&fresh, ticket).await.is_err());
-        ensure!(owner.pending(&fresh).await? == vec![ticket]);
+        ensure!(owner.pending(&fresh).await? == expected());
         owner.release_resolved(&fresh, ticket).await?;
         ensure!(!blocked(&fresh).await? && owner.pending(&fresh).await?.is_empty());
+        let mut writer = fresh.acquire().await?;
+        for key in [SINGLE_INSTANCE_ADVISORY_LOCK_KEY, owner.marker] {
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(key)
+                .execute(&mut *writer)
+                .await?;
+        }
+        ensure!(
+            matches!(owner.prepare(&fresh,original,batch()).await?,Outcome::Reconcile(t) if t==ticket)
+        );
+        ensure!(owner.pending(&fresh).await?.is_empty());
+        ensure!(matches!(
+            owner
+                .prepare(
+                    &fresh,
+                    full,
+                    vec![Send {
+                        channel: 8,
+                        ..send(3, 2)
+                    }]
+                )
+                .await?,
+            Outcome::Reconcile(_)
+        ));
+        ensure!(owner.pending(&fresh).await?.is_empty());
+        // Inject a catalog entry without a matching registry row. Never
+        // release such locks just because a generation prefix matches.
+        let orphan = Ticket {
+            nonce: Uuid::new_v4(),
+            ..ticket
+        };
+        sqlx::raw_sql(&format!(
+            "BEGIN; SELECT 1 FROM privchat_channels FOR UPDATE; PREPARE TRANSACTION '{}'",
+            orphan.gid()
+        ))
+        .execute(&fresh)
+        .await?;
+        ensure!(owner.pending(&fresh).await.is_err());
+        ensure!(owner.release_resolved(&fresh, orphan).await.is_err());
+        ensure!(blocked(&fresh).await?);
+        sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", orphan.gid()))
+            .execute(&fresh)
+            .await?;
+        drop(writer);
         fresh.close().await;
         Ok(())
     }
