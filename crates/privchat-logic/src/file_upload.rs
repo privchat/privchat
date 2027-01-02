@@ -737,3 +737,6 @@ impl FileUploadRepository {
         Ok(row)
     }
 }
+
+#[cfg(feature = "directory-link")]
+pub mod authority;

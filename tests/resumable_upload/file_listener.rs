@@ -641,6 +641,12 @@ async fn exercise(mode: Mode) -> Result<()> {
             );
             let a = first.upload_token.unwrap();
             let b = next.upload_token.unwrap();
+            if remote {
+                // Probe both issuance paths with the same pool-forbidden FileService.
+                super::coordinator::whole_owner(
+                    &services, &client, [file.port(), other.port()], (0, &a), uid,
+                ).await?;
+            }
             if independent {
                 let session = ChunkedSession::open(&second_sessions, &b).unwrap();
                 let id = session.manifest().reserved_file_id;
@@ -720,7 +726,28 @@ async fn exercise(mode: Mode) -> Result<()> {
                     assert_ne!(redundant, meta.file_path());
                     assert!(!rig.root.join(redundant).exists());
                     assert_eq!(fs::read(second_root.join(meta.file_path()))?, sealed);
-                    assert_eq!(rig.rows_of(&pool, uid).await, 2);
+                    assert_eq!(rig.rows_of(&pool, uid).await, if remote { 3 } else { 2 });
+                    if remote {
+                        let last_id = || sqlx::query_scalar::<_, i64>(
+                            "SELECT last_value FROM privchat_file_uploads_id_seq"
+                        ).fetch_one(pool.as_ref());
+                        let before = last_id().await?;
+                        let hit = issue_chunked_upload_token(
+                            &services, uid, FileRequestChunkedUploadTokenRequest {
+                                plaintext_size: source.len() as i64,
+                                plaintext_sha256: sha256_hex(&source),
+                                file_type: "file".into(),
+                                business_type: "message".into(),
+                                mime_type: "application/octet-stream".into(),
+                                filename: None,
+                                force_upload: false,
+                                supported_upload_transports: Some(vec!["proxy_offset_v1".into()]),
+                            },
+                        ).await?;
+                        assert!(hit.already_exists && hit.claim_token.is_some());
+                        assert!(hit.upload_token.is_none() && hit.upload_url.is_none());
+                        assert_eq!(last_id().await?, before, "preflight allocated another file ID");
+                    }
                     cleanup(&pool, &[uid]).await;
                     return Ok(());
                 }

@@ -130,6 +130,7 @@ pub async fn issue_whole(
     let chunk_plain_size = frozen.chunk_plain_size;
     let sealed_size = Some(frozen.sealed_size);
 
+    let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
     let mut already_exists = false;
     if let Some(sha256) = request.plaintext_sha256.as_deref() {
         let normalized = sha256.trim().to_ascii_lowercase();
@@ -142,32 +143,18 @@ pub async fn issue_whole(
         //（放在这里的话，将来多一条签发入口就会漏）。这里的 `normalized` 只用于查库。
         already_exists = services
             .file_service
-            .attachment_exists(&normalized)
+            .attachment_exists_at(&normalized, trace)
             .await
             .map_err(RpcError::from)?;
     }
 
     if !already_exists && services.file_service.private_completion() {
-        use privchat_internal::{
-            directory_link::issuance::Request as Issue,
-            file_open::{NewSession, WHOLE},
-        };
+        use privchat_internal::file_open::{NewSession, WHOLE};
         let digest = request
             .plaintext_sha256
             .as_deref()
             .ok_or_else(|| RpcError::validation("缺少明文摘要"))?;
-        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-        let reserved_file_id = match services.file_service.remote_file_issuer() {
-            Some(issuer) => issuer
-                .issue_file(Issue::Allocate, trace)
-                .await
-                .map_err(|_| {
-                    RpcError::from(crate::error::ServerError::ServiceUnavailable(
-                        "File issuance unavailable".into(),
-                    ))
-                })? as u64,
-            None => services.file_service.reserve_file_id().await?,
-        };
+        let reserved_file_id = services.file_service.allocate_upload(trace).await?;
         let input = NewSession {
             uploader_id: user_id,
             plaintext_sha256: digest.trim().to_ascii_lowercase(),
@@ -190,7 +177,7 @@ pub async fn issue_whole(
             transport: WHOLE.into(),
             s3: None,
         };
-        let (_, token, expiry, url) = services
+        let privchat_file::issuance::Issued { token, expires_at: expiry, owner_url: url, .. } = services
             .file_service
             .create_upload_session(input, trace)
             .await?;

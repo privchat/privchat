@@ -412,7 +412,7 @@ async fn publish_across_coordinator_loss() -> Result<()> {
         }
         if stage == 2 {
             ensure!(downloads.len() == 3);
-            whole_owner(&services, &client, ports, &uploads[0]).await?;
+            whole_owner(&services, &client, ports, (uploads[0].0, &uploads[0].1), 9971050).await?;
             fs::write("signed-downloads", downloads.len().to_string())?;
         }
         fs::write(format!("upload-done-{stage}"), [])?;
@@ -421,15 +421,15 @@ async fn publish_across_coordinator_loss() -> Result<()> {
     Ok(())
 }
 
-async fn whole_owner(
+pub(super) async fn whole_owner(
     services: &ChunkedTokenServices<'_>,
     client: &reqwest::Client,
     ports: [u16; 2],
-    chunk: &(usize, String, Vec<u8>, u64, u64, String),
+    chunk: (usize, &str),
+    uid: u64,
 ) -> Result<()> {
     use privchat::rpc::file::request_upload_token::issue_whole;
     let (plain, sealed) = attachment(UNIT * 2, 92);
-    let uid = 9971050;
     let req = privchat_protocol::rpc::FileRequestUploadTokenRequest {
         user_id: 0,
         filename: Some("whole.bin".into()),
@@ -465,7 +465,7 @@ async fn whole_owner(
     };
     let token = &issued.token;
     ensure!(post(1 - owner, token, &sealed).await?.status() == 410);
-    ensure!(post(chunk.0, &chunk.1, &sealed).await?.status() == 400);
+    ensure!(post(chunk.0, chunk.1, &sealed).await?.status() == 400);
     ensure!(
         client
             .post(format!(

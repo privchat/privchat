@@ -338,42 +338,27 @@ impl FileService {
         &self,
         input: privchat_file::chunked_upload::NewSession,
         trace: uuid::Uuid,
-    ) -> Result<(String, String, i64, Option<String>)> {
-        use privchat_file::chunked_upload::{ChunkedSession, new_session_ids};
-        let Some(owner) = self.proxy_opener.get() else {
-            let (session, token, expiry) = ChunkedSession::create(&self.upload_session_root()?, input)?;
-            return Ok((session.upload_id().to_owned(), token, expiry, None));
-        };
-        let reservation = input.reserved_file_id;
-        let ids = new_session_ids();
-        let upload_id = ids.upload_id.clone();
-        if owner.completion_cluster.is_some() {
-            let opened = if owner.remote_grants() {
-                owner.create(ids, input, trace).await
+    ) -> Result<privchat_file::issuance::Issued> {
+        use privchat_file::{chunked_upload::TRANSPORT_S3_MULTIPART_V1, issuance};
+        let delegated = self.proxy_opener.get().filter(|owner| {
+            input.transport != TRANSPORT_S3_MULTIPART_V1 || owner.direct_source().is_some()
+        });
+        let result = if let Some(owner) = delegated {
+            let shared_root = if owner.completion_cluster.is_none() {
+                Some(self.upload_session_root()?)
             } else {
+                None
+            };
+            issuance::delegated(owner, shared_root.as_deref(), input, trace, |ids, input| async move {
                 self.embedded_repository()?.open_private(owner, ids, input, trace).await
-            }.map_err(|_| {
-                tracing::warn!(traceId=%trace.simple(), "private File session unavailable");
-                ServerError::ServiceUnavailable("File session open unavailable".into())
-            })?;
-            return Ok((upload_id, opened.token, opened.expiry, opened.upload_url));
-        }
-        let privchat_internal::file_open::Opened { token, expiry, node, upload_url, .. } =
-            owner.create(ids, input, trace).await.map_err(|e| {
-                tracing::warn!(traceId=%trace.simple(), error=%e, "File session open unavailable");
-                ServerError::ServiceUnavailable("File session open unavailable".into())
-            })?;
-        // Completion still reads the same manifest. Never issue an unusable
-        // credential if the two processes were mounted on different volumes.
-        let session = ChunkedSession::open(&self.upload_session_root()?, &token)
-            .map_err(|_| ServerError::ServiceUnavailable("File staging volume mismatch".into()))?;
-        if session.manifest().reserved_file_id != reservation
-            || session.manifest().expires_at != expiry
-            || session.manifest().file_node.as_deref() != Some(node.as_str())
-        {
-            return Err(ServerError::ServiceUnavailable("File reservation mismatch".into()));
-        }
-        Ok((upload_id, token, expiry, upload_url))
+            }).await
+        } else {
+            issuance::local(&self.upload_session_root()?, self.s3_direct().as_deref(), input).await
+        };
+        result.map_err(|e| match e {
+            issuance::Error::Local(error) => error.into(),
+            issuance::Error::Unavailable(message) => ServerError::ServiceUnavailable(message.into()),
+        })
     }
 
     pub fn source_count(&self) -> usize {
@@ -767,24 +752,28 @@ impl FileService {
             .ok_or_else(|| ServerError::Internal(format!("未找到存储源 id={source_id} 的 Operator")))
     }
 
-    /// Both token RPCs use the configured issuer. An unavailable issuer must
-    /// never be interpreted as a miss or retried against a local database.
+    fn authority(&self, trace: uuid::Uuid) -> Result<privchat_logic::file_upload::authority::Authority<'_>> {
+        use privchat_logic::file_upload::authority::Authority;
+        match self.remote_file_issuer() {
+            Some(owner) => Ok(Authority::Linked(owner, trace)),
+            None => Ok(Authority::Embedded(self.embedded_repository()?)),
+        }
+    }
+
+    pub(crate) async fn allocate_upload(&self, trace: uuid::Uuid) -> Result<u64> {
+        Ok(self.authority(trace)?.allocate().await?)
+    }
+
     pub async fn attachment_exists(&self, sha256: &str) -> Result<bool> {
+        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+        self.attachment_exists_at(sha256, trace).await
+    }
+
+    pub(crate) async fn attachment_exists_at(&self, sha256: &str, trace: uuid::Uuid) -> Result<bool> {
         let mut digest = [0; 32];
         hex::decode_to_slice(sha256, &mut digest)
             .map_err(|_| ServerError::Validation("Invalid attachment digest".into()))?;
-        if let Some(owner) = self.remote_file_issuer() {
-            let request = privchat_internal::directory_link::issuance::Request::Exists(digest);
-            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-            return match owner.issue_file(request, trace).await {
-                Ok(0) => Ok(false),
-                Ok(1) => Ok(true),
-                _ => Err(ServerError::ServiceUnavailable("File issuance unavailable".into())),
-            };
-        }
-        self.embedded_repository()?.object_exists(digest)
-            .await
-            .map_err(|e| ServerError::Database(e.to_string()))
+        Ok(self.authority(trace)?.exists(digest).await?)
     }
 
     /// Both deployments resolve replay and creation through the same Logic operation.
@@ -793,11 +782,7 @@ impl FileService {
         query: &privchat_internal::directory_link::claim::Claim,
         trace: uuid::Uuid,
     ) -> Result<Option<FileMetadata>> {
-        if let Some(owner) = self.remote_file_issuer() {
-            return owner.claim_file(query, trace).await
-                .map_err(|_| ServerError::ServiceUnavailable("File claim unavailable".into()));
-        }
-        Ok(self.embedded_repository()?.claim(query).await?)
+        Ok(self.authority(trace)?.claim(query).await?)
     }
 
     pub(crate) async fn matches_upload_callback(
@@ -806,17 +791,11 @@ impl FileService {
         file: i64,
         digest: [u8; 32],
     ) -> anyhow::Result<bool> {
-        if let Some(owner) = self.remote_file_issuer() {
-            let request = privchat_internal::directory_link::issuance::Request::Callback {
-                user, file, digest,
-            };
-            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-            return Ok(owner.issue_file(request, trace).await? == 1);
-        }
-        Ok(self.embedded_repository()?.matches_callback(user, file, &digest).await?)
+        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+        self.authority(trace)?.matches_callback(user, file, digest).await
     }
 
-    pub(crate) fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
+    fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
         self.proxy_opener.get().filter(|owner| owner.remote_grants())
     }
 
@@ -848,11 +827,8 @@ impl FileService {
     pub async fn download_access(
         &self, user: u64, file: u64,
     ) -> anyhow::Result<privchat_internal::file_access::Access> {
-        if let Some(owner) = self.remote_file_issuer() {
-            let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
-            return owner.download_access(user, file, trace).await;
-        }
-        self.embedded_repository()?.download_access(user, file).await
+        let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
+        self.authority(trace)?.download(user, file).await
     }
 
     pub async fn get_file_metadata(&self, file_id: u64) -> Result<Option<FileMetadata>> {
