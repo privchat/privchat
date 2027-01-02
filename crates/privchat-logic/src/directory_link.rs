@@ -253,7 +253,9 @@ impl ModerationService {
         ensure!(self.channels.is_some(), "message commits require standalone channels");
         let pool = primary::connect(url, primary::Access::Write, 8).await?;
         let ready: bool = sqlx::query_scalar(
-            "SELECT has_table_privilege('privchat_messages','INSERT')
+            "SELECT (SELECT bool_and(has_table_privilege('privchat_message_reactions',perm))
+                FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS perm)
+             AND has_table_privilege('privchat_messages','INSERT')
              AND has_table_privilege('privchat_message_dedup','DELETE')
              AND has_any_column_privilege('privchat_message_dedup','UPDATE')
              AND has_table_privilege('privchat_commit_log','INSERT')
@@ -529,7 +531,9 @@ impl ModerationService {
             .execute(&pool)
             .await?;
         let audit: bool = sqlx::query_scalar(
-            "SELECT has_table_privilege('privchat_message_dedup','DELETE')
+            "SELECT (SELECT bool_and(has_table_privilege('privchat_message_reactions',perm))
+                FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS perm)
+             AND has_table_privilege('privchat_message_dedup','DELETE')
              AND has_any_column_privilege('privchat_message_dedup','UPDATE')
                 AND has_table_privilege('privchat_login_logs','SELECT')
                 AND has_table_privilege('privchat_login_logs','INSERT')
@@ -563,6 +567,7 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::Reaction(..) => "reaction",
                 Query::Revoke(..) => "revoke",
                 Query::CommitGroup(..) => "commit_group",
                 Query::StandaloneMember(..) => "standalone_member",
@@ -1003,6 +1008,15 @@ impl ModerationService {
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::snapshot::serve(pool, channel, sender).await?
             }
+            Query::Reaction(data,122) => {
+                let pool = self.commits.as_ref().context("reaction writer disabled")?;
+                login_writer::commit_command(pool,d,who,token,login_writer::Command::Reaction(data)).await?
+            }
+            Query::Reaction(data,method) => {
+                let pool = self.planner.as_ref().or(self.commits.as_ref()).context("reaction reads disabled")?;
+                anyhow::ensure!(method == 124 || self.planner.is_some(), "planner disabled");
+                crate::message_commit::reaction::preview(pool,data,method).await?
+            }
             Query::Revoke(data,true) => {
                 let pool=self.planner.as_ref().context("revoke planner disabled")?;
                 crate::message_commit::revoke::preview(pool,data).await?
@@ -1312,7 +1326,7 @@ impl SessionHandler for Handler {
         if let Ok(trace) = trace_header::decode(MODERATION, packet.metadata()) {
             let who = self.peers.lock().unwrap().get(&id).cloned();
             use privchat_internal::directory_link::moderation::Query;
-            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
+            let budget = if matches!(Query::decode(packet.payload()), Ok((_, Query::MessageCommit(_) | Query::Revoke(..) | Query::Reaction(..) | Query::GroupJoin(..) | Query::MessageStats | Query::AdminMessages(_) | Query::HistorySearch(_) | Query::HistoryPage(_) | Query::Difference(_)))) || packet.payload().len() <= 329 &&
                 matches!(Query::decode(packet.payload()), Ok((_, Query::CallDelivery(_, 1..=8) | Query::CallSweep(_) | Query::ExpireClientKeys(_) | Query::CallEffect(..)))) {
                 std::time::Duration::from_secs(4)
             } else {

@@ -1047,10 +1047,6 @@ impl ChatServer {
         let sticker_service = Arc::new(crate::service::StickerService::new());
         info!("✅ 表情包服务初始化完成");
 
-        // 创建 Reaction 服务
-        info!("🔧 初始化 Reaction 服务...");
-        let reaction_service = Arc::new(crate::service::ReactionService::new(pool.clone()));
-        info!("✅ Reaction 服务初始化完成");
 
         // 创建在线状态管理器
         info!("🔧 初始化在线状态管理器...");
@@ -1771,7 +1767,6 @@ impl ChatServer {
             blacklist_service.clone(),
             qrcode_service.clone(),
             approval_service.clone(),
-            reaction_service.clone(),
             offline_queue_service.clone(),
             user_message_index.clone(),
             jwt_service.clone(),

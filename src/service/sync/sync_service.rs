@@ -27,14 +27,14 @@ use super::ClientMsgRegistryDao;
 use crate::error::Result;
 use crate::model::message::Message;
 use crate::repository::{
-    AtomicMessageCommitRequest, AtomicTimelineEventRequest, ClientRegistryClaim,
+    AtomicMessageCommitRequest, ClientRegistryClaim,
     PgMessageRepository,
 };
 use crate::service::{ChannelService, CommittedTimelineDeliveryService, UnreadCountService};
 
 // 重新导出协议类型
 use privchat_protocol::rpc::sync::{
-    ClientSubmitRequest, ClientSubmitResponse, SenderInfo, ServerCommit, ServerDecision,
+    ClientSubmitRequest, ClientSubmitResponse, SenderInfo, ServerDecision,
 };
 use privchat_protocol::{CanonicalTimelineEvent, ContentMessageType, MessageMetadata};
 
@@ -215,40 +215,7 @@ impl SyncService {
             .await;
     }
 
-    pub async fn append_server_event_commit(
-        &self,
-        channel_id: u64,
-        channel_type: u8,
-        event: CanonicalTimelineEvent,
-        sender_id: u64,
-    ) -> Result<ServerCommit> {
-        let commit = self
-            .message_repository
-            .append_timeline_event_atomic(AtomicTimelineEventRequest {
-                server_msg_id: self.generate_msg_id().await,
-                channel_id,
-                channel_type,
-                event,
-                sender_id,
-                sender_username: self
-                    .get_sender_info(sender_id)
-                    .await
-                    .ok()
-                    .map(|v| v.username),
-                server_timestamp: chrono::Utc::now().timestamp_millis(),
-            })
-            .await
-            .map_err(|e| match e {
-                crate::error::DatabaseError::Validation(message) => {
-                    crate::error::ServerError::Validation(message)
-                }
-                other => crate::error::ServerError::Database(other.to_string()),
-            })?;
-        if let Some(event_id) = commit.event_id {
-            self.delivery_service.schedule_event(event_id);
-        }
-        Ok(commit)
-    }
+
 
     fn normalize_submit_content_type(command_type: &str) -> ContentMessageType {
         match command_type.trim().to_ascii_lowercase().as_str() {

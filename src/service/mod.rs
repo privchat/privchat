@@ -74,8 +74,6 @@ pub mod offline_queue_service;
 // 新增未读计数服务
 pub mod unread_count_service;
 // 新增消息去重服务
-// 新增 Reaction 服务
-pub mod reaction_service;
 // 新增 @提及服务
 pub mod mention_service;
 // Room 订阅历史服务（Redis）
@@ -121,7 +119,6 @@ pub use privacy_service::{PrivacyService, PrivacySettingsUpdate};
 pub use push_service::PushService;
 pub use qr_login_publisher::{PushOutcome, QrLoginPublisher};
 pub use qrcode_service::QRCodeService;
-pub use reaction_service::{Reaction, ReactionService, ReactionStats};
 pub use read_receipt_service::{GroupReadStats, ReadReceipt, ReadReceiptService};
 pub use read_state_service::{ChannelReadCursorRow, ReadPtsUpdateResult, ReadStateService};
 pub use room_history_service::RoomHistoryService;

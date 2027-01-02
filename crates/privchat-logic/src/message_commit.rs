@@ -393,6 +393,7 @@ pub async fn standalone(
 }
 
 pub mod revoke;
+pub mod reaction;
 #[cfg(feature = "directory-link")]
 pub mod wire;
 
@@ -818,7 +819,7 @@ pub async fn create_message_in_transaction(
 }
 
 #[derive(Debug, Clone)]
-pub struct AtomicTimelineEventRequest {
+struct AtomicTimelineEventRequest {
     pub server_msg_id: u64,
     pub channel_id: u64,
     pub channel_type: u8,
@@ -853,28 +854,6 @@ async fn allocate_pts(
 
 /// Append the mutation and its delivery snapshot before any Raft capture.
 /// Neither the event ID nor its PTS can be published until the caller commits.
-pub async fn append_event(
-    tx: &mut Transaction<'_, Postgres>,
-    request: &AtomicTimelineEventRequest,
-) -> Result<ServerCommit, CommitError> {
-    if matches!(&request.event, CanonicalTimelineEvent::Revoke(_)) {
-        return Err(CommitError::Authorization("revoke requires an authorized command".into()));
-    }
-    append_mutation(tx, request, true).await
-}
-
-/// The caller discards this transaction after capturing the Raft command.
-/// Badge changes are applied only by the committed timeline projector.
-pub async fn plan_event(
-    tx: &mut Transaction<'_, Postgres>,
-    request: &AtomicTimelineEventRequest,
-) -> Result<ServerCommit, CommitError> {
-    if matches!(&request.event, CanonicalTimelineEvent::Revoke(_)) {
-        return Err(CommitError::Authorization("revoke requires an authorized command".into()));
-    }
-    append_mutation(tx, request, false).await
-}
-
 async fn append_mutation(
     tx: &mut Transaction<'_, Postgres>,
     request: &AtomicTimelineEventRequest,

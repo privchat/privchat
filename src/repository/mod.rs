@@ -114,7 +114,7 @@ pub use device_repo::*;
 pub use file_upload_repo::{FileUploadRepository, ReferenceMetadata};
 pub use login_log_repository::{CreateLoginLogRequest, LoginLogQuery, LoginLogRepository};
 pub use message_repo::{
-    AtomicMessageCommitRequest, AtomicTimelineEventRequest, ClientRegistryClaim,
+    AtomicMessageCommitRequest, ClientRegistryClaim,
     MessageDeliveryReceiptRecord, MessageRepository, PgMessageRepository,
 };
 pub use presence_repository::PresenceRepository;

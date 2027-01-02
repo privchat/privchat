@@ -51,7 +51,7 @@ use crate::service::sync::SyncService;
 use crate::service::{
     ApprovalService, BlacklistService, ChannelService, FileService, FriendService,
     MessageHistoryService, MessageService, OfflineQueueService, PresenceService, PrivacyService,
-    QRCodeService, QrLoginPublisher, ReactionService, ReadReceiptService, ReadStateService,
+    QRCodeService, QrLoginPublisher, ReadReceiptService, ReadStateService,
     StickerService, UnreadCountService, UploadTokenService, UserService,
 };
 use router::GLOBAL_RPC_ROUTER;
@@ -129,7 +129,6 @@ pub struct RpcServiceContext {
     pub blacklist_service: Arc<BlacklistService>,
     pub qrcode_service: Arc<QRCodeService>,
     pub approval_service: Arc<ApprovalService>,
-    pub reaction_service: Arc<ReactionService>,
     pub offline_queue_service: Arc<OfflineQueueService>,
     pub user_message_index: Arc<UserMessageIndex>,
     /// JWT 服务 - 用于签发和验证 JWT token
@@ -192,7 +191,6 @@ impl RpcServiceContext {
         blacklist_service: Arc<BlacklistService>,
         qrcode_service: Arc<QRCodeService>,
         approval_service: Arc<ApprovalService>,
-        reaction_service: Arc<ReactionService>,
         offline_queue_service: Arc<OfflineQueueService>,
         user_message_index: Arc<UserMessageIndex>,
         jwt_service: Arc<crate::auth::TokenService>,
@@ -234,7 +232,6 @@ impl RpcServiceContext {
             blacklist_service,
             qrcode_service,
             approval_service,
-            reaction_service,
             offline_queue_service,
             user_message_index,
             jwt_service,

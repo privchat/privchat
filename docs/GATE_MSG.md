@@ -64,6 +64,7 @@ PRIVCHAT_TEST_GATE_CATALOG=1 bash scripts/gate-msg-e2e.sh regional --raft-releas
 GRANT SELECT(unread_count,updated_at), UPDATE(unread_count,updated_at)
     ON privchat_user_channels TO message_writer;
 GRANT UPDATE(revoked,revoked_at,revoked_by,updated_at) ON privchat_messages TO message_writer;
+GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_message_reactions TO message_writer;
 GRANT SELECT(channel_id,user_id,last_read_pts) ON privchat_channel_read_cursor TO message_writer;
 GRANT SELECT(channel_id,user_id,joined_pts,left_pts) ON privchat_channel_membership_interval TO message_writer;
 ```

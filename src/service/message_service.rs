@@ -751,3 +751,40 @@ mod page_link_tests {
         assert!(links_of(serde_json::json!({})).is_empty());
     }
 }
+
+impl MessageService {
+    pub(crate) async fn reaction(
+        &self, target: u64, actor: u64,
+        action: privchat_logic::message_commit::reaction::Action,
+    ) -> Result<Option<privchat_logic::message_commit::reaction::Stats>, ServerError> {
+        use crate::regional::{self, SubmitImage as _};
+        use privchat_logic::message_commit::reaction::{Action, Outcome, Request};
+        if target == 0 || matches!(&action, Action::Set(s) if !(1..=10).contains(&s.len())) {
+            return Err(ServerError::Validation("无效的消息或表情".into()));
+        }
+        let (message, order, _view) = if action == Action::Read {
+            (0, None, Some(regional::projected_view().await.map_err(regional::failure)?))
+        } else {
+            (crate::infra::next_message_id(), regional::order().await.map_err(regional::failure)?, None)
+        };
+        let remote = self.message_repository.configured_writer()
+            .map_err(regional::failure)?.map(|(link, _)| link);
+        let reads = privchat_logic::channel::entities::Reads {
+            pool: self.message_repository.pool(), remote,
+        };
+        let request = Request { target, actor, message, action };
+        match reads.reaction(request, order.is_some()).await.map_err(regional::failure)? {
+            Outcome::Denied => Err(ServerError::PermissionDenied("消息不可访问".into())),
+            Outcome::Stats(stats) => Ok(Some(stats)),
+            Outcome::Unchanged => Ok(None),
+            Outcome::Changed(event, image) => {
+                if let Some(image) = image {
+                    image.submit().await.map_err(regional::failure)?;
+                }
+                drop(order);
+                self.delivery_service.schedule_event(event);
+                Ok(None)
+            }
+        }
+    }
+}

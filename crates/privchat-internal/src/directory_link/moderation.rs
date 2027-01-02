@@ -84,6 +84,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    Reaction(&'a [u8], u8),
     Revoke(&'a [u8], bool),
     AdminMessages(&'a [u8]),
     MessageStats,
@@ -268,6 +269,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::Reaction(data, method) => {
+                ensure!((122..=124).contains(&method) && (28..=64).contains(&data.len()), "invalid reaction request");
+                b.put_u8(method);
                 b.put_slice(data);
             }
             Self::Revoke(data, plan) => {
@@ -662,6 +668,10 @@ impl<'a> Query<'a> {
         if kind == 73 {
             ensure!((1..=512).contains(&r.0.len()), "invalid history search size");
             return Ok((token, Self::HistorySearch(r.0)));
+        }
+        if (122..=124).contains(&kind) {
+            ensure!((28..=64).contains(&r.0.len()), "invalid reaction request");
+            return Ok((token, Self::Reaction(r.0,kind)));
         }
         if matches!(kind,120|121) {
             ensure!(r.0.len()==41,"invalid revoke command");
@@ -1565,6 +1575,12 @@ impl Remote<'_> {
             direct_plan_shape(&reply),
             "direct plan unavailable"
         );
+        Ok(reply)
+    }
+    pub async fn reaction(&self, data: &[u8], method: u8) -> Result<Bytes> {
+        let reply = self.view.moderation_call(Query::Reaction(data, method), self.trace).await?;
+        ensure!(reply.len() <= 3 * MAX_COMMIT && reply.starts_with(data)
+            && reply.get(data.len()) == Some(&method), "reaction refused or mismatched");
         Ok(reply)
     }
     pub async fn revoke(&self, data:&[u8], plan:bool) -> Result<Bytes> {

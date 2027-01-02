@@ -17,10 +17,8 @@
 
 //! 消息仓库 - PostgreSQL 实现
 
-use crate::regional::SubmitImage as _;
 use crate::error::DatabaseError;
 use crate::model::message::Message;
-use privchat_protocol::rpc::sync::ServerCommit;
 #[cfg(test)]
 use privchat_protocol::CanonicalTimelineEvent;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -67,7 +65,7 @@ pub struct PgMessageRepository {
 
 use privchat_logic::message_commit;
 pub use privchat_logic::message_commit::{
-    AtomicMessageCommitRequest, AtomicMessageCommitResult, AtomicTimelineEventRequest, ClientRegistryClaim,
+    AtomicMessageCommitRequest, AtomicMessageCommitResult, ClientRegistryClaim,
 };
 
 impl From<message_commit::CommitError> for DatabaseError {
@@ -239,36 +237,6 @@ impl PgMessageRepository {
         request: AtomicMessageCommitRequest,
     ) -> Result<AtomicMessageCommitResult, DatabaseError> {
         Ok(message_commit::create_message_in_transaction(parent, request).await?)
-    }
-
-    /// Append a non-message timeline event (revoke/reaction) with its dispatch
-    /// snapshot in one transaction. No handler may create the outbox later.
-    pub async fn append_timeline_event_atomic(
-        &self,
-        request: AtomicTimelineEventRequest,
-    ) -> Result<ServerCommit, DatabaseError> {
-        let _order = crate::regional::order().await.map_err(crate::regional::failure)?;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::Database(format!("Failed to begin event tx: {e}")))?;
-        let commit = if crate::regional::enabled() {
-            message_commit::plan_event(&mut tx, &request).await?
-        } else {
-            message_commit::append_event(&mut tx, &request).await?
-        };
-        if crate::regional::enabled() {
-            let event_id = commit.event_id.ok_or_else(|| DatabaseError::Database("missing event ID".into()))? as i64;
-            let image = crate::regional::Image::capture(&mut tx, event_id, None, None)
-                .await.map_err(crate::regional::failure)?;
-            image.submit().await.map_err(crate::regional::failure)?;
-            drop(tx);
-        } else {
-            tx.commit().await.map_err(|e| DatabaseError::Database(format!("Failed to commit event tx: {e}")))?;
-        }
-
-        Ok(commit)
     }
 
     pub async fn get_channel_id(&self, message_id: u64) -> Result<Option<u64>, DatabaseError> {
@@ -1015,23 +983,6 @@ mod atomic_dispatch_tests {
         assert!(matches!(access().await.unwrap(), Access::Allowed(CandidateSource::ReferenceTable, _)));
 
         let revoke_id = MESSAGE_ID + 1;
-        let revoke = |channel_type| AtomicTimelineEventRequest {
-            server_msg_id: revoke_id,
-            channel_id: GROUP_ID as u64,
-            channel_type,
-            event: CanonicalTimelineEvent::Revoke(privchat_protocol::RevokeEvent {
-                target_server_message_id: MESSAGE_ID,
-                revoked_by: OWNER_ID as u64,
-                revoked_at: now.timestamp_millis(),
-            }),
-            sender_id: OWNER_ID as u64,
-            sender_username: None,
-            server_timestamp: now.timestamp_millis(),
-        };
-
-        // The generic mutation API must not authorize a revoke.
-        let error = repo.append_timeline_event_atomic(revoke(2)).await.unwrap_err();
-        assert!(error.to_string().contains("authorized command"), "{error}");
         let counts = || {
             sqlx::query_as::<_, (i64, i64)>(
                 "SELECT COUNT(*), COUNT(o.event_id) FROM privchat_commit_log c
@@ -1048,7 +999,7 @@ mod atomic_dispatch_tests {
         let req = privchat_logic::message_commit::revoke::Request::client(
             MESSAGE_ID,GROUP_ID as u64,OWNER_ID as u64,revoke_id,0);
         let committed = reads.revoke(req,false).await.unwrap().unwrap();
-        assert_eq!(committed.pts, original.message.pts.unwrap() as u64 + 1, "failure must not consume a pts");
+        assert_eq!(committed.pts, original.message.pts.unwrap() as u64 + 1, "revoke must consume exactly one PTS");
         assert!(matches!(reads.revoke(req,false).await.unwrap(),Err(privchat_logic::message_commit::revoke::Refusal::Already)));
         assert_eq!(counts().await.unwrap(), (1, 1));
         sqlx::query("DELETE FROM privchat_commit_log WHERE server_msg_id = $1")

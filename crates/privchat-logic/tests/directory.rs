@@ -963,6 +963,18 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
             assert!(remote.admin_messages(&[255;12]).await.is_err());
         }
         {
+            use privchat_logic::message_commit::reaction::{Request,Action,Outcome};
+            let q=Request{target:gid,actor:uid,message:77222229,action:Action::Set("👍".into())};
+            assert!(pages.reaction(q.clone(),false).await.is_err());
+            let Outcome::Changed(_,Some(image))=pages.reaction(q,true).await? else{panic!("missing plan")};
+            let lookup=||sqlx::query_scalar::<_,String>("SELECT emoji FROM privchat_message_reactions WHERE message_id=$1 AND user_id=$2").bind(group_id).bind(uid as i64);
+            let mut tx=pool.begin().await?;
+            assert!(lookup().fetch_optional(&mut *tx).await?.is_none());
+            image.persist(&mut tx).await?;
+            assert_eq!(lookup().fetch_one(&mut *tx).await?,"👍");
+            tx.rollback().await?;
+        }
+        {
             use privchat_logic::message_commit::revoke::{Request as Revoke,Refusal};
             let command=Revoke::client(gid,gid,uid,77222221,0);
             assert!(pages.revoke(command,false).await.is_err());
@@ -4366,13 +4378,35 @@ async fn check_revoke(
         Err(Already)
     ));
     assert_eq!(check().await?, (true, 3, 0, 1));
+    {
+        use privchat_logic::message_commit::reaction::{Request,Action,Outcome};
+        let q=|actor,message,action|Request{target:target+1,actor,message,action};
+        let set=||q(peer,target+4,Action::Set("👍".into()));
+        assert!(matches!(reads.reaction(q(77100002,0,Action::Read),false).await?,Outcome::Denied));
+        assert!(matches!(reads.reaction(Request{target,..set()},false).await?,Outcome::Denied));
+        sqlx::query("ALTER TABLE privchat_message_dispatch_outbox ADD CONSTRAINT reject_reaction CHECK(event_kind<>3) NOT VALID").execute(pool).await?;
+        assert!(reads.reaction(set(),false).await.is_err());
+        sqlx::query("ALTER TABLE privchat_message_dispatch_outbox DROP CONSTRAINT reject_reaction").execute(pool).await?;
+        assert_eq!(check().await?,(true,3,0,1));
+        let stats=||reads.reaction(q(owner,0,Action::Read),false);
+        assert!(matches!(stats().await?,Outcome::Stats(s) if s.total_count==0));
+        assert!(matches!(reads.reaction(set(),false).await?,Outcome::Changed(_,None)));
+        assert!(matches!(reads.reaction(set(),false).await?,Outcome::Unchanged));
+        assert!(matches!(reads.reaction(q(peer,target+5,Action::Set("❤️".into())),false).await?,Outcome::Changed(_,None)));
+        assert!(matches!(stats().await?,Outcome::Stats(s) if s.total_count==1 && s.reactions["❤️"]==vec![peer]));
+        let remove=||reads.reaction(q(peer,target+6,Action::Remove),false);
+        assert!(matches!(remove().await?,Outcome::Changed(_,None)));
+        assert!(matches!(remove().await?,Outcome::Unchanged));
+        assert!(matches!(stats().await?,Outcome::Stats(s) if s.total_count==0));
+        assert_eq!(check().await?,(true,6,0,4));
+    }
     assert_eq!(
         reads
             .revoke(Request::admin(target + 1, owner, target + 3), false)
             .await?
             .unwrap()
             .pts,
-        4
+        7
     );
     Ok(())
 }

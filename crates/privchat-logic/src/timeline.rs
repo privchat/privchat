@@ -212,6 +212,9 @@ pub async fn persist(
             .execute(&mut **tx)
             .await?;
     }
+    if event.outbox["event_kind"] == 3 {
+        crate::message_commit::reaction::replay(tx, c).await?;
+    }
     if let Some((target, at, by)) = event.revoke {
         let n=sqlx::query("UPDATE privchat_messages SET revoked=true,revoked_at=$1,revoked_by=$2,updated_at=$1 WHERE message_id=$3 AND channel_id=$4")
                 .bind(at).bind(by).bind(target).bind(ch).execute(&mut **tx).await?;

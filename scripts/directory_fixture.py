@@ -1131,6 +1131,7 @@ class HistoryHandoff:
 # Dedicated standalone message writer. No directory mutation or account administration.
 MESSAGE_COMMIT_GRANTS = """
 CREATE ROLE message_writer LOGIN;
+GRANT SELECT,INSERT,UPDATE,DELETE ON privchat_message_reactions TO message_writer;
 GRANT SELECT,INSERT ON privchat_room_policies TO message_writer;
 GRANT SELECT,INSERT,UPDATE(revoked_at) ON privchat_room_access_revocations TO message_writer;
 GRANT SELECT,INSERT,UPDATE(pinned_by),DELETE ON privchat_group_pinned_messages TO message_writer;
