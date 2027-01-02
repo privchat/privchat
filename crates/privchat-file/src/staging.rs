@@ -28,7 +28,15 @@ impl Staged {
         identity: &FrozenIdentity,
         key: &[u8],
     ) -> std::result::Result<String, VerifyError> {
-        let result = verify_staged_object(&self.op, &self.path, identity, key, self.written, &self.sha256).await;
+        let result = verify_staged_object(
+            &self.op,
+            &self.path,
+            identity,
+            key,
+            self.written,
+            &self.sha256,
+        )
+        .await;
         let error = match result {
             Ok(v) => return Ok(v.sealed_sha256),
             Err(e) => e,
@@ -207,4 +215,37 @@ mod tests {
             ));
         }
     }
+}
+
+use privchat_internal::file_upload::FileType;
+
+/// The signed kind takes precedence over the MIME of the encrypted body.
+/// Audio alone does not identify a voice message.
+pub fn upload_limits(signed: Option<FileType>, mime: &str, token_max: i64) -> (FileType, u64) {
+    let kind = signed.unwrap_or_else(|| {
+        if mime.starts_with("image/") {
+            FileType::Image
+        } else if mime.starts_with("video/") {
+            FileType::Video
+        } else {
+            FileType::File
+        }
+    });
+    let limit = (token_max.max(0) as u64).min(kind.max_size_bytes());
+    (kind, limit)
+}
+
+#[test]
+fn signed_kind_and_both_limits_apply_before_streaming() {
+    let (kind, limit) = upload_limits(Some(FileType::Image), "application/octet-stream", i64::MAX);
+    assert!(matches!(kind, FileType::Image));
+    assert_eq!(limit, FileType::Image.max_size_bytes());
+    assert!(matches!(
+        upload_limits(None, "audio/aac", 32),
+        (FileType::File, 32)
+    ));
+    assert!(matches!(
+        upload_limits(None, "video/mp4", -1),
+        (FileType::Video, 0)
+    ));
 }

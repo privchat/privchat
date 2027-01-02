@@ -26,7 +26,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use privchat_file::storage::Storage;
 
 use opendal::Operator;
 
@@ -63,13 +63,14 @@ pub use privchat_logic::file_access::{authorize_file_access, FileAccessFacts};
 pub struct FileService {
     proxy_opener: std::sync::OnceLock<privchat_internal::file_open::Opener>,
     sources_by_id: HashMap<u32, FileStorageSourceConfig>,
-    /// 每个存储源对应一个 OpenDAL Operator（在 init 中按配置构建）
-    operators: Arc<RwLock<HashMap<u32, Operator>>>,
     default_storage_source_id: u32,
-    file_upload_repo: Option<FileUploadRepository>,
-    /// S3 直传接线（第十六轮评审 P0）：init 时按默认源 `direct_upload` 显式配置构建，
-    /// 签发 / `/files/part-url` / 扫描任务共用同一份，不再各持 None。
-    s3_direct: Arc<std::sync::RwLock<Option<Arc<S3DirectUploadWiring>>>>,
+    duplicate_source: bool,
+    embedded: Option<Box<EmbeddedFile>>,
+}
+
+struct EmbeddedFile {
+    repository: FileUploadRepository,
+    storage: Storage,
 }
 
 pub use privchat_file::multipart::S3DirectUploadWiring;
@@ -147,6 +148,7 @@ impl FileService {
     ) -> Result<Self> {
         let repository = (!opener.as_ref().is_some_and(|cfg| cfg.remote_grants)).then(embedded);
         let service = Self::assemble(sources, default_storage_source_id, repository);
+        service.check_unique_sources()?;
         if let Some(cfg) = opener {
             service.configure_proxy_owner(cfg)?;
         }
@@ -155,7 +157,7 @@ impl FileService {
 
     fn embedded_repository(&self) -> Result<&FileUploadRepository> {
         self.require_embedded_storage()?;
-        self.file_upload_repo.as_ref().ok_or_else(|| {
+        self.embedded.as_ref().map(|local| &local.repository).ok_or_else(|| {
             ServerError::Unsupported("File repository belongs to independent Logic".into())
         })
     }
@@ -165,15 +167,25 @@ impl FileService {
         default_storage_source_id: u32,
         file_upload_repo: Option<FileUploadRepository>,
     ) -> Self {
-        let sources_by_id = sources.into_iter().map(|s| (s.id, s)).collect();
+        let count = sources.len();
+        let sources_by_id: HashMap<_, _> = sources.into_iter().map(|s| (s.id, s)).collect();
         Self {
+            proxy_opener: Default::default(),
+            duplicate_source: sources_by_id.len() != count,
             sources_by_id,
-            proxy_opener: std::sync::OnceLock::new(),
-            operators: Arc::new(RwLock::new(HashMap::new())),
             default_storage_source_id,
-            file_upload_repo,
-            s3_direct: Arc::new(std::sync::RwLock::new(None)),
+            embedded: file_upload_repo.map(|repository| Box::new(EmbeddedFile {
+                repository,
+                storage: Storage::default(),
+            })),
         }
+    }
+
+    fn check_unique_sources(&self) -> Result<()> {
+        if self.duplicate_source {
+            return Err(ServerError::Configuration("duplicate File storage source ID".into()));
+        }
+        Ok(())
     }
 
     /// Validate the public read base before accepting a private File owner.
@@ -237,7 +249,7 @@ impl FileService {
     }
 
     pub fn configure_proxy_owner(&self, mut cfg: privchat_internal::file_open::Config) -> Result<()> {
-        if cfg.remote_grants != self.file_upload_repo.is_none() {
+        if cfg.remote_grants != self.embedded.is_none() {
             return Err(ServerError::Configuration("File repository mode mismatch".into()));
         }
         if cfg.independent_completion {
@@ -386,9 +398,8 @@ impl FileService {
 
     /// 初始化：为每个存储源构建 OpenDAL Operator（Fs 或 S3），本地 FS 预创建子目录
     pub async fn init(&self) -> Result<()> {
-        if self.remote_file_issuer().is_some() {
-            return Ok(());
-        }
+        self.check_unique_sources()?;
+        let Some(local) = &self.embedded else { return Ok(()); };
         for src in self.sources_by_id.values() {
             if src.storage_type == "file_node" {
                 self.validate_owner_source(src.id)?;
@@ -399,34 +410,19 @@ impl FileService {
                         "file_node {} must be a non-default URL-only source", src.id
                     )));
                 }
-                // A private File volume has no mount on the application host.
-                continue;
-            }
-            if self.proxy_opener.get().and_then(|o| o.direct_source()) == Some(src.id) {
-                continue;
-            }
-            let op = match src.storage_type.as_str() {
-                "local" => privchat_file::download::local_operator(src).await?,
-                "s3" => privchat_file::download::s3_operator(src)?,
-                other => return Err(ServerError::Unsupported(format!("不支持的存储类型: {other}"))),
-            };
-            self.operators.write().await.insert(src.id, op);
-        }
-        // S3 直传门禁接线（第十六轮评审 P0）：默认存储源显式开启 `direct_upload`
-        // 时启动期就构建生产后端与探测（fail-fast：配置缺字段直接拒启动，
-        // 不是第一次上传才炸）。判定只看默认源：上传落默认源，直传也必须落默认源。
-        if let Some(src) = self.sources_by_id.get(&self.default_storage_source_id) {
-            if src.direct_upload.is_some() {
-                let wiring = S3DirectUploadWiring::from_source(src)?;
-                *self.s3_direct.write().unwrap() = Some(Arc::new(wiring));
             }
         }
+        local.storage.initialize(
+            &self.sources_by_id,
+            self.default_storage_source_id,
+            self.proxy_opener.get().and_then(|o| o.direct_source()),
+        ).await?;
         Ok(())
     }
 
     /// S3 直传接线（未开启 `direct_upload` 时为 `None`）：签发 / part-url / 扫描共用。
     pub fn s3_direct(&self) -> Option<Arc<S3DirectUploadWiring>> {
-        self.s3_direct.read().unwrap().clone()
+        self.embedded.as_ref()?.storage.direct()
     }
 
     pub(crate) fn default_source_is_s3(&self) -> bool {
@@ -436,7 +432,7 @@ impl FileService {
     }
 
     pub(crate) async fn probe_default_object_store(&self) -> bool {
-        let Ok(operator) = self.operator_for_source(self.default_storage_source_id).await else {
+        let Ok(operator) = self.operator_for_source(self.default_storage_source_id) else {
             return false;
         };
         privchat_file::download::probe(&operator).await
@@ -445,7 +441,7 @@ impl FileService {
     /// 测试钩子：替换接线里的后端/探测为 fake（生产接线的构建逻辑仍走 `init`，
     /// 测试只替换执行体，不改判定路径）。
     pub fn install_s3_direct(&self, wiring: S3DirectUploadWiring) {
-        *self.s3_direct.write().unwrap() = Some(Arc::new(wiring));
+        self.embedded.as_ref().expect("test backend requires embedded File").storage.install_test_direct(wiring);
     }
 }
 
@@ -471,24 +467,11 @@ impl FileService {
         session_upload_id: &str,
     ) -> Result<StreamingUpload> {
         self.require_embedded_storage()?;
-        let file_type = match token_file_type {
-            Some(ft) => ft,
-            None => self.detect_file_type(mime_type)?,
-        };
-        let type_limit = Self::max_size_for_type(&file_type) as u64;
-        let limit = type_limit.min(token_max_size.max(0) as u64);
-
-        let source = self.resolve_storage_source()?;
-        let source_id = source.id;
-        let op = self
-            .operators
-            .read()
-            .await
-            .get(&source_id)
-            .cloned()
-            .ok_or_else(|| {
-                ServerError::Internal(format!("未找到存储源 id={} 的 Operator", source_id))
-            })?;
+        let source_id = self.resolve_storage_source()?.id;
+        let op = self.operator_for_source(source_id)?;
+        let (file_type, limit) = privchat_file::staging::upload_limits(
+            token_file_type, mime_type, token_max_size,
+        );
 
         // 🔴 崩溃重试要复用**同一个** file_id：会话把它记在 `state.json` 里，
         // 于是「上次其实已经落库了」在提交时表现为主键冲突而不是第二条记录。
@@ -626,7 +609,7 @@ impl FileService {
         //
         // 失败不删 staging：分片会话是可重试的（客户端不必重传整份），拼接结果留给
         // 会话自己的 abort / 过期扫描收拾。
-        let op = self.operator_for_source(source_id).await?;
+        let op = self.operator_for_source(source_id)?;
         let verified = verify_staged_object(
             &op, &staging_path, &fields.frozen(), site_key, written, &stored_sha256,
         ).await?;
@@ -766,7 +749,7 @@ impl FileService {
                 encryption_key_id,
             },
         };
-        let op = self.operator_for_source(staged.source_id).await?;
+        let op = self.operator_for_source(staged.source_id)?;
         let source = self.source_by_id(staged.source_id)
             .ok_or_else(|| ServerError::Internal("missing upload source".into()))?;
         self.embedded_repository()?.publish_with(upload, callback, |duplicate| async move {
@@ -778,13 +761,9 @@ impl FileService {
     }
 
     /// 按存储源取 Operator。
-    async fn operator_for_source(&self, source_id: u32) -> Result<Operator> {
+    fn operator_for_source(&self, source_id: u32) -> Result<Operator> {
         self.require_embedded_storage()?;
-        self.operators
-            .read()
-            .await
-            .get(&source_id)
-            .cloned()
+        self.embedded.as_ref().and_then(|local| local.storage.operator(source_id))
             .ok_or_else(|| ServerError::Internal(format!("未找到存储源 id={source_id} 的 Operator")))
     }
 
@@ -906,26 +885,6 @@ impl FileService {
         ))
     }
 
-    fn detect_file_type(&self, mime_type: &str) -> Result<FileType> {
-        // 注：这里只按 MIME 服务端兜底分类。Voice 消息的分类由 SDK 明确传入 "voice"，
-        // 不靠 MIME 推导——否则任何 audio/* 的普通文件会被误分到 Voice。
-        if mime_type.starts_with("image/") {
-            Ok(FileType::Image)
-        } else if mime_type.starts_with("video/") {
-            Ok(FileType::Video)
-        } else {
-            Ok(FileType::File)
-        }
-    }
-
-    /// 按文件类型的服务端大小硬顶（流式路径在 write_chunk 中即时校验）。
-    ///
-    /// 与签发 token 时用的是同一个函数（[`FileType::max_size_bytes`]）——两处一旦分家，
-    /// 松的那个会放进来一批注定失败的上传。
-    fn max_size_for_type(file_type: &FileType) -> usize {
-        file_type.max_size_bytes() as usize
-    }
-
     /// Sign only the object snapshot already authorized by file/get_url.
     pub(crate) async fn authorized_file_url(&self, metadata: &FileMetadata) -> Result<FileUrlResponse> {
         let (file_url, expires_at) = self
@@ -951,7 +910,7 @@ impl FileService {
             .get_file_metadata(file_id)
             .await?
             .ok_or_else(|| ServerError::NotFound("文件不存在".to_string()))?;
-        let op = self.operator_for_source(metadata.storage_source_id()).await?;
+        let op = self.operator_for_source(metadata.storage_source_id())?;
         Ok(privchat_file::download::read_object(&op, &metadata.file_path()).await?)
     }
 
@@ -1005,7 +964,7 @@ impl FileService {
             return signer.sign_read(storage_source_id, privchat_file::download::scope(source), file_path, trace, None)
                 .await.map_err(|_| unavailable());
         }
-        let op = self.operator_for_source(storage_source_id).await.map_err(|_| unavailable())?;
+        let op = self.operator_for_source(storage_source_id).map_err(|_| unavailable())?;
         privchat_file::download::sign_read(source, &op, file_path).await.map_err(|_| {
             tracing::error!("签名读地址失败 source_id={storage_source_id}");
             unavailable()
@@ -1213,6 +1172,21 @@ mod signed_url_tests {
     use super::SIGNED_URL_TTL;
 
     #[tokio::test]
+    async fn duplicate_source_cannot_create_a_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("unused");
+        let source: super::FileStorageSourceConfig = serde_json::from_value(serde_json::json!({
+            "id": 1, "storage_type": "local", "storage_root": root
+        })).unwrap();
+        let pool = std::sync::Arc::new(sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap());
+        let repo = || privchat_logic::file_upload::FileUploadRepository::new(pool.clone());
+        let sources = vec![source.clone(), source];
+        assert!(super::FileService::configured(sources.clone(), 1, None, repo).is_err());
+        assert!(super::FileService::new(sources, 1, repo()).init().await.is_err());
+        assert!(!root.exists());
+    }
+
+    #[tokio::test]
     async fn file_node_routes_without_a_local_operator() {
         let pool = std::sync::Arc::new(sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap());
         let source: super::FileStorageSourceConfig = serde_json::from_value(serde_json::json!({
@@ -1220,7 +1194,7 @@ mod signed_url_tests {
         })).unwrap();
         let service = super::FileService::new(vec![source.clone()], 0, privchat_logic::file_upload::FileUploadRepository::new(pool.clone()));
         service.init().await.unwrap();
-        assert!(service.operator_for_source(17).await.is_err());
+        assert!(service.operator_for_source(17).is_err());
         let (url, _) = service.presigned_read_url("images/ab/cd/object.bin",17).await.unwrap();
         assert_eq!(url, "https://two.invalid/files/images/ab/cd/object.bin");
         assert!(service.presigned_read_url("images/ab/cd/object.bin",18).await.is_err());
