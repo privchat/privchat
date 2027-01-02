@@ -1,6 +1,6 @@
-//! Durable row locks for device sends. No wire entry point until the
-//! coordinator can reconcile unsettled tickets against every Raft group.
+//! Durable row locks for device sends on the authenticated projection link.
 mod payload;
+mod permit;
 mod registry;
 mod settlement;
 use super::{check_in, Decision, Send};
@@ -152,22 +152,37 @@ impl Owner {
         }
         let mut guard = Preparing::acquire(pool).await?;
         let conn = guard.connection();
-        sqlx::raw_sql("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout='500ms'; SET LOCAL synchronous_commit=on; SET LOCAL search_path=pg_catalog,public,pg_temp").execute(&mut *conn).await?;
+        sqlx::query("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "SELECT pg_catalog.set_config('lock_timeout','500ms',true),
+                    pg_catalog.set_config('synchronous_commit','on',true),
+                    pg_catalog.set_config('search_path','pg_catalog,public,pg_temp',true)",
+        )
+        .execute(&mut *conn)
+        .await?;
         self.check_generation(conn).await?;
         let mut accepted = Vec::with_capacity(requests.len());
+        let mut receipt_bytes = 28usize;
         for (i, request) in requests.into_iter().enumerate() {
             let decision = check_in(conn, request, |_| false).await?;
             if !matches!(&decision, Decision::Accepted { .. }) {
-                sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await?;
+                sqlx::query("ROLLBACK").execute(&mut *conn).await?;
                 guard.unlock().await?;
                 return Ok(Outcome::Rejected(i, decision));
+            }
+            if let Decision::Accepted { recipients, .. } = &decision {
+                receipt_bytes += 14 + 8 * recipients.len();
+                ensure!(receipt_bytes <= 1024 * 1024, "permit receipt too large");
             }
             accepted.push(decision);
         }
         self.check_generation(conn).await?;
         before_prepare.await?;
         // Always render from typed fields. Never interpolate a catalog string.
-        sqlx::raw_sql(&format!("PREPARE TRANSACTION '{}'", ticket.gid()))
+        sqlx::query(&format!("PREPARE TRANSACTION '{}'", ticket.gid()))
+            .persistent(false)
             .execute(&mut *conn)
             .await?;
         self.check_generation(conn).await?;
@@ -186,7 +201,8 @@ impl Owner {
         ensure!(self == ticket.owner, "wrong admission generation");
         let mut conn = pool.acquire().await?;
         ticket.seal(&mut conn, bound, true).await?;
-        sqlx::raw_sql(&format!("ROLLBACK PREPARED '{}'", ticket.gid()))
+        sqlx::query(&format!("ROLLBACK PREPARED '{}'", ticket.gid()))
+            .persistent(false)
             .execute(&mut *conn)
             .await?;
         Ok(())

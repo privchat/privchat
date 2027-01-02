@@ -625,7 +625,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
                 }
             }
             let remote = Projector::new(lease.clone(), &settings("msg"), vec![addr])?;
-            check_remote_bootstrap(&remote, &db, &pool).await?;
+            check_remote_bootstrap(&remote, &db, &pool, g, owner).await?;
             use privchat_internal::ports::ProjectionBootstrap;
             let guard =
                 privchat_logic::single_instance_guard::SingleInstanceGuard::acquire(&db).await?;
@@ -2498,10 +2498,82 @@ async fn admission_fixture(pool: &PgPool) -> Result<bool> {
 }
 
 #[cfg(all(unix, feature = "directory-link"))]
+async fn check_device_permits(
+    remote: &privchat_logic::remote_projection::Remote,
+    pool: &PgPool,
+    channel: i64,
+    sender: i64,
+) -> Result<()> {
+    use privchat_internal::{
+        admission_claim::Claim,
+        directory_link::admissions::permit::{Action, DeviceSend, Reply, Request},
+    };
+    let device = Uuid::new_v4();
+    sqlx::query("INSERT INTO privchat_devices(device_id,user_id,device_type,session_version)
+        VALUES($1,$2,'test',2)").bind(device).bind(sender).execute(pool).await?;
+    let trace = Uuid::new_v4();
+    let send = |message, version| DeviceSend {
+        sender, device, version, message, kind: 1, pending_head: false, files: vec![],
+    };
+    let call = |id, action| async move {
+        remote.permit(&Request { term: 7, id, action }, trace).await
+    };
+    let prepare = |rows| Action::Prepare { digest: [3;32], channel, rows };
+    let blocked = || async {
+        match sqlx::query("SELECT 1 FROM privchat_channels WHERE channel_id=$1 FOR UPDATE NOWAIT")
+            .bind(channel).fetch_one(pool).await {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("55P03") => Ok(true),
+            Ok(_) => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let batch = || prepare(vec![send(11,2), send(12,2)]);
+    assert!(call(Uuid::new_v4(), batch()).await.is_err());
+    sqlx::query("UPDATE privchat_raft_projector SET recovered_term=7 WHERE slot=1")
+        .execute(pool).await?;
+    assert_eq!(call(Uuid::new_v4(),prepare(vec![send(11,2),send(12,1)])).await?,Reply::Stale(1));
+    assert!(!blocked().await?);
+    let mut attachment = send(15,2);
+    attachment.files.push(i64::MAX);
+    assert_eq!(call(Uuid::new_v4(),prepare(vec![attachment])).await?,Reply::InvalidFile(0,i64::MAX));
+    assert!(!blocked().await?);
+    let first = Uuid::new_v4();
+    assert!(matches!(call(first,prepare(vec![send(10,2)])).await?,Reply::Prepared(_)));
+    assert!(blocked().await?);
+    assert_eq!(call(first,Action::Cancel).await?, Reply::Released);
+    assert!(!blocked().await?);
+    let id = Uuid::new_v4();
+    let Reply::Prepared(accepted) = call(id,batch()).await? else { anyhow::bail!("missing permit") };
+    assert_eq!(accepted.len(),2);
+    assert!(accepted.iter().all(|v|v.recipients.contains(&sender)));
+    assert_eq!(call(id,batch()).await?,Reply::Reconcile);
+    assert!(call(id,prepare(vec![send(12,2),send(11,2)])).await.is_err());
+    assert!(blocked().await?);
+    let claim = Claim { request: *id.as_bytes(), writer_term: 7, channel,
+        messages: vec![(11,[5;32]),(12,[6;32])] };
+    assert!(call(id,Action::Applied(claim.clone())).await.is_err());
+    assert_eq!(call(id,Action::Bind(claim.clone())).await?,Reply::Bound);
+    assert_eq!(call(id,Action::Bind(claim.clone())).await?,Reply::Reconcile);
+    assert!(call(id,Action::Cancel).await.is_err());
+    let mut altered = claim.clone();
+    altered.messages[1].1[0] ^= 1;
+    assert!(call(id,Action::Applied(altered)).await.is_err());
+    assert!(blocked().await?);
+    assert_eq!(call(id,Action::Applied(claim)).await?,Reply::Released);
+    assert!(!blocked().await?);
+    assert_eq!(call(id,batch()).await?,Reply::Reconcile);
+    sqlx::query("DELETE FROM privchat_devices WHERE device_id=$1").bind(device).execute(pool).await?;
+    eprintln!("verified single and paired permits, row locks, stale device, cancellation, binding and replay");
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "directory-link"))]
 async fn check_remote_bootstrap(
     remote: &privchat_logic::remote_projection::Remote,
     db: &str,
     pool: &PgPool,
+    channel: i64,
+    sender: i64,
 ) -> Result<()> {
     use privchat_internal::ports::{FenceLost, ProjectionBootstrap};
     use privchat_logic::{
@@ -2603,6 +2675,9 @@ async fn check_remote_bootstrap(
         sqlx::query_as::<_,(i16,i64,i64)>("SELECT c.slot,c.term,p.term FROM privchat_raft_cursor c JOIN privchat_raft_projector p USING(slot) ORDER BY c.slot").fetch_all(pool).await
     };
     assert_eq!(snapshot().await?, vec![(1, 7, 7), (2, 7, 7)]);
+    if admission_fixture(pool).await? {
+        Box::pin(check_device_permits(remote, pool, channel, sender)).await?;
+    }
     remote.mark_writer(&guard, 8).await?;
     if admission_fixture(pool).await? {
         use privchat_internal::directory_link::admissions::settlement::{Group, Prefix, Proof};

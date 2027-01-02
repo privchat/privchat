@@ -133,3 +133,4 @@ fn inventory_requires_complete_older_generation() -> Result<()> {
     Ok(())
 }
 pub mod settlement;
+pub mod permit;

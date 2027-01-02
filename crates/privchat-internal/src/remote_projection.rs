@@ -419,6 +419,23 @@ impl Remote {
         self.startup_call(|c, token| async move { c.bootstrap(q, token, trace).await }).await
     }
 
+    // A timeout may mean PREPARE or payload binding already succeeded.
+    // Do not run the bootstrap retry loop for single-use authorizations.
+    pub async fn permit(
+        &self,
+        q: &crate::directory_link::admissions::permit::Request,
+        trace: Uuid,
+    ) -> Result<crate::directory_link::admissions::permit::Reply> {
+        let token = self.view.projection_grant()?;
+        let c = self.client(0).await?;
+        let reply = c.permit(q, token, trace).await;
+        if reply.is_err() {
+            self.invalidate(0, &c).await;
+        }
+        ensure!(self.view.projection_grant()? == token, "permit lease changed");
+        reply
+    }
+
     pub async fn settle_admissions(
         &self,
         proof: &crate::directory_link::admissions::settlement::Proof,
