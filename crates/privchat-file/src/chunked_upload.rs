@@ -321,7 +321,11 @@ fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<
 }
 
 fn publish_json<T: Serialize>(dir: &Path, name: &str, value: &T, lock: bool) -> Result<File> {
-    let tmp = dir.join(format!(".{name}.tmp"));
+    let tmp = if lock {
+        dir.join(format!(".{name}.{:032x}.tmp", rand::random::<u128>()))
+    } else {
+        dir.join(format!(".{name}.tmp"))
+    };
     let bytes = serde_json::to_vec(value)
         .map_err(|e| ServerError::Internal(format!("序列化 {name} 失败: {e}")))?;
     let mut f = File::create(&tmp)
@@ -335,8 +339,15 @@ fn publish_json<T: Serialize>(dir: &Path, name: &str, value: &T, lock: bool) -> 
         f.sync_all()
             .map_err(|e| ServerError::Internal(format!("同步 {name} 失败: {e}")))?;
     }
-    std::fs::rename(&tmp, dir.join(name))
-        .map_err(|e| ServerError::Internal(format!("替换 {name} 失败: {e}")))?;
+    if lock {
+        // Publish a locked inode without replacing another issuer's recovery record.
+        let result = std::fs::hard_link(&tmp, dir.join(name));
+        let _ = std::fs::remove_file(&tmp);
+        result.map_err(|e| ServerError::Internal(format!("发布锚点 {name} 失败: {e}")))?;
+    } else {
+        std::fs::rename(&tmp, dir.join(name))
+            .map_err(|e| ServerError::Internal(format!("替换 {name} 失败: {e}")))?;
+    }
     fsync_dir(dir)?;
     Ok(f)
 }
@@ -372,6 +383,8 @@ pub fn new_session_ids() -> SessionIds {
 /// 签发成功后删除（manifest 接管）；删不掉的残留由扫描器锚点 GC 收。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct S3Anchor {
+    pub file_node: Option<String>,
+    pub storage_source_id: Option<u32>,
     pub bucket: String,
     pub final_key: String,
     pub provider_upload_id: String,
@@ -1008,7 +1021,7 @@ pub fn sweep_owned_proxy(
     sweep_proxy(session_root, Some(owner), active)
 }
 
-fn valid_upload_id(id: &str) -> bool {
+pub(crate) fn valid_upload_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -1093,9 +1106,11 @@ fn sweep_proxy(
 async fn abort_until_confirmed(
     backend: &std::sync::Arc<dyn super::numbered_parts::NumberedPartBackend>,
     reference: &super::numbered_parts::UploadReference,
+    active: &(dyn Fn() -> bool + Sync),
 ) -> bool {
     use super::numbered_parts::NumberedPartError;
     for _ in 0..3 {
+        if !active() { return false; }
         if let Err(e) = backend.abort(reference).await {
             if !matches!(e, NumberedPartError::NoSuchUpload) {
                 tracing::warn!("扫描器 abort MPU 失败（保留，下一轮重试）: {e:?}");
@@ -1124,16 +1139,19 @@ async fn abort_until_confirmed(
 /// - 否则孤儿：abort + ListParts 确认 → HEAD：无对象 → 删锚点并收掉对应目录（必须在这里收：锚点删后
 ///   主循环无法区分「刚恢复完」与「从未建过」）；对象在（无论归属）或任何一步失败 → 保留锚点（下一轮重试/人工）。🔴 manifest 不可读 ⇒ 无法查
 ///   `reserved_file_id` ⇒ 即使对象属于本会话也不能证明「无 PG 行」，绝不删对象。
-async fn sweep_s3_anchors(
+pub(crate) async fn sweep_s3_anchors(
     session_root: &Path,
     backend: Option<&std::sync::Arc<dyn super::numbered_parts::NumberedPartBackend>>,
     probe: Option<&std::sync::Arc<dyn super::final_object_probe::FinalObjectProbe>>,
+    owner: Option<(&str, u32, &str)>,
+    active: &(dyn Fn() -> bool + Sync),
 ) {
     use super::numbered_parts::UploadReference;
     let anchor_root = s3_anchor_root(session_root);
     let Ok(rd) = std::fs::read_dir(&anchor_root) else { return };
     let chunked = chunked_root(session_root);
     for entry in rd.flatten() {
+        if !active() { break; }
         let path = entry.path();
         if !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
@@ -1149,6 +1167,11 @@ async fn sweep_s3_anchors(
             tracing::warn!("retaining unreadable S3 recovery anchor {upload_id}");
             continue;
         };
+        if anchor.file_node.as_deref() != owner.map(|o| o.0)
+            || owner.is_some_and(|(_, id, bucket)| anchor.storage_source_id != Some(id) || anchor.bucket != bucket)
+        {
+            continue;
+        }
         let dir = chunked.join(&upload_id);
         match std::fs::symlink_metadata(&dir) {
             Ok(meta) if !meta.is_dir() => continue,
@@ -1161,7 +1184,9 @@ async fn sweep_s3_anchors(
             _ => continue,
         };
         if let Ok(Some(m)) = read_json::<Manifest>(&dir.join("manifest.json")) {
-            if m.file_node.is_none() && m.transport == TRANSPORT_S3_MULTIPART_V1
+            if active() && m.file_node == anchor.file_node
+                && anchor.storage_source_id.is_none_or(|id| m.storage_source_id == Some(id))
+                && m.transport == TRANSPORT_S3_MULTIPART_V1
                 && m.bucket.as_ref() == Some(&anchor.bucket)
                 && m.final_key.as_ref() == Some(&anchor.final_key)
                 && m.provider_upload_id.as_ref() == Some(&anchor.provider_upload_id)
@@ -1181,11 +1206,12 @@ async fn sweep_s3_anchors(
             final_key: anchor.final_key,
             provider_upload_id: anchor.provider_upload_id,
         };
-        if !abort_until_confirmed(backend, &reference).await {
+        if !abort_until_confirmed(backend, &reference, active).await {
             continue;
         }
         match probe.head(&reference).await {
             Ok(None) => {
+                if !active() { break; }
                 // MPU 已关、对象不在：孤儿已清干净。收锚点与对应目录（此刻能证明的
                 // 仅此而已；不先收目录，锚点删后主循环无法区分「刚恢复完」与「从未建过」）。
                 let _ = remove_s3_anchor(session_root, &upload_id);
@@ -1231,7 +1257,7 @@ async fn s3_expired_session_ready(
     };
 
     // 1. abort MPU 并确认清空（公共口径，见 [`abort_until_confirmed`]）。
-    if !abort_until_confirmed(backend, &reference).await {
+    if !abort_until_confirmed(backend, &reference, &|| true).await {
         return Ok(false);
     }
 
@@ -1319,7 +1345,7 @@ pub async fn sweep_expired_s3(
 ) -> usize {
     // 锚点 GC 先行（第十七轮评审 P1）：清掉「MPU 已建但 manifest 不可读」的孤儿，
     // 正常扫描永远跳过归属不明的目录。
-    sweep_s3_anchors(session_root, backend, probe).await;
+    sweep_s3_anchors(session_root, backend, probe, None, &|| true).await;
 
     let root = chunked_root(session_root);
     let Ok(rd) = std::fs::read_dir(&root) else { return 0 };

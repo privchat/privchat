@@ -1372,6 +1372,8 @@ async fn sweep_s3_recovers_corrupt_manifest_dir_via_anchor() {
         &root,
         &upload_id,
         &S3Anchor {
+            file_node: None,
+            storage_source_id: None,
             bucket: "privchat-e2e".into(),
             final_key: "files/s3-payload.bin".into(),
             provider_upload_id: "mpu-abc-123".into(),
@@ -1406,6 +1408,8 @@ async fn sweep_s3_keeps_corrupt_manifest_dir_while_final_object_exists() {
         &root,
         &upload_id,
         &S3Anchor {
+            file_node: None,
+            storage_source_id: None,
             bucket: "privchat-e2e".into(),
             final_key: "files/s3-payload.bin".into(),
             provider_upload_id: "mpu-abc-123".into(),
@@ -1453,6 +1457,8 @@ async fn sweep_s3_collects_stale_anchor_of_live_session() {
         &root,
         &upload_id,
         &S3Anchor {
+            file_node: None,
+            storage_source_id: None,
             bucket: "privchat-e2e".into(),
             final_key: final_key_of(9_974_928),
             provider_upload_id: "mpu-abc-123".into(),
@@ -1864,6 +1870,8 @@ async fn sweep_skips_live_issuance_and_noncanonical_or_unreadable_anchors() {
     let root = rig.state.file_service.upload_session_root().unwrap();
     let id = chunked_upload::new_session_ids().upload_id;
     let anchor = S3Anchor {
+        file_node: None,
+        storage_source_id: None,
         bucket: "privchat-e2e".into(),
         final_key: final_key_of(9_974_956),
         provider_upload_id: "in-flight".into(),
@@ -1893,6 +1901,8 @@ async fn sweep_retains_mismatched_anchor_and_respects_session_lock() {
     let root = rig.state.file_service.upload_session_root().unwrap();
     let id = upload_id_of(&token);
     let anchor = S3Anchor {
+        file_node: None,
+        storage_source_id: None,
         bucket: "privchat-e2e".into(),
         final_key: final_key_of(9_974_957),
         provider_upload_id: "other-upload".into(),

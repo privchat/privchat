@@ -16,6 +16,7 @@
 // limitations under the License.
 
 //! File-owned S3 multipart issuance and failure compensation.
+use crate::chunked_upload::{self, SessionIds};
 use crate::chunked_upload::{
     hold_s3_anchor, new_session_ids, remove_s3_anchor, s3_part_geometry, ChunkedSession,
     NewSession, S3Anchor, S3SessionSetup, TRANSPORT_S3_MULTIPART_V1,
@@ -48,14 +49,82 @@ impl S3DirectUploadWiring {
         &self,
         session_root: &Path,
         file_path: &str,
+        input: NewSession,
+    ) -> Result<(String, String, i64), String> {
+        self.issue_session(session_root, file_path, input, new_session_ids(), None)
+            .await
+    }
+
+    pub async fn recover_owned_anchors(
+        &self,
+        root: &Path,
+        node: &str,
+        active: &(dyn Fn() -> bool + Sync),
+    ) {
+        if node.trim().is_empty() {
+            return;
+        }
+        chunked_upload::sweep_s3_anchors(
+            root,
+            Some(&self.backend),
+            Some(&self.probe),
+            Some((node, self.source_id, &self.bucket)),
+            active,
+        )
+        .await;
+    }
+
+    /// Only after validating the Open command and its owner. Replay duplicate
+    /// commands from the manifest, never by creating another MPU.
+    pub async fn issue_owned(
+        &self,
+        root: &Path,
+        path: &str,
+        input: NewSession,
+        ids: SessionIds,
+        node: &str,
+        digest: [u8; 32],
+    ) -> Result<(String, String, i64), String> {
+        use std::{fs::File, io::Write};
+        if node.trim().is_empty()
+            || !chunked_upload::valid_upload_id(&ids.upload_id)
+            || ids.secret.len() != 64
+            || !ids.secret.bytes().all(|b| b.is_ascii_hexdigit())
+            || input.transport != TRANSPORT_S3_MULTIPART_V1
+            || input.s3.is_some()
+            || !matches!(std::fs::symlink_metadata(chunked_upload::chunked_root(root).join(&ids.upload_id)), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            || !matches!(
+                chunked_upload::read_s3_anchor(root, &ids.upload_id),
+                Ok(None)
+            )
+        {
+            return Err("invalid or existing S3 reservation".into());
+        }
+        let claims = root.join("open-claims");
+        let mut claim = File::create_new(claims.join(&ids.upload_id))
+            .map_err(|e| format!("claim S3 Open: {e}"))?;
+        claim
+            .write_all(&digest)
+            .and_then(|_| claim.sync_all())
+            .and_then(|_| File::open(&claims)?.sync_all())
+            .map_err(|e| format!("persist S3 Open: {e}"))?;
+        self.issue_session(root, path, input, ids, Some(node.to_owned()))
+            .await
+    }
+
+    async fn issue_session(
+        &self,
+        session_root: &Path,
+        file_path: &str,
         mut input: NewSession,
+        ids: SessionIds,
+        file_node: Option<String>,
     ) -> Result<(String, String, i64), String> {
         if input.transport != TRANSPORT_S3_MULTIPART_V1 || input.s3.is_some() {
             return Err("S3 签发要求未绑定的直传会话".into());
         }
         let (part_size, total_parts) = s3_part_geometry(input.total_size);
         let final_key = self.object_key(file_path);
-        let ids = new_session_ids();
         let upload_id = ids.upload_id.clone();
         let reference = self
             .backend
@@ -65,6 +134,8 @@ impl S3DirectUploadWiring {
         // 🔴 MPU 已建：恢复锚点立即落盘（第十七轮评审 P1）。之后无论 manifest 成败、
         // 进程是否崩溃，扫描器都能凭锚点找回并处置这个 MPU。
         let anchor = S3Anchor {
+            file_node: file_node.clone(),
+            storage_source_id: Some(self.source_id),
             bucket: self.bucket.clone(),
             final_key: final_key.clone(),
             provider_upload_id: reference.provider_upload_id.clone(),
@@ -104,7 +175,7 @@ impl S3DirectUploadWiring {
             provider_upload_id: reference.provider_upload_id.clone(),
             storage_source_id: self.source_id,
         });
-        let created = ChunkedSession::create_with_ids(session_root, ids, input);
+        let created = ChunkedSession::create_for_owner(session_root, ids, input, file_node);
         match created {
             Ok((session, token, expiry)) => {
                 // manifest 可读 ⇒ 锚点使命结束；删失败只告警，锚点 GC 会收（看到

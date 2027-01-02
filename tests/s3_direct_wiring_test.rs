@@ -621,3 +621,63 @@ async fn file_rejects_bound_or_proxy_sessions_before_mpu_creation() {
     assert!(rig.backend.calls().is_empty());
     assert_eq!(rig.backend.abort_count(), 0);
 }
+
+#[tokio::test]
+async fn owned_open_reserves_once_and_hands_off_to_the_same_node() {
+    let rig = make_rig(true).await;
+    let wiring = rig.file_service.s3_direct().unwrap();
+    let root = rig.file_service.upload_session_root().unwrap();
+    std::fs::create_dir_all(root.join("open-claims")).unwrap();
+    let mut input = bound_session();
+    input.s3 = None;
+    let seed = chunked_upload::new_session_ids();
+    let ids = || chunked_upload::SessionIds {
+        upload_id: seed.upload_id.clone(),
+        secret: seed.secret.clone(),
+    };
+    let issue = |node| wiring.issue_owned(&root, "files/test.bin", input.clone(), ids(), node, [7; 32]);
+    assert!(issue("").await.is_err());
+    assert!(rig.backend.calls().is_empty());
+    let (_, token, _) = issue("file-a").await.unwrap();
+    assert!(issue("file-a").await.is_err());
+    assert_eq!(rig.backend.calls().len(), 1);
+    let session = ChunkedSession::open(&root, &token).unwrap();
+    assert_eq!(session.manifest().file_node.as_deref(), Some("file-a"));
+    assert_eq!(session.manifest().storage_source_id, Some(1));
+    assert!(chunked_upload::read_s3_anchor(&root, &seed.upload_id).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn orphan_anchor_is_fenced_by_node_source_bucket_and_lease() {
+    let rig = make_rig(true).await;
+    let wiring = rig.file_service.s3_direct().unwrap();
+    let root = rig.file_service.upload_session_root().unwrap();
+    let id = chunked_upload::new_session_ids().upload_id;
+    let anchor = chunked_upload::S3Anchor {
+        file_node: Some("file-a".into()),
+        storage_source_id: Some(1),
+        bucket: BUCKET.into(),
+        final_key: format!("{PREFIX}/files/test.bin"),
+        provider_upload_id: PROVIDER_UPLOAD_ID.into(),
+        created_at: 1,
+    };
+    chunked_upload::write_s3_anchor(&root, &id, &anchor).unwrap();
+    let mut competing = anchor.clone();
+    competing.file_node = None;
+    assert!(chunked_upload::write_s3_anchor(&root, &id, &competing).is_err());
+    chunked_upload::sweep_expired_s3(&root, Some(&wiring.backend), Some(&wiring.probe), &rig.file_service).await;
+    wiring.recover_owned_anchors(&root, "file-b", &|| true).await;
+    wiring.recover_owned_anchors(&root, "file-a", &|| false).await;
+    for (source_id, bucket) in [(2, BUCKET), (1, "other")] {
+        let changed = S3DirectUploadWiring {
+            source_id, bucket: bucket.into(), path_prefix: PREFIX.into(),
+            backend: wiring.backend.clone(), probe: wiring.probe.clone(),
+        };
+        changed.recover_owned_anchors(&root, "file-a", &|| true).await;
+    }
+    assert_eq!(rig.backend.abort_count(), 0);
+    assert!(chunked_upload::read_s3_anchor(&root, &id).unwrap().is_some());
+    wiring.recover_owned_anchors(&root, "file-a", &|| true).await;
+    assert_eq!(rig.backend.abort_count(), 1);
+    assert!(chunked_upload::read_s3_anchor(&root, &id).unwrap().is_none());
+}
