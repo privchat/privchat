@@ -1,36 +1,18 @@
 use super::*;
-use privchat_logic::privacy::{plan, PrivacySettingsUpdate, UserPrivacySettings};
-
-pub(crate) async fn embedded_privacy(
-    pool: &sqlx::PgPool,
-    user: u64,
-    update: PrivacySettingsUpdate,
-) -> Result<Option<UserPrivacySettings>> {
-    let Some(_guard) = order().await? else {
-        return plan::write(pool, user, update).await;
-    };
-    let Some((change, settings)) = plan::embedded(pool, user, &update).await? else {
-        return Ok(None);
-    };
-    Image::Account(Box::new(change)).submit_projected().await?;
-    Ok(Some(settings))
-}
-
 pub(crate) fn db_error(error: anyhow::Error) -> crate::error::DatabaseError {
     crate::error::DatabaseError::Database(format!("account write failed: {error}"))
 }
 
-/// Keep the same account ordering and projection barrier as embedded writes.
-/// Logic returns a predecessor-bound delta without modifying the user row.
+/// Hold the ordering guard through projection for both Logic deployments.
 pub(crate) async fn update_privacy(
-    remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    reads: &privchat_logic::channel::entities::Reads<'_>,
     user: u64,
-    update: &privchat_logic::privacy::PrivacySettingsUpdate,
+    update: privchat_logic::privacy::PrivacySettingsUpdate,
 ) -> Result<Option<privchat_logic::privacy::UserPrivacySettings>> {
-    let _guard = order().await?.context("regional privacy writer inactive")?;
-    let Some((change, settings)) =
-        privchat_logic::privacy::plan::remote(remote, user, update).await?
-    else {
+    let Some(_guard) = order().await? else {
+        return reads.write_privacy(user, update).await;
+    };
+    let Some((change, settings)) = reads.plan_privacy(user, &update).await? else {
         return Ok(None);
     };
     Image::Account(Box::new(change)).submit_projected().await?;

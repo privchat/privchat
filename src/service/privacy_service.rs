@@ -17,7 +17,6 @@
 
 use crate::error::{Result, ServerError};
 use crate::infra::CacheManager;
-use privchat_logic::{channel::entities::Reads, privacy};
 pub use privchat_logic::privacy::PrivacySettingsUpdate;
 use crate::model::privacy::{UserDetailSource, UserPrivacySettings};
 use crate::service::ChannelService;
@@ -25,35 +24,8 @@ use crate::service::FriendService;
 use chrono::Utc;
 use std::sync::Arc;
 
-/// detail 访问裁决(PROFILE_VISIBILITY §2.5):来源真伪已通过,
-/// can_add_friend/username_unlocked 是 detail 时刻的判定快照。
-#[derive(Debug, Clone)]
-pub struct DetailAccessVerdict {
-    pub is_friend: bool,
-    pub can_add_friend: bool,
-    pub deny_reason: Option<&'static str>,
-    pub username_unlocked: bool,
-}
-
-impl DetailAccessVerdict {
-    fn viewable_and_addable() -> Self {
-        Self {
-            is_friend: false,
-            can_add_friend: true,
-            deny_reason: None,
-            username_unlocked: false,
-        }
-    }
-
-    fn view_only(reason: &'static str) -> Self {
-        Self {
-            is_friend: false,
-            can_add_friend: false,
-            deny_reason: Some(reason),
-            username_unlocked: false,
-        }
-    }
-}
+use privchat_logic::privacy::detail;
+pub use detail::DetailAccessVerdict;
 
 /// 隐私和权限验证服务
 /// 维护期停写开关：`PRIVCHAT_PRIVACY_WRITES_FROZEN=1`。
@@ -103,14 +75,14 @@ impl PrivacyService {
     /// A missing row uses the search query's default. An unavailable primary never does.
     pub async fn platform_username_searchable(&self) -> Result<bool> {
         let _view = crate::regional::projected_view().await.map_err(crate::regional::failure)?;
-        match self.channel_service.entity_reads() {
-            Reads::Linked(remote) => remote.platform_search(None).await.map_err(|_| {
+        let reads = self.channel_service.entity_reads();
+        reads.platform_username_searchable().await.map_err(|e| {
+            if reads.remote().is_some() {
                 ServerError::ServiceUnavailable("Logic platform policy unavailable".into())
-            }),
-            Reads::Embedded(pool) => privacy::username_searchable(pool).await
-                .map(|value| value.unwrap_or(true))
-                .map_err(|e| ServerError::Database(format!("read platform privacy setting: {e}"))),
-        }
+            } else {
+                ServerError::Database(format!("read platform privacy setting: {e}"))
+            }
+        })
     }
 
     pub async fn set_platform_username_searchable(&self, enabled: bool) -> Result<()> {
@@ -120,13 +92,14 @@ impl PrivacyService {
             return regional::Image::PlatformSearch { enabled, at: Utc::now().timestamp_millis() }
                 .submit_projected().await.map_err(regional::failure);
         }
-        match self.channel_service.entity_reads() {
-            Reads::Linked(remote) => remote.platform_search(Some(enabled)).await.map(|_| ()).map_err(|_| {
+        let reads = self.channel_service.entity_reads();
+        reads.set_platform_username_searchable(enabled).await.map_err(|e| {
+            if reads.remote().is_some() {
                 ServerError::ServiceUnavailable("Logic platform writer unavailable".into())
-            }),
-            Reads::Embedded(pool) => privacy::set_username_searchable(pool, enabled).await
-                .map_err(|e| ServerError::Database(format!("persist platform privacy setting: {e}"))),
-        }
+            } else {
+                ServerError::Database(format!("persist platform privacy setting: {e}"))
+            }
+        })
     }
 
     /// 评估查看用户资料的权限(PROFILE_VISIBILITY §2.5)。
@@ -157,93 +130,7 @@ impl PrivacyService {
     ) -> Result<DetailAccessVerdict> {
         // 本人查本人:无需任何来源。此前会走到下面的好友判定,得出「你不是你自己的好友」
         // 而整体拒绝(生产实测 876 次/天),自查必须最先放行。
-        if searcher_id == target_id {
-            return Ok(DetailAccessVerdict {
-                is_friend: false,
-                can_add_friend: false,
-                deny_reason: Some("self"),
-                username_unlocked: true,
-            });
-        }
-
-        // 好友是最高权限:来源无需再验,username 可见,不能重复添加。
-        //
-        // 必须用 try_is_friend:`is_friend` 内部 `unwrap_or(false)` 会把数据库错误吞成
-        // 「不是好友」,导致 DB 抖动期间好友被降级按来源校验(可能直接被拒)。权限判定
-        // 不能建立在「查不到就当没有」上。
-        if friend {
-            tracing::debug!("✅ 好友关系验证通过: {} -> {}", searcher_id, target_id);
-            return Ok(DetailAccessVerdict {
-                is_friend: true,
-                can_add_friend: false,
-                deny_reason: Some("already_friend"),
-                username_unlocked: true,
-            });
-        }
-
-        match source {
-            // 客户端声称 self 但 searcher != target：来源不实（上面的 self 短路没命中）。
-            UserDetailSource::SelfProfile => Err(ServerError::Forbidden(
-                "Self source claimed but searcher is not the target".to_string(),
-            )),
-            UserDetailSource::Search { search_session_id } => {
-                self.evaluate_search_source(searcher_id, target_id, search_session_id)
-                    .await
-            }
-            UserDetailSource::Qrcode { ref qr_key } => {
-                self.evaluate_qrcode_source(target_id, qr_key).await
-            }
-            UserDetailSource::Group { group_id } => {
-                self.evaluate_group_source(searcher_id, target_id, group_id)
-                    .await
-            }
-            UserDetailSource::Friend { friend_id: _ } => {
-                // 声称好友来源但上面已判非好友 → 来源不实。
-                Err(ServerError::Forbidden(
-                    "Friend source claimed but users are not friends".to_string(),
-                ))
-            }
-            UserDetailSource::CardShare { share_id } => {
-                self.validate_card_share_source(searcher_id, target_id, share_id)
-                    .await?;
-                let privacy = self.get_or_create_privacy_settings(target_id).await?;
-                Ok(if privacy.allow_add_by_card {
-                    DetailAccessVerdict::viewable_and_addable()
-                } else {
-                    DetailAccessVerdict::view_only("personal_privacy")
-                })
-            }
-            UserDetailSource::Conversation { channel_id } => {
-                // 来源真伪(PROFILE_VISIBILITY §2.5 表):**viewer ∈ channel ∧ target ∈ channel**。
-                // 此前这里完全没有成员校验,任何已认证用户传一个任意 channel_id 就能拿到
-                // 任意人的公开投影且 can_add_friend=true。
-                //
-                // 群会话直接**复用 group 来源的同一套判定**(evaluate_group_source):
-                // 双向成员校验 + 群策略 + 群主/管理员豁免 + 个人 allow_add_by_group。
-                // 两条路径共用一个函数,避免「同一个群、点进资料的入口不同结论不同」的漂移。
-                let channel = self.channel_service.get_channel(&channel_id).await?;
-                if channel.channel_type == crate::model::channel::ChannelType::Group {
-                    return self
-                        .evaluate_group_source(searcher_id, target_id, channel_id)
-                        .await;
-                }
-
-                // DM:双方即成员,校验后放行(DM 本就互通,不套群策略)。
-                if !channel.members.contains_key(&searcher_id) {
-                    return Err(ServerError::Forbidden(format!(
-                        "User {} is not a member of channel {}",
-                        searcher_id, channel_id
-                    )));
-                }
-                if !channel.members.contains_key(&target_id) {
-                    return Err(ServerError::Forbidden(format!(
-                        "User {} is not a member of channel {}",
-                        target_id, channel_id
-                    )));
-                }
-                Ok(DetailAccessVerdict::viewable_and_addable())
-            }
-        }
+        detail::Policy(self).decide(searcher_id, target_id, source, friend).await
     }
 
     /// 兼容入口:仅裁决"能否查看"(来源真伪)。旧调用点使用。
@@ -256,180 +143,6 @@ impl PrivacyService {
         self.evaluate_detail_access(searcher_id, target_id, source)
             .await
             .map(|_| ())
-    }
-
-    /// 评估搜索来源:真伪(归属/目标/过期)Err;命中方式映射个人搜索开关;
-    /// by_username 命中解锁 username 回显。
-    async fn evaluate_search_source(
-        &self,
-        searcher_id: u64,
-        target_id: u64,
-        search_session_id: u64,
-    ) -> Result<DetailAccessVerdict> {
-        let record = self
-            .cache_manager
-            .get_search_record(search_session_id)
-            .await?
-            .ok_or_else(|| {
-                ServerError::NotFound(format!("Search record not found: {}", search_session_id))
-            })?;
-
-        if record.searcher_id != searcher_id {
-            return Err(ServerError::Forbidden(
-                "Search record does not belong to this user".to_string(),
-            ));
-        }
-        if record.target_id != target_id {
-            return Err(ServerError::Forbidden(
-                "Search record target does not match".to_string(),
-            ));
-        }
-        if record.is_expired() {
-            return Err(ServerError::Forbidden(
-                "Search record has expired".to_string(),
-            ));
-        }
-
-        let privacy = self.get_or_create_privacy_settings(target_id).await?;
-
-        // 按真实命中方式查对应开关;老记录无 hit_by 时退回"任一允许"旧语义。
-        let allowed = match record.hit_by {
-            Some(t) => privacy.allows_search(t),
-            None => {
-                privacy.allow_search_by_username
-                    || privacy.allow_search_by_phone
-                    || privacy.allow_search_by_email
-            }
-        };
-        if !allowed {
-            return Err(ServerError::Forbidden(
-                "User does not allow being searched".to_string(),
-            ));
-        }
-
-        Ok(DetailAccessVerdict {
-            is_friend: false,
-            can_add_friend: true,
-            deny_reason: None,
-            username_unlocked: matches!(
-                record.hit_by,
-                Some(crate::model::privacy::SearchType::Username)
-            ),
-        })
-    }
-
-    /// 评估扫码来源:qr_key 真伪(存在/未撤销/未过期/确实指向 target)Err;
-    /// 个人「允许通过二维码找到我」开关只影响 can_add_friend。
-    ///
-    /// 用 `get` 而不是 `resolve`：扫的动作在打开资料页那一刻就已经发生并计过数了，
-    /// 这里是随后的「加好友」二次校验。再 `resolve` 一次会重复累加 used_count，
-    /// 一次性二维码更是直接被自己判成已用尽。
-    async fn evaluate_qrcode_source(
-        &self,
-        target_id: u64,
-        qr_key: &str,
-    ) -> Result<DetailAccessVerdict> {
-        let record = self
-            .qrcode_service
-            .get(qr_key)
-            .await
-            .ok_or_else(|| ServerError::Forbidden("QR key not found".to_string()))?;
-
-        if record.revoked {
-            return Err(ServerError::Forbidden("QR key has been revoked".to_string()));
-        }
-        if let Some(expire_at) = record.expire_at {
-            if expire_at <= chrono::Utc::now() {
-                return Err(ServerError::Forbidden("QR key has expired".to_string()));
-            }
-        }
-        // 必须是「个人名片」码。群码/登录码指向的不是一个可加好友的人，
-        // 拿它来当加好友的来源就是伪造来源。
-        if record.qr_type != crate::model::qrcode::QRType::User {
-            return Err(ServerError::Forbidden(
-                "QR key is not a user card".to_string(),
-            ));
-        }
-        // 🔴 码必须指向本次要看的这个人。少了这一步，任何一个有效 qr_key
-        // 都能被拿去看任意人的资料。
-        if record.target_id != target_id.to_string() {
-            return Err(ServerError::Forbidden(
-                "QR key does not point to this user".to_string(),
-            ));
-        }
-
-        let privacy = self.get_or_create_privacy_settings(target_id).await?;
-        Ok(if privacy.allows_search(crate::model::privacy::SearchType::Qrcode) {
-            DetailAccessVerdict::viewable_and_addable()
-        } else {
-            DetailAccessVerdict::view_only("personal_privacy")
-        })
-    }
-
-    /// 评估群来源:双方成员身份是真伪校验(Err);群策略与个人开关只影响
-    /// can_add_friend(查看保留公开投影,微信同款)。
-    async fn evaluate_group_source(
-        &self,
-        searcher_id: u64,
-        target_id: u64,
-        group_id: u64,
-    ) -> Result<DetailAccessVerdict> {
-        let decision = self.channel_service.entity_reads()
-            .group_friendship(group_id, searcher_id, target_id).await
-            .map_err(|_| ServerError::ServiceUnavailable("group membership unavailable".into()))?;
-        match decision {
-            None => return Err(ServerError::Forbidden("active group membership required".into())),
-            Some(false) => return Ok(DetailAccessVerdict::view_only("group_policy")),
-            Some(true) => {}
-        }
-
-        // 个人「添加我的方式」:允许通过群聊添加我(§2.5,20312)。
-        let privacy = self.get_or_create_privacy_settings(target_id).await?;
-        if !privacy.allow_add_by_group {
-            return Ok(DetailAccessVerdict::view_only("personal_privacy"));
-        }
-
-        Ok(DetailAccessVerdict::viewable_and_addable())
-    }
-
-    /// 验证名片分享来源
-    async fn validate_card_share_source(
-        &self,
-        searcher_id: u64,
-        target_id: u64,
-        share_id: u64,
-    ) -> Result<()> {
-        // 1. 获取分享记录
-        let record = self
-            .cache_manager
-            .get_card_share(share_id)
-            .await?
-            .ok_or_else(|| {
-                ServerError::NotFound(format!("Card share record not found: {}", share_id))
-            })?;
-
-        // 2. 验证接收者
-        if record.receiver_id != searcher_id {
-            return Err(ServerError::Forbidden(
-                "Card share record does not belong to this user".to_string(),
-            ));
-        }
-
-        // 3. 验证目标用户
-        if record.target_user_id != target_id {
-            return Err(ServerError::Forbidden(
-                "Card share record target does not match".to_string(),
-            ));
-        }
-
-        // 4. 验证是否已被使用
-        if record.used {
-            return Err(ServerError::Forbidden(
-                "Card share record has already been used".to_string(),
-            ));
-        }
-
-        Ok(())
     }
 
     /// 获取或创建默认隐私设置
@@ -449,15 +162,14 @@ impl PrivacyService {
         user_id: u64,
     ) -> Result<UserPrivacySettings> {
         let _view = crate::regional::projected_view().await.map_err(crate::regional::failure)?;
-        match self.channel_service.entity_reads() {
-            Reads::Linked(remote) => privacy::remote(&remote, user_id).await.map_err(|_| {
+        let reads = self.channel_service.entity_reads();
+        reads.privacy_settings(user_id).await.map_err(|e| {
+            if reads.remote().is_some() {
                 ServerError::ServiceUnavailable("Logic privacy read unavailable".into())
-            }),
-            Reads::Embedded(pool) => privacy::load(pool, user_id)
-                .await
-                .map(|settings| settings.unwrap_or_else(|| UserPrivacySettings::new(user_id)))
-                .map_err(|e| ServerError::Database(format!("查询隐私设置失败: {e}"))),
-        }
+            } else {
+                ServerError::Database(format!("查询隐私设置失败: {e}"))
+            }
+        })
     }
 
     /// 更新隐私设置
@@ -484,26 +196,79 @@ impl PrivacyService {
             ));
         }
 
-        let pool = match self.channel_service.entity_reads() {
-            Reads::Linked(remote) => {
-                let settings = if crate::regional::enabled() {
-                    crate::regional::account::update_privacy(&remote, user_id, &updates)
-                        .await.map_err(|_| ServerError::ServiceUnavailable("Logic privacy plan unavailable".into()))?
-                } else {
-                    privacy::plan::standalone(&remote, user_id, &updates).await
-                        .map_err(|_| ServerError::ServiceUnavailable("Logic privacy writer unavailable".into()))?
-                };
-                return settings.ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")));
-            }
-            Reads::Embedded(pool) => pool,
-        };
-        let mut settings = crate::regional::account::embedded_privacy(pool, user_id, updates)
+        let reads = self.channel_service.entity_reads();
+        let mut settings = crate::regional::account::update_privacy(&reads, user_id, updates)
             .await
-            .map_err(|e| ServerError::Database(format!("写入隐私设置失败: {e}")))?
+            .map_err(|e| {
+                if reads.remote().is_none() {
+                    ServerError::Database(format!("写入隐私设置失败: {e}"))
+                } else if crate::regional::enabled() {
+                    ServerError::ServiceUnavailable("Logic privacy plan unavailable".into())
+                } else {
+                    ServerError::ServiceUnavailable("Logic privacy writer unavailable".into())
+                }
+            })?
             .ok_or_else(|| ServerError::NotFound(format!("用户 {user_id} 不存在")))?;
-
-        settings.updated_at = Utc::now();
+        if reads.remote().is_none() {
+            settings.updated_at = Utc::now();
+        }
         Ok(settings)
+    }
+}
+
+impl detail::Evidence for PrivacyService {
+    type Error = ServerError;
+
+    fn forbidden(message: String) -> ServerError {
+        ServerError::Forbidden(message)
+    }
+
+    fn missing(message: String) -> ServerError {
+        ServerError::NotFound(message)
+    }
+
+    async fn settings(&self, user: u64) -> Result<UserPrivacySettings> {
+        self.get_or_create_privacy_settings(user).await
+    }
+
+    async fn search(&self, id: u64) -> Result<Option<detail::Search>> {
+        Ok(self.cache_manager.get_search_record(id).await?.map(|record| detail::Search {
+            searcher_id: record.searcher_id,
+            target_id: record.target_id,
+            hit_by: record.hit_by,
+            expires_at: record.expires_at,
+        }))
+    }
+
+    async fn card(&self, id: u64) -> Result<Option<detail::Card>> {
+        Ok(self.cache_manager.get_card_share(id).await?.map(|record| detail::Card {
+            receiver_id: record.receiver_id,
+            target_user_id: record.target_user_id,
+            used: record.used,
+        }))
+    }
+
+    async fn qr(&self, key: &str) -> Option<detail::Qr> {
+        self.qrcode_service.get(key).await.map(|record| detail::Qr {
+            revoked: record.revoked,
+            expire_at: record.expire_at,
+            user_card: record.qr_type == crate::model::qrcode::QRType::User,
+            target_id: record.target_id,
+        })
+    }
+
+    async fn conversation(&self, id: u64, viewer: u64, target: u64) -> Result<detail::Conversation> {
+        let channel = self.channel_service.get_channel(&id).await?;
+        Ok(detail::Conversation {
+            group: channel.channel_type == crate::model::channel::ChannelType::Group,
+            viewer_member: channel.members.contains_key(&viewer),
+            target_member: channel.members.contains_key(&target),
+        })
+    }
+
+    async fn group(&self, id: u64, viewer: u64, target: u64) -> Result<Option<bool>> {
+        self.channel_service.entity_reads().group_friendship(id, viewer, target).await
+            .map_err(|_| ServerError::ServiceUnavailable("group membership unavailable".into()))
     }
 }
 
@@ -724,6 +489,45 @@ mod tests {
                 .execute(svc.channel_service.pool())
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn search_and_card_evidence_are_bound_to_both_users_and_current_settings() {
+        use crate::model::privacy::SearchType;
+        let Some(svc) = open_service().await else { return };
+        let (viewer, target) = (940_651, 940_652);
+        ensure_user(&svc, target, "privacy_evidence_652").await;
+        let evaluate = |viewer, target, source| {
+            svc.detail_access_with_friendship(viewer, target, source, false)
+        };
+        for hit in [Some(SearchType::Username), Some(SearchType::Phone), None] {
+            let record = svc.cache_manager.create_search_record(viewer, target, hit).await.unwrap();
+            let source = UserDetailSource::Search { search_session_id: record.search_session_id };
+            let verdict = evaluate(viewer, target, source.clone()).await.unwrap();
+            assert_eq!(verdict.username_unlocked, hit == Some(SearchType::Username));
+            assert!(matches!(evaluate(1, target, source.clone()).await, Err(ServerError::Forbidden(_))));
+            assert!(matches!(evaluate(viewer, 1, source).await, Err(ServerError::Forbidden(_))));
+        }
+        let phone = svc.cache_manager.create_search_record(viewer, target, Some(SearchType::Phone)).await.unwrap();
+        let card = svc.cache_manager.create_card_share(1, target, viewer).await.unwrap();
+        let source = UserDetailSource::CardShare { share_id: card.share_id };
+        assert!(evaluate(viewer, target, source.clone()).await.unwrap().can_add_friend);
+        assert!(matches!(evaluate(1, target, source.clone()).await, Err(ServerError::Forbidden(_))));
+        assert!(matches!(evaluate(viewer, 1, source.clone()).await, Err(ServerError::Forbidden(_))));
+        svc.update_privacy_settings(target, PrivacySettingsUpdate {
+            allow_search_by_phone: Some(false),
+            allow_add_by_card: Some(false),
+            ..Default::default()
+        }).await.unwrap();
+        let lookup = UserDetailSource::Search { search_session_id: phone.search_session_id };
+        assert!(matches!(evaluate(viewer, target, lookup).await, Err(ServerError::Forbidden(_))));
+        let verdict = evaluate(viewer, target, source.clone()).await.unwrap();
+        assert!(!verdict.can_add_friend && !verdict.username_unlocked);
+        assert_eq!(verdict.deny_reason, Some("personal_privacy"));
+        svc.cache_manager.mark_card_share_as_used(card.share_id, viewer).await.unwrap();
+        assert!(matches!(evaluate(viewer, target, source).await, Err(ServerError::Forbidden(_))));
+        sqlx::query("DELETE FROM privchat_users WHERE user_id=$1")
+            .bind(target as i64).execute(svc.channel_service.pool()).await.unwrap();
     }
 
     async fn create_dm(svc: &PrivacyService, a: u64, b: u64) -> u64 {

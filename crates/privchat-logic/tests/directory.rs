@@ -863,6 +863,13 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         let login_request = audit_planning(&pool, &remote, member).await?;
         use privchat_logic::privacy;
         let subject = member as u64;
+        let access = privchat_logic::channel::entities::Reads::bind(
+            Some(Remote { view: &lease, trace }),
+            || panic!("linked privacy access requested a local database"),
+        );
+        assert!(access.platform_username_searchable().await?);
+        assert!(access.set_platform_username_searchable(false).await.is_err());
+        assert!(access.write_privacy(subject, Default::default()).await.is_err());
         assert!(remote.platform_search(None).await?);
         assert!(remote.platform_search(Some(false)).await.is_err());
         assert!(remote.privacy_write(member,1,1).await.is_err());
@@ -873,7 +880,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         assert_eq!(sqlx::query_scalar::<_,bool>("SELECT (value #>> '{}')::boolean FROM privchat_platform_settings WHERE key='privacy.username_searchable'").fetch_one(&mut *tx).await?,false);
         tx.rollback().await?;
         assert!(remote.platform_search(None).await?);
-        let original = privacy::remote(&remote, subject).await?;
+        let original = access.privacy_settings(subject).await?;
         assert!(original.allow_receive_message_from_non_friend);
         let change = |value: serde_json::Value| {
             sqlx::query("UPDATE privchat_users SET privacy_settings=$2 WHERE user_id=$1")
@@ -900,7 +907,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         {
             use privchat_logic::image::Image;
             Box::pin(check_qr_plan(&pool, &remote, subject)).await?;
-            let plan = || privacy::plan::remote(&remote, subject, &patch);
+            let plan = || access.plan_privacy(subject, &patch);
             let (delta, predicted) = plan().await?.unwrap();
             let (stale, _) = plan().await?.unwrap();
             assert!(predicted.allow_receive_message_from_non_friend);
@@ -932,7 +939,7 @@ async fn exercise_agents(mode: AgentMode) -> Result<()> {
         change(json!({"allow_receive_message_from_non_friend": null})).await?;
         assert!(privacy::plan::remote(&remote, subject, &Default::default()).await.is_err());
         assert!(privacy::plan::remote(&remote, subject, &patch).await?.is_some());
-        assert!(privacy::remote(&remote, subject).await.is_err());
+        assert!(access.privacy_settings(subject).await.is_err());
         assert!(privacy::remote(&remote, i64::MAX as u64).await.is_err());
         change(json!({})).await?;
         assert!(privacy::remote(&remote, subject).await?.allow_receive_message_from_non_friend);
@@ -4710,13 +4717,13 @@ async fn check_privacy_writer(
     };
     if let Some(link) = reads.remote() {
         assert!(link.platform_search(None).await?);
-        assert!(!link.platform_search(Some(false)).await?);
-        assert!(!link.platform_search(None).await?);
+        reads.set_platform_username_searchable(false).await?;
+        assert!(!reads.platform_username_searchable().await?);
         assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
         assert!(link.platform_search(Some(true)).await?);
         assert!(reads.search(77100001, "privacy_fixture").await?.is_some());
         sqlx::query("UPDATE privchat_platform_settings SET value='null'::jsonb WHERE key='privacy.username_searchable'").execute(pool).await?;
-        assert!(link.platform_search(None).await.is_err());
+        assert!(reads.platform_username_searchable().await.is_err());
         assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
         assert!(link.platform_search(Some(true)).await?);
         assert!(privacy::plan::remote(link, user, &one).await.is_err());
@@ -4724,11 +4731,11 @@ async fn check_privacy_writer(
             .await?
             .is_none());
         let (a, b) = tokio::try_join!(
-            privacy::plan::standalone(link, user, &one),
-            privacy::plan::standalone(link, user, &two)
+            reads.write_privacy(user, one),
+            reads.write_privacy(user, two)
         )?;
         assert!(!a.unwrap().allow_search_by_username && !b.unwrap().allow_search_by_phone);
-        let saved = privacy::remote(link, user).await?;
+        let saved = reads.privacy_settings(user).await?;
         assert!(!saved.allow_search_by_username && !saved.allow_search_by_phone);
         assert!(reads.search(77100001, "privacy_fixture").await?.is_none());
     } else {
