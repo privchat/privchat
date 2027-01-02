@@ -137,7 +137,7 @@ pub async fn preferences(
     let link = view.connect_catalog(&cfg).await?;
     assert_eq!(
         link.publication().ids(),
-        &[19, 20, 22, 23, 24, 25, 73, 74, 75, 76, 83, 84, 94, 95]
+        &[19, 20, 22, 23, 24, 25, 73, 74, 75, 76, 83, 84, 94, 95, 111]
     );
     let user = 77835621i64;
     let device = Uuid::new_v4();
@@ -455,6 +455,56 @@ pub async fn preferences(
         writer.boot_id(),
     )
     .await?;
+    sqlx::query("INSERT INTO privchat_call_push_devices(user_id,device_id,platform,token,session_version,updated_at) VALUES($1,$2,'fcm','fixture-call',3,0)")
+        .bind(user).bind(device).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_channels(channel_id,channel_type,direct_user1_id,direct_user2_id) VALUES(77835621,0,$1,$2)")
+        .bind(user.min(other)).bind(user.max(other)).execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at) VALUES(77835621,77835621,'ended','{}',0)")
+        .execute(pool).await?;
+    sqlx::query("INSERT INTO privchat_call_push_outbox(call_id,user_id,device_id,kind,call_version,expires_at) VALUES(77835621,$1,$2,'cancel',1,9223372036854775807)")
+        .bind(user).bind(device).execute(pool).await?;
+    for (body, rejected) in [
+        (serde_json::json!({"device_id":device}), true),
+        (serde_json::json!({}), false),
+        (serde_json::json!({}), false),
+    ] {
+        let frame = encode_message(&RpcRequest {
+            route: "call/push/unregister".into(),
+            body: serde_json::to_vec(&body)?,
+        })?;
+        let raw = link
+            .forward_on(
+                Some(&target),
+                111,
+                &origin,
+                Uuid::new_v4(),
+                budget,
+                frame.into(),
+                || true,
+            )
+            .await?;
+        let response: RpcResponse = decode_message(&raw)?;
+        assert_eq!(response.code != 0, rejected);
+        if !rejected {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&response.data.unwrap())?,
+                serde_json::json!({"registered":false})
+            );
+        }
+        let present:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM privchat_call_push_devices WHERE user_id=$1 AND device_id=$2)")
+            .bind(user).bind(device).fetch_one(pool).await?;
+        assert_eq!(present, rejected);
+        let status:String=sqlx::query_scalar("SELECT status FROM privchat_call_push_outbox WHERE call_id=77835621 AND user_id=$1 AND device_id=$2")
+            .bind(user).bind(device).fetch_one(pool).await?;
+        assert_eq!(status, if rejected { "pending" } else { "cancelled" });
+    }
+    for statement in [
+        "DELETE FROM privchat_call_push_outbox WHERE call_id=77835621",
+        "DELETE FROM privchat_calls WHERE call_id=77835621",
+        "DELETE FROM privchat_channels WHERE channel_id=77835621",
+    ] {
+        sqlx::query(statement).execute(pool).await?;
+    }
     let registration = |armed: bool| {
         let mut body =
             serde_json::json!({"user_id":1,"device_id":device,"apns_armed":armed,"vendor":"apns"});

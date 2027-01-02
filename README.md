@@ -185,7 +185,9 @@ with `PRIVCHAT_LOGIC_CATALOG_BLOCK_WRITE=1` after enabling contact checks.
 Enable [device push status](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-status)
 with `PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS=1`. With status enabled, add
 [current-device updates](docs/GATE_SERVICE_ROUTING.md#optional-standalone-push-registration)
-with `PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE=1`. The full probe reports fifteen methods.
+with `PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE=1`. With direct push status enabled,
+`PRIVCHAT_LOGIC_CATALOG_CALL_UNREGISTER=1` adds current-device call push
+removal. The full probe reports sixteen methods.
 Every deployment requires `device/push/update` to name the authenticated device.
 Leave contact, privacy and push routing
 disabled for Raft so reads cross the Msg projection barrier.

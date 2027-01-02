@@ -101,6 +101,18 @@ impl ModerationService {
         Ok(self)
     }
 
+    pub fn with_catalog_call_unregister(mut self) -> Result<Self> {
+        ensure!(
+            self.planner.is_none() && self.channels.is_some(),
+            "standalone channel writer required"
+        );
+        self.catalog
+            .as_mut()
+            .context("catalog disabled")?
+            .enable_call_unregister()?;
+        Ok(self)
+    }
+
     pub fn with_catalog_block_write(mut self) -> Result<Self> {
         ensure!(
             self.planner.is_none() && self.channels.is_some(),
@@ -191,7 +203,9 @@ impl ModerationService {
         );
         d.require_gate(who, req.token).await?;
         if privchat_internal::directory_link::catalog::requires_writer(req.method) {
-            let pool = if privchat_internal::directory_link::catalog::block_write(req.method) {
+            let pool = if privchat_internal::directory_link::catalog::block_write(req.method)
+                || req.method == privchat_internal::gate_routes::methods::CALL_PUSH_UNREGISTER.id()
+            {
                 self.channels.as_ref()
             } else {
                 self.commits.as_ref()
@@ -330,8 +344,8 @@ async fn fenced_write(
         client_rpc::{RPCMessageRequest, RPCMessageResponse},
         directory::Role,
         gate_routes::methods::{
-            ACCOUNT_PRIVACY_UPDATE, CONTACT_BLACKLIST_ADD, CONTACT_BLACKLIST_REMOVE,
-            DEVICE_PUSH_PREFERENCE_UPDATE, DEVICE_PUSH_UPDATE,
+            ACCOUNT_PRIVACY_UPDATE, CALL_PUSH_UNREGISTER, CONTACT_BLACKLIST_ADD,
+            CONTACT_BLACKLIST_REMOVE, DEVICE_PUSH_PREFERENCE_UPDATE, DEVICE_PUSH_UPDATE,
         },
     };
     use privchat_protocol::ErrorCode;
@@ -343,7 +357,9 @@ async fn fenced_write(
     let privacy = req.method == ACCOUNT_PRIVACY_UPDATE.id();
     use crate::relationship::command::{commit_checked, Action, Command, Outcome};
     use privchat_protocol::rpc::{BlacklistAddRequest, BlacklistRemoveRequest};
-    let method = if req.method == DEVICE_PUSH_UPDATE.id() {
+    let method = if req.method == CALL_PUSH_UNREGISTER.id() {
+        CALL_PUSH_UNREGISTER
+    } else if req.method == DEVICE_PUSH_UPDATE.id() {
         DEVICE_PUSH_UPDATE
     } else if req.method == CONTACT_BLACKLIST_ADD.id() {
         CONTACT_BLACKLIST_ADD
@@ -362,12 +378,17 @@ async fn fenced_write(
         .encode();
     }
     enum Change {
+        CallUnregister,
         Registration(privchat_protocol::rpc::device::DevicePushUpdateRequest),
         Relationship(Command),
         Privacy(crate::privacy::PrivacySettingsUpdate),
         Push(privchat_protocol::rpc::device::DevicePushPreferenceUpdateRequest),
     }
-    let parsed = if method == DEVICE_PUSH_UPDATE {
+    let parsed = if method == CALL_PUSH_UNREGISTER {
+        (input.body == serde_json::json!({}))
+            .then_some(Change::CallUnregister)
+            .ok_or_else(|| "Empty call push unregister body required".to_owned())
+    } else if method == DEVICE_PUSH_UPDATE {
         crate::identity::push::registration::parse_update(input.body, Some(&binding.device))
             .map(Change::Registration)
     } else if method == CONTACT_BLACKLIST_ADD || method == CONTACT_BLACKLIST_REMOVE {
@@ -450,6 +471,19 @@ async fn fenced_write(
     .fetch_one(&mut *tx)
     .await?;
     let value = match patch {
+        Change::CallUnregister => {
+            let removal = crate::call_push::Binding {
+                actor: i64::try_from(binding.user)?,
+                device: uuid::Uuid::parse_str(&binding.device)?,
+                version: i64::try_from(binding.epoch)?,
+                registration: None,
+            };
+            ensure!(
+                removal.apply(&mut tx).await? == crate::call_push::Status::Removed,
+                "call device changed"
+            );
+            serde_json::json!({"registered":false})
+        }
         Change::Registration(q) => {
             crate::identity::push::registration::update_bound(&mut tx, binding, q).await?
         }

@@ -79,7 +79,7 @@ async fn main() -> Result<()> {
             if full {
                 REQUEST_IDS
             } else if push {
-                &[73, 74, 75, 76, 94, 95]
+                &[73, 74, 75, 76, 94, 95, 111]
             } else if privacy {
                 &[19, 20, 22, 23, 24, 25, 83, 84, 94, 95]
             } else if rtc {
@@ -143,6 +143,14 @@ async fn main() -> Result<()> {
             ensure!(result.code==0 && reply.metadata().is_empty(),"push status denied {}", result.code);
             let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
             ensure!(data==serde_json::json!({"devices":[],"user_push_enabled":false}),"unexpected new account push status");
+            let route = "call/push/unregister";
+            let meta = session.request_metadata(1,route).map_err(|_|anyhow::anyhow!("missing call unregister route"))?;
+            let payload = encode_message(&RpcRequest {route:route.into(),body:b"{}".to_vec()})?;
+            let reply = send(MessageType::RpcRequest,meta.to_vec(),payload).await?;
+            let result:RpcResponse=decode_message(reply.payload())?;
+            ensure!(result.code==0 && reply.metadata().is_empty(),"call unregister denied {}", result.code);
+            let data:serde_json::Value=serde_json::from_slice(&result.data.unwrap_or_default())?;
+            ensure!(data==serde_json::json!({"registered":false}),"wrong call unregister response");
             let update = "device/push/update";
             let write = session.request_metadata(1,update).map_err(|_|anyhow::anyhow!("missing push update route"))?;
             for (device,armed,expected) in [

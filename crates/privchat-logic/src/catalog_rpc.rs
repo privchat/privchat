@@ -68,6 +68,7 @@ pub struct CatalogEndpoint {
     block_write: bool,
     contacts: Option<sqlx::PgPool>,
     privacy_write: bool,
+    call_unregister: bool,
     registration: bool,
     push_write: bool,
     status: Option<sqlx::PgPool>,
@@ -84,6 +85,7 @@ impl CatalogEndpoint {
             block_write: false,
             contacts: None,
             privacy_write: false,
+            call_unregister: false,
             registration: false,
             push_write: false,
             status: None,
@@ -150,6 +152,13 @@ impl CatalogEndpoint {
         Ok(())
     }
 
+    pub(crate) fn enable_call_unregister(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.status.is_some(), "direct push status required");
+        self.call_unregister = true;
+        self.publish();
+        Ok(())
+    }
+
     pub(crate) fn enable_registration(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(self.status.is_some(), "direct push status required");
         self.registration = true;
@@ -188,6 +197,9 @@ impl CatalogEndpoint {
         }
         if self.push.is_some() {
             bound.push(DEVICE_PUSH_PREFERENCE_GET);
+        }
+        if self.call_unregister {
+            bound.push(privchat_internal::gate_routes::methods::CALL_PUSH_UNREGISTER);
         }
         if self.registration {
             bound.push(privchat_internal::gate_routes::methods::DEVICE_PUSH_UPDATE);

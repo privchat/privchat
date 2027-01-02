@@ -63,7 +63,7 @@ impl Binding {
         tx.commit().await?;
         Ok(result)
     }
-    async fn apply(self, tx: &mut Transaction<'_, Postgres>) -> Result<Status> {
+    pub(crate) async fn apply(self, tx: &mut Transaction<'_, Postgres>) -> Result<Status> {
         let Self {
             actor,
             device,

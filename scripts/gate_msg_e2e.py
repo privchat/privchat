@@ -890,6 +890,7 @@ with ExitStack() as stack:
                     print("PASS Logic refuses direct push reads with a regional planner", flush=True)
                     logic_env["PRIVCHAT_LOGIC_CATALOG_PUSH_STATUS"] = "1"
                     logic_env["PRIVCHAT_LOGIC_CATALOG_PUSH_UPDATE"] = "1"
+                    logic_env["PRIVCHAT_LOGIC_CATALOG_CALL_UNREGISTER"] = "1"
                     invalid = subprocess.run(
                         [binary/"privchat-logic", "--reads", "--config-file", "logic.json"],
                         cwd=tmp, env={**env, **logic_env,
@@ -1049,10 +1050,10 @@ with ExitStack() as stack:
                 assert "Gate response_trace=true" in (tmp/(node+".log")).read_text()
             if single_directory:
                 wait(gate, node+".log", lambda: re.search(
-                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (15 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
+                    rb"(?m)^Logic RPC probe methods=%d digest=[a-f0-9]{64}$" % (16 if catalog_test else 0), (tmp/(node+".log")).read_bytes()))
                 print("PASS authenticated Logic RPC probe", node, flush=True)
                 if catalog_test:
-                    wait(gate,node+".log",lambda: "Gate catalog ready methods=15" in (tmp/(node+".log")).read_text())
+                    wait(gate,node+".log",lambda: "Gate catalog ready methods=16" in (tmp/(node+".log")).read_text())
                     probe = binary/"examples/raft_native_probe"
                     offset = (tmp/"postgres.log").stat().st_size
                     run(probe,str(t),pin,"--catalog-push")
