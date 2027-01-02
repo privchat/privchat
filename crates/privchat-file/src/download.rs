@@ -24,6 +24,64 @@ pub fn scope(src: &FileStorageSourceConfig) -> [u8; 32] {
     Sha256::digest(serde_json::to_vec(&fields).expect("storage scope")).into()
 }
 
+const LOCAL_DIRS: [&str; 6] = [
+    "images",
+    "videos",
+    "audios",
+    "files",
+    "others",
+    "thumbnails",
+];
+
+/// Publish the operator only after the local namespace is durable.
+pub async fn local_operator(src: &FileStorageSourceConfig) -> Result<Operator, UploadError> {
+    if src.storage_type != "local" || src.storage_root.trim().is_empty() {
+        return Err(UploadError::Validation(
+            "expected a local storage root".into(),
+        ));
+    }
+    let root = std::path::PathBuf::from(src.storage_root.trim());
+    let id = src.id;
+    tokio::task::spawn_blocking(move || {
+        let failure = |e: std::io::Error| UploadError::Internal(format!("local storage {id}: {e}"));
+        if !root.try_exists().map_err(failure)? {
+            crate::publication::create_dir_all_synced(&root).map_err(failure)?;
+        }
+        let root = root.canonicalize().map_err(failure)?;
+        for dir in LOCAL_DIRS {
+            std::fs::create_dir_all(root.join(dir)).map_err(failure)?;
+        }
+        // A later fsync of images/ alone cannot persist its entry in the root.
+        crate::publication::fsync_dir(Some(&root))?;
+        let path = root
+            .to_str()
+            .ok_or_else(|| UploadError::Validation("non-UTF8 storage root".into()))?;
+        Operator::new(opendal::services::Fs::default().root(path))
+            .map(|builder| builder.finish())
+            .map_err(|e| UploadError::Internal(format!("local storage {id}: {e}")))
+    })
+    .await
+    .map_err(|e| UploadError::Internal(format!("storage init interrupted: {e}")))?
+}
+
+pub async fn probe(operator: &Operator) -> bool {
+    use futures::TryStreamExt as _;
+    // A one-entry list exercises actual bucket credentials and the configured prefix.
+    // An empty bucket is healthy; a missing bucket or denied listing is not.
+    match operator.lister_with("/").limit(1).await {
+        Ok(mut entries) => entries.try_next().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+pub async fn read_object(operator: &Operator, path: &str) -> Result<Vec<u8>, UploadError> {
+    operator
+        .read(path)
+        .await
+        .map(|buf| buf.to_vec())
+        .map_err(|e| UploadError::Internal(format!("存储读取失败: {e}")))
+}
+
 pub fn s3_operator(src: &FileStorageSourceConfig) -> Result<Operator, UploadError> {
     if src.storage_type != "s3" {
         return Err(UploadError::Validation("expected S3 source".into()));
@@ -152,6 +210,33 @@ mod tests {
             "path_prefix":"chat/","addressing_style":style,"region":"us-east-1"
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn local_init_reopens_objects_and_rejects_invalid_namespaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("nested/store");
+        let mut src = source("path");
+        src.storage_root = root.display().to_string();
+        assert!(local_operator(&src).await.is_err());
+        assert!(!root.exists());
+        src.storage_type = "local".into();
+        let first = local_operator(&src).await.unwrap();
+        for dir in LOCAL_DIRS {
+            assert!(root.join(dir).is_dir());
+        }
+        assert!(probe(&first).await);
+        assert!(read_object(&first, "images/missing").await.is_err());
+        first.write("images/item", "data").await.unwrap();
+        let reopened = local_operator(&src).await.unwrap();
+        assert_eq!(
+            read_object(&reopened, "images/item").await.unwrap(),
+            b"data"
+        );
+        std::fs::remove_dir(root.join("videos")).unwrap();
+        std::fs::write(root.join("videos"), b"conflict").unwrap();
+        assert!(local_operator(&src).await.is_err());
+        assert_eq!(std::fs::read(root.join("videos")).unwrap(), b"conflict");
     }
 
     #[tokio::test]

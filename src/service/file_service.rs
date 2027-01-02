@@ -32,9 +32,7 @@ use opendal::Operator;
 
 use privchat_file::download::SIGNED_URL_TTL;
 use privchat_file::attachment_verify::verify_staged_object;
-use privchat_file::publication::{
-    create_dir_all_synced, fsync_dir, publish_verified,
-};
+use privchat_file::publication::publish_verified;
 
 use crate::config::FileStorageSourceConfig;
 use crate::error::{Result, ServerError};
@@ -374,14 +372,6 @@ impl FileService {
         if self.remote_file_issuer().is_some() {
             return Ok(());
         }
-        let subdirs = [
-            "images/",
-            "videos/",
-            "audios/",
-            "files/",
-            "others/",
-            "thumbnails/",
-        ];
         for src in self.sources_by_id.values() {
             if src.storage_type == "file_node" {
                 self.validate_owner_source(src.id)?;
@@ -398,25 +388,11 @@ impl FileService {
             if self.proxy_opener.get().and_then(|o| o.direct_source()) == Some(src.id) {
                 continue;
             }
-            let op = Self::build_operator(src).await?;
-            if src.storage_type == "local" {
-                for d in &subdirs {
-                    op.create_dir(*d).await.map_err(|e| {
-                        ServerError::Internal(format!(
-                            "创建存储子目录 \"{}\"（存储源 id={}）失败: {}",
-                            d.trim_end_matches('/'),
-                            src.id,
-                            e
-                        ))
-                    })?;
-                }
-                // 🔴 **子目录本身的目录项也要落盘。**
-                //
-                // 发布时 fsync 的是 `images/` 这类目标目录，可它们是在这里创建的，
-                // 创建之后从没同步过存储根。掉电时丢的就是这一层目录项——正式路径
-                // 整个不存在，而 PG 里的记录已经提交，又变回「记录在、对象不在」。
-                fsync_dir(Some(std::path::Path::new(&src.storage_root)))?;
-            }
+            let op = match src.storage_type.as_str() {
+                "local" => privchat_file::download::local_operator(src).await?,
+                "s3" => privchat_file::download::s3_operator(src)?,
+                other => return Err(ServerError::Unsupported(format!("不支持的存储类型: {other}"))),
+            };
             self.operators.write().await.insert(src.id, op);
         }
         // S3 直传门禁接线（第十六轮评审 P0）：默认存储源显式开启 `direct_upload`
@@ -443,17 +419,10 @@ impl FileService {
     }
 
     pub(crate) async fn probe_default_object_store(&self) -> bool {
-        use futures::TryStreamExt as _;
-
         let Ok(operator) = self.operator_for_source(self.default_storage_source_id).await else {
             return false;
         };
-        // A one-entry list exercises actual bucket credentials and the configured prefix.
-        // An empty bucket is healthy; a missing bucket or denied listing is not.
-        match operator.lister_with("/").limit(1).await {
-            Ok(mut entries) => entries.try_next().await.is_ok(),
-            Err(_) => false,
-        }
+        privchat_file::download::probe(&operator).await
     }
 
     /// 测试钩子：替换接线里的后端/探测为 fake（生产接线的构建逻辑仍走 `init`，
@@ -464,49 +433,6 @@ impl FileService {
 }
 
 impl FileService {
-    /// 根据配置构建 OpenDAL Operator（兼容标准 Fs / S3 配置）
-    async fn build_operator(src: &FileStorageSourceConfig) -> Result<Operator> {
-        if src.storage_type == "local" {
-            let root = src.storage_root.trim();
-            if root.is_empty() {
-                return Err(ServerError::Internal(
-                    "local 存储源缺少 storage_root".to_string(),
-                ));
-            }
-            let root_path = std::path::Path::new(root);
-            // 目录不存在时自动创建，创建失败则返回明确错误
-            if !root_path.exists() {
-                create_dir_all_synced(root_path).map_err(|e| {
-                    ServerError::Internal(format!("创建文件存储目录失败 \"{}\": {}", root, e))
-                })?;
-            }
-            let abs_root = if root_path.is_absolute() {
-                root.to_string()
-            } else {
-                tokio::fs::canonicalize(root_path)
-                    .await
-                    .map_err(|e| {
-                        ServerError::Internal(format!("无法解析 storage_root \"{}\": {}", root, e))
-                    })?
-                    .to_string_lossy()
-                    .to_string()
-            };
-            let builder = opendal::services::Fs::default().root(&abs_root);
-            let op: Operator = Operator::new(builder)
-                .map_err(|e| ServerError::Internal(format!("构建 Fs Operator 失败: {}", e)))?
-                .finish();
-            return Ok(op);
-        }
-        if src.storage_type == "s3" {
-            return privchat_file::download::s3_operator(src)
-                .map_err(|e| ServerError::Internal(e.to_string()));
-        }
-        Err(ServerError::Unsupported(format!(
-            "不支持的存储类型: {}",
-            src.storage_type
-        )))
-    }
-
     /// P0-10 流式上传起点：确定类型/存储源/file_id/路径，打开流式 writer。
     /// 数据不再一次性进内存——调用方循环 `write_chunk` 边收边写，超限即时中止。
     /// `token_max_size` 与按类型的服务端上限取 min 作为硬顶。
@@ -1108,21 +1034,8 @@ impl FileService {
             .get_file_metadata(file_id)
             .await?
             .ok_or_else(|| ServerError::NotFound("文件不存在".to_string()))?;
-        let op = self
-            .operators
-            .read()
-            .await
-            .get(&metadata.storage_source_id())
-            .cloned()
-            .ok_or_else(|| {
-                ServerError::Internal(format!("未找到存储源 id={}", metadata.storage_source_id()))
-            })?;
-
-        let buf = op
-            .read(&metadata.file_path())
-            .await
-            .map_err(|e| ServerError::Internal(format!("存储读取失败: {}", e)))?;
-        Ok(buf.to_vec())
+        let op = self.operator_for_source(metadata.storage_source_id()).await?;
+        Ok(privchat_file::download::read_object(&op, &metadata.file_path()).await?)
     }
 
     /// 对象存储的短期签名读地址。

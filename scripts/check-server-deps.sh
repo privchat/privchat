@@ -73,13 +73,18 @@ fi
 
 # Startup supplies the transaction context. Sender checks and account inserts
 # are owned by Logic even when embedded in the compatibility application.
-for rule in startup accounts; do
+for rule in startup accounts file_backend; do
     case "$rule" in
+        file_backend) pattern='opendal::services::|Operator::new[[:space:]]*[(]|[.]lister_with[[:space:]]*[(]|fsync_dir[[:space:]]*[(]|create_dir_all_synced[[:space:]]*[(]'; files=(src/service/file_service.rs) ;;
         startup) pattern='sqlx::(query|raw_sql)'; files=(src/server.rs src/server/*.rs) ;;
         accounts) pattern='insert[[:space:]]+into[[:space:]]+(public\.)?privchat_users([[:space:](]|$)'; files=(src/repository/user_repo.rs) ;;
     esac
     if grep -Ein "$pattern" "${files[@]}"; then
-        echo "$rule storage queries belong in privchat-logic" >&2
+        if [[ $rule == file_backend ]]; then
+            echo "storage initialization and probes belong in privchat-file" >&2
+        else
+            echo "$rule storage queries belong in privchat-logic" >&2
+        fi
         exit 1
     else
         status=$?
