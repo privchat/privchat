@@ -91,6 +91,7 @@ impl HttpFixture {
 
 struct Fixture {
     _db: common::ScratchDatabase,
+    pool: PgPool,
     service: CallService,
     caller: Uuid,
     ios: Uuid,
@@ -152,9 +153,10 @@ impl Fixture {
             },
             ..Default::default()
         };
-        let service = CallService::with_peer_secret(pool, config, None, None).unwrap();
+        let service = CallService::with_peer_secret(pool.clone(), config, None, None).unwrap();
         Self {
             _db: db,
+            pool,
             service,
             caller,
             ios,
@@ -218,13 +220,13 @@ impl Fixture {
         )
         .bind(status)
         .bind(kind)
-        .fetch_one(&self.service.pool)
+        .fetch_one(&self.pool)
         .await
         .unwrap()
     }
     async fn due(&self) {
         sqlx::query("UPDATE privchat_call_push_outbox SET next_attempt_at=0")
-            .execute(&self.service.pool)
+            .execute(&self.pool)
             .await
             .unwrap();
     }
@@ -239,7 +241,7 @@ async fn real_http_multidevice_answer_and_non_voip_cancel() {
     f.register(2, f.android, CallPushPlatform::Fcm, "android-fixture-token")
         .await;
     sqlx::query("INSERT INTO privchat_user_devices(user_id,device_id,platform,vendor,push_token,apns_armed) VALUES(2,$1,'ios','apns',$2,true)")
-        .bind(f.ios.to_string()).bind("b2".repeat(32)).execute(&f.service.pool).await.unwrap();
+        .bind(f.ios.to_string()).bind("b2".repeat(32)).execute(&f.pool).await.unwrap();
     let call = f.invite().await;
     assert_eq!(
         f.invite().await,
@@ -346,7 +348,7 @@ async fn real_http_retry_survives_worker_restart_and_exhausts() {
     let attempts: i32 =
         sqlx::query_scalar("SELECT attempts FROM privchat_call_push_outbox WHERE device_id=$1")
             .bind(f.android)
-            .fetch_one(&f.service.pool)
+            .fetch_one(&f.pool)
             .await
             .unwrap();
     assert_eq!(attempts, 3);
@@ -394,7 +396,7 @@ async fn ownership_revocation_expiry_and_invalid_token_fail_closed() {
         .await;
     let call = f.invite().await;
     sqlx::query("UPDATE privchat_devices SET session_version=session_version+1 WHERE user_id=2 AND device_id=$1")
-        .bind(f.android).execute(&f.service.pool).await.unwrap();
+        .bind(f.android).execute(&f.pool).await.unwrap();
     assert!(
         f.service
             .register_push_device(
@@ -422,14 +424,14 @@ async fn ownership_revocation_expiry_and_invalid_token_fail_closed() {
     let registrations: i64 =
         sqlx::query_scalar("SELECT count(*) FROM privchat_call_push_devices WHERE device_id=$1")
             .bind(f.ios)
-            .fetch_one(&f.service.pool)
+            .fetch_one(&f.pool)
             .await
             .unwrap();
     assert_eq!(registrations, 0, "Explicit invalid token must be removed");
     f.register(2, f.ios, CallPushPlatform::ApnsVoip, &"c3".repeat(32))
         .await;
     sqlx::query("UPDATE privchat_call_push_outbox SET expires_at=0 WHERE kind='incoming'")
-        .execute(&f.service.pool)
+        .execute(&f.pool)
         .await
         .unwrap();
     assert!(worker.dispatch_one().await.unwrap());

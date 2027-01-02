@@ -57,9 +57,7 @@ pub(super) async fn dispatch(
     services: &RpcServiceContext,
 ) -> anyhow::Result<bool> {
     let view = service
-        .push_directory
-        .as_ref()
-        .and_then(|manager| manager.sessions.view())
+        .call_view()
         .ok_or_else(|| anyhow::anyhow!("missing Logic effect writer"))?;
     let link = Remote {
         view,

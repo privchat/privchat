@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext, remote_calls: bool) -> crate::rpc::router::RegistrationResult {
     use privchat_internal::gate_routes::methods;
     let service = Arc::new(CallService::for_server(
-        services.message_repository.pool().clone(),
+        || services.message_repository.pool().clone(),
         services.config.call.clone(),
         remote_calls.then(|| services.device_manager_db.clone()),
     ));

@@ -2,6 +2,7 @@
 use super::call_config::CallConfig;
 use crate::rpc::error::{RpcError, RpcResult};
 use privchat_protocol::rpc::call::*;
+use privchat_internal::directory_agent::View;
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -24,9 +25,14 @@ fn encode<T: Serialize>(value: T) -> RpcResult<Value> {
 }
 
 #[derive(Clone)]
+enum Backend {
+    Embedded(PgPool),
+    Linked(Option<View>),
+}
+
+#[derive(Clone)]
 pub struct CallService {
-    pub pool: PgPool,
-    pub(crate) push_directory: Option<std::sync::Arc<crate::auth::DeviceManagerDb>>,
+    backend: Backend,
     pub config: CallConfig,
     credentials: Option<(String, String)>,
     turn_secret: Option<String>,
@@ -35,20 +41,34 @@ impl CallService {
     /// Bind ownership before RPC registration. The directory may be populated
     /// later, but a missing lease never selects embedded storage.
     pub fn for_server(
-        pool: PgPool,
+        pool: impl FnOnce() -> PgPool,
         config: CallConfig,
         directory: Option<std::sync::Arc<crate::auth::DeviceManagerDb>>,
     ) -> Self {
         match directory {
             Some(manager) => Self {
-                pool, config, push_directory: Some(manager), credentials: None, turn_secret: None,
+                backend: Backend::Linked(manager.sessions.view().cloned()), config, credentials: None, turn_secret: None,
             },
-            None => Self::configured(pool, config),
+            None => Self::configured(pool(), config),
         }
     }
 
     pub(crate) fn remote_calls(&self) -> bool {
-        self.push_directory.is_some()
+        matches!(self.backend, Backend::Linked(_))
+    }
+
+    pub(crate) fn call_view(&self) -> Option<&View> {
+        match &self.backend {
+            Backend::Linked(view) => view.as_ref(),
+            Backend::Embedded(_) => None,
+        }
+    }
+
+    fn embedded_pool(&self) -> Option<&PgPool> {
+        match &self.backend {
+            Backend::Embedded(pool) => Some(pool),
+            Backend::Linked(_) => None,
+        }
     }
 
     // Keep local policy available for a later managed enable, while failing closed at startup.
@@ -57,7 +77,7 @@ impl CallService {
             tracing::error!("Local call configuration unavailable; calls disabled until a valid managed apply");
             let mut config = config;
             config.enabled = false;
-            Self { pool, config, push_directory: None, credentials: None, turn_secret: None }
+            Self { backend: Backend::Embedded(pool), config, credentials: None, turn_secret: None }
         })
     }
     pub fn new(
@@ -96,8 +116,7 @@ impl CallService {
             );
         }
         Ok(Self {
-            push_directory: None,
-            pool,
+            backend: Backend::Embedded(pool),
             config,
             credentials,
             turn_secret,
@@ -162,8 +181,7 @@ impl CallService {
             "Call invitation unavailable".into(),
         );
         let answer = if self.remote_calls() {
-            let view = self.push_directory.as_ref()
-                .and_then(|manager| manager.sessions.view())
+            let view = self.call_view()
                 .ok_or_else(unavailable)?;
             let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
             let link = privchat_internal::directory_link::moderation::Remote {
@@ -201,8 +219,7 @@ impl CallService {
             "Call command unavailable".into(),
         );
         let answer = if self.remote_calls() {
-            let view = self.push_directory.as_ref()
-                .and_then(|manager| manager.sessions.view())
+            let view = self.call_view()
                 .ok_or_else(unavailable)?;
             let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
             let link = privchat_internal::directory_link::moderation::Remote {
@@ -234,8 +251,7 @@ impl CallService {
         if !self.runtime_capabilities().await?.enabled {
             return Err(unavailable());
         }
-        let view = self.push_directory.as_ref()
-            .and_then(|manager| manager.sessions.view())
+        let view = self.call_view()
             .ok_or_else(unavailable)?;
         let _guard = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
         let link = privchat_internal::directory_link::moderation::Remote {
@@ -281,8 +297,7 @@ impl CallService {
             // Membership and device changes must be visible before expiry
             // decides who left and reconciles the notification outbox.
             let _view = crate::regional::device_session_view().await.map_err(|_| unavailable())?;
-            let view = self.push_directory.as_ref()
-                .and_then(|manager| manager.sessions.view())
+            let view = self.call_view()
                 .ok_or_else(unavailable)?;
             let link = privchat_internal::directory_link::moderation::Remote {
                 view,
@@ -291,7 +306,7 @@ impl CallService {
             link.call_sweep(crate::regional::enabled()).await.map_err(|_| unavailable())?;
             return Ok(());
         }
-        store::embedded::sweep(&self.pool).await.map_err(Self::membership_error)
+        store::embedded::sweep(self.embedded_pool().ok_or_else(|| RpcError::internal("Missing embedded call backend"))?).await.map_err(Self::membership_error)
     }
 
     fn media(&self) -> store::mutation::Media<'_> {

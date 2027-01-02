@@ -660,7 +660,7 @@ async fn managed_component_reload_child() {
     // A healthy local database must not substitute for an unbound Logic writer.
     let sessions = privchat_logic::identity::sessions::Sessions::embedded(std::sync::Arc::new(pool.clone()));
     let manager = privchat::auth::DeviceManagerDb::new(sessions);
-    let remote = CallService::for_server(pool.clone(), service.config.clone(), Some(std::sync::Arc::new(manager)));
+    let remote = CallService::for_server(|| panic!("remote component acquired a Msg pool"), service.config.clone(), Some(std::sync::Arc::new(manager)));
     assert!(remote.runtime_capabilities().await.is_err());
     assert!(remote.component_view(true).await.is_err());
     assert!(remote.runtime().await.is_err());

@@ -106,15 +106,15 @@ impl CallService {
         let _guard = crate::regional::device_session_view()
             .await
             .map_err(|_| unavailable())?;
-        let result = if let Some(directory) = &self.push_directory {
-            let view = directory.sessions.view().ok_or_else(unavailable)?;
+        let result = if self.remote_calls() {
+            let view = self.call_view().ok_or_else(unavailable)?;
             let link = privchat_internal::directory_link::moderation::Remote {
                 view,
                 trace: crate::context::current_trace_id().unwrap_or_else(Uuid::new_v4),
             };
             call_push::remote(&link, q, crate::regional::enabled()).await
         } else {
-            q.execute(&self.pool).await
+            q.execute(self.embedded_pool().ok_or_else(unavailable)?).await
         }
         .map_err(|_| unavailable())?;
         match result {
@@ -163,9 +163,7 @@ impl CallPushWorker {
     async fn remote(&self, attempts: u8) -> anyhow::Result<u8> {
         let view = self
             .service
-            .push_directory
-            .as_ref()
-            .and_then(|manager| manager.sessions.view())
+            .call_view()
             .ok_or_else(|| {
                 anyhow::anyhow!("remote call delivery requires a configured Logic writer")
             })?;
@@ -192,7 +190,7 @@ impl CallPushWorker {
         let attempts = self.service.config.push.max_attempts;
         match &self.provider {
             Some(provider) => {
-                call_push::dispatch(&self.service.pool, provider.as_ref(), attempts).await
+                call_push::dispatch(self.service.embedded_pool().ok_or_else(|| anyhow::anyhow!("missing embedded call backend"))?, provider.as_ref(), attempts).await
             }
             None => Ok(self.remote(attempts.try_into()?).await? == 1),
         }

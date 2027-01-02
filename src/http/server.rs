@@ -254,7 +254,7 @@ impl AdminHttpServer {
                 readiness_repository: message_repository.clone(),
                 started_at: std::time::Instant::now(),
                 component_config: Arc::new(crate::service::call_service::CallService::for_server(
-                    message_repository.pool().clone(), call_config,
+                    || message_repository.pool().clone(), call_config,
                     device_manager_db.sessions.view().map(|_| device_manager_db.clone()),
                 )),
                 service_key_manager,

@@ -4,7 +4,7 @@ use privchat_protocol::rpc::call::*;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-async fn setup(name: &str) -> (common::ScratchDatabase, CallService) {
+async fn setup(name: &str) -> (common::ScratchDatabase, PgPool, CallService) {
     let db = common::ScratchDatabase::create(name)
         .await
         .expect("isolated DB required");
@@ -59,7 +59,7 @@ async fn setup(name: &str) -> (common::ScratchDatabase, CallService) {
         ..Default::default()
     };
     let service = CallService::with_peer_secret(
-        pool,
+        pool.clone(),
         config,
         Some((
             "test-key".into(),
@@ -68,7 +68,7 @@ async fn setup(name: &str) -> (common::ScratchDatabase, CallService) {
         Some("isolated-turn-secret-not-production".into()),
     )
     .unwrap();
-    (db, service)
+    (db, pool, service)
 }
 fn invite(id: &str, channel: u64) -> CallInviteRequest {
     CallInviteRequest {
@@ -92,7 +92,7 @@ fn call_id(value: &Value) -> u64 {
 
 #[tokio::test]
 async fn livekit_claiming_device_renews_credentials_without_rejoining() {
-    let (_db, service) = setup("call_livekit_renew").await;
+    let (_db, _pool, service) = setup("call_livekit_renew").await;
     let id = call_id(&service.invite(1, "host", CallInviteRequest {
         invitee_ids: vec![2], ..invite("invite", 200)
     }).await.unwrap());
@@ -109,20 +109,20 @@ async fn livekit_claiming_device_renews_credentials_without_rejoining() {
     );
 }
 
-async fn peer_setup(name: &str) -> (common::ScratchDatabase, CallService) {
-    let (db, old) = setup(name).await;
+async fn peer_setup(name: &str) -> (common::ScratchDatabase, PgPool, CallService) {
+    let (db, pool, old) = setup(name).await;
     let mut config = old.config.clone();
     config.peer.enabled = true;
     config.peer.stun_urls = vec!["stun:127.0.0.1:53479".into()];
     config.peer.turn_urls = vec!["turn:127.0.0.1:53479?transport=udp".into()];
     let service = CallService::with_peer_secret(
-        old.pool.clone(),
+        pool.clone(),
         config,
         Some(("test-key".into(), "test-secret".into())),
         Some("isolated-turn-secret-not-production".into()),
     )
     .unwrap();
-    (db, service)
+    (db, pool, service)
 }
 fn peer_command(id: &str, call: u64) -> CallMutationRequest {
     CallMutationRequest {
@@ -148,7 +148,7 @@ fn signal(id: &str, call: u64, revision: u32, kind: CallPeerSignalKind) -> CallP
 async fn peer_transport_credentials_and_legacy_compatibility() {
     use base64::Engine;
     use hmac::{Hmac, Mac};
-    let (_db, s) = peer_setup("peer_transport").await;
+    let (_db, pool, s) = peer_setup("peer_transport").await;
     assert!(s
         .invite(
             1,
@@ -241,7 +241,7 @@ async fn peer_transport_credentials_and_legacy_compatibility() {
     s.mutate("end", 1, "a", peer_command("end", id))
         .await
         .unwrap();
-    let cleanup:i64=sqlx::query_scalar("SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind IN ('delete_room','remove_participant')").bind(id as i64).fetch_one(&s.pool).await.unwrap();
+    let cleanup:i64=sqlx::query_scalar("SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind IN ('delete_room','remove_participant')").bind(id as i64).fetch_one(&pool).await.unwrap();
     assert_eq!(cleanup, 0);
     let group = s
         .invite(
@@ -265,7 +265,7 @@ async fn peer_transport_credentials_and_legacy_compatibility() {
 
 #[tokio::test]
 async fn peer_journal_auth_replay_revision_restart_and_terminal_cleanup() {
-    let (_db, s) = peer_setup("peer_journal").await;
+    let (_db, pool, s) = peer_setup("peer_journal").await;
     let id = call_id(
         &s.invite(
             1,
@@ -352,7 +352,7 @@ async fn peer_journal_auth_replay_revision_restart_and_terminal_cleanup() {
         .await
         .is_err());
     let restarted = CallService::with_peer_secret(
-        s.pool.clone(),
+        pool.clone(),
         s.config.clone(),
         Some(("k".into(), "s".into())),
         Some("isolated-turn-secret-not-production".into()),
@@ -376,21 +376,21 @@ async fn peer_journal_auth_replay_revision_restart_and_terminal_cleanup() {
         .is_err());
     assert!(s.peer_signal(1, "a", offer).await.is_err());
     sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id) VALUES(1,2)")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     assert!(s.peer_events(2, "b", read.clone()).await.is_err());
     sqlx::query("DELETE FROM privchat_blacklist WHERE user_id=1 AND blocked_user_id=2")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     sqlx::query("UPDATE privchat_channels SET direct_user2_id=3 WHERE channel_id=100")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     assert!(s.peer_events(2, "b", read.clone()).await.is_err());
     sqlx::query("UPDATE privchat_channels SET direct_user2_id=2 WHERE channel_id=100")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     s.mutate("end", 1, "a", peer_command("end", id))
@@ -409,7 +409,7 @@ async fn peer_journal_auth_replay_revision_restart_and_terminal_cleanup() {
         let count: i64 =
             sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE call_id=$1"))
                 .bind(id as i64)
-                .fetch_one(&s.pool)
+                .fetch_one(&pool)
                 .await
                 .unwrap();
         assert_eq!(count, 0);
@@ -418,7 +418,7 @@ async fn peer_journal_auth_replay_revision_restart_and_terminal_cleanup() {
 
 #[tokio::test]
 async fn peer_journal_payload_rate_queue_and_expiry_bounds() {
-    let (_db, s) = peer_setup("peer_bounds").await;
+    let (_db, pool, s) = peer_setup("peer_bounds").await;
     let id = call_id(
         &s.invite(
             1,
@@ -443,7 +443,7 @@ async fn peer_journal_payload_rate_queue_and_expiry_bounds() {
     let mut bad = signal("badice", id, 1, CallPeerSignalKind::Ice);
     bad.payload = "{}".into();
     assert!(s.peer_signal(1, "a", bad).await.is_err());
-    sqlx::query("INSERT INTO privchat_call_peer_rates(call_id,user_id,operation,bucket,count) VALUES($1,2,'events',$2,40)").bind(id as i64).bind(chrono::Utc::now().timestamp_millis()/10000).execute(&s.pool).await.unwrap();
+    sqlx::query("INSERT INTO privchat_call_peer_rates(call_id,user_id,operation,bucket,count) VALUES($1,2,'events',$2,40)").bind(id as i64).bind(chrono::Utc::now().timestamp_millis()/10000).execute(&pool).await.unwrap();
     assert!(s
         .peer_events(
             2,
@@ -455,29 +455,29 @@ async fn peer_journal_payload_rate_queue_and_expiry_bounds() {
         )
         .await
         .is_err());
-    sqlx::query("UPDATE privchat_call_peer_rates SET count=60,bucket=$2 WHERE call_id=$1 AND operation='signal'").bind(id as i64).bind(chrono::Utc::now().timestamp_millis()/10000).execute(&s.pool).await.unwrap();
+    sqlx::query("UPDATE privchat_call_peer_rates SET count=60,bucket=$2 WHERE call_id=$1 AND operation='signal'").bind(id as i64).bind(chrono::Utc::now().timestamp_millis()/10000).execute(&pool).await.unwrap();
     assert!(s
         .peer_signal(1, "a", signal("limited", id, 1, CallPeerSignalKind::Ice))
         .await
         .is_err());
     sqlx::query("DELETE FROM privchat_call_peer_rates WHERE call_id=$1")
         .bind(id as i64)
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO privchat_call_peer_events SELECT $1,n,1,'ice','{}',1,$2 FROM generate_series(2,512) n").bind(id as i64).bind(chrono::Utc::now().timestamp_millis()+300000).execute(&s.pool).await.unwrap();
+    sqlx::query("INSERT INTO privchat_call_peer_events SELECT $1,n,1,'ice','{}',1,$2 FROM generate_series(2,512) n").bind(id as i64).bind(chrono::Utc::now().timestamp_millis()+300000).execute(&pool).await.unwrap();
     assert!(s
         .peer_signal(1, "a", signal("full", id, 1, CallPeerSignalKind::Ice))
         .await
         .is_err());
     sqlx::query("UPDATE privchat_call_peer_events SET expires_at=0 WHERE call_id=$1")
         .bind(id as i64)
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     sqlx::query("UPDATE privchat_call_peer_commands SET expires_at=0 WHERE call_id=$1")
         .bind(id as i64)
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     s.sweep().await.unwrap();
@@ -512,14 +512,14 @@ async fn peer_journal_payload_rate_queue_and_expiry_bounds() {
 
 #[tokio::test]
 async fn peer_unavailable_rejects_new_dm_but_legacy_transport_still_joins() {
-    let (_db, s) = setup("peer_legacy").await;
+    let (_db, pool, s) = setup("peer_legacy").await;
     let id = call_id(&s.invite(1, "a", invite("invite", 100)).await.unwrap());
     // A stored pre-peer snapshot lacks transport and must retain the SFU path.
     sqlx::query(
         "UPDATE privchat_calls SET document=document #- '{call,transport}' WHERE call_id=$1",
     )
     .bind(id as i64)
-    .execute(&s.pool)
+    .execute(&pool)
     .await
     .unwrap();
     let mut legacy = s.clone();
@@ -564,14 +564,14 @@ async fn peer_unavailable_rejects_new_dm_but_legacy_transport_still_joins() {
 
 #[tokio::test]
 async fn peer_allow_turn_disabled_generates_no_credentials_and_sanitizes_replay() {
-    let (_db, s) = peer_setup("peer_turn_opt_in").await;
+    let (_db, pool, s) = peer_setup("peer_turn_opt_in").await;
     let id = call_id(&s.invite(1, "a", invite("invite", 100)).await.unwrap());
     let original = s.mutate("join", 1, "a", command("join", id)).await.unwrap();
     assert!(original["peer"]["ice_servers"][1]["credential"].is_string());
     let mut config = s.config.clone();
     config.livekit_url.clear();
     config.peer.allow_turn = false;
-    let direct = CallService::with_peer_secret(s.pool.clone(), config.clone(), None, None).unwrap();
+    let direct = CallService::with_peer_secret(pool.clone(), config.clone(), None, None).unwrap();
     let replay = direct
         .mutate("join", 1, "a", command("join", id))
         .await
@@ -594,7 +594,7 @@ async fn peer_allow_turn_disabled_generates_no_credentials_and_sanitizes_replay(
     }
     config.peer.stun_urls.clear();
     config.peer.turn_urls.clear();
-    let host_only = CallService::with_peer_secret(s.pool.clone(), config, None, None).unwrap();
+    let host_only = CallService::with_peer_secret(pool.clone(), config, None, None).unwrap();
     let join = host_only
         .mutate("join", 1, "a", command("host-only", id))
         .await
@@ -613,21 +613,21 @@ async fn peer_allow_turn_disabled_generates_no_credentials_and_sanitizes_replay(
 
 #[tokio::test]
 async fn join_rejects_other_ringing_invitation_from_legacy_state() {
-    let (_db, s) = setup("call_legacy_busy").await;
+    let (_db, pool, s) = setup("call_legacy_busy").await;
     let first = s.invite(1, "a", invite("first", 100)).await.unwrap();
     let id = call_id(&first);
     // Simulate pre-upgrade overlapping invitations, which new invites prohibit.
     sqlx::query("UPDATE privchat_calls SET state='ended' WHERE call_id=$1")
-        .bind(id as i64).execute(&s.pool).await.unwrap();
+        .bind(id as i64).execute(&pool).await.unwrap();
     s.invite(3, "c", invite("second", 101)).await.unwrap();
     sqlx::query("UPDATE privchat_calls SET state='ringing' WHERE call_id=$1")
-        .bind(id as i64).execute(&s.pool).await.unwrap();
+        .bind(id as i64).execute(&pool).await.unwrap();
     assert!(s.mutate("join", 2, "b", command("join", id)).await.is_err());
 }
 
 #[tokio::test]
 async fn ringing_participants_are_atomically_busy_across_calls() {
-    let (_db, s) = setup("call_ringing_busy").await;
+    let (_db, _pool, s) = setup("call_ringing_busy").await;
     let (a, c) = tokio::join!(
         s.invite(1, "a", invite("a-to-b", 100)),
         s.invite(3, "c", invite("c-to-b", 101))
@@ -648,7 +648,7 @@ async fn ringing_participants_are_atomically_busy_across_calls() {
 
 #[tokio::test]
 async fn durable_commands_and_first_device_wins() {
-    let (_db, s) = setup("call_race").await;
+    let (_db, pool, s) = setup("call_race").await;
     let req = invite("invite", 100);
     let (a, b) = tokio::join!(s.invite(1, "a", req.clone()), s.invite(1, "a", req));
     let first = a.unwrap();
@@ -674,7 +674,7 @@ async fn durable_commands_and_first_device_wins() {
         ("desktop", "phone", b.unwrap())
     };
     let restarted = CallService::with_peer_secret(
-        s.pool.clone(),
+        pool.clone(),
         s.config.clone(),
         Some((
             "test-key".into(),
@@ -727,7 +727,7 @@ async fn durable_commands_and_first_device_wins() {
         "SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history'",
     )
     .bind(id as i64)
-    .fetch_one(&s.pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(effects, 1);
@@ -735,7 +735,7 @@ async fn durable_commands_and_first_device_wins() {
         "SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='delete_room'",
     )
     .bind(id as i64)
-    .fetch_one(&s.pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(clean, 0);
@@ -743,7 +743,7 @@ async fn durable_commands_and_first_device_wins() {
 
 #[tokio::test]
 async fn permissions_limits_blacklists_and_reconciliation() {
-    let (_db, s) = setup("call_auth").await;
+    let (_db, pool, s) = setup("call_auth").await;
     assert!(s.invite(3, "x", invite("bad", 100)).await.is_err());
     let mut request = invite("limit", 200);
     assert!(
@@ -758,7 +758,7 @@ async fn permissions_limits_blacklists_and_reconciliation() {
         "membership alone cannot reveal uninvited call"
     );
     sqlx::query("INSERT INTO privchat_blacklist(user_id,blocked_user_id) VALUES(2,1)")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     assert!(s
@@ -766,13 +766,13 @@ async fn permissions_limits_blacklists_and_reconciliation() {
         .await
         .is_err());
     sqlx::query("DELETE FROM privchat_blacklist")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     s.mutate("join", 2, "b", command("join", id)).await.unwrap();
     assert!(s.mutate("end", 2, "b", command("end", id)).await.is_err());
     sqlx::query("UPDATE privchat_group_members SET left_at=1 WHERE group_id=200 AND user_id=2")
-        .execute(&s.pool)
+        .execute(&pool)
         .await
         .unwrap();
     assert!(s
@@ -800,10 +800,10 @@ async fn permissions_limits_blacklists_and_reconciliation() {
 
 #[tokio::test]
 async fn timeouts_and_lease_expiry_survive_restart() {
-    let (_db, s) = setup("call_lease").await;
+    let (_db, pool, s) = setup("call_lease").await;
     let value = s.invite(1, "a", invite("invite", 100)).await.unwrap();
     let id = call_id(&value);
-    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','0') WHERE call_id=$1").bind(id as i64).execute(&s.pool).await.unwrap();
+    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','0') WHERE call_id=$1").bind(id as i64).execute(&pool).await.unwrap();
     assert_eq!(
         s.get(2, id).await.unwrap().end_reason,
         Some(CallEndReason::Timeout)
@@ -811,7 +811,7 @@ async fn timeouts_and_lease_expiry_survive_restart() {
     let value = s.invite(1, "a", invite("again", 100)).await.unwrap();
     let id = call_id(&value);
     s.mutate("join", 2, "b", command("join", id)).await.unwrap();
-    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{claims,2,lease_until}','0') WHERE call_id=$1").bind(id as i64).execute(&s.pool).await.unwrap();
+    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{claims,2,lease_until}','0') WHERE call_id=$1").bind(id as i64).execute(&pool).await.unwrap();
     s.sweep().await.unwrap();
     s.sweep().await.unwrap();
     assert_eq!(
@@ -822,7 +822,7 @@ async fn timeouts_and_lease_expiry_survive_restart() {
         "SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history'",
     )
     .bind(id as i64)
-    .fetch_one(&s.pool)
+    .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(count, 1);
@@ -830,19 +830,19 @@ async fn timeouts_and_lease_expiry_survive_restart() {
 
 #[tokio::test]
 async fn join_replay_rechecks_peer_lease_and_commits_terminal_effects() {
-    let (_db, s) = setup("call_replay_peer_expiry").await;
+    let (_db, pool, s) = setup("call_replay_peer_expiry").await;
     let id = call_id(&s.invite(1, "a", invite("invite", 100)).await.unwrap());
     s.mutate("join", 1, "a", command("caller-join", id)).await.unwrap();
     s.mutate("join", 2, "b", command("callee-join", id)).await.unwrap();
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{claims,1,lease_until}','0') WHERE call_id=$1")
-        .bind(id as i64).execute(&s.pool).await.unwrap();
+        .bind(id as i64).execute(&pool).await.unwrap();
     assert!(s.mutate("join", 2, "b", command("callee-join", id)).await.is_err(),
         "a live callee lease cannot authorize replay when its peer has expired");
     let state: String = sqlx::query_scalar("SELECT state FROM privchat_calls WHERE call_id=$1")
-        .bind(id as i64).fetch_one(&s.pool).await.unwrap();
+        .bind(id as i64).fetch_one(&pool).await.unwrap();
     assert_eq!(state, "ended", "expiry must commit even when replay is rejected");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history'")
-        .bind(id as i64).fetch_one(&s.pool).await.unwrap();
+        .bind(id as i64).fetch_one(&pool).await.unwrap();
     assert_eq!(count, 1);
     assert!(s.active(2).await.unwrap().calls.is_empty());
     assert!(s.invite(1, "a", invite("next", 100)).await.is_ok(), "terminal replay releases occupancy");
@@ -850,12 +850,12 @@ async fn join_replay_rechecks_peer_lease_and_commits_terminal_effects() {
 
 #[tokio::test]
 async fn join_waiting_on_occupancy_lock_cannot_cross_ringing_deadline() {
-    let (_db, s) = setup("call_join_deadline_lock").await;
+    let (_db, pool, s) = setup("call_join_deadline_lock").await;
     let id = call_id(&s.invite(1, "a", invite("invite", 100)).await.unwrap());
     let deadline = chrono::Utc::now().timestamp_millis() + 1500;
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}',to_jsonb($2::bigint)) WHERE call_id=$1")
-        .bind(id as i64).bind(deadline).execute(&s.pool).await.unwrap();
-    let mut lock = s.pool.begin().await.unwrap();
+        .bind(id as i64).bind(deadline).execute(&pool).await.unwrap();
+    let mut lock = pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('call-user:2',0))")
         .execute(&mut *lock).await.unwrap();
     let service = s.clone();
@@ -863,7 +863,7 @@ async fn join_waiting_on_occupancy_lock_cannot_cross_ringing_deadline() {
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock%')")
-                .fetch_one(&s.pool).await.unwrap();
+                .fetch_one(&pool).await.unwrap();
             if waiting { break; }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -876,7 +876,7 @@ async fn join_waiting_on_occupancy_lock_cannot_cross_ringing_deadline() {
 
 #[tokio::test]
 async fn active_group_expires_only_unanswered_invite_and_preserves_joined_authority() {
-    let (_db, s) = setup("call_group_invite_expiry").await;
+    let (_db, pool, s) = setup("call_group_invite_expiry").await;
     let id = call_id(&s.invite(1, "a", CallInviteRequest {
         invitee_ids: vec![2, 3], ..invite("group", 200)
     }).await.unwrap());
@@ -888,18 +888,18 @@ async fn active_group_expires_only_unanswered_invite_and_preserves_joined_author
         invitee_ids: vec![4], ..invite("busy-before-expiry", 200)
     }).await.is_err());
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','0') WHERE call_id=$1")
-        .bind(id as i64).execute(&s.pool).await.unwrap();
+        .bind(id as i64).execute(&pool).await.unwrap();
     let late = command("late-join", id);
     assert!(s.mutate("join", 3, "c", late.clone()).await.is_err());
     let persisted: Value = sqlx::query_scalar("SELECT document FROM privchat_calls WHERE call_id=$1")
-        .bind(id as i64).fetch_one(&s.pool).await.unwrap();
+        .bind(id as i64).fetch_one(&pool).await.unwrap();
     assert_eq!(persisted["call"]["state"], "active");
     assert_eq!(persisted["call"]["version"], before.version + 1);
     assert_eq!(persisted["call"]["participants"], json!([
         {"user_id":1,"state":"joined"}, {"user_id":2,"state":"joined"}, {"user_id":3,"state":"left"}
     ]));
     assert!(persisted["claims"].get("3").is_none());
-    let restarted = CallService::with_peer_secret(s.pool.clone(), s.config.clone(),
+    let restarted = CallService::with_peer_secret(pool.clone(), s.config.clone(),
         Some(("test-key".into(), "test-secret-at-least-thirty-two-bytes".into())),
         Some("isolated-turn-secret-not-production".into())).unwrap();
     restarted.sweep().await.unwrap();
@@ -909,10 +909,10 @@ async fn active_group_expires_only_unanswered_invite_and_preserves_joined_author
     assert_eq!(restarted.get(1, id).await.unwrap().version, before.version + 1,
         "restart and repeated rejection must not duplicate the expiry transition");
     let notification_count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='state' AND version=$2")
-        .bind(id as i64).bind((before.version + 1) as i64).fetch_one(&s.pool).await.unwrap();
+        .bind(id as i64).bind((before.version + 1) as i64).fetch_one(&pool).await.unwrap();
     assert_eq!(notification_count, 1);
     let cleanup_count: i64 = sqlx::query_scalar("SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind IN ('history','delete_room','remove_participant')")
-        .bind(id as i64).fetch_one(&s.pool).await.unwrap();
+        .bind(id as i64).fetch_one(&pool).await.unwrap();
     assert_eq!(cleanup_count, 0, "unanswered expiry must not remove joined SFU participants or end the room");
     for (user, device, replay) in [(1, "a", "caller-join"), (2, "b", "callee-join")] {
         assert!(restarted.mutate("join", user, device, command(replay, id)).await.is_ok());
@@ -937,15 +937,15 @@ async fn active_group_expires_only_unanswered_invite_and_preserves_joined_author
 
 #[tokio::test]
 async fn active_group_join_waiting_on_occupancy_lock_cannot_cross_invitation_deadline() {
-    let (_db, s) = setup("call_group_deadline_lock").await;
+    let (_db, pool, s) = setup("call_group_deadline_lock").await;
     let id = call_id(&s.invite(1, "a", CallInviteRequest {
         invitee_ids: vec![2, 3], ..invite("group", 200)
     }).await.unwrap());
     s.mutate("join", 2, "b", command("join", id)).await.unwrap();
     let deadline = chrono::Utc::now().timestamp_millis() + 1500;
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}',to_jsonb($2::bigint)) WHERE call_id=$1")
-        .bind(id as i64).bind(deadline).execute(&s.pool).await.unwrap();
-    let mut lock = s.pool.begin().await.unwrap();
+        .bind(id as i64).bind(deadline).execute(&pool).await.unwrap();
+    let mut lock = pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('call-user:3',0))")
         .execute(&mut *lock).await.unwrap();
     let service = s.clone();
@@ -953,7 +953,7 @@ async fn active_group_join_waiting_on_occupancy_lock_cannot_cross_invitation_dea
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE '%pg_advisory_xact_lock%')")
-                .fetch_one(&s.pool).await.unwrap();
+                .fetch_one(&pool).await.unwrap();
             if waiting { break; }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -969,8 +969,8 @@ async fn active_group_join_waiting_on_occupancy_lock_cannot_cross_invitation_dea
 
 #[tokio::test]
 async fn token_grants_and_disabled_default() {
-    let (_db, s) = setup("call_grants").await;
-    let disabled = CallService::new(s.pool.clone(), CallConfig::default(), None).unwrap();
+    let (_db, pool, s) = setup("call_grants").await;
+    let disabled = CallService::new(pool.clone(), CallConfig::default(), None).unwrap();
     assert!(!disabled.capabilities().enabled);
     assert!(disabled
         .invite(1, "a", invite("disabled", 100))
@@ -1006,7 +1006,7 @@ async fn token_grants_and_disabled_default() {
 #[tokio::test]
 #[ignore = "requires parent-owned local LiveKit fixture; run explicitly"]
 async fn livekit_real_join_and_delete_room() {
-    let (_db, mut s) = setup("call_livekit").await;
+    let (_db, pool, mut s) = setup("call_livekit").await;
     let path = std::env::var("PRIVCHAT_CALL_LIVEKIT_FIXTURE").expect("fixture path required");
     let config = std::fs::read_to_string(path).expect("read test SFU fixture");
     let line = config
@@ -1025,7 +1025,7 @@ async fn livekit_real_join_and_delete_room() {
     let mut call_config = s.config.clone();
     call_config.livekit_url = format!("ws://127.0.0.1:{port}");
     s = CallService::with_peer_secret(
-        s.pool.clone(),
+        pool.clone(),
         call_config,
         Some((
             key.trim().trim_matches(['\"', '\'']).into(),
@@ -1131,14 +1131,14 @@ async fn livekit_real_join_and_delete_room() {
 
 #[tokio::test]
 async fn reject_cancel_group_leave_and_heartbeat_capability() {
-    let (_db, s) = setup("call_transitions").await;
+    let (_db, pool, s) = setup("call_transitions").await;
     let old: CallCapabilitiesResponse=serde_json::from_value(json!({"enabled":true,"audio_participant_limit":16,"video_participant_limit":9,"ringing_timeout_seconds":45})).unwrap();
     assert_eq!(old.heartbeat_lease_seconds, 60);
     assert_eq!(s.capabilities().heartbeat_lease_seconds, 60);
     let mut cfg = s.config.clone();
     cfg.heartbeat_lease_seconds = 10;
     let short = CallService::with_peer_secret(
-        s.pool.clone(),
+        pool.clone(),
         cfg,
         Some(("key".into(), "secret".into())),
         Some("isolated-turn-secret-not-production".into()),
@@ -1193,7 +1193,7 @@ async fn reject_cancel_group_leave_and_heartbeat_capability() {
 #[tokio::test]
 async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyhow::Result<()> {
     use privchat_logic::call_store::next_effect;
-    let (_db, service) = setup("call_effect_claim").await;
+    let (_db, pool, service) = setup("call_effect_claim").await;
     let result = service.invite(1, "host", CallInviteRequest {
         invitee_ids: vec![2],
         ..invite("start", 200)
@@ -1201,13 +1201,13 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     let id = call_id(&result);
     service.mutate("cancel", 1, "host", command("stop", id)).await.unwrap();
     sqlx::query("UPDATE privchat_call_effects SET completed=true WHERE kind <> 'history'")
-        .execute(&service.pool).await?;
+        .execute(&pool).await?;
 
-    let mut first = service.pool.begin().await?;
+    let mut first = pool.begin().await?;
     let effect = next_effect(&mut first).await?.unwrap();
     assert_eq!(effect.kind, "history");
     assert_eq!(effect.document["call"]["call_id"], id);
-    let mut other = service.pool.begin().await?;
+    let mut other = pool.begin().await?;
     assert!(tokio::time::timeout(std::time::Duration::from_secs(2), next_effect(&mut other))
         .await??.is_none());
     effect.link_history(&mut first, 123).await?;
@@ -1217,7 +1217,7 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     other.rollback().await?;
     use privchat_logic::call_store::embedded::Runtime;
     let claim = || async {
-        let (runtime, _) = Runtime::begin(&service.pool, &service.config).await.unwrap();
+        let (runtime, _) = Runtime::begin(&pool, &service.config).await.unwrap();
         runtime.claim().await.unwrap()
     };
     let mut interrupted = claim().await.unwrap();
@@ -1226,7 +1226,7 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     assert!(tokio::time::timeout(std::time::Duration::from_secs(2), claim()).await?.is_none());
     drop(interrupted);
     // Await asynchronous rollback before reclaiming via SKIP LOCKED.
-    let mut barrier = service.pool.begin().await?;
+    let mut barrier = pool.begin().await?;
     sqlx::query("SELECT id FROM privchat_call_effects WHERE kind='history' FOR UPDATE")
         .fetch_one(&mut *barrier).await?;
     barrier.rollback().await?;
@@ -1234,7 +1234,7 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     assert_eq!(retry.effect().history_message_id, None);
     retry.link_history(456).await?;
     retry.finish(true).await?;
-    let mut verify = service.pool.begin().await?;
+    let mut verify = pool.begin().await?;
     assert!(next_effect(&mut verify).await?.is_none());
     let linked: i64 = sqlx::query_scalar("SELECT history_message_id FROM privchat_calls WHERE call_id=$1")
         .bind(id as i64).fetch_one(&mut *verify).await?;
@@ -1249,7 +1249,11 @@ async fn remote_calls_never_open_local_postgres_before_directory_binding() {
     pool.close().await;
     let sessions = privchat_logic::identity::sessions::Sessions::embedded(std::sync::Arc::new(pool.clone()));
     let manager = privchat::auth::DeviceManagerDb::new(sessions);
-    let service = CallService::for_server(pool, CallConfig::default(), Some(std::sync::Arc::new(manager)));
+    let service = CallService::for_server(|| panic!("remote calls acquired a Msg pool"), CallConfig::default(), Some(std::sync::Arc::new(manager)));
+    let worker = privchat::service::call_service::CallPushWorker::from_config(
+        service.clone(), &Default::default(),
+    ).unwrap();
+    assert!(worker.dispatch_one().await.is_err());
     let err = service.invite(1, "host", invite("offline", 100)).await.unwrap_err();
     assert_eq!(err.code, privchat_protocol::ErrorCode::ServiceUnavailable);
     assert_eq!(err.message, "Call invitation unavailable");
@@ -1264,24 +1268,24 @@ async fn remote_calls_never_open_local_postgres_before_directory_binding() {
 
 #[tokio::test]
 async fn active_call_list_rolls_back_earlier_expiry_on_corrupt_later_row() -> anyhow::Result<()> {
-    let (_db, service) = setup("call_lookup_rollback").await;
+    let (_db, pool, service) = setup("call_lookup_rollback").await;
     let id = call_id(&service.invite(1, "host", invite("start", 100)).await?) as i64;
     sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','0') WHERE call_id=$1")
-        .bind(id).execute(&service.pool).await?;
+        .bind(id).execute(&pool).await?;
     // Duplicate the participants but deliberately keep the original document ID.
     sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at)
         SELECT call_id+1,channel_id,state,document,updated_at FROM privchat_calls WHERE call_id=$1")
-        .bind(id).execute(&service.pool).await?;
+        .bind(id).execute(&pool).await?;
     assert!(service.active(2).await.is_err());
     let history = || sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history'"
-    ).bind(id).fetch_one(&service.pool);
+    ).bind(id).fetch_one(&pool);
     assert_eq!(history().await?, 0);
     let state: String = sqlx::query_scalar("SELECT state FROM privchat_calls WHERE call_id=$1")
-        .bind(id).fetch_one(&service.pool).await?;
+        .bind(id).fetch_one(&pool).await?;
     assert_eq!(state, "ringing");
     sqlx::query("DELETE FROM privchat_calls WHERE call_id=$1")
-        .bind(id + 1).execute(&service.pool).await?;
+        .bind(id + 1).execute(&pool).await?;
     assert!(service.active(2).await?.calls.is_empty());
     assert_eq!(history().await?, 1);
     Ok(())

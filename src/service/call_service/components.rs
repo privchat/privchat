@@ -42,14 +42,12 @@ impl CallService {
     }
 
     pub(crate) async fn embedded_runtime(&self) -> RpcResult<(store::embedded::Runtime, Self)> {
-        if self.remote_calls() {
-            return Err(unavailable().into());
-        }
-        let (operation, managed) = store::embedded::Runtime::begin(&self.pool, &self.config)
+        let pool = self.embedded_pool().ok_or_else(unavailable)?;
+        let (operation, managed) = store::embedded::Runtime::begin(pool, &self.config)
             .await.map_err(error).map_err(RpcError::from)?;
         let runtime = match managed {
             None => self.clone(),
-            Some(config) => Self::from_environment(self.pool.clone(), config).map_err(|_| {
+            Some(config) => Self::from_environment(pool.clone(), config).map_err(|_| {
                 RpcError::from_code(
                     privchat_protocol::ErrorCode::ServiceUnavailable,
                     "RTC runtime credentials unavailable".into(),
@@ -70,9 +68,7 @@ impl CallService {
             return Ok(self.runtime().await?.capabilities());
         }
         let view = self
-            .push_directory
-            .as_ref()
-            .and_then(|manager| manager.sessions.view())
+            .call_view()
             .ok_or_else(unavailable)?;
         let _guard = crate::regional::device_session_view()
             .await
@@ -89,9 +85,7 @@ impl CallService {
     async fn rtc_command(&self, request: Request) -> Result<Value, ServerError> {
         let result = if self.remote_calls() {
             let view = self
-                .push_directory
-                .as_ref()
-                .and_then(|manager| manager.sessions.view())
+                .call_view()
                 .ok_or_else(unavailable)?;
             let _guard = crate::regional::device_session_view()
                 .await
@@ -104,7 +98,7 @@ impl CallService {
                 .await
                 .map_err(|_| unavailable())?
         } else {
-            store::embedded::component(&self.pool, &self.config, request).await
+            store::embedded::component(self.embedded_pool().ok_or_else(unavailable)?, &self.config, request).await
         };
         Ok(result.map_err(error)?.into_json())
     }
