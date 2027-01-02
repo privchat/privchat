@@ -326,6 +326,7 @@ pub struct ChatServer {
     /// Room 订阅历史（Redis）
     room_history_service: Arc<crate::service::RoomHistoryService>,
     /// Room 持续授权（ROOM_CHANNEL_SPEC §4.8）
+    calls: crate::service::call_service::CallService,
     room_access: Arc<crate::service::room_access_service::RoomAccessService>,
     /// 通用服务端发消息服务（供登录通知、Admin API 等复用）
     message_service: Arc<crate::service::MessageService>,
@@ -1758,7 +1759,7 @@ impl ChatServer {
         let calls = crate::service::call_service::CallService::for_server(
             || (*pool).clone(), config.call.clone(), remote_calls.then(|| device_manager_db.clone()),
         );
-        crate::rpc::init_rpc_system(rpc_services, calls).await?;
+        crate::rpc::init_rpc_system(rpc_services, calls.clone()).await?;
         info!("✅ RPC 系统初始化完成");
 
         // 🔐 初始化安全系统
@@ -1837,6 +1838,7 @@ impl ChatServer {
             subscribe_manager,
             room_history_service,
             room_access,
+            calls,
             message_service,
             user_service,
             qr_login_service,
@@ -2727,8 +2729,8 @@ impl ChatServer {
             self.cache_manager.clone(),
             self.config.account.mode,
             self.room_access.clone(),
-            self.config.call.clone(),
-            self.database.pool().clone(),
+            self.calls.clone(),
+            self.database.application_probe(),
             self.config.admin_api_host.clone(),
             self.config.admin_api_port,
         );

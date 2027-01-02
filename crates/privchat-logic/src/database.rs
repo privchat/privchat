@@ -154,7 +154,28 @@ impl ProjectionSource {
     }
 }
 
+/// Capability for health checks only. HTTP handlers cannot run arbitrary SQL.
+#[derive(Clone)]
+pub struct ApplicationProbe(PgPool);
+
+impl ApplicationProbe {
+    pub fn new(pool: &PgPool) -> Self {
+        Self(pool.clone())
+    }
+
+    pub async fn ready(&self) -> bool {
+        matches!(
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&self.0).await,
+            Ok(1)
+        )
+    }
+}
+
 impl Database {
+    pub fn application_probe(&self) -> ApplicationProbe {
+        ApplicationProbe::new(&self.pool)
+    }
+
     /// 创建新的数据库连接池
     ///
     /// 如果连接失败，会返回错误，调用方应该直接退出程序

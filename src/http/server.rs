@@ -96,7 +96,7 @@ impl UploadAuthenticator for crate::auth::UnifiedTokenService {
 #[derive(Clone)]
 pub struct AdminServerState {
     pub(crate) dispatch_store: crate::service::committed_timeline_delivery_service::DispatchOutboxStore,
-    pub(crate) application_probe: sqlx::PgPool,
+    pub(crate) application_probe: privchat_logic::database::ApplicationProbe,
     pub(crate) readiness_repository: Arc<PgMessageRepository>,
     pub started_at: std::time::Instant,
     pub component_config: Arc<crate::service::call_service::CallService>,
@@ -237,8 +237,8 @@ impl AdminHttpServer {
         cache_manager: Arc<crate::infra::CacheManager>,
         account_mode: crate::config::AccountMode,
         room_access: Arc<crate::service::room_access_service::RoomAccessService>,
-        call_config: crate::service::call_config::CallConfig,
-        application_probe: sqlx::PgPool,
+        calls: crate::service::call_service::CallService,
+        application_probe: privchat_logic::database::ApplicationProbe,
         host: String,
         port: u16,
     ) -> Self {
@@ -253,13 +253,10 @@ impl AdminHttpServer {
         Self {
             state: AdminServerState {
                 dispatch_store: crate::service::committed_timeline_delivery_service::DispatchOutboxStore::for_repository(message_repository.clone()),
-                application_probe: application_probe.clone(),
+                application_probe,
                 readiness_repository: message_repository.clone(),
                 started_at: std::time::Instant::now(),
-                component_config: Arc::new(crate::service::call_service::CallService::for_server(
-                    || application_probe.clone(), call_config,
-                    device_manager_db.sessions.view().map(|_| device_manager_db.clone()),
-                )),
+                component_config: Arc::new(calls),
                 service_key_manager,
                 token_issue_service,
                 login_log_repository,

@@ -2411,21 +2411,25 @@ async fn readiness_check(
         }
         Ok::<(), ServerError>(())
     };
-    // Msg still depends on local SQL for some paths. Neither dependency
-    // can mask a failed probe of the other.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        tokio::try_join!(check_postgres_readiness(&state.application_probe), writer)
-    }).await.map_err(|_| unavailable())??;
+    check_dependencies(&state.application_probe, writer).await?;
     Ok(health_response(&state).await)
 }
 
-async fn check_postgres_readiness(pool: &sqlx::PgPool) -> Result<()> {
-    let probe = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pool),
-    )
-    .await;
-    if !matches!(probe, Ok(Ok(1))) {
+async fn check_dependencies(
+    probe: &privchat_logic::database::ApplicationProbe,
+    writer: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    // Neither dependency can mask failure of the other. Share one deadline.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::try_join!(check_postgres_readiness(probe), writer)
+    })
+    .await
+    .map_err(|_| ServerError::ServiceUnavailable("Message writer not ready".to_owned()))??;
+    Ok(())
+}
+
+async fn check_postgres_readiness(probe: &privchat_logic::database::ApplicationProbe) -> Result<()> {
+    if !probe.ready().await {
         return Err(ServerError::ServiceUnavailable("PostgreSQL not ready".to_string()));
     }
     Ok(())
@@ -3385,14 +3389,22 @@ mod readiness_tests {
     use super::*;
 
     #[tokio::test]
-    async fn postgres_readiness_rejects_a_closed_pool() {
+    async fn readiness_requires_application_pool_and_responsive_writer() {
         let Some(url) = crate::require_test_database_url() else {
             return;
         };
         let pool = sqlx::PgPool::connect(&url).await.expect("connect probe database");
-        check_postgres_readiness(&pool).await.expect("database is ready");
+        let probe = privchat_logic::database::ApplicationProbe::new(&pool);
+        check_dependencies(&probe, async { Ok(()) }).await.expect("both ready");
+        let failed_writer = async {
+            Err(ServerError::ServiceUnavailable("writer offline".to_owned()))
+        };
+        let error = check_dependencies(&probe, failed_writer).await.unwrap_err();
+        assert_eq!(error.http_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let error = check_dependencies(&probe, std::future::pending()).await.unwrap_err();
+        assert_eq!(error.http_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
         pool.close().await;
-        let error = check_postgres_readiness(&pool).await.unwrap_err();
+        let error = check_dependencies(&probe, async { Ok(()) }).await.unwrap_err();
         assert_eq!(error.http_status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 }
