@@ -42,6 +42,27 @@ pub async fn one(tx: &mut Tx<'_>, actor: u64, id: u64) -> Result<Lookup, Members
     Ok(Lookup::Found(stored.call))
 }
 
+/// Lock active calls in ID order and expire them under the same runtime lock.
+pub(super) async fn lookup(
+    tx: &mut Tx<'_>,
+    user: u64,
+    call: Option<u64>,
+) -> Result<Lookup, MembershipError> {
+    if let Some(id) = call {
+        return one(tx, user, id).await;
+    }
+    let ids = super::active(&mut **tx, user).await?;
+    let mut visible = Vec::new();
+    for id in ids {
+        if let Lookup::Found(item) = one(tx, user, id as u64).await? {
+            if active_for(&item, user) {
+                visible.push(item);
+            }
+        }
+    }
+    Ok(Lookup::Active(visible))
+}
+
 #[cfg(feature = "directory-link")]
 mod wire {
     use super::*;
@@ -71,21 +92,7 @@ mod wire {
                 "calls disabled"
             );
         }
-        let answer = if let Some(id) = call {
-            one(tx, user, id as u64).await?
-        } else {
-            // Lock in call ID order. Never silently truncate an oversized reply.
-            let ids = super::super::active(&mut **tx, user).await?;
-            let mut visible = Vec::new();
-            for id in ids {
-                if let Lookup::Found(item) = one(tx, user, id as u64).await? {
-                    if active_for(&item, user) {
-                        visible.push(item);
-                    }
-                }
-            }
-            Lookup::Active(visible)
-        };
+        let answer = lookup(tx, user, call.map(|id| id as u64)).await?;
         Ok(codec().serialize(&(1u8, regional, actor, call, answer))?)
     }
 

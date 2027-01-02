@@ -13,7 +13,6 @@ use privchat_protocol::{
     rpc::{call::*, routes::call as routes},
 };
 use serde_json::{json, Value};
-use privchat_logic::call_store;
 use std::sync::Arc;
 
 pub async fn register_routes(router: &crate::rpc::RpcRouter, services: RpcServiceContext, remote_calls: bool) -> crate::rpc::router::RegistrationResult {
@@ -231,16 +230,16 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
     }
     // Lock the work item across bounded effects. Crash before completion causes replay;
     // history writes have a permanent dedup key, state consumers use call.version.
-    let mut tx = service.pool.begin().await?;
-    let runtime = service.runtime_in(&mut tx).await?;
+    let (operation, runtime) = service.embedded_runtime().await?;
     let service = &runtime;
-    let Some(effect) = call_store::next_effect(&mut tx).await? else {
+    let Some(mut claim) = operation.claim().await? else {
         return Ok(false);
     };
+    let effect = claim.effect();
     let document = &effect.document;
     let payload = &effect.payload;
     let call: CallSnapshot = serde_json::from_value(document["call"].clone())?;
-    let result: anyhow::Result<()> = async {
+    let result: anyhow::Result<Option<u64>> = async {
         match effect.kind.as_str() {
             "state" => {
                 for participant in &call.participants {
@@ -253,17 +252,21 @@ async fn dispatch_one(service: &CallService, services: &RpcServiceContext) -> an
             "history" => {
                 if effect.history_message_id.is_none() {
                     let message = send_summary(services,&call,document["channel_type"].as_u64().unwrap_or(0) as u8 + 1).await?;
-                    effect.link_history(&mut tx, message).await?;
+                    return Ok(Some(message));
                 }
             }
             "delete_room" => service.media_cleanup(&call,None).await?,
             "remove_participant" => service.media_cleanup(&call,Some(payload["identity"].as_str().ok_or_else(||anyhow::anyhow!("Missing media identity"))?)).await?,
             _ => anyhow::bail!("Unknown call effect"),
         }
-        Ok(())
+        Ok(None)
     }.await;
-    effect.finish(&mut tx, result.is_ok()).await?;
-    tx.commit().await?;
+    let result = match result {
+        Ok(Some(message)) => claim.link_history(message).await.map_err(Into::into),
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    claim.finish(result.is_ok()).await?;
     result?;
     Ok(true)
 }

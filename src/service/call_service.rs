@@ -4,7 +4,7 @@ use crate::rpc::error::{RpcError, RpcResult};
 use privchat_protocol::rpc::call::*;
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use privchat_logic::call_store::{self as store, reads::Lookup};
 pub mod components;
 mod peer;
@@ -172,13 +172,9 @@ impl CallService {
             };
             invite::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
         } else {
-            let mut tx = self.pool.begin().await.map_err(db)?;
-            let runtime = self.runtime_in(&mut tx).await?;
+            let (operation, runtime) = self.embedded_runtime().await?;
             runtime.enabled()?;
-            let answer = invite::execute(&mut tx, &input, &runtime.config)
-                .await.map_err(|_| unavailable())?;
-            tx.commit().await.map_err(db)?;
-            answer
+            operation.invite(&input, &runtime.config).await.map_err(|_| unavailable())?
         };
         match answer {
             Outcome::Accepted(value) => encode(value),
@@ -215,13 +211,9 @@ impl CallService {
             };
             mutation::remote(&link, crate::regional::enabled(), &input).await.map_err(|_| unavailable())?
         } else {
-            let mut tx = self.pool.begin().await.map_err(db)?;
-            let runtime = self.runtime_in(&mut tx).await?;
+            let (operation, runtime) = self.embedded_runtime().await?;
             runtime.enabled()?;
-            let answer = mutation::execute(&mut tx, &runtime.media(), &input)
-                .await.map_err(|_| unavailable())?;
-            tx.commit().await.map_err(db)?;
-            answer
+            operation.mutate(&runtime.media(), &input).await.map_err(|_| unavailable())?
         };
         match answer {
             Outcome::Changed(value) => encode(value),
@@ -254,16 +246,17 @@ impl CallService {
             .await.map(Some).map_err(|_| unavailable())
     }
 
+    async fn lookup(&self, actor: u64, call: Option<u64>) -> RpcResult<Lookup> {
+        if let Some(answer) = self.remote_read(actor, call).await? {
+            return Ok(answer);
+        }
+        let (operation, runtime) = self.embedded_runtime().await?;
+        runtime.enabled()?;
+        operation.lookup(actor, call).await.map_err(Self::membership_error)
+    }
+
     pub async fn get(&self, actor: u64, id: u64) -> RpcResult<CallSnapshot> {
-        let result = if let Some(answer) = self.remote_read(actor, Some(id)).await? {
-            answer
-        } else {
-            let mut tx = self.pool.begin().await.map_err(db)?;
-            self.runtime_in(&mut tx).await?.enabled()?;
-            let answer = store::reads::one(&mut tx, actor, id).await.map_err(Self::membership_error)?;
-            tx.commit().await.map_err(db)?;
-            answer
-        };
+        let result = self.lookup(actor, Some(id)).await?;
         match result {
             Lookup::Found(call) => Ok(call),
             Lookup::Missing => Err(RpcError::not_found("Call unavailable")),
@@ -273,25 +266,12 @@ impl CallService {
     }
 
     pub async fn active(&self, actor: u64) -> RpcResult<CallActiveResponse> {
-        if let Some(answer) = self.remote_read(actor, None).await? {
-            let Lookup::Active(calls) = answer else {
-                return Err(RpcError::internal("Unexpected call snapshot"));
-            };
-            return Ok(CallActiveResponse { calls });
-        }
-        self.runtime().await?.enabled()?;
-        let ids = store::active(&self.pool, actor).await.map_err(db)?;
-        let mut calls = Vec::new();
-        for id in ids {
-            match self.get(actor, id as u64).await {
-                Ok(call) if store::reads::active_for(&call, actor) => calls.push(call),
-                Ok(_) => (),
-                Err(e) if e.code == privchat_protocol::ErrorCode::PermissionDenied => (),
-                Err(e) => return Err(e),
-            }
-        }
+        let Lookup::Active(calls) = self.lookup(actor, None).await? else {
+            return Err(RpcError::internal("Unexpected call snapshot"));
+        };
         Ok(CallActiveResponse { calls })
     }
+
     pub async fn sweep(&self) -> RpcResult<()> {
         if self.remote_calls() {
             let unavailable = || RpcError::from_code(
@@ -311,16 +291,9 @@ impl CallService {
             link.call_sweep(crate::regional::enabled()).await.map_err(|_| unavailable())?;
             return Ok(());
         }
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        store::sweep_peer(&mut tx).await.map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        for id in store::sweep_candidates(&self.pool).await.map_err(db)? {
-            let mut tx = self.pool.begin().await.map_err(db)?;
-            store::sweep_one(&mut tx, id).await.map_err(Self::membership_error)?;
-            tx.commit().await.map_err(db)?;
-        }
-        Ok(())
+        store::embedded::sweep(&self.pool).await.map_err(Self::membership_error)
     }
+
     fn media(&self) -> store::mutation::Media<'_> {
         store::mutation::Media {
             config: &self.config,
@@ -346,14 +319,10 @@ impl CallService {
         if call.transport == CallTransport::Webrtc {
             return Ok(());
         }
-        if self.remote_calls() {
-            return Err(RpcError::internal("Media cleanup belongs to Logic"));
-        }
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let runtime = self.runtime_in(&mut tx).await?;
+        let (operation, runtime) = self.embedded_runtime().await?;
         let service = &runtime;
         service.media().cleanup(call, identity).await.map_err(|_| RpcError::internal("LiveKit cleanup failed"))?;
-        tx.commit().await.map_err(db)?;
+        operation.release().await.map_err(db)?;
         Ok(())
     }
 }

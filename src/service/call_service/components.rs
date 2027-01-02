@@ -41,44 +41,30 @@ impl CallService {
         }
     }
 
-    pub async fn runtime_in(&self, tx: &mut Transaction<'_, Postgres>) -> RpcResult<Self> {
+    pub(crate) async fn embedded_runtime(&self) -> RpcResult<(store::embedded::Runtime, Self)> {
         if self.remote_calls() {
             return Err(unavailable().into());
         }
-        store::lock_runtime(tx).await.map_err(db)?;
-        let (_, settings, managed) = rtc::current(tx, &self.config)
-            .await
-            .map_err(error)
-            .map_err(RpcError::from)?;
-        if !managed {
-            return Ok(self.clone());
-        }
-        // Enforce the deploy-owned boundary on old persisted rows too, before resolving any value.
-        settings.validate_references(&self.config).map_err(|_| {
-            RpcError::from_code(
-                privchat_protocol::ErrorCode::ServiceUnavailable,
-                "RTC runtime configuration unavailable".into(),
-            )
-        })?;
-        let mut config = self.config.clone();
-        settings.apply(&mut config);
-        Self::from_environment(self.pool.clone(), config)
-            .map_err(|_| {
+        let (operation, managed) = store::embedded::Runtime::begin(&self.pool, &self.config)
+            .await.map_err(error).map_err(RpcError::from)?;
+        let runtime = match managed {
+            None => self.clone(),
+            Some(config) => Self::from_environment(self.pool.clone(), config).map_err(|_| {
                 RpcError::from_code(
                     privchat_protocol::ErrorCode::ServiceUnavailable,
                     "RTC runtime credentials unavailable".into(),
                 )
-            })
+            })?,
+        };
+        Ok((operation, runtime))
     }
+
     pub async fn runtime(&self) -> RpcResult<Self> {
-        if self.remote_calls() {
-            return Err(unavailable().into());
-        }
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let runtime = self.runtime_in(&mut tx).await?;
-        tx.commit().await.map_err(db)?;
+        let (operation, runtime) = self.embedded_runtime().await?;
+        operation.release().await.map_err(db)?;
         Ok(runtime)
     }
+
     pub async fn runtime_capabilities(&self) -> RpcResult<CallCapabilitiesResponse> {
         if !self.remote_calls() {
             return Ok(self.runtime().await?.capabilities());
@@ -118,12 +104,7 @@ impl CallService {
                 .await
                 .map_err(|_| unavailable())?
         } else {
-            let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-            let answer = rtc::execute(&mut tx, &self.config, request, true)
-                .await
-                .map_err(error)?;
-            tx.commit().await.map_err(|_| unavailable())?;
-            Ok(answer)
+            store::embedded::component(&self.pool, &self.config, request).await
         };
         Ok(result.map_err(error)?.into_json())
     }

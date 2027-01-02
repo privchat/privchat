@@ -1,7 +1,7 @@
 //! Msg retains transport and timeline access. The Logic lease ends before
 //! the task can be claimed again, even if the worker loses its reply.
 use super::*;
-use call_store::effects::{remote, Completion, Reply, Request, Task};
+use privchat_logic::call_store::effects::{remote, Completion, Reply, Request, Task};
 use privchat_internal::directory_link::moderation::Remote;
 
 pub(super) async fn notify_user(

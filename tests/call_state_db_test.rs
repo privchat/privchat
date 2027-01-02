@@ -1214,11 +1214,26 @@ async fn effect_claim_skips_locked_and_rollback_releases_history_link() -> anyho
     effect.finish(&mut first, true).await?;
     first.rollback().await?;
 
-    let retry = next_effect(&mut other).await?.unwrap();
-    assert_eq!(retry.history_message_id, None);
-    retry.link_history(&mut other, 456).await?;
-    retry.finish(&mut other, true).await?;
-    other.commit().await?;
+    other.rollback().await?;
+    use privchat_logic::call_store::embedded::Runtime;
+    let claim = || async {
+        let (runtime, _) = Runtime::begin(&service.pool, &service.config).await.unwrap();
+        runtime.claim().await.unwrap()
+    };
+    let mut interrupted = claim().await.unwrap();
+    assert_eq!(interrupted.effect().history_message_id, None);
+    interrupted.link_history(321).await?;
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(2), claim()).await?.is_none());
+    drop(interrupted);
+    // Await asynchronous rollback before reclaiming via SKIP LOCKED.
+    let mut barrier = service.pool.begin().await?;
+    sqlx::query("SELECT id FROM privchat_call_effects WHERE kind='history' FOR UPDATE")
+        .fetch_one(&mut *barrier).await?;
+    barrier.rollback().await?;
+    let mut retry = claim().await.unwrap();
+    assert_eq!(retry.effect().history_message_id, None);
+    retry.link_history(456).await?;
+    retry.finish(true).await?;
     let mut verify = service.pool.begin().await?;
     assert!(next_effect(&mut verify).await?.is_none());
     let linked: i64 = sqlx::query_scalar("SELECT history_message_id FROM privchat_calls WHERE call_id=$1")
@@ -1245,4 +1260,29 @@ async fn remote_calls_never_open_local_postgres_before_directory_binding() {
     assert!(service.get(1, 100).await.is_err());
     assert!(service.runtime_capabilities().await.is_err());
     assert!(service.component_view(true).await.is_err());
+}
+
+#[tokio::test]
+async fn active_call_list_rolls_back_earlier_expiry_on_corrupt_later_row() -> anyhow::Result<()> {
+    let (_db, service) = setup("call_lookup_rollback").await;
+    let id = call_id(&service.invite(1, "host", invite("start", 100)).await?) as i64;
+    sqlx::query("UPDATE privchat_calls SET document=jsonb_set(document,'{call,expires_at_ms}','0') WHERE call_id=$1")
+        .bind(id).execute(&service.pool).await?;
+    // Duplicate the participants but deliberately keep the original document ID.
+    sqlx::query("INSERT INTO privchat_calls(call_id,channel_id,state,document,updated_at)
+        SELECT call_id+1,channel_id,state,document,updated_at FROM privchat_calls WHERE call_id=$1")
+        .bind(id).execute(&service.pool).await?;
+    assert!(service.active(2).await.is_err());
+    let history = || sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM privchat_call_effects WHERE call_id=$1 AND kind='history'"
+    ).bind(id).fetch_one(&service.pool);
+    assert_eq!(history().await?, 0);
+    let state: String = sqlx::query_scalar("SELECT state FROM privchat_calls WHERE call_id=$1")
+        .bind(id).fetch_one(&service.pool).await?;
+    assert_eq!(state, "ringing");
+    sqlx::query("DELETE FROM privchat_calls WHERE call_id=$1")
+        .bind(id + 1).execute(&service.pool).await?;
+    assert!(service.active(2).await?.calls.is_empty());
+    assert_eq!(history().await?, 1);
+    Ok(())
 }

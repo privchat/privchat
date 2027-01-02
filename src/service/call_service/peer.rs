@@ -37,15 +37,9 @@ impl CallService {
                 .await
                 .map_err(|_| unavailable())?
         } else {
-            let mut tx = self.pool.begin().await.map_err(db)?;
-            let runtime = self.runtime_in(&mut tx).await?;
+            let (operation, runtime) = self.embedded_runtime().await?;
             runtime.enabled()?;
-            let result = peer::execute(&mut tx, &runtime.config, input).await;
-            if matches!(result, Err(Fault::Storage)) {
-                return Err(unavailable());
-            }
-            tx.commit().await.map_err(db)?;
-            result
+            operation.signal(&runtime.config, input).await
         };
         result.map_err(|error| match error {
             Fault::Denied(m) => RpcError::forbidden(m),

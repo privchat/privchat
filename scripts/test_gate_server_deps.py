@@ -30,6 +30,13 @@ fi
                                   env=dict(os.environ, PATH=tmp+":"+os.environ["PATH"], DEP=dep, PACKAGE=package),
                                   text=True, capture_output=True)
 
+    def test_call_transaction_boundary(self):
+        script = Path(__file__).with_name("check-server-deps.sh").read_text()
+        rule = script.split("call_storage_pattern='", 1)[1].split("'", 1)[0]
+        for line in ("pool.begin().await?", "db.begin_with (sql)", "tx: sqlx::Transaction<'_, Postgres>"):
+            with self.subTest(line=line):
+                self.assertEqual(subprocess.run(["grep", "-Eq", rule], input=line, text=True).returncode, 0)
+
     def test_rejected(self):
         for dep in ("sled", "sqlx-sqlite", "libsqlite3-sys", "protoc-bin-vendored", "protoc-rust"):
             with self.subTest(dep=dep):

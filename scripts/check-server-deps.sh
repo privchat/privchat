@@ -48,12 +48,12 @@ printf '%s\n' "$kernel" | awk '
     }
     END { if (!found || failed) exit 1 }'
 
-# The compatibility call service still supplies transactions and invokes media
-# and chat transports. Call table SQL belongs to Logic in both deployments.
-if grep -En 'privchat_call(s|_[[:alnum:]_]+)[^[:alnum:]_]|sqlx::(query|raw_sql)' \
+# Both deployments leave call SQL and transaction ownership to Logic.
+call_storage_pattern='privchat_call(s|_[[:alnum:]_]+)[^[:alnum:]_]|sqlx::(query|raw_sql)|[.]begin(_with)?[[:space:]]*[(]|(^|[^[:alnum:]_])Transaction([^[:alnum:]_]|$)'
+if grep -En "$call_storage_pattern" \
     src/rpc/call.rs src/rpc/call/*.rs src/service/call_service.rs src/service/call_service/*.rs \
     src/service/call_service/push/*.rs; then
-    echo 'call storage queries belong in privchat-logic' >&2
+    echo 'call storage queries and transactions belong in privchat-logic' >&2
     exit 1
 else
     status=$?

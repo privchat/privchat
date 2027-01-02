@@ -452,6 +452,7 @@ async fn expire_with_members(
     Ok(changed)
 }
 
+pub mod embedded;
 pub mod reads;
 
 pub mod invite;
