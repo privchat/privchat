@@ -1134,6 +1134,7 @@ CREATE ROLE message_writer LOGIN;
 GRANT SELECT,INSERT,UPDATE(channel_id,status,followed_at,unfollowed_at,updated_at) ON privchat_bot_follow TO message_writer;
 GRANT USAGE ON SEQUENCE privchat_bot_follow_id_seq TO message_writer;
 GRANT INSERT(direct_user1_id,direct_user2_id,create_source,create_source_id) ON privchat_channels TO message_writer;
+GRANT SELECT(username,email,password_hash) ON privchat_users TO message_writer;
 GRANT SELECT(display_name,avatar_url,updated_at,sync_version),UPDATE(display_name,avatar_url,updated_at) ON privchat_users TO message_writer;
 GRANT SELECT(privacy_settings),UPDATE(privacy_settings) ON privchat_users TO message_writer;
 GRANT SELECT(key,value,updated_at),INSERT,UPDATE(value,updated_at) ON privchat_platform_settings TO message_writer;

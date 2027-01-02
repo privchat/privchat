@@ -34,7 +34,7 @@ pub async fn handle(
     services: RpcServiceContext,
     _ctx: crate::rpc::RpcContext,
 ) -> RpcResult<Value> {
-    tracing::debug!("🔧 处理用户注册请求: {:?}", body);
+    tracing::debug!("🔧 处理用户注册请求");
 
     // PLATFORM 模式下用户面 RPC 一律拒绝
     if !services.config.account.is_builtin() {

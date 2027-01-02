@@ -86,6 +86,7 @@ pub enum Query<'a> {
     HistoryPage(&'a [u8]),
     HistorySearch(&'a [u8]),
     Presence(&'a [u8], bool),
+    VerifyBuiltin(&'a [u8]),
     OwnProfile(&'a [u8], bool),
     BotFollow(&'a [u8], bool),
     Reaction(&'a [u8], u8),
@@ -278,6 +279,11 @@ impl<'a> Query<'a> {
             Self::HistorySearch(data) => {
                 ensure!((1..=512).contains(&data.len()), "invalid history search size");
                 b.put_u8(73);
+                b.put_slice(data);
+            }
+            Self::VerifyBuiltin(data) => {
+                ensure!((21..=65536).contains(&data.len()), "invalid credential size");
+                b.put_u8(131);
                 b.put_slice(data);
             }
             Self::OwnProfile(data, plan) => {
@@ -655,6 +661,10 @@ impl<'a> Query<'a> {
         let mut r = Reader(data);
         let token = r.token()?;
         let kind = r.byte()?;
+        if kind == 131 {
+            ensure!((21..=65536).contains(&r.0.len()), "invalid credential size");
+            return Ok((token, Self::VerifyBuiltin(r.0)));
+        }
         if matches!(kind,129|130) {
             ensure!((10..=65536).contains(&r.0.len()), "invalid profile size");
             return Ok((token, Self::OwnProfile(r.0,kind==130)));
@@ -1636,6 +1646,12 @@ impl Remote<'_> {
         );
         Ok(reply)
     }
+    pub async fn verify_builtin(&self, data: &[u8]) -> Result<i64> {
+        let reply = self.view.moderation_call(Query::VerifyBuiltin(data), self.trace).await?;
+        ensure!(reply.len() == 24 && reply[..16] == data[..16], "credential check refused or mismatched");
+        Ok(i64::from_be_bytes(reply[16..].try_into()?))
+    }
+
     pub async fn own_profile(&self, data: &[u8], plan: bool) -> Result<Bytes> {
         let reply = self.view.moderation_call(Query::OwnProfile(data,plan), self.trace).await?;
         ensure!(reply.len()<=192*1024 && reply.starts_with(data)

@@ -15,7 +15,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::auth::verify_password;
+use privchat_logic::identity::account::credential::Verification;
 use crate::rpc::error::{RpcError, RpcResult};
 use crate::rpc::RpcServiceContext;
 use privchat_protocol::rpc::auth::AuthLoginRequest;
@@ -33,7 +33,7 @@ pub async fn handle(
     services: RpcServiceContext,
     _ctx: crate::rpc::RpcContext,
 ) -> RpcResult<Value> {
-    tracing::debug!("🔧 处理用户登录请求: {:?}", body);
+    tracing::debug!("🔧 处理用户登录请求");
 
     // PLATFORM 模式下用户面 RPC 一律拒绝
     if !services.config.account.is_builtin() {
@@ -57,44 +57,16 @@ pub async fn handle(
     // user lookup or password hashing.
     crate::auth::validate_device_id(&request.device_id)?;
 
-    // 1. 从数据库查找用户（支持用户名或邮箱登录，统一按小写比较）
-    let user_by_username = services
-        .user_repository
-        .find_by_username(&account)
-        .await
-        .map_err(|e| RpcError::internal(format!("查询用户失败: {}", e)))?;
-    let user = match user_by_username {
-        Some(user) => user,
-        None => services
-            .user_repository
-            .find_by_email(&account)
-            .await
-            .map_err(|e| RpcError::internal(format!("查询用户失败: {}", e)))?
-            .ok_or_else(|| RpcError::unauthorized("账号密码不匹配".to_string()))?,
+    let user_id = match services.user_repository.account_operations()
+        .verify_builtin(&account, password).await
+        .map_err(|_| RpcError::internal("账号验证暂不可用".to_string()))?
+    {
+        Verification::Valid(id) => id,
+        Verification::Invalid => return Err(RpcError::unauthorized("账号密码不匹配".to_string())),
+        Verification::External => return Err(RpcError::unauthorized(
+            "此账号未设置密码，请使用外部认证系统登录".to_string(),
+        )),
     };
-
-    // 2. 检查密码哈希是否存在
-    let password_hash = user.password_hash.ok_or_else(|| {
-        RpcError::unauthorized("此账号未设置密码，请使用外部认证系统登录".to_string())
-    })?;
-
-    // 3. 验证密码
-    // bcrypt 是 CPU 密集的同步运算（cost=12 ≈ 250-300ms/次），必须放 spawn_blocking：
-    // 否则高并发登录会占满 tokio worker 线程，连带饿死同一 runtime 上其他连接的握手/状态/认证，
-    // 使所有阶段延迟齐涨（G8 峰值建连根因之一）。
-    let password_owned = password.to_string();
-    let valid =
-        tokio::task::spawn_blocking(move || verify_password(&password_owned, &password_hash))
-            .await
-            .map_err(|e| RpcError::internal(format!("密码验证任务调度失败: {}", e)))?
-            .map_err(|e| RpcError::internal(format!("密码验证失败: {}", e)))?;
-
-    if !valid {
-        tracing::warn!("❌ 密码验证失败: account={}", account);
-        return Err(RpcError::unauthorized("账号密码不匹配".to_string()));
-    }
-
-    let user_id = user.id;
     let device_id = &request.device_id;
 
     // 4. 从 device_info 中提取 app_id 和 device_type

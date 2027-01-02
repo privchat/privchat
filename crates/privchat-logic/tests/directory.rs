@@ -4644,6 +4644,16 @@ async fn check_own_profile(
     let user = 77100777i64;
     sqlx::query("INSERT INTO privchat_users(user_id,username,qr_key,avatar_url,privacy_settings) VALUES($1,'my_profile','my_profile','old',jsonb_build_object('future',42))")
         .bind(user).execute(pool).await?;
+    use privchat_logic::identity::account::credential::Verification;
+    assert!(matches!(reads.verify_builtin("my_profile", "secret").await?, Verification::External));
+    sqlx::query("UPDATE privchat_users SET password_hash=$1,email='Test_Profile@example.org' WHERE user_id=$2")
+        .bind(bcrypt::hash("secret", 4)?).bind(user).execute(pool).await?;
+    for account in ["MY_PROFILE", "test_profile@example.org"] {
+        assert!(matches!(reads.verify_builtin(account, "secret").await?, Verification::Valid(id) if id == user as u64));
+        assert!(matches!(reads.verify_builtin(account, "incorrect").await?, Verification::Invalid));
+    }
+    assert!(matches!(reads.verify_builtin("absent_profile", "secret").await?, Verification::Invalid));
+    assert!(reads.verify_builtin("my_profile", &"x".repeat(65536)).await.is_err());
     let name = || Request {
         user,
         display_name: Some("  昵称  ".into()),
