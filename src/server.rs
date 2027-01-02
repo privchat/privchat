@@ -873,11 +873,16 @@ impl ChatServer {
                 "至少需配置一个 [[file.storage_sources]]；或仅保留 [file] 下的 storage_root 与 base_url（兼容旧配置）".to_string(),
             ));
         }
-        let file_service = Arc::new(crate::service::FileService::new(
+        let opener = std::env::var_os("PRIVCHAT_FILE_OPENER").map(|path| {
+            let bytes = std::fs::read(path).map_err(|e| ServerError::Internal(e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|e| ServerError::Internal(e.to_string()))
+        }).transpose()?;
+        let file_service = Arc::new(crate::service::FileService::configured(
             file_storage_sources,
             config.file_default_storage_source_id,
-            privchat_logic::file_upload::FileUploadRepository::new(pool.clone()),
-        ));
+            opener,
+            || privchat_logic::file_upload::FileUploadRepository::new(pool.clone()),
+        )?);
         file_service
             .init()
             .await

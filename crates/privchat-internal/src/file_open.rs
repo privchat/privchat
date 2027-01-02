@@ -416,7 +416,7 @@ impl Opener {
             .issue_file(&self.agent.view(), request, trace)
             .await
     }
-    pub async fn grant(
+    async fn grant(
         &self,
         opened: &Opened,
         callback: [u8; 32],
@@ -565,7 +565,27 @@ impl Opener {
         anyhow::bail!("no File signed the requested object")
     }
 
+    /// With remote grants a token never escapes between File Open and the
+    /// matching durable Logic reservation. A failed grant cannot reselect File.
     pub async fn create(&self, ids: SessionIds, input: NewSession, trace: Uuid) -> Result<Opened> {
+        if !self.remote_grants() {
+            return self.open_on_file(ids, input, trace).await;
+        }
+        use sha2::{Digest, Sha256};
+        let mut upload = [0; 16];
+        hex::decode_to_slice(&ids.upload_id, &mut upload)?;
+        let opened = self.open_on_file(ids, input.clone(), trace).await?;
+        let reservation = crate::directory_link::publish::Reservation {
+            upload,
+            source: opened.source.context("missing private File source")?,
+            input,
+        };
+        let callback = Sha256::digest(opened.token.as_bytes()).into();
+        self.grant(&opened, callback, &reservation, trace).await?;
+        Ok(opened)
+    }
+
+    async fn open_on_file(&self, ids: SessionIds, input: NewSession, trace: Uuid) -> Result<Opened> {
         ensure!((input.transport == S3) == self.direct.is_some(), "upload mode mismatch");
         // Only connection failures BEFORE sending can select another owner.
         let mut candidates = self.candidates();

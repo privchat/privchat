@@ -66,7 +66,7 @@ pub struct FileService {
     /// 每个存储源对应一个 OpenDAL Operator（在 init 中按配置构建）
     operators: Arc<RwLock<HashMap<u32, Operator>>>,
     default_storage_source_id: u32,
-    file_upload_repo: FileUploadRepository,
+    file_upload_repo: Option<FileUploadRepository>,
     /// S3 直传接线（第十六轮评审 P0）：init 时按默认源 `direct_upload` 显式配置构建，
     /// 签发 / `/files/part-url` / 扫描任务共用同一份，不再各持 None。
     s3_direct: Arc<std::sync::RwLock<Option<Arc<S3DirectUploadWiring>>>>,
@@ -135,6 +135,35 @@ impl FileService {
         sources: Vec<FileStorageSourceConfig>,
         default_storage_source_id: u32,
         file_upload_repo: FileUploadRepository,
+    ) -> Self {
+        Self::assemble(sources, default_storage_source_id, Some(file_upload_repo))
+    }
+
+    pub fn configured(
+        sources: Vec<FileStorageSourceConfig>,
+        default_storage_source_id: u32,
+        opener: Option<privchat_internal::file_open::Config>,
+        embedded: impl FnOnce() -> FileUploadRepository,
+    ) -> Result<Self> {
+        let repository = (!opener.as_ref().is_some_and(|cfg| cfg.remote_grants)).then(embedded);
+        let service = Self::assemble(sources, default_storage_source_id, repository);
+        if let Some(cfg) = opener {
+            service.configure_proxy_owner(cfg)?;
+        }
+        Ok(service)
+    }
+
+    fn embedded_repository(&self) -> Result<&FileUploadRepository> {
+        self.require_embedded_storage()?;
+        self.file_upload_repo.as_ref().ok_or_else(|| {
+            ServerError::Unsupported("File repository belongs to independent Logic".into())
+        })
+    }
+
+    fn assemble(
+        sources: Vec<FileStorageSourceConfig>,
+        default_storage_source_id: u32,
+        file_upload_repo: Option<FileUploadRepository>,
     ) -> Self {
         let sources_by_id = sources.into_iter().map(|s| (s.id, s)).collect();
         Self {
@@ -208,6 +237,9 @@ impl FileService {
     }
 
     pub fn configure_proxy_owner(&self, mut cfg: privchat_internal::file_open::Config) -> Result<()> {
+        if cfg.remote_grants != self.file_upload_repo.is_none() {
+            return Err(ServerError::Configuration("File repository mode mismatch".into()));
+        }
         if cfg.independent_completion {
             for endpoint in &mut cfg.files {
                 let id = *endpoint.storage_source_id.get_or_insert(self.default_storage_source_id);
@@ -304,7 +336,11 @@ impl FileService {
         let ids = new_session_ids();
         let upload_id = ids.upload_id.clone();
         if owner.completion_cluster.is_some() {
-            let opened = self.file_upload_repo.open_private(owner, ids, input, trace).await.map_err(|_| {
+            let opened = if owner.remote_grants() {
+                owner.create(ids, input, trace).await
+            } else {
+                self.embedded_repository()?.open_private(owner, ids, input, trace).await
+            }.map_err(|_| {
                 tracing::warn!(traceId=%trace.simple(), "private File session unavailable");
                 ServerError::ServiceUnavailable("File session open unavailable".into())
             })?;
@@ -350,11 +386,6 @@ impl FileService {
 
     /// 初始化：为每个存储源构建 OpenDAL Operator（Fs 或 S3），本地 FS 预创建子目录
     pub async fn init(&self) -> Result<()> {
-        if let Some(path) = std::env::var_os("PRIVCHAT_FILE_OPENER") {
-            let bytes = std::fs::read(path).map_err(|e| ServerError::Internal(e.to_string()))?;
-            let cfg = serde_json::from_slice(&bytes).map_err(|e| ServerError::Internal(e.to_string()))?;
-            self.configure_proxy_owner(cfg)?;
-        }
         if self.remote_file_issuer().is_some() {
             return Ok(());
         }
@@ -463,7 +494,7 @@ impl FileService {
         // 于是「上次其实已经落库了」在提交时表现为主键冲突而不是第二条记录。
         let file_id = match reserved_file_id {
             Some(id) => id,
-            None => self.file_upload_repo.next_file_id().await?,
+            None => self.embedded_repository()?.next_file_id().await?,
         };
         let stream =
             privchat_file::staging::Stream::open(op, session_uid, session_upload_id, limit).await?;
@@ -655,7 +686,7 @@ impl FileService {
                 source.bucket
             )));
         }
-        let metadata = self.file_upload_repo.record_published(
+        let metadata = self.embedded_repository()?.record_published(
             privchat_logic::file_upload::PublishedUpload {
                 file_id: m.reserved_file_id,
                 original_filename: fields.filename,
@@ -738,7 +769,7 @@ impl FileService {
         let op = self.operator_for_source(staged.source_id).await?;
         let source = self.source_by_id(staged.source_id)
             .ok_or_else(|| ServerError::Internal("missing upload source".into()))?;
-        self.file_upload_repo.publish_with(upload, callback, |duplicate| async move {
+        self.embedded_repository()?.publish_with(upload, callback, |duplicate| async move {
             staged.finish(&op, source, duplicate).await?;
             // 窗口二：对象已经在正式路径上了，事务还没提交。
             crash_point("after_publish_before_commit");
@@ -772,7 +803,7 @@ impl FileService {
                 _ => Err(ServerError::ServiceUnavailable("File issuance unavailable".into())),
             };
         }
-        self.file_upload_repo.object_exists(digest)
+        self.embedded_repository()?.object_exists(digest)
             .await
             .map_err(|e| ServerError::Database(e.to_string()))
     }
@@ -787,7 +818,7 @@ impl FileService {
             return owner.claim_file(query, trace).await
                 .map_err(|_| ServerError::ServiceUnavailable("File claim unavailable".into()));
         }
-        Ok(self.file_upload_repo.claim(query).await?)
+        Ok(self.embedded_repository()?.claim(query).await?)
     }
 
     pub(crate) async fn matches_upload_callback(
@@ -803,7 +834,7 @@ impl FileService {
             let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
             return Ok(owner.issue_file(request, trace).await? == 1);
         }
-        Ok(self.file_upload_repo.matches_callback(user, file, &digest).await?)
+        Ok(self.embedded_repository()?.matches_callback(user, file, &digest).await?)
     }
 
     pub(crate) fn remote_file_issuer(&self) -> Option<&privchat_internal::file_open::Opener> {
@@ -813,7 +844,7 @@ impl FileService {
     /// 预分配一个 `file_id`（在接收字节之前）。
     pub async fn reserve_file_id(&self) -> Result<u64> {
         self.require_embedded_storage()?;
-        Ok(self.file_upload_repo.next_file_id().await?)
+        Ok(self.embedded_repository()?.next_file_id().await?)
     }
 
         /// 上传会话临时目录的根（`tmp/uploads/`）。
@@ -842,12 +873,12 @@ impl FileService {
             let trace = crate::context::current_trace_id().unwrap_or_else(uuid::Uuid::new_v4);
             return owner.download_access(user, file, trace).await;
         }
-        self.file_upload_repo.download_access(user, file).await
+        self.embedded_repository()?.download_access(user, file).await
     }
 
     pub async fn get_file_metadata(&self, file_id: u64) -> Result<Option<FileMetadata>> {
         self.require_embedded_storage()?;
-        Ok(self.file_upload_repo.get_by_file_id(file_id).await?)
+        Ok(self.embedded_repository()?.get_by_file_id(file_id).await?)
     }
 
     /// 直接物理删除文件——**已停用**（MEDIA_REFERENCE_AND_FORWARD_SPEC §8.2）。

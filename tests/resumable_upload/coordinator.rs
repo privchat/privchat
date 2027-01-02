@@ -28,13 +28,10 @@ fn download_stage(error: privchat::rpc::RpcError) -> &'static str {
 async fn publish_across_coordinator_loss() -> Result<()> {
     // The issuer cannot fall back to PostgreSQL. A separate audit pool
     // inspects the persisted identities and never enters the RPC context.
-    let disabled = pool().await.context("missing database")?;
-    disabled.close().await;
-    let rig = rig(disabled).await;
+    let rig = super::remote_rig(serde_json::from_slice(&fs::read("issuer.json")?)?).await;
     let pool = pool().await.context("missing audit database")?;
     let auditor = privchat_logic::file_upload::FileUploadRepository::new(pool.clone());
     let service = &rig.state.file_service;
-    service.configure_proxy_owner(serde_json::from_slice(&fs::read("issuer.json")?)?)?;
     let ports: [u16; 2] = serde_json::from_slice(&fs::read("file-ports.json")?)?;
     let config = privchat::config::ServerConfig {
         attachment_keys: privchat::config::AttachmentKeys(vec![(1, site_key_b64())]),
@@ -276,7 +273,8 @@ async fn publish_across_coordinator_loss() -> Result<()> {
                         serde_json::from_slice(&fs::read("issuer.json")?)?;
                     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
                     offline.directory.seeds = vec![silent.local_addr()?];
-                    files.configure_proxy_owner(offline)?;
+                    let remote = super::remote_rig(offline).await;
+                    let files = &remote.state.file_service;
                     ensure!(matches!(
                         files.attachment_exists(digest).await,
                         Err(privchat::ServerError::ServiceUnavailable(_))

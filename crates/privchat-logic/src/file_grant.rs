@@ -18,6 +18,7 @@ pub async fn open_private(
     input: privchat_internal::file_open::NewSession,
     trace: uuid::Uuid,
 ) -> Result<privchat_internal::file_open::Opened> {
+    ensure!(!owner.remote_grants(), "remote grant cannot use embedded Logic");
     let cluster = owner
         .completion_cluster
         .as_deref()
@@ -32,19 +33,7 @@ pub async fn open_private(
     };
     use sha2::{Digest, Sha256};
     let callback: [u8; 32] = Sha256::digest(opened.token.as_bytes()).into();
-    if owner.remote_grants() {
-        owner.grant(&opened, callback, &grant, trace).await?;
-    } else {
-        issue(
-            pool,
-            cluster,
-            &opened.node,
-            &grant,
-            opened.expiry,
-            callback,
-        )
-        .await?;
-    }
+    issue(pool, cluster, &opened.node, &grant, opened.expiry, callback).await?;
     Ok(opened)
 }
 

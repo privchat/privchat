@@ -45,7 +45,8 @@ async fn independent_file_completes_with_private_staging() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires migrated disposable PostgreSQL and prebuilt Logic and File"]
 async fn two_private_volumes_keep_the_winning_object_source() -> Result<()> {
-    exercise(Mode::PrivatePool).await
+    exercise(Mode::PrivatePool).await?;
+    exercise(Mode::RemotePool).await
 }
 
 #[tokio::test]
@@ -61,15 +62,17 @@ enum Mode {
     Shared,
     Mixed,
     PrivatePool,
+    RemotePool,
     Direct,
 }
 
 async fn exercise(mode: Mode) -> Result<()> {
     let proxy = mode != Mode::Resume;
-    let multi = matches!(mode, Mode::Shared | Mode::Mixed | Mode::PrivatePool | Mode::Direct);
-    let independent = matches!(mode, Mode::Mixed | Mode::PrivatePool | Mode::Direct);
+    let multi = matches!(mode, Mode::Shared | Mode::Mixed | Mode::PrivatePool | Mode::RemotePool | Mode::Direct);
+    let independent = matches!(mode, Mode::Mixed | Mode::PrivatePool | Mode::RemotePool | Mode::Direct);
     let direct = mode == Mode::Direct;
-    let private_pool = mode == Mode::PrivatePool || direct;
+    let remote = mode == Mode::RemotePool || direct;
+    let private_pool = mode == Mode::PrivatePool || remote;
     let db = std::env::var("PRIVCHAT_TEST_DIRECTORY_URL")?;
     let directory = sqlx::PgPool::connect(&db).await?;
     let binaries = std::env::var_os("PRIVCHAT_TEST_BIN_DIR")
@@ -132,7 +135,7 @@ async fn exercise(mode: Mode) -> Result<()> {
         json!({"cluster":cluster,"bind":logic,"certificate":path("server"),"key":path("server.key"),"ca":path("ca"),"max_inflight":4,
  "peers":[{"role":"file","address":if proxy {control} else {file},"node":"file-1","capabilities":capabilities,"fingerprint":pin},
  {"role":"file","address":control_b,"node":"file-2","capabilities":if independent {6} else {3},"fingerprint":pin_b},
- {"role":"logic","address":logic,"node":"logic-1","capabilities":if direct {8} else {1},"fingerprint":owner_pin}]}),
+ {"role":"logic","address":logic,"node":"logic-1","capabilities":if remote {8} else {1},"fingerprint":owner_pin}]}),
     )?;
     save(
         "client.json",
@@ -284,7 +287,7 @@ async fn exercise(mode: Mode) -> Result<()> {
     .fetch_one(&directory)
     .await?;
     assert_eq!(ready, capabilities);
-    if private_pool && !direct {
+    if private_pool && !remote {
         use privchat_file::chunked_upload::{new_session_ids, s3_part_geometry, S3SessionSetup};
         use privchat_internal::directory_link::publish::Reservation;
         let ids = new_session_ids();
@@ -377,7 +380,9 @@ async fn exercise(mode: Mode) -> Result<()> {
                 config["files"][index]["storage_source_id"] = json!(16 + index);
             }
         }
-        if direct {
+        let make = |sources, cfg| FileService::configured(sources, 16, Some(cfg),
+            || panic!("remote issuer must not construct a file repository"));
+        let remote_sources = if direct {
             config["direct_source"] = json!(9);
             config["remote_grants"] = json!(true);
             config["remote_read_sources"] = json!([9,16,17]);
@@ -394,20 +399,23 @@ async fn exercise(mode: Mode) -> Result<()> {
             let blocked = path("no-msg-storage");
             fs::write(&blocked, b"sentinel")?;
             sources.push(serde_json::from_value(json!({"id":0,"storage_type":"local","storage_root":blocked.join("unused"),"base_url":"https://local.invalid/files"}))?);
-            let closed = sqlx::PgPool::connect_lazy("postgres://localhost/disabled")?;
-            closed.close().await;
-            let make = |sources| FileService::new(sources, 16,
-                privchat_logic::file_upload::FileUploadRepository::new(Arc::new(closed.clone())));
             let mut with_key = sources.clone();
             with_key[0].secret_access_key = Some("must-not-load".into());
-            assert!(make(with_key).configure_proxy_owner(serde_json::from_value(config.clone())?).is_err());
+            assert!(make(with_key, serde_json::from_value(config.clone())?).is_err());
             for reads in [json!([9]), json!([9,16,17,17]), json!([9,16,17,999])] {
                 let mut invalid = config.clone();
                 invalid["remote_read_sources"] = reads;
-                assert!(make(sources.clone()).configure_proxy_owner(serde_json::from_value(invalid)?).is_err());
+                assert!(make(sources.clone(), serde_json::from_value(invalid)?).is_err());
             }
-            rig.state.file_service = Arc::new(make(sources));
-        }
+            Some(sources)
+        } else if remote {
+            config["remote_grants"] = json!(true);
+            config["remote_read_sources"] = json!([16,17]);
+            Some(serde_json::from_value(json!([
+                {"id":16,"storage_type":"file_node","base_url":"https://one.invalid/files"},
+                {"id":17,"storage_type":"file_node","base_url":"https://two.invalid/files"}
+            ]))?)
+        } else { None };
         let opener = serde_json::from_value(config)?;
         // Hold the directory row until the first attempt has failed. An
         // unregistered Logic must never create a manifest locally.
@@ -416,14 +424,18 @@ async fn exercise(mode: Mode) -> Result<()> {
             .bind(&cluster)
             .fetch_one(&mut *hold)
             .await?;
-        rig.state.file_service.configure_proxy_owner(opener)?;
-        if direct {
+        if let Some(sources) = remote_sources {
+            rig.state.file_service = Arc::new(make(sources, opener)?);
+        } else {
+            rig.state.file_service.configure_proxy_owner(opener)?;
+        }
+        if remote {
             let files = &rig.state.file_service;
             files.init().await?;
             assert!(files.upload_session_root().is_err());
             assert!(matches!(files.reserve_file_id().await, Err(privchat::error::ServerError::Unsupported(_))));
             assert!(matches!(files.get_file_metadata(1).await, Err(privchat::error::ServerError::Unsupported(_))));
-            assert_eq!(fs::read(path("no-msg-storage"))?, b"sentinel");
+            if direct { assert_eq!(fs::read(path("no-msg-storage"))?, b"sentinel"); }
         }
         let config = privchat::config::ServerConfig {
             attachment_keys: privchat::config::AttachmentKeys(vec![(1, site_key_b64())]),
@@ -633,7 +645,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                 let session = ChunkedSession::open(&second_sessions, &b).unwrap();
                 let id = session.manifest().reserved_file_id;
                 assert!(
-                    ChunkedSession::open(&rig.state.file_service.upload_session_root()?, &b)
+                    ChunkedSession::open(&first_sessions, &b)
                         .is_err()
                 );
                 let url = format!("http://{other}/api/app/files");
@@ -670,7 +682,8 @@ async fn exercise(mode: Mode) -> Result<()> {
                 assert_eq!(file_id_of(&result), id);
                 assert_eq!(result["data"]["file_size"], source.len());
                 assert_eq!(result["data"]["storage_source_id"], 17);
-                let meta = rig.state.file_service.get_file_metadata(id).await?.unwrap();
+                let auditor = privchat_logic::file_upload::FileUploadRepository::new(pool.clone());
+                let meta = auditor.get_by_file_id(id).await?.unwrap();
                 assert_eq!(
                     fs::read(second_root.join(meta.file_path().trim_start_matches('/')))?,
                     sealed
@@ -696,10 +709,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                     assert_ne!(duplicate_id, id);
                     assert_eq!(duplicate["data"]["file_url"], result["data"]["file_url"]);
                     assert_eq!(duplicate["data"]["storage_source_id"], 17);
-                    let stored = rig
-                        .state
-                        .file_service
-                        .get_file_metadata(duplicate_id)
+                    let stored = auditor.get_by_file_id(duplicate_id)
                         .await?
                         .unwrap();
                     assert_eq!(stored.storage_source_id(), 17);

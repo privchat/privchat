@@ -59,6 +59,16 @@ async fn rig(pool: Arc<sqlx::PgPool>) -> Rig {
 
 /// 「服务端重启」= 丢掉这个 Rig，在同一个根目录上建一个新的。
 async fn rig_at(root: PathBuf, pool: Arc<sqlx::PgPool>, dir: Option<tempfile::TempDir>) -> Rig {
+    build_rig(root, Some(pool), dir, None).await
+}
+
+async fn remote_rig(cfg: privchat_internal::file_open::Config) -> Rig {
+    let dir = tempfile::tempdir().expect("tempdir");
+    build_rig(dir.path().to_path_buf(), None, Some(dir), Some(cfg)).await
+}
+
+async fn build_rig(root: PathBuf, pool: Option<Arc<sqlx::PgPool>>, dir: Option<tempfile::TempDir>,
+                   cfg: Option<privchat_internal::file_open::Config>) -> Rig {
     let source = FileStorageSourceConfig {
         id: 0,
         storage_type: "local".to_string(),
@@ -87,7 +97,9 @@ async fn rig_at(root: PathBuf, pool: Arc<sqlx::PgPool>, dir: Option<tempfile::Te
         base_url: Some("https://one.invalid/files".to_string()),
         ..source.clone()
     };
-    let file_service = FileService::new(vec![source, first_source, private_source], 0, privchat_logic::file_upload::FileUploadRepository::new(pool));
+    let file_service = FileService::configured(vec![source, first_source, private_source], 0, cfg, ||
+        privchat_logic::file_upload::FileUploadRepository::new(pool.expect("unexpected file repository"))
+    ).expect("configure file service");
     file_service.init().await.expect("init storage");
     Rig {
         state: FileServerState {
