@@ -511,8 +511,9 @@ impl PgMessageRepository {
         if !still_waiting() {
             return Err(channel_batch::busy());
         }
-        let outcome = image.submit().await;
-        drop(tx);
+        let (_order, outcome) = tx.submit((_exclusive, _shared), async move {
+            image.submit().await
+        }).await;
         if let Err(error) = outcome {
             // Retain the channel and claim guards, but release the transaction
             // before waiting for the projector or checking the session again.
@@ -673,7 +674,7 @@ impl PgMessageRepository {
                 (channel_type, membership_version, recipients),
             Decision::StaleDevice => return Err(stale()),
             Decision::Denied { membership_version } => {
-                drop(tx);
+                tx.release().await.map_err(failure)?;
                 Image::SendDenied { channel: ch, sender: m.sender_id as i64, membership_version }
                     .submit().await.map_err(failure)?;
                 return Err(crate::ServerError::Validation("sender not allowed".into()));

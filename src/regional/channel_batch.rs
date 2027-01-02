@@ -305,8 +305,9 @@ impl PgMessageRepository {
         let Some(authority) = ACTIVE.get() else {
             return Attempt::Sent(Err(anyhow::anyhow!("authority missing")));
         };
-        let result = authority.replicate_series(bytes).await;
-        drop(tx);
+        let (_order, result) = tx.submit(_guards, async move {
+            authority.replicate_series(bytes).await
+        }).await;
         Attempt::Sent(result.map(|_| rows))
     }
 }

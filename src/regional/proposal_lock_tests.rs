@@ -80,7 +80,39 @@ async fn check(pool: &PgPool, schema: &str, device: Uuid) -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         }
-        writer.release().await?;
+        // Model the client disconnecting after Raft took the proposal.
+        // A second PostgreSQL connection must still see the row lock.
+        let order = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let held = order.clone().lock_owned().await;
+        let (started, received) = tokio::sync::oneshot::channel();
+        let (applied, receipt) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(writer.submit(held, async move {
+            started.send(()).unwrap();
+            receipt.await.unwrap();
+        }));
+        received.await?;
+        caller.abort();
+        ensure!(caller.await.unwrap_err().is_cancelled());
+        ensure!(order.try_lock().is_err(), "order released on caller drop");
+        let mut peer = pool.begin().await?;
+        sqlx::raw_sql(&settings).execute(&mut *peer).await?;
+        let blocked = sqlx::query("SELECT 1 FROM privchat_channels FOR UPDATE NOWAIT")
+            .fetch_one(&mut *peer)
+            .await;
+        ensure!(matches!(blocked, Err(sqlx::Error::Database(ref e))
+            if e.code().as_deref() == Some("55P03")), "admission lost before receipt");
+        peer.rollback().await?;
+        applied.send(()).map_err(|_| anyhow::anyhow!("receipt abandoned"))?;
+        let wait = std::time::Duration::from_secs(2);
+        drop(tokio::time::timeout(wait, order.lock()).await?);
+        // Reusing the only admission connection drains its queued rollback.
+        let next = tokio::time::timeout(wait, Admission::begin(&admissions)).await??;
+        let (held, value) = next.submit(order.clone().lock_owned().await, async { 7 }).await;
+        ensure!(value == 7 && order.try_lock().is_err());
+        drop(held);
+        let never = Admission::begin(&admissions).await?;
+        drop(never.submit((), async { panic!("cancelled before handoff") }));
+        drop(tokio::time::timeout(wait, admissions.acquire()).await??);
 
         let mut holder = pool.begin().await?;
         sqlx::raw_sql(&settings).execute(&mut *holder).await?;
