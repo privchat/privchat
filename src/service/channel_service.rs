@@ -33,7 +33,7 @@ use crate::model::channel::{
     CreateChannelRequest, MemberRole,
 };
 use crate::repository::{ChannelRepository, PgChannelRepository};
-use crate::rpc::qr::{generate_qr_key, is_qr_key_unique_violation};
+use crate::rpc::qr::generate_qr_key;
 
 /// 最后消息预览
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,80 +497,6 @@ impl ChannelService {
     // =====================================================
 
     // =====================================================
-    // 群成员事实源一致性 helper
-    //
-    // 群成员的权威表是 `privchat_group_members`；`privchat_groups.member_count`
-    // 仅是它的派生缓存。所有改动都走以下三个 helper（全部接 tx），并在结尾
-    // 用 [recompute_group_member_count] 把 cache 刷一遍 —— 用 COUNT(*) 重算
-    // 而不是 +/- 1，避免历史上 increment/decrement 导致的脱节。
-    //
-    // 调用方负责 begin/commit。
-    // =====================================================
-
-    /// 把若干用户登记为群成员（owner 用 Owner 角色，其他用 Member）。已存在的活跃成员
-    /// 不做改动；曾经离开的复活（left_at = NULL）。`extra_member_ids` 中与 owner 相同
-    /// 的或重复出现的会被去重。
-    async fn upsert_group_members_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        group_id: u64,
-        owner_id: u64,
-        extra_member_ids: &[u64],
-        now_ms: i64,
-    ) -> Result<()> {
-        // owner 优先以 Owner 角色入表
-        Self::upsert_one_member_in_tx(tx, group_id, owner_id, MemberRole::Owner, now_ms).await?;
-
-        let mut seen: HashSet<u64> = HashSet::new();
-        seen.insert(owner_id);
-        for uid in extra_member_ids {
-            if !seen.insert(*uid) {
-                continue;
-            }
-            Self::upsert_one_member_in_tx(tx, group_id, *uid, MemberRole::Member, now_ms).await?;
-        }
-
-        Self::recompute_group_member_count_in_tx(tx, group_id, now_ms).await
-    }
-
-    /// 把单个用户加入群（INSERT 或复活）；不重算 member_count。
-    /// 想要立刻反映在 `privchat_groups.member_count` 上，调用方需配合 [recompute_group_member_count_in_tx]。
-    pub(crate) async fn upsert_one_member_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        group_id: u64,
-        user_id: u64,
-        role: MemberRole,
-        now_ms: i64,
-    ) -> Result<()> {
-        privchat_logic::membership::upsert_one_member_in_tx(tx, group_id, user_id, role, now_ms)
-            .await
-            .map_err(|e| ServerError::Database(e.to_string()))
-    }
-
-    /// 把 `privchat_groups.member_count` 重新刷成 `group_members WHERE left_at IS NULL` 的真实数量。
-    pub(crate) async fn recompute_group_member_count_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        group_id: u64,
-        now_ms: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE privchat_groups
-            SET member_count = (
-                SELECT COUNT(*)::int FROM privchat_group_members
-                WHERE group_id = $1 AND left_at IS NULL
-            ),
-            updated_at = $2
-            WHERE group_id = $1
-            "#,
-        )
-        .bind(group_id as i64)
-        .bind(now_ms)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| ServerError::Database(format!("重算群成员数失败: {}", e)))?;
-        Ok(())
-    }
-
     /// 获取好友关系列表（管理 API，通过私聊会话推断）
     pub async fn list_friendships_admin(
         &self,
@@ -754,31 +680,7 @@ impl ChannelService {
 
         tracing::info!("✅ 验证通过");
 
-        if crate::regional::enabled() && request.channel_type == ChannelType::Group {
-            let _guard = crate::regional::order()
-                .await
-                .map_err(crate::regional::failure)?;
-            let capacity = request.max_members.unwrap_or(self.config.max_group_members);
-            let id = crate::regional::create_group::commit(
-                self.pool(),
-                self.moderation.get(),
-                creator_id,
-                &request,
-                capacity,
-            )
-            .await
-            .map_err(crate::regional::failure)?;
-            let mut channel = self.get_channel(&id).await?;
-            channel.metadata.max_members = Some(capacity);
-            channel.metadata.is_public = request.is_public.unwrap_or(false);
-            self.update_user_channel_index(&channel).await;
-            return Ok(ChannelResponse {
-                channel,
-                success: true,
-                error: None,
-            });
-        }
-        let mut channel = match request.channel_type {
+        match request.channel_type {
             ChannelType::Direct => {
                 // 私聊必须有且仅有一个目标用户
                 if request.member_ids.len() != 1 {
@@ -821,236 +723,50 @@ impl ChannelService {
                 });
             }
             ChannelType::Group => {
-                // 群聊需要名称
-                if request.name.is_none() {
-                    return Ok(ChannelResponse {
-                        channel: Channel::new_direct(0, 0, 0),
-                        success: false,
-                        error: Some("Group channel must have a name".to_string()),
-                    });
-                }
-
-                let now = chrono::Utc::now().timestamp_millis();
-                let group_name = request.name.clone().unwrap();
-                let group_description = request.description.clone();
-                let initial_members = request.member_ids.clone();
-
-                // 一个事务里完成：INSERT privchat_groups + INSERT owner / 初始成员
-                // 到 privchat_group_members + 重算 member_count。任何一步失败都回滚，
-                // 保证 groups 行不会出现没成员的孤儿状态。
-                let mut tx = match self.pool().begin().await {
-                    Ok(tx) => tx,
-                    Err(e) => {
-                        error!("❌ 开启群组创建事务失败: {}", e);
-                        return Ok(ChannelResponse {
-                            channel: Channel::new_direct(0, 0, 0),
-                            success: false,
-                            error: Some(format!("创建群组失败: {}", e)),
-                        });
-                    }
+                use privchat_logic::channel::{GroupIntent,InitialGroup};
+                let capacity = request.max_members.unwrap_or(self.config.max_group_members);
+                let intent = GroupIntent::new(InitialGroup {
+                    owner: creator_id, capacity, member_ids: &request.member_ids,
+                    name: request.name.as_deref(), description: request.description.as_deref(),
+                }, generate_qr_key()).map_err(|e|ServerError::Validation(e.to_string()))?;
+                let _guard = regional::order().await.map_err(regional::failure)?;
+                let command = if regional::enabled() {
+                    regional::create_group::commit(self.pool(), self.moderation.get(), &intent)
+                        .await.map_err(regional::failure)?
+                } else {
+                    let reads = self.entity_reads();
+                    match &reads.remote {
+                        Some(remote) => intent.commit_remote(remote).await,
+                        None => intent.commit(reads.pool).await,
+                    }.map_err(|e| ServerError::Database(format!("create group: {e}")))?
                 };
-
-                // QR_CODE_SPEC v1.3：群创建时生成 qr_key opaque token。16-base62 ≈ 95 bits 熵，
-                // 碰撞概率 ~ 1/10^16，单次生成即可；若极端碰撞则整个事务失败回滚，
-                // 用户重试一次几乎必然成功。retry loop 不放在事务内是为了避免 SAVEPOINT
-                // 复杂度——存储侧 UNIQUE 约束已经兜底数据正确性。
-                let qr_key = generate_qr_key();
-                let group_id = match sqlx::query_as::<_, (i64,)>(
-                    r#"
-                    INSERT INTO privchat_groups (
-                        name, description, owner_id, member_count, created_at, updated_at, qr_key
-                    )
-                    VALUES ($1, $2, $3, 0, $4, $4, $5)
-                    RETURNING group_id
-                    "#,
-                )
-                .bind(&group_name)
-                .bind(group_description.as_deref())
-                .bind(creator_id as i64)
-                .bind(now)
-                .bind(&qr_key)
-                .fetch_one(&mut *tx)
-                .await
-                {
-                    Ok(row) => row.0 as u64,
-                    Err(e) => {
-                        let qr_collision = is_qr_key_unique_violation(&e);
-                        if qr_collision {
-                            error!("❌ 创建群组记录失败（qr_key 碰撞，极罕见）: {}", e);
-                        } else {
-                            error!("❌ 创建群组记录失败: {}", e);
-                        }
-                        let _ = tx.rollback().await;
-                        return Ok(ChannelResponse {
-                            channel: Channel::new_direct(0, 0, 0),
-                            success: false,
-                            error: Some(format!("创建群组记录失败: {}", e)),
-                        });
-                    }
-                };
-
-                if let Err(e) = Self::upsert_group_members_in_tx(
-                    &mut tx,
-                    group_id,
-                    creator_id,
-                    &initial_members,
-                    now,
-                )
-                .await
-                {
-                    error!("❌ 群成员落库失败: {}", e);
-                    let _ = tx.rollback().await;
-                    return Ok(ChannelResponse {
-                        channel: Channel::new_direct(0, 0, 0),
-                        success: false,
-                        error: Some(format!("群成员落库失败: {}", e)),
-                    });
-                }
-
-                if let Err(e) = tx.commit().await {
-                    error!("❌ 提交群组创建事务失败: {}", e);
-                    return Ok(ChannelResponse {
-                        channel: Channel::new_direct(0, 0, 0),
-                        success: false,
-                        error: Some(format!("提交群组事务失败: {}", e)),
-                    });
-                }
-
-                info!(
-                    "✅ 群组记录已创建: group_id={}, owner={}, extra_members={}",
-                    group_id,
-                    creator_id,
-                    initial_members.len()
-                );
-
-                let mut conv = Channel::new_group(group_id, creator_id, request.name.clone());
-                conv.metadata.description = request.description;
-                conv.metadata.is_public = request.is_public.unwrap_or(false);
-                conv.metadata.max_members =
-                    request.max_members.or(Some(self.config.max_group_members));
-
-                for member_id in initial_members {
-                    if let Err(error) = conv.add_member(member_id, None) {
-                        warn!("Failed to add member to group cache: {}", error);
+                // Publish the exact committed roster without a second remote read.
+                let id = command.channel as u64;
+                let mut channel = Channel::new_group(id, creator_id, request.name);
+                channel.metadata.description = request.description;
+                channel.metadata.is_public = request.is_public.unwrap_or(false);
+                channel.metadata.max_members = Some(capacity);
+                channel.sync_version = command.channel_version;
+                channel.created_at = DateTime::from_timestamp_millis(command.created)
+                    .ok_or_else(|| ServerError::Database("invalid creation timestamp".into()))?;
+                for &uid in &command.members {
+                    if uid as u64 != creator_id {
+                        channel.add_member(uid as u64, Some(MemberRole::Member)).map_err(ServerError::Internal)?;
                     }
                 }
-
-                conv
-            }
-            ChannelType::Room => {
-                return Ok(ChannelResponse {
-                    channel: Channel::new_direct(0, 0, 0),
-                    success: false,
-                    error: Some("Room channels are created via Admin API".to_string()),
-                });
-            }
-        };
-
-        // ✨ 保存会话到数据库
-        // 群聊沿用已经分配的 group_id。
-        // 如果是私聊，使用 create（让数据库自动生成 channel_id）
-        tracing::info!(
-            "🔧 准备保存会话到数据库: type={:?}, id={}",
-            channel.channel_type,
-            channel.id
-        );
-
-        let created_channel = if channel.channel_type == ChannelType::Group {
-            // 群聊：使用指定的 channel_id（等于 group_id）
-            match self.channel_repository.create(&channel).await {
-                Ok(created) => {
-                    info!("✅ 群聊会话已保存到数据库: {}", created.id);
-                    created
+                channel.updated_at = channel.created_at;
+                for member in channel.members.values_mut() {
+                    member.joined_at = channel.created_at;
                 }
-                Err(e) => {
-                    error!("❌ 保存群聊会话到数据库失败: {}", e);
-                    // 如果创建失败，删除已创建的群组记录
-                    if let Some(group_id) = channel.group_id {
-                        let _ = sqlx::query("DELETE FROM privchat_groups WHERE group_id = $1")
-                            .bind(group_id as i64)
-                            .execute(self.channel_repository.pool())
-                            .await;
-                    }
-                    return Ok(ChannelResponse {
-                        channel: Channel::new_direct(0, 0, 0),
-                        success: false,
-                        error: Some(format!("创建会话失败: {}", e)),
-                    });
-                }
+                self.channels.write().await.insert(id, channel.clone());
+                self.update_user_channel_index(&channel).await;
+                Ok(ChannelResponse { channel, success:true, error:None })
             }
-        } else {
-            // 私聊：让数据库自动生成 channel_id
-            tracing::info!("🔧 调用 repository.create() 创建私聊会话");
-            match self.channel_repository.create(&channel).await {
-                Ok(created) => {
-                    info!("✅ 私聊会话已保存到数据库: id={}", created.id);
-                    created
-                }
-                Err(e) => {
-                    error!("❌ 保存私聊会话到数据库失败: {}", e);
-                    return Ok(ChannelResponse {
-                        channel: Channel::new_direct(0, 0, 0),
-                        success: false,
-                        error: Some(format!("创建会话失败: {}", e)),
-                    });
-                }
-            }
-        };
-
-        let actual_conv_id = created_channel.id;
-
-        // ✨ 保存成员信息到数据库（因为 channel_repository.create 返回的 channel 没有成员信息）
-        // 使用原始的 channel 对象中的成员信息
-        for (member_id, member) in &channel.members {
-            if let Err(e) = self
-                .channel_repository
-                .add_participant(actual_conv_id, *member_id, member.role)
-                .await
-            {
-                warn!(
-                    "⚠️ 保存成员到数据库失败: channel_id={}, user_id={}, error={}",
-                    actual_conv_id, member_id, e
-                );
-            }
+            ChannelType::Room => Ok(ChannelResponse {
+                channel: Channel::new_direct(0,0,0), success:false,
+                error: Some("Room channels are created via Admin API".into()),
+            }),
         }
-
-        // ✨ 更新 channel 的 ID（如果数据库自动生成了新的 ID）
-        channel.id = actual_conv_id;
-
-        // 存储会话到内存缓存（使用包含成员的原始 channel 对象）
-        let mut channels = self.channels.write().await;
-        channels.insert(actual_conv_id, channel.clone());
-        drop(channels);
-
-        let member_ids = channel.get_member_ids();
-        self.ensure_user_channel_rows(actual_conv_id, &member_ids)
-            .await?;
-
-        // 更新用户会话索引（使用包含成员的原始 channel 对象）
-        self.update_user_channel_index(&channel).await;
-
-        // 如果是私聊，更新私聊索引（使用包含成员的原始 channel 对象）
-        if channel.channel_type == ChannelType::Direct {
-            if member_ids.len() == 2 {
-                let key = Self::make_direct_key(member_ids[0], member_ids[1]);
-                let mut direct_index = self.direct_channel_index.write().await;
-                direct_index.insert(key, actual_conv_id);
-            }
-        }
-
-        info!(
-            "Created channel: {} (type: {:?}, creator: {}, members: {})",
-            actual_conv_id,
-            channel.channel_type,
-            creator_id,
-            channel.members.len()
-        );
-
-        Ok(ChannelResponse {
-            channel,
-            success: true,
-            error: None,
-        })
     }
 
     /// Only for the shared send policy. Never cache or fan out from this
@@ -1076,175 +792,7 @@ impl ChannelService {
             return Some(conv.clone());
         }
 
-        // 如果内存缓存中没有，从数据库查询
-        match self.channel_repository.find_by_id(channel_id).await {
-            Ok(Some(conv)) => {
-                // 加载参与者信息
-                let participants = self
-                    .get_channel_participants(channel_id)
-                    .await
-                    .unwrap_or_default();
-
-                // 将参与者添加到会话成员中
-                let mut conv_with_members = conv.clone();
-                for participant in participants {
-                    if conv_with_members.channel_type == ChannelType::Direct {
-                        continue; // Canonical direct_user1/2 already supply exactly two members.
-                    }
-
-                    // 用 to_channel_member() 而不是 ChannelMember::new()：后者把 joined_at
-                    // 打成 Utc::now()，于是每次重启后全群的入群时间都变成「服务启动那一刻」，
-                    // 依赖入群顺序的东西（成员排序、群头像九宫格）跟着一起错。
-                    conv_with_members
-                        .members
-                        .insert(participant.user_id, participant.to_channel_member());
-                }
-
-                // P1-16 hydration：恢复只带基础行 + 成员 role 时，群名/群策略/成员禁言
-                // 全部丢失——重启后禁言直接失效（安全语义破坏）。从各自 DB 真源补齐。
-                if conv_with_members.channel_type == ChannelType::Group {
-                    let group_id = conv_with_members.group_id.unwrap_or(channel_id);
-                    match sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, bool, i16, bool, bool, bool, i64, Option<i32>, Option<String>)>(
-                        "SELECT name, description, avatar_url, allow_search, join_policy, allow_member_invite, \
-                                allow_member_add_friend, all_muted, owner_id, max_members, settings->>'announcement' \
-                         FROM privchat_groups WHERE group_id = $1",
-                    )
-                    .bind(group_id as i64)
-                    .fetch_optional(self.pool())
-                    .await
-                    {
-                        Ok(Some((
-                            name,
-                            description,
-                            avatar_url,
-                            allow_search,
-                            join_policy,
-                            allow_member_invite,
-                            allow_member_add_friend,
-                            all_muted,
-                            owner_id,
-                            max_members,
-                            announcement,
-                        ))) => {
-                            conv_with_members.metadata.announcement = announcement;
-                            conv_with_members.creator_id = owner_id as u64;
-                            conv_with_members.metadata.max_members = max_members.and_then(|v| usize::try_from(v).ok());
-                            conv_with_members.metadata.name = name;
-                            conv_with_members.metadata.description = description;
-                            conv_with_members.metadata.avatar_url = avatar_url;
-                            let settings = conv_with_members.settings.get_or_insert_with(
-                                crate::model::channel::ChannelSettings::default,
-                            );
-                            settings.max_members = max_members.and_then(|v| u32::try_from(v).ok());
-                            settings.is_muted = all_muted;
-                            settings.allow_search = allow_search;
-                            settings.join_policy = join_policy.clamp(0, 2) as u8;
-                            settings.require_approval = join_policy == 1;
-                            settings.allow_member_invite = allow_member_invite;
-                            settings.allow_member_add_friend = allow_member_add_friend;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                "hydrate group policy failed: group_id={} err={}",
-                                group_id, e
-                            )
-                        }
-                    }
-                    // 成员角色（privchat_group_members.role，建群/转让/设管理员的落库真源）。
-                    //
-                    // 群角色有两份存储：`privchat_group_members`（真源，所有写入路径都改它）
-                    // 与 `privchat_channel_participants`（投递用的镜像）。而**读**的一侧——
-                    // 成员列表 RPC 和每一处「是不是群主/管理员」的鉴权——走的都是这里 hydrate
-                    // 出来的 `channel.members`，即镜像。镜像一旦漂移，群主在所有端上既看不到
-                    // 管理入口、调 API 也会被 403，且没有任何报错能提示原因。
-                    // 生产上两个最大的群（807 人 / 622 人）正是这么废掉的。
-                    //
-                    // 以真源覆盖镜像，drift 在每次 hydrate 时自愈。
-                    match sqlx::query_as::<_, (i64, i16)>(
-                        "SELECT user_id, role FROM privchat_group_members \
-                         WHERE group_id = $1 AND left_at IS NULL",
-                    )
-                    .bind(group_id as i64)
-                    .fetch_all(self.pool())
-                    .await
-                    {
-                        Ok(rows) => {
-                            let truth = rows
-                                .into_iter()
-                                .map(|(uid, role)| {
-                                    (
-                                        uid as u64,
-                                        crate::model::channel::MemberRole::from_i16(role),
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            let repaired = crate::model::channel::apply_group_role_truth(
-                                &mut conv_with_members.members,
-                                &truth,
-                            );
-                            if repaired > 0 {
-                                warn!(
-                                    "group role drift repaired: group_id={} members={}",
-                                    group_id, repaired
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                "hydrate member roles failed: group_id={} err={}",
-                                group_id, e
-                            )
-                        }
-                    }
-                    // 成员禁言（privchat_group_members.mute_until，set_member_muted 的落库真源）。
-                    // 语义：NULL = 未禁言；「永久禁言」由 RPC 层编码为 now+100 年时间戳
-                    // （见 group/member/mute.rs 与 mute_reject_message 的 PERMANENT_THRESHOLD），
-                    // 故 mute_until 非 NULL 即禁言，无 NULL 二义。
-                    match sqlx::query_as::<_, (i64, Option<i64>)>(
-                        "SELECT user_id, mute_until FROM privchat_group_members \
-                         WHERE group_id = $1 AND left_at IS NULL AND mute_until IS NOT NULL",
-                    )
-                    .bind(group_id as i64)
-                    .fetch_all(self.pool())
-                    .await
-                    {
-                        Ok(rows) => {
-                            let now = chrono::Utc::now();
-                            for (uid, mute_until_ms) in rows {
-                                if let Some(member) =
-                                    conv_with_members.members.get_mut(&(uid as u64))
-                                {
-                                    let until = mute_until_ms
-                                        .and_then(chrono::DateTime::from_timestamp_millis);
-                                    if crate::model::channel::mute_is_active(true, until, now) {
-                                        member.is_muted = true;
-                                        member.mute_until = until;
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                "hydrate member mutes failed: group_id={} err={}",
-                                group_id, e
-                            )
-                        }
-                    }
-                }
-
-                // 缓存到内存
-                let mut channels = self.channels.write().await;
-                channels.insert(channel_id, conv_with_members.clone());
-
-                Some(conv_with_members)
-            }
-            Ok(None) => None,
-            Err(e) => {
-                warn!("查询会话失败: {}", e);
-                None
-            }
-        }
+        self.regional_snapshot(channel_id).await.ok().flatten()
     }
 
     /// 获取会话（返回 Result，用于需要错误处理的场景）
@@ -1255,27 +803,6 @@ impl ChannelService {
             self.get_channel_opt(*channel_id).await
         };
         channel.ok_or_else(|| ServerError::NotFound(format!("Channel not found: {}", channel_id)))
-    }
-
-    /// 获取会话参与者（从数据库查询）
-    pub async fn get_channel_participants(
-        &self,
-        channel_id: u64,
-    ) -> std::result::Result<Vec<crate::model::ChannelParticipant>, crate::error::DatabaseError>
-    {
-        self.channel_repository.get_participants(channel_id).await
-    }
-
-    /// 添加参与者到数据库
-    pub async fn add_participant(
-        &self,
-        channel_id: u64,
-        user_id: u64,
-        role: crate::model::channel::MemberRole,
-    ) -> std::result::Result<(), crate::error::DatabaseError> {
-        self.channel_repository
-            .add_participant(channel_id, user_id, role)
-            .await
     }
 
     /// 获取用户的所有会话
@@ -1988,65 +1515,26 @@ impl ChannelService {
             return;
         }
 
-        let db_ids = match self
-            .channel_repository
-            .list_channel_ids_by_user(user_id)
-            .await
-        {
-            Ok(ids) => ids,
+        // Read flags and IDs together. Do not let a late cold read overwrite
+        // a preference committed by this instance.
+        let _write = self.preference_writes[user_id as usize % 128].lock().await;
+        let rows = match self.regional_list(user_id).await {
+            Ok(rows) => rows,
             Err(e) => {
-                warn!(
-                    "list_channel_ids_by_user failed for user {}: {}",
-                    user_id, e
-                );
+                warn!(user_id, %e, "channel index unavailable");
                 return;
             }
         };
-
-        for cid in db_ids {
-            if let Some(channel) = self.get_channel_opt(cid).await {
-                self.update_user_channel_index(&channel).await;
-                if channel.channel_type == ChannelType::Direct {
-                    let member_ids = channel.get_member_ids();
-                    if member_ids.len() == 2 {
-                        let key = Self::make_direct_key(member_ids[0], member_ids[1]);
-                        let mut index = self.direct_channel_index.write().await;
-                        index.insert(key, cid);
-                    }
-                }
+        for (channel,flags) in rows {
+            let cid = channel.id;
+            self.update_user_channel_index(&channel).await;
+            if let (Some(a),Some(b)) = (channel.direct_user1_id,channel.direct_user2_id) {
+                self.direct_channel_index.write().await.insert(Self::make_direct_key(a,b),cid);
             }
-        }
-
-        // 从 privchat_user_channels 加载隐藏/置顶/静音状态到内存缓存
-        #[derive(sqlx::FromRow)]
-        struct UserChannelFlagRow {
-            channel_id: i64,
-            is_hidden: bool,
-            is_pinned: bool,
-            is_muted: bool,
-        }
-        let _write = self.preference_writes[user_id as usize % 128].lock().await;
-        if let Ok(rows) = sqlx::query_as::<_, UserChannelFlagRow>(
-            "SELECT channel_id, is_hidden, is_pinned, is_muted FROM privchat_user_channels WHERE user_id = $1",
-        )
-        .bind(user_id as i64)
-        .fetch_all(self.channel_repository.pool())
-        .await
-        {
-            let mut pinned_channels = self.pinned_channels.write().await;
-            let mut muted_channels = self.muted_channels.write().await;
-            let mut hidden_channels = self.hidden_channels.write().await;
-            for row in rows {
-                let cid = row.channel_id as u64;
-                if row.is_hidden {
-                    hidden_channels.insert((user_id, cid));
-                }
-                if row.is_pinned {
-                    pinned_channels.insert((user_id, cid));
-                }
-                if row.is_muted {
-                    muted_channels.insert((user_id, cid));
-                }
+            for (mask,cache) in [(1,&self.hidden_channels),(2,&self.pinned_channels),(4,&self.muted_channels)] {
+                let mut cache=cache.write().await;
+                if flags & mask != 0 {cache.insert((user_id,cid));}
+                else {cache.remove(&(user_id,cid));}
             }
         }
     }
@@ -2361,33 +1849,6 @@ impl ChannelService {
         Ok(())
     }
 
-    /// 创建群聊频道（使用指定 ID）
-    pub async fn create_group_chat_with_id(
-        &self,
-        owner_id: u64,
-        name: String,
-        channel_id: u64,
-    ) -> Result<()> {
-        // 检查会话是否已存在
-        if self.get_channel_opt(channel_id).await.is_some() {
-            return Ok(()); // 已存在，直接返回成功
-        }
-
-        // 创建群聊会话
-        let channel = Channel::new_group(channel_id, owner_id, Some(name));
-
-        // 保存到内存缓存
-        {
-            let mut channels = self.channels.write().await;
-            channels.insert(channel_id, channel.clone());
-        }
-
-        // 更新用户会话索引
-        self.update_user_channel_index(&channel).await;
-
-        Ok(())
-    }
-
     /// 获取频道成员列表
     /// 判断 user 是否是 channel 成员（附件访问授权用，ATTACHMENT_ENCRYPTION_SPEC §授权）。
     /// 1.0 复用 get_channel_members 遍历；TODO: 改 SQL `EXISTS` 查询避免拉全量。
@@ -2415,19 +1876,7 @@ impl ChannelService {
         &self,
         channel_id: &u64,
     ) -> Result<Vec<crate::model::ChannelMember>> {
-        if let Some(channel) = self.get_channel_opt(*channel_id).await {
-            Ok(channel.members.values().cloned().collect())
-        } else {
-            // 如果内存中没有，从数据库查询参与者
-            let participants = self
-                .get_channel_participants(*channel_id)
-                .await
-                .map_err(|e| ServerError::Database(format!("查询参与者失败: {}", e)))?;
-            Ok(participants
-                .into_iter()
-                .map(|p| p.to_channel_member())
-                .collect())
-        }
+        Ok(self.get_channel(channel_id).await?.members.into_values().collect())
     }
 
     /// 添加成员到群组

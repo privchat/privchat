@@ -62,6 +62,7 @@ pub enum Query<'a> {
     GroupQr(&'a [u8], bool),
     GroupWrite(&'a [u8]),
     GroupRead([i64; 3]),
+    CommitGroup(&'a [u8]),
     CreateGroup(&'a [u8]),
     Preference(i64, i64, u8),
     WritePreference(i64, i64, u8),
@@ -444,12 +445,12 @@ impl<'a> Query<'a> {
                 b.put_i64(channel);
                 b.put_i64(sender.unwrap_or_default());
             }
-            Self::CreateGroup(data) => {
+            Self::CreateGroup(data) | Self::CommitGroup(data) => {
                 ensure!(
                     (2..=MAX_CHANGE).contains(&data.len()) && data[0] == 1,
                     "invalid group plan request"
                 );
-                b.put_u8(10);
+                b.put_u8(if matches!(self,Self::CommitGroup(_)) {118} else {10});
                 b.put_slice(data);
             }
             Self::AdminRecipients(id) => {
@@ -771,12 +772,12 @@ impl<'a> Query<'a> {
             );
             return Ok((token, if kind == 19 { Self::Notices(r.0) } else { Self::StandaloneNotices(r.0) }));
         }
-        if kind == 10 {
+        if matches!(kind, 10 | 118) {
             ensure!(
                 (2..=MAX_CHANGE).contains(&r.0.len()) && r.0[0] == 1,
                 "invalid group plan request"
             );
-            return Ok((token, Self::CreateGroup(r.0)));
+            return Ok((token, if kind==118 {Self::CommitGroup(r.0)} else {Self::CreateGroup(r.0)}));
         }
         if kind == 31 {
             ensure!((2..=19).contains(&r.0.len()), "invalid sender request");
@@ -1512,6 +1513,9 @@ impl Remote<'_> {
             .await?;
         ensure!(reply.first() == Some(&1), "channel read unavailable");
         Ok(reply)
+    }
+    pub async fn commit_group(&self, data:&[u8])->Result<Bytes>{
+        self.view.moderation_call(Query::CommitGroup(data),self.trace).await
     }
     pub async fn create_group(&self, data: &[u8]) -> Result<Bytes> {
         let reply = self

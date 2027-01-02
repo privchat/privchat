@@ -2,6 +2,16 @@ use super::*;
 use privchat_logic::channel::snapshot;
 
 impl ChannelService {
+    pub(crate) async fn recipient_ids(&self, channel: u64) -> Result<Vec<u64>> {
+        let id = i64::try_from(channel).map_err(|_| ServerError::Validation("invalid channel ID".into()))?;
+        let reads = self.entity_reads();
+        let value = match &reads.remote {
+            Some(link) => snapshot::remote_recipients(link, id).await,
+            None => snapshot::recipients(reads.pool, id).await,
+        }.map_err(|e| ServerError::Database(format!("channel recipients: {e}")))?;
+        value.map(|(_,ids)|ids).ok_or_else(||ServerError::NotFound(format!("Channel not found: {channel}")))
+    }
+
     /// Point check only. Never cache a partial roster. Logic rechecks inside search.
     pub(crate) async fn history_visible(&self, channel: u64, viewer: u64) -> Result<bool> {
         Ok(self.scoped_snapshot(channel, Some(viewer)).await?

@@ -458,12 +458,7 @@ impl MessageService {
         content: String,
         metadata: Value,
     ) -> std::result::Result<(), ServerError> {
-        let participants = self
-            .channel_service
-            .get_channel_participants(group_id)
-            .await
-            .map_err(|e| ServerError::Database(format!("获取群成员失败: {}", e)))?;
-        let recipient_user_ids: Vec<u64> = participants.iter().map(|p| p.user_id).collect();
+        let recipient_user_ids = self.channel_service.recipient_ids(group_id).await?;
 
         let req = ServerSendMessageRequest {
             channel_id: group_id,
@@ -666,19 +661,19 @@ impl MessageService {
         // 进入在线/离线统一投递，不再由本服务手工 fanout。
         match self
             .channel_service
-            .get_channel_participants(channel_id)
+            .recipient_ids(channel_id)
             .await
         {
             Ok(participants) => {
-                for p in participants {
+                for user_id in participants {
                     if let Err(e) = self
                         .offline_queue_service
-                        .remove_message_by_id(p.user_id, message_id)
+                        .remove_message_by_id(user_id, message_id)
                         .await
                     {
                         warn!(
                             "⚠️ 从用户 {} 的离线队列中删除消息 {} 失败: {}",
-                            p.user_id, message_id, e
+                            user_id, message_id, e
                         );
                     }
                 }

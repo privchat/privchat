@@ -60,8 +60,7 @@ pub async fn handle(
     }
 
     // System User (user_type=1) 禁止入群——spec 07-application/SYSTEM_USER_SPEC §4
-    // + 02-server/CHANNEL_SPEC §10.5。这里前置校验 initial_members，避免后续
-    // add_participant / add_member_to_group 写入再回滚。
+    // + 02-server/CHANNEL_SPEC §10.5。Logic 在写事务内再次校验初始成员。
     let mut unreachable_members = std::collections::HashSet::new();
     if let Some(initial_members) = request.member_ids.as_deref() {
         for &uid in initial_members {
@@ -82,7 +81,7 @@ pub async fn handle(
                 Ok(Some(t)) if helpers::is_unreachable_user_type(t) => {
                     unreachable_members.insert(uid);
                 }
-                Ok(None) if crate::regional::enabled() => {
+                Ok(None) => {
                     unreachable_members.insert(uid);
                 }
                 Ok(_) => {}
@@ -103,39 +102,6 @@ pub async fn handle(
     .await
     {
         Ok(Some(_)) => {
-            // ✨ 确保用户存在于数据库中（用于外键约束）
-            // 检查用户是否存在于数据库中
-            let user_exists = services
-                .user_repository
-                .exists(creator_id)
-                .await
-                .unwrap_or(false);
-
-            if !user_exists {
-                tracing::warn!("⚠️ 用户 {} 不存在于数据库中，尝试创建", creator_id);
-                // 如果用户不存在，尝试从缓存获取信息并创建用户
-                if let Ok(Some(profile)) = services.cache_manager.get_user_profile(creator_id).await
-                {
-                    use crate::model::user::User;
-                    let mut user = User::new(creator_id, profile.username.clone());
-                    user.phone = profile.phone.clone();
-                    user.email = profile.email.clone();
-                    user.display_name = Some(profile.nickname.clone());
-                    user.avatar_url = profile.avatar_url.clone();
-
-                    if let Err(e) = services.user_repository.create(&user).await {
-                        tracing::error!("❌ 创建用户失败: {}", e);
-                        return Err(RpcError::internal(format!("无法创建用户: {}", e)));
-                    }
-                    tracing::debug!("✅ 用户已创建: {}", creator_id);
-                } else {
-                    return Err(RpcError::not_found(format!(
-                        "用户 {} 不存在于数据库中，且无法从缓存获取",
-                        creator_id
-                    )));
-                }
-            }
-
             // ✨ 创建数据库会话（channel_service 会在内部创建群组记录）
             use crate::model::channel::{ChannelType, CreateChannelRequest};
 
@@ -157,15 +123,8 @@ pub async fn handle(
                 } else {
                     Some(description.to_string())
                 },
-                member_ids: if crate::regional::enabled() {
-                    initial_members
-                        .iter()
-                        .copied()
-                        .filter(|uid| !unreachable_members.contains(uid))
-                        .collect()
-                } else {
-                    vec![]
-                },
+                member_ids: initial_members.iter().copied()
+                    .filter(|uid| !unreachable_members.contains(uid)).collect(),
                 is_public: Some(false),
                 max_members: None,
             };
@@ -198,60 +157,8 @@ pub async fn handle(
 
                     tracing::debug!("✅ 群聊会话已创建: {}", actual_channel_id);
 
-                    // 使用 channel_id 创建 Channel（确保 Channel 和 Channel 使用相同的 ID）
-                    match services
-                        .channel_service
-                        .create_group_chat_with_id(creator_id, name.to_string(), actual_channel_id)
-                        .await
-                    {
-                        Ok(_) => {
-                            tracing::debug!("✅ 群组创建成功: {} -> {}", name, actual_channel_id);
-                        }
-                        Err(e) => {
-                            tracing::warn!("⚠️ 创建群组频道失败: {}，频道可能已存在", e);
-                        }
-                    }
-
-                    // 把请求中的初始成员（除创建者自己外）逐个加进群——一次性批量加，
-                    // 完成后发**一条**邀请系统消息（参考微信：无"X 创建了群聊"提示，直接
-                    // "X 邀请 Y、Z 加入了群聊"）。
-                    // 🔴 谁真的进群了，要以写入结果为准，不能以请求为准。
-                    //
-                    // 这两次写入任何一次失败，这个人就没有进群（第二次失败时他还会卡在
-                    // "在 channel_participants 里、不在 group_members 里"的半截状态）。
-                    // 而下面的 member_count 和系统消息如果照着请求列表来写，结果就是：
-                    // 接口返回成功、群里显示 5 个人、系统消息说"邀请了 Y 和 Z"，
-                    // 实际群里只有 3 个——客户端没有任何办法知道出了问题。
-                    //
-                    // 生产日志里这条路径真的走到过（外键约束挡下不存在的用户，40 次），
-                    // 每次都只留下一条 warn 然后当作成功返回。
-                    let mut joined_members: Vec<u64> = Vec::with_capacity(initial_members.len());
-                    let mut failed_members: Vec<u64> = Vec::new();
-                    for &uid in &initial_members {
-                        if unreachable_members.contains(&uid) {
-                            failed_members.push(uid);
-                            continue;
-                        }
-                        if crate::regional::enabled() {
-                            joined_members.push(uid);
-                            continue;
-                        }
-                        if let Err(e) = services.channel_service.add_member_admin(actual_channel_id, uid).await {
-                            tracing::error!(uid, %e, "initial group membership failed");
-                            failed_members.push(uid);
-                            continue;
-                        }
-                        joined_members.push(uid);
-                    }
-                    if !failed_members.is_empty() {
-                        tracing::error!(
-                            group_id = actual_channel_id,
-                            "❌ 建群：{} 个初始成员未能加入 {:?}（已在响应中返回）",
-                            failed_members.len(),
-                            failed_members
-                        );
-                    }
-                    let initial_members = joined_members;
+                    let (initial_members, failed_members): (Vec<_>,Vec<_>) = initial_members
+                        .into_iter().partition(|uid| response.channel.is_member(*uid));
 
                     if !initial_members.is_empty() {
                         // 构建系统消息 payload —— spec §3 + §4 + §5
@@ -331,7 +238,7 @@ pub async fn handle(
                         "name": name,
                         "description": description,
                         "member_count": member_count,
-                        "created_at": chrono::Utc::now().timestamp_millis(),
+                        "created_at": response.channel.created_at.timestamp_millis(),
                         "creator_id": creator_id,
                         // 没能加进来的人。老客户端会忽略这个字段，新客户端可以据此
                         // 提示"部分成员未能加入"，而不是让用户自己发现群里少人。

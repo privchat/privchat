@@ -2617,11 +2617,7 @@ async fn create_group(
                 channel_type: crate::model::channel::ChannelType::Group,
                 name: Some(name.clone()),
                 description: request.description.clone(),
-                member_ids: if crate::regional::enabled() {
-                    initial_members.clone()
-                } else {
-                    vec![]
-                },
+                member_ids: initial_members.clone(),
                 is_public: Some(false),
                 max_members: None,
             },
@@ -2639,18 +2635,6 @@ async fn create_group(
         ));
     }
 
-    // 2. 建频道缓存
-    state
-        .channel_service
-        .create_group_chat_with_id(owner_id, name.clone(), group_id)
-        .await?;
-
-    // Raft creates the initial members atomically with the group.
-    if !crate::regional::enabled() {
-        for &uid in &initial_members {
-            state.channel_service.add_member_admin(group_id, uid).await?;
-        }
-    }
     info!(
         "✅ service 建群成功: group_id={}, owner={}, name={}, members={:?}",
         group_id, owner_id, name, initial_members

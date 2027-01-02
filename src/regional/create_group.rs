@@ -1,10 +1,10 @@
 //! One command installs a group and all of its initial membership projections.
 use super::*;
+#[cfg(test)]
 use crate::model::channel::CreateChannelRequest;
-use privchat_logic::channel::{GroupIntent, InitialGroup};
+use privchat_logic::channel::GroupIntent;
 use sqlx::PgPool;
 
-#[cfg(test)]
 use privchat_logic::channel::CreateGroup;
 
 #[cfg(test)]
@@ -32,20 +32,8 @@ async fn plan(
 pub(crate) async fn commit(
     pool: &PgPool,
     view: Option<&privchat_internal::directory_agent::View>,
-    owner: u64,
-    request: &CreateChannelRequest,
-    capacity: usize,
-) -> Result<u64> {
-    let intent = GroupIntent::new(
-        InitialGroup {
-            owner,
-            capacity,
-            member_ids: &request.member_ids,
-            name: request.name.as_deref(),
-            description: request.description.as_deref(),
-        },
-        crate::rpc::qr::generate_qr_key(),
-    )?;
+    intent: &GroupIntent,
+) -> Result<CreateGroup> {
     let command = if let Some(view) = view {
         intent
             .remote(&privchat_internal::directory_link::moderation::Remote {
@@ -56,10 +44,12 @@ pub(crate) async fn commit(
     } else {
         intent.preview(pool).await?
     };
-    let channel = command.channel as u64;
     let image = Image::CreateGroup(Box::new(command));
     image.submit_projected().await?;
-    Ok(channel)
+    let Image::CreateGroup(command) = image else {
+        unreachable!()
+    };
+    Ok(*command)
 }
 
 #[cfg(test)]

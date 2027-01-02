@@ -563,6 +563,7 @@ impl ModerationService {
                 Query::Stickers(_) => "stickers",
                 Query::HistoryPage(_) => "history_page",
                 Query::HistorySearch(_) => "history_search",
+                Query::CommitGroup(..) => "commit_group",
                 Query::StandaloneMember(..) => "standalone_member",
                 Query::Catalog(..) => "channel_catalog",
                 Query::Room(..) => "room",
@@ -999,6 +1000,10 @@ impl ModerationService {
                     .or(self.channels.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("channel reads disabled"))?;
                 crate::channel::snapshot::serve(pool, channel, sender).await?
+            }
+            Query::CommitGroup(data) => {
+                let pool = self.commits.as_ref().context("group writer disabled")?;
+                login_writer::commit_command(pool, d, who, token, login_writer::Command::CommitGroup(data)).await?
             }
             Query::CreateGroup(data) => {
                 let pool = self

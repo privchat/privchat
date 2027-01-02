@@ -4146,5 +4146,39 @@ async fn check_membership_writer(pool:&PgPool, reads: &privchat_logic::channel::
     assert_eq!(state,(peer,2));
     assert_eq!(write(0,Dissolve).await?, Applied);
     assert_eq!(write(0,Dissolve).await?, Missing);
+    Box::pin(check_create_group(pool,reads)).await?;
+    Ok(())
+}
+
+async fn check_create_group(pool:&PgPool, reads:&privchat_logic::channel::entities::Reads<'_>)->Result<()> {
+    use privchat_logic::channel::{GroupIntent,InitialGroup};
+    let intent=GroupIntent::new(InitialGroup {
+        owner:77100001, member_ids:&[77100003,77100001,77100003],capacity:2,
+        name:Some("atomic-group"),description:Some("test"),
+    },"atomicGroup00001".into())?;
+    let create=|| async {
+        match &reads.remote {
+            Some(link)=>intent.commit_remote(link).await,
+            None=>intent.commit(reads.pool).await,
+        }
+    };
+    // Fail the last projection. An attempt must not leak the group or its roster.
+    sqlx::query("ALTER TABLE privchat_channel_membership_interval ADD CONSTRAINT reject_initial
+        CHECK (user_id<>77100003) NOT VALID").execute(pool).await?;
+    assert!(create().await.is_err());
+    sqlx::query("ALTER TABLE privchat_channel_membership_interval DROP CONSTRAINT reject_initial").execute(pool).await?;
+    let leaked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM privchat_groups WHERE qr_key='atomicGroup00001')")
+        .fetch_one(pool).await?;
+    assert!(!leaked);
+    let group=create().await?;
+    assert_eq!(group.members,[77100001,77100003]);
+    let counts:(i32,i64,i64,i64,i64,i64)=sqlx::query_as("SELECT g.member_count,c.membership_version,
+        (SELECT count(*) FROM privchat_group_members WHERE group_id=$1 AND left_at IS NULL),
+        (SELECT count(*) FROM privchat_channel_participants WHERE channel_id=$1 AND left_at IS NULL),
+        (SELECT count(*) FROM privchat_user_channels WHERE channel_id=$1),
+        (SELECT count(*) FROM privchat_channel_membership_interval WHERE channel_id=$1 AND joined_pts=0 AND left_pts IS NULL)
+        FROM privchat_groups g JOIN privchat_channels c USING(group_id) WHERE g.group_id=$1 AND c.channel_id=$1")
+        .bind(group.channel).fetch_one(pool).await?;
+    assert_eq!(counts,(2,2,2,2,2,2));
     Ok(())
 }

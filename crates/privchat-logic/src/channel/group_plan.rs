@@ -53,11 +53,11 @@ impl GroupIntent {
         );
         Ok(())
     }
-    pub async fn preview(&self, pool: &sqlx::PgPool) -> Result<CreateGroup> {
+    async fn stage(&self, tx: &mut Transaction<'_, Postgres>) -> Result<CreateGroup> {
         self.validate()?;
-        let mut tx = pool.begin().await?;
+
         let command = CreateGroup::plan(
-            &mut tx,
+            tx,
             InitialGroup {
                 owner: self.owner,
                 capacity: self.capacity as usize,
@@ -68,7 +68,18 @@ impl GroupIntent {
             || self.qr.clone(),
         )
         .await?;
-        command.persist(&mut tx).await?;
+        command.persist(tx).await?;
+        Ok(command)
+    }
+    pub async fn commit(&self, pool: &sqlx::PgPool) -> Result<CreateGroup> {
+        let mut tx = pool.begin().await?;
+        let command = self.stage(&mut tx).await?;
+        tx.commit().await?;
+        Ok(command)
+    }
+    pub async fn preview(&self, pool: &sqlx::PgPool) -> Result<CreateGroup> {
+        let mut tx = pool.begin().await?;
+        let command = self.stage(&mut tx).await?;
         tx.rollback().await?;
         Ok(command)
     }
@@ -104,9 +115,33 @@ impl GroupIntent {
         Self::codec(262143).serialize_into(&mut response, &cmd)?;
         Ok(response)
     }
-    fn accept(&self, data: &[u8]) -> Result<CreateGroup> {
+    pub(crate) async fn write_reply(
+        tx: &mut Transaction<'_, Postgres>,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let cmd = Self::decode(data)?.stage(tx).await?;
+        let mut response = vec![2];
+        Self::codec(262143).serialize_into(&mut response, &cmd)?;
+        Ok(response)
+    }
+    pub async fn commit_remote(
+        &self,
+        remote: &privchat_internal::directory_link::moderation::Remote<'_>,
+    ) -> Result<CreateGroup> {
+        let grant = remote.view.projection_grant()?;
+        let reply = remote.commit_group(&self.encode()?).await?;
         ensure!(
-            data.first() == Some(&1) && data.len() <= 262144,
+            remote.view.locally_ready() && remote.view.projection_grant()? == grant,
+            "group writer lease changed"
+        );
+        self.accept_kind(&reply, 2)
+    }
+    fn accept(&self, data: &[u8]) -> Result<CreateGroup> {
+        self.accept_kind(data, 1)
+    }
+    fn accept_kind(&self, data: &[u8], kind: u8) -> Result<CreateGroup> {
+        ensure!(
+            data.first() == Some(&kind) && data.len() <= 262144,
             "invalid group plan reply"
         );
         let cmd: CreateGroup = Self::codec(262143).deserialize(&data[1..])?;
@@ -179,6 +214,11 @@ fn moderation_group_plan_binds_all_fields_and_rejects_partial_frames() -> Result
     };
     let mut data = wire(&cmd);
     req.accept(&data)?;
+    assert!(req.accept_kind(&data, 2).is_err());
+    data[0] = 2;
+    req.accept_kind(&data, 2)?;
+    assert!(req.accept(&data).is_err());
+    data[0] = 1;
     for n in 0..data.len() {
         assert!(req.accept(&data[..n]).is_err());
     }
